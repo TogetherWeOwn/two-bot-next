@@ -20,7 +20,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-#[cfg(feature = "db-tests")]
+#[cfg(feature = "db")]
 mod admission;
 
 /// Private counter: this fixture must stall-detect without borrowing progress
@@ -42,7 +42,7 @@ struct Reply {
     disconnect: bool,
     /// Real-time header delay for the Postgres admission journeys only; the
     /// frozen-clock fixtures model slowness with `stall_*` and `advance`.
-    #[cfg(feature = "db-tests")]
+    #[cfg(feature = "db")]
     delay: Duration,
 }
 
@@ -56,7 +56,7 @@ impl Reply {
             stall_body: false,
             truncate: false,
             disconnect: false,
-            #[cfg(feature = "db-tests")]
+            #[cfg(feature = "db")]
             delay: Duration::ZERO,
         }
     }
@@ -73,7 +73,7 @@ struct Recorded {
     method: String,
     path: String,
     user_agent: Option<String>,
-    #[cfg(feature = "db-tests")]
+    #[cfg(feature = "db")]
     authorization: Option<String>,
     body: Value,
 }
@@ -163,7 +163,7 @@ impl MockDiscord {
                         name.eq_ignore_ascii_case("user-agent")
                             .then(|| value.trim().to_owned())
                     }),
-                    #[cfg(feature = "db-tests")]
+                    #[cfg(feature = "db")]
                     authorization: head.lines().find_map(|line| {
                         let (name, value) = line.split_once(':')?;
                         name.eq_ignore_ascii_case("authorization")
@@ -184,7 +184,7 @@ impl MockDiscord {
                 if reply.disconnect {
                     continue;
                 }
-                #[cfg(feature = "db-tests")]
+                #[cfg(feature = "db")]
                 if !reply.delay.is_zero() {
                     tokio::time::sleep(reply.delay).await;
                 }

@@ -3,7 +3,6 @@
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires a disposable test database"]
 async fn production_responder_attaches_beacons_only_with_activation_and_schema() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
     let db =

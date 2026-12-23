@@ -20,16 +20,19 @@ use std::{
 use sqlx::PgPool;
 use two_bot_core::{
     game_activity_store,
+    metrics::{self, RetentionBacklog},
     voice_heat_store::{self, VoiceHeatStoreError},
 };
 use two_bot_cutover::retention::{
-    run_retention_with_cutover, RetentionMode, V12Cutover, RETENTION_CADENCE_SECONDS,
+    guild_purges_wait, run_retention_with_membership, RetentionMode, RetentionReport, V12Cutover,
+    RETENTION_CADENCE_SECONDS,
 };
 
 use crate::backfill_retention_chains::render_retention_failure;
 use crate::db_log::db_class;
 use crate::gateway_failure::FailureClass;
 use crate::jobs::{self, ErrorClass, Job};
+use crate::membership::{self, Membership};
 
 /// Process-environment key selecting the retention mode. Exact,
 /// case-sensitive values only; see [`mode_from_setting`].
@@ -40,8 +43,12 @@ pub const NAME: &str = "retention";
 
 /// Bounded cadence: fifteen minutes, inside the 60 s..=1 h contract.
 const CADENCE: Duration = Duration::from_secs(RETENTION_CADENCE_SECONDS);
-/// Per-attempt budget: two minutes, positive and no greater than cadence.
-const TIMEOUT: Duration = Duration::from_secs(120);
+/// The time between a run that held server purges because the bot could not tell whether
+/// it is out, and the next one, once it can. A purge due before that would be late.
+const CADENCE_ONCE_KNOWN: Duration = Duration::from_secs(60);
+/// Per-attempt budget: two minutes, positive and no greater than cadence. The questions
+/// about the bot's servers come on top, so they take no time from the deletions.
+const TIMEOUT: Duration = Duration::from_secs(120).saturating_add(membership::LOOKUPS);
 
 /// Bounded aggregate-expiry page: at most this many candidate guilds visited
 /// per pass, so one tick never walks the whole eligible list. Production
@@ -135,13 +142,24 @@ pub(crate) fn pool_from_url(url: &str) -> Result<PgPool, ErrorClass> {
         .map_err(|_| ErrorClass::Configuration)
 }
 
-/// The supervised retention job: fixed-phase [`CADENCE`], jittered start,
+/// Whether a run could not store its alert, and how many returns had left no word when it
+/// began. Reported when the run ends, and also when the job's timeout or a panic ends it.
+struct AlertUnrecorded(bool, u64);
+
+impl Drop for AlertUnrecorded {
+    fn drop(&mut self) {
+        metrics::global().set_retention_alert_unrecorded(self.0, self.1);
+    }
+}
+
+/// The supervised retention job: fixed-phase [`CADENCE`] or [`CADENCE_ONCE_KNOWN`], jittered start,
 /// per-attempt [`TIMEOUT`], panic-isolated by the supervisor like every job.
 /// The real action calls the existing cutover retention operation; every
 /// successful report emits one structured `retention_run` event with the
-/// mode and all counters. A partial `Ok` (deferred/overdue deletions,
-/// failed guild purges, or guard-deferred guild purges) logs at WARN so it
-/// is never silently reduced to scheduler success. Schema-coverage gaps
+/// mode and all counters. A partial `Ok` (deferred/overdue deletions, or
+/// failed, guard-deferred, unconfirmed or overdue guild purges) logs at WARN so
+/// it is never silently reduced to scheduler success. `membership` says which
+/// queued guilds the bot is really out of. Schema-coverage gaps
 /// defer as `Ok` (counted in `schema_gap_deferrals` for deletions and
 /// `guild_purges_failed` for queued guilds, with the gap list in the warn
 /// log) and retry after the plan is repaired. Core-lifecycle SQL/connection
@@ -149,23 +167,66 @@ pub(crate) fn pool_from_url(url: &str) -> Result<PgPool, ErrorClass> {
 /// SQL failure is logged after core retention commits, returned as
 /// [`ErrorClass::Database`], and retried next cadence.
 #[must_use]
-pub fn job(pool: PgPool, mode: RetentionMode) -> Job {
-    job_with_cutover(pool, mode, V12Cutover::from_env())
+pub(crate) fn job(pool: PgPool, mode: RetentionMode, membership: Arc<Membership>) -> Job {
+    job_with_cutover(pool, mode, V12Cutover::from_env(), membership)
 }
 
-pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cutover) -> Job {
+pub(crate) fn job_with_cutover(
+    pool: PgPool,
+    mode: RetentionMode,
+    cutover: V12Cutover,
+    membership: Arc<Membership>,
+) -> Job {
     let cadence = CADENCE;
+    let known = Arc::clone(&membership);
     Job {
         name: NAME,
         cadence,
-        cadence_source: None,
+        cadence_source: Some(Arc::new(move || {
+            if known.can_tell_now() {
+                CADENCE_ONCE_KNOWN
+            } else {
+                CADENCE
+            }
+        })),
         startup_jitter: jobs::startup_jitter(cadence, rand::random()),
         timeout: TIMEOUT,
         action: Arc::new(move || {
             let pool = pool.clone();
+            let membership = Arc::clone(&membership);
             Box::pin(async move {
-                let retention = run_retention_with_cutover(&pool, mode, cutover);
-                let report = retention.await.map_err(|err| {
+                membership.retention_run_begins();
+                // Before READY only Discord's API can say that the bot is in a server whose
+                // purge waits. If nobody can, the purge counts as late once it is due.
+                let blind =
+                    !membership.can_tell() && guild_purges_wait(&pool).await.unwrap_or(false);
+                membership.confirm_removals(blind).await;
+                let retention = run_retention_with_membership(&pool, mode, cutover, |guilds| {
+                    membership.whereabouts(guilds)
+                });
+                let publish = |report: &RetentionReport| {
+                    metrics::global().set_retention_backlog(RetentionBacklog {
+                        guild_purges_unconfirmed: report.guild_purges_unconfirmed,
+                        guild_purges_overdue: report.guild_purges_overdue,
+                        deletions_overdue: report.deletions_overdue,
+                    });
+                };
+                // A dry run raises no alert, so it has nothing to say here.
+                let unrecorded = (mode == RetentionMode::Execute).then(|| {
+                    AlertUnrecorded(true, metrics::global().retention_returns_unrecorded())
+                });
+                let retention = retention.await;
+                if let Some(mut unrecorded) = unrecorded {
+                    unrecorded.0 = match &retention {
+                        Ok(report) => report.alert_unrecorded,
+                        Err(err) => err.alert_unrecorded(),
+                    };
+                }
+                let report = retention.map_err(|err| {
+                    // No later run can count a purge that this one finished late.
+                    if let Some(report) = err.settled() {
+                        publish(report);
+                    }
                     let step = err.step();
                     let failure =
                         render_retention_failure(FailureClass::StoreUnavailable, step, err.cause());
@@ -179,6 +240,7 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
                     );
                     ErrorClass::Database
                 })?;
+                publish(&report);
                 let game_expiry = expire_stale_game_aggregates(&pool, mode).await;
                 let heat_expiry = expire_stale_voice_heat(&pool, mode).await;
                 let failure = match (game_expiry.is_err(), heat_expiry.is_err()) {
@@ -205,6 +267,9 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
                         guild_purges_deferred = report.guild_purges_deferred,
                         guild_purges_deferred_oldest_secs =
                             report.guild_purges_deferred_oldest_secs,
+                        guild_purges_fenced = report.guild_purges_fenced,
+                        guild_purges_unconfirmed = report.guild_purges_unconfirmed,
+                        guild_purges_overdue = report.guild_purges_overdue,
                         deletions_completed = report.deletions_completed,
                         deletions_deferred = report.deletions_deferred,
                         schema_gap_deferrals = report.schema_gap_deferrals,
@@ -220,6 +285,8 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
                 }
                 let partial = report.guild_purges_failed > 0
                     || report.guild_purges_deferred > 0
+                    || report.guild_purges_unconfirmed > 0
+                    || report.guild_purges_overdue > 0
                     || report.deletions_deferred > 0
                     || report.deletions_overdue > 0
                     || report.pending_truncated;
@@ -239,6 +306,9 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
                         guild_purges_deferred = report.guild_purges_deferred,
                         guild_purges_deferred_oldest_secs =
                             report.guild_purges_deferred_oldest_secs,
+                        guild_purges_fenced = report.guild_purges_fenced,
+                        guild_purges_unconfirmed = report.guild_purges_unconfirmed,
+                        guild_purges_overdue = report.guild_purges_overdue,
                         deletions_completed = report.deletions_completed,
                         deletions_deferred = report.deletions_deferred,
                         schema_gap_deferrals = report.schema_gap_deferrals,
@@ -263,6 +333,9 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
                         guild_purges_deferred = report.guild_purges_deferred,
                         guild_purges_deferred_oldest_secs =
                             report.guild_purges_deferred_oldest_secs,
+                        guild_purges_fenced = report.guild_purges_fenced,
+                        guild_purges_unconfirmed = report.guild_purges_unconfirmed,
+                        guild_purges_overdue = report.guild_purges_overdue,
                         deletions_completed = report.deletions_completed,
                         deletions_deferred = report.deletions_deferred,
                         schema_gap_deferrals = report.schema_gap_deferrals,

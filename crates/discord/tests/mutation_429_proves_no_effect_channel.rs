@@ -9,7 +9,7 @@
 //! ```sh
 //! TWO_TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test \
 //!   cargo test -p two-bot-discord --features db --locked \
-//!   --test mutation_429_proves_no_effect_channel -- --ignored --test-threads=1
+//!   --test mutation_429_proves_no_effect_channel -- --test-threads=1
 //! ```
 //!
 //! Cancellation is modelled distinctly from timeout: the caller drops the
@@ -50,7 +50,6 @@ static SECRET: LazyLock<String> = LazyLock::new(|| {
 });
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn single_delete_429_releases_attempt_for_same_key_retry() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -108,7 +107,6 @@ async fn single_delete_429_releases_attempt_for_same_key_retry() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn bulk_delete_429_releases_attempt_for_same_key_retry() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -162,7 +160,6 @@ async fn bulk_delete_429_releases_attempt_for_same_key_retry() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn channel_overwrite_429_releases_attempt_and_retires_only_its_seed() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -200,7 +197,6 @@ async fn channel_overwrite_429_releases_attempt_and_retires_only_its_seed() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn slowmode_429_releases_attempt_for_same_and_distinct_keys() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -249,7 +245,6 @@ async fn slowmode_429_releases_attempt_for_same_and_distinct_keys() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn unlock_429_releases_lane_but_preserves_recovery_seed() {
     let db = TestDb::new().await;
     let original = seed_lockdown(&db, Some("3072")).await;
@@ -292,7 +287,6 @@ async fn unlock_429_releases_lane_but_preserves_recovery_seed() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn lockdown_429_preserves_prior_seed_while_releasing_the_lane() {
     let db = TestDb::new().await;
     let original = seed_lockdown(&db, Some("3072")).await;
@@ -336,7 +330,6 @@ async fn lockdown_429_preserves_prior_seed_while_releasing_the_lane() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn slowmode_5xx_and_unexpected_statuses_stay_fenced() {
     for status in [503, 202, 302, 408, 409, 425] {
         let db = TestDb::new().await;
@@ -390,7 +383,6 @@ async fn slowmode_5xx_and_unexpected_statuses_stay_fenced() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn slowmode_timeout_stays_fenced() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -437,7 +429,6 @@ async fn slowmode_timeout_stays_fenced() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn cancelled_lockdown_stays_fenced_with_seed_retained() {
     let db = TestDb::new().await;
     let mock = MockRest::start(

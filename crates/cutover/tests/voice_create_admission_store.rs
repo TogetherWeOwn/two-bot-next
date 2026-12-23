@@ -3,7 +3,7 @@
 //! restarts. Fixed test-container target (`agent-testdb` only): each test
 //! creates its own disposable database and never reads `DATABASE_URL`.
 //! Run: TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_ci \
-//!   cargo test -p two-bot-cutover --test voice_create_admission_store --locked -- --ignored
+//!   cargo test -p two-bot-cutover --test voice_create_admission_store --locked
 
 use two_bot_core::voice_create_admission::{CreateAdmissionConfig, RefusalReason};
 use two_bot_core::voice_rooms::{NewRoomSpec, VoiceRoom};
@@ -86,7 +86,6 @@ async fn create_then_delete(
 }
 
 #[tokio::test]
-#[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn burst_history_survives_restart_and_deleted_rooms_free_no_slot() -> TestResult {
     let db = database().await;
     let open = config(10, 45, 0);
@@ -125,7 +124,6 @@ async fn burst_history_survives_restart_and_deleted_rooms_free_no_slot() -> Test
 }
 
 #[tokio::test]
-#[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn concurrent_claims_across_stores_cannot_both_pass_the_guild_cap() -> TestResult {
     let db = database().await;
     let stores = [
@@ -156,7 +154,6 @@ async fn concurrent_claims_across_stores_cannot_both_pass_the_guild_cap() -> Tes
 }
 
 #[tokio::test]
-#[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn caps_count_live_and_in_flight_rooms_and_cooldown_counts_rollbacks() -> TestResult {
     let db = database().await;
     let store = PgRoomStore::new(db.pool().clone());
@@ -210,7 +207,6 @@ async fn caps_count_live_and_in_flight_rooms_and_cooldown_counts_rollbacks() -> 
 }
 
 #[tokio::test]
-#[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn aged_claim_blocks_competing_store_and_resumes_without_new_history() -> TestResult {
     let db = database().await;
     let original = PgRoomStore::new(db.pool().clone());
@@ -266,7 +262,6 @@ async fn wait_for_blocked_query(pool: &sqlx::PgPool, pattern: &str) -> TestResul
 }
 
 #[tokio::test]
-#[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn room_persist_and_settlement_are_not_separately_observable_to_claimers() -> TestResult {
     let db = database().await;
     let store = PgRoomStore::new(db.pool().clone());
@@ -328,7 +323,6 @@ async fn room_persist_and_settlement_are_not_separately_observable_to_claimers()
 }
 
 #[tokio::test]
-#[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn failed_settlement_rolls_back_the_room_insert_and_retains_capacity() -> TestResult {
     let db = database().await;
     let store = PgRoomStore::new(db.pool().clone());
@@ -369,7 +363,6 @@ async fn failed_settlement_rolls_back_the_room_insert_and_retains_capacity() -> 
 }
 
 #[tokio::test]
-#[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn bound_channel_witness_survives_restart_and_holds_the_slot_until_settled() -> TestResult {
     let db = database().await;
     let store = PgRoomStore::new(db.pool().clone());
@@ -429,7 +422,6 @@ async fn bound_channel_witness_survives_restart_and_holds_the_slot_until_settled
 }
 
 #[tokio::test]
-#[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn zero_ids_are_refused_before_any_write() -> TestResult {
     let db = database().await;
     let store = PgRoomStore::new(db.pool().clone());
@@ -445,7 +437,6 @@ async fn zero_ids_are_refused_before_any_write() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn a_member_leaving_their_own_room_for_the_creator_is_not_capped_by_it() -> TestResult {
     let db = database().await;
     let store = PgRoomStore::new(db.pool().clone());

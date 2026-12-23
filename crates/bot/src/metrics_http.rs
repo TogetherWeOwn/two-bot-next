@@ -9,16 +9,17 @@ use std::{
 };
 
 use axum::{
-    http::{header, HeaderMap},
+    extract::RawQuery,
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse as _, Response},
     routing::get,
-    Router,
+    Json, Router,
 };
 use sqlx::PgPool;
 use two_bot_core::{backup::dump_file, metrics};
 
-#[cfg(test)]
-pub(crate) const MAX_TEST_SCRAPE_BYTES: usize = 128 * 1024;
+/// Less than the Worker waits.
+const REVIEWS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn pool_slot() -> &'static RwLock<Option<PgPool>> {
     static POOL: OnceLock<RwLock<Option<PgPool>>> = OnceLock::new();
@@ -78,6 +79,7 @@ pub(crate) fn router_with_guard(
             "/ops/command-analytics",
             get(crate::command_analytics::scrape),
         )
+        .route("/ops/deletion-reviews", get(deletion_reviews))
         .layer(axum::Extension(guard))
 }
 
@@ -99,8 +101,28 @@ pub(crate) fn pool_sample() -> Option<(u32, usize, u32)> {
         })
 }
 
+/// Not in `/metrics`: the Worker needs each missed deadline, not a count, and others read
+/// the metrics too. It never proxies this path.
+async fn deletion_reviews(
+    RawQuery(query): RawQuery,
+) -> Result<Json<Vec<(String, String)>>, StatusCode> {
+    let pool = pool_slot()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let after = query
+        .as_deref()
+        .and_then(|query| query.strip_prefix("after="));
+    let read = two_bot_cutover::retention::deletion_reviews(&pool, after);
+    match tokio::time::timeout(REVIEWS_TIMEOUT, read).await {
+        Ok(Ok(reviews)) => Ok(Json(reviews)),
+        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
 async fn scrape(
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    RawQuery(query): RawQuery,
     axum::Extension(guard): axum::Extension<Arc<two_bot_discord::ratelimit_guard::RateLimitGuard>>,
     request: HeaderMap,
 ) -> Response {
@@ -152,7 +174,7 @@ mod tests {
             .await
             .unwrap();
         let headers = response.headers().clone();
-        let body = to_bytes(response.into_body(), MAX_TEST_SCRAPE_BYTES)
+        let body = to_bytes(response.into_body(), metrics::MAX_SCRAPE_BYTES)
             .await
             .unwrap();
         (headers, body.to_vec())
@@ -185,5 +207,12 @@ mod tests {
             assert!(headers.get(header::CONTENT_ENCODING).is_none(), "{accept}");
             assert!(std::str::from_utf8(&body).is_ok(), "{accept}");
         }
+    }
+
+    /// The Worker must be able to tell "nobody was late" from "nobody can say".
+    #[tokio::test]
+    async fn deletion_reviews_are_refused_without_a_database() {
+        let refused = deletion_reviews(RawQuery(None)).await;
+        assert_eq!(refused.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

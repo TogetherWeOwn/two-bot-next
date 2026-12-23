@@ -178,7 +178,6 @@ fn sticky(options: Vec<super::CommandDataOption>) -> super::Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_wrong_typed_kind_refuses_before_any_read_or_write() {
     let db = TestDb::new().await;
     seed_refusal_fixture(&db).await;
@@ -207,7 +206,6 @@ async fn feed_add_wrong_typed_kind_refuses_before_any_read_or_write() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_duplicated_id_retains_relay_and_writes_no_audit() {
     let db = TestDb::new().await;
     seed_refusal_fixture(&db).await;
@@ -233,7 +231,6 @@ async fn feed_remove_duplicated_id_retains_relay_and_writes_no_audit() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_wrong_typed_body_refuses_without_audit() {
     let db = TestDb::new().await;
     seed_refusal_fixture(&db).await;
@@ -259,7 +256,6 @@ async fn sticky_wrong_typed_body_refuses_without_audit() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_valid_relay_is_byte_identical_to_today() {
     let db = TestDb::new().await;
     db.seed_feed(FOREIGN_GUILD, FOREIGN_RELAY, "rss").await;
@@ -293,7 +289,6 @@ async fn feed_add_valid_relay_is_byte_identical_to_today() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_ssrf_guard_refusal_is_unchanged() {
     let db = TestDb::new().await;
     seed_refusal_fixture(&db).await;
@@ -317,7 +312,6 @@ async fn feed_add_ssrf_guard_refusal_is_unchanged() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_present_and_missing_replies_are_unchanged() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-drop", "rss").await;
@@ -368,7 +362,6 @@ async fn feed_remove_present_and_missing_replies_are_unchanged() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_list_wrong_typed_page_refusal_is_unchanged() {
     let db = TestDb::new().await;
     seed_refusal_fixture(&db).await;

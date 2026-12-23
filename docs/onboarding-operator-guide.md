@@ -236,9 +236,9 @@ still uses its existing View/Send check and does not require Connect.
 
 Sunday Squad (`SUNDAY_SQUAD`, `:875`): Fall Guys, one hour, every Sunday
 20:00 America/New_York (wall-clock, so the US-DST weeks are 169/167 hours,
-not 168). Far welcomes name the next occurrence with a relative
-`<t:...:R>` timestamp; near (under two hours) and live welcomes say it is
-happening right now. Goodbyes are session-only
+not 168). Until the start, welcomes name the next occurrence with a relative
+`<t:...:R>` timestamp. From the start until the end they say it is happening
+right now. After the end they name the next Sunday. Goodbyes are session-only
 (`adjudicate_goodbye`, `:1206`): other modes return `None`; dry run and
 missing-channel skips post nothing; posts render the leaver's name as plain
 text under `MentionPolicy::None` (empty parse even for mention-like

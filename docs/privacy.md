@@ -112,7 +112,7 @@ are outside this implementation's scope.
   enum fields only, no free text, plus invite rows with the code hash and the
   inviter ID and scheduled-event rows with IDs and status/entity-type enums)
   stores actor/target/user/inviter member IDs, erased as any one of them.
-- Additional guild dispatches keep IDs, flags and counts, including daily typing counts. Opt-out and erasure remove attributed rows. See [event-store capture](event-store.md#additional-guild-dispatches).
+- Additional guild dispatches keep IDs, flags and counts. Opt-out and erasure remove attributed rows. See [event-store capture](event-store.md#additional-guild-dispatches).
 - Automod violation counts and once-per-message ledgers store member and message
   IDs and filter names, never content (`automod_violations`,
   `automod_processed_messages`). Per-delivery replay claims may keep a matched
@@ -220,9 +220,9 @@ When your opt-out runs, the bot:
    (invite use counts keep counting, with the inviter field blanked), and
    the standalone capture's counter baseline. The raw `event_store` write
    guard drops attributed analytics rows for the suppressed pair, including
-   replayed or backfilled writes. Cached Discord audit entries retain their
-   separate safety purpose. A join attributed to your
-   invite keeps the joiner's row but with your inviter field blanked.
+   replayed or backfilled writes. Live audit entries are the one exception.
+   See [Audit entries](#audit-entries-live-capture-and-snapshots). A join
+   attributed to your invite keeps the joiner's row but with your inviter field blanked.
    Anonymous aggregate counters keep counting throughout.
 3. Writes exactly one audit receipt: the guild/member scope plus the
    actor label and the database timestamp.
@@ -233,9 +233,9 @@ analytics. A member who needs full removal should request erasure (see
 Procedure below), which is a separate reviewed operation.
 
 Opting back in removes the suppression entry only; it does not restore
-already-purged rows. Afterwards the pair persists exactly as before, and
-the re-enable itself writes no purge receipt (the receipt table records
-purges, one row per purge).
+already-purged rows. Afterwards new activity persists exactly as before, but
+`backfill-metadata` still leaves the member out. The re-enable itself writes no
+purge receipt (the receipt table records purges, one row per purge).
 
 Members run this themselves with `/privacy opt-out` (`opt-in` to resume,
 `status` to check). The command acts only on the invoker in the invoking
@@ -270,6 +270,28 @@ from this sandbox on 2026-10-12 was blocked after the redirect chain
 about the policy's current text. Before citing Discord policy in a member
 answer, open the live page and quote what it says that day.
 
+### Audit entries: live capture and snapshots
+
+`event_store` holds Discord audit entries from two sources. Only live capture is
+exempt from opt-out, for safety. Both sources are off by default and need
+`TWO_RETENTION_MODE=execute`. Live capture also needs `TWO_EVENT_STORE_CAPTURE=1`,
+and snapshots need `TWO_DISCORD_SNAPSHOT_BACKFILL=1`. The table describes each
+source once it is on.
+
+| Rule | Live capture (`GUILD_AUDIT_LOG_ENTRY_CREATE`) | Historical snapshot (`SNAPSHOT_AUDIT_LOG`) |
+| --- | --- | --- |
+| Actor or target is opted out | Stored | Not stored |
+| Actor or target opted out before, then came back | Stored | Not stored |
+| Actor or target has a deletion request, pending or completed | Stored | Not stored |
+| Actor or target opts out after the entry was stored | Kept | Deleted |
+| Guild activity switch is off | Stored | The snapshot command stops with an error |
+| Retention window | Audit entry window | Audit entry window |
+| Full member erasure | Deleted | Deleted |
+
+Erasure deletes the entries stored at that time. It does not stop live capture,
+so a later audit entry that names the member is stored. Both sources share the
+[audit entry window](#retention-and-explicit-exceptions).
+
 ## Retention and explicit exceptions
 
 Event tools store host-written templates and reminder timing as server settings.
@@ -280,7 +302,8 @@ scheduling records.
 
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling retention windows. The legacy settings use 30 days for raw
-presence and voice, and 45 days for the audit-log cache. The 72-hour receipt target
+presence and voice, and 45 days for the audit-log cache, which includes both
+live audit entries and audit snapshots. The 72-hour receipt target
 requires full schema coverage, scoped reservation deletion and settled replay
 guards. Migration `0489` gives the runtime a settled-only deletion operation
 while preserving the reservation ACL used by the prior release. A missing
@@ -440,7 +463,7 @@ Earlier commits in a failed tick appear in its per-batch logs. The
 reported presence, voice and audit classes, plus expired poll votes.
 
 The guild-scoped erasure manifest covers all four raw identity columns,
-including those on cached audit entries. Anonymous rows expire by age
+including those on live audit entries and audit snapshots. Anonymous rows expire by age
 and can also be purged for a departed guild. Capture stores IDs, timestamps
 and enums. See the [event-store wiring note](event-store.md) for each
 slice's data limits and backfill rules.

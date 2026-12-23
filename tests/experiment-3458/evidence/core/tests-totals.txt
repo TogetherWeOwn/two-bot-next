@@ -1,0 +1,66 @@
+before 1, before 2
+run      outcome   before  removed  added   after
+default  ok          2358        0      0    2358
+default  FAILED         3        0      0       3
+default  ignored      222        0      0     222
+opt-in   ok           216        0      0     216
+opt-in   FAILED        16        0      0      16
+opt-in   ignored        0        0      0       0
+all                  2815        0      0    2815
+19 tests fail in both, 19 of them with the same message
+
+after 1, after 2
+run      outcome   before  removed  added   after
+default  ok          2335        0      0    2335
+default  FAILED         3        0      0       3
+default  ignored      213        0      0     213
+opt-in   ok           207        0      0     207
+opt-in   FAILED        16        0      0      16
+opt-in   ignored        0        0      0       0
+all                  2774        0      0    2774
+19 tests fail in both, 19 of them with the same message
+
+before 1, after 1
+run      outcome   before  removed  added   after
+default  ok          2358       25      2    2335
+default  FAILED         3        0      0       3
+default  ignored      222       10      1     213
+opt-in   ok           216       10      1     207
+opt-in   FAILED        16        0      0      16
+opt-in   ignored        0        0      0       0
+all                  2815       45      4    2774
+19 tests fail in both, 19 of them with the same message
+
+before 1, after 2
+run      outcome   before  removed  added   after
+default  ok          2358       25      2    2335
+default  FAILED         3        0      0       3
+default  ignored      222       10      1     213
+opt-in   ok           216       10      1     207
+opt-in   FAILED        16        0      0      16
+opt-in   ignored        0        0      0       0
+all                  2815       45      4    2774
+19 tests fail in both, 19 of them with the same message
+
+before 2, after 1
+run      outcome   before  removed  added   after
+default  ok          2358       25      2    2335
+default  FAILED         3        0      0       3
+default  ignored      222       10      1     213
+opt-in   ok           216       10      1     207
+opt-in   FAILED        16        0      0      16
+opt-in   ignored        0        0      0       0
+all                  2815       45      4    2774
+19 tests fail in both, 19 of them with the same message
+
+before 2, after 2
+run      outcome   before  removed  added   after
+default  ok          2358       25      2    2335
+default  FAILED         3        0      0       3
+default  ignored      222       10      1     213
+opt-in   ok           216       10      1     207
+opt-in   FAILED        16        0      0      16
+opt-in   ignored        0        0      0       0
+all                  2815       45      4    2774
+19 tests fail in both, 19 of them with the same message
+

@@ -1,6 +1,6 @@
 //! V11b configuration persistence (TOG-12875). Fixed test-container target:
 //! never read DATABASE_URL or use staging credentials.
-//! Run: cargo test -p two-bot-cutover --test voice_config_store --locked -- --ignored
+//! Run: cargo test -p two-bot-cutover --test voice_config_store --locked
 
 use serde_json::json;
 use sqlx::{postgres::PgConnectOptions, postgres::PgPoolOptions, PgPool, Postgres, QueryBuilder};
@@ -143,7 +143,6 @@ fn alternate(config: &VoiceConfiguration) -> VoiceConfiguration {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb:5432 with agent_test and an empty password"]
 async fn voice_config_store_snapshot_apply_and_rollback() -> TestResult {
     let options = PgConnectOptions::new()
         .host("agent-testdb")
@@ -587,7 +586,6 @@ async fn verify_store(pool: &PgPool, schema: &str) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb:5432 with agent_test and an empty password"]
 async fn voice_config_per_creator_limit_inherit_edges() -> TestResult {
     let options = PgConnectOptions::new()
         .host("agent-testdb")

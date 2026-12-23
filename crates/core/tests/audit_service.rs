@@ -2,7 +2,7 @@
 //! scripted in-memory `AuditMirror`. Fault injection covers accepted-post
 //! ack loss, restart, timeout, stale claims, nonce reuse, history ambiguity,
 //! privacy/permission refusal and the halt window between claim and POST.
-//! cargo test -p two-bot-core --features db --test audit_service --locked -- --ignored
+//! cargo test -p two-bot-core --features db --test audit_service --locked
 //!
 //! DB access is only the fixed approved test services (agent-testdb /
 //! CI Postgres), empty test password, isolated schema per test. Auth or
@@ -265,7 +265,6 @@ fn service_for(pool: &PgPool) -> (AuditStore, AuditMirrorService<ScriptMirror>, 
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn prepared_owner_losing_lease_or_replaced_by_quarantine_never_posts() -> TestResult {
     for replace in [false, true] {
         let db = TestDb::new().await?;
@@ -310,7 +309,6 @@ async fn prepared_owner_losing_lease_or_replaced_by_quarantine_never_posts() -> 
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn unreadable_history_defers_then_preserves_recovery_until_healthy() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -383,7 +381,6 @@ async fn unreadable_history_defers_then_preserves_recovery_until_healthy() -> Te
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn queued_row_posts_once_with_stored_nonce_and_marker() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -426,7 +423,6 @@ async fn queued_row_posts_once_with_stored_nonce_and_marker() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn record_routes_loop_store_only_and_wrong_guild_without_mirror() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -481,7 +477,6 @@ async fn record_routes_loop_store_only_and_wrong_guild_without_mirror() -> TestR
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn failed_record_never_reaches_the_mirror() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -494,7 +489,6 @@ async fn failed_record_never_reaches_the_mirror() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn uncertain_post_reconciles_found_mirror_without_resend() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -541,7 +535,6 @@ async fn uncertain_post_reconciles_found_mirror_without_resend() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn halt_before_send_releases_without_post_and_recovers() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -574,7 +567,6 @@ async fn halt_before_send_releases_without_post_and_recovers() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn privacy_and_guild_preflight_failures_quarantine() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
@@ -636,7 +628,6 @@ async fn privacy_and_guild_preflight_failures_quarantine() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn dedup_scan_adopts_existing_mirror_without_posting() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);

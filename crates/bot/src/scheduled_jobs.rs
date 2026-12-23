@@ -20,11 +20,13 @@ use sqlx::PgPool;
 use two_bot_core::{
     activation::LiveCapability, audit_scheduled, begin_scheduled_delivery, claim_due,
     clamp_retry_delay_ms, complete_run, format_iso_ms, lease_until_ms, neutralize_scheduled_body,
-    parse_iso_ms, post_failure_retryable, retry_scheduled, FeatureGates, OccurrenceOutcome,
-    ScheduledAuditInput, ScheduledMessageRow, ScheduledStoreError, SCHEDULER_TICK_MS,
-    TICKER_BATCH_LIMIT,
+    parse_iso_ms, post_failure_retryable, FeatureGates, OccurrenceOutcome, ScheduledAuditInput,
+    ScheduledMessageRow, ScheduledStoreError, SCHEDULER_TICK_MS, TICKER_BATCH_LIMIT,
 };
-use two_bot_discord::executor::{ActionExecutor, DiscordError};
+use two_bot_discord::{
+    executor::{ActionExecutor, DiscordError},
+    repost::{hold_scheduled, retry_scheduled, FailedPost, NotPosted},
+};
 
 use crate::{
     activation::BootActivation,
@@ -396,15 +398,16 @@ impl Occurrence<'_> {
         );
         match self
             .rest
-            .post_message_confirmed(
+            .post_scheduled(
                 &self.row.channel_id,
                 &content,
                 self.row.occurrence_nonce.as_deref().unwrap_or_default(),
+                self.claim_token,
             )
             .await
         {
             Ok(message_id) => self.record_post(Some(message_id), audit_failed).await,
-            Err(error) => self.record_failure(&error, audit_failed).await,
+            Err(error) => self.record_failure(error, audit_failed).await,
         }
     }
 
@@ -445,7 +448,7 @@ impl Occurrence<'_> {
             Ok(None) => {
                 let cleanup_reason = match &message_id {
                     Some(message_id) => match self.delete(message_id).await {
-                        Ok(()) => None,
+                        Ok(_) => None,
                         Err(error) => {
                             let reason = discord_error_name(&error);
                             tracing::warn!(guild = %self.row.guild_id, schedule = %self.row.id, reason, "scheduled stale-message cleanup failed");
@@ -465,23 +468,15 @@ impl Occurrence<'_> {
             Err(error) => {
                 let reason = store_error_name(&error);
                 tracing::warn!(guild = %self.row.guild_id, schedule = %self.row.id, reason, "scheduled run not recorded");
-                let cleaned = match &message_id {
-                    Some(message_id) => self.delete(message_id).await.is_ok(),
-                    None => false,
+                let not_posted = match &message_id {
+                    Some(message_id) => self.delete(message_id).await.ok(),
+                    None => None,
                 };
+                let cleaned = not_posted.is_some();
                 if !cleaned {
                     self.warn_uncertain();
                 }
-                let retained = match retry_scheduled(
-                    self.pool,
-                    &self.row.guild_id,
-                    &self.row.id,
-                    self.claim_token,
-                    self.now_iso,
-                    !cleaned,
-                )
-                .await
-                {
+                let retained = match self.retry_or_hold(self.now_iso, not_posted).await {
                     Ok(retained) => retained,
                     Err(error) => {
                         self.audit(
@@ -506,30 +501,24 @@ impl Occurrence<'_> {
 
     async fn record_failure(
         &self,
-        error: &DiscordError,
+        FailedPost { error, not_posted }: FailedPost,
         audit_failed: &mut bool,
     ) -> Result<Step, ErrorClass> {
-        let reason = discord_error_name(error);
-        let uncertain = !error.proves_no_effect() && !error.is_admission_blocked();
+        let reason = discord_error_name(&error);
+        let uncertain = not_posted.is_none();
         if uncertain {
             self.warn_uncertain();
         }
-        if uncertain || post_failure_retryable(failure_status(error)) {
+        if uncertain || post_failure_retryable(failure_status(&error)) {
             let retry_at_ms = self.now.saturating_add(clamp_retry_delay_ms(None));
             let outcome = if uncertain {
                 OccurrenceOutcome::DeliveryUncertain
             } else {
                 OccurrenceOutcome::Retryable { retry_at_ms }
             };
-            let retained = match retry_scheduled(
-                self.pool,
-                &self.row.guild_id,
-                &self.row.id,
-                self.claim_token,
-                &format_iso_ms(retry_at_ms),
-                uncertain,
-            )
-            .await
+            let retained = match self
+                .retry_or_hold(&format_iso_ms(retry_at_ms), not_posted)
+                .await
             {
                 Ok(retained) => retained,
                 Err(error) => {
@@ -589,9 +578,26 @@ impl Occurrence<'_> {
         Ok(Step::Next)
     }
 
-    async fn delete(&self, message_id: &str) -> Result<(), DiscordError> {
+    async fn retry_or_hold(
+        &self,
+        next_run_at_iso: &str,
+        not_posted: Option<NotPosted>,
+    ) -> Result<bool, sqlx::Error> {
+        let (guild, id) = (&self.row.guild_id, &self.row.id);
+        match not_posted {
+            Some(proof) => retry_scheduled(self.pool, guild, id, next_run_at_iso, proof).await,
+            None => hold_scheduled(self.pool, guild, id, self.claim_token, next_run_at_iso).await,
+        }
+    }
+
+    async fn delete(&self, message_id: &str) -> Result<NotPosted, DiscordError> {
         self.rest
-            .delete_message_confirmed(&self.row.channel_id, message_id, ORPHAN_REASON)
+            .delete_unrecorded_scheduled(
+                &self.row.channel_id,
+                message_id,
+                ORPHAN_REASON,
+                self.claim_token,
+            )
             .await
     }
 

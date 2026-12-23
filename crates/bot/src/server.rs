@@ -1117,7 +1117,7 @@ mod tests {
                         .unwrap();
                     assert_eq!(response.status(), expected, "request status changed");
                     let body_limit = if uri == METRICS_URI {
-                        crate::metrics_http::MAX_TEST_SCRAPE_BYTES
+                        two_bot_core::metrics::MAX_SCRAPE_BYTES
                     } else {
                         65_536
                     };

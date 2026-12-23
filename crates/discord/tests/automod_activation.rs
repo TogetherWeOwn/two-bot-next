@@ -2,7 +2,7 @@
 //!
 //! Each test drives `AutomodActivation` against the scripted mock REST double
 //! and asserts on the recorded wire requests. The in-memory ledger mirrors the
-//! `AutomodStore` SQL guards; the store itself is covered by the ignored DB
+//! `AutomodStore` SQL guards; the store itself is covered by the DB
 //! tests on agent-testdb/CI containers. No production or staging target.
 
 #[allow(dead_code)]

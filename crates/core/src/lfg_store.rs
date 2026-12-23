@@ -763,7 +763,6 @@ mod tests {
     /// atomically`: overflow refused, same-role re-signup joins, switching
     /// roles moves, and the signup list reflects the move.
     #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
     async fn slots_reject_overflow_and_moves_are_atomic() {
         let pool = test_pool().await;
         let id = "lfg-store-overflow";
@@ -844,7 +843,6 @@ mod tests {
     /// the post, the second close reports false, and unknown roles/posts
     /// answer missing.
     #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
     async fn close_locks_signups_and_second_close_is_false() {
         let pool = test_pool().await;
         let id = "lfg-store-close";
@@ -918,7 +916,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "needs agent-testdb"]
     async fn simultaneous_signups_cannot_overfill() {
         let pool = test_pool().await;
         let id = "lfg-store-concurrent";
@@ -968,7 +965,6 @@ mod tests {
     /// come back in position order, the guild fence holds, and deletes
     /// cascade.
     #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
     async fn post_round_trips_and_fence_holds() {
         let pool = test_pool().await;
         let id = "lfg-store-roundtrip";

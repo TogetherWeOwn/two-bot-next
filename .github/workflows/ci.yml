@@ -19,9 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      typecheck: ${{ steps.detect.outputs.typecheck }}
-      build: ${{ steps.detect.outputs.build }}
-      test: ${{ steps.detect.outputs.test }}
+      rust: ${{ steps.detect.outputs.rust }}
+      image: ${{ steps.detect.outputs.image }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -29,50 +28,24 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
           sparse-checkout: |
-            /.github/scripts/ci-changes.cjs
-            /.github/actions/ci-changes/
+            /.github/actions/ci-inputs/
+            /.github/ci-inputs/
           sparse-checkout-cone-mode: false
 
       - name: Detect affected jobs
         id: detect
-        uses: ./.github/actions/ci-changes
+        uses: ./.github/actions/ci-inputs
 
   lint:
     name: Lint
-    runs-on: &boat-main-or-heavy-pr >-
-      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
-      && github.run_attempt == '1'
-      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
-      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
-      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      && github.ref == 'refs/heads/main' && github.ref_protected
-      || github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && github.event.pull_request.base.ref == 'main')
-      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
-      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
-      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
-      CARGO_PROFILE_TEST_INCREMENTAL: 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
           fetch-depth: 2
-
-      - name: Job-container prerequisites
-        shell: bash
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends python3 cmake >/dev/null
-          rm -rf /var/lib/apt/lists/*
 
       - name: Reject repository-owned PR assets
         shell: bash
@@ -109,6 +82,65 @@ jobs:
           command: check all
           arguments: --workspace --all-features
 
+      - name: Prevent raw secrets under derived Debug
+        run: |
+          python3 scripts/check-secret-debug.py --test
+          python3 scripts/check-secret-debug.py
+
+      - name: Validate voice template fixtures (hermetic, no renderer)
+        run: python3 tests/voice_templates/validate.py
+
+      - name: Script tests (every test file under scripts/, wrangler/scripts/ and tests/)
+        run: python3 scripts/ci/run_script_tests.py
+
+  rust:
+    name: Rust lint and build
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: &boat-main-or-heavy-pr >-
+      ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
+      && github.run_attempt == '1'
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && github.ref_protected
+      || github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.base.ref == 'main')
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    container:
+      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: 'none'
+      CARGO_PROFILE_TEST_DEBUG: 'none'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+      CARGO_PROFILE_TEST_INCREMENTAL: 'false'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Job-container prerequisites
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends python3 cmake >/dev/null
+          rm -rf /var/lib/apt/lists/*
+
+      # A test that starts to read a file on the list fails here, before a later pull request that
+      # changes only that file skips it.
+      - name: Remove files this job does not read
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash .github/actions/ci-inputs/inputs.sh keep-only rust
+
       - name: Install Rust toolchain
         shell: bash
         env:
@@ -119,22 +151,13 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Prevent raw secrets under derived Debug
-        run: |
-          python3 scripts/check-secret-debug.py --test
-          python3 scripts/check-secret-debug.py
-
-
       - name: Docker dependency-layer manifests (offline)
         run: python3 scripts/check-docker-manifests.py
-
-      - name: Validate voice template fixtures (hermetic, no renderer)
-        run: python3 tests/voice_templates/validate.py
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: lint
+          shared-key: rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Verify Docker dependency layer (locked fetch)
@@ -143,6 +166,19 @@ jobs:
       - name: Generate command reference
         run: |
           python3 scripts/generate_command_reference.py
+
+      # Each half mostly waits for one large crate at a time, so together they use idle cores.
+      # Cargo locks its target folder, so the build has its own. The Test job builds every
+      # package at once, which can hide a dependency feature that two-bot forgot to declare,
+      # so this also checks two-bot's test code alone.
+      - name: Start the build beside the lints
+        shell: bash
+        run: |
+          SIDE_BY_SIDE_DIR="$RUNNER_TEMP/side-by-side" python3 scripts/ci/side_by_side.py start bash -ec '
+            export CARGO_TARGET_DIR=target/build
+            cargo build --workspace --locked --all-features
+            cargo check --profile test -p two-bot --lib --bins --features two-bot-core/db --locked
+          '
 
       - name: Check lints
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -155,59 +191,14 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps --locked
 
-  build:
-    name: Build and Typecheck
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
-    runs-on: *boat-main-or-heavy-pr
-    timeout-minutes: 30
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
-      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - name: Job-container prerequisites
+      - name: Build, and packages built alone
         shell: bash
-        run: |
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends python3 cmake >/dev/null
-          rm -rf /var/lib/apt/lists/*
-
-      - name: Install Rust toolchain
-        shell: bash
-        env:
-          RUST_TOOLCHAIN: "1.100.0"
-        run: bash .github/scripts/install-rust-toolchain.sh
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: build
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Generate command reference
-        run: python3 scripts/generate_command_reference.py
-
-      - name: Typecheck
-        id: typecheck
-        if: ${{ !cancelled() && needs.changes.outputs.typecheck != 'false' }}
-        run: cargo check --workspace --locked --all-targets --all-features
-
-      - name: Build
-        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
-        run: cargo build --workspace --locked --all-features
+        run: SIDE_BY_SIDE_DIR="$RUNNER_TEMP/side-by-side" python3 scripts/ci/side_by_side.py finish
 
   test:
     name: Test
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 45
     container:
@@ -216,8 +207,8 @@ jobs:
       CARGO_TERM_COLOR: always
       TWO_CUSTOM_COMMAND_TEST_CI: "1"
       TWO_AUTOMATION_TRANSFER_TEST_CI: "1"
-      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
-      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_DEV_DEBUG: 'none'
+      CARGO_PROFILE_TEST_DEBUG: 'none'
       CARGO_PROFILE_DEV_INCREMENTAL: 'false'
       CARGO_PROFILE_TEST_INCREMENTAL: 'false'
       TWO_LFG_TESTDB_CI: '1'
@@ -231,16 +222,20 @@ jobs:
           POSTGRES_DB: agent_test
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_INITDB_ARGS: >-
+            -c max_connections=400
             -c logging_collector=on -c log_destination=jsonlog
             -c log_rotation_age=0 -c log_rotation_size=0
         options: >-
-          --tmpfs /var/lib/postgresql:rw,size=1073741824
-          --memory 2147483648
-          --memory-swap 2147483648
+          --tmpfs /var/lib/postgresql:rw,size=3221225472
+          --memory 5368709120
+          --memory-swap 5368709120
           --health-cmd "test $(stat -f -c %T $PGDATA) = tmpfs && pg_isready -U agent_test -d agent_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -308,6 +303,11 @@ jobs:
             fi
           done
 
+      - name: Remove files this job does not read
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash .github/actions/ci-inputs/inputs.sh keep-only rust
+
       - name: Install Rust toolchain
         id: toolchain
         shell: bash
@@ -319,8 +319,6 @@ jobs:
 
       - name: Retry Rust toolchain install on transient network failure
         if: steps.toolchain.outcome == 'failure'
-        # Container steps default to sh, where pipefail aborts before any retry.
-        shell: bash
         env:
           RUSTUP_PERMIT_COPY_RENAME: 1
         run: |
@@ -345,6 +343,8 @@ jobs:
         run: |
           psql 'postgres://agent_test@agent-testdb:5432/agent_test' -X -w -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_wal_size = '128MB'"
           psql 'postgres://agent_test@agent-testdb:5432/agent_test' -X -w -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET min_wal_size = '32MB'"
+          # Compiling each catalog query took longer than running it.
+          psql 'postgres://agent_test@agent-testdb:5432/agent_test' -X -w -v ON_ERROR_STOP=1 -c 'ALTER SYSTEM SET jit = off'
           psql 'postgres://agent_test@agent-testdb:5432/agent_test' -X -w -v ON_ERROR_STOP=1 -c 'SELECT pg_reload_conf()'
           createdb -h agent-testdb -U agent_test two_bot_test_ci
           createdb -h agent-testdb -U agent_test two_next_backup_ci
@@ -402,26 +402,27 @@ jobs:
       - name: Install the music Worker's runtime dependencies
         run: npm ci --prefix wrangler --omit=dev --ignore-scripts --no-audit --no-fund
 
-      - name: cargo test (unit and binary, including RSVP store)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: |
-          cargo test --workspace --lib --bins --features two-bot-core/db --locked -- --skip ticket_runtime::cursor_budget --skip settings_jobs::tests::ops_overrides_acceptance_tests::
-
-      - name: cargo test (isolated ops override acceptance)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: |
-          cargo test -p two-bot --bin two-bot --features two-bot-core/db --locked settings_jobs::tests::ops_overrides_acceptance_tests:: -- --test-threads=1
-
-      - name: cargo test (isolated voice-name filter acceptance)
-        run: cargo test -p two-bot --lib --features two-bot-core/db --locked voice_rooms::tests::name_filter_acceptance -- --test-threads=1
-
-      - name: cargo test (isolated ticket skip/budget acceptance)
-        run: cargo test -p two-bot --bin two-bot --features two-bot-core/db --locked ticket_runtime::cursor_budget -- --test-threads=1
-
       - name: prepare gateway lifecycle acceptance
         run: python3 tests/gateway_lifecycle/prepare.py --prepare
+
+      - name: Put test files that can share a process into one program per crate
+        run: python3 scripts/ci/share_test_programs.py
+
+      # This test mostly waits, so it runs while the others compile.
+      - name: Start the test that needs the database server to itself
+        shell: bash
+        env:
+          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $GITHUB_WORKSPACE/scripts/ci/side_by_side.py start"
+          export SIDE_BY_SIDE_DIR="$RUNNER_TEMP/side-by-side"
+          cargo test -p two-bot-testsupport --test '*' --locked \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/test-programs.jsonl"
+
+      - name: Build every test
+        run: |
+          cargo test --workspace --lib --bins --test '*' --features two-bot-core/db --locked --no-run \
+            --message-format=json-render-diagnostics >> "$RUNNER_TEMP/test-programs.jsonl"
 
       - name: Prepare synthetic RSVP reply capture
         id: rsvp_reply_capture
@@ -434,21 +435,43 @@ jobs:
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
           printf 'RSVP_REPLY_CAPTURE_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
 
-      - name: cargo test (integration, including website acceptance and backup round trip)
+      - name: Run every test, several programs at a time
+        shell: bash
         env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-          TWO_RSVP_RUNTIME_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-          TWO_BOT_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_next_backup_ci
-          PAPERCLIP_RUN_SCRATCH_DIR: ${{ runner.temp }}/two-bot-backup-tests
-        run: >-
-          cargo test --workspace --test '*' --features two-bot-core/db --locked --
-          --skip cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump
-          --skip seeded_aggregates_render_exactly_guild_scoped_and_read_only
-          --skip uses_one_above_i32_max_saturates_and_write_proceeds
-          --skip uses_u64_max_saturates_at_i32_max
-          --skip saturated_write_warns_with_identifiers_and_no_raw_counter
-          --skip normal_uses_round_trip_byte_identical
-          --skip exact_i32_max_writes_without_saturation_warn
+          DATABASE: postgres://agent_test:@agent-testdb:5432
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $GITHUB_WORKSPACE/scripts/ci/side_by_side.py start"
+          export SIDE_BY_SIDE_DIR="$RUNNER_TEMP/side-by-side"
+          tests() { cargo test --workspace --features two-bot-core/db --locked "$@"; }
+
+          tests --lib voice_rooms::tests::name_filter_acceptance -- --test-threads=1
+          tests --bin two-bot ticket_runtime::cursor_budget -- --test-threads=1
+
+          # A test may skip itself and still pass when its variable is missing.
+          export TWO_TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
+          export TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
+          export MEMBER_TESTDB=agent-testdb
+          export TWO_BOT_TEST_BACKUP_BIN="$GITHUB_WORKSPACE/target/debug/two-bot"
+          # This test waits for real lease renewals, so it starts first. The bot's other tests
+          # mostly wait too, so more of them run at once than there are cores.
+          renewals=self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals
+          tests --bin two-bot "$renewals"
+          RUST_TEST_THREADS=16 tests --lib --bins -- --skip "$renewals" \
+            --skip ticket_runtime::cursor_budget --skip settings_jobs::tests::ops_overrides_acceptance_tests::
+          tests --bin two-bot settings_jobs::tests::ops_overrides_acceptance_tests:: -- --test-threads=1
+
+          export TWO_RSVP_RUNTIME_TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
+          export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_ci"
+          export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-backup-tests"
+          publication=cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump
+          tests --exclude two-bot-testsupport --test '*' -- --skip "$publication"
+
+          # This test drops tables that the backup round trip also uses.
+          export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_publication_ci"
+          export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-publication-tests"
+          tests --exclude two-bot-testsupport --test '*' "$publication"
+
+          python3 scripts/ci/side_by_side.py finish
 
       - name: Verify synthetic RSVP reply capture
         if: steps.rsvp_reply_capture.outputs.directory != ''
@@ -475,11 +498,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: cargo test (isolated invite saturation acceptance)
-        env:
-          TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
-        run: cargo test -p two-bot-store --test invite_uses_saturation_acceptance --features two-bot-core/db --locked -- --test-threads=1
-
       - name: property tests stay under 30 seconds
         run: |
           start=$SECONDS
@@ -489,7 +507,14 @@ jobs:
           test "$elapsed" -lt 30
 
       - name: cargo test (docs)
-        run: cargo test --workspace --doc --features two-bot-core/db --locked
+        run: |
+          cargo test --workspace --doc --features two-bot-core/db --locked
+          cargo test --workspace --doc --features two-bot-core/db --locked -- --list --ignored > "$RUNNER_TEMP/ignored-doc-tests.txt"
+
+      - name: No test was left out
+        run: |
+          python3 scripts/ci/check_skipped_tests.py "$RUNNER_TEMP/test-programs.jsonl" \
+            "$RUNNER_TEMP/side-by-side/runs.jsonl" "$RUNNER_TEMP/ignored-doc-tests.txt"
 
       - name: Measure metrics RSS (local fixtures only)
         run: cargo run -p two-bot-core --example metrics_rss --locked
@@ -554,11 +579,11 @@ jobs:
       - run: npm test
       - name: check env bindings are explicit
         run: python3 scripts/check-env-bindings.py wrangler.toml
-      - name: Script tests (every test file under scripts/, wrangler/scripts/ and tests/)
-        run: python3 ../scripts/ci/run_script_tests.py
 
   container:
     name: container smoke
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.image != 'false' }}
     runs-on: *boat-main-or-heavy-pr
     timeout-minutes: 30
     env:
@@ -569,6 +594,10 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      - name: Remove files this job does not read
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: bash .github/actions/ci-inputs/inputs.sh keep-only image
       - name: Offline JSON-log smoke parser regressions
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-logging-container.py --self-test
       - name: Set up BuildKit
@@ -688,7 +717,7 @@ jobs:
       [
         changes,
         lint,
-        build,
+        rust,
         test,
         worker,
         container,
@@ -702,9 +731,9 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$RESULTS" | jq -e '.changes.outputs as $gates
-            | {build: ["build", "typecheck"]} as $renamed
+          echo "$RESULTS" | jq -e '.changes.outputs as $affected
+            | {rust: "rust", test: "rust", container: "image"} as $gate
             | all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"
-                  and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
+                  and $affected[$gate[.key] // ""] == "false"))' > /dev/null

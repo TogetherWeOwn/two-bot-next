@@ -41,7 +41,6 @@ pub mod channel_moderation_store;
 pub mod classify;
 pub mod clock_guard;
 pub mod command_permissions;
-pub mod command_restoration;
 pub mod commands;
 pub mod community;
 pub mod community_snapshots;
@@ -145,6 +144,7 @@ pub mod realtime_signing;
 pub mod realtime_wire;
 pub mod reference;
 pub mod rejection_telemetry;
+pub mod retention_alert;
 pub mod router;
 pub mod rsvp;
 #[cfg(feature = "db")]
@@ -161,7 +161,6 @@ pub mod event_instance_store;
 pub mod self_roles;
 pub mod send_admission;
 pub mod settings;
-pub mod staging_reads;
 pub mod sticky;
 pub mod stream_funnel;
 pub mod stream_live;
@@ -405,9 +404,9 @@ pub use onboarding::{
     OnboardingMode, PickerKind, PromptDecision, PromptSkip, SessionPick, SessionPickerOutcome,
     SessionPlan, WelcomeEffect, ANCHOR_CHANNEL_ID, EVENT_CHANNEL_ROUTED, EVENT_GAME_ROLES_SELECTED,
     EVENT_ONBOARDING_PROMPTED, GAME_HUB_CHANNEL_ID, GAME_PICKS, GAME_SELECT_ID, INTRO_CHANNEL_ID,
-    NEAR_EVENT_SECS, PICKER_CLEARED_REPLY, PICKER_DRY_RUN_REPLY, PICKER_ROLE_FAILURE_REPLY,
-    PLATFORM_PICKS, SESSION_SELECT_ID, SOURCE_PICKER, SOURCE_SESSION_PICKER,
-    STAGING_LOBBY_VOICE_CHANNEL_ID, STAGING_LOOKING_TO_PLAY_CHANNEL_ID, SUNDAY_SQUAD, TWO_GUILD_ID,
+    PICKER_CLEARED_REPLY, PICKER_DRY_RUN_REPLY, PICKER_ROLE_FAILURE_REPLY, PLATFORM_PICKS,
+    SESSION_SELECT_ID, SOURCE_PICKER, SOURCE_SESSION_PICKER, STAGING_LOBBY_VOICE_CHANNEL_ID,
+    STAGING_LOOKING_TO_PLAY_CHANNEL_ID, SUNDAY_SQUAD, TWO_GUILD_ID,
 };
 #[cfg(feature = "db")]
 pub use onboarding_store::{
@@ -476,8 +475,8 @@ pub use scheduled_events::{
 pub use scheduled_store::{
     audit_scheduled, begin_scheduled_delivery, claim_due, complete_run, delete_scheduled,
     get_scheduled, list_scheduled, put_scheduled,
-    resolve_scheduled_id as resolve_scheduled_id_store, retry_scheduled, ScheduledAuditInput,
-    ScheduledMessageRow, ScheduledStoreError, ScheduledWrite,
+    resolve_scheduled_id as resolve_scheduled_id_store, ScheduledAuditInput, ScheduledMessageRow,
+    ScheduledStoreError, ScheduledWrite,
 };
 pub use self_roles::{
     emoji_identity, event_order_for_event_id, event_order_from_snowflake,
