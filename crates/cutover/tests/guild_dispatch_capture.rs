@@ -514,6 +514,117 @@ async fn a_repeated_typing_second_adds_nothing() {
     .await;
 }
 
+/// What reaches the bot after one member typed. A copy has the same typing second and a new sequence.
+enum Late {
+    Copy,
+    /// A copy whose commit fails.
+    FailedCopy,
+    OtherMemberTypes,
+    Message,
+}
+
+/// The total after each copy, on a new bot. The bot's clock is `at` ms after the typing it counted, and
+/// nothing else is committed.
+async fn totals_after(pool: &PgPool, user: &str, late: &[(i64, Late)]) -> Vec<i64> {
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+    let (start, second) = (now_ms(), yesterday_noon());
+    let mut cursor = session(&format!("sentinel-{user}"), 0, start);
+    type_batches(&store, &mut cursor, user, &[&[second]]).await;
+    let mut totals = Vec::new();
+    for (at, event) in late {
+        cursor.updated_at_ms = start + at;
+        match event {
+            Late::Copy => {
+                type_batches(&store, &mut cursor, user, &[&[second]]).await;
+                totals.push(typed(pool, user, CHANNEL).await[0]);
+            }
+            Late::FailedCopy => {
+                let foreign = FunnelBatch {
+                    bots: vec![(GUILD_NUMBER + 1, 9)],
+                    ..Default::default()
+                };
+                let capture = GatewayCapture {
+                    activity: vec![typing(&mut cursor, user, CHANNEL, second)],
+                    ..Default::default()
+                };
+                store
+                    .commit_dispatch_with_capture(&cursor, foreign, None, Some(capture))
+                    .await
+                    .unwrap_err();
+            }
+            Late::OtherMemberTypes => {
+                type_batches(&store, &mut cursor, MEMBER, &[&[second + at / 1_000]]).await;
+            }
+            Late::Message => {
+                cursor.sequence += 1;
+                store
+                    .commit_dispatch(&cursor, FunnelBatch::default())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    totals
+}
+
+#[tokio::test]
+async fn a_late_typing_copy_and_its_retry_add_nothing() {
+    use Late::{Copy, FailedCopy, Message, OtherMemberTypes};
+    with_fixture(|pool| async move {
+        let cases = [
+            ("300000 ms, quiet", vec![(300_000, Copy), (300_000, Copy)]),
+            ("300001 ms, quiet", vec![(300_001, Copy), (300_001, Copy)]),
+            ("a day, quiet", vec![(DAY_MS, Copy), (DAY_MS, Copy)]),
+            (
+                "300001 ms, after a message",
+                vec![(300_001, Message), (300_001, Copy), (300_001, Copy)],
+            ),
+            (
+                "300001 ms, after a failed commit",
+                vec![(300_001, FailedCopy), (300_001, Copy), (300_001, Copy)],
+            ),
+            (
+                "300000 ms, after other typing",
+                vec![
+                    (300_000, OtherMemberTypes),
+                    (300_000, Copy),
+                    (300_000, Copy),
+                ],
+            ),
+            (
+                "300001 ms, after other typing, with a copy in between",
+                vec![
+                    (200_000, Copy),
+                    (300_001, OtherMemberTypes),
+                    (300_001, Copy),
+                ],
+            ),
+        ];
+        let (mut totals, mut once) = (Vec::new(), Vec::new());
+        for (user, (case, late)) in (GUILD_NUMBER..).zip(cases) {
+            totals.push((case, totals_after(&pool, &user.to_string(), &late).await));
+            once.push((case, vec![1, 1]));
+        }
+        assert_eq!(totals, once);
+    })
+    .await;
+}
+
+/// The bot does not keep typing seconds for good. It drops them at the first commit after five minutes.
+#[tokio::test]
+async fn typing_is_forgotten_when_something_is_stored_after_five_minutes() {
+    with_fixture(|pool| async move {
+        let late = [
+            (300_001, Late::OtherMemberTypes),
+            (300_001, Late::Copy),
+            (300_001, Late::Copy),
+        ];
+        let totals = totals_after(&pool, "200000000000000004", &late).await;
+        assert_eq!(totals, [2, 2]);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn typing_counts_apart_for_each_day_member_and_channel() {
     with_fixture(|pool| async move {
@@ -675,6 +786,10 @@ async fn a_repeat_does_not_bring_erased_typing_back() {
             .unwrap();
         fulfill_user_deletion(&pool, &ack.request_id).await.unwrap();
         type_batches(&store, &mut cursor, MEMBER, &[&[noon + 10], &[noon]]).await;
+        assert!(typed(&pool, MEMBER, CHANNEL).await.is_empty());
+        cursor.updated_at_ms += 300_001;
+        let both: &[i64] = &[noon, noon + 10];
+        type_batches(&store, &mut cursor, MEMBER, &[both, both]).await;
         assert!(typed(&pool, MEMBER, CHANNEL).await.is_empty());
         type_batches(&store, &mut cursor, MEMBER, &[&[noon + 20]]).await;
         assert_eq!(typed(&pool, MEMBER, CHANNEL).await, [1], "typed since");
