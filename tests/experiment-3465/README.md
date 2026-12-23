@@ -46,7 +46,9 @@ A giveaway counts as held only when the runbook's own SQL lists it, its release 
 
 **When the search for a giveaway's message is disturbed.** The kill runs don't cover this. `giveaway_recovery_pins.rs` and `giveaway_global_limit_pins.rs` in `crates/discord/tests` do. After a 503 or a rate limit, the job reports the failure and a later search finds the message. A failed search, or a limit on one channel, costs no giveaway in another channel its countdown edit. A message found during a pause is attached after the resume. When the giveaway is cancelled or drawn during the search, the bot turns the button off.
 
-**A slow reply can cost a click.** The bot makes one Discord call at a time, and a click waits 2.5 seconds for its turn. While a slower reply is on its way, the click gets no answer and is not counted, so the member has to click again. The search adds up to ten such reads for each lost message. Any slow read does the same, on main too, and nothing here fixes it.
+**A slow reply can cost a click.** The bot makes one Discord call at a time, and a click waits 2.5 seconds for its turn. While a slower reply is on its way, the click gets no answer and is not counted, so the member has to click again. Any slow read does the same, on main too, and nothing here fixes it.
+
+**A click while the countdown job works.** The job lets a waiting click go first after each edit, before each page of a search and before it turns off the button of an ended giveaway. Tests in `giveaway_recovery_pins.rs` click once while Discord takes 1.5 seconds for each reply. The click is answered in time and counted once. Every giveaway still gets its edit, also after an edit that Discord refused, and the search goes on, at the latest in the next round.
 
 **When the restart comes ten minutes late.** Discord no longer recognizes the nonce of a winners post by then. With `CRASH_LATE=1`, 24 of the 68 winners runs were held for staff and the other 44 were done once. Nothing was lost or repeated.
 

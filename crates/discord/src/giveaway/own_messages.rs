@@ -55,6 +55,7 @@ impl ActionExecutor {
         let mut path = newest_page.clone();
         let mut messages = Vec::new();
         for _ in 0..PAGES {
+            self.let_waiting_calls_go_first().await;
             let Some(Value::Array(page)) = self.get_json_strict(&path).await? else {
                 return Err(unreadable());
             };

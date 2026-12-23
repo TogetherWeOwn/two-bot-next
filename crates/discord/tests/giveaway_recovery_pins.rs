@@ -24,7 +24,7 @@ use std::sync::{
 
 use common::{MockRest, ResponseGate, RestRequest, ScriptedResponse};
 use serde_json::{json, Value};
-use sqlx::{Pool, Postgres, Row};
+use sqlx::{postgres::PgPoolOptions, Pool, Postgres, Row};
 use twilight_model::application::interaction::Interaction;
 use two_bot_core::{
     commands::PERM_MANAGE_GUILD, giveaway_store, send_admission::PgSendAdmission, ClassifierConfig,
@@ -795,8 +795,11 @@ async fn a_lost_entry_message_is_attached_or_left_to_staff() {
     fixture.close().await;
 }
 
-/// Answers that a test sets: a history by its channel, an edit by its message.
+/// Answers that a test sets: a history by its channel, an edit by its message,
+/// and what a click gets by [`CLICK`].
 type Answers = Arc<Mutex<HashMap<String, ScriptedResponse>>>;
+
+const CLICK: &str = "click";
 
 /// Discord with the answers of the test. It accepts everything else. The first
 /// history waits for `gate`.
@@ -804,7 +807,11 @@ async fn start_answers(answers: &Answers, gate: Option<Arc<ResponseGate>>) -> Mo
     let (answers, gate) = (Arc::clone(answers), Mutex::new(gate));
     MockRest::with_gated_responder(move |request: &RestRequest| {
         if request.path.contains("/interactions/") {
-            return (ScriptedResponse::status(204), None);
+            let answer = answers.lock().unwrap().get(CLICK).cloned();
+            return (
+                answer.unwrap_or_else(|| ScriptedResponse::status(204)),
+                None,
+            );
         }
         if request.path.ends_with("/users/@me") {
             let bot = json!({"id": "99", "bot": true});
@@ -879,6 +886,11 @@ fn production_executor(pool: &Pool<Postgres>, mock: &MockRest) -> ActionExecutor
     let lane = PgSendAdmission::new(pool.clone(), "mock-token").unwrap();
     let (token, origin) = ("mock-token".to_owned(), Some(mock.origin()));
     ActionExecutor::with_admission(token, origin, Arc::new(lane)).unwrap()
+}
+
+fn clicks(pool: &Pool<Postgres>, rest: ActionExecutor) -> InteractionRuntime {
+    let classifier = ClassifierConfig::default();
+    InteractionRuntime::with_router(router(), pool.clone(), rest, 0, classifier)
 }
 
 fn production(pool: &Pool<Postgres>, mock: &MockRest) -> GiveawayRuntime {
@@ -1227,13 +1239,7 @@ async fn a_slow_read_can_cost_a_click(first: u64, by_the_search: bool) {
     }
     answer(&answers, CHANNEL, ScriptedResponse::json(200, json!([])));
     let rest = production_executor(fixture.pool(), &mock);
-    let clicks = InteractionRuntime::with_router(
-        router(),
-        fixture.pool().clone(),
-        rest.clone(),
-        0,
-        ClassifierConfig::default(),
-    );
+    let clicks = clicks(fixture.pool(), rest.clone());
     let job = production(fixture.pool(), &mock);
     let read = tokio::spawn(async move {
         if by_the_search {
@@ -1264,4 +1270,234 @@ async fn a_slow_search_can_cost_a_click() {
 #[tokio::test]
 async fn any_slow_read_can_cost_a_click() {
     a_slow_read_can_cost_a_click(901, false).await;
+}
+
+/// A member clicks while a call of 1.5 seconds has the send lane. The database
+/// answers the click late, just when the lane comes free. The member still gets
+/// the receipt in time, and the entry counts without a second click.
+async fn the_first_click_counts(pool: &Pool<Postgres>, mock: &MockRest, id: u64, giveaway: &str) {
+    let connection = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .expect("connection of the click");
+    let clicks = clicks(pool, production_executor(&connection, mock));
+    let before = mock.requests().len();
+    let clicked = tokio::time::Instant::now();
+    let late = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1_400)).await;
+        let _busy = connection.acquire().await.expect("busy connection");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    };
+    let click = button(id, ALICE, &format!("gw:{giveaway}"));
+    let (handled, ()) = tokio::join!(clicks.handle(&click), late);
+    assert!(handled.unwrap());
+    assert_eq!(entries(pool, giveaway).await, 1, "the first click");
+    let requests = mock.requests();
+    let mut receipts = requests[before..]
+        .iter()
+        .filter(|request| request.path.ends_with("/callback"));
+    let waited = receipts.next().expect("a receipt").received_at - clicked;
+    assert!(waited.as_millis() < 2_500, "receipt after {waited:?}");
+    assert!(receipts.next().is_none(), "one receipt");
+}
+
+/// Discord takes 1.5 seconds for each countdown edit, and a member of another
+/// giveaway clicks during the first one. The entry counts before the last edit
+/// is sent. The round tries every edit once and looks for the lost message.
+async fn the_first_click_counts_during_slow_edits(
+    first: u64,
+    statuses: &[u16],
+    receipt: std::time::Duration,
+) {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let lost_channel = "1550102030405060806";
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let open = create_giveaway(fixture.pool(), &mock, first, "Open", 300, 1).await;
+    let lost = create_giveaway(fixture.pool(), &mock, first + 1, "Lost", 90, 1).await;
+    place(fixture.pool(), &lost, lost_channel, "pending", 90 * MINUTE).await;
+    let history = history_with(lost_channel, "700", &lost);
+    answer(&answers, lost_channel, history);
+    let mut due = Vec::new();
+    for (id, status) in (first + 2..).zip(statuses) {
+        let message = id.to_string();
+        let giveaway = create_giveaway(fixture.pool(), &mock, id, &message, 90, 1).await;
+        let minutes = 30 + due.len() as i64;
+        place(
+            fixture.pool(),
+            &giveaway,
+            CHANNEL,
+            &message,
+            minutes * MINUTE,
+        )
+        .await;
+        let reply = ScriptedResponse::json(*status, json!({"id": message}));
+        let slow = std::time::Duration::from_millis(1_500);
+        answer(&answers, &message, reply.delayed(slow));
+        due.push(message);
+    }
+    answer(
+        &answers,
+        CLICK,
+        ScriptedResponse::status(204).delayed(receipt),
+    );
+    let job = production(fixture.pool(), &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    while edits_of(&mock, &due[0]) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    the_first_click_counts(fixture.pool(), &mock, first + 50, &open).await;
+    let unsent = due.iter().any(|message| edits_of(&mock, message) == 0);
+    assert!(unsent, "the click waited for the round");
+
+    let failed = round.await.unwrap();
+    assert!(
+        matches!(failed, Err(GiveawayJobError::Rest(_))),
+        "the job reports the refused edits: {failed:?}"
+    );
+    for message in &due {
+        assert_eq!(edits_of(&mock, message), 1, "edits of {message}");
+    }
+    let row = giveaway_row(fixture.pool(), &lost).await;
+    assert_eq!(row.message_id, "700", "the search goes on");
+    assert_eq!(entries(fixture.pool(), &open).await, 1);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn the_first_click_counts_while_discord_refuses_every_edit() {
+    the_first_click_counts_during_slow_edits(911, &[404; 4], std::time::Duration::ZERO).await;
+}
+
+/// The receipt is still on its way when the round goes on, so it holds the send
+/// lane. The healthy giveaways must not lose their edit to it.
+#[tokio::test]
+async fn a_click_costs_no_healthy_giveaway_its_edit() {
+    let receipt = std::time::Duration::from_millis(300);
+    the_first_click_counts_during_slow_edits(971, &[404, 200, 200, 404], receipt).await;
+}
+
+/// Two pages of 1.5 seconds each would keep a click out for longer than it
+/// waits.
+#[tokio::test]
+async fn the_first_click_counts_between_two_pages_of_a_slow_search() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let open = create_giveaway(fixture.pool(), &mock, 961, "Open", 90, 1).await;
+    let lost = create_giveaway(fixture.pool(), &mock, 962, "Lost", 90, 1).await;
+    place(fixture.pool(), &lost, CHANNEL, "pending", 70 * MINUTE).await;
+    let slow = std::time::Duration::from_millis(1_500);
+    let page: Vec<Value> = (0..100)
+        .map(|n| {
+            json!({"id": common::fresh_message_id(n), "channel_id": CHANNEL,
+                   "author": {"id": "55"}, "components": []})
+        })
+        .collect();
+    let page = ScriptedResponse::json(200, json!(page));
+    answer(&answers, CHANNEL, page.delayed(slow));
+    let job = production(fixture.pool(), &mock);
+    let search = tokio::spawn(async move { job.refresh(GUILD).await });
+    let history = |request: &RestRequest| request.path.contains("/messages?");
+    while !mock.requests().iter().any(history) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let last_page = history_with(CHANNEL, "700", &lost);
+    answer(&answers, CHANNEL, last_page.delayed(slow));
+    the_first_click_counts(fixture.pool(), &mock, 963, &open).await;
+    // The click also edits its giveaway's message. When that edit has the send
+    // lane, the search goes on in the next round.
+    let _ = search.await.unwrap();
+    let job = production(fixture.pool(), &mock);
+    assert!(job.refresh(GUILD).await.is_ok());
+    let row = giveaway_row(fixture.pool(), &lost).await;
+    assert_eq!(row.message_id, "700", "the search goes on");
+    fixture.close().await;
+}
+
+/// Staff cancel a giveaway while the bot looks for its message, so the search
+/// ends with an edit that turns the button off. A waiting click goes first.
+#[tokio::test]
+async fn the_first_click_counts_before_a_slow_closing_edit() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let open = create_giveaway(fixture.pool(), &mock, 941, "Open", 300, 1).await;
+    let lost = create_giveaway(fixture.pool(), &mock, 942, "Lost", 90, 1).await;
+    place(fixture.pool(), &lost, CHANNEL, "pending", 80 * MINUTE).await;
+    let slow = std::time::Duration::from_millis(1_500);
+    let history = history_with(CHANNEL, "700", &lost);
+    answer(&answers, CHANNEL, history.delayed(slow));
+    let reply = ScriptedResponse::json(200, json!({"id": "700"}));
+    answer(&answers, "700", reply.delayed(slow));
+    let job = production(fixture.pool(), &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    let history = |request: &RestRequest| request.path.contains("/messages?");
+    while !mock.requests().iter().any(history) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    staff(fixture.pool(), &mock, 943, "cancel", &lost).await;
+    the_first_click_counts(fixture.pool(), &mock, 944, &open).await;
+    // As above, the click's own edit can move this one to the next round.
+    let _ = round.await.unwrap();
+    let job = production(fixture.pool(), &mock);
+    assert!(job.refresh(GUILD).await.is_ok());
+    assert_eq!(edits_of(&mock, "700"), 1, "the button is turned off once");
+    fixture.close().await;
+}
+
+/// Staff can stop a giveaway between two edits of a round. The round must not
+/// show it as open again.
+#[tokio::test]
+async fn a_round_shows_no_stopped_giveaway_as_open_again() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let slow = create_giveaway(fixture.pool(), &mock, 951, "Slow", 90, 1).await;
+    let cancelled = create_giveaway(fixture.pool(), &mock, 952, "Cancelled", 90, 1).await;
+    let paused = create_giveaway(fixture.pool(), &mock, 953, "Paused", 90, 1).await;
+    place(fixture.pool(), &slow, CHANNEL, "951", 30 * MINUTE).await;
+    place(fixture.pool(), &cancelled, CHANNEL, "952", 40 * MINUTE).await;
+    place(fixture.pool(), &paused, CHANNEL, "953", 50 * MINUTE).await;
+    let reply = ScriptedResponse::json(200, json!({"id": "951"}));
+    answer(
+        &answers,
+        "951",
+        reply.delayed(std::time::Duration::from_secs(1)),
+    );
+    let job = production(fixture.pool(), &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    while edits_of(&mock, "951") == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::join!(
+        staff(fixture.pool(), &mock, 954, "cancel", &cancelled),
+        staff(fixture.pool(), &mock, 955, "pause", &paused),
+    );
+    assert!(!round.is_finished(), "staff waited for the whole round");
+    let by_staff = ["952", "953"].map(|message| edits_of(&mock, message));
+    assert!(round.await.unwrap().is_ok());
+    assert_eq!(
+        ["952", "953"].map(|message| edits_of(&mock, message)),
+        by_staff,
+        "the round edits no stopped giveaway"
+    );
+    for (id, status) in [(&cancelled, "cancelled"), (&paused, "paused")] {
+        assert_eq!(status_and_message(fixture.pool(), id).await.0, status);
+    }
+    fixture.close().await;
 }

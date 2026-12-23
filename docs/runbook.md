@@ -3801,6 +3801,11 @@ the search, the bot attaches the message after the resume. If the giveaway is
 cancelled or drawn during the search, the bot turns the message's button off and
 leaves the recorded row as it is.
 
+The bot remembers a found message only while it runs. If it restarts after the
+cancel or the draw and before that last edit, the message keeps its button and
+nothing looks for it again. The button refuses everyone. Delete the message by
+hand. The recorded row needs no change and holds no active slot.
+
 If the button of an open giveaway still refuses entries and the log has no such
 line, the bot did not find the message. It misses one in a channel where it lacks
 View Channel or Read Message History, or under more than 1,000 newer messages.

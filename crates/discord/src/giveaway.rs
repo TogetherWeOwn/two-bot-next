@@ -623,13 +623,13 @@ impl GiveawayRuntime {
     /// Countdown text itself is rendered by Discord. At most one edit per
     /// durable 1h/10m/1m/30s bucket, never one edit per supervisor tick. The
     /// search for a lost entry message comes last, so its failure costs no
-    /// countdown edit, and it does not hold the effects lock. Every failure is
-    /// logged, and the first one is returned after the other work is done.
+    /// countdown edit, and it does not hold the effects lock. Each failed edit
+    /// and each search without an answer is logged, and the first of them is
+    /// returned at the end. A database error is returned at once and not logged
+    /// here. A search that Discord refuses is settled without a log line.
     pub async fn refresh(&self, guild: &str) -> Result<(), GiveawayJobError> {
-        let effects = EFFECTS.lock().await;
         let rows = store::list_active(&self.pool, guild).await?;
         let edited = self.refresh_countdowns(&rows).await?;
-        drop(effects);
         let mut searches = SEARCHES.lock().await;
         let searched = self.find_lost_card(&rows, &mut searches).await;
         let settled = self.settle_found_cards(guild, &mut searches).await?;
@@ -662,7 +662,13 @@ impl GiveawayRuntime {
         Ok(sent)
     }
 
+    /// Commands, entries and draws can run between two edits, so the row is read
+    /// again under the lock.
     async fn refresh_countdown(&self, row: &GiveawayRow) -> Sent {
+        let effects = EFFECTS.lock().await;
+        let Some(row) = store::get_giveaway(&self.pool, &row.guild_id, &row.id).await? else {
+            return Ok(Ok(()));
+        };
         let remaining = (row.ends_at - OffsetDateTime::now_utc()).whole_seconds();
         if row.status != "open" || row.message_id == "pending" || remaining <= 0 {
             return Ok(Ok(()));
@@ -673,13 +679,13 @@ impl GiveawayRuntime {
         let Some(threshold) = threshold else {
             return Ok(Ok(()));
         };
-        if !store::claim_refresh(&self.pool, row, threshold).await? {
+        if !store::claim_refresh(&self.pool, &row, threshold).await? {
             return Ok(Ok(()));
         }
-        let edit = self.edit_card(row).await?;
+        let edit = self.edit_card(&row).await?;
         if let Err(error) = &edit {
             log_failure(
-                row,
+                &row,
                 error,
                 "giveaway countdown edit failed; details withheld",
             );
@@ -689,9 +695,11 @@ impl GiveawayRuntime {
                 || error.is_admission_blocked()
                 || error.is_admission_storage()
             {
-                store::release_refresh(&self.pool, row, threshold).await?;
+                store::release_refresh(&self.pool, &row, threshold).await?;
             }
         }
+        drop(effects);
+        self.executor.let_waiting_calls_go_first().await;
         Ok(edit)
     }
 
@@ -764,6 +772,7 @@ impl GiveawayRuntime {
             if !matches!(&*row.status, "cancelled" | "drawn") {
                 continue;
             }
+            self.executor.let_waiting_calls_go_first().await;
             // The saved row stays as it is. Only its message still looks open.
             row.message_id = message.clone();
             let edit = self.edit_card(&row).await?;
