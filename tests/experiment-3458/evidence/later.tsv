@@ -1,0 +1,193 @@
+reason	lines	file
+documented check, not connected	398	crates/core/src/voice_reconcile.rs
+documented check, not connected	271	crates/core/src/member_leave_gap.rs
+documented check, not connected	188	crates/core/src/presence.rs
+documented check, not connected	114	crates/cutover/src/rollback_candidate.rs
+music experiment #3463	102	crates/music-core/src/card_message.rs
+music experiment #3463	100	crates/music-core/src/autoplay.rs
+music experiment #3463	91	crates/music-core/src/timers.rs
+music experiment #3463	55	crates/music-core/src/lease.rs
+music experiment #3463	21	crates/music-core/src/listen.rs
+music experiment #3463	21	crates/music-core/src/policy.rs
+only tests call it, needs a review per function	318	crates/cutover/src/self_role_store.rs
+only tests call it, needs a review per function	257	crates/core/src/invites.rs
+only tests call it, needs a review per function	244	crates/core/src/voice_rooms.rs
+only tests call it, needs a review per function	199	crates/discord/src/internal_exec/member_store.rs
+only tests call it, needs a review per function	156	crates/core/src/giveaway_store.rs
+only tests call it, needs a review per function	145	crates/core/src/self_roles.rs
+only tests call it, needs a review per function	129	crates/core/src/leveling.rs
+only tests call it, needs a review per function	126	crates/core/src/voice_alias.rs
+only tests call it, needs a review per function	111	crates/core/src/router.rs
+only tests call it, needs a review per function	104	crates/store/src/journal.rs
+only tests call it, needs a review per function	102	crates/core/src/health.rs
+only tests call it, needs a review per function	99	crates/core/src/action_outcomes.rs
+only tests call it, needs a review per function	99	crates/core/src/membership.rs
+only tests call it, needs a review per function	97	crates/core/src/voice_permission_health.rs
+only tests call it, needs a review per function	96	crates/store/src/backfill_history.rs
+only tests call it, needs a review per function	86	crates/core/src/anchor_event.rs
+only tests call it, needs a review per function	79	crates/core/src/giveaway.rs
+only tests call it, needs a review per function	78	crates/core/src/channel_moderation_store.rs
+only tests call it, needs a review per function	78	crates/core/src/containment.rs
+only tests call it, needs a review per function	78	crates/cutover/src/parse.rs
+only tests call it, needs a review per function	75	crates/cutover/src/voice_rooms.rs
+only tests call it, needs a review per function	72	crates/core/src/twitch_eventsub.rs
+only tests call it, needs a review per function	71	crates/core/src/automod.rs
+only tests call it, needs a review per function	69	crates/store/src/backfill_cursors.rs
+only tests call it, needs a review per function	68	crates/core/src/community_store.rs
+only tests call it, needs a review per function	66	crates/core/src/game_activity_store.rs
+only tests call it, needs a review per function	65	crates/core/src/voice_room_controls.rs
+only tests call it, needs a review per function	64	crates/core/src/raid.rs
+only tests call it, needs a review per function	61	crates/core/src/rejection_telemetry.rs
+only tests call it, needs a review per function	60	crates/cutover/src/settings.rs
+only tests call it, needs a review per function	59	crates/discord/src/pipeline.rs
+only tests call it, needs a review per function	48	crates/cutover/src/privacy.rs
+only tests call it, needs a review per function	47	crates/core/src/presence_store.rs
+only tests call it, needs a review per function	46	crates/core/src/rsvp_store.rs
+only tests call it, needs a review per function	44	crates/core/src/stream_funnel.rs
+only tests call it, needs a review per function	43	crates/core/src/scheduled.rs
+only tests call it, needs a review per function	42	crates/bot/src/voice_rooms/game_activity.rs
+only tests call it, needs a review per function	38	crates/core/src/moderation.rs
+only tests call it, needs a review per function	37	crates/discord/src/internal_exec/member.rs
+only tests call it, needs a review per function	36	crates/core/src/inactivity.rs
+only tests call it, needs a review per function	35	crates/core/src/custom_commands.rs
+only tests call it, needs a review per function	35	crates/core/src/reference.rs
+only tests call it, needs a review per function	35	crates/core/src/voice_create_admission.rs
+only tests call it, needs a review per function	35	crates/cutover/src/rest.rs
+only tests call it, needs a review per function	34	crates/core/src/voice_config_diff.rs
+only tests call it, needs a review per function	32	crates/bot/src/gateway_backoff.rs
+only tests call it, needs a review per function	30	crates/core/src/community_snapshots.rs
+only tests call it, needs a review per function	30	crates/core/src/rsvp.rs
+only tests call it, needs a review per function	29	crates/core/src/audit_mirror.rs
+only tests call it, needs a review per function	29	crates/core/src/automod_runtime.rs
+only tests call it, needs a review per function	29	crates/core/src/onboarding.rs
+only tests call it, needs a review per function	27	crates/core/src/stream_live_store.rs
+only tests call it, needs a review per function	26	crates/core/src/raid_removal.rs
+only tests call it, needs a review per function	25	crates/core/src/audit_service.rs
+only tests call it, needs a review per function	25	crates/core/src/voice_alias_core.rs
+only tests call it, needs a review per function	25	crates/discord/src/ratelimit_guard.rs
+only tests call it, needs a review per function	24	crates/discord/src/lockdown_preview.rs
+only tests call it, needs a review per function	23	crates/core/src/community.rs
+only tests call it, needs a review per function	22	crates/core/src/expected_joins.rs
+only tests call it, needs a review per function	21	crates/core/src/send_admission/postgres.rs
+only tests call it, needs a review per function	21	crates/core/src/sticky.rs
+only tests call it, needs a review per function	21	crates/core/src/voice_placement.rs
+only tests call it, needs a review per function	21	crates/discord/src/internal_member_moderation.rs
+only tests call it, needs a review per function	20	crates/core/src/feature_commands.rs
+only tests call it, needs a review per function	20	crates/core/src/inactivity_store.rs
+only tests call it, needs a review per function	19	crates/core/src/message_safety.rs
+only tests call it, needs a review per function	18	crates/core/src/channel_moderation.rs
+only tests call it, needs a review per function	18	crates/core/src/containment_store.rs
+only tests call it, needs a review per function	18	crates/core/src/twitch_helix.rs
+only tests call it, needs a review per function	17	crates/core/src/feeds_store.rs
+only tests call it, needs a review per function	17	crates/core/src/music_voice.rs
+only tests call it, needs a review per function	17	crates/discord/src/internal_channel_moderation.rs
+only tests call it, needs a review per function	16	crates/bot/src/game_price.rs
+only tests call it, needs a review per function	16	crates/core/src/automod_preview.rs
+only tests call it, needs a review per function	16	crates/core/src/lfg.rs
+only tests call it, needs a review per function	15	crates/core/src/voice_vote_kick_audit.rs
+only tests call it, needs a review per function	14	crates/core/src/custom_command_store.rs
+only tests call it, needs a review per function	14	crates/core/src/funnel.rs
+only tests call it, needs a review per function	14	crates/cutover/src/invite.rs
+only tests call it, needs a review per function	13	crates/core/src/voice_logging.rs
+only tests call it, needs a review per function	13	crates/cutover/src/raid_tools.rs
+only tests call it, needs a review per function	13	crates/music-audio/src/gain.rs
+only tests call it, needs a review per function	12	crates/core/src/backup/guild_config_restore.rs
+only tests call it, needs a review per function	12	crates/core/src/voice_text_channel.rs
+only tests call it, needs a review per function	12	crates/cutover/src/deletion_intake.rs
+only tests call it, needs a review per function	12	crates/discord/src/voice_rooms.rs
+only tests call it, needs a review per function	11	crates/core/src/audit_store.rs
+only tests call it, needs a review per function	11	crates/discord/src/internal_actions.rs
+only tests call it, needs a review per function	11	crates/discord/src/internal_actions/governor.rs
+only tests call it, needs a review per function	10	crates/core/src/clock_guard.rs
+only tests call it, needs a review per function	10	crates/core/src/feeds.rs
+only tests call it, needs a review per function	10	crates/core/src/realtime_wire/recovery.rs
+only tests call it, needs a review per function	10	crates/core/src/scheduled_events.rs
+only tests call it, needs a review per function	10	crates/core/src/voice_template_lint.rs
+only tests call it, needs a review per function	10	crates/cutover/src/music_member.rs
+only tests call it, needs a review per function	10	crates/discord/src/rsvp.rs
+only tests call it, needs a review per function	10	crates/store/src/pool.rs
+only tests call it, needs a review per function	9	crates/core/src/commands.rs
+only tests call it, needs a review per function	9	crates/core/src/error_chain.rs
+only tests call it, needs a review per function	9	crates/core/src/event_reminder_store.rs
+only tests call it, needs a review per function	9	crates/core/src/lfg_list.rs
+only tests call it, needs a review per function	9	crates/core/src/voice_naming.rs
+only tests call it, needs a review per function	9	crates/core/src/voice_private.rs
+only tests call it, needs a review per function	8	crates/core/src/audit.rs
+only tests call it, needs a review per function	8	crates/core/src/classify.rs
+only tests call it, needs a review per function	8	crates/core/src/disable_preflight.rs
+only tests call it, needs a review per function	8	crates/core/src/internal_actions/live_snapshot.rs
+only tests call it, needs a review per function	8	crates/core/src/voice_config.rs
+only tests call it, needs a review per function	8	crates/core/src/voice_custom_id.rs
+only tests call it, needs a review per function	7	crates/core/src/privacy.rs
+only tests call it, needs a review per function	7	crates/core/src/voice_ghost_cleanup.rs
+only tests call it, needs a review per function	6	crates/core/src/voice_name_filter.rs
+only tests call it, needs a review per function	6	crates/core/src/voice_vote_kick.rs
+only tests call it, needs a review per function	6	crates/cutover/src/staging_migrate.rs
+only tests call it, needs a review per function	6	crates/discord/src/realtime_roster/baseline.rs
+only tests call it, needs a review per function	5	crates/discord/src/realtime_member_baseline.rs
+only tests call it, needs a review per function	4	crates/core/src/join_risk_store.rs
+only tests call it, needs a review per function	4	crates/core/src/voice.rs
+only tests call it, needs a review per function	4	crates/discord/src/intents.rs
+only tests call it, needs a review per function	4	crates/discord/src/internal_events.rs
+only tests call it, needs a review per function	3	crates/core/src/eventsub_delivery_config.rs
+only tests call it, needs a review per function	3	crates/core/src/eventsub_receiver_config.rs
+only tests call it, needs a review per function	3	crates/core/src/internal_action_config.rs
+only tests call it, needs a review per function	3	crates/core/src/voice_seeding.rs
+only tests call it, needs a review per function	3	crates/discord/src/flow.rs
+only tests call it, needs a review per function	3	crates/music-audio/src/lib.rs
+only tests call it, needs a review per function	1	crates/discord/src/brand.rs
+only tests call it, needs a review per function	1	crates/discord/src/internal_exec/voice_move.rs
+only tests call it, needs a review per function	1	crates/store/src/migrations.rs
+only tests call it, needs a review per function	0	crates/discord/tests/common/mod.rs
+planned: event attendance (#2614)	190	crates/bot/src/event_attendance.rs
+planned: event attendance (#2614)	140	crates/bot/src/event_attendance/recovery.rs
+planned: event attendance (#2614)	134	crates/bot/src/event_attendance/planning.rs
+planned: event attendance (#2614)	133	crates/cutover/src/event_attendance/finalization.rs
+planned: event attendance (#2614)	125	crates/cutover/src/event_attendance.rs
+planned: event attendance (#2614)	112	crates/cutover/src/event_attendance/writer.rs
+planned: event attendance (#2614)	79	crates/bot/src/event_attendance/read.rs
+planned: event attendance (#2614)	62	crates/core/src/event_instance_store.rs
+planned: event voice channels	267	crates/bot/src/event_voice_channels.rs
+planned: event voice channels	257	crates/bot/src/event_voice_category.rs
+planned: event voice channels	208	crates/cutover/src/event_voice.rs
+planned: live website transport	77	crates/bot/src/live_transport.rs
+planned: live website transport	59	crates/bot/src/live_delivery.rs
+planned: live website transport	32	crates/core/src/realtime_signing.rs
+planned: live website transport	30	crates/bot/src/live_gateway.rs
+planned: voice template assistant	432	crates/core/src/voice_assistant_request.rs
+planned: voice template assistant	266	crates/core/src/voice_assistant_cap.rs
+planned: voice template assistant	213	crates/core/src/assistant_transport.rs
+planned: voice template assistant	123	crates/store/src/assistant_cap.rs
+planned: voice template assistant	94	crates/core/src/voice_assistant_build.rs
+planned: voice template assistant	60	crates/core/src/voice_assistant_validate.rs
+planned: voice template assistant	51	crates/core/src/voice_assistant.rs
+planned: warning history	150	crates/core/src/member_moderation_store/warning_history.rs
+planned: warning history	59	crates/discord/src/warning_history.rs
+test data or test doubles, moving earns nothing	868	crates/core/src/member_moderation.rs
+test data or test doubles, moving earns nothing	717	crates/core/src/e2e_matrix.rs
+test data or test doubles, moving earns nothing	50	crates/core/src/handlers.rs
+used by the staging slash smoke fixture	252	crates/core/src/router/replies.rs
+used by the staging slash smoke fixture	230	crates/discord/src/interactions.rs
+waits for #3423	24	crates/bot/src/music_commands.rs
+waits for #3451	109	crates/discord/src/leveling_runtime.rs
+waits for #3451	83	crates/core/src/website_store.rs
+waits for #3451	47	crates/core/src/internal_action_store.rs
+waits for #3451	29	crates/cutover/src/release_schema_transaction.rs
+waits for #3451	28	crates/core/src/voice_seeding_store.rs
+waits for #3451, #3482	304	crates/core/src/internal_actions.rs
+waits for #3451, #3482	61	crates/core/src/backup/dump_file.rs
+waits for #3451, #3482	1	crates/cutover/src/rollback_delta.rs
+waits for #3451, #3492	273	crates/core/src/leveling_store.rs
+waits for #3479	3	crates/music-core/src/queue.rs
+waits for #3482	132	crates/core/src/evidence.rs
+waits for #3482	57	crates/core/src/metrics.rs
+waits for #3482	27	crates/core/src/settings.rs
+waits for #3482, #3489	124	crates/cutover/src/retention.rs
+waits for #3486	389	crates/discord/src/executor.rs
+waits for #3486	88	crates/core/src/onboarding_store.rs
+waits for #3486, #3500	18	crates/cutover/src/gateway_session.rs
+waits for #3489	53	crates/core/src/tickets.rs
+waits for #3489	10	crates/cutover/src/tickets.rs
+waits for a running experiment	129	crates/bot/src/voice_rooms.rs
+waits for a running experiment	19	crates/discord/src/lfg_interactions.rs
+waits for a running experiment	9	crates/music-worker/src/voice.rs

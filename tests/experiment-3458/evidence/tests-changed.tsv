@@ -1,0 +1,39 @@
+test	before	after
+bot_departures_are_logged_but_excluded_from_human_web_projections	ignored 1, ok 1	-
+command_restoration::tests::bot_token_attempt_fails_closed_first	ok 1	-
+command_restoration::tests::reconciler_carries_revocations_and_never_reintroduces_allows	ok 1	-
+exact_i32_max_writes_without_saturation_warn	ok 1	-
+funnel::tests::every_stored_event_name_reads_back	-	ok 1
+funnel_appends_accumulate_rollback_journal_rows	ignored 1, ok 1	-
+healthy_funnel_reads_and_writes_round_trip	ok 1	-
+in_memory_store_keeps_the_whole_contract	-	ok 1
+insert_first_projection_rungs_and_rollback	ignored 1, ok 1	-
+invite_snapshots_survive_reconstruction_and_delete_is_guild_scoped	ignored 1, ok 1	-
+journal_write_failure_leaves_funnel_append_unaffected_with_diagnostic	ignored 1, ok 1	-
+logged_bot_departures_are_excluded_from_human_web_projections	-	ignored 1, ok 1
+member_page_unknown_member_is_none	ok 1	-
+missing_permission_access_fails_closed_with_a_named_gap	ok 1	-
+mock_gateway_join_records_funnel_and_persisted_attribution	ignored 1, ok 1	-
+normal_uses_round_trip_byte_identical	ok 1	-
+saturated_write_warns_with_identifiers_and_no_raw_counter	ok 1	-
+small_history_projects_exact_membership	ok 1	-
+sqlx_membership_chronology_contract	ignored 1, ok 1	-
+sqlx_membership_chronology_contract_non_utc_session	ignored 1, ok 1	-
+sqlx_membership_parallel_writer_cas	ignored 1, ok 1	-
+staging_reads::canonical_journeys::tests::enforces_bounds_and_order_for_both_lists	ok 1	-
+staging_reads::canonical_journeys::tests::rejects_invalid_ids_and_hashes	ok 1	-
+staging_reads::canonical_lifecycle::tests::refuses_invalid_lifecycle_representations	ok 1	-
+staging_reads::canonical_request::tests::decoder_rejects_noncanonical_and_invalid_inputs_for_every_verb	ok 1	-
+staging_reads::canonical_request::tests::mutation_matrix::refuses_late_field_and_byte_mutations_for_every_verb	ok 1	-
+staging_reads::canonical_request::tests::request_domain_digest_vectors_and_wrong_domains	ok 1	-
+staging_reads::canonical_tail::tests::rejects_invalid_shapes_and_alphabets	ok 1	-
+staging_reads::canonical_target::tests::refuses_altered_or_noncanonical_identifiers	ok 1	-
+staging_reads::manifest_references::tests::accepts_complete_and_shared_route_references	ok 1	-
+staging_reads::manifest_references::tests::rejects_dangling_and_unreferenced_routes	ok 1	-
+staging_reads::recorded_timing::tests::overflowing_deadlines_fail_even_with_a_finite_settlement_cutoff	ok 1	-
+staging_reads::tests::lifecycle_transition_matrix_is_closed_and_forward_only	ok 1	-
+store::privacy_lock_tests::record_races_opt_out_never_persists	ok 1	-
+store::privacy_lock_tests::touch_and_mark_race_opt_out_create_no_row	ok 1	-
+suppressed_pair_drops_funnel_writes_while_others_persist	ignored 1, ok 1	-
+uses_one_above_i32_max_saturates_and_write_proceeds	ok 1	-
+uses_u64_max_saturates_at_i32_max	ok 1	-
