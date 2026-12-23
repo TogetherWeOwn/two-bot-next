@@ -65,7 +65,7 @@
 //! `DATABASE_URL` is never consulted; staging and production are never
 //! touched.
 //!
-//! Run: `cargo test -p two-bot-store --locked --test backfill_audit_log`
+//! Run: `cargo test -p two-bot-store --locked --test backfill_audit_log -- --ignored`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
 use std::collections::VecDeque;
 use std::str::FromStr;
@@ -529,7 +529,7 @@ async fn fetch_audit_entry_ids(pool: &Pool<Postgres>, guild_id: &str) -> Vec<Str
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the rate-limit client has no audit-log route yet, TOG-22948; expires 2027-01-31; approved by pending"]
+#[ignore = "no audit-log route on the rate-limit client and no backfill_audit_entries table; the test expects paths without /api/v10, TOG-22948; expires 2027-01-31; approved by pending"]
 async fn audit_log_pagination_limit_1_to_100_before_after_covers_45d_window() {
     let mock = FakeAuditLog::start(vec![
         audit_page(vec![entry_1004(), entry_1003()]),
@@ -614,7 +614,7 @@ async fn audit_log_pagination_limit_1_to_100_before_after_covers_45d_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the rate-limit client has no audit-log route yet, TOG-22948; expires 2027-01-31; approved by pending"]
+#[ignore = "no audit-log route on the rate-limit client; the test expects paths without /api/v10, TOG-22948; expires 2027-01-31; approved by pending"]
 async fn audit_log_requests_ride_rate_limit_client_never_direct_rest() {
     let mock = FakeAuditLog::start(vec![audit_page(vec![entry_1004()])]).await;
     let (exec, guard) = executor_for(&mock.origin);
@@ -648,7 +648,7 @@ async fn audit_log_requests_ride_rate_limit_client_never_direct_rest() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the rate-limit client has no audit-log route yet, TOG-22948; expires 2027-01-31; approved by pending"]
+#[ignore = "no audit-log route on the rate-limit client and no backfill_audit_entries table, TOG-22948; expires 2027-01-31; approved by pending"]
 async fn audit_cursor_persists_per_window_and_resumes_mid_window() {
     let mock = FakeAuditLog::start(vec![audit_page(vec![entry_1002()])]).await;
     let (exec, _) = executor_for(&mock.origin);
@@ -691,7 +691,7 @@ async fn audit_cursor_persists_per_window_and_resumes_mid_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the rate-limit client has no audit-log route yet, TOG-22948; expires 2027-01-31; approved by pending"]
+#[ignore = "no backfill_audit_entries table, TOG-22948; expires 2027-01-31; approved by pending"]
 async fn audit_rows_hold_ids_timestamps_enums_only() {
     let fixture = Fixture::new().await;
     insert_audit_entry(
@@ -778,7 +778,7 @@ async fn audit_rows_hold_ids_timestamps_enums_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the rate-limit client has no audit-log route yet, TOG-22948; expires 2027-01-31; approved by pending"]
+#[ignore = "no audit-log route on the rate-limit client and no backfill_audit_entries table; the test counts its own 429 as a request during the pause, TOG-22948; expires 2027-01-31; approved by pending"]
 async fn audit_429_retry_after_pauses_without_losing_place() {
     let mock = FakeAuditLog::start(vec![
         audit_page(vec![entry_1004(), entry_1003()]),

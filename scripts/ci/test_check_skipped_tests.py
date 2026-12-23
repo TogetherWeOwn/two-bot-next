@@ -24,7 +24,7 @@ AUDIT = f"{STORE}/tests/backfill_audit_log.rs"
 OTHER = f"{STORE}/tests/other.rs"
 ADDED = f"{STORE}/tests/added.rs"
 NAME = "audit_rows_hold_ids_timestamps_enums_only"
-PENDING = ('#[ignore = "the rate-limit client has no audit-log route yet, TOG-22948; '
+PENDING = ('#[ignore = "no backfill_audit_entries table, TOG-22948; '
            'expires 2027-01-31; approved by pending"]')
 LISTED = f"#[test]\n{PENDING}\nfn {NAME}() {{ panic!() }}\n"
 RUNS = f"#[test]\nfn {NAME}() {{}}\n"
