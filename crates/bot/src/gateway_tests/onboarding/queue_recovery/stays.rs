@@ -106,12 +106,14 @@ async fn onboarding_queue_goodbye_without_a_member_is_not_sent() {
         .await
         .unwrap();
         bench.store_join(4, MEMBER, REJOINED_AT, LATE).await;
-        bench.store_leave(5, MEMBER + 1, LATE).await;
+        let other = vec![fact(EventType::MemberJoin, MEMBER + 1, JOINED_AT)];
+        bench.store_dispatch(5, other, None).await;
+        bench.store_leave(6, MEMBER + 1, LATE).await;
         bench.world().here.insert(MEMBER, REJOINED_AT);
 
         let (ws, runner) = bench.start().await;
-        ws.send(resumed(6)).await;
-        for seq in 2..=5 {
+        ws.send(resumed(7)).await;
+        for seq in [2, 3, 4, 6] {
             assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
         }
         assert_eq!(bench.goodbyes(), 1, "only the one that says who left");

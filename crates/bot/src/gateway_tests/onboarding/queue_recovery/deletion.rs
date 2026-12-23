@@ -55,26 +55,30 @@ async fn request(bench: &Bench) -> String {
 async fn deletion_waits_for_a_message_on_its_way(leaves: bool, path: Path) {
     let bench = Bench::new().await;
     let result = bounded(async {
+        let seq = if leaves { 3 } else { 2 };
         if leaves {
-            bench.store_leave(2, MEMBER, RECEIPT_AT).await;
+            let known = vec![fact(EventType::MemberJoin, MEMBER, JOINED_AT)];
+            bench.store_dispatch(2, known, None).await;
+            bench.store_leave(seq, MEMBER, RECEIPT_AT).await;
         } else {
-            bench.store_join(2, MEMBER, JOINED_AT, RECEIPT_AT).await;
+            bench.store_join(seq, MEMBER, JOINED_AT, RECEIPT_AT).await;
             bench.world().here.insert(MEMBER, JOINED_AT);
         }
         let request = request(&bench).await;
         let (runtime, lane) = lane_with(&bench, 0..0, WELCOME_REQUESTS - 1);
         let (ws, runner) = bench.start_with(runtime).await;
-        ws.send(resumed(3)).await;
+        ws.send(resumed(seq + 1)).await;
         lane.reached.notified().await;
         let marked: bool = sqlx::query_scalar(
             "SELECT starts_with(payload, '{\"interrupted_interaction\":\"send\"')
-             FROM gateway_onboarding_jobs WHERE seq = 2",
+             FROM gateway_onboarding_jobs WHERE seq = $1",
         )
+        .bind(seq as i64)
         .fetch_one(bench.db.pool())
         .await
         .unwrap();
         assert!(marked && posts(&bench.mock).is_empty());
-        saved(&bench, 3).await;
+        saved(&bench, seq + 1).await;
 
         let deletion = tokio::spawn(delete(bench.db.pool().clone(), path, request));
         tokio::time::sleep(Duration::from_secs(1)).await;

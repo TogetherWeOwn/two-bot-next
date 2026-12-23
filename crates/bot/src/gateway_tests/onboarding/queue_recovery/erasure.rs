@@ -4,6 +4,7 @@
 
 use two_bot_core::funnel::now_millis_for_test;
 use two_bot_core::onboarding::START_BUTTON_ID;
+use two_bot_cutover::db::{record_event, FunnelWrite};
 
 use super::lost_session::{start_after, wait_too_long};
 use super::restart::{delete_member, joins, leaves, next_start_sends_nothing_more, saved};
@@ -253,11 +254,31 @@ fn rules(seq: u64, pending: bool) -> Value {
     }})
 }
 
-/// Privacy has approved no change to this: a member who opted out and in again
-/// gets the welcome when they accept the rules, in the same stay.
+/// The member stays, and nothing tells their stay from one before the erasure or
+/// the opt-out. They can use the picker, but neither that nor the accepted rules
+/// bring a message about them. A new join does.
+async fn only_a_new_join_brings_messages(bench: &Bench, ws: &GatewayFixture) {
+    opens_the_picker(bench).await;
+    let seq = bench.sequence().await;
+    ws.send(rules(seq + 1, true)).await;
+    ws.send(rules(seq + 2, false)).await;
+    assert_eq!(bench.settled(seq + 2).await, ("completed".into(), 1));
+    let prompted = bench.recorded(EVENT_ONBOARDING_PROMPTED).await;
+    opens_the_picker(bench).await;
+    leaves(bench, ws).await;
+    let sent = (bench.welcomed(), bench.goodbyes());
+    assert_eq!(sent, (vec![], 0), "in the same stay");
+    assert!(prompted.is_empty());
+
+    joins(bench, ws).await;
+    assert_eq!(bench.welcomed(), [MEMBER], "a new stay is a normal one");
+    assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
+    assert_eq!(leaves(bench, ws).await, 1);
+}
+
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_queue_rules_accepted_after_an_opt_in_still_bring_the_welcome() {
+async fn onboarding_queue_same_stay_after_an_opt_in_sends_nothing() {
     let bench = Bench::new().await;
     let result = bounded(async {
         bench.world().here.insert(MEMBER, JOINED_AT);
@@ -267,39 +288,69 @@ async fn onboarding_queue_rules_accepted_after_an_opt_in_still_bring_the_welcome
         ws.send(waiting).await;
         assert_eq!(bench.settled(2).await, ("completed".into(), 1));
         bench.opt_out_and_back_in(MEMBER).await;
-        assert!(bench.welcomed().is_empty());
-        ws.send(rules(3, false)).await;
-        assert_eq!(bench.settled(3).await, ("completed".into(), 1));
-        assert_eq!(bench.welcomed(), [MEMBER]);
-        assert_eq!(leaves(&bench, &ws).await, 1);
+        only_a_new_join_brings_messages(&bench, &ws).await;
         runner.stop().await;
     })
     .await;
     bench.finish(result).await;
 }
 
-/// The same holds for an erased member who is still in the server. They accept the
-/// rules and leave after the erasure, so these events are not late. The record is
-/// the same as after an opt-in, so the bot cannot treat them differently.
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_queue_new_events_after_an_operator_erasure_follow_the_same_rules() {
+/// The member was here all the time. If `imported`, the operator then loads the
+/// member list, which gives them a join time again.
+async fn same_stay_after_an_operator_erasure(imported: bool) {
     let bench = Bench::new().await;
     let result = bounded(async {
         let known = vec![fact(EventType::MemberJoin, MEMBER, JOINED_AT)];
         bench.store_dispatch(2, known, None).await;
         bench.world().here.insert(MEMBER, JOINED_AT);
         bench.erase(MEMBER).await;
+        if imported {
+            let listed = FunnelWrite {
+                member_id: Some(MEMBER.to_string()),
+                guild_id: server().to_string(),
+                event_type: "member_join".into(),
+                occurred_at: joined_at_wire(JOINED_AT),
+                source: "backfill:member_list".into(),
+                metadata: None,
+            };
+            let db = CutoverDb::from_pool(bench.db.pool().clone());
+            assert!(record_event(&db, &listed).await.unwrap().0);
+        }
         // The bot notices the accepted rules only if this start describes the server.
         wait_too_long(&bench).await;
         let (ws, runner) = start_after(&bench, &[]).await;
-        nothing_is_known_or_sent(&bench, "before they do anything").await;
-        let seq = bench.sequence().await;
-        ws.send(rules(seq + 1, true)).await;
-        ws.send(rules(seq + 2, false)).await;
-        assert_eq!(bench.settled(seq + 2).await, ("completed".into(), 1));
-        assert_eq!(bench.welcomed(), [MEMBER]);
-        assert_eq!(leaves(&bench, &ws).await, 1);
+        only_a_new_join_brings_messages(&bench, &ws).await;
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_same_stay_after_an_operator_erasure_sends_nothing() {
+    same_stay_after_an_operator_erasure(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_imported_member_list_is_no_new_join() {
+    same_stay_after_an_operator_erasure(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_opted_out_member_is_not_named_when_they_leave() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        let (ws, runner) = bench.start().await;
+        joins(&bench, &ws).await;
+        let db = CutoverDb::from_pool(bench.db.pool().clone());
+        let (guild, member) = (server().to_string(), MEMBER.to_string());
+        opt_out_member(&db, &guild, &member, "queue-recovery-test")
+            .await
+            .unwrap();
+        assert_eq!(leaves(&bench, &ws).await, 0);
         runner.stop().await;
     })
     .await;
@@ -332,8 +383,39 @@ fn picker_request(from_start: bool) -> OnboardingJob {
     OnboardingJob::Interaction(Box::new(serde_json::from_value(request).unwrap()))
 }
 
+/// The start channel exists only in production and in staging.
+async fn opens_the_picker(bench: &Bench) {
+    let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(bench.mock.origin())).unwrap();
+    let runtime = bench.runtime(executor);
+    let replies = || {
+        let requests = bench.mock.requests();
+        let edits = requests.iter().filter(|request| request.method == "PATCH");
+        edits
+            .map(|edit| serde_json::from_slice::<Value>(&edit.body).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let has_start = std::env::var_os("TWO_DEPLOY_ENV").is_some();
+    for (from_start, answers) in [(false, 1), (true, usize::from(has_start))] {
+        let before = replies().len();
+        runtime
+            .handle(picker_request(from_start), now_millis_for_test())
+            .await
+            .unwrap();
+        let replies = replies();
+        assert_eq!(
+            replies.len(),
+            before + answers,
+            "from the start channel: {from_start}"
+        );
+        let reply = replies.last().unwrap();
+        let text = reply["content"].as_str().unwrap();
+        assert!(text.contains("Here's your session picker"), "{text}");
+        assert_ne!(reply["components"], json!([]));
+    }
+}
+
 /// The bot missed the join and says nothing. The member can still open the picker
-/// themselves. The start channel exists only in production and in staging.
+/// themselves.
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_erased_member_can_still_open_the_picker() {
@@ -343,32 +425,7 @@ async fn onboarding_queue_erased_member_can_still_open_the_picker() {
         bench.erase(MEMBER).await;
         let (_ws, runner) = start_after(&bench, &[join(2, MEMBER, JOINED_AT)]).await;
         nothing_is_known_or_sent(&bench, "before they ask").await;
-        let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(bench.mock.origin())).unwrap();
-        let runtime = bench.runtime(executor);
-        let replies = || {
-            let requests = bench.mock.requests();
-            let edits = requests.iter().filter(|request| request.method == "PATCH");
-            edits
-                .map(|edit| serde_json::from_slice::<Value>(&edit.body).unwrap())
-                .collect::<Vec<_>>()
-        };
-        let has_start = std::env::var_os("TWO_DEPLOY_ENV").is_some();
-        for (from_start, answered) in [(false, 1), (true, 1 + usize::from(has_start))] {
-            runtime
-                .handle(picker_request(from_start), now_millis_for_test())
-                .await
-                .unwrap();
-            let replies = replies();
-            assert_eq!(
-                replies.len(),
-                answered,
-                "from the start channel: {from_start}"
-            );
-            let reply = replies.last().unwrap();
-            let text = reply["content"].as_str().unwrap();
-            assert!(text.contains("Here's your session picker"), "{text}");
-            assert_ne!(reply["components"], json!([]));
-        }
+        opens_the_picker(&bench).await;
         nothing_is_known_or_sent(&bench, "after they asked").await;
         runner.stop().await;
     })
