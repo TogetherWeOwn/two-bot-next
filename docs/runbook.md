@@ -2650,6 +2650,8 @@ Do steps 1 to 3 before you merge that release, and again before any rollback by 
 
 The merge also waits for [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482). In a build without it, a server's return cancels its cleanup only for the configured server, so another server can lose its data after it came back. Before the merge, #3482 has to be on `main`, and a test on synthetic data with the combined build has to show that a return cancels the cleanup of the configured server and of a second one. Link that test in the release record.
 
+The same release carries the fix from [#3523](https://github.com/TogetherWeOwn/two-bot-next/pull/3523). Without it no ticket opens, because the bot is refused its next call to Discord after it creates the channel. Do not merge #3523 on its own first. Tickets would then open with a promise of 90 days, and the reply to Close would say 2 years.
+
 #### 1. Suspend every history command
 
 An old build's `backfill-metadata` looks for tickets in `tickets.channel_id` only. After that it goes by the channel's permissions, name and topic. Once someone has changed all three, it reads an open two-year ticket like a public channel and stores what it finds. What counts is the commit the command was built from, not the bot that is running. A command from an old checkout stays unsafe after the release.
@@ -2724,13 +2726,15 @@ The rows mean:
 
 #### 3. Check the deadlines
 
-The third table of the preflight gives the first deadline of each kind. It is 72 hours after `requested_at` or `enqueued_at`, and 90 days after a ticket closed. Neither build ever moves these times. Never change them, and never delete and insert a row again to gain time. `transcripts` covers only the 90-day transcripts that an old build keeps too long. Both builds delete the others on time, and the first table has their deadlines.
+The third table of the preflight gives the first deadline of each kind. It is 72 hours after `requested_at` or `enqueued_at`, and 90 days after a ticket closed. Neither build ever moves these times. Never change them, and never delete and insert a row again to gain time. A server that came back has no deadline. With #3482 its row stays in the queue without the server's name until the next retention run, and `server_purges` leaves it out. `transcripts` covers only the 90-day transcripts that an old build keeps too long. Both builds delete the others on time, and the first table has their deadlines.
 
 A release or a rollback is allowed only if all of this is true:
 
 - `overdue` is 0 for `member_deletions` and `server_purges`. If it is not, the running build cannot finish that work. Find out why first.
 - `earliest` is at least 2 hours away. A production deploy takes about 15 minutes and the next retention pass up to 15 more. A fix has to pass CI before that. Transcripts that are overdue already and were reviewed in step 2 do not hold up a release, because only the release deletes them. Then use the earliest time in the other two rows. They do rule out a rollback by hand.
 - You can finish the rollback, the roll-forward, step 4 and one more retention pass before `earliest`.
+
+`late_returns` counts servers that came back after their 72 hours. Nothing is left to delete for them, so they do not hold up a release or a rollback. The next retention run of a build with #3482 records the alert and deletes the row. Do not delete it by hand. If the number stays above 0 after two passes, find out why.
 
 While an old build runs, its scheduled retention job goes on deleting members and removed servers. It does not depend on the [check for servers the bot left](#staging-check-for-servers-the-bot-left). That is a separate, read-only report for staging. An old build's report stops with `database shape unsupported` on this schema and says nothing about the queues. Watch these instead:
 
@@ -2775,6 +2779,7 @@ Set the old value again after step 4. If there was no row, set `true`, which is 
 An old build posts its own 90-day notice in any open ticket whose channel is in `tickets.channel_id`. An open two-year ticket keeps its channel in `tickets.protected_channel_id` instead, so an old bot cannot find it, whatever anyone changes on Discord. The database refuses any other placement. While an old build runs:
 
 - Expect two-year tickets to stand still. That release posts nothing there, and its Claim and Close buttons answer `This channel is not a ticket.` The member and staff can still write. If the member tries to open another ticket, that release says the channel is unavailable. Close these tickets after you roll forward.
+- Expect new tickets to fail, as they did before the release. The member gets a channel without a notice, and no reply. The bot removes that channel after you roll forward, and then the member can open a ticket.
 - Expect `ticket recovery deferred` warnings for a two-year ticket whose close was interrupted. That release gives the member write access again but cannot reopen the ticket. The next release does.
 - Expect the same warning for an opening that was interrupted while Discord's answer was missing. The notice may have arrived, so that release cannot delete the channel. The member cannot open another ticket until you roll forward.
 - Keep `V12_EFFECTIVE_AT` set, or every other cohort returns to its earlier expiry. While it is set, that release tells staff `2 years` when they close a 90-day ticket. The opening notice still decides when the transcript is deleted after you roll forward.

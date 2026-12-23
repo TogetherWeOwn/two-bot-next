@@ -15,6 +15,8 @@
 --   these. Expect 0.
 -- without_receipt: nothing recorded proves that the notice arrived. Releases
 --   before 0514 recorded nothing, so all of their tickets count here.
+-- earliest_deadline: when the first promised period ends. Cleanup keeps the
+--   transcript until then.
 -- overdue: what the next cleanup after the rollout deletes.
 --
 -- 2. Opening notices of all tickets, whether or not they have a transcript
@@ -29,12 +31,17 @@
 -- interrupted: unresolved for 15 minutes or longer, so not just in progress.
 --
 -- 3. Deadlines that a rollback to a release before 0514 can break
--- member_deletions, server_purges: 72 hours after the request or the removal.
+-- member_deletions, server_purges: 72 hours after the request or the removal. A
+--   server that came back has no deadline. Its row in the queue starts with
+--   'returned:' until the next retention run.
 -- transcripts: 90 days after close, for the newly_affected transcripts. That
 --   release does not delete these.
 --
 -- 4. When this ran, how many ticket channels a history backfill has read, and
 --   when one last stored a page. Expect 0 channels.
+--
+-- 5. Servers that came back after their 72 hours. Nothing is left to delete for
+--   them. The next retention run raises the alert and deletes the row.
 \set ON_ERROR_STOP on
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL search_path = pg_catalog, pg_temp;
@@ -60,9 +67,22 @@ WITH closed AS (
            END AS name
     FROM closed
 ), due AS (
+    -- PostgreSQL ends two years from 29 February on 28 February. The promise ends
+    -- when 1 March begins. Cleanup compares in whole milliseconds.
     SELECT name, unproven,
-           CASE name WHEN 'undecided' THEN NULL WHEN 'two_years' THEN at + interval '2 years' ELSE ninety_days END AS deadline,
-           CASE name WHEN 'undecided' THEN false WHEN 'two_years' THEN at < now() - interval '2 years' ELSE ninety_days <= now() END AS overdue
+           CASE name
+               WHEN 'undecided' THEN NULL
+               WHEN 'two_years' THEN CASE
+                   WHEN to_char(at, 'MM-DD') = '02-29' THEN date_trunc('day', at) + interval '2 years 1 day'
+                   ELSE at + interval '2 years'
+               END
+               ELSE ninety_days
+           END AS deadline,
+           CASE name
+               WHEN 'undecided' THEN false
+               WHEN 'two_years' THEN at < date_trunc('milliseconds', now()) - interval '2 years'
+               ELSE ninety_days <= now()
+           END AS overdue
     FROM named
 )
 SELECT name AS transcripts,
@@ -105,7 +125,8 @@ WITH deadlines AS (
     SELECT 1 AS position, requested_at + interval '72 hours' AS deadline
     FROM public.retention_deletion_requests WHERE status = 'pending'
     UNION ALL
-    SELECT 2, enqueued_at + interval '72 hours' FROM public.retention_guild_purge_queue
+    SELECT 2, enqueued_at + interval '72 hours'
+    FROM public.retention_guild_purge_queue WHERE NOT starts_with(guild_id, 'returned:')
     UNION ALL
     SELECT 3, COALESCE(t.closed_at::timestamptz + interval '2160 hours', tt.purge_after::timestamptz)
     FROM public.ticket_transcripts AS tt
@@ -129,5 +150,8 @@ SELECT to_char(now(), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS as_of,
        to_char(max(updated_at), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_history_page
 FROM public.backfill_cursors
 WHERE family LIKE 'history-metadata:%';
+
+SELECT count(*) AS late_returns
+FROM public.retention_guild_purge_queue WHERE starts_with(guild_id, 'returned:late:');
 
 ROLLBACK;
