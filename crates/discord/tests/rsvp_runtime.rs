@@ -678,9 +678,10 @@ async fn host_checkin_authorized_self_and_on_behalf_retain_host_checkin_proof() 
         &attendance(401, MANAGE_EVENTS, USER, &occ),
     )
     .await;
-    assert_success_reply(
+    assert_reply(
         &mock,
-        &format!("Attendance for <@{USER}> and event occurrence `{occ}` was already recorded."),
+        &two_bot_core::checkin_not_recorded_text(USER, &occ),
+        true,
     );
     run(
         fixture.pool(),
@@ -1121,7 +1122,11 @@ async fn failed_final_reply_does_not_retry_committed_effects() {
         .handle(&attendance(602, MANAGE_EVENTS, USER, &occ))
         .await
         .unwrap());
-    assert_success_reply(&mock, &two_bot_core::checkin_duplicate_text(USER, &occ));
+    assert_reply(
+        &mock,
+        &two_bot_core::checkin_not_recorded_text(USER, &occ),
+        true,
+    );
     assert_eq!(counts(fixture.pool()).await, (1, 2, 1));
     fixture.close().await;
     mock.shutdown().await;
@@ -1527,7 +1532,11 @@ async fn store_failures_never_report_success() {
         &attendance(804, MANAGE_EVENTS, USER, &occ),
     )
     .await;
-    assert_reply(&mock, "Attendance was not recorded.", true);
+    assert_reply(
+        &mock,
+        &two_bot_core::checkin_not_recorded_text(USER, &occ),
+        true,
+    );
     assert_eq!(mock.requests().len(), 4);
     let rsvps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_rsvps")
         .fetch_one(second.pool())

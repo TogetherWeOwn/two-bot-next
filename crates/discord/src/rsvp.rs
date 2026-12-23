@@ -12,7 +12,7 @@ use twilight_model::{
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
 };
 use two_bot_core::{
-    attendance_totals_text, checkin_duplicate_text, checkin_idempotency_key,
+    attendance_totals_text, checkin_idempotency_key, checkin_not_recorded_text,
     checkin_occurrence_full_text, checkin_recorded_text, classify, compensate_checkin_write,
     compensate_rsvp_write, list_rsvps, live_gate_announcements_slash, normalize_event_link,
     now_iso, parse_attendance_occurrence, partition_rsvps, put_rsvp_with_audit,
@@ -24,6 +24,7 @@ use two_bot_core::{
 
 use crate::{
     brand::rsvp_reply_embed,
+    custom_commands::lookup_error_class,
     executor::{ActionExecutor, DiscordError},
     interactions::{response_for_slash, route_interaction, RoutedInteraction},
 };
@@ -598,18 +599,24 @@ async fn execute(
             .await
             .map_err(|err| match err {
                 RsvpStoreError::OccurrenceAtCapacity => checkin_occurrence_full_text(),
-                RsvpStoreError::EventAtCapacity
-                | RsvpStoreError::RsvpRateLimited
-                | RsvpStoreError::CutoffTooRecent
-                | RsvpStoreError::Db(_)
-                | RsvpStoreError::AuditDb(_)
-                | RsvpStoreError::UnknownStatus(_) => "Attendance was not recorded.".to_owned(),
+                err => {
+                    let error_class = match &err {
+                        RsvpStoreError::Db(error) | RsvpStoreError::AuditDb(error) => {
+                            lookup_error_class(Some(error))
+                        }
+                        _ => "other",
+                    };
+                    // WARN without `failure`: marking the flow failed would add a
+                    // `Ref:` line and set this reply apart from the opted-out one.
+                    tracing::warn!(msg = "checkin_write_failed", error_class);
+                    checkin_not_recorded_text(&member_id_str, &resolved.canonical_id)
+                }
             })?;
             if !inserted {
-                return Ok(RsvpReply::Text(checkin_duplicate_text(
+                return Err(checkin_not_recorded_text(
                     &member_id_str,
                     &resolved.canonical_id,
-                )));
+                ));
             }
             if !audit_inserted {
                 tracing::debug!(

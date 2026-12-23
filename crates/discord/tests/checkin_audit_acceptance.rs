@@ -181,8 +181,7 @@ fn assert_reply(mock: &MockRest, content: &str, deferred: bool) {
             last.path,
             "/api/v10/webhooks/1111/mock-checkin-token/messages/@original"
         );
-        let kind = if content.starts_with("Recorded <@") || content.starts_with("Attendance for <@")
-        {
+        let kind = if content.starts_with("Recorded <@") {
             two_bot_discord::brand::EmbedKind::Ok
         } else {
             two_bot_discord::brand::EmbedKind::Danger
@@ -277,7 +276,7 @@ async fn recorded_checkins_write_one_audit_row_each_and_duplicates_none() {
     .await;
     assert_reply(
         &mock,
-        &format!("Attendance for <@{USER}> and event occurrence `{occ}` was already recorded."),
+        &two_bot_core::checkin_not_recorded_text(USER, &occ),
         true,
     );
     assert_eq!(counts(fixture.pool()).await, (0, 1, 1));
@@ -312,4 +311,97 @@ async fn recorded_checkins_write_one_audit_row_each_and_duplicates_none() {
     );
     fixture.close().await;
     mock.shutdown().await;
+}
+
+/// Everything Discord sees for one command that stored nothing: each request's
+/// method, path and body.
+async fn no_write_exchange(
+    pool: &Pool<Postgres>,
+    id: u64,
+    occ: &str,
+) -> Vec<(String, String, Vec<u8>)> {
+    let mock = MockRest::start(
+        vec![
+            ScriptedResponse::status(204),
+            event(1),
+            member(USER),
+            member_get(OTHER, None),
+            ScriptedResponse::json(200, json!({"id": "99"})),
+        ],
+        ScriptedResponse::status(500),
+    )
+    .await;
+    run(pool, &mock, &attendance(id, MANAGE_EVENTS, OTHER, occ)).await;
+    assert_reply(
+        &mock,
+        &two_bot_core::checkin_not_recorded_text(OTHER, occ),
+        true,
+    );
+    let exchange = mock
+        .requests()
+        .into_iter()
+        .map(|r| {
+            let path = r.path.replace(&id.to_string(), "<interaction>");
+            (r.method, path, r.body)
+        })
+        .collect();
+    mock.shutdown().await;
+    exchange
+}
+
+/// Staff cannot tell an opted-out member from a duplicate or a failed write:
+/// Discord receives the same bytes for each, and none of them stores a row.
+#[tokio::test]
+async fn opted_out_checkin_stores_nothing_and_reads_like_any_other_no_write() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    let occ = anchored("2026-09-30");
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD)
+        .bind(OTHER)
+        .execute(pool)
+        .await
+        .unwrap();
+    let opted_out = no_write_exchange(pool, 910, &occ).await;
+    assert_eq!(counts(pool).await, (0, 0, 0), "first check-in, opted out");
+    assert_eq!(no_write_exchange(pool, 911, &occ).await, opted_out);
+    assert_eq!(counts(pool).await, (0, 0, 0), "repeat check-in, opted out");
+
+    sqlx::query("DELETE FROM privacy_opt_outs")
+        .execute(pool)
+        .await
+        .unwrap();
+    let mock = MockRest::start(
+        vec![
+            ScriptedResponse::status(204),
+            event(1),
+            member(USER),
+            member_get(OTHER, None),
+            event(1),
+            member_get(OTHER, None),
+            ScriptedResponse::json(200, json!({"id": "99"})),
+        ],
+        ScriptedResponse::status(500),
+    )
+    .await;
+    run(pool, &mock, &attendance(912, MANAGE_EVENTS, OTHER, &occ)).await;
+    assert_reply(
+        &mock,
+        &format!("Recorded <@{OTHER}> for event occurrence `{occ}`."),
+        true,
+    );
+    mock.shutdown().await;
+    assert_eq!(counts(pool).await, (0, 1, 1), "a stored check-in says so");
+
+    assert_eq!(no_write_exchange(pool, 913, &occ).await, opted_out);
+    assert_eq!(counts(pool).await, (0, 1, 1), "duplicate");
+
+    sqlx::query("ALTER TABLE community_facts RENAME TO community_facts_gone")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(no_write_exchange(pool, 914, &occ).await, opted_out);
+    fixture.close().await;
 }

@@ -226,6 +226,8 @@ When your opt-out runs, the bot:
    See [Audit entries](#audit-entries-live-capture-and-snapshots). A join
    attributed to your invite keeps the joiner's row but with your inviter field blanked.
    Anonymous aggregate counters keep counting throughout.
+   Staff who use `/attendance` for you get the same reply as for a repeat or a
+   failed save. It does not say which one applied.
 3. Writes exactly one audit receipt: the guild/member scope plus the
    actor label and the database timestamp.
 

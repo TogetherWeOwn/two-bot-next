@@ -496,13 +496,13 @@ pub fn checkin_recorded_text(member_id: &str, event_occurrence_id: &str) -> Stri
     format!("Recorded <@{member_id}> for event occurrence `{event_occurrence_id}`.")
 }
 
-/// Host check-in duplicate reply (legacy `` `Attendance for <@${id}> and
-/// event occurrence \`${occ}\` was already recorded.` ``).
+/// The one host check-in reply for a duplicate, an opted-out member and a failed
+/// write. Any difference between them would tell staff who opted out.
 #[must_use]
-pub fn checkin_duplicate_text(member_id: &str, event_occurrence_id: &str) -> String {
+pub fn checkin_not_recorded_text(member_id: &str, event_occurrence_id: &str) -> String {
     format!(
-        "Attendance for <@{member_id}> and event occurrence \
-         `{event_occurrence_id}` was already recorded."
+        "No new attendance was recorded for <@{member_id}> and event occurrence \
+         `{event_occurrence_id}`. It may already be recorded, or it could not be saved."
     )
 }
 
