@@ -12,7 +12,7 @@ HELD=$(date -u +%FT%TZ)
 export HELD
 turn=100
 while read -r round player; do
-  "$here/run.sh" "$1" "${2%%:*}:$round-$round" 40 "$player" > "$parts/$turn" 9>&- &
+  "$here/run.sh" "$1" "${2%%:*}:$round-$round" 40 "$player" < /dev/null > "$parts/$turn" 9>&- &
   turn=$((turn + 1))
   sleep 1.5 # so that the timed requests come in this order too
 done < <(node --input-type=module -e '

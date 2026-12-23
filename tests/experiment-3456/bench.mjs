@@ -197,7 +197,7 @@ const scenarios = {
       const at = performance.now(), stop = await room.stop();
       await sleep(8_000);
       const later = (name) => seen.events.filter((event) => event.name === name && event.at > at).length;
-      emit({ fault: name, status, stop: stop.status, joinsBefore: count("join") - later("join"), joinsAfter: later("join"), packets: seen.packets.length, ...signedIn() });
+      emit({ fault: name, status, stop: stop.status, joinsBefore: count("join") - later("join"), joinsAfter: later("join"), audible: seen.packets.filter(audible).length, ...signedIn() });
       await room.close();
     }
   },
