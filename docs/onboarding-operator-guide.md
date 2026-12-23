@@ -301,43 +301,49 @@ without its message. Do not reset the row. Its `reason` is one of:
   [recorded join](#a-message-needs-a-recorded-join) for the stay the member is in,
   they left since, or the stay began before a deletion they asked for. A rejoin has
   a row of its own.
-- `the member is back`: they rejoined before their goodbye was sent. The leave
-  still ends the old stay, so the rejoin gets its welcome.
+- `the member may be back`: Discord still finds them in the server, and does not
+  give the join time of the stay that ended. The leave still ends the old stay, so a
+  rejoin gets its welcome.
 - `it does not say who left`: a goodbye from a version before 21 October 2026.
-- `the member may have been deleted since`: the bot has no
-  [recorded join](#a-message-needs-a-recorded-join) for them, or the member has
-  asked for a deletion and the bot has no [proof](#goodbyes-after-a-deletion) that
-  this stay began after it.
+- `no proof of the stay that ended`: the bot has no
+  [proof](#a-goodbye-needs-proof-of-the-stay) of that stay, its record is gone, a
+  later join or leave replaced it, or the stay began before a deletion that the
+  member asked for.
 
 ### A message needs a recorded join
 
-The bot sends a welcome only if it saw the join of that stay and still has it on
-record. For a goodbye any join that it saw is enough. An erasure and an opt-out
-delete these records, and nothing tells the stay from an older one afterwards. So
-the rest of that stay brings no message, also after the member opts in again,
-accepts the rules or uses the picker. `/reopen` and the start button work as before.
-The next join is a normal one.
+The bot sends a welcome or a goodbye only for a stay whose join it saw, and only
+while that join is on record.
+
+- For a welcome, Discord has to give the same join time for the member now. If it
+  gives none, or one that is up to a second off, the stay also needs
+  [proof](#a-goodbye-needs-proof-of-the-stay).
+- A goodbye always needs proof of the stay.
+
+An erasure and an opt-out delete the record, and nothing tells the stay from an
+older one afterwards. So the rest of that stay brings no message, also after the
+member opts in again, accepts the rules or uses the picker. `/reopen` and the start
+button work as before. The next join is a normal one.
 
 `backfill` also writes join times, from the member list and from old logs. Those do
-not count. So a member whose join only an import knows gets no goodbye until they
-join again.
+not count.
 
-### Goodbyes after a deletion
+### A goodbye needs proof of the stay
 
-After a completed `/privacy delete` request, the bot says goodbye to a member only
-if it saw their whole stay: a join after the deletion with the time that Discord
-gave, every member event since, and the leave. Otherwise it cannot tell the stay
-from an older one, because a leave or a rejoin may be missing. Then it sends
-nothing.
+The bot says goodbye to a member only if it saw their whole stay: a join with the
+time that Discord gave, every member event since, and the leave. Otherwise a leave
+or a rejoin may be missing, and it cannot tell the stay from an older one. Then it
+sends nothing. After a completed `/privacy delete` request, the join also has to be
+later than the deletion.
 
-While the bot runs, the member list that Discord sent can prove the stay. After a
-restart only `members.stay_proven` can. It is true from the join on, and a restart
-that resumes the gateway session keeps it. These end it:
+The proof is `members.stay_proven`. It is true from the join on, and a restart that
+resumes the gateway session keeps it. The member list that Discord sends at the
+start of a session proves nothing. These end the proof:
 
 - A new gateway session. The bot starts one after each `erase-member` in the server.
   It also starts one after each resumed start if voice rooms, `/music` or live
-  snapshots for the website are on. So a member who joined before one restart and
-  leaves during the next one gets no goodbye.
+  snapshots for the website are on. So with one of those on, a member who joined
+  before the last restart gets no goodbye until they join again.
 - A gap in the sequence numbers, or Discord reporting that the server is
   unavailable.
 - An erasure or an opt-out. Opting in again does not bring the proof back.
@@ -346,8 +352,10 @@ that resumes the gateway session keeps it. These end it:
 - An earlier version that ran in between.
 
 Only a new join with a time from Discord starts a new proof. Joins from before
-migration 0509 have none. A goodbye that is already in the queue otherwise keeps the
-proof it was queued with. It still needs its leave and join on record.
+migration 0509 have none, so after the update only new members get a goodbye. A
+goodbye that is already in the queue otherwise keeps the proof it was queued with. It
+still needs its leave and join on record. So if the member joins again before it is
+sent, only the goodbye of the later stay can go out.
 
 Do not set `members.stay_proven` or `gateway_sessions.verified_checkpoint` by hand.
 A wrong value can post the name of a member whose data was deleted.
@@ -371,14 +379,14 @@ bot checks that the gateway is paused.
 - Discord can deliver a join or leave late. It keeps the event while the gateway is
   paused, and delivers it when the bot resumes its session. After a completed
   `/privacy delete` request the bot compares the time of the join with the time of
-  the deletion and sends nothing for an older stay. A goodbye also needs
-  [proof](#goodbyes-after-a-deletion) of that join.
+  the deletion and sends nothing for an older stay.
 - `erase-member` leaves nothing to compare with. It also deletes the member's own
   completed request. So it ends the saved gateway session of the server in the same
   transaction. The next start begins a new session, and Discord delivers nothing from
   before it.
-- This also costs other members of the server. What Discord still held for the old
-  session is lost. A member who joined in the pause has no
+- This also costs other members of the server. The new session ends the
+  [proof](#a-goodbye-needs-proof-of-the-stay) of every stay in it, and what Discord
+  still held for the old session is lost. A member who joined in the pause has no
   [recorded join](#a-message-needs-a-recorded-join), so they get no welcome and later
   no goodbye. They can open the picker themselves. A member who left in the pause
   gets no goodbye, and the bot does not record the leave. Keep the pause short.
@@ -386,9 +394,9 @@ bot checks that the gateway is paused.
   `saved gateway session is gone; checkpoint unchanged`. It stores nothing from the
   old session and begins a new one when it starts again.
 - An erased member who never left gets no message for that stay, whatever they do.
-- A restore or a rollback import can bring the old session back. Repeat the erasure
-  before the gateway starts, as [the privacy guide](privacy.md) says for restored
-  records.
+- A restore or a rollback import can bring back the old session and the member's
+  recorded join, and with it a welcome. Repeat the erasure before the gateway starts,
+  as [the privacy guide](privacy.md) says for restored records.
 - Versions before this one leave the session in place, and save it again if they run
   during the erasure. Run the command again with this version before its gateway
   starts.
@@ -401,10 +409,11 @@ these checks:
 - They send a queued welcome into a later stay, a goodbye to a member who is back
   and a goodbye that does not say who left.
 - They send a message for a member whose record is absent, also after an erasure.
+- They send a goodbye without proof of the stay.
 - They send an uncertain message again, and record no marker for it.
 - Their erasures leave the member's queue rows and the saved gateway session in place.
-- They end the [proof](#goodbyes-after-a-deletion) of every stay. After you return to
-  this version, only new joins get one.
+- They end the [proof](#a-goodbye-needs-proof-of-the-stay) of every stay. After you
+  return to this version, only members who join from then on get a goodbye.
 
 Let this version empty the queue before you roll back. If it cannot, check for
 `running` rows whose payload starts with `{"interrupted_interaction":"send"`. A

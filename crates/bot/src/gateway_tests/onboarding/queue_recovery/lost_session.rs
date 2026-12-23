@@ -521,9 +521,8 @@ enum Meanwhile {
     DeletedAgain,
 }
 
-/// Discord refuses the goodbye, and the bot stops. If the bot `restarts` during
-/// the stay, the proof comes from the record, else from memory. Returns how many
-/// more goodbyes Discord gets.
+/// Discord refuses the goodbye, and the bot stops. The bot may also have
+/// restarted during the stay. Returns how many more goodbyes Discord gets.
 async fn goodbyes_from_the_queue(restarts: bool, meanwhile: Meanwhile) -> usize {
     let bench = Bench::new().await;
     let mut sent = 0;

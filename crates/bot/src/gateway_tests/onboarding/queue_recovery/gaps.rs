@@ -52,8 +52,7 @@ async fn miss_events(bench: &Bench, ws: &GatewayFixture, gap: Gap) -> u64 {
     }
 }
 
-/// If the bot `restarts` during the stay, only the record can prove it, else
-/// also its memory.
+/// The bot may also have restarted during the stay, before the gap.
 async fn goodbyes_after_a_gap(gap: Gap, deleted: bool, restarts: bool) -> usize {
     let bench = Bench::new().await;
     let mut sent = 0;

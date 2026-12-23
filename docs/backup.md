@@ -455,7 +455,7 @@ matters beyond the database: `community_scorecard_runs.watermark` is a
 `community_facts.id`. Exhaustion, or a mark running the other way from the
 target, refuses and rolls back.
 
-A restore ends every [proof of a stay](onboarding-operator-guide.md#goodbyes-after-a-deletion).
+A restore ends every [proof of a stay](onboarding-operator-guide.md#a-goodbye-needs-proof-of-the-stay).
 `members.stay_proven` is not archived, and the goodbyes in the target's queue lose
 theirs. The archive can bring back the record of a member who was erased or opted out
 after it was written.
