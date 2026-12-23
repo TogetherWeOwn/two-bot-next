@@ -29,7 +29,7 @@ Memory is the limit for today's setup. The changed setup runs into slow commands
 
 100 times today is 15,000 servers, or 0.55 MiB each. One bot process needs about 7.3. The changed setup also uses 0.65 to 0.85 cores per 1,000 servers, so 15,000 would need 10 to 13 cores. Getting there means one process that serves many Discord servers and does less than half of the work for each. That is a redesign, so I stopped here.
 
-The slow commands probably come from the 15-minute cleanups. The slowest one took 3.9 seconds in the failed run at 850 servers, and 1.1 in the runs at 800.
+The slow commands probably come from the 15-minute cleanups. By the bots' own logs, the slowest cleanup took 3.9 seconds in the failed run at 850 servers, and 1.1 in the runs at 800.
 
 ## How it was measured
 
