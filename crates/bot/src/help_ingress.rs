@@ -84,6 +84,12 @@ impl DispatchTasks {
 }
 
 impl CommandRuntime {
+    /// Discord refused to show the configured server, and it has not come since.
+    pub(crate) fn guild_unseen(&self) -> bool {
+        let commands = self.gateway_commands.get();
+        commands.is_some_and(|commands| commands.guild_unseen())
+    }
+
     /// Run before ordered reception. Only token-authenticated REST may fill a missing pin.
     pub(crate) async fn bootstrap_application_id(&self) -> Result<u64, RegistrySyncError> {
         let id = match self.gateway_commands.get() {

@@ -648,6 +648,10 @@
     "crates/cutover/migrations/0507_music_play_history.sql": {
       "sha256": "1c68cc65680dff19326bc8ce9b09d632e5efc607470707058a88ed08766a8d67",
       "justification": "Add bounded per-guild music playback history with member erasure coverage."
+    },
+    "crates/cutover/migrations/0513_retention_alerts.sql": {
+      "sha256": "f150878f1267ab505bf5549b7d692b1036d35a0505f7e87cf6b47293d55ea6fd",
+      "justification": "Creates empty retention_alerts and retention_purge_checks; adds three defaulted columns that older builds ignore and clears one of them on requests that were completed with time to spare. Grants both tables to the runtime role only, so the bot can use them before the role plan is applied again (#3310)."
     }
   }
 }

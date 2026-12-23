@@ -44,6 +44,10 @@ pub(crate) fn is_start_control(interaction: &Interaction) -> bool {
     )
 }
 
+/// The bot stops itself if it cannot tell who it is by then. A lookup about its servers can
+/// have the send lane first for six seconds, and this read takes up to five more.
+const IDENTITY: Duration = Duration::from_secs(15);
+
 const CONFIG_KEYS: &[&str] = &[
     "DISCORD_GUILD_ID",
     "TWO_ONBOARDING_MODE",
@@ -256,12 +260,11 @@ impl OnboardingRuntime {
                     .map(|value| ((*key).to_owned(), value))
             })
             .collect();
-        let identity =
-            tokio::time::timeout(Duration::from_secs(5), executor.get_json("/users/@me"))
-                .await
-                .map_err(|_| RuntimeError::Identity)?
-                .map_err(|_| RuntimeError::Identity)?
-                .ok_or(RuntimeError::Identity)?;
+        let identity = tokio::time::timeout(IDENTITY, executor.get_json("/users/@me"))
+            .await
+            .map_err(|_| RuntimeError::Identity)?
+            .map_err(|_| RuntimeError::Identity)?
+            .ok_or(RuntimeError::Identity)?;
         let bot_id = identity["id"]
             .as_str()
             .and_then(|id| id.parse().ok())

@@ -3105,7 +3105,7 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
                     if left {
                         handle_guild_delete(&queue, &GONE.to_string(), None).await.expect("queue");
                     } else {
-                        cancel_guild_purge(&queue, &GONE.to_string()).await.expect("cancel");
+                        cancel_guild_purge(&queue, &GONE.to_string(), None).await.expect("cancel");
                     }
                 });
                 moves.lock().expect("moves").push(left);
@@ -3261,7 +3261,7 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
             verdict(&check(rejoined.clone()).await),
             json!(["open", ["member_queued"], []])
         );
-        cancel_guild_purge(&admin, &GONE.to_string()).await?;
+        cancel_guild_purge(&admin, &GONE.to_string(), None).await?;
         assert_eq!(verdict(&check(rejoined.clone()).await), clear);
         // Discord knows the server but cannot serve it: not proof the bot is in it.
         let unavailable = Discord {

@@ -39,6 +39,8 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'member_ranks', 'table'),
     ('public', 'scheduled_events', 'table'),
     ('public', 'event_social_deliveries', 'admission'),
+    ('public', 'retention_alerts', 'runtime_only'),
+    ('public', 'retention_purge_checks', 'runtime_only'),
     ('public', 'counter_snapshots', 'table'),
     ('public', 'member_exclusions', 'table'),
     ('public', 'presence_probe', 'table'),

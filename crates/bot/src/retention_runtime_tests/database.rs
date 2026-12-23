@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, Mutex};
 use two_bot_cutover::retention::{handle_guild_delete, request_user_deletion, V12Cutover};
 use two_bot_testsupport::TestDatabase;
 
-pub(super) static RUNTIME_LOCK: Mutex<()> = Mutex::const_new(());
+pub(crate) static RUNTIME_LOCK: Mutex<()> = Mutex::const_new(());
 pub(super) const GUILD: &str = "111111111111111111";
 const DEPARTED: &str = "222222222222222222";
 const MEMBER: &str = "333333333333333333";
@@ -98,14 +98,30 @@ async fn tick(pool: &PgPool, mode: RetentionMode) -> (Result<(), ErrorClass>, St
     tick_with_cutover(pool, mode, V12Cutover::default()).await
 }
 
+/// A run beside a gateway that has not connected.
+async fn tick_unconfirmed(pool: &PgPool, mode: RetentionMode) -> (Result<(), ErrorClass>, String) {
+    let job = crate::retention_jobs::job_with_cutover(
+        pool.clone(),
+        mode,
+        V12Cutover::default(),
+        Arc::default(),
+    );
+    tick_job(job).await
+}
+
 async fn tick_with_cutover(
     pool: &PgPool,
     mode: RetentionMode,
     cutover: V12Cutover,
 ) -> (Result<(), ErrorClass>, String) {
+    let membership = Arc::new(Membership::outside_every_server());
+    let job = crate::retention_jobs::job_with_cutover(pool.clone(), mode, cutover, membership);
+    tick_job(job).await
+}
+
+async fn tick_job(mut registered: crate::jobs::Job) -> (Result<(), ErrorClass>, String) {
     let capture = crate::tracing_capture::global();
     let offset = capture.text().len();
-    let mut registered = crate::retention_jobs::job_with_cutover(pool.clone(), mode, cutover);
     registered.startup_jitter = Duration::ZERO;
     let actual = registered.action.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -393,7 +409,8 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
         .await
         .unwrap();
     let id = request_user_deletion(pool, GUILD, MEMBER).await.unwrap();
-    sqlx::query("UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours' WHERE request_id = $1").bind(&id).execute(pool).await.unwrap();
+    // An earlier run has noted the missed deadline.
+    sqlx::query("UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours', deadline_state = 'missed' WHERE request_id = $1").bind(&id).execute(pool).await.unwrap();
     let cutover = V12Cutover::from_setting(Some("2020-01-01T00:00:00Z"));
     for _ in 0..2 {
         let before = snapshot(pool).await;
@@ -411,6 +428,7 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
         );
         field(report, "deletions_deferred", 1);
         field(report, "deletions_overdue", 1);
+        assert_eq!(backlog_gauges(), ["0", "0", "1"]);
         field(report, "deletions_completed", 0);
         assert_eq!(
             snapshot(pool).await,
@@ -480,6 +498,429 @@ async fn runtime_surfaces_failed_guild_purge_and_retries_the_queued_work() {
 }
 
 #[tokio::test]
+async fn runtime_reports_a_purge_that_a_rejoin_cancelled_during_the_run() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT guild_id FROM members WHERE guild_id = $1 FOR UPDATE")
+        .bind(DEPARTED)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let rejoin = async {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let parked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND starts_with(query, 'DELETE FROM members'))")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                if parked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pass must reach the held row");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            two_bot_cutover::retention::cancel_guild_purge(pool, DEPARTED, None),
+        )
+        .await;
+        held.rollback().await.unwrap();
+    };
+    let ((result, logs), ()) = tokio::join!(tick(pool, RetentionMode::Execute), rejoin);
+    result.unwrap();
+    let report = report_line(&logs);
+    field(report, "guild_rows_purged", 0);
+    field(report, "guild_purges_fenced", 1);
+    field(report, "guild_purges_failed", 0);
+    field(report, "guild_purges_deferred", 0);
+    db.close().await.unwrap();
+}
+
+/// Held purges, overdue purges and overdue requests, as the alert rules read them.
+fn backlog_gauges() -> [String; 3] {
+    let text = two_bot_core::metrics::global().render(None);
+    [
+        "guild_purges_unconfirmed",
+        "guild_purges_overdue",
+        "deletions_overdue",
+    ]
+    .map(|count| {
+        let gauge = format!("two_bot_retention_{count} ");
+        let value = text.lines().find_map(|line| line.strip_prefix(&gauge));
+        value.expect("a run reports the gauge").to_owned()
+    })
+}
+
+/// Without the gateway nothing shows that the bot is out of a server. Its purge
+/// waits past the deadline, keeps its original time and says so in every run.
+#[tokio::test]
+async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadline() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    const REMOVED: &str = "SELECT enqueued_at::text FROM retention_guild_purge_queue";
+    sqlx::query("UPDATE retention_guild_purge_queue SET enqueued_at = now() - interval '73 hours'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let removed: String = sqlx::query_scalar(REMOVED).fetch_one(pool).await.unwrap();
+    for (mode, deleted) in [(RetentionMode::DryRun, 0), (RetentionMode::Execute, 1)] {
+        let (result, logs) = tick_unconfirmed(pool, mode).await;
+        result.unwrap();
+        assert!(logs.lines().any(|line| line.starts_with("WARN ")
+            && line.contains(DEPARTED)
+            && line.contains("the bot may be in this server")));
+        let report = report_line(&logs);
+        assert!(report.starts_with("WARN "));
+        field(report, "guild_purges_unconfirmed", 1);
+        field(report, "guild_purges_overdue", 1);
+        assert_eq!(backlog_gauges(), ["1", "1", "0"]);
+        field(report, "guild_rows_purged", 0);
+        field(report, "guild_purges_failed", 0);
+        field(report, "guild_purges_deferred", 0);
+        field(report, "guild_purges_fenced", 0);
+        field(report, "deletions_completed", 1);
+        field(report, "presence_raw_deleted", 1);
+        let expired: i64 = sqlx::query_scalar("SELECT 1 - count(*) FROM presence_probe")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(expired, deleted);
+        let still: String = sqlx::query_scalar(REMOVED).fetch_one(pool).await.unwrap();
+        assert_eq!(still, removed);
+    }
+    let (result, logs) = tick(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    let report = report_line(&logs);
+    field(report, "guild_purges_unconfirmed", 0);
+    field(report, "guild_rows_purged", 3);
+    assert_eq!(backlog_gauges(), ["0", "1", "0"], "purged, but too late");
+    tick(pool, RetentionMode::Execute).await.0.unwrap();
+    assert_eq!(backlog_gauges(), ["0", "0", "0"]);
+    db.close().await.unwrap();
+}
+
+/// A run can come before READY or while the connection is down. The purge that it holds may
+/// be due before the next cadence, so a run has to follow soon after the bot can tell.
+#[tokio::test]
+async fn a_run_follows_soon_once_the_bot_can_tell_that_it_is_out() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let membership = Arc::new(Membership::default());
+    let job = crate::retention_jobs::job_with_cutover(
+        pool.clone(),
+        RetentionMode::Execute,
+        V12Cutover::default(),
+        Arc::clone(&membership),
+    );
+    let next = || {
+        job.cadence_source
+            .as_ref()
+            .map_or(job.cadence, |live| live())
+    };
+    let queued = async || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM retention_guild_purge_queue")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    for when in ["before READY", "without a connection"] {
+        handle_guild_delete(pool, DEPARTED, None).await.unwrap();
+        (job.action)().await.unwrap();
+        assert_eq!(queued().await, 1, "{when}");
+        assert_eq!(next(), job.cadence, "{when}: no run can help yet");
+        membership.ready_without_servers();
+        assert!(next() <= Duration::from_secs(60), "{when}: it can now");
+        (job.action)().await.unwrap();
+        assert_eq!(queued().await, 0, "{when}");
+        assert_eq!(next(), job.cadence, "{when}: nothing waits");
+        membership.disconnected();
+    }
+    db.close().await.unwrap();
+}
+
+/// The database keeps no trace of an alert that it cannot store. The gauge does, also
+/// when the next run finds nothing wrong, until a run stores it.
+#[tokio::test]
+async fn runtime_reports_an_alert_that_it_could_not_store() {
+    use RetentionMode::{DryRun, Execute};
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    let sql = async |sql| sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    let unrecorded = || {
+        let text = two_bot_core::metrics::global().render(None);
+        let gauge = |line: &str| {
+            line.strip_prefix("two_bot_retention_alert_unrecorded ")?
+                .parse()
+                .ok()
+        };
+        text.lines().find_map(gauge)
+    };
+    let alerts = async || -> Vec<(i64, i64)> {
+        sqlx::query_as(
+            "SELECT guild_purges_unconfirmed, guild_purges_overdue FROM retention_alerts",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    sql("ALTER TABLE retention_alerts RENAME TO missing").await;
+    let (result, logs) = tick_unconfirmed(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    assert!(logs.contains("retention alert not recorded"));
+    assert_eq!(
+        (backlog_gauges(), unrecorded()),
+        (["1", "0", "0"].map(String::from), Some(1))
+    );
+
+    sql("DELETE FROM retention_guild_purge_queue").await;
+    for mode in [Execute, DryRun] {
+        tick(pool, mode).await.0.unwrap();
+        assert_eq!(
+            (backlog_gauges(), unrecorded()),
+            (["0", "0", "0"].map(String::from), Some(1))
+        );
+    }
+    sql("ALTER TABLE missing RENAME TO retention_alerts").await;
+    for mode in [Execute, Execute, DryRun] {
+        tick(pool, mode).await.0.unwrap();
+        assert_eq!((alerts().await, unrecorded()), (vec![(1, 0)], Some(0)));
+    }
+
+    // The job's timeout stops a run that waits for the table.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE retention_purge_checks")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let job = crate::retention_jobs::job(pool.clone(), RetentionMode::Execute, Arc::default());
+    let run = tokio::time::timeout(Duration::from_millis(300), (job.action)());
+    run.await.unwrap_err();
+    assert_eq!(unrecorded(), Some(1));
+    lock.rollback().await.unwrap();
+    tick(pool, RetentionMode::Execute).await.0.unwrap();
+    assert_eq!(unrecorded(), Some(0));
+
+    // The database is out of reach.
+    let gone = PgPool::connect_lazy_with(pool.connect_options().as_ref().clone());
+    gone.close().await;
+    tick(&gone, RetentionMode::Execute).await.0.unwrap_err();
+    assert_eq!(unrecorded(), Some(1));
+    assert_eq!(alerts().await, [(1, 0)], "still one alert");
+    db.close().await.unwrap();
+}
+
+/// A run has settled its alerts and still deletes old events. A late return that nothing
+/// takes a word about is news that this run does not know, so its end must not hide it.
+#[tokio::test]
+async fn runtime_keeps_the_signal_of_a_return_that_is_newer_than_the_run() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    let sql = async |sql| sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    let signal = || {
+        let text = two_bot_core::metrics::global().render(None);
+        text.contains("two_bot_retention_alert_unrecorded 1")
+    };
+    sql("DELETE FROM retention_guild_purge_queue;
+         INSERT INTO event_store (event_type, guild_id, user_id, event_time, dedup_key,
+                                  presence_status, activity_type)
+         VALUES ('PRESENCE_UPDATE', '999999999999999999', '888888888888888888',
+                 now() - interval '31 days', 'raw-expiry-waits', 'online', 0);")
+    .await;
+    let mut raw_expiry_waits = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM event_store FOR UPDATE")
+        .execute(&mut *raw_expiry_waits)
+        .await
+        .unwrap();
+    let job = crate::retention_jobs::job(pool.clone(), RetentionMode::Execute, Arc::default());
+    let returns = async {
+        const WAITS: &str = "SELECT count(*) = 1 FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !sqlx::query_scalar::<_, bool>(WAITS)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the run must reach the raw expiry");
+        sql(
+            "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+             VALUES ('777777777777777777', now() - interval '73 hours');
+             CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+                 'BEGIN RAISE EXCEPTION ''refused''; END';
+             CREATE TRIGGER refuse BEFORE UPDATE ON retention_guild_purge_queue
+                 FOR EACH ROW EXECUTE FUNCTION refuse();
+             ALTER TABLE retention_purge_checks RENAME TO missing",
+        )
+        .await;
+        let back = two_bot_cutover::retention::cancel_guild_purge(pool, "777777777777777777", None);
+        assert!(!back.await.unwrap());
+        assert!(signal());
+        raw_expiry_waits.rollback().await.unwrap();
+    };
+    let (ended, ()) = tokio::join!((job.action)(), returns);
+    ended.unwrap();
+    assert!(signal(), "the run that began before the return hides it");
+    sql("DROP TRIGGER refuse ON retention_guild_purge_queue;
+         ALTER TABLE missing RENAME TO retention_purge_checks")
+    .await;
+    tick_unconfirmed(pool, RetentionMode::Execute)
+        .await
+        .0
+        .unwrap();
+    assert!(!signal(), "the next run has raised the alert");
+    let alerts: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT guild_purges_unconfirmed, guild_purges_overdue FROM retention_alerts",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(alerts, [(1, 1)]);
+    db.close().await.unwrap();
+}
+
+/// The purge and the request are settled before raw expiry starts, so its failure
+/// must not hide what they reported.
+#[tokio::test]
+async fn runtime_reports_committed_work_when_raw_expiry_fails() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    sqlx::raw_sql(
+        "UPDATE retention_guild_purge_queue SET enqueued_at = now() - interval '73 hours';
+         UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours';
+         INSERT INTO event_store (event_type, guild_id, user_id, event_time, dedup_key,
+                                  presence_status, activity_type)
+         VALUES ('PRESENCE_UPDATE', '999999999999999999', '888888888888888888',
+                 now() - interval '31 days', 'raw-expiry-fails', 'online', 0);
+         CREATE TABLE raw_expiry_wedge (id BIGINT PRIMARY KEY REFERENCES event_store(id));
+         INSERT INTO raw_expiry_wedge SELECT id FROM event_store;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    two_bot_core::metrics::global().set_retention_backlog(Default::default());
+    let (result, logs) = tick_unconfirmed(pool, RetentionMode::Execute).await;
+    assert_eq!(result, Err(ErrorClass::Database));
+    assert!(logs.contains("retention_raw_expiry_failed"));
+    assert_eq!(backlog_gauges(), ["1", "1", "1"]);
+    db.close().await.unwrap();
+}
+
+/// Member deletions that ever missed their deadline or may have, as the alert rule reads it.
+fn deletions_missed() -> Option<u64> {
+    let text = two_bot_core::metrics::global().render(None);
+    let gauge = |line: &str| {
+        line.strip_prefix("two_bot_retention_deletions_missed ")?
+            .parse()
+            .ok()
+    };
+    text.lines().find_map(gauge)
+}
+
+/// The timeout or a crash can end a run between a late deletion and its report, and the
+/// next run can be hours away. A second late request counts too, while the first is open.
+#[tokio::test]
+async fn runtime_reports_a_late_deletion_of_a_run_that_was_stopped() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    sqlx::raw_sql(
+        "UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours';
+         INSERT INTO event_store (event_type, guild_id, user_id, event_time, dedup_key,
+                                  presence_status, activity_type)
+         VALUES ('PRESENCE_UPDATE', '999999999999999999', '888888888888888888',
+                 now() - interval '31 days', 'raw-expiry-waits', 'online', 0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut raw_expiry_waits = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM event_store FOR UPDATE")
+        .execute(&mut *raw_expiry_waits)
+        .await
+        .unwrap();
+    two_bot_core::metrics::global().set_retention_backlog(Default::default());
+    let job = crate::retention_jobs::job(pool.clone(), RetentionMode::Execute, Arc::default());
+    let deleted = async {
+        const DONE: &str = "SELECT status = 'completed' FROM retention_deletion_requests";
+        while !sqlx::query_scalar::<_, bool>(DONE)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        ended = (job.action)() => panic!("the run was not stopped: {ended:?}"),
+        () = deleted => {}
+    }
+    raw_expiry_waits.rollback().await.unwrap();
+    assert_eq!(
+        backlog_gauges(),
+        ["0", "0", "0"],
+        "it had no time to report"
+    );
+    const FIVE_HOURS_LATER: &str = "UPDATE retention_deletion_requests SET
+         requested_at = requested_at - interval '5 hours',
+         completed_at = completed_at - interval '5 hours'";
+    sqlx::query(FIVE_HOURS_LATER).execute(pool).await.unwrap();
+    tick(pool, RetentionMode::Execute).await.0.unwrap();
+    assert_eq!(backlog_gauges(), ["0", "0", "0"], "nothing waits any more");
+    assert_eq!(deletions_missed(), Some(1));
+
+    // Two requests that a hold keeps open. The first is late, then both are.
+    sqlx::query("CREATE TABLE retention_uncovered_fixture (guild_id TEXT, member_id TEXT)")
+        .execute(pool)
+        .await
+        .unwrap();
+    for guild in ["444444444444444444", "555555555555555555"] {
+        request_user_deletion(pool, guild, MEMBER).await.unwrap();
+        sqlx::query("UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours' WHERE guild_id = $1")
+            .bind(guild)
+            .execute(pool)
+            .await
+            .unwrap();
+        let before = deletions_missed().unwrap();
+        for _ in 0..2 {
+            tick(pool, RetentionMode::Execute).await.0.unwrap();
+            assert_eq!(deletions_missed(), Some(before + 1), "counted once");
+        }
+    }
+    sqlx::query("DROP TABLE retention_uncovered_fixture")
+        .execute(pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        tick(pool, RetentionMode::Execute).await.0.unwrap();
+        assert_eq!(
+            deletions_missed(),
+            Some(3),
+            "completed, and still on record"
+        );
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn runtime_schema_gap_defers_deletions_and_guild_purges_and_retries_after_repair() {
     let _serial = RUNTIME_LOCK.lock().await;
     let Some(db) = database().await else { return };
@@ -541,6 +982,55 @@ async fn runtime_schema_gap_defers_deletions_and_guild_purges_and_retries_after_
         .await
         .unwrap();
     assert_eq!(queued, 0, "repaired run must purge the deferred guild");
+    db.close().await.unwrap();
+}
+
+/// The exact time of a removal stays in the queue. A log may say how long the
+/// purge has waited.
+#[tokio::test]
+async fn runtime_logs_name_a_queued_server_and_its_wait_but_not_when_it_was_queued() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    sqlx::raw_sql(
+        "UPDATE retention_guild_purge_queue SET enqueued_at = '2026-02-03 04:05:06.789012+00';
+         CREATE TABLE retention_uncovered_fixture (guild_id TEXT, member_id TEXT)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (result, gapped) = tick(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    let warning = gapped
+        .lines()
+        .find(|line| line.contains("retention guild purges deferred by schema coverage"))
+        .unwrap();
+    assert!(warning.starts_with("WARN ") && warning.contains("retention_uncovered_fixture"));
+    let waited = warning
+        .split_once(&format!("guilds=[(\"{DEPARTED}\", "))
+        .and_then(|(_, rest)| rest.split_once(")]"))
+        .and_then(|(waited, _)| waited.parse::<u64>().ok());
+    assert!(
+        waited.is_some_and(|secs| secs > 72 * 3600),
+        "only the server and its wait in seconds: {warning}"
+    );
+
+    let (result, dry_run) = tick(pool, RetentionMode::DryRun).await;
+    result.unwrap();
+    sqlx::query("DROP TABLE retention_uncovered_fixture")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (result, held) = tick_unconfirmed(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    let (result, purged) = tick(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    for logs in [gapped, dry_run, held, purged] {
+        for time in ["4:05:06", "789012", "1770091506"] {
+            assert!(!logs.contains(time), "the exact queue time: {logs}");
+        }
+    }
     db.close().await.unwrap();
 }
 

@@ -13,6 +13,17 @@ use std::{
     time::Duration,
 };
 
+/// Deletion work that needs a person, as the last retention run left it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetentionBacklog {
+    /// Server purges held because the bot may be in the server.
+    pub guild_purges_unconfirmed: u64,
+    /// Server purges that missed their deadline.
+    pub guild_purges_overdue: u64,
+    /// Member deletion requests that missed their deadline.
+    pub deletions_overdue: u64,
+}
+
 /// Scrape-time input, not a second retained guard or counter registry.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RestGuardSnapshot {
@@ -153,6 +164,7 @@ pub const JOBS: &[&str] = &[
     "voice_heat",
     "retention",
     "event_social",
+    "retention_alerts",
     "giveaway_countdown",
     "giveaway_draw",
     "other",
@@ -186,7 +198,7 @@ impl JobErrorClass {
     }
 }
 
-/// Complete error-class allowlist. With `JOBS`, this yields 154 fixed series.
+/// Complete error-class allowlist. With `JOBS`, this yields 161 fixed series.
 pub const JOB_ERROR_CLASSES: &[JobErrorClass] = &[
     JobErrorClass::Database,
     JobErrorClass::Rest,
@@ -973,6 +985,15 @@ struct Values {
     /// process restart, so the runbook pairs it with the error log line. No
     /// guild id, SQLSTATE or error text ever becomes a label.
     retention_replay_needed: u64,
+    /// `None` until the first retention run, so a restart cannot read as recovered.
+    retention_backlog: Option<RetentionBacklog>,
+    /// `None` until the first run that may raise an alert has ended.
+    retention_alert_unrecorded: Option<bool>,
+    retention_returns_unrecorded: u64,
+    /// `None` until this process has read it from the database.
+    retention_deletions_missed: Option<u64>,
+    /// `None` until READY has listed the servers.
+    configured_guild_absent: Option<bool>,
     /// Ticket component interactions refused before spawning because the
     /// runtime or the member was saturated. Label-free counter; resets on
     /// process restart, so the runbook pairs it with the sampled saturation
@@ -1820,6 +1841,66 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.retention_replay_needed = values.retention_replay_needed.saturating_add(1);
+    }
+
+    /// Replace the counts after every retention run.
+    pub fn set_retention_backlog(&self, backlog: RetentionBacklog) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_backlog = Some(backlog);
+    }
+
+    /// Could the last retention run not store its alert? The database keeps no trace of
+    /// that, so this must not depend on it. `returns` is what
+    /// [`Self::retention_returns_unrecorded`] said when the run began. The run knows
+    /// nothing of a later one.
+    pub fn set_retention_alert_unrecorded(&self, unrecorded: bool, returns: u64) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_alert_unrecorded =
+            Some(unrecorded || values.retention_returns_unrecorded > returns);
+    }
+
+    /// A server came back late, and nothing took that down.
+    pub fn retention_return_unrecorded(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_returns_unrecorded = values.retention_returns_unrecorded.saturating_add(1);
+        values.retention_alert_unrecorded = Some(true);
+    }
+
+    /// How often that has happened.
+    #[must_use]
+    pub fn retention_returns_unrecorded(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retention_returns_unrecorded
+    }
+
+    /// Member deletions that ever missed their deadline or may have. The database keeps
+    /// the count, so it goes on after a restart.
+    pub fn set_retention_deletions_missed(&self, missed: u64) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_deletions_missed = Some(missed);
+    }
+
+    /// Is the connected bot outside its configured server?
+    pub fn set_configured_guild_absent(&self, absent: bool) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.configured_guild_absent = Some(absent);
     }
 
     /// One auxiliary leveling drain skipped for a missing table or grant.
@@ -3028,6 +3109,36 @@ impl Metrics {
             "counter",
             values.retention_replay_needed,
         );
+        if let Some(backlog) = values.retention_backlog {
+            for (name, count) in [
+                (
+                    "two_bot_retention_guild_purges_unconfirmed",
+                    backlog.guild_purges_unconfirmed,
+                ),
+                (
+                    "two_bot_retention_guild_purges_overdue",
+                    backlog.guild_purges_overdue,
+                ),
+                (
+                    "two_bot_retention_deletions_overdue",
+                    backlog.deletions_overdue,
+                ),
+            ] {
+                scalar(&mut out, name, "gauge", count);
+            }
+        }
+        if let Some(unrecorded) = values.retention_alert_unrecorded {
+            let name = "two_bot_retention_alert_unrecorded";
+            scalar(&mut out, name, "gauge", u64::from(unrecorded));
+        }
+        if let Some(absent) = values.configured_guild_absent {
+            let name = "two_bot_configured_guild_absent";
+            scalar(&mut out, name, "gauge", u64::from(absent));
+        }
+        if let Some(missed) = values.retention_deletions_missed {
+            let name = "two_bot_retention_deletions_missed";
+            scalar(&mut out, name, "gauge", missed);
+        }
         scalar(
             &mut out,
             "two_bot_ticket_component_drops_total",
@@ -3592,7 +3703,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 22);
+            assert_eq!(JOBS.len(), 23);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3641,7 +3752,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 22);
+            assert_eq!(JOBS.len(), 23);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -4437,6 +4548,58 @@ mod tests {
         assert_eq!(series.len(), 1);
         let (_, value) = series[0].rsplit_once(' ').unwrap();
         assert!(value.parse::<f64>().is_ok(), "bad sample: {}", series[0]);
+    }
+
+    #[test]
+    fn retention_backlog_gauges_are_absent_until_a_run_reports() {
+        let metrics = Metrics::default();
+        let gauges = |metrics: &Metrics| -> Vec<String> {
+            let text = metrics.render(None);
+            let gauge = |line: &&str| {
+                ["guild_purges", "deletions", "alert"]
+                    .iter()
+                    .any(|name| line.starts_with(&format!("two_bot_retention_{name}_")))
+            };
+            text.lines().filter(gauge).map(str::to_owned).collect()
+        };
+        assert!(gauges(&metrics).is_empty());
+        metrics.set_retention_backlog(RetentionBacklog::default());
+        metrics.set_retention_backlog(RetentionBacklog {
+            guild_purges_unconfirmed: 3,
+            guild_purges_overdue: 2,
+            deletions_overdue: 1,
+        });
+        assert_eq!(gauges(&metrics).len(), 3);
+        metrics.set_retention_alert_unrecorded(true, 0);
+        metrics.set_retention_deletions_missed(4);
+        assert_eq!(
+            gauges(&metrics),
+            [
+                "two_bot_retention_guild_purges_unconfirmed 3",
+                "two_bot_retention_guild_purges_overdue 2",
+                "two_bot_retention_deletions_overdue 1",
+                "two_bot_retention_alert_unrecorded 1",
+                "two_bot_retention_deletions_missed 4",
+            ]
+        );
+    }
+
+    #[test]
+    fn configured_guild_gauge_is_absent_until_ready() {
+        let metrics = Metrics::default();
+        let gauge = |metrics: &Metrics| {
+            let text = metrics.render(None);
+            let value = |line: &str| {
+                let value = line.strip_prefix("two_bot_configured_guild_absent ")?;
+                Some(value.to_owned())
+            };
+            text.lines().find_map(value)
+        };
+        assert_eq!(gauge(&metrics), None);
+        for (absent, value) in [(true, "1"), (false, "0")] {
+            metrics.set_configured_guild_absent(absent);
+            assert_eq!(gauge(&metrics).as_deref(), Some(value));
+        }
     }
 
     #[test]
