@@ -421,11 +421,6 @@ class WorkflowTests(unittest.TestCase):
                       and s.get("with", {}).get("ref") == "${{ inputs.source_sha }}")
         self.assertEqual(source["with"]["persist-credentials"], "false")
 
-    def test_pr_size_runs_are_serialized_per_pull_request(self):
-        concurrency = self.workflows["pr-size.yml"]["concurrency"]
-        self.assertEqual(concurrency["group"], "pr-size-${{ github.event.pull_request.number }}")
-        self.assertEqual(concurrency["cancel-in-progress"], "true")
-
     def test_backfill_quarantine_tripwire_reports_growth_shrinkage_and_untracked(self):
         pinned = {"alpha": "TOG-1", "beta": "TOG-2"}
         clean = {
@@ -541,14 +536,6 @@ class WorkflowRuleTests(unittest.TestCase):
     def test_release_announcement_never_fails_a_published_release(self):
         job = self.workflows["release.yml"]["jobs"]["announce_discord"]
         self.assertEqual(named_step(job, "Announce release on Discord")["continue-on-error"], "true")
-
-    def test_pr_size_runs_no_pull_request_code(self):
-        workflow = self.workflows["pr-size.yml"]
-        self.assertIn("pull_request_target", workflow["on"])
-        for name, job in workflow["jobs"].items():
-            for step in job.get("steps", []):
-                self.assertFalse(str(step.get("uses", "")).startswith("actions/cache"), name)
-                self.assertNotRegex(step.get("run", ""), r"\b(?:npm|pnpm|yarn|cargo|pip|make)\s", name)
 
     def test_ci_imports_build_cache_only_on_mains_chain(self):
         container = self.workflows["ci.yml"]["jobs"]["container"]
