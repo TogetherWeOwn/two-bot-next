@@ -619,6 +619,10 @@ async fn a_return_goes_through_whatever_takes_its_word() {
                  UPDATE retention_purge_checks SET due_at = due_at - interval '1 minute'",
             )
             .await;
+            if reported {
+                removed(pool, HELD, "71 hours").await;
+                assert_eq!(raised(pool).await, [(1, 0)], "the old breach is no news");
+            }
             let alerts = match (locked, looked && !reported) {
                 (false, _) => alerts,
                 (true, true) => vec![(1, 0)],
@@ -739,12 +743,14 @@ async fn a_run_waits_until_the_one_before_it_has_ended() {
     db.close().await.unwrap();
 }
 
-/// Its connection dies while the row is locked. The next one can still leave the word.
+/// Its connection dies while the row is locked. The next one can still leave the word,
+/// even if the checks are out of reach.
 #[tokio::test]
 async fn a_late_return_that_loses_its_connection_raises_one_alert() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
     unseen_since(pool, false, "-1 second").await;
+    execute(pool, "ALTER TABLE retention_purge_checks RENAME TO missing").await;
     let mut held = pool.begin().await.unwrap();
     sqlx::query("SELECT FROM retention_guild_purge_queue FOR UPDATE")
         .execute(&mut *held)
@@ -770,6 +776,7 @@ async fn a_late_return_that_loses_its_connection_raises_one_alert() {
     };
     let (back, ()) = tokio::join!(cancel_guild_purge(pool, HELD, None), kill);
     assert!(back.unwrap());
+    execute(pool, "ALTER TABLE missing RENAME TO retention_purge_checks").await;
     assert_eq!(after_clean_runs(pool).await, [(0, 1)]);
     db.close().await.unwrap();
 }
