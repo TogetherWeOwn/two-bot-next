@@ -4,9 +4,11 @@
 `side_by_side.py start <program> <arguments>` waits for a free slot, starts the program in
 the background and returns. As cargo's target runner it does that for every test program.
 `side_by_side.py finish` waits for all of them, prints their output and fails if any failed.
+Each start is also recorded in runs.jsonl, for check_skipped_tests.py.
 """
 
 import fcntl
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -76,6 +78,8 @@ def start(command):
     number = len(list(folder.glob("*.log")))
     log = folder / f"{number:04}-{Path(command[0]).name}.log"
     log.touch()
+    with open(folder / "runs.jsonl", "a") as runs:
+        runs.write(json.dumps(command) + "\n")
     if os.fork():
         return 0
     os.setsid()

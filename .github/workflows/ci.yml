@@ -412,10 +412,13 @@ jobs:
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="python3 $GITHUB_WORKSPACE/scripts/ci/side_by_side.py start"
           export SIDE_BY_SIDE_DIR="$RUNNER_TEMP/side-by-side"
-          cargo test -p two-bot-testsupport --test '*' --locked
+          cargo test -p two-bot-testsupport --test '*' --locked \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/test-programs.jsonl"
 
       - name: Build every test
-        run: cargo test --workspace --lib --bins --test '*' --features two-bot-core/db --locked --no-run
+        run: |
+          cargo test --workspace --lib --bins --test '*' --features two-bot-core/db --locked --no-run \
+            --message-format=json-render-diagnostics >> "$RUNNER_TEMP/test-programs.jsonl"
 
       - name: Prepare synthetic RSVP reply capture
         id: rsvp_reply_capture
@@ -499,7 +502,14 @@ jobs:
           test "$elapsed" -lt 30
 
       - name: cargo test (docs)
-        run: cargo test --workspace --doc --features two-bot-core/db --locked
+        run: |
+          cargo test --workspace --doc --features two-bot-core/db --locked
+          cargo test --workspace --doc --features two-bot-core/db --locked -- --list --ignored > "$RUNNER_TEMP/ignored-doc-tests.txt"
+
+      - name: No test was left out
+        run: |
+          python3 scripts/ci/check_skipped_tests.py "$RUNNER_TEMP/test-programs.jsonl" \
+            "$RUNNER_TEMP/side-by-side/runs.jsonl" "$RUNNER_TEMP/ignored-doc-tests.txt"
 
       - name: Measure metrics RSS (local fixtures only)
         run: cargo run -p two-bot-core --example metrics_rss --locked

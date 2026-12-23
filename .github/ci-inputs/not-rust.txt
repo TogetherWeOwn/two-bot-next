@@ -37,10 +37,12 @@ docs
 scripts
 :(exclude)scripts/cargo_cache.py
 :(exclude)scripts/check-docker-manifests.py
+:(exclude)scripts/ci/check_skipped_tests.py
 :(exclude)scripts/ci/share_test_programs.py
 :(exclude)scripts/ci/side_by_side.py
 :(exclude)scripts/ci/test_generated_command_reference.py
 :(exclude)scripts/generate_command_reference.py
+:(exclude)scripts/script_intake.py
 :(exclude)scripts/staging_recovery_inventory.sql
 :(exclude)scripts/test-docker-deps.py
 t3.json
