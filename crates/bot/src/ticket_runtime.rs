@@ -20,7 +20,10 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 use twilight_model::{application::interaction::Interaction, guild::Permissions};
-use two_bot_core::{funnel::now_millis_for_test, metrics, settings::LiveSettings, tickets::*};
+use two_bot_core::{
+    funnel::now_millis_for_test, metrics, send_admission::IN_FLIGHT_LEASE_MS,
+    settings::LiveSettings, tickets::*,
+};
 use two_bot_cutover::{
     retention::V12Cutover,
     tickets::{OpenResult, StoreError, TicketStore},
@@ -39,6 +42,12 @@ const RECOVERY_TIMEOUT: Duration = Duration::from_secs(240);
 const PURGE_TIMEOUT: Duration = Duration::from_secs(60);
 const BUTTON_TIMEOUT: Duration = Duration::from_secs(120);
 const LANE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an opening waits for another call to give the send lane back. A call has
+/// it for up to 5 seconds, and for up to one more to settle.
+const OPEN_LANE_WAIT: Duration = Duration::from_secs(6);
+/// An opening that is undone also waits for the lease of a call that never settled.
+const UNDO_LANE_WAIT: Duration = Duration::from_millis(IN_FLIGHT_LEASE_MS as u64 + 5_000);
+const LANE_POLL: Duration = Duration::from_millis(100);
 const RECOVERY_ITEM_TIMEOUT: Duration = Duration::from_secs(20);
 const RECOVERY_ROWS_BUDGET: Duration = Duration::from_secs(180);
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(6);
@@ -123,6 +132,24 @@ async fn bounded<T>(duration: Duration, work: impl Future<Output = Result<T>>) -
     tokio::time::timeout(duration, work)
         .await
         .unwrap_or(Err(Failure::Timeout))
+}
+
+/// Try again while another call has the send lane. That refusal proves that nothing was
+/// sent. Every other failure ends this, and so does the first refusal after `wait`.
+async fn once_send_lane_is_free<T, F>(wait: Duration, attempt: impl Fn() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let deadline = Instant::now() + wait;
+    loop {
+        let result = attempt().await;
+        if !matches!(&result, Err(error) if error.send_lane_is_taken())
+            || Instant::now() >= deadline
+        {
+            return result;
+        }
+        tokio::time::sleep(LANE_POLL).await;
+    }
 }
 
 /// The gateway owns this scope. Dropping a cancelled shard also cancels all
@@ -513,6 +540,10 @@ impl Failure {
             | Self::TicketClaimedBy(_)
             | Self::TicketNotOpen => ErrorClass::Rest,
         }
+    }
+    /// True only if another call has the send lane, so that nothing was sent.
+    fn send_lane_is_taken(&self) -> bool {
+        matches!(self, Self::Rest(error) if error.is_admission_blocked())
     }
     /// True only for SQL storage failures (pool, connection or query), never
     /// for domain refusals. Warn enrichment skips its decorating store
@@ -1042,10 +1073,13 @@ impl TicketRuntime {
     async fn open(&self, opener: &str, username: &str) -> Result<String> {
         let config = self.live_config();
         let bot_id = self.bot_id()?;
-        let category = self
-            .executor
-            .fetch_ticket_channel(&config.category_id)
-            .await?;
+        let category = once_send_lane_is_free(OPEN_LANE_WAIT, || async {
+            Ok(self
+                .executor
+                .fetch_ticket_channel(&config.category_id)
+                .await?)
+        })
+        .await?;
         match category {
             ChannelPresence::Present(doc) => self.validate_channel(&doc, &config.category_id, 4)?,
             ChannelPresence::Absent => return Err(Failure::InvalidEvidence),
@@ -1096,22 +1130,24 @@ impl TicketRuntime {
             None => TranscriptNotice::NinetyDays,
         };
         self.store.choose_notice(&ticket.id, notice).await?;
-        let channel = match self
-            .executor
-            .create_ticket_channel(&TicketChannelRequest {
-                guild_id: &config.guild_id,
-                category_id: &config.category_id,
-                staff_role_id: &config.staff_role_id,
-                bot_id: &bot_id,
-                opener_id: opener,
-                username,
-                reservation_id: &ticket.id,
-            })
-            .await
-        {
+        let request = TicketChannelRequest {
+            guild_id: &config.guild_id,
+            category_id: &config.category_id,
+            staff_role_id: &config.staff_role_id,
+            bot_id: &bot_id,
+            opener_id: opener,
+            username,
+            reservation_id: &ticket.id,
+        };
+        let created = once_send_lane_is_free(OPEN_LANE_WAIT, || async {
+            Ok(self.executor.create_ticket_channel(&request).await?)
+        });
+        let channel = match created.await {
             Ok(channel) => channel,
             Err(error) => {
-                if error.is_safe_pre_mutation() {
+                let refused =
+                    matches!(&error, Failure::Rest(error) if error.is_safe_pre_mutation());
+                if refused || error.send_lane_is_taken() {
                     let prior = ticket.status.as_str();
                     if self.store.abandon_creating(&ticket.id).await? {
                         emit_lifecycle(
@@ -1131,15 +1167,16 @@ impl TicketRuntime {
                         );
                     }
                 }
-                return Err(error.into());
+                return Err(error);
             }
         };
         let ticket = self.store.start_notice(&ticket.id, &channel).await?;
-        if let Err(error) = self.post_notice(&ticket, &channel).await {
+        let posted = once_send_lane_is_free(OPEN_LANE_WAIT, || self.post_notice(&ticket, &channel));
+        if let Err(error) = posted.await {
             self.store
                 .queue_open_rollback(&ticket.id, now_millis_for_test())
                 .await?;
-            self.cleanup(&ticket.id, &channel).await?;
+            once_send_lane_is_free(UNDO_LANE_WAIT, || self.cleanup(&ticket.id, &channel)).await?;
             return Err(error);
         }
         Ok(format!("Your ticket is ready: <#{channel}>."))
@@ -1996,3 +2033,7 @@ mod open_explanation_acceptance_tests;
 #[cfg(test)]
 #[path = "ticket_notice_tests.rs"]
 mod notice_tests;
+
+#[cfg(test)]
+#[path = "ticket_lane_tests.rs"]
+mod lane_tests;
