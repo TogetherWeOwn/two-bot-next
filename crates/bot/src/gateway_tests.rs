@@ -198,7 +198,6 @@ fn event(kind: EventType, at: &str) -> FunnelEvent {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn gateway_transaction_rolls_back_effects_and_sequence_and_rejects_replay() {
     let db = TestDb::new().await;
     let first = event(EventType::FirstMessage, "2026-09-29T12:00:00.000Z");
@@ -285,7 +284,6 @@ async fn gateway_transaction_rolls_back_effects_and_sequence_and_rejects_replay(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn gateway_stale_session_is_cleared_before_boot() {
     let db = TestDb::new().await;
     let mut saved = checkpoint("expired", 42, RESUME_URL);
@@ -669,7 +667,6 @@ async fn spawn_runner_with_store(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn http_shutdown_stops_the_real_gateway_runner_and_preserves_checkpoint() {
     let db = TestDb::new().await;
     let mut mock = MockGateway::new(false, false).await;
@@ -697,7 +694,6 @@ async fn http_shutdown_stops_the_real_gateway_runner_and_preserves_checkpoint() 
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn pending_readyz_request_observes_drain_after_database_acquisition() {
     use axum::{
         body::Body,
@@ -734,7 +730,6 @@ async fn pending_readyz_request_observes_drain_after_database_acquisition() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members() {
     let db = TestDb::new().await;
     let add = |sequence, guild, id| {
@@ -836,7 +831,6 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn gateway_invalid_session_falls_back_to_identify_and_replaces_checkpoint() {
     let db = TestDb::new().await;
     let mut mock = MockGateway::new(true, false).await;

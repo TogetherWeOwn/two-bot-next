@@ -236,7 +236,6 @@ async fn wait_put(rest: &MockRest) -> Vec<crate::discord_test_common::RestReques
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn boot_registry_keeps_seeded_custom_row_on_fresh_ready() {
     let db = TestDb::new().await;
     seed_faq(&db).await;
@@ -361,7 +360,6 @@ async fn assert_one_retry_then_clear(db: &TestDb, rest: &MockRest) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn resumed_republishes_full_set_when_registry_resync_pending() {
     let db = TestDb::new().await;
     seed_faq(&db).await;

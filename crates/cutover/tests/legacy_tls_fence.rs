@@ -15,7 +15,7 @@
 //!   plaintext startup, a `require` client opens with an SSLRequest), so a
 //!   fence that strips or ignores the mode instead of enforcing it fails;
 //! - `legacy_copy --plan` stays offline and unaffected;
-//! - against the disposable test Postgres (ignored test), the same local
+//! - against the disposable test Postgres, the same local
 //!   endpoints refuse under the default policy and verify green only with an
 //!   explicit `local-only` opt-in, in both source and target positions.
 //!
@@ -326,6 +326,7 @@ fn legacy_copy_applies_url_sslmode_to_the_socket() {
 
 fn test_database_url_allowed(url: &str, github_actions: bool) -> bool {
     url == "postgres://agent_test@agent-testdb:5432/agent_test"
+        || url == "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"
         || (github_actions && url == "postgres://agent_test@127.0.0.1:5432/agent_test")
 }
 
@@ -349,7 +350,6 @@ INSERT INTO next_members VALUES
 "#;
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service behind TWO_TEST_DATABASE_URL guard"]
 async fn legacy_verify_policy_gates_the_real_test_endpoints() {
     use sqlx::{
         postgres::{PgConnectOptions, PgSslMode},

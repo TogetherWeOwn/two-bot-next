@@ -57,7 +57,6 @@ const UNPROVEN: [Evidence; 8] = [
 ];
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn cleanup_pending_open_rollback_revalidates_proof_on_each_retry() {
     let mut failures = Vec::new();
     for evidence in UNPROVEN {
@@ -221,7 +220,6 @@ async fn recover_open(evidence: Evidence) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn open_missing_controls_refuses_unproven_receipts_before_posting() {
     let mut failures = Vec::new();
     for evidence in UNPROVEN {
@@ -231,7 +229,6 @@ async fn open_missing_controls_refuses_unproven_receipts_before_posting() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn open_missing_controls_with_full_proof_posts_once() {
     let failures = recover_open(Evidence::Valid).await;
     assert!(failures.is_empty(), "{}", failures.join("\n"));

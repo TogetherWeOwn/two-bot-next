@@ -18,7 +18,6 @@ async fn database() -> TestDatabase {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn cross_pool_atomic_admission_and_restart_do_not_expire_claims() {
     let db = database().await;
     let second = db.independent_pool().await.unwrap();
@@ -69,7 +68,6 @@ async fn cross_pool_atomic_admission_and_restart_do_not_expire_claims() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn cancellation_and_storage_failure_leave_lane_occupied() {
     let db = database().await;
     let separate = db.independent_pool().await.unwrap();
@@ -107,7 +105,6 @@ async fn cancellation_and_storage_failure_leave_lane_occupied() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn completion_outage_then_next_boot_proceeds() {
     let db = database().await;
     let outage = db.independent_pool().await.unwrap();
@@ -132,7 +129,6 @@ async fn completion_outage_then_next_boot_proceeds() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn lease_backfill_fences_legacy_held_lane() {
     let db = database().await;
     let fenced = PgSendAdmission::new(db.pool().clone(), "fenced-token").unwrap();

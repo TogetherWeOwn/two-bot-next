@@ -118,7 +118,6 @@ async fn moderation_snapshot(pool: &PgPool) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn ownership_round_trip_quarantines_expiries_and_preserves_destination_history() {
     let (admin, source, schema) = backup_database().await;
     seed(&source).await;
@@ -220,7 +219,6 @@ async fn ownership_round_trip_quarantines_expiries_and_preserves_destination_his
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn restore_refuses_each_destination_evidence_kind_without_writes() {
     let (admin, source, schema) = backup_database().await;
     seed(&source).await;
@@ -342,7 +340,6 @@ fn legacy_without_ownership(source: &Path, target: &Path) {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn old_v3_restore_quarantines_without_inventing_acceptance() {
     let (admin, source, schema) = backup_database().await;
     seed(&source).await;

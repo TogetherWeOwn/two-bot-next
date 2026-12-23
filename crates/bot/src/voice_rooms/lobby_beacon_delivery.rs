@@ -175,7 +175,6 @@ mod tests {
     use two_bot_core::lobby_beacon::Timing;
 
     #[tokio::test]
-    #[ignore = "requires a disposable test database"]
     async fn delivery_settles_receipts_without_repeating_role_mentions() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
         let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)

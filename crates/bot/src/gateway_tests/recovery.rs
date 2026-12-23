@@ -29,13 +29,11 @@ async fn rejected_close(code: u16) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn close_4007_identifies_and_replaces_checkpoint() {
     rejected_close(4007).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn failed_saved_endpoint_resumes_and_commits_with_saved_ready_url() {
     let db = TestDb::new().await;
     let mut mock = MockGateway::new(false, true).await;
@@ -65,7 +63,6 @@ async fn failed_saved_endpoint_resumes_and_commits_with_saved_ready_url() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn persistence_failure_stops_service_and_restart_recovers_committed_sequence() {
     let db = TestDb::new().await;
     sqlx::query(

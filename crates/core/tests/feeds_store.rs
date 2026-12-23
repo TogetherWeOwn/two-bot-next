@@ -14,9 +14,8 @@ use two_bot_core::feeds_store::*;
 /// sockets are rejected outright. Also forces the documented empty test
 /// password so an inherited `PGPASSWORD`/`.pgpass` credential can never
 /// leak into test connections. The workspace bootstrap database is accepted
-/// but never used: the check.yml coverage sweep exports it, and connecting
-/// to `agent_test` with an isolated schema keeps the sweep green instead of
-/// emitting guard panics that flake detection misattributes as test flakes.
+/// but never used: CI exports it for every suite, and these tests connect to
+/// `agent_test` with an isolated schema.
 fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     let options: PgConnectOptions = url.parse().map_err(|_| "invalid test URL")?;
     if options.get_host() != "agent-testdb" || options.get_socket().is_some() {
@@ -129,7 +128,6 @@ fn post(feed: &FeedRelay, key: &str) -> FeedPost {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; CI runs explicitly"]
 async fn feed_crud_audit_scope_and_timestamp_roundtrip() {
     let (pool, schema) = setup().await;
     let feed = relay();
@@ -203,7 +201,6 @@ async fn feed_crud_audit_scope_and_timestamp_roundtrip() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; CI runs explicitly"]
 async fn concurrent_claims_lease_takeover_and_stale_owner_fencing() {
     let (pool, schema) = setup().await;
     let feed = relay();
@@ -296,7 +293,6 @@ impl MockDiscord {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; CI runs explicitly"]
 async fn mock_delivery_crash_reconciliation_restart_and_overflow() {
     let (pool, schema) = setup().await;
     let feed = relay();

@@ -24,11 +24,7 @@
 //!   text persist their ids, timestamps and enums only; the sentinels appear
 //!   in no stored row.
 //!
-//! Pending-test routing (established pattern): every test is ignored and
-//! skipped in the nightly broad sweep, so this card's CI stays green while
-//! the S6 build is outstanding; run with `-- --ignored` to see the gap. The
-//! S6 build card un-ignores these tests once the migration lands. DB tests
-//! run only against the disposable test database (`TestDatabase` refuses
+//! DB tests run only against the disposable test database (`TestDatabase` refuses
 //! anything but agent-testdb), never staging or production.
 #![cfg(feature = "db")]
 
@@ -394,9 +390,6 @@ async fn stored_row(pool: &PgPool, key: &str) -> Vec<String> {
 /// S6 AC 1a: a THREAD_CREATE fixture persists thread, parent and guild ids
 /// plus timestamps and the archived/locked/invitable enums only — with NO
 /// thread name and NO topic.
-///
-/// Pending: no thread columns exist until the S6 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s6_thread_create_persists_ids_and_flag_enums_only() {
     let db = TestDb::new().await;
@@ -457,9 +450,6 @@ async fn event_store_s6_thread_create_persists_ids_and_flag_enums_only() {
 /// S6 AC 1b: a THREAD_UPDATE fixture persists the changed archived/locked /
 /// invitable enums alongside ids and timestamps — the store is append-only, so
 /// the update lands as a second row and the latest row carries the new flags.
-///
-/// Pending: no thread columns exist until the S6 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s6_thread_update_persists_changed_flags_only() {
     let db = TestDb::new().await;
@@ -521,9 +511,6 @@ async fn event_store_s6_thread_update_persists_changed_flags_only() {
 /// S6 AC 1c: a THREAD_DELETE fixture persists thread, parent and guild ids
 /// plus timestamps with NULL state enums — the delete dispatch names ids
 /// only, so the capture holds no flags or free text by construction.
-///
-/// Pending: no thread columns exist until the S6 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s6_thread_delete_persists_ids_only() {
     let db = TestDb::new().await;
@@ -584,9 +571,6 @@ async fn event_store_s6_thread_delete_persists_ids_only() {
 /// S6 AC 2: a THREAD_LIST_SYNC dispatch fans out to one row per listed thread
 /// under a shared dedup prefix, and redelivery of the same sync inserts
 /// nothing (`ON CONFLICT DO NOTHING` per thread).
-///
-/// Pending: no thread columns exist until the S6 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s6_list_sync_fans_out_one_row_per_thread() {
     let db = TestDb::new().await;
@@ -670,9 +654,6 @@ async fn event_store_s6_list_sync_fans_out_one_row_per_thread() {
 /// S6 AC 3: THREAD_MEMBER_UPDATE / THREAD_MEMBER_REMOVE fixtures persist the
 /// thread id plus the member-id delta only — with NO nested username or other
 /// free text.
-///
-/// Pending: no thread columns exist until the S6 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s6_member_update_remove_persist_member_id_deltas_only() {
     let db = TestDb::new().await;
@@ -746,9 +727,6 @@ async fn event_store_s6_member_update_remove_persist_member_id_deltas_only() {
 
 /// S6 AC 4: duplicate delivery with the same `dedup_key` inserts once
 /// (resume-safe, `ON CONFLICT DO NOTHING`).
-///
-/// Pending: no thread columns exist until the S6 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s6_duplicate_delivery_inserts_once() {
     let db = TestDb::new().await;
@@ -779,9 +757,6 @@ async fn event_store_s6_duplicate_delivery_inserts_once() {
 
 /// S6 AC 5 (privacy tripwire): fixtures carrying thread-name, topic and
 /// username free text are rejected or never persisted.
-///
-/// Pending: no thread columns exist until the S6 migration lands, so run
-/// with `-- --ignored` against the disposable test database to see the gap.
 #[tokio::test]
 async fn event_store_s6_privacy_tripwire_rejects_thread_names_and_bodies() {
     let db = TestDb::new().await;

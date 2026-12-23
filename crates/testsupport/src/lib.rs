@@ -5,7 +5,7 @@ pub mod pipeline_integrity;
 use anyhow::{bail, Context, Result};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -503,12 +503,17 @@ struct Cleanup {
     name: String,
 }
 
-async fn prepare_cleanup_connection(conn: &mut sqlx::PgConnection) -> Result<()> {
+async fn drop_database(conn: &mut sqlx::PgConnection, name: &str) -> Result<()> {
     // DROP DATABASE waits for a checkpoint; ordinary fixture queries keep 5s.
     sqlx::query("SET statement_timeout = '30s'")
-        .execute(conn)
+        .execute(&mut *conn)
         .await
         .context("set disposable database teardown timeout")?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE \"{name}\" WITH (FORCE)"
+    )))
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -586,14 +591,29 @@ impl Cleanup {
     async fn drop_once(admin: &PgPool, name: &str) -> Result<()> {
         let _ddl = DATABASE_DDL.lock().await;
         let mut conn = admin.acquire().await?;
-        prepare_cleanup_connection(&mut conn).await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE \"{}\" WITH (FORCE)",
-            name
-        )))
-        .execute(&mut *conn)
-        .await?;
-        Ok(())
+        drop_database(&mut conn, name).await
+    }
+
+    /// The test's runtime may stop before a task spawned on it runs, so this
+    /// waits on its own thread and runtime. It skips the `DATABASE_DDL` gate,
+    /// because the blocked runtime may own the task that holds it.
+    fn drop_blocking(&self) -> Result<()> {
+        let options = self.admin.connect_options();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(async {
+                            let mut conn =
+                                sqlx::PgConnection::connect_with(options.as_ref()).await?;
+                            drop_database(&mut conn, &self.name).await
+                        })
+                })
+                .join()
+                .unwrap_or_else(|_| bail!("the teardown thread panicked"))
+        })
     }
 
     async fn close(self) -> Result<()> {
@@ -618,8 +638,8 @@ impl Cleanup {
 /// Each fixture gets its own database and the caller's full migration set.
 ///
 /// The URL names a pre-created empty test bootstrap database. It is never
-/// migrated, truncated or dropped. Call `close().await` to verify teardown;
-/// Drop schedules best-effort cleanup if a test panics while a runtime exists.
+/// migrated, truncated or dropped. Call `close().await` to verify teardown.
+/// Dropping the fixture also removes its database, but only prints a failure.
 ///
 /// Fixtures are cloned from a migrated `two_bot_tpl_<fingerprint>` template,
 /// and the migrator then verifies checksums on the clone. Templates outlive
@@ -840,12 +860,8 @@ impl TestDatabase {
 impl Drop for TestDatabase {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    if let Err(error) = cleanup.close().await {
-                        eprintln!("test database teardown failed: {error}");
-                    }
-                });
+            if let Err(error) = cleanup.drop_blocking() {
+                eprintln!("test database teardown failed: {error:#}");
             }
         }
     }
