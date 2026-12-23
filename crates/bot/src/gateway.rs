@@ -18,6 +18,7 @@ use std::sync::{
 };
 
 use crate::community_classifier::classifier_config_from_live;
+use crate::gateway_replay::{LimitedReplay, Unrecorded, UnrecordedLedger};
 use crate::onboarding::OnboardingJob;
 
 use futures_util::StreamExt as _;
@@ -353,7 +354,7 @@ struct Header {
     t: Option<String>,
 }
 
-const TYPED_DISPATCHES: EventTypeFlags =
+pub(crate) const TYPED_DISPATCHES: EventTypeFlags =
     EventTypeFlags::all().difference(EventTypeFlags::AUTO_MODERATION_ACTION_EXECUTION);
 
 #[derive(serde::Deserialize)]
@@ -1113,8 +1114,15 @@ enum ReceivedWork {
         Option<GatewaySession>,
         Vec<ActivityRow>,
     ),
-    /// True when the commit has to unverify the checkpoint first.
-    Activity(std::time::Duration, GatewaySession, Vec<ActivityRow>, bool),
+    /// True when the commit has to unverify the checkpoint first. It also takes the
+    /// cursor past an event of a limited replay that must not be recorded.
+    Activity(
+        std::time::Duration,
+        GatewaySession,
+        Vec<ActivityRow>,
+        bool,
+        Option<Box<Unrecorded>>,
+    ),
     /// Commit only the cursor, past dispatches the writer applied without a
     /// commit. Queued behind them, so it never skips unapplied work.
     Advance(std::time::Duration, GatewaySession),
@@ -2008,6 +2016,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
         ),
     )
     .await?;
+    let on_record = on_record.map(Arc::new);
+    let unrecorded_ledger = automod
+        .as_ref()
+        .zip(on_record.as_ref())
+        .map(|(automod, on_record)| {
+            UnrecordedLedger::new(automod.ledger().clone(), Arc::clone(on_record))
+        });
+    let limited_replay = on_record.map(|on_record| LimitedReplay::new(on_record, store.guild_id()));
     if let Some(voice) = &voice {
         let executor = runtime
             .as_ref()
@@ -2117,7 +2133,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             seeding_tick,
             activity_tick,
             Vec::new(),
-            on_record.map(|on_record| crate::gateway_replay::LimitedReplay { on_record }),
+            limited_replay,
         ),
         move |(
             mut shard,
@@ -2173,7 +2189,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             _ = activity_tick.tick(), if !activity.is_empty() => {
                                 if let Some(cursor) = received.clone() {
                                     let unverified = liveness.covered();
-                                    return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity), unverified)));
+                                    return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity), unverified, None)));
                                 }
                                 continue;
                             }
@@ -2330,11 +2346,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         if !same_session || header.t.as_deref() == Some("RESUMED") {
                             limited_replay = None;
                         }
-                        if limited_replay.as_ref().is_some_and(|replay| !replay.takes(&text)) {
+                        if let Some(replay) = limited_replay.as_mut().filter(|replay| !replay.takes(&text)) {
                             crate::roster_watch::RosterWatch::global().mark_dirty();
+                            let unrecorded = replay.pass_over(text, &observed_at, automod_enabled)?;
                             received = Some(checkpoint.clone());
                             let unverified = liveness.covered();
-                            return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified)));
+                            return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, unrecorded.map(Box::new))));
                         }
                         let was_empty = activity.is_empty();
                         if header.t.as_deref().is_some_and(|kind|
@@ -2344,7 +2361,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             received = Some(checkpoint.clone());
                             if activity.len() == ACTIVITY_BATCH {
                                 let unverified = liveness.covered();
-                                return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified)));
+                                return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, None)));
                             }
                             continue;
                         }
@@ -2637,7 +2654,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 return;
             }
             let apply = |work, group: Option<&mut Vec<PendingGatewayCommit>>| match work {
-                ReceivedWork::Activity(deadline, cursor, activity, unverified) => {
+                ReceivedWork::Activity(deadline, cursor, activity, unverified, unrecorded) => {
+                    if let Some(unrecorded) = unrecorded {
+                        handle.block_on(unrecorded.protect(
+                            &pipeline,
+                            automod.as_deref().zip(unrecorded_ledger.as_ref()),
+                        ));
+                    }
                     let committed = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,

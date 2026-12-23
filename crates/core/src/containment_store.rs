@@ -187,6 +187,43 @@ impl ContainmentStore {
         })
     }
 
+    /// The stored entries that count towards the heat of `event`. Read only, for an
+    /// entry that must not be stored.
+    pub async fn evidence(
+        &self,
+        policy: &ContainmentPolicy,
+        event: &DestructiveAuditEvent,
+        now_ms: i64,
+    ) -> Result<Vec<ClaimedContainmentEvent>, ContainmentStoreError> {
+        let (Some(executor), Some(occurred_ms)) =
+            (event.executor_id.as_deref(), event.occurred_at_ms)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut connection = self.pool.acquire().await?;
+        heat_evidence(
+            &mut connection,
+            policy,
+            event,
+            executor,
+            occurred_ms,
+            now_ms,
+        )
+        .await
+    }
+
+    /// The stored incident that blocks another one for this executor at `now_ms`.
+    pub async fn blocker(
+        &self,
+        guild_id: &str,
+        executor_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<(String, ContainmentIncidentState)>, ContainmentStoreError> {
+        let now = iso_in_range(now_ms).ok_or(ContainmentStoreError::Invalid("processing time"))?;
+        let mut connection = self.pool.acquire().await?;
+        blocking_incident(&mut connection, guild_id, executor_id, &now).await
+    }
+
     /// Start an incident for `trigger` (legacy `beginIncident`).
     ///
     /// Incident claims for one guild/executor are serialized separately from
@@ -231,19 +268,8 @@ impl ContainmentStore {
             tx.commit().await?;
             return Ok(IncidentClaim::NotEligible);
         }
-        let blocker: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, state FROM containment_incidents \
-             WHERE guild_id = $1 AND executor_id = $2 \
-               AND (state = 'uncertain' OR cooldown_until > $3) \
-             ORDER BY started_at DESC, id LIMIT 1",
-        )
-        .bind(guild)
-        .bind(executor)
-        .bind(&now)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let blocker = blocking_incident(&mut tx, guild, executor, &now).await?;
         if let Some((incident_id, state)) = blocker {
-            let state = incident_state(&state)?;
             tx.commit().await?;
             return Ok(IncidentClaim::Blocked { incident_id, state });
         }
@@ -336,6 +362,28 @@ impl ContainmentStore {
 
 /// Legacy interval `(occurred − window, min(occurred + window, now + 5s)]`
 /// over counted rows; the policy recomputes the sliding maximum from these.
+async fn blocking_incident(
+    connection: &mut PgConnection,
+    guild: &str,
+    executor: &str,
+    now: &str,
+) -> Result<Option<(String, ContainmentIncidentState)>, ContainmentStoreError> {
+    let blocker: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, state FROM containment_incidents \
+         WHERE guild_id = $1 AND executor_id = $2 \
+           AND (state = 'uncertain' OR cooldown_until > $3) \
+         ORDER BY started_at DESC, id LIMIT 1",
+    )
+    .bind(guild)
+    .bind(executor)
+    .bind(now)
+    .fetch_optional(connection)
+    .await?;
+    blocker
+        .map(|(id, state)| Ok((id, incident_state(&state)?)))
+        .transpose()
+}
+
 async fn heat_evidence(
     tx: &mut PgConnection,
     policy: &ContainmentPolicy,

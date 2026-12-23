@@ -6,23 +6,128 @@
 //! may use here says who was erased, so it passes over every event that names
 //! somebody who is not on record. A leave, or anything else about the others, is
 //! processed as usual.
+//!
+//! The server still needs its protection from what is passed over. So a raid alert
+//! counts these joins, automod checks these messages and containment counts these
+//! audit entries. They keep what they need in memory. Nobody who is not on record is
+//! stored, logged or named to staff.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
+use twilight_gateway::Event;
+use twilight_model::id::{marker::UserMarker, Id};
+use two_bot_core::automod::AutomodFilter;
+use two_bot_core::automod_runtime::{
+    AutomodClaimLedger, AutomodMatch, DeliveryKey, LedgerClaim, MessageDelivery, MessageSubject,
+    StoredOutcome, ViolationRecord,
+};
+use two_bot_core::automod_store::AutomodStore;
+use two_bot_discord::{AuditLogObservation, InviteSource};
+
+use crate::automod_gateway::ProductionAutomod;
+use crate::gateway::{GatewayPipeline, TYPED_DISPATCHES};
 
 pub(crate) struct LimitedReplay {
-    pub(crate) on_record: HashSet<String>,
+    on_record: Arc<HashSet<String>>,
+    guild_id: String,
+    /// A raid alert counts an account once.
+    joined: HashSet<Id<UserMarker>>,
+}
+
+/// What the server's protection needs from a passed-over event.
+pub(crate) enum Unrecorded {
+    Join {
+        guild_id: u64,
+        joined_at_ms: i64,
+    },
+    Message {
+        delivery: MessageDelivery,
+        observed_at: String,
+    },
+    AuditEntry {
+        entry: AuditLogObservation,
+        executor_on_record: bool,
+    },
 }
 
 impl LimitedReplay {
+    pub(crate) fn new(on_record: Arc<HashSet<String>>, guild_id: &str) -> Self {
+        Self {
+            on_record,
+            guild_id: guild_id.to_owned(),
+            joined: HashSet::new(),
+        }
+    }
+
     /// Whether everybody whom the event names is on record.
     pub(crate) fn takes(&self, packet: &str) -> bool {
         let Ok(packet) = serde_json::from_str::<Value>(packet) else {
             return false;
         };
-        // It describes the server as it is now, and may call off its deletion.
-        packet["t"] == "GUILD_CREATE" || !self.names_a_stranger("d", &packet["d"])
+        let event = &packet["d"];
+        match packet["t"].as_str() {
+            // It describes the server as it is now, and may call off its deletion.
+            Some("GUILD_CREATE") => true,
+            // Discord may leave out who wrote it.
+            Some("MESSAGE_UPDATE") if event["author"].is_null() => false,
+            _ => !self.names_a_stranger("d", event),
+        }
+    }
+
+    pub(crate) fn pass_over(
+        &mut self,
+        packet: String,
+        observed_at: &str,
+        automod: bool,
+    ) -> Result<Option<Unrecorded>, sqlx::Error> {
+        let failed = || sqlx::Error::InvalidArgument("gateway dispatch parse failed".into());
+        let fields: Value = serde_json::from_str(&packet).map_err(|_| failed())?;
+        if fields["d"]["guild_id"] != self.guild_id {
+            return Ok(None);
+        }
+        let message = |delivery| Unrecorded::Message {
+            delivery,
+            observed_at: observed_at.to_owned(),
+        };
+        match fields["t"].as_str() {
+            Some("GUILD_MEMBER_ADD" | "GUILD_AUDIT_LOG_ENTRY_CREATE") => {}
+            Some("MESSAGE_CREATE") if automod => {}
+            Some("MESSAGE_UPDATE") if automod => {
+                let edit = crate::automod_gateway::partial_edit_received(&packet, observed_at);
+                return Ok(edit.map(message));
+            }
+            _ => return Ok(None),
+        }
+        let event = twilight_gateway::parse(packet, TYPED_DISPATCHES)
+            .map_err(|_| failed())?
+            .map(Event::from);
+        Ok(match event {
+            Some(Event::MemberAdd(add)) => add
+                .member
+                .joined_at
+                .map_or_else(
+                    || two_bot_core::parse_iso_millis(observed_at),
+                    |at| Some(at.as_micros().div_euclid(1000)),
+                )
+                .filter(|_| self.joined.insert(add.user.id))
+                .map(|joined_at_ms| Unrecorded::Join {
+                    guild_id: add.guild_id.get(),
+                    joined_at_ms,
+                }),
+            Some(Event::GuildAuditLogEntryCreate(created)) => AuditLogObservation::new(&created)
+                .map(|entry| Unrecorded::AuditEntry {
+                    executor_on_record: entry
+                        .executor_id
+                        .is_some_and(|id| self.on_record.contains(&id.to_string())),
+                    entry,
+                }),
+            Some(event) => crate::automod_gateway::received_at_ms(observed_at)
+                .and_then(|at| two_bot_discord::automod::event_to_automod(&event, at))
+                .map(message),
+            None => None,
+        })
     }
 
     fn names_a_stranger(&self, key: &str, value: &Value) -> bool {
@@ -50,6 +155,108 @@ impl LimitedReplay {
     }
 }
 
+impl Unrecorded {
+    pub(crate) async fn protect<I: InviteSource>(
+        self,
+        pipeline: &GatewayPipeline<I>,
+        automod: Option<(&ProductionAutomod, &UnrecordedLedger)>,
+    ) {
+        match self {
+            Self::Join {
+                guild_id,
+                joined_at_ms,
+            } => pipeline.observe_unrecorded_join(guild_id, joined_at_ms),
+            Self::AuditEntry {
+                entry,
+                executor_on_record,
+            } => pipeline.observe_unrecorded_audit_entry(entry, executor_on_record),
+            Self::Message {
+                delivery,
+                observed_at,
+            } => {
+                if let Some((automod, ledger)) = automod {
+                    crate::automod_gateway::process_unrecorded(
+                        automod,
+                        ledger,
+                        delivery,
+                        &observed_at,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+/// Automod's record of messages that name somebody who is not on record. It stores
+/// only the violation of an author who is.
+pub(crate) struct UnrecordedLedger {
+    store: AutomodStore,
+    on_record: Arc<HashSet<String>>,
+    /// The messages of everybody else that broke a rule.
+    violations: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+impl UnrecordedLedger {
+    pub(crate) fn new(store: AutomodStore, on_record: Arc<HashSet<String>>) -> Self {
+        Self {
+            store,
+            on_record,
+            violations: Mutex::default(),
+        }
+    }
+}
+
+impl AutomodClaimLedger for UnrecordedLedger {
+    type Claim = ();
+    type Error = sqlx::Error;
+
+    async fn ledger_claim(&self, _key: &DeliveryKey) -> Result<LedgerClaim<()>, sqlx::Error> {
+        Ok(LedgerClaim::Acquired(()))
+    }
+
+    async fn ledger_preserve(&self, _: &(), _: &AutomodMatch) -> Result<bool, sqlx::Error> {
+        Ok(true)
+    }
+
+    async fn ledger_mark_started(&self, _: &()) -> Result<bool, sqlx::Error> {
+        Ok(true)
+    }
+
+    async fn ledger_complete(&self, _: &(), _: &StoredOutcome) -> Result<bool, sqlx::Error> {
+        Ok(true)
+    }
+
+    async fn ledger_release(&self, _: &()) -> Result<bool, sqlx::Error> {
+        Ok(true)
+    }
+
+    async fn ledger_record(
+        &self,
+        _: &(),
+        subject: &MessageSubject,
+        filter: AutomodFilter,
+        at_iso: &str,
+    ) -> Result<ViolationRecord, sqlx::Error> {
+        if self.on_record.contains(&subject.author_id) {
+            return self
+                .store
+                .record_unclaimed_violation(subject, filter, at_iso)
+                .await;
+        }
+        let mut violations = self
+            .violations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let messages = violations.entry(subject.author_id.clone()).or_default();
+        let inserted = messages.insert(subject.message_id.clone());
+        Ok(ViolationRecord {
+            count: messages.len() as u64,
+            inserted,
+        })
+    }
+}
+
 fn holds_a_person(key: &str) -> bool {
     ["user_id", "author_id", "owner_id", "creator_id"]
         .iter()
@@ -70,10 +277,9 @@ mod tests {
     use super::*;
 
     fn takes(kind: &str, event: Value) -> bool {
-        let replay = LimitedReplay {
-            on_record: HashSet::from(["1".to_owned(), "2".to_owned()]),
-        };
-        replay.takes(&json!({"op": 0, "s": 7, "t": kind, "d": event}).to_string())
+        let on_record = HashSet::from(["1".to_owned(), "2".to_owned()]);
+        LimitedReplay::new(Arc::new(on_record), "9")
+            .takes(&json!({"op": 0, "s": 7, "t": kind, "d": event}).to_string())
     }
 
     #[test]
@@ -103,6 +309,11 @@ mod tests {
             (
                 "MESSAGE_DELETE",
                 json!({"id": "8", "channel_id": "7", "guild_id": "9"}),
+            ),
+            (
+                "MESSAGE_UPDATE",
+                json!({"id": "8", "channel_id": "7", "guild_id": "9",
+                    "author": {"id": "1", "username": "a"}}),
             ),
             ("GUILD_DELETE", json!({"id": "9"})),
             (
@@ -140,6 +351,10 @@ mod tests {
                     "referenced_message": {"id": "6", "author": {"id": "3", "username": "c"}}}),
             ),
             (
+                "MESSAGE_UPDATE",
+                json!({"id": "8", "channel_id": "7", "guild_id": "9"}),
+            ),
+            (
                 "VOICE_STATE_UPDATE",
                 json!({"guild_id": "9", "user_id": "3"}),
             ),
@@ -171,5 +386,88 @@ mod tests {
         ] {
             assert!(!takes(kind, event.clone()), "{kind} {event}");
         }
+    }
+
+    const AT: &str = "2026-10-20T12:00:00.000Z";
+    const AT_MS: i64 = 1_792_497_600_000;
+
+    fn passed_over(replay: &mut LimitedReplay, kind: &str, event: Value) -> Option<Unrecorded> {
+        let packet = json!({"op": 0, "s": 7, "t": kind, "d": event}).to_string();
+        assert!(!replay.takes(&packet), "{packet}");
+        replay.pass_over(packet, AT, true).unwrap()
+    }
+
+    fn replay() -> LimitedReplay {
+        LimitedReplay::new(Arc::new(HashSet::from(["1".to_owned()])), "9")
+    }
+
+    #[test]
+    fn a_raid_alert_counts_an_account_of_this_server_once() {
+        let mut replay = replay();
+        let mut join = |guild: &str, user: &str, joined_at: Value| {
+            let event = json!({"guild_id": guild, "joined_at": joined_at, "roles": [],
+                "deaf": false, "mute": false, "flags": 0, "pending": false,
+                "user": {"id": user, "username": "a", "discriminator": "0"}});
+            match passed_over(&mut replay, "GUILD_MEMBER_ADD", event) {
+                Some(Unrecorded::Join {
+                    guild_id: 9,
+                    joined_at_ms,
+                }) => Some(joined_at_ms - AT_MS),
+                None => None,
+                _ => panic!("a join"),
+            }
+        };
+        let later = json!("2026-10-20T12:00:01.500000+00:00");
+        assert_eq!(join("9", "3", later.clone()), Some(1500));
+        assert_eq!(join("9", "3", later.clone()), None);
+        assert_eq!(join("8", "4", later), None);
+        assert_eq!(join("9", "4", Value::Null), Some(0));
+    }
+
+    #[test]
+    fn an_audit_entry_says_whether_its_executor_is_on_record() {
+        let entry = |user: Value| {
+            json!({"id": "8", "guild_id": "9", "user_id": user, "target_id": "3",
+                "action_type": 22})
+        };
+        for (user, on_record) in [
+            (json!("1"), true),
+            (json!("5"), false),
+            (Value::Null, false),
+        ] {
+            match passed_over(&mut replay(), "GUILD_AUDIT_LOG_ENTRY_CREATE", entry(user)) {
+                Some(Unrecorded::AuditEntry {
+                    entry,
+                    executor_on_record,
+                }) => {
+                    assert_eq!(executor_on_record, on_record);
+                    assert_eq!(entry.target_id, Some(3));
+                }
+                _ => panic!("an audit entry"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_automod_sees_a_message() {
+        let message = |author: Value| {
+            json!({"id": "8", "channel_id": "7", "guild_id": "9", "type": 0, "author": author,
+                "timestamp": "2026-10-20T12:00:00.000000+00:00", "edited_timestamp": null, "content": "a", "tts": false,
+                "mention_everyone": false, "mentions": [], "mention_roles": [],
+                "attachments": [], "embeds": [], "pinned": false})
+        };
+        let stranger = json!({"id": "3", "username": "c", "discriminator": "0"});
+        for (kind, event) in [
+            ("MESSAGE_CREATE", message(stranger)),
+            ("MESSAGE_UPDATE", message(Value::Null)),
+        ] {
+            let found = passed_over(&mut replay(), kind, event.clone());
+            assert!(matches!(found, Some(Unrecorded::Message { .. })), "{kind}");
+            let packet = json!({"op": 0, "s": 7, "t": kind, "d": event}).to_string();
+            let without = replay().pass_over(packet, AT, false).unwrap();
+            assert!(without.is_none(), "{kind}");
+        }
+        let voice = json!({"guild_id": "9", "user_id": "3"});
+        assert!(passed_over(&mut replay(), "VOICE_STATE_UPDATE", voice).is_none());
     }
 }

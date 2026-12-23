@@ -81,6 +81,9 @@ pub struct RaidAlert {
     pub member_ids: Vec<String>,
     pub truncated: bool,
     pub repeat: bool,
+    /// The bot must not record some of these joins. The alert has their number and
+    /// no IDs or join times, also not of the others.
+    pub count_only: bool,
 }
 
 /// A staff/log message proposal, not permission to post. The shared executor
@@ -110,6 +113,21 @@ impl RaidAlert {
                 self.count, self.window_seconds
             )
         };
+        if self.count_only {
+            return StaffAlertMessage {
+                content: [
+                    head,
+                    String::new(),
+                    "Accounts joined while the bot was stopped, and it has not recorded them. So this alert names nobody.".into(),
+                    String::new(),
+                    "This is an alert only - the bot has kicked, banned and messaged nobody.".into(),
+                    "Next: 1. Sort the member list by join date to see who joined.".into(),
+                    "2. If it is a raid, Server Settings -> Safety Setup -> pause invites.".into(),
+                ]
+                .join("\n"),
+                mentions: MentionPolicy::None,
+            };
+        }
         let ids = self
             .member_ids
             .iter()
@@ -140,7 +158,8 @@ impl RaidAlert {
 
 #[derive(Debug, Clone)]
 struct RecentJoin {
-    member_id: String,
+    /// Unknown for a join that the bot must not record.
+    member_id: Option<String>,
     at_ms: i64,
 }
 
@@ -182,14 +201,36 @@ impl RaidWatch {
         at_ms: i64,
         tuning: RaidTuning,
     ) -> Option<RaidAlert> {
-        let list = self.recent.entry(guild_id.to_owned()).or_default();
-        if list.iter().any(|row| row.member_id == member_id) {
+        let known = self.recent.get(guild_id).is_some_and(|list| {
+            list.iter()
+                .any(|row| row.member_id.as_deref() == Some(member_id))
+        });
+        if known {
             return None;
         }
-        list.push(RecentJoin {
-            member_id: member_id.to_owned(),
-            at_ms,
-        });
+        self.count(guild_id, Some(member_id.to_owned()), at_ms, tuning)
+    }
+
+    /// [`Self::observe`] for a join that the bot must not record. The caller passes
+    /// each account once.
+    pub fn observe_unrecorded(
+        &mut self,
+        guild_id: &str,
+        at_ms: i64,
+        tuning: RaidTuning,
+    ) -> Option<RaidAlert> {
+        self.count(guild_id, None, at_ms, tuning)
+    }
+
+    fn count(
+        &mut self,
+        guild_id: &str,
+        member_id: Option<String>,
+        at_ms: i64,
+        tuning: RaidTuning,
+    ) -> Option<RaidAlert> {
+        let list = self.recent.entry(guild_id.to_owned()).or_default();
+        list.push(RecentJoin { member_id, at_ms });
         list.sort_by_key(|row| row.at_ms);
         let newest = list.last().expect("the new join exists").at_ms;
         let cutoff = newest as f64 - tuning.window_seconds * 1000.0;
@@ -205,20 +246,30 @@ impl RaidWatch {
         }
         self.last_alert_at.insert(guild_id.to_owned(), newest);
         let first = list[0].at_ms;
+        let count_only = list.iter().any(|row| row.member_id.is_none());
+        let joined_at = |at_ms| {
+            if count_only {
+                String::new()
+            } else {
+                format_iso_millis(at_ms)
+            }
+        };
         Some(RaidAlert {
             guild_id: guild_id.to_owned(),
             count: list.len(),
             window_seconds: tuning.window_seconds,
-            first_join_at: format_iso_millis(first),
-            last_join_at: format_iso_millis(newest),
+            first_join_at: joined_at(first),
+            last_join_at: joined_at(newest),
             span_seconds: ((i128::from(newest) - i128::from(first) + 500) / 1000) as u64,
             member_ids: list
                 .iter()
+                .filter(|_| !count_only)
+                .filter_map(|row| row.member_id.clone())
                 .take(self.max_ids)
-                .map(|row| row.member_id.clone())
                 .collect(),
-            truncated: list.len() > self.max_ids,
+            truncated: !count_only && list.len() > self.max_ids,
             repeat: last.is_some(),
+            count_only,
         })
     }
 
@@ -496,6 +547,33 @@ mod tests {
         assert_eq!(alert.span_seconds, 4);
         assert!(!alert.repeat);
         assert_eq!(alert.member_ids, ["0", "1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn an_alert_has_only_the_number_if_one_join_must_not_be_recorded() {
+        let mut watch = RaidWatch::default();
+        let tuning = RaidTuning::default();
+        for i in 0..4 {
+            let id = format!("known-{i}");
+            assert!(watch.observe("g1", &id, i * 1000, tuning).is_none());
+        }
+        let alert = watch.observe_unrecorded("g1", 4000, tuning).unwrap();
+        assert_eq!((alert.count, alert.member_ids.len()), (5, 0));
+        let text = alert.staff_message().content;
+        assert!(text.contains("5 accounts joined in 4s"), "{text}");
+        assert!(!text.contains("known") && !text.contains("1970"), "{text}");
+
+        for i in 0..4 {
+            assert!(watch.observe_unrecorded("g2", i, tuning).is_none());
+        }
+        assert_eq!(watch.observe_unrecorded("g2", 4, tuning).unwrap().count, 5);
+
+        let later = 1_000_000;
+        for i in 0..4 {
+            watch.observe("g1", &format!("later-{i}"), later + i, tuning);
+        }
+        let alert = watch.observe("g1", "later-4", later + 4, tuning).unwrap();
+        assert_eq!(alert.member_ids.len(), 5, "only these are in the window");
     }
 
     #[test]
