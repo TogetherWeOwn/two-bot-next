@@ -43,6 +43,7 @@ pub use lockdown_preview_reads::PreviewChannel;
 pub use tickets::{ChannelPresence, TicketChannelRequest, TicketMessage};
 
 use crate::help_navigation::DiscoveryCallbackKind;
+use crate::lookup_turns::LookupTurns;
 use crate::ratelimit_guard::{process_guard, GuardError, RateLimitGuard};
 use std::future::Future;
 use std::sync::Arc;
@@ -597,6 +598,7 @@ pub struct HyperTransport {
     token: two_bot_core::Secret<String>,
     admission: Option<Arc<dyn two_bot_core::send_admission::SendAdmission>>,
     guard: Arc<RateLimitGuard>,
+    turns: Arc<LookupTurns>,
 }
 
 impl std::fmt::Debug for HyperTransport {
@@ -746,6 +748,7 @@ impl HyperTransport {
         Ok(Self {
             inner,
             scheme_http,
+            turns: LookupTurns::at(&host),
             host: two_bot_core::Secret::new(host),
             token: two_bot_core::Secret::new(token),
             admission,
@@ -1835,12 +1838,18 @@ impl ActionExecutor {
         self.send_admitted(request).await
     }
 
+    /// One attempt. If a lookup about the bot's servers has the lane, it waits for its turn.
     async fn send_with_timeout(
         &self,
         request: &Request,
         lane: Option<bool>,
     ) -> Result<(RawResponse, bool), DiscordError> {
-        self.send_with_timeout_for(request, lane, self.inner.moderation_timeout)
+        let timeout = self.inner.moderation_timeout;
+        let turns = &self.inner.transport.turns;
+        turns
+            .call(2 * timeout, || {
+                self.send_with_timeout_for(request, lane, timeout)
+            })
             .await
     }
 
@@ -1982,8 +1991,7 @@ impl ActionExecutor {
         accepted: &[u16],
         lane: Option<bool>,
     ) -> Result<RawResponse, DiscordError> {
-        self.call_once_raw_lane_for(&request, accepted, lane, self.inner.moderation_timeout)
-            .await
+        accept(self.send_with_timeout(&request, lane).await?.0, accepted)
     }
 
     /// One attempt bounded by `timeout`, borrowing the request so a caller can
@@ -1996,11 +2004,24 @@ impl ActionExecutor {
         lane: Option<bool>,
         timeout: Duration,
     ) -> Result<RawResponse, DiscordError> {
-        let (res, _) = self.send_with_timeout_for(request, lane, timeout).await?;
-        if accepted.contains(&res.status) {
-            return Ok(res);
-        }
-        Err(throw_for_status(&res))
+        let sent = self.send_with_timeout_for(request, lane, timeout).await?;
+        accept(sent.0, accepted)
+    }
+
+    /// One attempt of a lookup about the bot's servers. Calls that it keeps from the lane go
+    /// before the next lookup.
+    async fn lookup_once(
+        &self,
+        request: &Request,
+        accepted: &[u16],
+        timeout: Duration,
+    ) -> Result<RawResponse, DiscordError> {
+        let turns = &self.inner.transport.turns;
+        turns
+            .lookup(timeout, |timeout| {
+                self.call_once_raw_lane_for(request, accepted, Some(false), timeout)
+            })
+            .await
     }
 
     async fn role_read<T: serde::de::DeserializeOwned>(
@@ -4040,7 +4061,7 @@ impl ActionExecutor {
             .retry_admission_blocked_before(
                 Instant::now() + self.inner.moderation_timeout,
                 Duration::from_millis(BOOT_BLOCKED_RETRY_SLEEP_MS),
-                |timeout| self.call_once_raw_lane_for(&request, &[200], Some(false), timeout),
+                |timeout| self.lookup_once(&request, &[200], timeout),
             )
             .await?;
         let page = serde_json::from_slice::<Vec<Listed>>(&res.body);
@@ -4066,9 +4087,7 @@ impl ActionExecutor {
         accepted: &[u16],
     ) -> Result<(u16, Option<serde_json::Value>), DiscordError> {
         let mut res = self
-            .retry_blocked_at_boot(|timeout| {
-                self.call_once_raw_lane_for(&req, accepted, Some(false), timeout)
-            })
+            .retry_blocked_at_boot(|timeout| self.lookup_once(&req, accepted, timeout))
             .await?;
         let doc = serde_json::from_slice(&res.body).ok();
         res.complete().await;
@@ -4923,6 +4942,13 @@ fn is_unknown_message_response(res: &RawResponse) -> bool {
             .ok()
             .and_then(|body| body.get("code").and_then(serde_json::Value::as_i64))
             == Some(DISCORD_CODE_UNKNOWN_MESSAGE)
+}
+
+fn accept(res: RawResponse, accepted: &[u16]) -> Result<RawResponse, DiscordError> {
+    if accepted.contains(&res.status) {
+        return Ok(res);
+    }
+    Err(throw_for_status(&res))
 }
 
 /// Only documented no-effect rejections are retry-safe. An unexpected success,

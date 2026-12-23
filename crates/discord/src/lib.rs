@@ -53,6 +53,7 @@ pub mod lfg_interactions;
 mod lfg_list;
 pub mod lobby_beacon;
 pub mod lockdown_preview;
+mod lookup_turns;
 pub mod member_moderation;
 mod message_safety;
 pub mod onboarding_config;

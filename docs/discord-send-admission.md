@@ -79,6 +79,12 @@ until the durable hold allows it.
   bounded response cap is 8 MiB for list/history responses. Local legacy pacing
   is additional, never the authority. Ungoverned constructor paths accept only
   explicit loopback HTTP fixtures; real Discord is refused.
+  One exception to the immediate refusal: before a retention run the bot asks which
+  servers it is in, and Discord may take up to five seconds per answer. A single-attempt
+  call in the same process that such a lookup kept from the lane waits up to ten seconds
+  for its turn and is tried once more. The refused attempt never reached Discord. Calls
+  that waited go one after another, and before the next lookup. Interaction callbacks keep
+  their own 2.5-second budget, and any other holder of the lane still refuses at once.
 - **Website-contract jobs (added to main during this change):** the supervised
   counter/rank/events adapters construct a governed ActionExecutor from the same
   gateway `DATABASE_URL`. Community presence probes reuse that same executor for
