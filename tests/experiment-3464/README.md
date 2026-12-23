@@ -2,9 +2,17 @@
 
 Experiment for [#3464](https://github.com/TogetherWeOwn/two-bot-next/issues/3464).
 
-**Verdict: a smaller proven gain.** Sent twice in a row, 12 to 13 of 82 cases still leave something extra, down from 69 to 71. Nobody gets a second goodbye. Welcomes and XP were already safe. Every real repeat in the replay still counts. Ten of them are extra history rows kept on purpose, and two are an extra line in the role history. The 13th is a ticket opening that failed in one of four rounds. It fails without this change too.
+**Verdict: a smaller proven gain.** Sent twice in a row, 13 of 82 cases still leave something extra, down from 69 to 71. Nobody gets a second goodbye. Welcomes and XP were already safe. Every real repeat in the replay still counts. Eleven of the 13 are extra history rows kept on purpose, and two are an extra line in the role history.
 
-Earlier versions of this page missed three mistakes. The first version of the change [lost real typing](#correction-typing-that-arrives-out-of-order), a typing repeat after five quiet minutes [could count twice](#correction-a-repeat-after-five-quiet-minutes), and [text from AutoMod was in a stored hash](#correction-automod-text-in-the-stored-hash). All three are fixed. The AutoMod fix is newer than both replays below.
+Earlier versions of this page missed five mistakes. All are fixed:
+
+- The first version of the change [lost real typing](#correction-typing-that-arrives-out-of-order).
+- A typing repeat after five quiet minutes [could count twice](#correction-a-repeat-after-five-quiet-minutes).
+- Text from [AutoMod actions](#correction-automod-text-in-the-stored-hash) was in a stored hash.
+- So was text from [message edits and polls](#correction-message-text-in-the-hash-of-edits-and-polls).
+- The same event with its JSON fields [in another order](#correction-the-order-of-json-fields) was stored again.
+
+The last three fixes are newer than the two full replays below. A [short replay](#short-replay-of-the-last-fixes) covers them.
 
 ## What was measured
 
@@ -52,6 +60,8 @@ Extra effects:
 
 In run 2, `d5c06d0b` and Now have the same typing, goodbyes and welcomes in every delivery and round. This replay sends each repeat too soon to reach the five-minute limit, so [`quiet.py`](#correction-a-repeat-after-five-quiet-minutes) checks that. The cases that differ between the two are a ticket reply ([#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497)), a custom command and message milestones ([#3507](https://github.com/TogetherWeOwn/two-bot-next/issues/3507)). They also differ between two rounds of one version.
 
+`755dc019` still counted a repeated update without an edit time once, so it has 12 cases back to back and not 13. In one round of run 1 a ticket opening failed, which made 13. It fails without this change too.
+
 With every event sent once, old and new leave the same effects in both runs. With real repeats they do too, except one reply to a second ticket press. The old version lost it in one round of run 1, and `755dc019` in one round of run 2. That is [#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497). Goodbyes, welcomes and typing after real repeats, the same in both runs:
 
 | Real repeats, each round | Real events | Before | `85b6ddeb` | Now |
@@ -84,7 +94,7 @@ The bot keeps one row for each member, channel and day, with a total. The first 
 
 Now the running bot remembers in memory which seconds it counted, and adds a second only after its commit succeeds. The row is written as it was before this change, with nothing new stored. `typing, older second last` is the replay case that was missing.
 
-The same typing tests on three builds. The numbers are what the test read, and bold means wrong. Now is `54db4997` here. The code after all three corrections passes the same tests:
+The same typing tests on three builds. The numbers are what the test read, and bold means wrong. Now is `54db4997` here. The current code passes the same tests:
 
 | Check | Right | Before #3500 | `85b6ddeb` | Now |
 |---|---|---|---|---|
@@ -155,7 +165,59 @@ Now the hash covers only the IDs of the message, rule, member, channel and alert
 
 An action on another message, by another rule, of another type or with another alert still gets its own row, and a repeat of each adds nothing. Actions without a message ID still keep one row for each delivery.
 
-The hash of a message edit has a similar gap that is not fixed here. It leaves out the message's own text, but covers the rest of the message, such as quoted and forwarded messages, embeds and polls.
+## Correction: message text in the hash of edits and polls
+
+Up to `3c791a6ce` the hash of a message edit left out the message's own text, but covered everything else that Discord sent. That includes quoted and forwarded messages, link previews, file names and descriptions, polls and buttons. The hash of a new poll covered its question and answers.
+
+Now the hash of an edit covers four things: the edit time in microseconds, whether the message is pinned, its flags, and how many embeds it has. The hash of a new poll covers the IDs of the message and its author.
+
+Two parts of the bot store edits, and the settings decide which one runs. Both gave the same numbers. Every update has a new sequence, unless the row says otherwise. Bold means wrong.
+
+| Sent | Right | `3c791a6ce` | Now |
+|---|---|---|---|
+| One edit, then the same edit with other text in one of nine places, such as the quoted message | 1 | **2** | 1 |
+| The same delivery with other text in one of those nine places: different stored keys | 1 | **10** | 1 |
+| An edit twice, then another edit one microsecond later twice | 2 | 2 | 2 |
+| An edit twice, then the message pinned, with other flags or without its embeds, twice | 2 | 2 | 2 |
+| Ten edits to two connections at once, with other quoted text in the second copy | 10 | **20** | 10 |
+| Ten updates without an edit time to two connections at once | 10 | **1** | **20** |
+| An update without an edit time, the same delivery twice | 1 | 1 | 1 |
+| A new poll and the same poll with other text, in turn, two of each | 1 | **4** | 1 |
+
+Two limits are left:
+
+- **No edit time.** Discord sends no edit time when a message that was never edited is pinned or gets a link preview. A second pin can then look exactly like a repeat, and `3c791a6ce` dropped it. Now every delivery keeps its row, so a repeat adds one.
+- **The same edit time.** Discord sends the old edit time again when something else about the message changes. A new pin state, new flags or another number of embeds still count. If only the text of a link preview changed within 300 seconds, the update counts as a repeat.
+
+An edit time that isn't a date never gets as far as the hash in one of the two parts. It drops the whole update, as it did before #3500.
+
+## Correction: the order of JSON fields
+
+The hash was made from the JSON as it arrived, in the order of its fields. That order has no meaning, but another order gave another hash. The [review of `3c791a6ce`](https://github.com/TogetherWeOwn/two-bot-next/pull/3500#pullrequestreview-6473342024) found it with an AutoMod action.
+
+Now an AutoMod action and an edit put their few values in a fixed order. All other events have their fields sorted first. Rows after each of four copies, where every second copy has its fields reversed:
+
+| Sent | `3c791a6ce` | Now |
+|---|---|---|
+| an AutoMod action | 1, **2, 3, 4** | 1, 1, 1, 1 |
+| a message edit, in both parts of the bot | 1, **2, 3, 4** | 1, 1, 1, 1 |
+| an AutoMod rule change | 1, **2, 3, 4** | 1, 1, 1, 1 |
+| a new poll | 1, **2, 3, 4** | 1, 1, 1, 1 |
+
+## Short replay of the last fixes
+
+The real bot at `3c791a6ce` and at `3d8f03390`, side by side, with the same 82 cases and two rounds. Cases that left something extra:
+
+| Delivery | `3c791a6ce` | Now |
+|---|---|---|
+| back to back | 12 | **13** |
+| two bots | 20 | **21** |
+
+The one more is `message edited without a time`, in every round. Its repeat now leaves a second row in the event history, as described above. Sent once, both versions leave the same effects. With real repeats both keep every edit: two with an edit time and three without, in both rounds.
+
+Two things differed in one round only. `3d8f03390` lost the reply to a second ticket press ([#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497)), as other versions did above. Voice visits differed with two bots ([#3504](https://github.com/TogetherWeOwn/two-bot-next/issues/3504)).
+
+The deliveries `later` and `restart`, and real repeats sent twice, were not run again. They should gain the same row.
 
 ## Where the database tests ran
 
@@ -164,7 +226,7 @@ Every database was a throwaway PostgreSQL 18 with made-up data.
 | What | Where |
 |---|---|
 | Run 1 and the typing tests of the first correction | a development server, in a network with no way out, with programs that GitHub Actions built |
-| Run 2, `quiet.py`, and the tests of the two later corrections | Boat cloud machines, each in a network with no way out, with programs built there |
+| Run 2, `quiet.py`, and the tests of the later corrections | Boat cloud machines, each in a network with no way out, with programs built there |
 | Capture tests, with all the typing tests | also in the `Test` job of the pull request |
 | Gateway tests marked `#[ignore]` | only on the two computers above, because pull request CI skips them |
 
@@ -180,6 +242,7 @@ Kept on purpose, because a copy and a real second event look exactly the same an
 
 - webhook and integration list changes, pin changes, voice effects and thread list syncs
 - automod actions without a message ID
+- message updates without an edit time, as when someone pins a message that was never edited
 - server snapshots
 - cleared reactions, and a reaction on a message that was cleared within the 300 seconds
 
@@ -228,12 +291,14 @@ python3 compare.py raw/second-run/before.json.xz raw/second-run/after.json.xz > 
 python3 compare.py raw/second-run/before.json.xz raw/second-run/d5c06d0b.json.xz
 python3 compare.py raw/before.json.xz raw/after.json.xz      # run 1, where after is d5c06d0b
 python3 compare.py raw/before.json.xz raw/85b6ddeb.json.xz   # the typing that the first version lost
+python3 compare.py raw/edit-fix-run/3c791a6ce.json.xz raw/edit-fix-run/3d8f03390.json.xz   # the short replay
 ```
 
 These tests cover the same rule in the test suite:
 
 - `redelivery_under_a_new_sequence_leaves_what_one_delivery_leaves`, `real_repeats_in_one_burst_all_count` and `onboarding_queue_one_goodbye_for_each_real_leave` in `crates/bot/src/gateway_tests`
-- `automod_text_is_not_part_of_the_stored_identity`, `different_automod_actions_are_all_kept`, `automod_actions_without_a_message_id_are_all_kept`, the 11 tests from `every_typing_second_counts_in_any_order` to `a_repeat_does_not_bring_erased_typing_back`, `two_connections_store_each_event_once`, `the_same_event_long_after_counts_again` and `events_that_cannot_be_told_apart_are_all_kept` in `crates/cutover/tests/guild_dispatch_capture.rs`
+- the five tests in `crates/bot/src/gateway_edit_capture_tests.rs`, each for both parts of the bot that store edits
+- `field_order_is_not_part_of_the_stored_identity`, `poll_text_is_not_part_of_the_stored_identity`, `automod_text_is_not_part_of_the_stored_identity`, `different_automod_actions_are_all_kept`, `automod_actions_without_a_message_id_are_all_kept`, the 11 tests from `every_typing_second_counts_in_any_order` to `a_repeat_does_not_bring_erased_typing_back`, `two_connections_store_each_event_once`, `the_same_event_long_after_counts_again` and `events_that_cannot_be_told_apart_are_all_kept` in `crates/cutover/tests/guild_dispatch_capture.rs`
 
 ## Files
 
@@ -241,4 +306,5 @@ These tests cover the same rule in the test suite:
 - `raw/` has run 1, where `after` is `d5c06d0b`, the run of `85b6ddeb`, and the output of the typing tests on those versions.
 - `raw/second-run/` has run 2. `raw/quiet-*.json` has the results of `quiet.py`, and `raw/quiet-tests.txt` the output of the tests with the simulated clock.
 - `raw/automod-tests.txt` has the output of the capture tests before and after the AutoMod fix. All IDs are made up.
+- `raw/edit-tests.txt` has the output of the tests of edits, polls and field order before and after those fixes, with the stored keys and rows. `raw/edit-fix-run/` has the short replay.
 - `late-sticky-copy.patch` fixes [#3506](https://github.com/TogetherWeOwn/two-bot-next/issues/3506) and has its own test. It is not applied because #3451 changes the same file.
