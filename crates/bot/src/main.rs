@@ -93,6 +93,7 @@ mod lfg_lifecycle_jobs_acceptance;
 mod lifecycle_tests;
 mod logging;
 mod member_cli;
+mod member_count;
 mod member_runtime;
 mod membership;
 mod metrics_http;
@@ -158,6 +159,7 @@ mod tracing_capture;
 
 #[cfg(test)]
 mod tuning_test_support;
+mod voice_receipts;
 mod voice_snapshot;
 mod website_jobs;
 #[cfg(test)]

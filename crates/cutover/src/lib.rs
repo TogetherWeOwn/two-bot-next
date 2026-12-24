@@ -41,6 +41,7 @@ pub mod mee6_names;
 pub mod mee6_rewards;
 pub mod mee6_xp;
 pub mod member_erasure;
+pub mod member_evidence;
 pub mod message_scan;
 pub mod music_history;
 pub mod music_member;

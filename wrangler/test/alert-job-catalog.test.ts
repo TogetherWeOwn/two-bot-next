@@ -30,6 +30,7 @@ const UNKNOWN_STALE_JOBS = new Map<string, string>([
   ["retention", "covered by job_unknown_stale: 15 minute pass (RETENTION_CADENCE_SECONDS) with a 120 s timeout, registered in retention_jobs.rs; the Worker remembers the last pass across restarts; formerly folded into other"],
   ["event_social", "covered by job_unknown_stale: 60 s discovery and delivery tick with a 45 s timeout, registered in event_social.rs; formerly folded into other"],
   ["retention_alerts", "covered by job_unknown_stale: 60 s delivery tick with a 45 s timeout, registered in retention_alerts.rs only when delivery is configured; an undelivered alert pages through job_consecutive_failures"],
+  ["member_count", "covered by job_unknown_stale: 10 minute read-only count with a 45 s timeout, registered in member_count.rs only when TWO_MEMBER_COUNT=1 in the home guild; a failed pass clears the result and pages through job_consecutive_failures at 3"],
   ["giveaway_countdown", "covered by job_unknown_stale: 15 s countdown refresh, parked when the automations gate is off; registered in giveaway_runtime.rs; formerly folded into other"],
   ["giveaway_draw", "covered by job_unknown_stale: 15 s due-scan draw, parked when the automations gate is off; registered in giveaway_runtime.rs; formerly folded into other"],
   ["audit_retry", "covered by job_unknown_stale, not ticker_stale: 30 s supervisor sweep with parked/halt reporting in audit_runtime.rs (parked when unconfigured, halted sweeps still record success); a wedged sweep that keeps failing surfaces via job_consecutive_failures, and only a truly wedged sweep tickets here; not registered through the website/community schedulers this catalog parses"],
@@ -213,7 +214,7 @@ test("parses the full Rust job allowlist and every registered cadence", () => {
   assert.deepEqual(JOBS, [
     "invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events",
     "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages",
-    "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "retention", "event_social", "retention_alerts", "giveaway_countdown", "giveaway_draw", "other",
+    "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "retention", "event_social", "retention_alerts", "member_count", "giveaway_countdown", "giveaway_draw", "other",
   ]);
   assert.deepEqual(Object.fromEntries(RUST), {
     counter: 60, rank: 600, scheduled_events: 600,

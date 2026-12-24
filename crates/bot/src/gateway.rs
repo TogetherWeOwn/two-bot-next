@@ -2085,6 +2085,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let writer_liveness = Arc::clone(&receive_liveness);
     let shutdown_store = store.clone();
     let receive_refresh_store = store.clone();
+    let receipts = crate::voice_receipts::of(receive_refresh_store.guild_id());
     let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     seeding_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut activity_tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -2453,6 +2454,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
+                        }
+                        if let (Some(receipts), Some(dispatch)) = (receipts, &dispatch) {
+                            receipts.observe(&dispatch.event, &dispatch.observed_at);
                         }
                         if let (Some(runtime), Some(dispatch)) = (runtime.as_ref(), dispatch.as_ref()) {
                             if !(automod_enabled && matches!(dispatch.event, Event::MessageCreate(_))) {
