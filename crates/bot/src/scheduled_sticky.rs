@@ -126,7 +126,9 @@ impl Ticker<'_> {
         let recorded = store::record_sticky_post(pool, guild, channel, &id, now, &claim).await;
         if let Ok(true) = recorded {
             if let Some(previous) = grant.previous_message_id {
-                let retired = self.rest.delete_message(channel, &previous, RETIRE_REASON);
+                let retired = self
+                    .rest
+                    .delete_replaced_sticky(channel, &previous, RETIRE_REASON);
                 if let Err(error) = retired.await {
                     tracing::warn!(
                         reason = discord_class(&error),

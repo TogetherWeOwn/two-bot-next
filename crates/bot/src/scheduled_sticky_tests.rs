@@ -4,14 +4,19 @@
 //! Discord is a loopback double.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
 
 use serde_json::{json, Value};
 use tokio::time::Instant;
 use two_bot_core::{
     put_scheduled,
     router::RouterGates,
-    send_admission::{PgSendAdmission, SendAdmission},
+    send_admission::{
+        AdmissionError, AdmissionFuture, AdmissionPermit, PgSendAdmission, SendAdmission, TokenKey,
+    },
     sticky::{store, ActivityOutcome, PutSticky},
     ScheduledWrite,
 };
@@ -634,6 +639,64 @@ async fn a_sticky_that_was_set_after_the_choice_is_not_posted() {
     assert_eq!(world.discord.sent(STICKY), 0);
     assert_eq!(world.discord.deleted(), [0; 0]);
     assert_eq!(world.saved().await, (None, false));
+    world.close().await;
+}
+
+/// The real send lane, but another call of the bot takes it after the first send. That
+/// call ends when the next send was refused once.
+#[derive(Debug)]
+struct TakenAfterThePost {
+    lane: Arc<PgSendAdmission>,
+    sends: AtomicUsize,
+    refusals: AtomicUsize,
+}
+
+impl SendAdmission for TakenAfterThePost {
+    fn token_key(&self) -> &TokenKey {
+        self.lane.token_key()
+    }
+
+    fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        Box::pin(async {
+            let taken =
+                self.sends.load(Ordering::SeqCst) == 1 && self.refusals.load(Ordering::SeqCst) == 0;
+            if !taken {
+                let permit = self.lane.admit().await?;
+                self.sends.fetch_add(1, Ordering::SeqCst);
+                return Ok(permit);
+            }
+            let other_call = self.lane.admit().await.expect("the post is over");
+            let refused = self.lane.admit().await;
+            other_call.complete(None).await.unwrap();
+            assert!(matches!(refused, Err(AdmissionError::Blocked)));
+            self.refusals.fetch_add(1, Ordering::SeqCst);
+            refused
+        })
+    }
+}
+
+/// Another call has the send lane when the ticker deletes the old sticky.
+#[tokio::test]
+async fn the_old_sticky_goes_although_the_lane_is_busy_at_first() {
+    let world = world!(60);
+    let now = world.start + 10 * SECOND;
+    world.schedule(now, None).await;
+    world.tick(now).await;
+    assert_eq!(world.discord.texts(), [STICKY, EVENT]);
+    let lane = Arc::new(TakenAfterThePost {
+        lane: world.lane.clone(),
+        sends: AtomicUsize::new(0),
+        refusals: AtomicUsize::new(0),
+    });
+    let origin = Some(world.mock.origin());
+    let rest = ActionExecutor::with_admission(TOKEN.to_owned(), origin, lane.clone()).unwrap();
+    let due = world.start + 61 * SECOND;
+    tick(world.db.pool(), &rest, GUILD_S, || due).await.unwrap();
+    assert_eq!(lane.refusals.load(Ordering::SeqCst), 1);
+    assert_eq!(world.discord.texts(), [EVENT, STICKY]);
+    assert_eq!(world.discord.sent(STICKY), 1);
+    assert_eq!(world.discord.deleted(), [OLD]);
+    world.assert_sticky_is_last().await;
     world.close().await;
 }
 
