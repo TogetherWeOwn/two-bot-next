@@ -4621,14 +4621,20 @@ giveaway gets its turn, also when the channels of others cannot be read. With 10
 newer ones before it, that takes at least 25 minutes. After a search read a channel,
 nothing reads that channel for a lost giveaway or LFG post in the next ten seconds, also
 if the bot stops or another copy of it runs. A search that comes too early skips that
-turn. Two searches do not wait: the one for the next lost post of the same LFG sweep, and
-the one for an LFG post that is over. The time is in the row
-`history.search:<guild>:<channel>` of `automation_audit_log`. There is no fixed time by
+turn. The time is in the row `history.search:<guild>:<channel>` of
+`automation_audit_log`. There is no fixed time by
 which the message is found. Countdown edits can take up tick after tick, and other
 calls can keep the bot's send lane busy. If the lane is busy or Discord does not
 answer, the job fails, the log says `giveaway message search failed` with the
 giveaway's id, and a later tick tries again. If staff pause the giveaway during the
 search, the bot attaches the message after the resume.
+
+`lfg_sweep` looks the same way for the message of an LFG post that is at least five
+minutes old, once a minute and with one read for all lost posts of a channel. It closes a
+post that is over first, and turns off its menu when it finds the message. A post stays
+open while Discord does not answer, and still counts towards the limit of 20 open posts.
+If its message is not there or the bot may not look, the bot closes the post. When more
+than 20 posts wait, they take turns.
 
 The bot remembers a search only while it runs. After a restart it looks again for
 every open or paused giveaway without a message, and for those that changed last in

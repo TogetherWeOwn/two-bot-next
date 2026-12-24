@@ -286,7 +286,10 @@ impl SweepQuery {
         self
     }
 
-    pub async fn fetch_all(self, pool: &PgPool) -> Result<Vec<(String,)>, Error> {
+    pub async fn fetch_all(
+        self,
+        pool: &PgPool,
+    ) -> Result<Vec<(String, String, time::OffsetDateTime, bool, bool)>, Error> {
         assert_eq!(
             self.sql.split_whitespace().collect::<Vec<_>>().join(" "),
             "SELECT id FROM lfg_posts WHERE guild_id = $1 AND status = 'open' AND (starts_at <= $2 OR (message_id IS NULL AND created_at <= $3)) ORDER BY created_at, id LIMIT $4",
@@ -324,7 +327,15 @@ impl SweepQuery {
         Ok(rows
             .into_iter()
             .take(usize::try_from(*limit).expect("nonnegative fixture scan limit"))
-            .map(|post| (post.id.clone(),))
+            .map(|post| {
+                (
+                    post.id.clone(),
+                    post.channel_id.clone(),
+                    timestamp(&post.created_at),
+                    post.message_id.is_none(),
+                    timestamp(&post.starts_at) <= *expired,
+                )
+            })
             .collect())
     }
 }
@@ -580,6 +591,15 @@ pub mod lfg_store {
         panic!("close repair is outside this offline acceptance slice")
     }
 
+    pub async fn defer_lfg_search(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+        _now: time::OffsetDateTime,
+    ) -> Result<(), Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum LfgEditOutcome {
         Missing,
@@ -610,7 +630,6 @@ pub mod lfg_store {
         _pool: &PgPool,
         _guild: &str,
         _channel: &str,
-        _worker: Option<&str>,
     ) -> Result<bool, Error> {
         panic!("create is outside this offline acceptance slice")
     }
@@ -706,15 +725,12 @@ impl ActionExecutor {
     ) -> Result<Option<String>, DiscordError> {
         panic!("create is outside this offline acceptance slice")
     }
-    pub async fn find_own_card(
+    pub async fn read_for_search(
         &self,
-        _channel: &str,
-        _bot: u64,
-        _since: time::OffsetDateTime,
-        _custom_id: &str,
-        _nonce: &str,
-    ) -> Result<Option<String>, DiscordError> {
-        panic!("create is outside this offline acceptance slice")
+        _path: &str,
+        _in_turn: bool,
+    ) -> Result<Value, DiscordError> {
+        panic!("the sweep is outside this offline acceptance slice")
     }
     pub async fn post_message_with_components(
         &self,

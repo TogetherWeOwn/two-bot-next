@@ -36,7 +36,10 @@ use two_bot_core::{
     },
 };
 
-use crate::{ActionExecutor, CloseRefreshEdit, DiscordError};
+use crate::{
+    own_messages::{Found, Look, OwnCard},
+    ActionExecutor, CloseRefreshEdit, DiscordError,
+};
 
 #[path = "giveaway_list.rs"]
 mod list;
@@ -44,9 +47,7 @@ mod list;
 #[path = "giveaway_list_tests.rs"]
 mod list_tests;
 mod options;
-mod own_messages;
 use options::{valid_id, Create, Management};
-use own_messages::{Found, Look, OwnCard};
 
 const FAILURE: &str = "Giveaway unavailable; try again later.";
 const INVALID: &str = "Invalid giveaway options. Use a prize up to 200 characters, 1–43200 minutes and 1–100 winners.";
@@ -741,7 +742,7 @@ impl GiveawayRuntime {
     }
 
     async fn may_read_history(&self, row: &GiveawayRow) -> Result<bool, sqlx::Error> {
-        store::claim_history(&self.pool, &row.guild_id, &row.channel_id, None).await
+        store::claim_history(&self.pool, &row.guild_id, &row.channel_id).await
     }
 
     async fn read_page(
@@ -762,12 +763,12 @@ impl GiveawayRuntime {
             channel_id: &row.channel_id,
             bot,
             since: row.created_at,
-            custom_id: &entry_button(&row.id),
-            nonce: &create_nonce(&row.id),
+            custom_id: entry_button(&row.id),
+            nonce: create_nonce(&row.id),
         };
-        self.executor
-            .look_for_card(&card, CREATE_SETTLES, after)
-            .await
+        let after = after.unwrap_or_else(|| card.start());
+        let history = self.executor.messages_after(card.channel_id, after, false);
+        card.look(&history.await?, CREATE_SETTLES)
     }
 
     /// Attach every found message, or close one whose giveaway has ended. A

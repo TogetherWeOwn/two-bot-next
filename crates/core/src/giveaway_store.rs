@@ -1343,8 +1343,7 @@ pub async fn claim_refresh(
 /// Whether this worker may now read the history of `channel_id` to look for a lost
 /// message. After a yes, nobody gets another one for this channel in the next ten
 /// seconds, also if this worker crashes. Discord counts the reads of all workers
-/// together, and if it refuses one, clicks have to wait. A worker that gives its name
-/// may follow itself, for a sweep that reads the channel once for each lost message.
+/// together, and if it refuses one, clicks have to wait.
 ///
 /// Ten seconds are less than the 15 between two rounds of the giveaway search, so a
 /// lone worker can read in each round.
@@ -1352,21 +1351,17 @@ pub async fn claim_history(
     pool: &Pool<Postgres>,
     guild_id: &str,
     channel_id: &str,
-    worker: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     let claimed = sqlx::query(
         "INSERT INTO automation_audit_log AS last
-                (id, guild_id, action, target_key, outcome, reason, created_at)
-         VALUES ($1, $2, 'history.search', $3, 'claimed', $4, clock_timestamp())
-         ON CONFLICT (id) DO UPDATE
-            SET reason = EXCLUDED.reason, created_at = EXCLUDED.created_at
-          WHERE last.created_at <= EXCLUDED.created_at - interval '10 seconds'
-             OR last.reason = EXCLUDED.reason",
+                (id, guild_id, action, target_key, outcome, created_at)
+         VALUES ($1, $2, 'history.search', $3, 'claimed', clock_timestamp())
+         ON CONFLICT (id) DO UPDATE SET created_at = EXCLUDED.created_at
+          WHERE last.created_at <= EXCLUDED.created_at - interval '10 seconds'",
     )
     .bind(format!("history.search:{guild_id}:{channel_id}"))
     .bind(guild_id)
     .bind(channel_id)
-    .bind(worker)
     .execute(pool)
     .await?;
     Ok(claimed.rows_affected() == 1)

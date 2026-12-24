@@ -701,6 +701,27 @@ pub async fn defer_lfg_close_refresh(
     Ok(())
 }
 
+/// Put a post whose message was not found yet behind the others that the sweep
+/// has work for. Without effect once somebody has saved the message.
+pub async fn defer_lfg_search(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    id: &str,
+    now: time::OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE lfg_posts SET close_refresh_next_at = $3
+         WHERE guild_id = $1 AND id = $2 AND message_id IS NULL
+           AND (status = 'open' OR close_refresh_pending)",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

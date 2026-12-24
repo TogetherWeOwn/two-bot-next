@@ -628,7 +628,7 @@ async fn a_search_without_a_result_is_made_again() {
             if let Some(answer) = answer.clone() {
                 *f.history.lock().unwrap() = answer;
             } else {
-                let other = store::claim_history(f.db.pool(), GUILD, OWN_CHANNEL, None);
+                let other = store::claim_history(f.db.pool(), GUILD, OWN_CHANNEL);
                 assert!(other.await.unwrap());
             }
             f.tick(clock(), 20).await;

@@ -11,25 +11,24 @@ use time::OffsetDateTime;
 use crate::{ActionExecutor, DiscordError};
 
 const PAGE: usize = 100;
-/// For a caller that keeps others waiting until the search ends.
-const PAGES: usize = 3;
 /// Allowed difference between this server's clock and Discord's.
 const CLOCK_SLACK: time::Duration = time::Duration::minutes(1);
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 
-pub(super) struct OwnCard<'a> {
+/// A message that is looked for.
+pub(crate) struct OwnCard<'a> {
     pub channel_id: &'a str,
     /// This bot's user id.
     pub bot: u64,
     /// When the job started that sent the message.
     pub since: OffsetDateTime,
     /// Of its button or menu.
-    pub custom_id: &'a str,
-    pub nonce: &'a str,
+    pub custom_id: String,
+    pub nonce: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Found {
+pub(crate) struct Found {
     pub id: String,
     /// Its button or menu is turned off.
     pub disabled: bool,
@@ -37,9 +36,9 @@ pub(super) struct Found {
 
 /// What one page of the history shows.
 #[derive(Debug, PartialEq)]
-pub(super) enum Look {
+pub(crate) enum Look {
     Found(Found),
-    /// Not here. The next page has the messages after this one.
+    /// Not up to this message. Only later ones are left to look at.
     Newer(u64),
     /// Not there at all, or the bot may not read the history. Discord answers
     /// with an empty list then.
@@ -48,76 +47,53 @@ pub(super) enum Look {
 
 struct Page {
     found: Option<Found>,
-    oldest: u64,
     newest: u64,
     full: bool,
 }
 
-impl ActionExecutor {
-    /// The id of the bot's message with this button or menu, from up to
-    /// [`PAGES`] pages of the channel's history. Newest messages first.
-    pub(crate) async fn find_own_card(
-        &self,
-        channel_id: &str,
-        bot: u64,
-        since: OffsetDateTime,
-        custom_id: &str,
-        nonce: &str,
-    ) -> Result<Option<String>, DiscordError> {
-        let card = OwnCard {
-            channel_id,
-            bot,
-            since,
-            custom_id,
-            nonce,
-        };
-        let mut bound = String::new();
-        for _ in 0..PAGES {
-            let history = self
-                .read_for_search(&history_path(&card, &bound), true)
-                .await?;
-            let page = read_history(&card, &history)?;
-            if let Some(found) = page.found {
-                return Ok(Some(found.id));
-            }
-            if !page.full || page.oldest < id_at(since - CLOCK_SLACK) {
-                return Ok(None);
-            }
-            bound = format!("&before={}", page.oldest);
-        }
-        tracing::warn!("message history bound reached before the job's start");
-        Ok(None)
+impl OwnCard<'_> {
+    /// The message was written after this one.
+    pub(crate) fn start(&self) -> u64 {
+        id_at(self.since - CLOCK_SLACK)
     }
 
-    /// Read one page of the messages from `card.since` until `sent_within`
-    /// later, oldest first. What was written after that makes no search longer.
-    pub(super) async fn look_for_card(
+    /// What this page of the channel shows, if every message between
+    /// [`Self::start`] and the page has been looked at. The message was sent less
+    /// than `sent_within` after `since`.
+    pub(crate) fn look(
         &self,
-        card: &OwnCard<'_>,
+        history: &Value,
         sent_within: time::Duration,
-        after: Option<u64>,
     ) -> Result<Look, DiscordError> {
-        let after = after.unwrap_or_else(|| id_at(card.since - CLOCK_SLACK));
-        let path = history_path(card, &format!("&after={after}"));
-        let page = read_history(card, &self.read_for_search(&path, false).await?)?;
-        let more = page.full && page.newest < id_at(card.since + sent_within + CLOCK_SLACK);
+        let page = read_history(self, history)?;
+        let more = page.full && page.newest < id_at(self.since + sent_within + CLOCK_SLACK);
         Ok(match page.found {
             Some(found) => Look::Found(found),
-            None if more => Look::Newer(page.newest),
+            None if more => Look::Newer(page.newest.max(self.start())),
             None => Look::Absent,
         })
     }
+}
 
-    pub(super) async fn own_id(&self) -> Result<u64, DiscordError> {
+impl ActionExecutor {
+    /// Read the first page of the messages after `after`. What was written later
+    /// makes no search longer.
+    pub(crate) async fn messages_after(
+        &self,
+        channel_id: &str,
+        after: u64,
+        in_turn: bool,
+    ) -> Result<Value, DiscordError> {
+        let path = format!("/channels/{channel_id}/messages?limit={PAGE}&after={after}");
+        self.read_for_search(&path, in_turn).await
+    }
+
+    pub(crate) async fn own_id(&self) -> Result<u64, DiscordError> {
         self.read_for_search("/users/@me", false).await?["id"]
             .as_str()
             .and_then(|id| id.parse().ok())
             .ok_or_else(|| DiscordError::Unavailable("bot identity unknown".into()))
     }
-}
-
-fn history_path(card: &OwnCard<'_>, bound: &str) -> String {
-    format!("/channels/{}/messages?limit={PAGE}{bound}", card.channel_id)
 }
 
 /// An answer that is no message list is `Rejected`, because asking again would
@@ -128,15 +104,13 @@ fn read_history(card: &OwnCard<'_>, history: &Value) -> Result<Page, DiscordErro
     let bot = card.bot.to_string();
     let mut page = Page {
         found: None,
-        oldest: u64::MAX,
         newest: 0,
         full: messages.len() >= PAGE,
     };
     for message in messages {
         let id = message_id(message, card.channel_id).ok_or_else(unreadable)?;
-        page.oldest = page.oldest.min(id);
         page.newest = page.newest.max(id);
-        let control = control(message, card.custom_id);
+        let control = control(message, &card.custom_id);
         if (control.is_some() || message["nonce"] == card.nonce) && message["author"]["id"] == bot {
             page.found = Some(Found {
                 id: id.to_string(),
