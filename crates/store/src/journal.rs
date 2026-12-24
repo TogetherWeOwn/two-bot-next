@@ -312,30 +312,6 @@ pub async fn watermark_for(
     Ok(id)
 }
 
-/// Every committed per-table cursor in one read, for the read-only `/ops`
-/// roll-ups. Tables without a committed watermark are absent from the map
-/// (see [`watermark_for`]).
-pub async fn watermarks(pool: &Pool<Postgres>) -> Result<BTreeMap<String, i64>, JournalError> {
-    let rows: Vec<(String, i64)> =
-        sqlx::query_as("SELECT table_name, last_journal_id FROM rollback_watermarks")
-            .fetch_all(pool)
-            .await?;
-    Ok(rows.into_iter().collect())
-}
-
-/// Newest journal id per table, for the read-only `/ops` roll-ups. Served
-/// by one per-table backward seek on `idx_rollback_journal_table_seq`
-/// (never a `GROUP BY` over the whole journal: PostgreSQL has no loose
-/// index scan for `GROUP BY ... MAX`, so the grouped form degrades to a
-/// full scan on a large append-only journal). Tables with no journal rows
-/// are absent from the map. Per-table lag is tip minus watermark: the
-/// global point minus the watermark would count other tables' writes, not
-/// this table's backlog. Implemented as [`snapshot`] so tips share one
-/// snapshot with cursors and the point.
-pub async fn table_tips(pool: &Pool<Postgres>) -> Result<BTreeMap<String, i64>, JournalError> {
-    Ok(snapshot(pool).await?.tips)
-}
-
 /// Point, cursors and tips for the read-only `/ops` roll-ups in one
 /// statement and therefore one snapshot. Per-table tips are correlated
 /// `MAX(id)` seeks over `idx_rollback_journal_table_seq` (one backward

@@ -17,9 +17,6 @@ pub const MAX_ALIAS_KEY_CHARS: usize = 100;
 pub const MAX_ALIAS_TARGET_CHARS: usize = 100;
 /// Most alias entries one guild may store.
 pub const MAX_ALIASES_PER_GUILD: usize = 100;
-/// Most input text any error in this module repeats back. Only validated keys
-/// are ever echoed, so this equals [`MAX_ALIAS_KEY_CHARS`].
-pub const MAX_ERROR_ECHO_CHARS: usize = MAX_ALIAS_KEY_CHARS;
 /// Longest `/nick` name, in Unicode scalar values after trimming. Matches
 /// Discord's own nickname length.
 pub const MAX_NICK_CHARS: usize = 32;
@@ -43,8 +40,8 @@ impl std::fmt::Display for AliasField {
 }
 
 /// Typed `/alias` refusals. Variants that carry text only carry a key that has
-/// already passed validation, so no error repeats more than
-/// [`MAX_ERROR_ECHO_CHARS`] of input or any control character.
+/// already passed validation, so no error repeats an unbounded input or any
+/// control character.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AliasError {
     #[error("The {0} cannot be empty.")]

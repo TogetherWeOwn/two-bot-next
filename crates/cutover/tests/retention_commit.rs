@@ -2,6 +2,7 @@
 //! stored (#3310). No case waits for a deadline: the database clock of the runs is
 //! moved instead.
 
+use std::future::Future;
 use std::time::Duration;
 
 use sqlx::PgPool;
@@ -259,5 +260,57 @@ async fn a_return_wins_over_a_commit_that_has_not_arrived() {
     assert_eq!(count(db.pool(), "SELECT count(*) FROM members").await, 1);
     assert!(returned.unwrap().unwrap(), "the return cancelled the purge");
     assert!(!failure.alert_unrecorded());
+    db.close().await.unwrap();
+}
+
+/// The job's timeout can stop a run while raw expiry begins its transaction. The next user
+/// of that connection must not write into a transaction that nobody ends.
+#[tokio::test]
+async fn a_run_stopped_while_a_transaction_begins_leaves_none_open() {
+    let Some(db) = database().await else { return };
+    let watch = db.pool();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*watch.connect_options()).clone())
+        .await
+        .unwrap();
+    let server: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut begin = Box::pin(pool.begin());
+    let begun = async || -> bool {
+        sqlx::query_scalar(
+            "SELECT state = 'idle in transaction' FROM pg_stat_activity WHERE pid = $1",
+        )
+        .bind(server)
+        .fetch_one(watch)
+        .await
+        .unwrap()
+    };
+    // The server has begun, and the run has not heard of it yet.
+    while !begun().await {
+        let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(begin.as_mut().poll(cx)));
+        if polled.await.is_ready() {
+            begin = Box::pin(pool.begin());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(begin);
+
+    sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ('1', '2')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM members")
+        .fetch_one(watch)
+        .await
+        .unwrap();
+    assert_eq!(seen, 1, "the write is committed");
+    sqlx::raw_sql("BEGIN; LOCK TABLE members IN SHARE ROW EXCLUSIVE MODE NOWAIT; ROLLBACK")
+        .execute(watch)
+        .await
+        .expect("nothing holds the table");
+    pool.close().await;
     db.close().await.unwrap();
 }

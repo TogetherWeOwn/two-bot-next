@@ -118,7 +118,28 @@ until the durable hold allows it.
   the call again for up to six seconds. An attempt that gets the lane after that gives it
   back unused. Interaction callbacks, interaction edits and answers to text commands such
   as `!faq` try again for up to 2.5 seconds. If the lane stays busy, a text command writes
-  a `failed` audit row with the reason `not_sent`.
+  a `failed` audit row with the reason `not_sent`. A callback that gets the lane in that
+  time keeps its full five seconds for the answer: one cut off on the wire would hold the
+  lane until its lease ends. A lobby card's role change tries again for up to five
+  seconds, and reads the role policy again before each attempt. A sticky repost tries
+  again for up to 2.5 seconds too, for its post and for the delete of the copy it
+  replaces. If the lane stays busy during the post, the sticky stays where it is, and
+  the next message in the channel can move it.
+
+  Answers to text commands go one at a time and leave the lane free for 25 ms in between,
+  so a slash command or a sticky does not have to wait for a whole burst of them. An
+  answer that is still in line after 5 seconds is not sent and gets the same audit row.
+
+  The attempt row of a text command says how far it got:
+
+  - `queued`: the bot did not try to send an answer. The bot never picks up such a row by
+    itself. A restart usually resumes after the saved gateway position, so Discord does not
+    repeat most of these messages and they stay `queued`. If Discord does repeat one, the
+    command may wait for its turn again. The repeat counts for the member's cooldown from
+    that moment, in every process. It can be refused by the cooldown or end as `not_sent`.
+  - `delivery_pending`: the command left the line. This is set once, before every outcome,
+    also for an answer that is refused or waited too long. The result row has the outcome.
+    Without a result row the outcome is unknown. The bot never tries such a command again.
 
   Some calls never wait for a lookup:
 

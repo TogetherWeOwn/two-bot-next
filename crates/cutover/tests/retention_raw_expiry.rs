@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sqlx::PgPool;
 use support::{insert_capture, snapshot, with_database, GUILD_A, GUILD_B, MEMBER};
-use time::{Duration, OffsetDateTime};
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 use tokio::runtime::Handle;
 use twilight_model::gateway::event::EventType as Dispatch;
 use two_bot_core::funnel::EventType;
@@ -431,4 +431,83 @@ async fn a_dry_run_counts_each_capture_once_when_a_return_is_recorded_during_it(
         assert_eq!(report.total_deleted(), 1);
     })
     .await;
+}
+
+/// Rows of every age from 0 to 59 days, in one server that stays and one that is queued for purge.
+async fn check_audit_expiry(v12_age: Option<Duration>) {
+    with_database(move |pool| async move {
+        sqlx::query(
+            "INSERT INTO operational_audit_log
+             (entry_id, event_kind, guild_id, occurred_at, metadata_json, created_at)
+             SELECT concat_ws('-', guild, kind, age), kind, guild, at, '{}', at
+             FROM unnest($1::text[]) AS guild,
+                  unnest(ARRAY['voice_join', 'voice_leave', 'voice_move', 'message_edit']) AS kind,
+                  generate_series(0, 59) AS age,
+                  LATERAL (SELECT now() - make_interval(days => age) AS at) AS stored",
+        )
+        .bind(vec![GUILD_A, GUILD_B])
+        .execute(&pool)
+        .await
+        .unwrap();
+        handle_guild_delete(&pool, GUILD_B, None).await.unwrap();
+        let cutover = match v12_age {
+            Some(age) => {
+                let effective = now(&pool).await - age;
+                let cutover = V12Cutover::from_setting(Some(&effective.format(&Rfc3339).unwrap()));
+                assert!(cutover.active_at(now(&pool).await).is_some());
+                cutover
+            }
+            None => V12Cutover::default(),
+        };
+        let absent = |guilds: &[String]| guilds.iter().cloned().collect();
+        let before = snapshot(&pool).await;
+        // Each server loses 15 other rows and 90 voice rows to age. The purge takes
+        // the 135 that the queued server has left.
+        for mode in [RetentionMode::DryRun, RetentionMode::Execute] {
+            let report = run_retention_with_cutover(&pool, mode, cutover, absent)
+                .await
+                .unwrap();
+            assert_eq!(
+                (report.audit_cache_deleted, report.guild_rows_purged),
+                (210, 135),
+                "{mode:?}"
+            );
+            if mode == RetentionMode::DryRun {
+                assert!(
+                    snapshot(&pool).await == before,
+                    "the dry run changed stored rows"
+                );
+            }
+        }
+        let kept: Vec<(String, String, i64, i32)> = sqlx::query_as(
+            "SELECT guild_id, event_kind, count(*), max(split_part(entry_id, '-', 3)::int)
+             FROM operational_audit_log GROUP BY guild_id, event_kind ORDER BY event_kind",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let expected = [
+            ("message_edit", 45, 44),
+            ("voice_join", 30, 29),
+            ("voice_leave", 30, 29),
+            ("voice_move", 30, 29),
+        ];
+        assert_eq!(
+            kept,
+            expected.map(|(kind, rows, oldest)| (GUILD_A.into(), kind.into(), rows, oldest))
+        );
+    })
+    .await;
+}
+
+/// Regression for #3275: voice audit rows were kept for 45 days, but the privacy policy promised 30.
+#[tokio::test]
+async fn voice_audit_rows_expire_after_30_days_and_other_audit_rows_after_45() {
+    check_audit_expiry(None).await;
+}
+
+/// Privacy Policy Version 12 keeps the 30-day promise for voice rows collected before it (#2997).
+#[tokio::test]
+async fn voice_audit_rows_from_before_v12_still_expire_after_30_days() {
+    check_audit_expiry(Some(Duration::days(1))).await;
 }

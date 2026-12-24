@@ -39,10 +39,9 @@ pub enum InactivityStoreError {
 /// it comes back empty, so no single read materializes an unbounded row set.
 const SWEEP_PAGE_ROWS: usize = 4_096;
 
-/// Page/time budget for one [`run_sweep_budgeted`] pass: at most `max_pages`
+/// Page/time budget for one [`GuildSweep::run_pass`]: at most `max_pages`
 /// keyset selects, stopping early when `deadline` passes.
-/// Large memberships complete across passes by feeding the returned
-/// [`SweepCursor`] back as `resume`.
+/// Large memberships complete across passes.
 #[derive(Debug, Clone, Copy)]
 pub struct SweepBudget {
     /// Maximum keyset selects this pass reads. Zero is rejected with
@@ -55,8 +54,8 @@ pub struct SweepBudget {
     pub deadline: Instant,
 }
 
-/// Opaque resume position for a budgeted sweep: moved by value from one
-/// [`run_sweep_budgeted`] pass to the next. Callers never inspect it — the
+/// Opaque resume position for a budgeted sweep, carried from one
+/// [`GuildSweep::run_pass`] to the next. Callers never inspect it: the
 /// keyset cursor inside keeps pages disjoint across passes, and the pinned
 /// sweep time keeps the cutoff and outcome stamps fixed, so the union across
 /// passes is byte-identical to one complete sweep at the originating time no
@@ -132,33 +131,6 @@ pub async fn run_sweep(
     let mut progress = SweepCursor::new(now, days)?;
     let (outcome, _) = run_sweep_inner(pool, None, &mut progress, None).await?;
     Ok(outcome)
-}
-
-/// One budgeted sweep pass over the same quiet-member set as [`run_sweep`]:
-/// at most `budget.max_pages` selects, stopping when `budget.deadline`
-/// passes. A zero `max_pages` is rejected with
-/// [`InactivityStoreError::InvalidBudget`] before any select. Returns the
-/// pass outcome plus `Some(cursor)` iff more work may remain — an empty or
-/// short page fully processed means done and returns `None`, while an expired deadline
-/// before any page returns `Some` with an empty outcome. Resume passes
-/// continue strictly past the cursor and reuse the originating pass's sweep
-/// time: every member event is written exactly once and nothing is silently
-/// skipped within or across passes, even when later passes are called with a
-/// newer `now`. The paged SELECT keeps its SQL text.
-pub async fn run_sweep_budgeted(
-    pool: &Pool<Postgres>,
-    now: &str,
-    days: u64,
-    budget: SweepBudget,
-    resume: Option<SweepCursor>,
-) -> Result<(InactivityOutcome, Option<SweepCursor>), InactivityStoreError> {
-    if budget.max_pages == 0 {
-        return Err(zero_page_budget());
-    }
-    let fresh = SweepCursor::new(now, days)?;
-    let mut progress = resume.unwrap_or(fresh);
-    let (outcome, completed) = run_sweep_inner(pool, None, &mut progress, Some(budget)).await?;
-    Ok((outcome, (!completed).then_some(progress)))
 }
 
 fn zero_page_budget() -> InactivityStoreError {

@@ -3393,7 +3393,7 @@ previously healthy version from your deployment record; never silently choose
 
 `.github/workflows/staging-migrate.yml` (manual, staging-only, no production
 path) runs `staging-migrate --plan|--apply` from `crates/cutover/src/bin/staging_migrate.rs`.
-It embeds two migration chains through the SQLx **0.9.0 library** (no
+It embeds two migration chains through the SQLx **0.9.1 library** (no
 `sqlx-cli`; the pin is asserted against `Cargo.lock`): this crate's
 migrations (ledger `public._sqlx_migrations`) and the store migrations from
 `two-bot-store` (ledger `public._two_bot_migrations`, the chain the DML-only
@@ -3627,6 +3627,29 @@ in one transaction. Same-session sequences at/below the committed sequence are
 duplicates, not replayed effects. Checkpoint I/O is bounded by the smaller of
 5 seconds and one-quarter of the HELLO heartbeat interval, with readiness
 `starting` while it runs. Initialization/hydration has a different budget.
+
+A burst that fills the 64-event dispatch queue pauses reading
+(`gateway_backlog_full`). The full queue alone does not restart the bot. A
+handler that makes no progress for 20 seconds does: `gateway_failed` gives the
+reason `dispatch I/O deadline exceeded`. What happens to member presses:
+
+- **Queue full, connection kept:** presses run in order. One that waits past
+  Discord's 3-second reply limit can go unanswered.
+- **RESUME accepted:** Discord replays what came after the last event the bot
+  read or, after a restart, the last one it saved. If the bot stopped after an
+  action ran but before its sequence was saved, that action can run twice.
+- **Session replaced:** events the bot had not read can be lost. After a restart,
+  so can events it had read but not saved. This happens when Discord refuses
+  RESUME. The bot can also ask for a new session after an accepted RESUME
+  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)).
+
+No counter reports that last loss. `two_bot_gateway_missed_events_total` finds
+gaps only inside one session, so it stays flat when the session is replaced.
+`two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
+`two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
+loss possible but does not prove it. A restart resets all three. Report possible
+loss without a number. [#3629](https://github.com/TogetherWeOwn/two-bot-next/issues/3629)
+tracks a dedicated signal.
 
 Close codes **4007/4009** discard the checkpoint and construct a fresh shard;
 opcode 9 `d:false` also clears durable state. Twilight owns transport fallback.
@@ -4187,7 +4210,9 @@ only when they use the same authoritative database. A held durable lane does
 not expire or clear on process restart.
 The paced floor is 110 ms (kick floor 350 ms). Sticky message POST and interaction
 callback/edit use single five-second attempts without that pacing path; a sticky
-POST failure releases its claim so later message activity can try again.
+POST that provably left nothing in the channel releases its claim so later message
+activity can try again. A lane refusal is such a proof, and the sticky first waits up
+to 2.5 seconds for the lane.
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 
@@ -4781,7 +4806,7 @@ database error belongs in these facts or command logs.
 
 Pause still requires an unclaimed open row. Resume locks the paused row and
 adds the nonnegative paused span before reopening entries. Extend locks an
-open or paused row, adds the validated duration and preserves its status.
+unclaimed open or paused row, adds the validated duration and preserves its status.
 Unknown/foreign targets, wrong states and invalid deadlines create neither a
 transition nor a success fact. Audit insertion failure rolls back the change
 and returns `Giveaway unavailable; try again later.` without a message refresh.

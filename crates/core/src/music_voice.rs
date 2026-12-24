@@ -194,13 +194,6 @@ pub struct PlayerVoiceUpdate {
 }
 
 impl PlayerVoiceUpdate {
-    /// `PATCH` path for this guild on a Lavalink session.
-    #[must_use]
-    pub fn player_path(&self, lavalink_session: &str) -> String {
-        let guild_id = self.guild_id;
-        format!("/v4/sessions/{lavalink_session}/players/{guild_id}")
-    }
-
     /// Request body: `{"voice": {token, endpoint, sessionId, channelId}}`.
     /// Snowflakes stay strings, matching every other Lavalink v4 id field.
     /// The token is exposed only here, into the PATCH body.

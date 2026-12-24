@@ -499,6 +499,7 @@ pub async fn serve(
         tracing::info!("website jobs parked: gateway prerequisites missing");
     }
 
+    let member_count_cache = voice_cache.clone();
     if let RetentionRegistration::Active(job, heat) = retention_registration(config, membership) {
         if let Some((pool, guild)) = heat {
             registered.push(heat::job(pool, guild, voice_cache, gateway.gateway.clone()));
@@ -511,6 +512,7 @@ pub async fn serve(
     }
     registered.extend(crate::event_social::register(config));
     registered.extend(crate::retention_alerts::register(config));
+    registered.extend(crate::member_count::register(config, member_count_cache));
     registered.extend(crate::steam_jobs::register(config, |key| {
         std::env::var(key).ok()
     }));
@@ -640,7 +642,11 @@ async fn registered_statuses(
                 .filter(|&name| name == crate::steam_jobs::NAME),
         )
         .collect();
-    for name in [crate::event_social::NAME, crate::retention_alerts::NAME] {
+    for name in [
+        crate::event_social::NAME,
+        crate::retention_alerts::NAME,
+        crate::member_count::NAME,
+    ] {
         if registered.iter().any(|job| job.name == name) {
             names.push(name);
         }
@@ -892,7 +898,7 @@ fn raw_event(value: &Value, guild: &str) -> Result<RawScheduledEvent, ErrorClass
     })
 }
 
-const HOME_RANK_ROLE_IDS: &str = "TWO_HOME_RANK_ROLE_IDS";
+pub(crate) const HOME_RANK_ROLE_IDS: &str = "TWO_HOME_RANK_ROLE_IDS";
 
 #[derive(Clone, Copy)]
 enum RankLadderConfig<'a> {
@@ -924,7 +930,7 @@ impl<'a> RankLadderConfig<'a> {
 
 /// Require a complete, one-to-one binding for the home read path. A new role
 /// with the same name cannot stand in for a missing configured role.
-fn configured_home_rank_roles(configured: &str) -> Option<Vec<RankRole>> {
+pub(crate) fn configured_home_rank_roles(configured: &str) -> Option<Vec<RankRole>> {
     let mut entries = configured.split(',');
     let mut ladder: Vec<RankRole> = Vec::with_capacity(RankKey::ALL.len());
     for key in RankKey::ALL {

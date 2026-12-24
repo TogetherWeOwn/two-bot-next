@@ -29,7 +29,7 @@ use two_bot_core::command_permissions::command_permission;
 pub(crate) const PER_USER_IN_FLIGHT: usize = 3;
 
 /// Ephemeral reply for an interaction that could not be admitted.
-pub(crate) const BUSY_REPLY: &str = "The bot is busy right now. Try again in a few seconds.";
+pub(crate) use two_bot::voice_rooms::BUSY_REPLY;
 
 /// A busy callback is a member-visible failure: [`BUSY_REPLY`] followed by
 /// the interaction's `Ref:` line (`two_bot_core::interaction_scope`).
