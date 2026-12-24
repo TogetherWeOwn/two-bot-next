@@ -512,6 +512,7 @@ pub struct SharedCache {
     /// makes that guild eligible for a projection in the new session. A fresh
     /// arc gives each policy epoch a distinct identity while a proof holds it.
     complete_guilds: RwLock<GuildSnapshots>,
+    site_changes: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     before_twilight_update: Option<tests::CacheWriteProbe>,
 }
@@ -533,6 +534,7 @@ impl Default for SharedCache {
         Self {
             inner: build_cache(),
             complete_guilds: RwLock::default(),
+            site_changes: tokio::sync::watch::Sender::default(),
             #[cfg(test)]
             before_twilight_update: None,
         }
@@ -542,6 +544,26 @@ impl Default for SharedCache {
 impl SharedCache {
     /// Apply one gateway event atomically with respect to guild projections.
     pub fn update(&self, event: &Event) {
+        self.apply(event);
+        // After the fence is released, so a woken reader is not refused.
+        let scheduled_events = changes_scheduled_events(event);
+        if scheduled_events
+            || event
+                .guild_id()
+                .is_some_and(|guild| changes_voice_room_evidence(event, guild.get()))
+        {
+            self.site_changes
+                .send_modify(|changes| *changes += u64::from(scheduled_events));
+        }
+    }
+
+    /// Wakes after an event that changes what the website shows. The number
+    /// counts the times Discord's scheduled events may have changed.
+    pub fn site_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.site_changes.subscribe()
+    }
+
+    fn apply(&self, event: &Event) {
         let mut snapshots = self.complete_guilds.write().expect("cache snapshot fence");
         let complete = &mut snapshots.guilds;
         let policy_guild = voice_policy_guild(&self.inner, event);
@@ -667,6 +689,18 @@ pub fn changes_voice_room_evidence(event: &Event, guild: Snowflake) -> bool {
                     | Event::MemberRemove(_)
                     | Event::MemberChunk(_)
             ))
+}
+
+/// A new session may have missed a change, so its start counts as one.
+fn changes_scheduled_events(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Ready(_)
+            | Event::Resumed
+            | Event::GuildScheduledEventCreate(_)
+            | Event::GuildScheduledEventUpdate(_)
+            | Event::GuildScheduledEventDelete(_)
+    )
 }
 
 fn voice_policy_guild(cache: &InMemoryCache, event: &Event) -> Option<Snowflake> {
