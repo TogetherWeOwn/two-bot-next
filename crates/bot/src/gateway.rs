@@ -3288,7 +3288,12 @@ pub async fn build_persistent_pipeline(
     tokio::time::timeout(CHECKPOINT_IO_MAX, async {
         let buffer = GatewayFunnelBuffer::from_milestones(store.milestones().await?);
         buffer.seed_snapshots(guild_id, store.invite_snapshots().await?);
-        Ok(OrderedLevelingPipeline::with_shared_cache(
+        // Without these the bot still starts, and only a leave during the restart is lost.
+        let rooms = store.open_voice_rooms().await.unwrap_or_else(|_| {
+            warn!("saved voice rooms unavailable; leaves during this restart are not recorded");
+            Vec::new()
+        });
+        let pipeline = OrderedLevelingPipeline::with_shared_cache(
             buffer.clone(),
             leveling,
             HttpInvites {
@@ -3297,7 +3302,9 @@ pub async fn build_persistent_pipeline(
             },
             buffer,
             cache,
-        ))
+        );
+        pipeline.restore_voice_rooms(guild_id, rooms);
+        Ok(pipeline)
     })
     .await
     .map_err(|_| sqlx::Error::InvalidArgument("gateway baseline deadline exceeded".into()))?

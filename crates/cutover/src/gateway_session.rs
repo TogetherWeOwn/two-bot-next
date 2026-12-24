@@ -1121,6 +1121,28 @@ impl GatewaySessionStore {
             .collect()
     }
 
+    /// The room of each member whose last saved voice row is a start, as `(member, room)`.
+    /// After a restart the cache is empty, and the frames Discord held back name only the
+    /// new room. Without the old one, a leave during the restart would save nothing.
+    pub async fn open_voice_rooms(&self) -> Result<Vec<(u64, u64)>, sqlx::Error> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT member_id, substr(source, 9) FROM (
+               SELECT DISTINCT ON (member_id) member_id, source, event_type FROM events
+               WHERE guild_id = $1 AND member_id IS NOT NULL
+                 AND event_type IN ('voice_session_start', 'voice_session_end')
+                 AND occurred_at > now() - interval '24 hours'
+               ORDER BY member_id, occurred_at DESC, id DESC) last
+             WHERE event_type = 'voice_session_start' AND source LIKE 'channel:%'",
+        )
+        .bind(&self.guild_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(member, room)| Some((member.parse().ok()?, room.parse().ok()?)))
+            .collect())
+    }
+
     /// The only durable read models the S3 funnel needs on a cold resume.
     /// Repeatable events and open voice durations are deliberately not restored.
     pub async fn milestones(&self) -> Result<Vec<FunnelEvent>, sqlx::Error> {
