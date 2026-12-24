@@ -9,6 +9,8 @@ use super::*;
 use crate::gateway::{DispatchCapture, ShardState};
 
 const MEMBER: &str = "300000000000000001";
+/// Stands for an event that Discord sent and the bot never got.
+const MISSED: (&str, Value) = ("MISSED", Value::Null);
 
 /// Everything happens, is undone and happens again, so each first and third payload is identical.
 fn history() -> Vec<(&'static str, Value)> {
@@ -88,6 +90,7 @@ impl Connection {
         let last = dispatches.len() as u64 + 2;
         let packets = (3..)
             .zip(dispatches)
+            .filter(|(_, (kind, _))| *kind != MISSED.0)
             .map(|(seq, (kind, data))| json!({"op":0,"s":seq,"t":kind,"d":data}))
             .collect();
         let mut mock =
@@ -193,4 +196,18 @@ async fn redelivery_under_a_new_sequence_leaves_what_one_delivery_leaves() {
 async fn real_repeats_in_one_burst_all_count() {
     let events = [history(), reactions_with_clears()].concat();
     assert_eq!(stored_after(events.clone()).await, each_once(&events));
+}
+
+/// The bot may have missed that the member came back.
+#[tokio::test]
+async fn a_leave_repeats_the_one_before_only_if_nothing_was_missed() {
+    let user = json!({"id":MEMBER,"username":"mock-member","discriminator":"0"});
+    let left = ("GUILD_MEMBER_REMOVE", json!({"guild_id":GUILD,"user":user}));
+    for (events, leaves) in [
+        (vec![left.clone(), left.clone()], 1),
+        (vec![left.clone(), MISSED, left], 2),
+    ] {
+        let expected = BTreeMap::from([("GUILD_MEMBER_REMOVE".to_owned(), leaves)]);
+        assert_eq!(stored_after(events).await, expected);
+    }
 }

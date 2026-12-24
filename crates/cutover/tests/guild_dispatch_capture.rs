@@ -2,10 +2,12 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::future::Future;
 use time::{Duration, OffsetDateTime};
-use two_bot_core::gateway_session::GatewaySession;
+use two_bot_core::{
+    gateway_funnel::FunnelBatch, gateway_session::GatewaySession, EventType, FunnelEvent,
+};
 use two_bot_cutover::{
     deletion_intake::request_member_deletion,
-    gateway_session::{GatewayCapture, GatewaySessionStore},
+    gateway_session::{GatewayCapture, GatewaySessionStore, LifecycleCapture},
     guild_dispatch_capture::{
         event_identity::EventIdentity, is_activity, ActivityRow, GuildDispatchCapture,
     },
@@ -377,6 +379,111 @@ async fn the_same_event_long_after_counts_again() {
         }
     })
     .await;
+}
+
+/// Saves that the member joined or left. Returns the leaves in the member history and in the event log.
+async fn member_event(
+    pool: &PgPool,
+    store: &GatewaySessionStore,
+    session: &GatewaySession,
+    (event_type, kind): (EventType, &'static str),
+) -> (i64, i64) {
+    let event = FunnelEvent {
+        guild_id: GUILD_NUMBER,
+        member_id: MEMBER.parse().ok(),
+        event_type,
+        occurred_at: two_bot_core::format_iso_millis(session.updated_at_ms),
+        source: "unknown".into(),
+        metadata: None,
+        dedupe_token: None,
+    };
+    let batch = FunnelBatch {
+        events: vec![event],
+        ..Default::default()
+    };
+    let payload = json!({"guild_id": GUILD, "user": {"id": MEMBER}});
+    let capture = LifecycleCapture {
+        event_type: kind,
+        user_id: MEMBER.parse().ok(),
+        identity: EventIdentity::of(kind, &payload).map(Box::new),
+        ..Default::default()
+    };
+    store
+        .commit_dispatch_with_captures(session, batch, None, None, &[capture])
+        .await
+        .unwrap();
+    let history = "SELECT count(*) FROM events WHERE event_type = 'member_leave'";
+    let history = sqlx::query_scalar(history).fetch_one(pool).await.unwrap();
+    (history, stored(pool, LEFT.1).await)
+}
+
+const JOINED: (EventType, &str) = (EventType::MemberJoin, "GUILD_MEMBER_ADD");
+const LEFT: (EventType, &str) = (EventType::MemberLeave, "GUILD_MEMBER_REMOVE");
+
+/// A member who leaves twice came back in between, and the bot can miss that. So a second leave is a
+/// repeat only while nothing was missed.
+async fn leaves_count_again_after_missed_events(pool: PgPool, step_ms: i64) {
+    let mut store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+    let mut cursor = session("sentinel-leave", 0, now_ms() - 60_000);
+    let mut leaves = 0;
+    for (between, real) in [
+        ("the start", true),
+        ("nothing", false),
+        ("missed events", true),
+        ("nothing", false),
+        ("missed events, then another one", true),
+        ("nothing", false),
+        ("the end of the session", true),
+        ("nothing", false),
+        ("a stop of the bot", true),
+        ("nothing", false),
+        ("the return", true),
+        ("nothing", false),
+    ] {
+        let mut next = || {
+            cursor.sequence += 1;
+            cursor.updated_at_ms += step_ms;
+            cursor.clone()
+        };
+        match between {
+            "missed events" => store.unverify().await.unwrap(),
+            "missed events, then another one" => {
+                store.unverify().await.unwrap();
+                feed(&store, &[ban("GUILD_BAN_ADD")], &mut next()).await;
+                next();
+            }
+            "the end of the session" => cursor.session_id = "sentinel-next".into(),
+            "a stop of the bot" => {
+                store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+                store.load_for_boot().await.unwrap();
+            }
+            "the return" => {
+                member_event(&pool, &store, &next(), JOINED).await;
+            }
+            _ => {}
+        }
+        cursor.sequence += 1;
+        cursor.updated_at_ms += step_ms;
+        leaves += i64::from(real);
+        // The key of a leave in the member history is its time.
+        let history = if step_ms == 0 { 1 } else { leaves };
+        let seen = member_event(&pool, &store, &cursor, LEFT).await;
+        assert_eq!(
+            seen,
+            (history, leaves),
+            "after {between}, {step_ms} ms apart"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_leave_after_missed_events_counts_again() {
+    with_fixture(|pool| leaves_count_again_after_missed_events(pool, 1_000)).await;
+}
+
+#[tokio::test]
+async fn a_leave_after_missed_events_counts_again_in_the_same_millisecond() {
+    with_fixture(|pool| leaves_count_again_after_missed_events(pool, 0)).await;
 }
 
 /// Two webhooks added to one channel look the same as one event delivered twice.
