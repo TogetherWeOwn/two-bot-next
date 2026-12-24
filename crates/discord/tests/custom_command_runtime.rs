@@ -703,6 +703,78 @@ async fn a_refused_lookup_answers_for_the_messages_that_waited_for_it() {
     db.close().await.expect("drop only the owned test database");
 }
 
+/// The lookup of one message is stuck for longer than the cooldown. What is sent
+/// meanwhile counts from when it was sent.
+#[tokio::test]
+async fn messages_behind_a_stuck_lookup_count_from_when_they_were_sent() {
+    use TextCommandOutcome::{CoolingDown, Delivered};
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    let (refused, answered) = tokio::join!(
+        // An attempt from a second ago refuses the stuck lookup. Its window ends 4 s
+        // from now, so it covers the message after 2 s and not the one after 6.5 s.
+        async {
+            left_queued(pool, 8200, 1).await;
+            behind_a_stuck_lookup(&db, &mock, 3333, 8201).await
+        },
+        // Nothing refuses the stuck lookup. Its own window ends after 5 s.
+        behind_a_stuck_lookup(&db, &mock, 4444, 8301),
+    );
+    assert_eq!(
+        (refused, answered),
+        (
+            [Ok(CoolingDown), Ok(CoolingDown), Ok(Delivered)],
+            [Ok(Delivered), Ok(CoolingDown), Ok(Delivered)],
+        ),
+        "behind a refused lookup, and behind an answered one"
+    );
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// Messages of one member at once, after 2 s and after 6.5 s. The first lookup is stuck
+/// for 6.8 s.
+async fn behind_a_stuck_lookup(
+    db: &two_bot_testsupport::TestDatabase,
+    mock: &MockRest,
+    member: u64,
+    first: u64,
+) -> [Result<TextCommandOutcome, String>; 3] {
+    // As long as the bot's own limit for a statement.
+    let options = db.pool().connect_options().as_ref().clone();
+    let bot_pool = PgPoolOptions::new()
+        .connect_with(options.options([("statement_timeout", "15000ms")]))
+        .await
+        .unwrap();
+    let bot = runtime(bot_pool.clone(), mock, true);
+    let mut stuck = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("custom:text:attempt:2222:{member}"))
+        .execute(&mut *stuck)
+        .await
+        .unwrap();
+    let send = |id: u64, after: u64| {
+        let (bot, mut input) = (bot.clone(), message(id, "!faq"));
+        input.author.id = Id::new(member);
+        async move {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            say(&bot, input).await
+        }
+    };
+    let (a, b, c, ()) = tokio::join!(
+        send(first, 0),
+        send(first + 1, 2_000),
+        send(first + 2, 6_500),
+        async {
+            tokio::time::sleep(Duration::from_millis(6_800)).await;
+            stuck.commit().await.unwrap();
+        },
+    );
+    bot_pool.close().await;
+    [a, b, c]
+}
+
 /// Returns once another connection waits for the attempts that `holder` has locked.
 async fn until_a_lookup_waits(holder: &mut sqlx::PgConnection) {
     let waits = async {
