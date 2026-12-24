@@ -7334,3 +7334,72 @@ mod game_price_two_examples {
         }
     }
 }
+
+/// A `Ref:` would set a failed check-in apart from an opted-out one.
+#[tokio::test]
+async fn checkin_write_failure_adds_no_reference_to_the_shared_no_write_reply() {
+    const EVENT: u64 = 555_555_555_555_555_555;
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let json = |body: serde_json::Value| RestResponse {
+        body: Some(body.to_string()),
+        ..RestResponse::status(200)
+    };
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse::status(204),
+        json(serde_json::json!({"id": EVENT.to_string(), "guild_id": GUILD_S, "status": 1})),
+        json(serde_json::json!({"user": {"id": "88"}, "roles": []})),
+    ])
+    .await;
+    let mut interaction = slash(
+        "attendance",
+        Some(CHANNEL),
+        vec![
+            option(
+                "event-occurrence",
+                CommandOptionValue::String(EVENT.to_string()),
+            ),
+            option("member", CommandOptionValue::User(Id::new(88))),
+        ],
+    );
+    interaction.member.as_mut().unwrap().permissions = Some(Permissions::MANAGE_EVENTS);
+    let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_mut() else {
+        unreachable!("slash fixture");
+    };
+    data.resolved = Some(
+        serde_json::from_value(serde_json::json!({
+            "users": {"88": {"id": "88", "username": "host", "discriminator": "0"}}
+        }))
+        .expect("resolved fixture"),
+    );
+    let router = two_bot_core::InteractionRouter::new(RouterGates {
+        configured_guild: Some(GUILD),
+        scorecard: true,
+        ..gates(false, false)
+    });
+    let executor = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
+    let pool = crate::tuning_test_support::closed_pool().await;
+    let classifier = two_bot_core::ClassifierConfig::default();
+    let work = async {
+        two_bot_discord::rsvp::handle_rsvp_interaction(
+            &router,
+            &pool,
+            &executor,
+            &classifier,
+            &interaction,
+        )
+        .await
+        .expect("check-in reply");
+    };
+    let (content, completed) = flow_edit(&mock, &interaction, work).await;
+    let edit: serde_json::Value =
+        serde_json::from_slice(&mock.requests().last().unwrap().body).unwrap();
+    assert_eq!(content, "", "no `Ref:` beside the embed");
+    assert_eq!(
+        edit["embeds"][0]["description"],
+        two_bot_core::checkin_not_recorded_text("88", &EVENT.to_string())
+    );
+    assert_eq!(completed["outcome"], "ok");
+    mock.shutdown().await;
+}
