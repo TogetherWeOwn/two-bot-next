@@ -91,7 +91,8 @@ fn feed(cache: Arc<SharedCache>, gateway: GatewayState) -> LiveFeed {
             Secret::new("fixture".into()),
         )
         .unwrap(),
-        rest: ActionExecutor::with_proxy("fixture".into(), None).unwrap(),
+        rest: ActionExecutor::with_proxy("fixture".into(), Some("http://127.0.0.1:9".into()))
+            .unwrap(),
         pool: sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://127.0.0.1:9/unused")
             .unwrap(),

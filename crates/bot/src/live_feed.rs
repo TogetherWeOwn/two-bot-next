@@ -404,6 +404,9 @@ async fn drive<Post: Future<Output = Delivery>>(
 ) {
     let mut failures = 0u32;
     loop {
+        // This attempt carries every change so far. Only later ones need another.
+        cache.mark_unchanged();
+        lookups.mark_unchanged();
         let Some(body) = observe() else {
             // Reconnecting, or the cache is mid-write.
             sleep(SETTLE).await;
