@@ -6,7 +6,9 @@ use two_bot_core::gateway_session::GatewaySession;
 use two_bot_cutover::{
     deletion_intake::request_member_deletion,
     gateway_session::{GatewayCapture, GatewaySessionStore},
-    guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture},
+    guild_dispatch_capture::{
+        event_identity::EventIdentity, is_activity, ActivityRow, GuildDispatchCapture,
+    },
     privacy::{opt_out_member, set_analytics_settings},
     retention::{fulfill_user_deletion, run_retention, RetentionMode},
     CutoverDb,
@@ -15,6 +17,7 @@ use two_bot_cutover::{
 const GUILD: &str = "100000000000000001";
 const GUILD_NUMBER: u64 = 100_000_000_000_000_001;
 const MEMBER: &str = "200000000000000002";
+const CHANNEL: &str = "300000000000000003";
 
 type Frame = (String, Value, Option<String>, Value);
 
@@ -172,6 +175,8 @@ async fn exercise(pool: PgPool) {
             ] {
                 suppress(user).await.unwrap();
             }
+            // Later than any repeat, so the second pass is the same things really happening again.
+            session.updated_at_ms += 600_000;
         } else {
             run_retention(&pool, RetentionMode::Execute).await.unwrap();
             assert!(rows().await.unwrap().is_empty());
@@ -183,6 +188,14 @@ async fn exercise(pool: PgPool) {
 /// checkpoint, with pending batched activity riding the next dispatch or a
 /// final standalone flush. Returns once the cursor covers the last frame.
 async fn feed(store: &GatewaySessionStore, frames: &[Frame], session: &mut GatewaySession) {
+    try_feed(store, frames, session).await.unwrap();
+}
+
+async fn try_feed(
+    store: &GatewaySessionStore,
+    frames: &[Frame],
+    session: &mut GatewaySession,
+) -> Result<(), sqlx::Error> {
     let mut activity = Vec::new();
     for (kind, fields, _, _) in frames {
         let text = frame_text(fields, GUILD);
@@ -203,12 +216,12 @@ async fn feed(store: &GatewaySessionStore, frames: &[Frame], session: &mut Gatew
                     ..Default::default()
                 }),
             )
-            .await
-            .unwrap();
+            .await?;
     }
     if !activity.is_empty() {
-        store.commit_activity(session, activity).await.unwrap();
+        store.commit_activity(session, activity).await?;
     }
+    Ok(())
 }
 
 fn is_voice(kind: &str) -> bool {
@@ -307,4 +320,227 @@ fn malformed_frames_project_nothing_for_every_supported_dispatch() {
     .to_string();
     assert!(!project("MESSAGE_CREATE", &message));
     assert!(!project("READY", &message));
+}
+
+fn ban(kind: &str) -> Frame {
+    let fields = json!({"user": {"id": MEMBER}});
+    (kind.into(), fields, None, json!({}))
+}
+
+async fn stored(pool: &PgPool, event_type: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(sum(COALESCE(dispatch_count, 1)), 0)::bigint FROM event_store WHERE event_type = $1",
+    )
+    .bind(event_type)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A second bot starts while the first still runs. Discord sends the same events to both.
+#[tokio::test]
+async fn two_connections_store_each_event_once() {
+    with_fixture(|pool| async move {
+        let [first, second] =
+            [0, 1].map(|_| GatewaySessionStore::new(pool.clone(), GUILD.into(), 0));
+        let [mut one, mut two] =
+            ["sentinel-one", "sentinel-two"].map(|id| session(id, 0, now_ms()));
+        feed(&first, &[ban("GUILD_BAN_ADD")], &mut one).await;
+        second.load_for_boot().await.unwrap();
+        feed(&second, &[ban("GUILD_BAN_ADD")], &mut two).await;
+        assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, 1);
+
+        for frame in [ban("GUILD_BAN_REMOVE"), ban("GUILD_BAN_ADD")] {
+            one.updated_at_ms += 10;
+            two.updated_at_ms += 10;
+            let refused = try_feed(&first, std::slice::from_ref(&frame), &mut one).await;
+            let reason = refused.unwrap_err().to_string();
+            assert!(reason.contains("record changed from outside"), "{reason}");
+            feed(&second, &[frame], &mut two).await;
+        }
+        assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, 2, "two real bans");
+        assert_eq!(stored(&pool, "GUILD_BAN_REMOVE").await, 1);
+    })
+    .await;
+}
+
+/// The bot can miss the unban between two bans, so only a quick repeat is dropped.
+#[tokio::test]
+async fn the_same_event_long_after_counts_again() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-gap", 0, now_ms() - 3_600_000);
+        for (minutes, total) in [(0, 1), (1, 1), (30, 2)] {
+            cursor.updated_at_ms += minutes * 60_000;
+            feed(&store, &[ban("GUILD_BAN_ADD")], &mut cursor).await;
+            assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, total);
+        }
+    })
+    .await;
+}
+
+/// Two webhooks added to one channel look the same as one event delivered twice.
+#[tokio::test]
+async fn events_that_cannot_be_told_apart_are_all_kept() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-alike", 0, now_ms());
+        let frame: Frame = (
+            "WEBHOOKS_UPDATE".into(),
+            json!({"channel_id": "300000000000000003"}),
+            None,
+            json!({}),
+        );
+        feed(&store, &[frame.clone(), frame], &mut cursor).await;
+        assert_eq!(stored(&pool, "WEBHOOKS_UPDATE").await, 2);
+    })
+    .await;
+}
+
+const AUTOMOD: &str = "AUTO_MODERATION_ACTION_EXECUTION";
+
+/// Commits each AutoMod action under the next sequence and returns the row count after each.
+async fn automod_rows(pool: &PgPool, session_id: &str, actions: &[Value]) -> Vec<i64> {
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+    let mut cursor = session(session_id, 0, now_ms());
+    let mut rows = Vec::new();
+    for action in actions {
+        let frame = (AUTOMOD.into(), action.clone(), None, json!({}));
+        feed(&store, &[frame], &mut cursor).await;
+        rows.push(stored(pool, AUTOMOD).await);
+    }
+    rows
+}
+
+/// An AutoMod action with the fields in `changed` set, by their path in the payload.
+fn automod(changed: &[(&str, Value)]) -> Value {
+    let mut action = json!({
+        "message_id": "400000000000000001", "rule_id": "7", "rule_trigger_type": 1,
+        "action": {"type": 1, "metadata": {"custom_message": "made up notice"}},
+        "user_id": MEMBER, "channel_id": CHANNEL, "alert_system_message_id": null,
+        "content": "alpha beta", "matched_content": "alpha", "matched_keyword": "alpha",
+    });
+    for (path, value) in changed {
+        *action.pointer_mut(path).unwrap() = value.clone();
+    }
+    action
+}
+
+/// The key of a stored row holds its identity, so no text may change it.
+#[tokio::test]
+async fn automod_text_is_not_part_of_the_stored_identity() {
+    with_fixture(|pool| async move {
+        let actions = [
+            automod(&[]),
+            automod(&[("/content", json!("alpha beta gamma"))]),
+            automod(&[
+                ("/content", json!("alpha beta gamma")),
+                ("/matched_content", json!("beta")),
+            ]),
+            automod(&[("/matched_keyword", json!("b*"))]),
+            automod(&[("/action/metadata/custom_message", json!("another notice"))]),
+        ];
+        let rows = automod_rows(&pool, "sentinel-automod-text", &actions).await;
+        assert_eq!(rows, [1; 5]);
+        let identity = EventIdentity::of(AUTOMOD, &actions[0]).unwrap();
+        for action in &actions {
+            assert_eq!(EventIdentity::of(AUTOMOD, action).as_ref(), Some(&identity));
+        }
+    })
+    .await;
+}
+
+/// The same JSON with the fields of every object in the opposite order.
+fn reversed(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let fields = fields.iter().rev();
+            Value::Object(fields.map(|(k, v)| (k.clone(), reversed(v))).collect())
+        }
+        Value::Array(items) => items.iter().map(reversed).collect(),
+        other => other.clone(),
+    }
+}
+
+/// JSON gives the order of fields no meaning, so an event in another order is still the same event.
+#[tokio::test]
+async fn field_order_is_not_part_of_the_stored_identity() {
+    with_fixture(|pool| async move {
+        let action = automod(&[("/alert_system_message_id", json!("400000000000000003"))]);
+        let rule = json!({"id": "7", "creator_id": MEMBER, "trigger_type": 1,
+            "trigger_metadata": {"keyword_filter": ["a"], "allow_list": []}});
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-order", 0, now_ms());
+        for (kind, event) in [(AUTOMOD, action), ("AUTO_MODERATION_RULE_UPDATE", rule)] {
+            let other = reversed(&event);
+            assert_ne!(event.to_string(), other.to_string());
+            let mut rows = Vec::new();
+            for event in [&event, &other, &event, &other] {
+                let frame = (kind.into(), event.clone(), None, json!({}));
+                feed(&store, &[frame], &mut cursor).await;
+                rows.push(stored(&pool, kind).await);
+            }
+            assert_eq!(rows, [1; 4], "{kind}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn different_automod_actions_are_all_kept() {
+    with_fixture(|pool| async move {
+        let different = [
+            automod(&[]),
+            automod(&[("/message_id", json!("400000000000000002"))]),
+            automod(&[("/rule_id", json!("8"))]),
+            automod(&[("/action/type", json!(3))]),
+            automod(&[("/alert_system_message_id", json!("400000000000000003"))]),
+        ];
+        let twice: Vec<_> = different
+            .iter()
+            .flat_map(|action| [action.clone(), action.clone()])
+            .collect();
+        let rows = automod_rows(&pool, "sentinel-automod-different", &twice).await;
+        assert_eq!(rows, [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+    })
+    .await;
+}
+
+/// A blocked message has no ID, and a member can be blocked twice for the same words.
+#[tokio::test]
+async fn automod_actions_without_a_message_id_are_all_kept() {
+    with_fixture(|pool| async move {
+        let blocked = automod(&[("/message_id", json!(null))]);
+        assert_eq!(EventIdentity::of(AUTOMOD, &blocked), None);
+        let rows = automod_rows(
+            &pool,
+            "sentinel-automod-blocked",
+            &[blocked.clone(), blocked],
+        )
+        .await;
+        assert_eq!(rows, [1, 2]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn poll_text_is_not_part_of_the_stored_identity() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-poll", 0, now_ms());
+        let poll = |id: &str, text: &str| {
+            json!({"id": id, "channel_id": CHANNEL, "author": {"id": MEMBER}, "content": text,
+                "poll": {"question": {"text": text}, "answers": [{"poll_media": {"text": text}}]}})
+        };
+        let mut rows = Vec::new();
+        for (id, text) in [("17", "a"), ("17", "b"), ("18", "b")] {
+            let frame = ("MESSAGE_CREATE".into(), poll(id, text), None, json!({}));
+            feed(&store, &[frame], &mut cursor).await;
+            rows.push(stored(&pool, "MESSAGE_POLL_CREATE").await);
+        }
+        assert_eq!(rows, [1, 1, 2]);
+        let identity = |text| EventIdentity::of("MESSAGE_CREATE", &poll("17", text)).unwrap();
+        assert_eq!(identity("a"), identity("b"));
+    })
+    .await;
 }

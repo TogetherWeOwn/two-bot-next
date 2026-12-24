@@ -54,10 +54,39 @@ by guild and entry ID. Later slices
 add columns with `ADD COLUMN IF NOT EXISTS` and reuse that index rather than
 adding a second unique constraint.
 
+Discord can also send an event again under a new sequence, or to a second
+connection. Those have a different delivery key, so the key also ends in two short
+hashes: what the event is about, and what it says. No text from a message is in them,
+and neither are inviters. The hash of a message edit covers only the edit time in
+microseconds, whether the message is pinned, its flags and its number of embeds. The
+hash of a new poll covers only the IDs of the message and its author, and that of an
+AutoMod action only its IDs and action type. Other events are hashed whole, because a
+new channel name, for example, is what tells two changes apart. The order of the JSON
+fields makes no difference. The hashes are deleted with the row.
+
+Before an insert, the writer looks at the events about the same thing in time order. An
+event equal to the one right before it, within 300 seconds, is the same event and is not
+stored again.
+A real second time has something different in between: a member who is banned twice
+was unbanned first.
+
+For some kinds a repeat and a real second event look the same with nothing recorded in
+between. They keep one row for each delivery, so a real one is never lost:
+webhook and integration list changes, pin changes, voice effects, thread list
+syncs, server snapshots, removals of the bot from the server, automod actions without a
+message ID, message updates without an edit time, reaction clears, and reactions on a
+message that was cleared within the 300 seconds. A server snapshot lies between two
+removals, but a restart records one too, so it cannot tell them apart. Voice states are
+compared within one connection only, because voice time is added up along a connection.
+
+Discord sends the old edit time again when something else about a message changes. So
+two updates in a row count as one if they have the same edit time, pinned state, flags
+and number of embeds, as when only the text of a link preview changed.
+
 Live voice and presence capture requires `TWO_VOICE_PRESENCE_CAPTURE=1` and
 `TWO_RETENTION_MODE=execute`.
 Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped writer
-deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
+deduplicates as described above, queuing 2,048 rows and writing 256 per five seconds.
 
 Capture also covers `room_created`, `room_renamed`, `room_deleted` and `room_peak`.
 Peaks count up to 256 eligible occupants. Opt-out removes rows attributed to the

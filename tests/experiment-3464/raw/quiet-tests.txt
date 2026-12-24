@@ -1,0 +1,101 @@
+The tests in crates/cutover/tests/guild_dispatch_capture.rs as they are in cc8f89d7, run on three versions of the code.
+cargo test -p two-bot-cutover --test it guild_dispatch_capture -- --test-threads 1
+Run on a Boat cloud machine, in a network of its own with a throwaway PostgreSQL 18.7.
+
+## 51d680972, the version before #3500
+
+FAILED a_late_typing_copy_and_its_retry_add_nothing
+         assertion `left == right` failed
+         left: [("300000 ms, quiet", [2, 3]), ("300001 ms, quiet", [2, 3]), ("a day, quiet", [2, 3]), ("300001 ms, after a message", [2, 3]), ("300001 ms, after a failed commit", [2, 3]), ("300000 ms, after other typing", [2, 3]), ("300001 ms, after other typing, with a copy in between", [2, 3])]
+         right: [("300000 ms, quiet", [1, 1]), ("300001 ms, quiet", [1, 1]), ("a day, quiet", [1, 1]), ("300001 ms, after a message", [1, 1]), ("300001 ms, after a failed commit", [1, 1]), ("300000 ms, after other typing", [1, 1]), ("300001 ms, after other typing, with a copy in between", [1, 1])]
+FAILED a_repeat_does_not_bring_erased_typing_back
+         assertion failed: typed(&pool, MEMBER, CHANNEL).await.is_empty()
+FAILED a_repeated_typing_second_adds_nothing
+         assertion `left == right` failed
+         left: [("older first, two flushes", [13]), ("newer first, two flushes", [13]), ("older first, one flush", [13]), ("newer first, one flush", [13])]
+         right: [("older first, two flushes", [3]), ("newer first, two flushes", [3]), ("older first, one flush", [3]), ("newer first, one flush", [3])]
+FAILED a_restarted_bot_adds_an_older_typing_second
+         assertion `left == right` failed
+         left: [3]
+         right: [2]
+ok     analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor
+ok     events_that_cannot_be_told_apart_are_all_kept
+ok     every_typing_second_counts_in_any_order
+ok     guild_dispatches_follow_checkpoint_and_privacy
+ok     malformed_frames_project_nothing_for_every_supported_dispatch
+FAILED overlapping_connections_never_lose_a_typing_second
+         assertion `left == right` failed
+         left: [40]
+         right: [20]
+ok     the_rollback_report_sees_a_new_typing_row
+FAILED the_same_event_long_after_counts_again
+         assertion `left == right` failed
+         left: 2
+         right: 1
+FAILED two_connections_store_each_event_once
+         assertion `left == right` failed: two real bans
+         left: 4
+         right: 2
+FAILED typing_adds_to_a_row_that_is_already_there
+         assertion `left == right` failed
+         left: [7]
+         right: [5]
+FAILED typing_counts_apart_for_each_day_member_and_channel
+         assertion `left == right` failed: two days
+         left: [2, 2]
+         right: [1, 1]
+ok     typing_from_a_failed_commit_counts_on_the_retry
+FAILED typing_is_forgotten_when_something_is_stored_after_five_minutes
+         assertion `left == right` failed
+         left: [2, 3]
+         right: [2, 2]
+
+test result: FAILED. 7 passed; 10 failed; 0 ignored; 0 measured; 173 filtered out
+
+## d5c06d0b, before this correction
+
+FAILED a_late_typing_copy_and_its_retry_add_nothing
+         assertion `left == right` failed
+         left: [("300000 ms, quiet", [1, 1]), ("300001 ms, quiet", [1, 2]), ("a day, quiet", [1, 2]), ("300001 ms, after a message", [1, 2]), ("300001 ms, after a failed commit", [1, 2]), ("300000 ms, after other typing", [1, 1]), ("300001 ms, after other typing, with a copy in between", [1, 2])]
+         right: [("300000 ms, quiet", [1, 1]), ("300001 ms, quiet", [1, 1]), ("a day, quiet", [1, 1]), ("300001 ms, after a message", [1, 1]), ("300001 ms, after a failed commit", [1, 1]), ("300000 ms, after other typing", [1, 1]), ("300001 ms, after other typing, with a copy in between", [1, 1])]
+FAILED a_repeat_does_not_bring_erased_typing_back
+         assertion failed: typed(&pool, MEMBER, CHANNEL).await.is_empty()
+ok     a_repeated_typing_second_adds_nothing
+ok     a_restarted_bot_adds_an_older_typing_second
+ok     analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor
+ok     events_that_cannot_be_told_apart_are_all_kept
+ok     every_typing_second_counts_in_any_order
+ok     guild_dispatches_follow_checkpoint_and_privacy
+ok     malformed_frames_project_nothing_for_every_supported_dispatch
+ok     overlapping_connections_never_lose_a_typing_second
+ok     the_rollback_report_sees_a_new_typing_row
+ok     the_same_event_long_after_counts_again
+ok     two_connections_store_each_event_once
+ok     typing_adds_to_a_row_that_is_already_there
+ok     typing_counts_apart_for_each_day_member_and_channel
+ok     typing_from_a_failed_commit_counts_on_the_retry
+ok     typing_is_forgotten_when_something_is_stored_after_five_minutes
+
+test result: FAILED. 15 passed; 2 failed; 0 ignored; 0 measured; 173 filtered out
+
+## 755dc019, this correction
+
+ok     a_late_typing_copy_and_its_retry_add_nothing
+ok     a_repeat_does_not_bring_erased_typing_back
+ok     a_repeated_typing_second_adds_nothing
+ok     a_restarted_bot_adds_an_older_typing_second
+ok     analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor
+ok     events_that_cannot_be_told_apart_are_all_kept
+ok     every_typing_second_counts_in_any_order
+ok     guild_dispatches_follow_checkpoint_and_privacy
+ok     malformed_frames_project_nothing_for_every_supported_dispatch
+ok     overlapping_connections_never_lose_a_typing_second
+ok     the_rollback_report_sees_a_new_typing_row
+ok     the_same_event_long_after_counts_again
+ok     two_connections_store_each_event_once
+ok     typing_adds_to_a_row_that_is_already_there
+ok     typing_counts_apart_for_each_day_member_and_channel
+ok     typing_from_a_failed_commit_counts_on_the_retry
+ok     typing_is_forgotten_when_something_is_stored_after_five_minutes
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 173 filtered out

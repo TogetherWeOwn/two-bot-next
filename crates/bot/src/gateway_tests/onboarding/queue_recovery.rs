@@ -26,6 +26,7 @@ mod departures;
 mod erasure;
 mod gaps;
 mod lost_session;
+mod redelivery;
 mod restart;
 mod round_trips;
 mod safety;
