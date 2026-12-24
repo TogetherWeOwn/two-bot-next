@@ -4,9 +4,13 @@
 //! Discord sends everything that the bot missed, also what happened before that
 //! change. An erased member would get back on record with it. Nothing that the bot
 //! may use here says who was erased, so it passes over every event that names
-//! somebody who is not on record. A leave, or anything else about the others, is
-//! processed as usual. This lasts until the bot begins a new session, which it does
-//! as soon as it is up to date.
+//! somebody who is not on record as a member. A leave, or anything else about the
+//! others, is processed as usual. This lasts until the bot begins a new session, which
+//! it does as soon as it is up to date.
+//!
+//! That includes somebody who opted out. Their opt-out outlives an erasure, so it does
+//! not say that the bot may record them. Only their leave is taken, if it has to delete
+//! their music.
 //!
 //! The server still needs its protection from what is passed over. So a raid alert
 //! counts these joins, automod checks these messages and containment counts these
@@ -25,13 +29,14 @@ use two_bot_core::automod_runtime::{
     StoredOutcome, ViolationRecord,
 };
 use two_bot_core::automod_store::AutomodStore;
+use two_bot_cutover::gateway_session::ReplayLimit;
 use two_bot_discord::{AuditLogObservation, InviteSource};
 
 use crate::automod_gateway::ProductionAutomod;
 use crate::gateway::{GatewayPipeline, TYPED_DISPATCHES};
 
 pub(crate) struct LimitedReplay {
-    on_record: Arc<HashSet<String>>,
+    limit: Arc<ReplayLimit>,
     guild_id: String,
     /// A raid alert counts an account once.
     joined: HashSet<Id<UserMarker>>,
@@ -54,15 +59,15 @@ pub(crate) enum Unrecorded {
 }
 
 impl LimitedReplay {
-    pub(crate) fn new(on_record: Arc<HashSet<String>>, guild_id: &str) -> Self {
+    pub(crate) fn new(limit: Arc<ReplayLimit>, guild_id: &str) -> Self {
         Self {
-            on_record,
+            limit,
             guild_id: guild_id.to_owned(),
             joined: HashSet::new(),
         }
     }
 
-    /// Whether everybody whom the event names is on record.
+    /// Whether the bot may process the event as usual.
     pub(crate) fn takes(&self, packet: &str) -> bool {
         let Ok(packet) = serde_json::from_str::<Value>(packet) else {
             return false;
@@ -71,6 +76,7 @@ impl LimitedReplay {
         match packet["t"].as_str() {
             // It describes the server as it is now, and may call off its deletion.
             Some("GUILD_CREATE") => true,
+            Some("GUILD_MEMBER_REMOVE") if self.owns_music(&event["user"]) => true,
             // Discord may leave out who wrote it.
             Some("MESSAGE_UPDATE") if event["author"].is_null() => false,
             _ => !self.names_a_stranger("d", event),
@@ -121,7 +127,7 @@ impl LimitedReplay {
                 .map(|entry| Unrecorded::AuditEntry {
                     executor_on_record: entry
                         .executor_id
-                        .is_some_and(|id| self.on_record.contains(&id.to_string())),
+                        .is_some_and(|id| self.limit.on_record.contains(&id.to_string())),
                     entry,
                 }),
             Some(event) => crate::automod_gateway::received_at_ms(observed_at)
@@ -131,9 +137,14 @@ impl LimitedReplay {
         })
     }
 
+    fn owns_music(&self, user: &Value) -> bool {
+        let owners = &self.limit.music_owners;
+        user["id"].as_str().is_some_and(|id| owners.contains(id))
+    }
+
     fn names_a_stranger(&self, key: &str, value: &Value) -> bool {
         match value {
-            Value::String(id) => holds_a_person(key) && !self.on_record.contains(id),
+            Value::String(id) => holds_a_person(key) && !self.limit.on_record.contains(id),
             Value::Array(items) => items.iter().any(|item| self.names_a_stranger(key, item)),
             Value::Object(fields) => {
                 let is_person = (key == "user" || fields.contains_key("username"))
@@ -193,16 +204,16 @@ impl Unrecorded {
 /// only the violation of an author who is.
 pub(crate) struct UnrecordedLedger {
     store: AutomodStore,
-    on_record: Arc<HashSet<String>>,
+    limit: Arc<ReplayLimit>,
     /// The messages of everybody else that broke a rule.
     violations: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl UnrecordedLedger {
-    pub(crate) fn new(store: AutomodStore, on_record: Arc<HashSet<String>>) -> Self {
+    pub(crate) fn new(store: AutomodStore, limit: Arc<ReplayLimit>) -> Self {
         Self {
             store,
-            on_record,
+            limit,
             violations: Mutex::default(),
         }
     }
@@ -239,7 +250,7 @@ impl AutomodClaimLedger for UnrecordedLedger {
         filter: AutomodFilter,
         at_iso: &str,
     ) -> Result<ViolationRecord, sqlx::Error> {
-        if self.on_record.contains(&subject.author_id) {
+        if self.limit.on_record.contains(&subject.author_id) {
             return self
                 .store
                 .record_unclaimed_violation(subject, filter, at_iso)
@@ -277,10 +288,18 @@ mod tests {
 
     use super::*;
 
+    /// "1" and "2" are on record. "4" opted out and has music.
+    fn replay() -> LimitedReplay {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        let limit = ReplayLimit {
+            on_record: ids(&["1", "2"]),
+            music_owners: ids(&["1", "4"]),
+        };
+        LimitedReplay::new(Arc::new(limit), "9")
+    }
+
     fn takes(kind: &str, event: Value) -> bool {
-        let on_record = HashSet::from(["1".to_owned(), "2".to_owned()]);
-        LimitedReplay::new(Arc::new(on_record), "9")
-            .takes(&json!({"op": 0, "s": 7, "t": kind, "d": event}).to_string())
+        replay().takes(&json!({"op": 0, "s": 7, "t": kind, "d": event}).to_string())
     }
 
     #[test]
@@ -289,6 +308,10 @@ mod tests {
             (
                 "GUILD_MEMBER_REMOVE",
                 json!({"guild_id": "9", "user": {"id": "1", "username": "a"}}),
+            ),
+            (
+                "GUILD_MEMBER_REMOVE",
+                json!({"guild_id": "9", "user": {"id": "4", "username": "d"}}),
             ),
             (
                 "MESSAGE_CREATE",
@@ -336,6 +359,18 @@ mod tests {
             (
                 "GUILD_MEMBER_ADD",
                 json!({"guild_id": "9", "user": {"id": "3", "username": "c"}}),
+            ),
+            (
+                "GUILD_MEMBER_ADD",
+                json!({"guild_id": "9", "user": {"id": "4", "username": "d"}}),
+            ),
+            (
+                "GUILD_MEMBER_REMOVE",
+                json!({"guild_id": "9", "user": {"id": "3", "username": "c"}}),
+            ),
+            (
+                "GUILD_AUDIT_LOG_ENTRY_CREATE",
+                json!({"id": "8", "user_id": "1", "target_id": "4", "action_type": 20}),
             ),
             (
                 "PRESENCE_UPDATE",
@@ -398,10 +433,6 @@ mod tests {
         replay.pass_over(packet, AT, true).unwrap()
     }
 
-    fn replay() -> LimitedReplay {
-        LimitedReplay::new(Arc::new(HashSet::from(["1".to_owned()])), "9")
-    }
-
     #[test]
     fn a_raid_alert_counts_an_account_of_this_server_once() {
         let mut replay = replay();
@@ -433,6 +464,7 @@ mod tests {
         };
         for (user, on_record) in [
             (json!("1"), true),
+            (json!("4"), false),
             (json!("5"), false),
             (Value::Null, false),
         ] {

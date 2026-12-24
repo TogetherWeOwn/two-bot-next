@@ -640,8 +640,8 @@ music rows and require the same erasure reconciliation before use.
 2. Pause the guild's ingestion, command/internal-action workers and replay queues
    through the existing operational procedure. Erasure is not a suppression or
    opt-out tombstone: live activity/backfills/replays can recreate data after
-   commit. The gateway itself records nobody who is not on record from what it missed
-   in the pause, see
+   commit. From what it missed in the pause, the gateway itself records nobody who is
+   not on record as a member. That includes an erased member who had opted out, see
    [Queued messages and `erase-member`](onboarding-operator-guide.md#queued-messages-and-erase-member).
    Resolve matching pending/unknown action intents through their existing
    reconciliation path first; never relabel them completed just to run erasure.

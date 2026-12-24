@@ -391,10 +391,15 @@ the bot does not resume its session, and what Discord held for it is lost.
   position that it saved. A restore and an import leave the same value. It does not say
   what happened, when, or to whom.
 - The next start resumes the session and gets what the bot missed. It passes over each
-  event that names somebody who is not on record. So nothing from before the erasure
-  comes back about the erased member. This ends only when the bot begins a new session,
-  which it does as soon as it has caught up. A start that is cut short leaves the rest
-  to the next one. If the earlier one still runs then, it can no longer save anything.
+  event that names somebody who is not on record as a member. So nothing from before
+  the erasure comes back about the erased member. This ends only when the bot begins a
+  new session, which it does as soon as it has caught up. A start that is cut short
+  leaves the rest to the next one. If the earlier one still runs then, it can no longer
+  save anything.
+- A member who opted out is not on record. Their opt-out stays after an erasure, so it
+  does not tell whether they were erased. Until the bot has caught up, it answers none
+  of their commands and records no ban, kick or automod violation of theirs, which it
+  otherwise does. If they use music and leave, it still deletes their music data.
 - Discord marks the end of what the bot missed with `RESUMED`. From an older position
   it can send the one of an earlier start too. The bot begins the new session at the
   first one, so it does not learn what happened after it.

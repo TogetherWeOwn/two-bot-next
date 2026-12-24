@@ -411,6 +411,18 @@ pub struct ClaimedGatewayJob {
     pub occurred_at_ms: i64,
 }
 
+/// Whom an event may name while the bot catches up after a change to the record.
+/// Neither set has somebody who only has an opt-out. It outlives an erasure, so it
+/// does not say that the bot may record them.
+pub struct ReplayLimit {
+    /// Members on record. The bot may record more about them. An opt-out and an
+    /// erasure delete that record.
+    pub on_record: HashSet<String>,
+    /// Their music is deleted when they leave, also after an opt-out. Only a leave may
+    /// be processed for that.
+    pub music_owners: HashSet<String>,
+}
+
 /// Operator view of the one-shot force-fresh directive for this key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForceIdentifyStatus {
@@ -791,27 +803,29 @@ impl GatewaySessionStore {
         Ok((saved, directive))
     }
 
-    /// Everybody whom this server's record names, if what Discord sends again may be
-    /// older than the record. An event that names anybody else may then be from before
-    /// their erasure.
-    pub async fn limits_replay_to(&self) -> Result<Option<HashSet<String>>, sqlx::Error> {
+    /// The limit, if what Discord sends again may be older than the record. An event
+    /// that names anybody else may then be from before their erasure.
+    pub async fn limits_replay_to(&self) -> Result<Option<ReplayLimit>, sqlx::Error> {
         let held = self.writer.lock().await;
         if !Held::replays(held.as_ref()) {
             return Ok(None);
         }
-        let on_record: Vec<String> = sqlx::query_scalar(
-            "SELECT member_id FROM members WHERE guild_id = $1
-             UNION SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
-             UNION SELECT member_user_id FROM music_favorites WHERE guild_id = $1
-             UNION SELECT member_user_id FROM music_member_settings WHERE guild_id = $1
-             UNION SELECT owner_user_id FROM music_playlists WHERE guild_id = $1
-             UNION SELECT requester_user_id FROM music_play_history
-                   WHERE guild_id = $1 AND requester_user_id IS NOT NULL",
+        let (on_record, music_owners): (Vec<String>, Vec<String>) = sqlx::query_as(
+            "SELECT ARRAY(SELECT member_id FROM members WHERE guild_id = $1),
+                    ARRAY(SELECT member_user_id FROM music_favorites WHERE guild_id = $1
+                          UNION SELECT member_user_id FROM music_member_settings
+                                WHERE guild_id = $1
+                          UNION SELECT owner_user_id FROM music_playlists WHERE guild_id = $1
+                          UNION SELECT requester_user_id FROM music_play_history
+                                WHERE guild_id = $1 AND requester_user_id IS NOT NULL)",
         )
         .bind(&self.guild_id)
-        .fetch_all(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(Some(on_record.into_iter().collect()))
+        Ok(Some(ReplayLimit {
+            on_record: on_record.into_iter().collect(),
+            music_owners: music_owners.into_iter().collect(),
+        }))
     }
 
     /// Arms the next boot of this key to IDENTIFY whatever the checkpoint's

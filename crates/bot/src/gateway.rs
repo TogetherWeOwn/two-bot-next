@@ -2026,7 +2026,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let generation = Arc::new(AtomicU64::new(0));
     let generation_wake = Arc::new(tokio::sync::Notify::new());
     let checkpoint_failures = Arc::new(AtomicU64::new(0));
-    let (saved, on_record) = crate::logging::time_startup(
+    let (saved, replay_limit) = crate::logging::time_startup(
         "checkpoint_runner_state",
         checkpoint_io(
             &state,
@@ -2037,14 +2037,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
         ),
     )
     .await?;
-    let on_record = on_record.map(Arc::new);
+    let replay_limit = replay_limit.map(Arc::new);
     let unrecorded_ledger = automod
         .as_ref()
-        .zip(on_record.as_ref())
-        .map(|(automod, on_record)| {
-            UnrecordedLedger::new(automod.ledger().clone(), Arc::clone(on_record))
-        });
-    let limited_replay = on_record.map(|on_record| LimitedReplay::new(on_record, store.guild_id()));
+        .zip(replay_limit.as_ref())
+        .map(|(automod, limit)| UnrecordedLedger::new(automod.ledger().clone(), Arc::clone(limit)));
+    let limited_replay = replay_limit.map(|limit| LimitedReplay::new(limit, store.guild_id()));
     if let Some(voice) = &voice {
         let executor = runtime
             .as_ref()

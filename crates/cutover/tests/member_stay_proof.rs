@@ -377,8 +377,8 @@ async fn a_restore_limits_what_the_next_start_takes_for_new() {
     refused.await.expect_err("the bot ran through the restore");
     gateway.sequence -= 1;
     assert!(starts(&gateway).await, "after a restore");
-    let by_id = gateway.store.limits_replay_to().await.unwrap().unwrap();
-    assert_eq!(by_id, [MEMBER.to_string()].into());
+    let limit = gateway.store.limits_replay_to().await.unwrap().unwrap();
+    assert_eq!(limit.on_record, [MEMBER.to_string()].into());
     for minute in [2, 3] {
         gateway.join(at(minute), Some((MEMBER, at(minute)))).await;
         assert!(!gateway.proven().await, "it may be from before the restore");
