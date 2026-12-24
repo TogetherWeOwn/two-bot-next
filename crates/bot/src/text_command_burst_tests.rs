@@ -412,7 +412,12 @@ async fn stalled_members_leave_room(stalled: u64) {
     let refused = world.runtime.dispatch_drops_total(LANE_TEXT_COMMANDS);
 
     let taken = world.burst(5);
-    let answered = world.results(5).await.len();
+    let results = world.results(5).await;
+    let answers = world.answers().await;
+    let answered = (FIRST..FIRST + 5)
+        .filter(|id| results.get(id).is_some_and(|result| result == "ok"))
+        .filter(|id| answers.get(id) == Some(&1))
+        .count();
     assert_eq!(
         (refused, taken, answered),
         (0, 5, 5),
