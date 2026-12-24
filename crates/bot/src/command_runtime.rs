@@ -1172,9 +1172,13 @@ impl CommandRuntime {
         self.tickets.as_ref().and_then(|tickets| tickets.start())
     }
 
-    fn voice_command_owned(&self, interaction: &Interaction) -> bool {
+    fn is_foreign_application(&self, interaction: &Interaction) -> bool {
         let application_id = self.application_id.load(Ordering::Relaxed);
-        if application_id != 0 && interaction.application_id.get() != application_id {
+        application_id != 0 && interaction.application_id.get() != application_id
+    }
+
+    fn voice_command_owned(&self, interaction: &Interaction) -> bool {
+        if self.is_foreign_application(interaction) {
             return false;
         }
         self.executor
@@ -1183,22 +1187,31 @@ impl CommandRuntime {
             .is_some_and(|name| self.interactions.router.voice_owns_command(&name))
     }
 
-    /// Buttons and modals the voice sink answers, exactly once.
-    fn voice_control_owned(&self, interaction: &Interaction) -> bool {
+    /// Room buttons and modals the voice sink answers, exactly once.
+    fn voice_control_owned(interaction: &Interaction) -> bool {
         use twilight_model::application::interaction::InteractionData;
 
-        let custom_id = match interaction.data.as_ref() {
-            Some(InteractionData::MessageComponent(data)) => &data.custom_id,
-            Some(InteractionData::ModalSubmit(data)) => &data.custom_id,
-            _ => return false,
-        };
-        voice_claims_custom_id(custom_id)
-            || (self.interactions.router.gates().voice
-                && two_bot_discord::lobby_beacon::decode(
-                    interaction,
-                    &self.executor.command_identities(),
-                )
-                .is_some())
+        match interaction.data.as_ref() {
+            Some(InteractionData::MessageComponent(data)) => {
+                voice_claims_custom_id(&data.custom_id)
+            }
+            Some(InteractionData::ModalSubmit(data)) => voice_claims_custom_id(&data.custom_id),
+            _ => false,
+        }
+    }
+
+    /// `/quiet`, `/lobby-note` and lobby card controls: only the running lobby
+    /// service answers them, and only for this bot in this server.
+    fn lobby_control_owned(&self, interaction: &Interaction) -> bool {
+        self.interactions.router.lobby_beacon_enabled()
+            && !self.is_foreign_application(interaction)
+            && interaction.guild_id.map(|id| id.get()) == Some(self.guild_id)
+            && self.is_lobby_control(interaction)
+    }
+
+    fn is_lobby_control(&self, interaction: &Interaction) -> bool {
+        two_bot_discord::lobby_beacon::decode(interaction, &self.executor.command_identities())
+            .is_some()
     }
 
     /// Yields `/music` only by an ID confirmed in this guild's receipt, never a name.
@@ -1307,7 +1320,8 @@ impl CommandRuntime {
                 };
                 if self.yield_to_music(&interaction)
                     || self.voice_command_owned(&interaction)
-                    || self.voice_control_owned(&interaction)
+                    || Self::voice_control_owned(&interaction)
+                    || self.lobby_control_owned(&interaction)
                     || crate::onboarding::owns_welcome_preview(&interaction)
                     || crate::onboarding::is_preview_control(&interaction)
                     || crate::onboarding::is_start_control(&interaction)
@@ -1489,7 +1503,9 @@ impl CommandRuntime {
                 ..
             }
         );
-        if !unowned || self.voice_control_owned(interaction) || author_is_bot(interaction) {
+        let voice_owned = Self::voice_control_owned(interaction)
+            || (self.interactions.router.gates().voice && self.is_lobby_control(interaction));
+        if !unowned || voice_owned || author_is_bot(interaction) {
             return;
         }
         self.answer(

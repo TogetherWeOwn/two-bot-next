@@ -150,3 +150,160 @@ async fn an_answered_or_refused_voice_interaction_shows_no_reference() {
     let refused = member_sees(true, healthy, slash("position", vec![], false)).await;
     assert_eq!(refused, "You need Manage Channels to use /position.");
 }
+
+/// The `(outcome, error class)` of every flow that finished in `capture`.
+pub(in crate::voice_rooms) fn completions(
+    capture: &tracing_capture::Capture,
+) -> Vec<(String, String)> {
+    let text = capture.text();
+    let field = |line: &str, name: &str| {
+        let value = line.split(&format!(" {name}=\"")).nth(1);
+        let value = value.and_then(|rest| rest.split('"').next());
+        value.unwrap_or_default().to_owned()
+    };
+    text.lines()
+        .filter(|line| line.contains("interaction_completed"))
+        .map(|line| (field(line, "outcome"), field(line, "error_class")))
+        .collect()
+}
+
+/// Capture this thread's log lines until the guard drops.
+pub(in crate::voice_rooms) fn capture_flows(
+) -> (tracing_capture::Capture, tracing::subscriber::DefaultGuard) {
+    tracing_capture::global();
+    let capture = tracing_capture::Capture::default();
+    let guard = tracing::subscriber::set_default(capture.clone());
+    (capture, guard)
+}
+
+/// Send `interaction` with the given delivery errors. Returns what the bot
+/// tried to deliver, in order, and how the flow finished.
+async fn delivers(
+    interaction: Interaction,
+    broken: impl Fn(&mut Store) + Send + Sync + 'static,
+    defer_error: Option<RoomHttpError>,
+    reply_error: Option<RoomHttpError>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let trace = Trace::default();
+    let store_trace = trace.clone();
+    let runtime = Arc::new(VoiceRuntime::new(
+        move || {
+            let mut store = Store::new(store_trace.clone());
+            broken(&mut store);
+            (store, Http::new(store_trace.clone()))
+        },
+        Duration::from_millis(10),
+        true,
+    ));
+    assert!(runtime.publish_snapshot(GUILD, command_snapshot()));
+    let mut replies = Replies::new(trace.clone());
+    replies.defer_error = defer_error;
+    replies.complete_error = reply_error;
+    let sink = VoiceResponder::new(runtime, Arc::new(replies));
+    let (capture, _guard) = capture_flows();
+    sink.handle(
+        &Event::InteractionCreate(Box::new(InteractionCreate(interaction))),
+        &DefaultInMemoryCache::new(),
+    );
+    let every_permit = VOICE_RESPONDER_MAX_IN_FLIGHT as u32;
+    let _answered = tokio::time::timeout(
+        Duration::from_secs(5),
+        sink.admission.permits.acquire_many(every_permit),
+    )
+    .await
+    .expect("the interaction finished");
+    let mut calls = trace.lock().unwrap().clone();
+    calls.retain(|call| ["defer", "complete", "respond"].contains(&call.as_str()));
+    (calls, completions(&capture))
+}
+
+fn finished(outcome: &str, error_class: &str) -> Vec<(String, String)> {
+    vec![(outcome.to_owned(), error_class.to_owned())]
+}
+
+#[tokio::test]
+async fn an_undelivered_voice_reply_finishes_failed_and_is_not_retried() {
+    let healthy = |_: &mut Store| {};
+    let settings_down = |store: &mut Store| store.access_error = Some(StoreError::Unavailable);
+    let lost = Some(RoomHttpError::UnknownOutcome);
+    let failed = finished("failed", "voice_delivery");
+
+    let (calls, flows) = delivers(create_interaction(), healthy, lost, None).await;
+    assert_eq!((calls, flows), (vec!["defer".to_owned()], failed.clone()));
+
+    let ballot = "votekick:7000000111222333444:yes";
+    let modal = two_bot_core::voice_custom_id::name_custom_custom_id(500);
+    for (case, interaction, sent) in [
+        (
+            "completion",
+            create_interaction(),
+            vec!["defer", "complete"],
+        ),
+        (
+            "ballot",
+            component_interaction(ballot, None, MEMBER),
+            vec!["respond"],
+        ),
+        (
+            "join decision",
+            component_interaction("two:voice:join-approve:500:1", None, MEMBER),
+            vec!["respond"],
+        ),
+        (
+            "name modal",
+            component_interaction(&modal, None, MEMBER),
+            vec!["respond"],
+        ),
+    ] {
+        let (calls, flows) = delivers(interaction.clone(), healthy, None, lost).await;
+        assert_eq!(
+            (calls, flows),
+            (
+                sent.iter().map(ToString::to_string).collect(),
+                failed.clone()
+            ),
+            "{case}"
+        );
+        let (calls, flows) = delivers(interaction, healthy, None, None).await;
+        assert_eq!(
+            (calls, flows),
+            (
+                sent.iter().map(ToString::to_string).collect(),
+                finished("ok", "")
+            ),
+            "{case}, delivered"
+        );
+    }
+
+    let limit = slash("limit", vec![], false);
+    let (calls, flows) = delivers(limit, settings_down, None, lost).await;
+    assert_eq!(calls, ["defer", "complete"]);
+    assert_eq!(
+        flows,
+        finished("failed", "voice_store"),
+        "the first failure stays"
+    );
+}
+
+#[tokio::test]
+async fn an_undelivered_kick_vote_finishes_failed_and_is_not_retried() {
+    for (reply_error, expected) in [
+        (
+            Some(RoomHttpError::UnknownOutcome),
+            finished("failed", "voice_delivery"),
+        ),
+        (None, finished("ok", "")),
+    ] {
+        let trace = Trace::default();
+        let members = [KICK_VOTER, KICK_TARGET].map(|member| voice_member_in(member, KICK_ROOM));
+        let runtime = kick_room_runtime(&trace, true, members.to_vec());
+        let mut replies = Replies::new(trace.clone());
+        replies.complete_error = reply_error;
+        let interaction = kick_sink_interaction(KICK_TARGET, KICK_VOTER);
+        let (capture, _guard) = capture_flows();
+        let vote = VoiceResponder::start_kick_vote(&runtime, &replies, &interaction);
+        assert!(two_bot_discord::flow::in_interaction_flow(&interaction, vote).await);
+        assert_eq!(replies.completed.lock().unwrap().len(), 1);
+        assert_eq!(completions(&capture), expected);
+    }
+}

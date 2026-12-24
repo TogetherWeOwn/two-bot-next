@@ -15386,6 +15386,7 @@ where
             if let Some(response) = response {
                 let updated = response.kind == InteractionResponseType::UpdateMessage;
                 if let Err(error) = replies.respond(interaction, response).await {
+                    record_failure("voice_delivery");
                     warn!(interaction_id = interaction.id.get().to_string(), %error,
                         "voice ballot response failed; not retried");
                 }
@@ -15434,6 +15435,7 @@ where
             let response = answered.lock().unwrap().take();
             if let Some(response) = response {
                 if let Err(error) = replies.respond(interaction, response).await {
+                    record_failure("voice_delivery");
                     warn!(interaction_id = interaction.id.get().to_string(), %error,
                         "voice name modal response failed; not retried");
                 }
@@ -15449,6 +15451,7 @@ where
         };
         let interaction = resolved.as_ref();
         if let Err(error) = replies.defer(interaction).await {
+            record_failure("voice_delivery");
             warn!(interaction_id = interaction.id.get().to_string(), %error,
                 "voice acknowledgement failed; command not executed");
             return;
@@ -15461,6 +15464,7 @@ where
             &names,
             |response| async move {
                 if let Err(error) = replies.complete(interaction, response).await {
+                    record_failure("voice_delivery");
                     warn!(interaction_id = interaction.id.get().to_string(), %error,
                         "voice response completion failed; not retried");
                 }
@@ -15509,6 +15513,7 @@ where
                 .as_ref()
                 .is_some_and(|data| data.components.is_some());
         if let Err(error) = replies.respond(interaction, response).await {
+            record_failure("voice_delivery");
             warn!(interaction_id = interaction.id.get().to_string(), %error,
                 "voice vote response failed; not retried");
         }

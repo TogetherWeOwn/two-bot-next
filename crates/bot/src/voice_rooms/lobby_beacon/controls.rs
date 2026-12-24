@@ -28,6 +28,10 @@ impl LobbyBeacons {
         else {
             return true;
         };
+        let bot = self.bot_id();
+        if bot.is_some_and(|bot| bot != interaction.application_id.get()) {
+            return true;
+        }
         let Ok(permit) = Arc::clone(&admission.permits).try_acquire_owned() else {
             admission.record_drop(interaction.id.get());
             return true;
@@ -38,10 +42,8 @@ impl LobbyBeacons {
         let flow = two_bot_discord::flow::interaction_meta(&interaction);
         tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
             let _permit = permit;
-            let Some(bot) = service
-                .bot_id()
-                .filter(|bot| *bot == interaction.application_id.get())
-            else {
+            let Some(bot) = bot else {
+                record_failure("lobby_state");
                 return;
             };
             let source = |starter| {
@@ -53,10 +55,13 @@ impl LobbyBeacons {
                     .then(|| modal(id, *quiet))
                     .flatten()
                     .unwrap_or_else(|| ephemeral_no_mentions_response(UNAVAILABLE));
-                let _ = service
+                let sent = service
                     .executor
                     .answer_interaction(interaction.id.get(), &interaction.token, &response)
                     .await;
+                if sent.is_err() {
+                    record_failure("lobby_delivery");
+                }
                 return;
             }
             let response = InteractionResponse {
@@ -72,6 +77,7 @@ impl LobbyBeacons {
                 .await
                 .is_err()
             {
+                record_failure("lobby_delivery");
                 return;
             }
             let reply = if authorized && source(!matches!(action, Action::Role)) {
@@ -84,10 +90,13 @@ impl LobbyBeacons {
             } else {
                 UNAVAILABLE
             };
-            let _ = service
+            let sent = service
                 .executor
                 .finish_interaction(interaction.application_id.get(), &interaction.token, reply)
                 .await;
+            if sent.is_err() {
+                record_failure("lobby_delivery");
+            }
         }));
         true
     }
@@ -244,6 +253,10 @@ impl LobbyBeacons {
         {
             Ok(exchange) if exchange.result.is_ok() && add => "You’ll receive Voice Open pings.",
             Ok(exchange) if exchange.result.is_ok() => "You’ve dropped Voice Open pings.",
+            // The card closed while the request waited, so no role was sent.
+            Err(two_bot_discord::executor::self_roles::SelfRoleRestError::StaleClaim) => {
+                UNAVAILABLE
+            }
             _ => {
                 record_failure("lobby_role");
                 "I couldn’t confirm the role change."
@@ -299,18 +312,30 @@ mod tests {
 
     type Recorded = (Method, String, Option<Value>);
 
-    /// Confirms every write the way Discord does, and records it.
-    async fn discord() -> (
+    type Discord = (
         String,
         tokio::sync::mpsc::Receiver<Recorded>,
         tokio::task::JoinHandle<std::io::Result<()>>,
-    ) {
+    );
+
+    /// Confirms every write the way Discord does, and records it.
+    async fn discord() -> Discord {
+        discord_with(|| {}, |_, _| false).await
+    }
+
+    /// [`discord`], running `on_read` during each member lookup and answering
+    /// 403 to every write `refuses` picks.
+    async fn discord_with(
+        on_read: impl Fn() + Clone + Send + Sync + 'static,
+        refuses: fn(&Method, &str) -> bool,
+    ) -> Discord {
         let (request_tx, requests) = tokio::sync::mpsc::channel(8);
         let member_has_role = Arc::new(AtomicBool::new(false));
         let read_roles = Arc::clone(&member_has_role);
         let app = Router::new()
             .route(&format!("/api/v10/guilds/{GUILD}/members/{{id}}"), get(move |Path(id): Path<u64>| {
                 let read_roles = Arc::clone(&read_roles);
+                on_read();
                 async move {
                     let roles = if id == BOT {
                         vec![MANAGER_ROLE.to_string()]
@@ -337,7 +362,8 @@ mod tests {
                 let member_has_role = Arc::clone(&member_has_role);
                 async move {
                     let (parts, body) = request.into_parts();
-                    if parts.method == Method::PUT || parts.method == Method::DELETE {
+                    let refused = refuses(&parts.method, parts.uri.path());
+                    if !refused && (parts.method == Method::PUT || parts.method == Method::DELETE) {
                         member_has_role.store(parts.method == Method::PUT, Ordering::Relaxed);
                     }
                     let path = parts.uri.path().to_owned();
@@ -345,7 +371,10 @@ mod tests {
                     let value = serde_json::from_slice::<Value>(&bytes).ok();
                     let answers_message = parts.method == Method::PATCH || path.ends_with("/messages");
                     request_tx.try_send((parts.method, path, value)).expect("record request");
-                    if answers_message {
+                    if refused {
+                        let body = json!({"code": 50013, "message": "synthetic"});
+                        (StatusCode::FORBIDDEN, Json(body)).into_response()
+                    } else if answers_message {
                         Json(json!({"id": "80"})).into_response()
                     } else {
                         StatusCode::NO_CONTENT.into_response()
@@ -654,5 +683,188 @@ mod tests {
                 "Join a voice channel to go quiet for this stay.".to_owned(),
             ]
         );
+    }
+
+    /// One press: the writes Discord got, the final text, and how it finished.
+    struct Pressed {
+        writes: Vec<Method>,
+        text: Option<String>,
+        flows: Vec<(String, String)>,
+    }
+
+    async fn press(
+        control: &Interaction,
+        card_closes_during_read: bool,
+        refuses: fn(&Method, &str) -> bool,
+    ) -> Pressed {
+        use crate::voice_rooms::tests::failure_reference::{capture_flows, completions};
+
+        let shared = Arc::new(std::sync::OnceLock::<Arc<LobbyBeacons>>::new());
+        let reader = Arc::clone(&shared);
+        let on_read = move || {
+            if let Some(service) = reader.get().filter(|_| card_closes_during_read) {
+                let now = service.now();
+                let mut state = service.state();
+                state.cards.get_mut(&200).expect("card").card.close(now);
+            }
+        };
+        let (origin, mut requests, server) = discord_with(on_read, refuses).await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("postgres://fixture@127.0.0.1:1/fixture")
+            .expect("unreachable pool");
+        let executor =
+            two_bot_discord::ActionExecutor::with_proxy("fixture".to_owned(), Some(origin))
+                .expect("loopback executor");
+        let service = lobby(pool, executor);
+        assert!(shared.set(Arc::clone(&service)).is_ok());
+
+        let (capture, _guard) = capture_flows();
+        let admission = ResponderAdmission::new();
+        let identities = two_bot_discord::command_identity::CommandIdentities::default();
+        assert!(service.dispatch(control, &identities, &admission));
+        let every_permit = VOICE_RESPONDER_MAX_IN_FLIGHT as u32;
+        let _finished = tokio::time::timeout(
+            Duration::from_secs(5),
+            admission.permits.acquire_many(every_permit),
+        )
+        .await
+        .expect("the control finished");
+        let mut writes = Vec::new();
+        let mut text = None;
+        while let Ok((method, _, body)) = requests.try_recv() {
+            let content = body.and_then(|body| body["content"].as_str().map(str::to_owned));
+            text = content.or(text);
+            writes.push(method);
+        }
+        server.abort();
+        Pressed {
+            writes,
+            text,
+            flows: completions(&capture),
+        }
+    }
+
+    fn none(_: &Method, _: &str) -> bool {
+        false
+    }
+
+    #[tokio::test]
+    async fn a_card_that_closes_during_a_role_press_is_a_plain_refusal() {
+        let role = control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
+        let reference = two_bot_core::reference::Reference::from_snowflake(10);
+
+        let closed = press(&role, true, none).await;
+        assert_eq!(closed.writes, [Method::POST, Method::PATCH], "no role sent");
+        assert_eq!(closed.text.as_deref(), Some(UNAVAILABLE));
+        assert_eq!(closed.flows, [("ok".to_owned(), String::new())]);
+
+        let open = press(&role, false, none).await;
+        assert_eq!(open.writes, [Method::POST, Method::PUT, Method::PATCH]);
+        assert_eq!(
+            open.text.as_deref(),
+            Some("You’ll receive Voice Open pings.")
+        );
+        assert_eq!(open.flows, [("ok".to_owned(), String::new())]);
+
+        let refused = press(&role, false, |method, _| *method == Method::PUT).await;
+        assert_eq!(refused.writes, [Method::POST, Method::PUT, Method::PATCH]);
+        let text = format!("I couldn’t confirm the role change.\n-# Ref: {reference}");
+        assert_eq!(refused.text, Some(text));
+        assert_eq!(
+            refused.flows,
+            [("failed".to_owned(), "lobby_role".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_lobby_control_finishes_once_with_its_real_outcome() {
+        let quiet = |mode: &str| {
+            let options = json!([{"name": "mode", "type": 3, "value": mode}]);
+            control("quiet", 2, STARTER, 70, options)
+        };
+        let note = || {
+            let options = json!([{"name": "text", "type": 3, "value": "hi"}]);
+            control("lobby-note", 2, STARTER, 70, options)
+        };
+        let role = || control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
+        let modal = || control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
+        let callback: fn(&Method, &str) -> bool = |method, _| *method == Method::POST;
+        let edit: fn(&Method, &str) -> bool = |method, _| *method == Method::PATCH;
+        let all: fn(&Method, &str) -> bool = |method, _| *method != Method::POST;
+        let (post, put, patch) = (Method::POST, Method::PUT, Method::PATCH);
+        for (case, control, refuses, writes, outcome, class) in [
+            (
+                "quiet",
+                quiet("session"),
+                none as fn(&Method, &str) -> bool,
+                vec![&post, &patch],
+                "ok",
+                "",
+            ),
+            (
+                "quiet, save fails",
+                quiet("always"),
+                none,
+                vec![&post, &patch],
+                "failed",
+                "lobby_store",
+            ),
+            ("note", note(), none, vec![&post, &patch], "ok", ""),
+            (
+                "note, reply lost",
+                note(),
+                edit,
+                vec![&post, &patch],
+                "failed",
+                "lobby_delivery",
+            ),
+            (
+                "role, defer lost",
+                role(),
+                callback,
+                vec![&post],
+                "failed",
+                "lobby_delivery",
+            ),
+            (
+                "role, reply lost",
+                role(),
+                edit,
+                vec![&post, &put, &patch],
+                "failed",
+                "lobby_delivery",
+            ),
+            (
+                "role and reply lost",
+                role(),
+                all,
+                vec![&post, &put, &patch],
+                "failed",
+                "lobby_role",
+            ),
+            ("modal", modal(), none, vec![&post], "ok", ""),
+            (
+                "modal lost",
+                modal(),
+                callback,
+                vec![&post],
+                "failed",
+                "lobby_delivery",
+            ),
+        ] {
+            let pressed = press(&control, false, refuses).await;
+            assert_eq!(pressed.writes.iter().collect::<Vec<_>>(), writes, "{case}");
+            assert_eq!(
+                pressed.flows,
+                [(outcome.to_owned(), class.to_owned())],
+                "{case}"
+            );
+        }
+
+        let mut foreign = quiet("session");
+        foreign.application_id = Id::new(BOT + 1);
+        let pressed = press(&foreign, false, none).await;
+        assert!(pressed.writes.is_empty() && pressed.flows.is_empty());
     }
 }

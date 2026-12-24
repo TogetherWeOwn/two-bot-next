@@ -789,6 +789,12 @@ impl InteractionRouter {
             && self.route_builtin(name, None, None).is_none()
     }
 
+    /// Whether the voice sink's lobby controls are on.
+    #[must_use]
+    pub fn lobby_beacon_enabled(&self) -> bool {
+        self.lobby_beacon.get().is_some()
+    }
+
     fn guild_ok(&self, guild_id: Option<u64>) -> bool {
         guild_id.is_some_and(|g| Some(g) == self.gates.configured_guild)
     }

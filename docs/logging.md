@@ -134,7 +134,11 @@ It adds no `.await` or I/O to the dispatch path.
 - Voice-room replies follow the same rule through their own writer, and an
   embed reply carries the line inside the embed. A store or Discord error, or a
   voice worker that is cold, paused or silent, is a failure. A permission or
-  ownership refusal, a stale preview and a change that is still queued are not.
+  ownership refusal, a stale preview, a lobby card that closes during a press
+  and a change that is still queued are not.
+- A voice or lobby reply that Discord does not confirm is also a failure
+  (`voice_delivery`, `lobby_delivery`), unless an earlier one is recorded. It is
+  never retried, so the member may see no reference.
 - Each flow ends with one `interaction_completed` INFO line carrying `kind`,
   `outcome`, `error_class` (when failed) and `duration_ms`. Successful message
   flows stay silent, so volume tracks commands rather than chat. A dropped
