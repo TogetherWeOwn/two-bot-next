@@ -401,13 +401,15 @@ async fn resumed_giveaway_takes_entries_until_its_new_end() -> Result<(), sqlx::
     let claimed =
         store::claim_specific(&pool, GUILD, "gw_ending", at(200), at(0), "stopped").await?;
     assert!(claimed.is_some());
-    let refused = store::resume_giveaway(&staff, GUILD, "gw_ending", at(300)).await?;
-    assert_eq!(refused, None, "a claimed draw refuses the resume");
-    assert_eq!(
-        store::get_giveaway(&pool, GUILD, "gw_ending").await?,
-        claimed
-    );
-    assert_eq!(resumptions().await?, 0, "a refusal is not audited as done");
+    for now in [300, 800] {
+        let refused = store::resume_giveaway(&staff, GUILD, "gw_ending", at(now)).await?;
+        assert_eq!(refused, None, "a claim refuses the resume at {now}");
+        assert_eq!(
+            store::get_giveaway(&pool, GUILD, "gw_ending").await?,
+            claimed
+        );
+        assert_eq!(resumptions().await?, 0, "a refusal is not audited as done");
+    }
     assert!(
         store::claim_specific(&pool, GUILD, "gw_ending", at(800), at(200), "next")
             .await?
@@ -420,6 +422,9 @@ async fn resumed_giveaway_takes_entries_until_its_new_end() -> Result<(), sqlx::
             .await?
             .is_some()
     );
+    let again = store::claim_specific(&pool, GUILD, "gw_ending", at(1_400), at(800), "again");
+    assert_eq!(again.await?, None, "a drawn giveaway does not end twice");
+    assert_eq!(store::get_draws(&pool, GUILD, "gw_ending").await?.len(), 1);
 
     store::create_giveaway(&pool, &new_giveaway("gw_resumed", at(3_600))).await?;
     assert!(store::pause_giveaway(&pool, GUILD, "gw_resumed", at(100)).await?);
