@@ -159,9 +159,23 @@ async fn the_count_leaves_out_everyone_who_must_not_count_on_both_sides() {
         shown["thresholds"],
         json!([row(10, 11), row(30, 11), row(60, 5)])
     );
+    // `capture` holds the only boundary figures. A second set could be subtracted from it.
+    let mut fields: Vec<_> = shown.as_object().unwrap().keys().collect();
+    fields.sort();
     assert_eq!(
-        shown["unpaired"],
-        json!({"open": 0, "unknown_start": 0, "mismatched": 0})
+        fields,
+        [
+            "afk",
+            "as_of_ms",
+            "capture",
+            "clean_days",
+            "readiness",
+            "roles_fresh",
+            "rule_dates",
+            "rule_minutes",
+            "status",
+            "thresholds"
+        ]
     );
     assert_eq!(shown["clean_days"], Value::Null);
     // Without the AFK room two more reach it, and that figure would describe them.
@@ -193,6 +207,40 @@ async fn the_count_leaves_out_everyone_who_must_not_count_on_both_sides() {
     .unwrap();
     let off = run(pool, discord(Some(AFK))).await;
     assert_eq!((off.status, off.thresholds), (Status::Withheld, None));
+}
+
+#[tokio::test]
+async fn withheld_and_failed_passes_still_forget_old_receipts() {
+    let db = database().await;
+    let pool = db.pool();
+    sqlx::query(
+        "INSERT INTO guild_analytics_settings (guild_id, voice_enabled) VALUES ($1, false)",
+    )
+    .bind(GUILD.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    for fails in [false, true] {
+        let receipts = voice_receipts::VoiceReceipts::new(GUILD);
+        let leave = json!({"op":0,"s":1,"t":"VOICE_STATE_UPDATE","d":{
+            "guild_id":GUILD.to_string(),"user_id":"5","channel_id":null,"session_id":"s",
+            "deaf":false,"mute":false,"self_deaf":false,"self_mute":false,"self_video":false,
+            "suppress":false}})
+        .to_string();
+        let leave = twilight_gateway::parse(leave, twilight_gateway::EventTypeFlags::all());
+        receipts.observe(
+            &Event::from(leave.unwrap().unwrap()),
+            "2026-01-01T00:00:00.000Z",
+        );
+        assert_eq!(receipts.held(), 1);
+        if fails {
+            pool.close().await;
+        }
+        let nobody = HashSet::new();
+        let pass = count(pool, GUILD, &nobody, discord(None), Some(&receipts)).await;
+        assert_eq!(pass.is_err(), fails);
+        assert_eq!(receipts.held(), 0);
+    }
 }
 
 fn guild(bot_role: Value, member_managed: bool, afk: Value) -> SharedCache {

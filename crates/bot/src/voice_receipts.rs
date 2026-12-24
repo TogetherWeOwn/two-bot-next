@@ -29,8 +29,13 @@ struct State {
 
 impl State {
     fn prune(&mut self, now_ms: i64) {
-        let old = |(_, _, at): &Boundary| *at <= now_ms - WINDOW_MS;
-        while self.received.len() > MAX_RECEIPTS || self.received.front().is_some_and(old) {
+        while self.received.len() > MAX_RECEIPTS {
+            // The tally is no longer complete for this time, so it starts after it.
+            let dropped = self.received.pop_front();
+            self.since_ms = self.since_ms.max(dropped.map(|(_, _, at)| at + 1));
+        }
+        let from = self.since_ms.unwrap_or(0).max(now_ms - WINDOW_MS + 1);
+        while self.received.front().is_some_and(|(_, _, at)| *at < from) {
             self.received.pop_front();
         }
     }
@@ -111,6 +116,16 @@ impl VoiceReceipts {
             }
             _ => {}
         }
+    }
+
+    /// Forget what is older than a day, also when no voice event arrives.
+    pub fn expire(&self, now_ms: i64) {
+        self.state.lock().expect("voice receipts").prune(now_ms);
+    }
+
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.state.lock().unwrap().received.len()
     }
 
     /// Compare what arrived with what was saved. `counts` says whether a
@@ -284,6 +299,22 @@ mod tests {
         assert_eq!(received(&receipts).len(), 2);
     }
 
+    #[test]
+    fn a_full_tally_reports_only_the_time_it_still_covers() {
+        let receipts = VoiceReceipts::new(100);
+        receipts.observe(&snapshot(&[]), &stamp(1));
+        // Two boundaries at minute 2, of which one no longer fits.
+        receipts.observe(&voice(100, 1, false, Some(7)), &stamp(2));
+        receipts.observe(&voice(100, 2, false, Some(7)), &stamp(2));
+        for at in 0..MAX_RECEIPTS as i64 - 1 {
+            let room = (at % 2 == 0).then_some(7);
+            receipts.observe(&voice(100, 3, false, room), &stamp(3));
+        }
+        let report = receipts.compare(10 * MINUTE, |_, _| true, &[], &[]);
+        assert_eq!(receipts.held(), MAX_RECEIPTS - 1);
+        assert_eq!(report.since_ms, Some(2 * MINUTE + 1));
+    }
+
     /// `people` enter and leave. The first `missing` are not saved.
     fn capture(people: u64, missing: u64) -> CaptureReport {
         let receipts = VoiceReceipts::new(100);
@@ -310,7 +341,7 @@ mod tests {
         // Not yet due to be saved, and not counted.
         receipts.observe(&voice(100, 50, false, Some(7)), &stamp(10));
         receipts.observe(&voice(100, 60, false, Some(7)), &stamp(2));
-        let sessions = two_bot_core::member_evidence::pair_sessions(rows.clone()).sessions;
+        let sessions = two_bot_core::member_evidence::pair_sessions(rows.clone());
         receipts.compare(10 * MINUTE, |member, _| member != 60, &rows, &sessions)
     }
 

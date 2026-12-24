@@ -2,15 +2,14 @@
 //! changes, no messages, nothing stored. The result is in memory and on the bearer-gated
 //! `/ops/summary`. Off unless `TWO_MEMBER_COUNT=1`, and then for the home guild only.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use sqlx::PgPool;
 use twilight_model::id::Id;
 use two_bot_core::member_evidence::{
-    compare_thresholds, may_show, pair_sessions, shared_days, ThresholdCounts, Unpaired,
-    REQUIRED_DAYS, RULE_MINUTES,
+    compare_thresholds, pair_sessions, shared_days, ThresholdCounts, REQUIRED_DAYS, RULE_MINUTES,
 };
 use two_bot_core::{Config, RankKey};
 use two_bot_cutover::{member_evidence as store, LIVE_GUILD_ID};
@@ -224,41 +223,13 @@ pub struct Report {
     pub thresholds: Option<Vec<ThresholdCounts>>,
     /// Whether the split by role could use a recent role snapshot.
     pub roles_fresh: bool,
-    /// Boundaries that did not become a session. Their time is not counted.
-    pub unpaired: Option<UnpairedCounts>,
-    /// The last day, or since the bot started when that is shorter.
+    /// The last day, or since `since_ms` when that is shorter. The only figures about
+    /// boundaries: a second set could be subtracted from these to single someone out.
     pub capture: Option<CaptureReport>,
     /// Always `null`. Nothing here proves that a day without voice was fully watched.
     pub clean_days: Option<u32>,
     pub afk: Afk,
     pub readiness: Readiness,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct UnpairedCounts {
-    pub open: Option<usize>,
-    pub unknown_start: Option<usize>,
-    pub mismatched: Option<usize>,
-}
-
-impl UnpairedCounts {
-    fn of(unpaired: &[(u64, Unpaired)]) -> Self {
-        let mut by_reason: HashMap<Unpaired, (usize, HashSet<u64>)> = HashMap::new();
-        for (member, reason) in unpaired {
-            let (count, people) = by_reason.entry(*reason).or_default();
-            *count += 1;
-            people.insert(*member);
-        }
-        let shown = |reason| match by_reason.get(&reason) {
-            None => Some(0),
-            Some((count, people)) => may_show(people.len()).then_some(*count),
-        };
-        Self {
-            open: shown(Unpaired::Open),
-            unknown_start: shown(Unpaired::UnknownStart),
-            mismatched: shown(Unpaired::Mismatched),
-        }
-    }
 }
 
 impl Report {
@@ -274,7 +245,6 @@ impl Report {
             rule_dates: REQUIRED_DAYS,
             thresholds: None,
             roles_fresh: false,
-            unpaired: None,
             capture: None,
             clean_days: None,
             afk: discord.afk,
@@ -291,6 +261,10 @@ async fn count(
     receipts: Option<&voice_receipts::VoiceReceipts>,
 ) -> Result<Report, sqlx::Error> {
     let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    // First, so that a failed or withheld pass forgets old receipts too.
+    if let Some(receipts) = receipts {
+        receipts.expire(now);
+    }
     let mut evidence = store::read(pool, guild).await?;
     if evidence.withheld {
         return Ok(Report {
@@ -302,13 +276,12 @@ async fn count(
     let people = &evidence.people;
     evidence.rows.retain(|row| people.contains_key(&row.member));
 
-    let paired = pair_sessions(evidence.rows.clone());
+    let sessions = pair_sessions(evidence.rows.clone());
     let mut report = Report {
         as_of_ms: Some(now),
-        unpaired: Some(UnpairedCounts::of(&paired.unpaired)),
         capture: receipts.map(|receipts| {
             let counts = |id, at| people.get(&id).is_some_and(|p| p.counts_at(at));
-            receipts.compare(now, counts, &evidence.rows, &paired.sessions)
+            receipts.compare(now, counts, &evidence.rows, &sessions)
         }),
         ..Report::new(Status::Ready, discord)
     };
@@ -324,7 +297,7 @@ async fn count(
     report.roles_fresh = evidence
         .ranks_at_ms
         .is_some_and(|at| (now - RANKS_FRESH_MS..=now + 60_000).contains(&at));
-    let days = shared_days(&paired.sessions, discord.afk_room);
+    let days = shared_days(&sessions, discord.afk_room);
     report.thresholds =
         compare_thresholds(&candidates, &days, report.roles_fresh.then_some(&members));
     Ok(report)

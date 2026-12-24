@@ -43,78 +43,31 @@ pub struct VoiceSession {
     pub end_ms: i64,
 }
 
-/// Why a boundary did not become part of a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Unpaired {
-    /// A start with no end after it: still in the room, or the end was never saved.
-    Open,
-    /// An end whose start the bot did not see, as after a restart or a reconnect.
-    UnknownStart,
-    /// An end that does not match the row before it, or a row that cannot be read.
-    Mismatched,
-}
-
-#[derive(Debug, Default)]
-pub struct PairedVoice {
-    pub sessions: Vec<VoiceSession>,
-    pub unpaired: Vec<(Snowflake, Unpaired)>,
-}
-
 /// Match each end with the start directly before it. A pair counts only when both rows
 /// name the same room and the end names that start.
 #[must_use]
-pub fn pair_sessions(mut rows: Vec<VoiceRow>) -> PairedVoice {
+pub fn pair_sessions(mut rows: Vec<VoiceRow>) -> Vec<VoiceSession> {
     // A move saves an end and a start at the same instant, in that order.
     rows.sort_unstable_by_key(|row| {
         let start = row.kind == VoiceRowKind::Start;
         (row.member, row.at_ms, start, row.id)
     });
-    let mut paired = PairedVoice::default();
-    let mut open: Option<VoiceRow> = None;
-    for row in rows {
-        if let Some(left) = open.take_if(|start| start.member != row.member) {
-            paired.unpaired.push((left.member, Unpaired::Open));
-        }
-        match row.kind {
-            VoiceRowKind::Start => {
-                if let Some(left) = open.replace(row) {
-                    paired.unpaired.push((left.member, Unpaired::Open));
-                }
-            }
-            VoiceRowKind::End(claimed) => {
-                let start = open.take();
-                let session = start.and_then(|start| {
-                    let room = start.room?;
-                    (row.room == Some(room)
-                        && claimed == Some(start.at_ms)
-                        && row.at_ms > start.at_ms)
-                        .then_some(VoiceSession {
-                            member: row.member,
-                            room,
-                            start_ms: start.at_ms,
-                            end_ms: row.at_ms,
-                        })
-                });
-                match session {
-                    Some(session) => paired.sessions.push(session),
-                    None => {
-                        if start.is_some() {
-                            paired.unpaired.push((row.member, Unpaired::Open));
-                        }
-                        let reason = match claimed {
-                            None => Unpaired::UnknownStart,
-                            Some(_) => Unpaired::Mismatched,
-                        };
-                        paired.unpaired.push((row.member, reason));
-                    }
-                }
-            }
-        }
-    }
-    if let Some(left) = open {
-        paired.unpaired.push((left.member, Unpaired::Open));
-    }
-    paired
+    let session = |pair: &[VoiceRow]| {
+        let (start, end) = (&pair[0], &pair[1]);
+        let room = start.room?;
+        (start.member == end.member
+            && start.kind == VoiceRowKind::Start
+            && end.kind == VoiceRowKind::End(Some(start.at_ms))
+            && end.room == Some(room)
+            && end.at_ms > start.at_ms)
+            .then_some(VoiceSession {
+                member: start.member,
+                room,
+                start_ms: start.at_ms,
+                end_ms: end.at_ms,
+            })
+    };
+    rows.windows(2).filter_map(session).collect()
 }
 
 /// Milliseconds of shared voice per Chicago date, for each member.
@@ -360,7 +313,7 @@ mod tests {
     #[test]
     fn only_an_end_that_names_the_start_before_it_makes_a_session() {
         use VoiceRowKind::{End, Start};
-        let paired = pair_sessions(vec![
+        let sessions = pair_sessions(vec![
             // A move: the end and the next start share an instant. Given out of order.
             row(3, 1, 8, 200, Start),
             row(2, 1, 7, 200, End(Some(100))),
@@ -384,31 +337,13 @@ mod tests {
             // Still in the room.
             row(17, 8, 7, 100, Start),
         ]);
-        let sessions: Vec<_> = paired
-            .sessions
+        let sessions: Vec<_> = sessions
             .iter()
             .map(|s| (s.member, s.room, s.start_ms, s.end_ms))
             .collect();
         assert_eq!(
             sessions,
             [(1, 7, 100, 200), (1, 8, 200, 300), (3, 7, 200, 300)]
-        );
-        use Unpaired::{Mismatched, Open, UnknownStart};
-        assert_eq!(
-            paired.unpaired,
-            [
-                (2, Open),
-                (2, UnknownStart),
-                (3, Open),
-                (4, Open),
-                (4, Mismatched),
-                (5, Open),
-                (5, Mismatched),
-                (6, Mismatched),
-                (6, Open),
-                (7, Mismatched),
-                (8, Open),
-            ]
         );
     }
 

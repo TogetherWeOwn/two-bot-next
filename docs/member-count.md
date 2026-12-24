@@ -40,8 +40,7 @@ start usually says `afk_unverified`, because the guild has not arrived yet.
 | `status` | `ready`, `waiting` (no finished pass, or the last one failed), `withheld` (voice analytics off or a guild purge queued), `afk_unverified` |
 | `thresholds` | People who reached each threshold. `by_role` compares them with the Member role: `reached_not_member` would be added, `member_not_reached` are Members today who keep the role |
 | `roles_fresh` | `false` when the last role read is over 30 minutes old. Then there is no `by_role` |
-| `unpaired` | Saved boundaries that made no session, by reason |
-| `capture` | Human voice boundaries of the last day, or since the start: `received` from Discord, `saved` in `events`, and `paired` into a session. The last minute is left out |
+| `capture` | Human voice boundaries of the last day, or since the start: `received` from Discord, `saved` in `events`, and `paired` into a session. The last minute is left out. `since_ms` is where it starts; it moves up if there were more than 50,000 boundaries in a day. Boundaries from before it are not compared |
 | `clean_days` | Always `null`. Nothing proves yet that a day without voice was fully watched |
 | `afk` | `excluded`, `none` or `unverified` |
 | `readiness` | Whether the Member role can be given: it exists and is not managed, the bot's highest role is above it, and the bot has Manage Roles or Administrator |
@@ -54,6 +53,10 @@ start usually says `afk_unverified`, because the guild has not arrived yet.
   Treat this as a capture fault.
 
 A session that is still open is saved but not yet paired.
+
+The verdict is shown even when the numbers are hidden, so that a fault is visible on a
+quiet day. Someone who knows that one person was in voice then learns whether that
+person's joins and leaves were saved, and nothing else.
 
 `null` in place of a number means that it would describe 1 to 4 people, or that it could
 be subtracted from another number to do so. Two reports from different times can still be compared, so

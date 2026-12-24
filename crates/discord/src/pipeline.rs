@@ -960,11 +960,6 @@ impl<
         self.voice_chains.inner.lock().expect("chains lock").clear();
     }
 
-    fn forget_saved_voice_rooms(&self) {
-        let mut rooms = self.saved_voice_rooms.lock().expect("saved voice rooms");
-        rooms.clear();
-    }
-
     /// Caller holds the lifecycle write guard, so no voice/member frame can
     /// still use a retired chain or put a pre-gap start back afterwards.
     fn drop_sessions_for_guild(&self, guild_id: Snowflake) {
@@ -1078,7 +1073,10 @@ impl<
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 // A resumed session delivered everything since the checkpoint; a new one did not.
                 if matches!(event, Event::Ready(_)) {
-                    self.forget_saved_voice_rooms();
+                    self.saved_voice_rooms
+                        .lock()
+                        .expect("saved voice rooms")
+                        .clear();
                 }
                 self.drop_sessions_on_reconnect();
                 self.reset_voice_occupancy(None, None);
@@ -1086,7 +1084,11 @@ impl<
             }
             Event::GuildCreate(gc) => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
-                self.forget_saved_voice_rooms();
+                // The snapshot says who is in a room of this guild now.
+                self.saved_voice_rooms
+                    .lock()
+                    .expect("saved voice rooms")
+                    .retain(|(guild, _), _| *guild != gc.id().get());
                 match gc.as_ref() {
                     twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
                         let gid = guild.id.get();
