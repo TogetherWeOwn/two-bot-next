@@ -2122,10 +2122,11 @@ impl ActionExecutor {
     /// One call of a search for a lost message. Discord may never answer it, and no
     /// member waits for it, so it keeps no other call waiting. It goes out only if the
     /// send lane is free and no limit is in force, but it does not take the lane. So
-    /// nothing is left to clear up wherever the bot stops. A 429 still holds every call
-    /// back. Use it only for a call that can be sent twice without harm. With `in_turn`
-    /// it waits for a lookup that has the lane, for a caller that gives up after one
-    /// refusal.
+    /// nothing is left to clear up wherever the bot stops. From the headers of a 429 on,
+    /// this process sends nothing that is not admitted yet. Other processes still send
+    /// until the database has the limit, and so do all if this one stops before that. Use
+    /// it only for a call that can be sent twice without harm. With `in_turn` it waits for
+    /// a lookup that has the lane, for a caller that gives up after one refusal.
     async fn send_for_search(
         &self,
         request: &Request,
