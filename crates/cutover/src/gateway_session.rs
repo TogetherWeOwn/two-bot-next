@@ -1123,9 +1123,20 @@ impl GatewaySessionStore {
 
     /// The room of each member whose last saved voice row is a start, as `(member, room)`.
     /// After a restart the cache is empty, and the frames Discord held back name only the
-    /// new room. Without the old one, a leave during the restart would save nothing.
-    pub async fn open_voice_rooms(&self) -> Result<Vec<(u64, u64)>, sqlx::Error> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+    /// new room.
+    ///
+    /// A start can do without this, so it gives up after `within`. The gateway has one
+    /// connection. A read that was given up could hold it past the first checkpoint, so
+    /// that connection is dropped and the pool opens another.
+    pub async fn open_voice_rooms(
+        &self,
+        within: std::time::Duration,
+    ) -> Result<Vec<(u64, u64)>, sqlx::Error> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut connection = tokio::time::timeout_at(deadline, self.pool.acquire())
+            .await
+            .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        let read = sqlx::query_as::<_, (String, String)>(
             "SELECT member_id, substr(source, 9) FROM (
                SELECT DISTINCT ON (member_id) member_id, source, event_type FROM events
                WHERE guild_id = $1 AND member_id IS NOT NULL
@@ -1135,8 +1146,12 @@ impl GatewaySessionStore {
              WHERE event_type = 'voice_session_start' AND source LIKE 'channel:%'",
         )
         .bind(&self.guild_id)
-        .fetch_all(&self.pool)
-        .await?;
+        .fetch_all(&mut *connection);
+        let Ok(rows) = tokio::time::timeout_at(deadline, read).await else {
+            drop(connection.detach());
+            return Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
+        };
+        let rows = rows?;
         Ok(rows
             .into_iter()
             .filter_map(|(member, room)| Some((member.parse().ok()?, room.parse().ok()?)))

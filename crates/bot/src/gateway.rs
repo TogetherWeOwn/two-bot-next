@@ -268,6 +268,8 @@ const ONBOARDING_WORKER_LIMIT: usize = 2;
 const ACK_LIMIT: usize = 32;
 
 const CHECKPOINT_IO_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+/// The most that the optional voice room lookup can add to a start.
+const VOICE_ROOMS_READ_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct LiveInteraction {
     interaction: Box<twilight_model::application::interaction::Interaction>,
@@ -3289,15 +3291,10 @@ pub async fn build_persistent_pipeline(
     leveling: Option<LevelingRuntime>,
     cache: Arc<two_bot_discord::SharedCache>,
 ) -> Result<GatewayPipeline<HttpInvites>, sqlx::Error> {
-    tokio::time::timeout(CHECKPOINT_IO_MAX, async {
+    let pipeline = tokio::time::timeout(CHECKPOINT_IO_MAX, async {
         let buffer = GatewayFunnelBuffer::from_milestones(store.milestones().await?);
         buffer.seed_snapshots(guild_id, store.invite_snapshots().await?);
-        // Without these the bot still starts, and only a leave during the restart is lost.
-        let rooms = store.open_voice_rooms().await.unwrap_or_else(|_| {
-            warn!("saved voice rooms unavailable; leaves during this restart are not recorded");
-            Vec::new()
-        });
-        let pipeline = OrderedLevelingPipeline::with_shared_cache(
+        Ok::<_, sqlx::Error>(OrderedLevelingPipeline::with_shared_cache(
             buffer.clone(),
             leveling,
             HttpInvites {
@@ -3306,12 +3303,20 @@ pub async fn build_persistent_pipeline(
             },
             buffer,
             cache,
-        );
-        pipeline.restore_voice_rooms(guild_id, rooms);
-        Ok(pipeline)
+        ))
     })
     .await
-    .map_err(|_| sqlx::Error::InvalidArgument("gateway baseline deadline exceeded".into()))?
+    .map_err(|_| sqlx::Error::InvalidArgument("gateway baseline deadline exceeded".into()))??;
+    // Outside the deadline above, because a start can do without these rooms. The voice
+    // frames that Discord replays then meet an empty cache: a leave saves nothing, a move
+    // saves no end, and a mute saves a false start.
+    match store.open_voice_rooms(VOICE_ROOMS_READ_MAX).await {
+        Ok(rooms) => pipeline.restore_voice_rooms(guild_id, rooms),
+        Err(_) => warn!(
+            "saved voice rooms unavailable; voice changes during this restart may be missing or wrong"
+        ),
+    }
+    Ok(pipeline)
 }
 
 /// Build the V1 voice sink, or `None` when voice stays off.

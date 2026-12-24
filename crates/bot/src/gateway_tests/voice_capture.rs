@@ -24,7 +24,7 @@ impl VoiceEventSink for NeedsSnapshot {
     }
 }
 
-fn voice(seq: u64, member: u64, bot: bool, channel: Option<u64>, mute: bool) -> Value {
+pub(super) fn voice(seq: u64, member: u64, bot: bool, channel: Option<u64>, mute: bool) -> Value {
     json!({"op":0,"s":seq,"t":"VOICE_STATE_UPDATE","d":{
         "guild_id":HOME,"user_id":member.to_string(),"channel_id":channel.map(|c| c.to_string()),
         "session_id":format!("voice-{member}"),"deaf":false,"mute":false,"self_deaf":false,
@@ -112,7 +112,10 @@ async fn boot(db: &TestDb, url: &str) -> JoinHandle<Result<(), sqlx::Error>> {
     ));
     pipeline.restore_voice_rooms(
         HOME.parse().unwrap(),
-        db.store.open_voice_rooms().await.unwrap(),
+        db.store
+            .open_voice_rooms(Duration::from_secs(5))
+            .await
+            .unwrap(),
     );
     tokio::spawn(run_shard(
         shard,
