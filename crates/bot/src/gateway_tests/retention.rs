@@ -807,6 +807,8 @@ mod returns {
         raw_captures_that_are_not_read_make_the_count_a_lower_bound
         an_unqueued_removal_that_discord_denies_is_not_counted
         an_unqueued_removal_is_not_counted_until_discord_confirms_it
+        a_return_that_only_the_api_saw_starts_the_count_again
+        a_return_that_only_the_api_saw_clears_no_other_suspicion
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
@@ -2462,5 +2464,78 @@ mod returns {
         assert_eq!((rows(pool, guild).await, rows(pool, FORMER).await), (3, 3));
         stop(gateway, peer, db).await;
         rest.shutdown().await;
+    }
+
+    /// Every one of the `missed` servers is absent on one look. Then the connection drops, and
+    /// a retention run gets the servers in `listed` from Discord's API. The next READY lacks
+    /// them all again. Returns the two looks after it.
+    async fn looks_after_a_list(
+        missed: &[&str],
+        listed: &[&str],
+        look_while_down: bool,
+    ) -> Option<[Option<u64>; 2]> {
+        let db = database().await?;
+        let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
+        for left in missed.iter().chain(&[GONE]) {
+            seed(pool, left).await;
+        }
+        handle_guild_delete(pool, GONE, None).await.unwrap();
+        let removal = queue(pool).await;
+        let list: Value = listed.iter().map(|id| json!({"id": id})).collect();
+        let rest = discord(move |_| (200, list.clone())).await;
+        let (process, mut peer) = (Process::asking(&rest), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        assert_eq!(peer.authentication().await["op"], 2);
+        peer.send(ready_in(&peer, "session", &[BYSTANDER])).await;
+        wait_sequence(&gateway.store, 1).await;
+        assert_eq!(process.count_missed(pool).await, None, "the first look");
+
+        peer.send(json!({"op":7,"d":null})).await;
+        assert_eq!(peer.authentication().await["op"], 6);
+        assert!(!process.0.can_tell(), "the connection is down");
+        process.retention(pool).await;
+        let ids = missed.iter().map(|&id| id.to_owned()).collect::<Vec<_>>();
+        let inside = process.0.whereabouts(&ids).inside;
+        assert_eq!(inside, listed.iter().map(|&id| id.to_owned()).collect());
+        if look_while_down {
+            assert_eq!(process.count_missed(pool).await, None, "nobody can tell");
+        }
+        assert_eq!(queue(pool).await, removal, "the purge waits");
+
+        peer.send(json!({"op":9,"d":false})).await;
+        assert_eq!(peer.authentication().await["op"], 2);
+        peer.send(ready_in(&peer, "later", &[BYSTANDER])).await;
+        until("READY", async || process.0.can_tell()).await;
+        let looks = [
+            process.count_missed(pool).await,
+            process.count_missed(pool).await,
+        ];
+        process.retention(pool).await;
+        assert_eq!((rows(pool, GONE).await, queue(pool).await.len()), (0, 0));
+        for left in missed {
+            assert_eq!(rows(pool, left).await, 3, "nothing deletes it");
+        }
+        stop(gateway, peer, db).await;
+        rest.shutdown().await;
+        Some(looks)
+    }
+
+    async fn a_return_that_only_the_api_saw_starts_the_count_again(guild: &str) {
+        for look_while_down in [true, false] {
+            let Some(looks) = looks_after_a_list(&[guild], &[guild], look_while_down).await else {
+                return;
+            };
+            assert_eq!(looks, [None, Some(1)], "look while down {look_while_down}");
+        }
+    }
+
+    async fn a_return_that_only_the_api_saw_clears_no_other_suspicion(guild: &str) {
+        let Some(looks) = looks_after_a_list(&[guild], &[], false).await else {
+            return;
+        };
+        assert_eq!(looks, [Some(1); 2], "the list lacks it too");
+        let looks = looks_after_a_list(&[guild, FORMER], &[guild], false).await;
+        assert_eq!(looks, Some([Some(1), Some(2)]), "only one was back");
     }
 }

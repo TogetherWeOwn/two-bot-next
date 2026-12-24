@@ -885,6 +885,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_server_that_discord_lists_between_two_looks_starts_again() {
+        let (membership, api) = asking();
+        for connected in [true, false] {
+            membership.observe(&ready(&[]));
+            assert_eq!(missed(&membership, &[]), Some(0));
+            assert_eq!(missed(&membership, &[HERE, OTHER]), None);
+            if !connected {
+                membership.disconnected();
+            }
+            api.lists(&[HERE]);
+            membership.confirm_removals(true).await;
+            membership.observe(&ready(&[]));
+            assert_eq!(missed(&membership, &[HERE, OTHER]), Some(1), "the other");
+            assert_eq!(missed(&membership, &[HERE, OTHER]), Some(2));
+
+            for unlisted in [None, Some(HashSet::new())] {
+                *api.0.servers.lock().unwrap() = unlisted;
+                membership.confirm_removals(true).await;
+                assert_eq!(missed(&membership, &[HERE, OTHER]), Some(2), "no return");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_return_that_is_not_written_yet_is_no_missed_removal() {
         let (membership, _) = asking();
         let back = available(HERE);
