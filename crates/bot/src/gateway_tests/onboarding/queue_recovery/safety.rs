@@ -252,6 +252,37 @@ fn raid(bench: &Bench, first: u64) -> (Vec<u64>, Vec<Value>) {
         .unzip()
 }
 
+/// Accounts on record come back in the same burst as accounts that the bot must not
+/// record. The alert has the number of all of them, names nobody and says why.
+#[tokio::test]
+async fn onboarding_queue_mixed_raid_in_the_pause_names_nobody() {
+    in_every_pause(&[Pause::Erasure], async |_, bench, first| {
+        let now = now_millis_for_test();
+        let known = [MEMBER, STAYS];
+        let accounts: Vec<_> = known.into_iter().chain(NEWCOMER..NEWCOMER + 3).collect();
+        let missed: Vec<_> = std::iter::zip(0.., &accounts)
+            .map(|(n, &account)| {
+                bench.world().here.insert(account, now + n as i64);
+                join(first + n, account, now + n as i64)
+            })
+            .collect();
+        let protection = protects_after(bench, &missed).await;
+        let [alert] = protection.alerts.as_slice() else {
+            panic!("{protection:?}");
+        };
+        assert!(alert.contains("5 accounts joined"), "{alert}");
+        assert!(alert.contains("Some accounts were not recorded"), "{alert}");
+        for account in &accounts {
+            assert!(!alert.contains(&account.to_string()), "{alert}");
+        }
+        nothing_about(bench, accounts[2..].iter().map(u64::to_string)).await;
+        for member in known {
+            assert!(mentions(bench, member).await > 0, "{member} is on record");
+        }
+    })
+    .await;
+}
+
 /// Two joins are no raid, and nobody is counted twice.
 #[tokio::test]
 async fn onboarding_queue_few_joins_in_the_pause_alert_nobody() {

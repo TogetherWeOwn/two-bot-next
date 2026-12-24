@@ -118,7 +118,7 @@ impl RaidAlert {
                 content: [
                     head,
                     String::new(),
-                    "Accounts joined while the bot was stopped, and it has not recorded them. So this alert names nobody.".into(),
+                    "Some accounts were not recorded, so this alert names nobody.".into(),
                     String::new(),
                     "This is an alert only - the bot has kicked, banned and messaged nobody.".into(),
                     "Next: 1. Sort the member list by join date to see who joined.".into(),
@@ -561,6 +561,7 @@ mod tests {
         assert_eq!((alert.count, alert.member_ids.len()), (5, 0));
         let text = alert.staff_message().content;
         assert!(text.contains("5 accounts joined in 4s"), "{text}");
+        assert!(text.contains("Some accounts were not recorded"), "{text}");
         assert!(!text.contains("known") && !text.contains("1970"), "{text}");
 
         for i in 0..4 {

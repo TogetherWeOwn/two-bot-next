@@ -440,8 +440,9 @@ The bot checks the events that it passes over in the same way as any other, but 
 in memory. It stores, logs and shows nothing about somebody who is not on record.
 
 - Joins count for the raid alert. If one of them is not on record, the alert has only
-  the number of accounts. It then lists no IDs, also not of members on record. Sort
-  the member list by join date to see who joined.
+  the number of accounts and says `Some accounts were not recorded`. It then lists no
+  IDs, also not of members on record. Sort the member list by join date to see who
+  joined.
 - Where automod is on, it deletes messages and times out members as usual. This
   includes a message that mentions or answers somebody who is not on record. It
   stores a violation only if the author is on record. For everybody else it counts
