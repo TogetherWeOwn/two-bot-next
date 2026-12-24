@@ -34,6 +34,7 @@ mod checkpoint_refresh_safety;
 mod checkpoint_touch;
 mod commands;
 mod custom_composition;
+mod dispatch_backlog;
 mod dispatch_cause;
 mod duplicate_refusal;
 mod force_identify;

@@ -181,6 +181,7 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `gateway_resumed` | RESUMED processed and checkpoint committed; `shard` |
 | `shard_closed` | Gateway close received; optional `code`, no close reason/session |
 | `gateway_reconnect_failed` | Twilight reconnect failed; retry/backoff remain Twilight-owned; `wait_ms` (completed non-growing 500 ms–1 s decorrelation wait before the next receive) |
+| `gateway_backlog_full` | The dispatch queue filled and reading paused until a slot freed; `capacity`, `waited_ms`. At most one line a minute, and `waited_ms` covers only the logged pause, so later pauses can be longer. `two_bot_gateway_dispatch_waits_total` counts every pause |
 | `gateway_failed` | Durable gateway task failed; no SQL/task error or URL |
 | `live_generation_retired` | Dormant live-hub intake retires a pending or active generation; `reason` is `disconnect`, `session_changed`, `guild_baseline_changed`, `baseline_timeout`, `member_request_refused` or `dispatch_refused` |
 | `live_delivery_failed` | Dormant live-hub worker drops a delta; `reason` is `queue_full` (DEBUG), `expired`, `retry_exhausted` or `rejected` |
