@@ -327,16 +327,25 @@ impl LiveCache {
 
 type LiveInteractions = Arc<std::sync::Mutex<LiveCache>>;
 
-async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, expected: u64) {
+async fn connection_lost(loss: &ConnectionLoss, since: u64) {
     loop {
-        let notified = wake.notified();
+        let notified = loss.wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if generation.load(Ordering::Acquire) != expected {
+        if loss.generation.load(Ordering::Acquire) > since {
             return;
         }
         notified.await;
     }
+}
+
+/// The transport generation that the last lost connection started. Work from an
+/// older generation ends with that connection. A planned new session also starts
+/// a generation, but loses nothing and is not recorded here.
+#[derive(Default)]
+struct ConnectionLoss {
+    generation: AtomicU64,
+    wake: tokio::sync::Notify,
 }
 
 #[derive(serde::Deserialize)]
@@ -655,15 +664,23 @@ async fn await_interaction_completion(
 async fn transport_disconnected(
     state: &RwLock<GatewayState>,
     generation: &AtomicU64,
-    wake: &tokio::sync::Notify,
+    loss: &ConnectionLoss,
 ) {
+    let started = transport_replaced(state, generation).await;
+    loss.generation.store(started, Ordering::Release);
+    loss.wake.notify_waiters();
+}
+
+/// Start a new transport generation: readiness, voice and presence from the old
+/// one no longer count. Accepted onboarding work goes on.
+async fn transport_replaced(state: &RwLock<GatewayState>, generation: &AtomicU64) -> u64 {
     two_bot_core::metrics::global().gateway_disconnect();
     let mut state = state.write().await;
-    generation.fetch_add(1, Ordering::AcqRel);
-    wake.notify_waiters();
+    let started = generation.fetch_add(1, Ordering::AcqRel) + 1;
     if *state != GatewayState::Draining {
         *state = GatewayState::Armed;
     }
+    started
 }
 
 type RsvpAcknowledgement = tokio::task::JoinHandle<
@@ -2014,7 +2031,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
     let generation = Arc::new(AtomicU64::new(0));
-    let generation_wake = Arc::new(tokio::sync::Notify::new());
+    let loss = Arc::new(ConnectionLoss::default());
     let checkpoint_failures = Arc::new(AtomicU64::new(0));
     let saved = crate::logging::time_startup(
         "checkpoint_runner_state",
@@ -2105,7 +2122,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let (opening_tx, opening_rx) = tokio::sync::watch::channel(false);
     let opening_started = std::time::Instant::now();
     let receive_generation = Arc::clone(&generation);
-    let receive_generation_wake = Arc::clone(&generation_wake);
+    let receive_loss = Arc::clone(&loss);
     let automod_enabled = automod.is_some();
     let command_runtime = runtime.clone();
     let receive_state = Arc::clone(&state);
@@ -2163,7 +2180,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
-            let generation_wake = Arc::clone(&receive_generation_wake);
+            let loss = Arc::clone(&receive_loss);
             let runtime = runtime.clone();
             let interactions = interactions.clone();
             let rsvp_sender = receive_rsvp.clone();
@@ -2219,7 +2236,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             // GuildCreate then rebuild the cache and server list.
                             bootstrap = None;
                             disconnect_live(live.as_deref()).await;
-                            transport_disconnected(&state, &generation, &generation_wake).await;
+                            transport_replaced(&state, &generation).await;
                             voice_disconnected(voice.as_ref());
                             // Twilight consumes the boot session from config on
                             // construction; the config clone starts a fresh IDENTIFY.
@@ -2242,7 +2259,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 restart.interrupted();
                                 liveness.confirmed.store(false, Ordering::Release);
                                 disconnect_live(live.as_deref()).await;
-                                transport_disconnected(&state, &generation, &generation_wake).await;
+                                transport_disconnected(&state, &generation, &loss).await;
                                 voice_disconnected(voice.as_ref());
                                 // Twilight already backed off the failed connect.
                                 // Decorrelate shards without stacking a growing wait.
@@ -2266,7 +2283,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             liveness.confirmed.store(false, Ordering::Release);
                             disconnect_live(live.as_deref()).await;
                             crate::logging::shard_closed(&message);
-                            transport_disconnected(&state, &generation, &generation_wake).await;
+                            transport_disconnected(&state, &generation, &loss).await;
                             voice_disconnected(voice.as_ref());
                             let rejected = matches!(message, Message::Close(Some(ref frame)) if matches!(frame.code, 4007 | 4009));
                             let clear = rejected || shard.session().is_none();
@@ -2309,7 +2326,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                     .into(),
                                 )
                             })?;
-                            transport_disconnected(&state, &generation, &generation_wake).await;
+                            transport_disconnected(&state, &generation, &loss).await;
                             voice_disconnected(voice.as_ref());
                             if invalidates_session(resumable) {
                                 bootstrap = None;
@@ -2672,7 +2689,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             Arc::clone(&live_interactions),
             OnboardingQueueSignals {
                 signal: Arc::clone(&queue_signal),
-                generation_wake: Arc::clone(&generation_wake),
+                loss: Arc::clone(&loss),
                 writer_drained: Arc::clone(&writer_drained),
                 opening_confirmed: opening_rx,
             },
@@ -3026,14 +3043,14 @@ async fn commit_shutdown_cursor(store: &GatewaySessionStore, liveness: &Checkpoi
 /// (cooperative shutdown drain).
 ///
 /// Coordination signals for the queue worker: wakeups for newly committed
-/// jobs, the writer-drained shutdown flag, the generation-bump wake signal
-/// (paired 1:1 with the generation counter, so invalidation waits resolve
-/// immediately instead of polling), and the gateway opening-frame gate
+/// jobs, the writer-drained shutdown flag, the last lost connection (its wake
+/// signal resolves invalidation waits immediately instead of polling), and the
+/// gateway opening-frame gate
 /// (claims wait for the first validated authenticated dispatch, so a fast
 /// member-read error cannot drop the socket before the opening write).
 struct OnboardingQueueSignals {
     signal: Arc<tokio::sync::Notify>,
-    generation_wake: Arc<tokio::sync::Notify>,
+    loss: Arc<ConnectionLoss>,
     writer_drained: Arc<std::sync::atomic::AtomicBool>,
     opening_confirmed: tokio::sync::watch::Receiver<bool>,
 }
@@ -3126,15 +3143,14 @@ async fn onboarding_queue(
                 };
                 if let Some(job) = job {
                     let runtime = Arc::clone(&runtime);
-                    let generation = Arc::clone(&generation);
-                    let generation_wake = Arc::clone(&signals.generation_wake);
+                    let loss = Arc::clone(&signals.loss);
                     feature_jobs.spawn(async move {
                         let interrupted =
                             tokio::time::timeout(std::time::Duration::from_secs(90), async {
                                 if let Some(live) = live {
                                     tokio::select! {
                                         biased;
-                                        _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
+                                        _ = connection_lost(&loss, live.generation) => return Ok(true),
                                         result = async {
                                             if live.ticket.await.unwrap_or(false) {
                                                 runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await
@@ -3700,8 +3716,8 @@ mod tests {
                 });
             let reconnect = async {
                 entering.await.unwrap();
-                let wake = tokio::sync::Notify::new();
-                transport_disconnected(&state, &generation, &wake).await;
+                let loss = ConnectionLoss::default();
+                transport_disconnected(&state, &generation, &loss).await;
                 *state.write().await = GatewayState::Connected;
                 fail.send(()).unwrap();
             };
@@ -3751,8 +3767,8 @@ mod tests {
     #[tokio::test]
     async fn transport_disconnect_cannot_clear_draining() {
         let state = RwLock::new(GatewayState::Draining);
-        let wake = tokio::sync::Notify::new();
-        transport_disconnected(&state, &AtomicU64::new(0), &wake).await;
+        let loss = ConnectionLoss::default();
+        transport_disconnected(&state, &AtomicU64::new(0), &loss).await;
         assert_eq!(*state.read().await, GatewayState::Draining);
     }
 
@@ -3760,14 +3776,14 @@ mod tests {
     async fn generation_wait_resolves_through_transport_disconnect() {
         let state = RwLock::new(GatewayState::Armed);
         let generation = AtomicU64::new(3);
-        let wake = tokio::sync::Notify::new();
-        let waiter = generation_changed(&generation, &wake, 3);
+        let loss = ConnectionLoss::default();
+        let waiter = connection_lost(&loss, 3);
         tokio::pin!(waiter);
         assert!(
             futures_util::poll!(&mut waiter).is_pending(),
             "waiter stays parked until the disconnect lands"
         );
-        transport_disconnected(&state, &generation, &wake).await;
+        transport_disconnected(&state, &generation, &loss).await;
         tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
             .await
             .expect("disconnect wakes the waiter promptly");
@@ -4057,8 +4073,8 @@ mod tests {
         let store = GatewaySessionStore::new(pool, "test-guild".to_owned(), 1);
         let sink = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
         let voice: Arc<dyn VoiceEventSink> = sink.clone();
-        let wake = tokio::sync::Notify::new();
-        transport_disconnected(&state, &generation, &wake).await;
+        let loss = ConnectionLoss::default();
+        transport_disconnected(&state, &generation, &loss).await;
         voice_disconnected(Some(&voice));
         let run = |observed: u64| {
             let checkpoint = GatewaySession {
@@ -4098,7 +4114,7 @@ mod tests {
         run(generation.load(Ordering::Acquire));
         assert_eq!(*sink.0.lock().unwrap(), ["disconnect", "resumed"]);
         let observed = generation.load(Ordering::Acquire);
-        transport_disconnected(&state, &generation, &wake).await;
+        transport_disconnected(&state, &generation, &loss).await;
         run(observed);
         assert_eq!(
             *sink.0.lock().unwrap(),
