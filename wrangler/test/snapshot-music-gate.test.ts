@@ -27,7 +27,6 @@ const lines = [];
 let built = 0;
 const write = console.warn.bind(console);
 console.warn = (...args) => { lines.push(args.map(String).join(" ")); write(...args); };
-// A request marked fixture-late-worker runs its Worker timers ${LATE_MS} ms late, so the object always answers first.
 let lateSignals = 0, lateTimers = 0;
 const { setTimeout: later } = globalThis, timeout = AbortSignal.timeout.bind(AbortSignal);
 AbortSignal.timeout = (ms) => timeout(lateSignals > 0 && lateSignals-- ? ms + ${LATE_MS} : ms);
@@ -77,7 +76,6 @@ const bundled = build({
     // Only the redirect lookup reads a database, and no request here reaches it.
     setup.onResolve({ filter: /^pg$/ }, () => ({ path: "pg", namespace: "empty" }));
     setup.onLoad({ filter: /.*/, namespace: "empty" }, () => ({ contents: "export class Client {} export class Pool {} export default {};" }));
-    // Shorten each deadline at its source, so every hop still derives its own time from it.
     setup.onLoad({ filter: /\/src\/(internal-actions|music-bridge)\.ts$/ }, async ({ path }) => {
       const source = await readFile(path, "utf8");
       const contents = source.replace(/((?:LIVE_SNAPSHOT|FORWARD)_TIMEOUT_MS) = (?:2_250|10_000);/, `$1 = ${DEADLINE_MS};`);
@@ -168,7 +166,12 @@ async function harness(t: TestContext, admitted = true) {
   const state = async () => await (await mf.dispatchFetch("http://worker/fixture")).json() as { lines: string[]; built: number };
   const built = async () => (await state()).built;
   const received = (route: Route) => seen.filter((one) => one.path === route.path).length;
-  const reached = async (route: Route, count: number) => { while (received(route) < count) await sleep(5); };
+  const reached = async (route: Route, count: number, sent: ReturnType<typeof send>) => {
+    let outcome = "";
+    void sent.then(({ status, text }) => { outcome = `was answered ${status} ${text}`; }, (error) => { outcome = `failed: ${error}`; });
+    while (received(route) < count && !outcome) await sleep(5);
+    assert.ok(received(route) >= count, `the receiver got ${received(route)} of ${count} calls to ${route.path} before the request ${outcome}`);
+  };
   const admit = async () => {
     assert.equal((await takeover(0)).status, 200);
     const { environment, runId, runAttempt, expiresAt, deploymentId, sha, epoch } = staging.stagingUse;
@@ -201,7 +204,7 @@ for (const route of ROUTES) {
 
       h.stalls.set(route.path, stall);
       const stalled = h.send(route);
-      await h.reached(route, 2);
+      await h.reached(route, 2, stalled);
       const queued = h.read();
       assertTimedOut(route, await stalled);
       const read = await queued;
@@ -241,7 +244,7 @@ for (const route of ROUTES) {
 
     h.stalls.set(route.path, "fetch");
     const stalled = h.send(route);
-    await h.reached(route, 1);
+    await h.reached(route, 1, stalled);
     const change = await h.takeover(7);
     assert.equal(change.status, 409, "a stale epoch is still refused");
     assert.ok(change.ms > DEADLINE_MS / 2, "the change waited for the call in flight");
