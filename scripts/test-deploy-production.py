@@ -194,6 +194,24 @@ class DeployGateScript(unittest.TestCase):
         self.assertFalse(set(production["vars"]) & set(production_deploy.CAPTURE_FLAGS))
         self.assertTrue(Path(config["main"]).is_absolute())
 
+    def test_poll_capture_is_off_by_default_and_stripped_from_a_production_render(self):
+        flag = "TWO_EVENT_STORE_POLLS"
+        committed = (ROOT / "wrangler/wrangler.toml").read_text()
+        self.assertNotIn(flag, committed)
+        header = "[env.production.vars]\n"
+        self.assertEqual(committed.count(header), 1)
+        source, out = self.root / "wrangler.toml", self.root / "deploy.json"
+        for value in ("0", "1"):
+            with self.subTest(value=value):
+                source.write_text(committed.replace(header, f'{header}{flag} = "{value}"\n'))
+                code, message = self.call("render", "--config", str(source), "--out", str(out),
+                                          "--sha", self.SHA, "--run-id", "900", "--attempt", "1",
+                                          "--deploy-id", self.DEPLOY_ID)
+                self.assertEqual(code, 0, message)
+                production = json.loads(out.read_text())["env"]["production"]["vars"]
+                self.assertNotIn(flag, production)
+                self.assertEqual(production["TWO_RETENTION_MODE"], "execute")
+
     def test_preview_stamps_only_the_staging_build_and_refuses_a_malformed_sha(self):
         out = self.root / "preview.json"
         code, message = self.call("preview", "--config", str(ROOT / "wrangler/wrangler.toml"), "--out", str(out),
