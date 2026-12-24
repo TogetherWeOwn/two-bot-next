@@ -465,3 +465,61 @@ async fn what_could_not_be_repeated_is_reported() {
     restored.close().await;
     previous.close().await;
 }
+
+/// An opt-out from before XP joined the purge keeps it, as `docs/privacy.md` promises.
+/// So the previous database still has it, and a repeat does not take it away.
+#[tokio::test]
+async fn a_repeated_opt_out_keeps_what_an_older_one_kept() {
+    const BEFORE_THE_BACKUP: &str = "123456789012345621";
+    const AFTER_THE_BACKUP: &str = "123456789012345622";
+    const TODAY: &str = "123456789012345623";
+    const BACK_IN_TODAY: &str = "123456789012345624";
+    async fn earns(database: &Database, member: &str) {
+        sqlx::query(
+            "INSERT INTO member_levels (guild_id, member_id, xp, message_xp, updated_at)
+             VALUES ($1, $2, 500, 500, clock_timestamp())",
+        )
+        .bind(GUILD)
+        .bind(member)
+        .execute(database.pool())
+        .await
+        .unwrap();
+    }
+    async fn older_opt_out(database: &Database, member: &str) {
+        database.does(member, OptsOut).await;
+        earns(database, member).await;
+    }
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    for member in [BEFORE_THE_BACKUP, AFTER_THE_BACKUP, TODAY, BACK_IN_TODAY] {
+        previous.does(member, Joins).await;
+        earns(&previous, member).await;
+    }
+    older_opt_out(&previous, BEFORE_THE_BACKUP).await;
+    let archive = Archive::of(&previous).await;
+    older_opt_out(&previous, AFTER_THE_BACKUP).await;
+    for step in [OptsOut, OptsIn] {
+        previous.does(BACK_IN_TODAY, step).await;
+    }
+    previous.does(TODAY, OptsOut).await;
+    restored.bring_back(&archive).await;
+
+    let opt_outs = |opt_outs| Repeated {
+        opt_outs,
+        ..Default::default()
+    };
+    for due in [3, 0] {
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert_eq!(repeated.unwrap(), opt_outs(due));
+        let earned: Vec<String> =
+            sqlx::query_scalar("SELECT member_id FROM member_levels ORDER BY 1")
+                .fetch_all(restored.pool())
+                .await
+                .unwrap();
+        assert_eq!(earned, [BEFORE_THE_BACKUP, AFTER_THE_BACKUP]);
+        for member in [BEFORE_THE_BACKUP, AFTER_THE_BACKUP, TODAY, BACK_IN_TODAY] {
+            assert!(restored.joined(GUILD, member).await.is_empty(), "{member}");
+        }
+    }
+    restored.close().await;
+    previous.close().await;
+}
