@@ -51,9 +51,12 @@ use crate::lane::{AttemptBudget, CallbackAdmission, VerdictKind};
 use crate::lookup_turns::{LookupTurns, Turn};
 use crate::ratelimit_guard::{process_guard, GuardError, RateLimitGuard};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
+
+type BoxedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 use hyper_util::client::legacy::connect::{capture_connection, HttpConnector};
 use hyper_util::client::legacy::Client as HyperClient;
@@ -1065,42 +1068,45 @@ impl HyperTransport {
             .await
     }
 
-    async fn send_get_with_admission(
-        &self,
-        request: &Request,
+    #[inline(never)]
+    fn send_get_with_admission<'a>(
+        &'a self,
+        request: &'a Request,
         deadline: Option<Instant>,
         callback_admission: CallbackAdmission,
-    ) -> Result<(RawResponse, bool), String> {
-        if request.method() != Method::Get {
-            return Err("send_get requires GET; use send_mutation for writes".to_owned());
-        }
-        if self.admission.is_some() {
-            let transport = self.clone();
-            let request = request.clone();
-            let deadline = deadline.unwrap_or_else(|| {
-                tokio::time::Instant::now() + Duration::from_millis(RESPONSE_BODY_TIMEOUT_MS)
-            });
-            let owner = tokio::spawn(async move {
-                let settled_by = deadline + Duration::from_millis(READ_SETTLEMENT_GRACE_MS);
-                match tokio::time::timeout_at(
-                    settled_by,
-                    transport.send_get_inner(&request, Some(deadline), callback_admission),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => {
-                        tracing::warn!("Discord read settlement timed out; lane held");
-                        Err("Discord read settlement timed out".to_owned())
+    ) -> BoxedFuture<'a, Result<(RawResponse, bool), String>> {
+        Box::pin(async move {
+            if request.method() != Method::Get {
+                return Err("send_get requires GET; use send_mutation for writes".to_owned());
+            }
+            if self.admission.is_some() {
+                let transport = self.clone();
+                let request = request.clone();
+                let deadline = deadline.unwrap_or_else(|| {
+                    tokio::time::Instant::now() + Duration::from_millis(RESPONSE_BODY_TIMEOUT_MS)
+                });
+                let owner = tokio::spawn(async move {
+                    let settled_by = deadline + Duration::from_millis(READ_SETTLEMENT_GRACE_MS);
+                    match tokio::time::timeout_at(
+                        settled_by,
+                        transport.send_get_inner(&request, Some(deadline), callback_admission),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => {
+                            tracing::warn!("Discord read settlement timed out; lane held");
+                            Err("Discord read settlement timed out".to_owned())
+                        }
                     }
-                }
-            });
-            return owner
+                });
+                return owner
+                    .await
+                    .map_err(|_| "Discord read owner unavailable".to_owned())?;
+            }
+            self.send_get_inner(request, deadline, callback_admission)
                 .await
-                .map_err(|_| "Discord read owner unavailable".to_owned())?;
-        }
-        self.send_get_inner(request, deadline, callback_admission)
-            .await
+        })
     }
 
     async fn send_get_inner(
@@ -1131,11 +1137,11 @@ impl HyperTransport {
     /// definitive rejection ([`is_definitive_rejection`]). Any 5xx, timeout,
     /// truncated body, or unexpected status keeps the lane occupied
     /// ([`LaneOutcome::Unknown`]) so an unknown delivery stays unknown.
-    pub async fn send_mutation<T>(
+    pub async fn send_mutation<T: Send>(
         &self,
         request: &Request,
         deadline: Option<tokio::time::Instant>,
-        classify: impl FnOnce(&RawResponse) -> LaneVerdict<T>,
+        classify: impl FnOnce(&RawResponse) -> LaneVerdict<T> + Send,
     ) -> Result<SettledExchange<T>, String> {
         self.send_mutation_with_admission(
             request,
@@ -1146,28 +1152,31 @@ impl HyperTransport {
         .await
     }
 
-    async fn send_mutation_with_admission<T>(
-        &self,
-        request: &Request,
+    #[inline(never)]
+    fn send_mutation_with_admission<'a, T: Send + 'a>(
+        &'a self,
+        request: &'a Request,
         deadline: Option<Instant>,
         callback_admission: CallbackAdmission,
-        classify: impl FnOnce(&RawResponse) -> LaneVerdict<T>,
-    ) -> Result<SettledExchange<T>, String> {
-        if request.method() == Method::Get {
-            return Err("send_mutation requires a non-GET method; use send_get".to_owned());
-        }
-        self.send_request_headers_with_admission(
-            request,
-            deadline,
-            false,
-            None,
-            callback_admission,
-            || {},
-        )
-        .await
-        .map_err(|error| error.to_string())?
-        .collect_and_settle(deadline, classify)
-        .await
+        classify: impl FnOnce(&RawResponse) -> LaneVerdict<T> + Send + 'a,
+    ) -> BoxedFuture<'a, Result<SettledExchange<T>, String>> {
+        Box::pin(async move {
+            if request.method() == Method::Get {
+                return Err("send_mutation requires a non-GET method; use send_get".to_owned());
+            }
+            self.send_request_headers_with_admission(
+                request,
+                deadline,
+                false,
+                None,
+                callback_admission,
+                || {},
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .collect_and_settle(deadline, classify)
+            .await
+        })
     }
 }
 
@@ -1823,18 +1832,21 @@ impl ActionExecutor {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    async fn send_admitted_within(
-        &self,
-        request: &Request,
+    #[inline(never)]
+    fn send_admitted_within<'a>(
+        &'a self,
+        request: &'a Request,
         timeout: Duration,
-    ) -> Result<(RawResponse, bool), DiscordError> {
-        self.count();
-        let deadline = Instant::now() + timeout;
-        self.inner
-            .transport
-            .send_get_with_admission(request, Some(deadline), CallbackAdmission::RecoverReady)
-            .await
-            .map_err(map_transport_error)
+    ) -> BoxedFuture<'a, Result<(RawResponse, bool), DiscordError>> {
+        Box::pin(async move {
+            self.count();
+            let deadline = Instant::now() + timeout;
+            self.inner
+                .transport
+                .send_get_with_admission(request, Some(deadline), CallbackAdmission::RecoverReady)
+                .await
+                .map_err(map_transport_error)
+        })
     }
 
     async fn send_admitted_get(
@@ -1845,24 +1857,27 @@ impl ActionExecutor {
             .await
     }
 
-    async fn send_admitted_mutation<T>(
-        &self,
-        request: &Request,
+    #[inline(never)]
+    fn send_admitted_mutation<'a, T: Send + 'a>(
+        &'a self,
+        request: &'a Request,
         timeout: Duration,
-        classify: impl FnOnce(&RawResponse) -> LaneVerdict<T>,
-    ) -> Result<SettledExchange<T>, DiscordError> {
-        self.count();
-        let deadline = Instant::now() + timeout;
-        self.inner
-            .transport
-            .send_mutation_with_admission(
-                request,
-                Some(deadline),
-                CallbackAdmission::RecoverReady,
-                classify,
-            )
-            .await
-            .map_err(map_transport_error)
+        classify: impl FnOnce(&RawResponse) -> LaneVerdict<T> + Send + 'a,
+    ) -> BoxedFuture<'a, Result<SettledExchange<T>, DiscordError>> {
+        Box::pin(async move {
+            self.count();
+            let deadline = Instant::now() + timeout;
+            self.inner
+                .transport
+                .send_mutation_with_admission(
+                    request,
+                    Some(deadline),
+                    CallbackAdmission::RecoverReady,
+                    classify,
+                )
+                .await
+                .map_err(map_transport_error)
+        })
     }
 
     async fn send_paced_get(&self, request: &Request) -> Result<(RawResponse, bool), DiscordError> {
@@ -1892,184 +1907,203 @@ impl ActionExecutor {
         self.inner.transport.turns.take(self.turn_wait()).await
     }
 
-    async fn send_get_attempt(
-        &self,
-        request: &Request,
+    #[inline(never)]
+    fn send_get_attempt<'a>(
+        &'a self,
+        request: &'a Request,
         lane: Option<bool>,
         deadline: Instant,
         callback_admission: CallbackAdmission,
-    ) -> Result<(RawResponse, bool), DiscordError> {
-        wait_for_headers(Some(deadline), true, self.admit(request, lane))
-            .await
-            .ok_or(GuardError::AdmissionTimeout)??;
-        self.count();
-        self.inner
-            .transport
-            .send_get_with_admission(request, Some(deadline), callback_admission)
-            .await
-            .map_err(map_transport_error)
+    ) -> BoxedFuture<'a, Result<(RawResponse, bool), DiscordError>> {
+        Box::pin(async move {
+            wait_for_headers(Some(deadline), true, self.admit(request, lane))
+                .await
+                .ok_or(GuardError::AdmissionTimeout)??;
+            self.count();
+            self.inner
+                .transport
+                .send_get_with_admission(request, Some(deadline), callback_admission)
+                .await
+                .map_err(map_transport_error)
+        })
     }
 
-    async fn send_mutation_attempt<T>(
-        &self,
-        request: &Request,
+    #[inline(never)]
+    fn send_mutation_attempt<'a, T: Send + 'a>(
+        &'a self,
+        request: &'a Request,
         lane: Option<bool>,
         deadline: Instant,
         callback_admission: CallbackAdmission,
-        classify: impl FnOnce(&RawResponse) -> LaneVerdict<T>,
-    ) -> Result<SettledExchange<T>, DiscordError> {
-        wait_for_headers(Some(deadline), false, self.admit(request, lane))
-            .await
-            .ok_or(GuardError::AdmissionTimeout)??;
-        if is_interaction_callback(request) && Instant::now() >= deadline {
-            return Err(DiscordError::Timeout);
-        }
-        self.count();
-        self.inner
-            .transport
-            .send_mutation_with_admission(request, Some(deadline), callback_admission, classify)
-            .await
-            .map_err(map_transport_error)
+        classify: impl FnOnce(&RawResponse) -> LaneVerdict<T> + Send + 'a,
+    ) -> BoxedFuture<'a, Result<SettledExchange<T>, DiscordError>> {
+        Box::pin(async move {
+            wait_for_headers(Some(deadline), false, self.admit(request, lane))
+                .await
+                .ok_or(GuardError::AdmissionTimeout)??;
+            if is_interaction_callback(request) && Instant::now() >= deadline {
+                return Err(DiscordError::Timeout);
+            }
+            self.count();
+            self.inner
+                .transport
+                .send_mutation_with_admission(request, Some(deadline), callback_admission, classify)
+                .await
+                .map_err(map_transport_error)
+        })
     }
 
-    pub(crate) async fn send_get_with_policy(
-        &self,
-        request: &Request,
+    #[inline(never)]
+    pub(crate) fn send_get_with_policy<'a>(
+        &'a self,
+        request: &'a Request,
         lane: Option<bool>,
         policy: LanePolicy,
-    ) -> Result<RawResponse, DiscordError> {
-        policy
-            .execute(
-                self.inner.boot_until,
-                self.inner.moderation_timeout,
-                |budget| async move {
-                    let turns = &self.inner.transport.turns;
-                    match budget {
-                        AttemptBudget::FullAttempt { start_by } => {
-                            let (wait, admission) = match start_by {
-                                Some(end) => (
-                                    end.saturating_duration_since(Instant::now())
-                                        .min(self.turn_wait()),
-                                    CallbackAdmission::StartBy(end),
-                                ),
-                                None => (self.turn_wait(), CallbackAdmission::RecoverReady),
-                            };
-                            turns
-                                .call(wait, || {
-                                    let deadline = Instant::now() + self.inner.moderation_timeout;
-                                    self.send_get_attempt(request, lane, deadline, admission)
-                                })
-                                .await
-                                .map(|(res, _)| res)
-                        }
-                        AttemptBudget::SharedDeadline {
-                            deadline,
-                            callback_admission,
-                        } => {
-                            if policy == LanePolicy::ServerLookup {
+    ) -> BoxedFuture<'a, Result<RawResponse, DiscordError>> {
+        Box::pin(async move {
+            policy
+                .execute(
+                    self.inner.boot_until,
+                    self.inner.moderation_timeout,
+                    |budget| async move {
+                        let turns = &self.inner.transport.turns;
+                        match budget {
+                            AttemptBudget::FullAttempt { start_by } => {
+                                let (wait, admission) = match start_by {
+                                    Some(end) => (
+                                        end.saturating_duration_since(Instant::now())
+                                            .min(self.turn_wait()),
+                                        CallbackAdmission::StartBy(end),
+                                    ),
+                                    None => (self.turn_wait(), CallbackAdmission::RecoverReady),
+                                };
                                 turns
-                                    .lookup(deadline, |left| {
-                                        let attempt_deadline = Instant::now()
-                                            + left.min(self.inner.moderation_timeout);
-                                        self.send_get_attempt(
-                                            request,
-                                            lane,
-                                            attempt_deadline,
-                                            callback_admission,
-                                        )
+                                    .call(wait, || {
+                                        let deadline =
+                                            Instant::now() + self.inner.moderation_timeout;
+                                        self.send_get_attempt(request, lane, deadline, admission)
                                     })
                                     .await
                                     .map(|(res, _)| res)
-                            } else {
-                                self.send_get_attempt(request, lane, deadline, callback_admission)
+                            }
+                            AttemptBudget::SharedDeadline {
+                                deadline,
+                                callback_admission,
+                            } => {
+                                if policy == LanePolicy::ServerLookup {
+                                    turns
+                                        .lookup(deadline, |left| {
+                                            let attempt_deadline = Instant::now()
+                                                + left.min(self.inner.moderation_timeout);
+                                            self.send_get_attempt(
+                                                request,
+                                                lane,
+                                                attempt_deadline,
+                                                callback_admission,
+                                            )
+                                        })
+                                        .await
+                                        .map(|(res, _)| res)
+                                } else {
+                                    self.send_get_attempt(
+                                        request,
+                                        lane,
+                                        deadline,
+                                        callback_admission,
+                                    )
                                     .await
                                     .map(|(res, _)| res)
+                                }
                             }
-                        }
-                        AttemptBudget::Boot {
-                            budget_deadline, ..
-                        } => turns
-                            .lookup(budget_deadline, |left| {
-                                let attempt_deadline =
-                                    Instant::now() + left.min(self.inner.moderation_timeout);
-                                self.send_get_attempt(
-                                    request,
-                                    lane,
-                                    attempt_deadline,
-                                    CallbackAdmission::RecoverReady,
-                                )
-                            })
-                            .await
-                            .map(|(res, _)| res),
-                    }
-                },
-            )
-            .await
-    }
-
-    pub(crate) async fn send_mutation_with_policy<T>(
-        &self,
-        request: &Request,
-        lane: Option<bool>,
-        policy: LanePolicy,
-        classify: impl Fn(&RawResponse) -> LaneVerdict<T>,
-    ) -> Result<SettledExchange<T>, DiscordError> {
-        let classify = &classify;
-        policy
-            .execute(
-                self.inner.boot_until,
-                self.inner.moderation_timeout,
-                |budget| async move {
-                    let turns = &self.inner.transport.turns;
-                    match budget {
-                        AttemptBudget::FullAttempt { start_by } => {
-                            let (wait, admission) = match start_by {
-                                Some(end) => (
-                                    end.saturating_duration_since(Instant::now())
-                                        .min(self.turn_wait()),
-                                    CallbackAdmission::StartBy(end),
-                                ),
-                                None => (self.turn_wait(), CallbackAdmission::RecoverReady),
-                            };
-                            turns
-                                .call(wait, || {
-                                    let deadline = Instant::now() + self.inner.moderation_timeout;
-                                    self.send_mutation_attempt(
-                                        request, lane, deadline, admission, classify,
+                            AttemptBudget::Boot {
+                                budget_deadline, ..
+                            } => turns
+                                .lookup(budget_deadline, |left| {
+                                    let attempt_deadline =
+                                        Instant::now() + left.min(self.inner.moderation_timeout);
+                                    self.send_get_attempt(
+                                        request,
+                                        lane,
+                                        attempt_deadline,
+                                        CallbackAdmission::RecoverReady,
                                     )
                                 })
                                 .await
+                                .map(|(res, _)| res),
                         }
-                        AttemptBudget::SharedDeadline {
-                            deadline,
-                            callback_admission,
-                        } => {
-                            self.send_mutation_attempt(
-                                request,
-                                lane,
+                    },
+                )
+                .await
+        })
+    }
+
+    #[inline(never)]
+    pub(crate) fn send_mutation_with_policy<'a, T: Send + 'a>(
+        &'a self,
+        request: &'a Request,
+        lane: Option<bool>,
+        policy: LanePolicy,
+        classify: impl Fn(&RawResponse) -> LaneVerdict<T> + Send + Sync + 'a,
+    ) -> BoxedFuture<'a, Result<SettledExchange<T>, DiscordError>> {
+        Box::pin(async move {
+            let classify = &classify;
+            policy
+                .execute(
+                    self.inner.boot_until,
+                    self.inner.moderation_timeout,
+                    |budget| async move {
+                        let turns = &self.inner.transport.turns;
+                        match budget {
+                            AttemptBudget::FullAttempt { start_by } => {
+                                let (wait, admission) = match start_by {
+                                    Some(end) => (
+                                        end.saturating_duration_since(Instant::now())
+                                            .min(self.turn_wait()),
+                                        CallbackAdmission::StartBy(end),
+                                    ),
+                                    None => (self.turn_wait(), CallbackAdmission::RecoverReady),
+                                };
+                                turns
+                                    .call(wait, || {
+                                        let deadline =
+                                            Instant::now() + self.inner.moderation_timeout;
+                                        self.send_mutation_attempt(
+                                            request, lane, deadline, admission, classify,
+                                        )
+                                    })
+                                    .await
+                            }
+                            AttemptBudget::SharedDeadline {
                                 deadline,
                                 callback_admission,
-                                classify,
-                            )
-                            .await
+                            } => {
+                                self.send_mutation_attempt(
+                                    request,
+                                    lane,
+                                    deadline,
+                                    callback_admission,
+                                    classify,
+                                )
+                                .await
+                            }
+                            AttemptBudget::Boot {
+                                attempt_timeout, ..
+                            } => {
+                                let deadline = Instant::now() + attempt_timeout;
+                                self.send_mutation_attempt(
+                                    request,
+                                    lane,
+                                    deadline,
+                                    CallbackAdmission::RecoverReady,
+                                    classify,
+                                )
+                                .await
+                            }
                         }
-                        AttemptBudget::Boot {
-                            attempt_timeout, ..
-                        } => {
-                            let deadline = Instant::now() + attempt_timeout;
-                            self.send_mutation_attempt(
-                                request,
-                                lane,
-                                deadline,
-                                CallbackAdmission::RecoverReady,
-                                classify,
-                            )
-                            .await
-                        }
-                    }
-                },
-            )
-            .await
+                    },
+                )
+                .await
+        })
     }
 
     pub(crate) async fn call_get_with_policy(
@@ -2085,26 +2119,26 @@ impl ActionExecutor {
         )
     }
 
-    pub(crate) async fn call_mutation_with_policy<T>(
+    pub(crate) async fn call_mutation_with_policy<T: Send>(
         &self,
         request: &Request,
         accepted: &[u16],
         lane: Option<bool>,
         policy: LanePolicy,
-        parse: impl Fn(&RawResponse) -> Result<T, DiscordError>,
+        parse: impl Fn(&RawResponse) -> Result<T, DiscordError> + Send + Sync,
     ) -> Result<T, DiscordError> {
         self.call_mutation_confirmed_with_policy(request, accepted, lane, policy, false, parse)
             .await
     }
 
-    async fn call_mutation_confirmed_with_policy<T>(
+    async fn call_mutation_confirmed_with_policy<T: Send>(
         &self,
         request: &Request,
         accepted: &[u16],
         lane: Option<bool>,
         policy: LanePolicy,
         confirm_completion: bool,
-        parse: impl Fn(&RawResponse) -> Result<T, DiscordError>,
+        parse: impl Fn(&RawResponse) -> Result<T, DiscordError> + Send + Sync,
     ) -> Result<T, DiscordError> {
         let settled = self
             .send_mutation_with_policy(request, lane, policy, |res| {
@@ -2144,15 +2178,18 @@ impl ActionExecutor {
     /// body must not erase headers already received or invent an unknown send:
     /// any body-read failure is `Ambiguous` with no status, so the caller
     /// compensates instead of trusting a partial exchange.
-    async fn send_status(&self, request: &Request) -> Result<u16, String> {
-        self.count();
-        let deadline = tokio::time::Instant::now() + self.inner.moderation_timeout;
-        let pending = self
-            .inner
-            .transport
-            .send_request_headers(request, Some(deadline))
-            .await?;
-        Ok(pending.settle_status().await)
+    #[inline(never)]
+    fn send_status<'a>(&'a self, request: &'a Request) -> BoxedFuture<'a, Result<u16, String>> {
+        Box::pin(async move {
+            self.count();
+            let deadline = tokio::time::Instant::now() + self.inner.moderation_timeout;
+            let pending = self
+                .inner
+                .transport
+                .send_request_headers(request, Some(deadline))
+                .await?;
+            Ok(pending.settle_status().await)
+        })
     }
 
     /// Build a twilight [`Request`] from a builder without sending (keeps
@@ -2547,9 +2584,8 @@ impl ActionExecutor {
             }
             attempts += 1;
             self.stamp_paced_lane(&mut lane, true);
-            let exchange = tokio::time::timeout(
-                self.inner.moderation_timeout,
-                self.send_admitted_mutation(&request, self.inner.moderation_timeout, |res| {
+            let exchange = self
+                .send_admitted_mutation(&request, self.inner.moderation_timeout, |res| {
                     let status = res.status;
                     let retry_wait_ms = (status == 429).then(|| res.retry_after_wait_ms());
                     match classify_kick_status(status) {
@@ -2562,14 +2598,14 @@ impl ActionExecutor {
                             LaneVerdict::Unknown((status, retry_wait_ms))
                         }
                     }
-                }),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(DiscordError::Unavailable(
-                    "DELETE timed out; mutation may have applied".into(),
-                ))
-            });
+                })
+                .await
+                .map_err(|error| match error {
+                    DiscordError::Timeout => DiscordError::Unavailable(
+                        "DELETE timed out; mutation may have applied".into(),
+                    ),
+                    other => other,
+                });
             drop(lane);
             let settled = match exchange {
                 Ok(r) => r,
@@ -3886,14 +3922,11 @@ impl ActionExecutor {
         let paced = components.is_some();
         if after_authorization {
             self.inner.transport.guard.check_now(false)?;
-            let settled = tokio::time::timeout(
-                self.inner.moderation_timeout,
-                self.send_admitted_mutation(&req, self.inner.moderation_timeout, |res| {
+            let settled = self
+                .send_admitted_mutation(&req, self.inner.moderation_timeout, |res| {
                     classify_accepted(res, &[200, 201], |res| mutation_receipt_id(&res.body))
-                }),
-            )
-            .await
-            .map_err(|_| DiscordError::Timeout)??;
+                })
+                .await?;
             let id = settled.value?;
             if confirm_completion && !settled.settlement_confirmed {
                 return Err(DiscordError::Unavailable(
@@ -4458,92 +4491,97 @@ impl ActionExecutor {
         .await
     }
 
-    async fn answer_interaction_inner(
-        &self,
+    #[inline(never)]
+    fn answer_interaction_inner<'a>(
+        &'a self,
         interaction_id: u64,
-        interaction_token: &str,
-        response: &twilight_model::http::interaction::InteractionResponse,
+        interaction_token: &'a str,
+        response: &'a twilight_model::http::interaction::InteractionResponse,
         policy: LanePolicy,
         discovery: Option<(DiscoveryCallbackKind, Instant)>,
-    ) -> Result<(), DiscordError> {
-        let interaction_id =
-            Id::<InteractionMarker>::new_checked(interaction_id).ok_or_else(|| {
-                DiscordError::Rejected(format!("bad interaction id: {interaction_id}"))
-            })?;
-        let response =
-            crate::flow::reply_response(crate::message_safety::interaction_response(response)?);
-        let req = Self::request_of(
-            self.inner
-                .factory
-                .interaction(Id::<ApplicationMarker>::new(1))
-                .create_response(interaction_id, interaction_token, &response),
-        )?;
-        let req = &req;
-        let settled = policy
-            .execute(
-                self.inner.boot_until,
-                self.inner.moderation_timeout,
-                |budget| async move {
-                    InteractionAck::callback_started(interaction_id.get());
-                    let (deadline, callback_admission, turn_wait) = match budget {
-                        AttemptBudget::FullAttempt { start_by } => {
-                            let deadline = Instant::now() + self.inner.moderation_timeout;
-                            let wait = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS)
-                                .min(deadline.saturating_duration_since(Instant::now()));
-                            let admission = match start_by {
-                                Some(end) => CallbackAdmission::StartBy(end),
-                                None => CallbackAdmission::RecoverReady,
-                            };
-                            (deadline, admission, wait)
-                        }
-                        AttemptBudget::SharedDeadline {
-                            deadline,
-                            callback_admission,
-                        } => {
-                            let wait = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS)
-                                .min(deadline.saturating_duration_since(Instant::now()));
-                            (deadline, callback_admission, wait)
-                        }
-                        AttemptBudget::Boot {
-                            attempt_timeout, ..
-                        } => {
-                            let deadline = Instant::now() + attempt_timeout;
-                            let wait = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS)
-                                .min(attempt_timeout);
-                            (deadline, CallbackAdmission::RecoverReady, wait)
-                        }
-                    };
-                    let turns = &self.inner.transport.turns;
-                    turns
-                        .call(turn_wait, || {
-                            self.send_mutation_attempt(
-                                req,
-                                None,
+    ) -> BoxedFuture<'a, Result<(), DiscordError>> {
+        Box::pin(async move {
+            let interaction_id =
+                Id::<InteractionMarker>::new_checked(interaction_id).ok_or_else(|| {
+                    DiscordError::Rejected(format!("bad interaction id: {interaction_id}"))
+                })?;
+            let response =
+                crate::flow::reply_response(crate::message_safety::interaction_response(response)?);
+            let req = Self::request_of(
+                self.inner
+                    .factory
+                    .interaction(Id::<ApplicationMarker>::new(1))
+                    .create_response(interaction_id, interaction_token, &response),
+            )?;
+            let req = &req;
+            let settled = policy
+                .execute(
+                    self.inner.boot_until,
+                    self.inner.moderation_timeout,
+                    |budget| async move {
+                        InteractionAck::callback_started(interaction_id.get());
+                        let (deadline, callback_admission, turn_wait) = match budget {
+                            AttemptBudget::FullAttempt { start_by } => {
+                                let deadline = Instant::now() + self.inner.moderation_timeout;
+                                let wait = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS)
+                                    .min(deadline.saturating_duration_since(Instant::now()));
+                                let admission = match start_by {
+                                    Some(end) => CallbackAdmission::StartBy(end),
+                                    None => CallbackAdmission::RecoverReady,
+                                };
+                                (deadline, admission, wait)
+                            }
+                            AttemptBudget::SharedDeadline {
                                 deadline,
                                 callback_admission,
-                                |res| match res.status {
-                                    200 => match mutation_receipt_id(&res.body) {
-                                        Ok(_) => LaneVerdict::Sent(Ok(Instant::now())),
-                                        Err(error) => LaneVerdict::Unknown(Err(error)),
+                            } => {
+                                let wait = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS)
+                                    .min(deadline.saturating_duration_since(Instant::now()));
+                                (deadline, callback_admission, wait)
+                            }
+                            AttemptBudget::Boot {
+                                attempt_timeout, ..
+                            } => {
+                                let deadline = Instant::now() + attempt_timeout;
+                                let wait = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS)
+                                    .min(attempt_timeout);
+                                (deadline, CallbackAdmission::RecoverReady, wait)
+                            }
+                        };
+                        let turns = &self.inner.transport.turns;
+                        turns
+                            .call(turn_wait, || {
+                                self.send_mutation_attempt(
+                                    req,
+                                    None,
+                                    deadline,
+                                    callback_admission,
+                                    |res| match res.status {
+                                        200 => match mutation_receipt_id(&res.body) {
+                                            Ok(_) => LaneVerdict::Sent(Ok(Instant::now())),
+                                            Err(error) => LaneVerdict::Unknown(Err(error)),
+                                        },
+                                        204 => LaneVerdict::Sent(Ok(Instant::now())),
+                                        status
+                                            if status == 429 || is_definitive_rejection(status) =>
+                                        {
+                                            LaneVerdict::Refused(Err(throw_for_status(res)))
+                                        }
+                                        _ => LaneVerdict::Unknown(Err(throw_for_status(res))),
                                     },
-                                    204 => LaneVerdict::Sent(Ok(Instant::now())),
-                                    status if status == 429 || is_definitive_rejection(status) => {
-                                        LaneVerdict::Refused(Err(throw_for_status(res)))
-                                    }
-                                    _ => LaneVerdict::Unknown(Err(throw_for_status(res))),
-                                },
-                            )
-                        })
-                        .await
-                },
-            )
-            .await?;
-        let accepted_at = settled.value?;
-        InteractionAck::confirmed(interaction_id.get());
-        if let Some((kind, received)) = discovery {
-            kind.record_accepted(&response, accepted_at.saturating_duration_since(received));
-        }
-        Ok(())
+                                )
+                            })
+                            .await
+                    },
+                )
+                .await?;
+            let accepted_at = settled.value?;
+            InteractionAck::confirmed(interaction_id.get());
+            if let Some((kind, received)) = discovery {
+                kind.record_accepted(&response, accepted_at.saturating_duration_since(received));
+            }
+            Ok(())
+        })
     }
 
     /// Execute a router reply operation in the unpaced interaction lane.

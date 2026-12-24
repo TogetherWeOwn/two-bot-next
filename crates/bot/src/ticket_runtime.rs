@@ -1150,7 +1150,7 @@ impl TicketRuntime {
             self.store
                 .queue_open_rollback(&ticket.id, now_millis_for_test())
                 .await?;
-            self.cleanup(&ticket.id, &channel, LanePolicy::TicketUndo)
+            self.cleanup(&ticket.id, &channel, LanePolicy::ticket_undo())
                 .await?;
             return Err(error);
         }

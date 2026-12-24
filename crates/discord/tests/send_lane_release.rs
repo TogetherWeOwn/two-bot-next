@@ -274,3 +274,540 @@ async fn a_write_cut_short_keeps_the_lane_until_its_lease_ends() {
     }
     db.close().await.unwrap();
 }
+
+const LOCK_TOKEN_ROW_SQL: &str = "SELECT 1 FROM public.discord_send_admission \
+    WHERE token_key = encode(\
+        sha256(convert_to('two-bot-next/discord-bot-token/v1', 'UTF8') \
+            || '\\x00'::bytea \
+            || convert_to($1, 'UTF8')), \
+        'hex'\
+    ) FOR UPDATE";
+
+struct SlowSettlementDiscord {
+    origin: String,
+    write_requests: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SlowSettlementDiscord {
+    async fn start(
+        lock_pool: sqlx::PgPool,
+        token: String,
+        expected_method: &'static str,
+        reply_delay: Duration,
+        lock_hold: Duration,
+        status: u16,
+        body: &'static str,
+    ) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let _ = two_bot_testsupport::rustls_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let write_requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&write_requests);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let lock_pool = lock_pool.clone();
+                let token = token.clone();
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..read]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines().skip(1) {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if buf.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let first_line = String::from_utf8_lossy(&buf)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    if path == NEXT_CALL {
+                        let next_body = r#"{"id":"901"}"#;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{next_body}",
+                            next_body.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        return;
+                    }
+                    if method == expected_method {
+                        let n = seen.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 && !lock_hold.is_zero() {
+                            let mut tx = lock_pool.begin().await.unwrap();
+                            let _: (i32,) = sqlx::query_as(LOCK_TOKEN_ROW_SQL)
+                                .bind(&token)
+                                .fetch_one(&mut *tx)
+                                .await
+                                .expect("admitted send-lane row must be present before reply");
+                            tokio::spawn(async move {
+                                tokio::time::sleep(lock_hold).await;
+                                let _ = tx.commit().await;
+                            });
+                        }
+                        if !reply_delay.is_zero() {
+                            tokio::time::sleep(reply_delay).await;
+                        }
+                        let reply = if status == 204 {
+                            "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                                .to_owned()
+                        } else {
+                            format!(
+                                "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        };
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        Self {
+            origin,
+            write_requests,
+            task,
+        }
+    }
+
+    fn writes(&self) -> usize {
+        self.write_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for SlowSettlementDiscord {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn confirmed_kick_audit_mirror_and_self_role_survive_slow_settlement_crossing_timeout() {
+    use two_bot_core::{audit_mirror::AuditMirror, KickOutcome};
+
+    let db = database().await;
+    let kick_lock_pool = db.independent_pool().await.unwrap();
+    let audit_lock_pool = db.independent_pool().await.unwrap();
+    let self_role_lock_pool = db.independent_pool().await.unwrap();
+    let kick_admission_pool = db.independent_pool().await.unwrap();
+    let audit_admission_pool = db.independent_pool().await.unwrap();
+    let self_role_admission_pool = db.independent_pool().await.unwrap();
+    let cases = [
+        (
+            "fast_reply_long_lock",
+            Duration::from_millis(500),
+            Duration::from_millis(5_200),
+            true,
+        ),
+        (
+            "late_reply_short_lock",
+            Duration::from_millis(4_500),
+            Duration::from_millis(5_400),
+            true,
+        ),
+        (
+            "fast_reply_stmt_timeout_lock",
+            Duration::from_millis(400),
+            Duration::from_millis(6_000),
+            false,
+        ),
+    ];
+
+    let kick_runs = cases.map(|(label, reply_delay, lock_hold, expects_free)| {
+        let pool = kick_admission_pool.clone();
+        let lock_pool = kick_lock_pool.clone();
+        async move {
+            let token = format!("made-up-slow-kick-{label}");
+            let discord = SlowSettlementDiscord::start(
+                lock_pool,
+                token.clone(),
+                "DELETE",
+                reply_delay,
+                lock_hold,
+                204,
+                "",
+            )
+            .await;
+            let lane = PgSendAdmission::new(pool.clone(), &token).unwrap();
+            let rest = ActionExecutor::with_admission(
+                token.clone(),
+                Some(discord.origin.clone()),
+                Arc::new(lane),
+            )
+            .unwrap();
+
+            let result = rest
+                .kick_paced_guarded(
+                    &GUILD.to_string(),
+                    "3333",
+                    "slow settlement regression",
+                    |_| async { Ok::<(), std::convert::Infallible>(()) },
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(result.outcome, KickOutcome::Kicked, "{label}: {result:?}");
+            assert_eq!(result.status, Some(204), "{label}");
+            assert_eq!(result.attempts, 1, "{label}");
+            assert_eq!(discord.writes(), 1, "{label}: must send exactly one DELETE");
+
+            let follow_up_lane = PgSendAdmission::new(pool, &token).unwrap();
+            let follow_up = ActionExecutor::with_admission(
+                token,
+                Some(discord.origin.clone()),
+                Arc::new(follow_up_lane),
+            )
+            .unwrap();
+            let next = next_call(&follow_up).await;
+            if expects_free {
+                assert!(
+                    next.is_ok(),
+                    "{label}: lane must be free after settlement: {next:?}"
+                );
+            } else {
+                assert!(
+                    refused(&next),
+                    "{label}: failed settlement must keep lane held: {next:?}"
+                );
+            }
+        }
+    });
+
+    let audit_runs = cases.map(|(label, reply_delay, lock_hold, expects_free)| {
+        let pool = audit_admission_pool.clone();
+        let lock_pool = audit_lock_pool.clone();
+        async move {
+            let token = format!("made-up-slow-audit-{label}");
+            let discord = SlowSettlementDiscord::start(
+                lock_pool,
+                token.clone(),
+                "POST",
+                reply_delay,
+                lock_hold,
+                200,
+                r#"{"id":"700"}"#,
+            )
+            .await;
+            let lane = PgSendAdmission::new(pool.clone(), &token).unwrap();
+            let rest = ActionExecutor::with_admission(
+                token.clone(),
+                Some(discord.origin.clone()),
+                Arc::new(lane),
+            )
+            .unwrap();
+
+            let posted = rest
+                .post_mirror_checked("600", "audit entry", "nonce-700", async {
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(posted, Ok("700".to_owned()), "{label}: {posted:?}");
+            assert_eq!(
+                discord.writes(),
+                1,
+                "{label}: must send exactly one audit POST"
+            );
+
+            let follow_up_lane = PgSendAdmission::new(pool, &token).unwrap();
+            let follow_up = ActionExecutor::with_admission(
+                token,
+                Some(discord.origin.clone()),
+                Arc::new(follow_up_lane),
+            )
+            .unwrap();
+            let next = next_call(&follow_up).await;
+            if expects_free {
+                assert!(
+                    next.is_ok(),
+                    "{label}: lane must be free after settlement: {next:?}"
+                );
+            } else {
+                assert!(
+                    refused(&next),
+                    "{label}: failed settlement must keep lane held: {next:?}"
+                );
+            }
+        }
+    });
+
+    let self_role_runs = cases.map(|(label, reply_delay, lock_hold, expects_free)| {
+        let pool = self_role_admission_pool.clone();
+        let lock_pool = self_role_lock_pool.clone();
+        async move {
+            let token = format!("made-up-slow-self-role-{label}");
+            let discord = SlowSettlementDiscord::start(
+                lock_pool,
+                token.clone(),
+                "PUT",
+                reply_delay,
+                lock_hold,
+                204,
+                "",
+            )
+            .await;
+            let lane = PgSendAdmission::new(pool.clone(), &token).unwrap();
+            let rest = ActionExecutor::with_admission(
+                token.clone(),
+                Some(discord.origin.clone()),
+                Arc::new(lane),
+            )
+            .unwrap();
+
+            let exchange = rest
+                .self_role_step(
+                    &GUILD.to_string(),
+                    "100000000000000002",
+                    "100000000000000003",
+                    true,
+                    || async { Ok(true) },
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(exchange.result, Ok(()), "{label}: {exchange:?}");
+            assert!(exchange.response_received, "{label}: {exchange:?}");
+            assert_eq!(exchange.response_status, Some(204), "{label}");
+            assert_eq!(
+                discord.writes(),
+                1,
+                "{label}: must send exactly one role PUT"
+            );
+
+            let follow_up_lane = PgSendAdmission::new(pool, &token).unwrap();
+            let follow_up = ActionExecutor::with_admission(
+                token,
+                Some(discord.origin.clone()),
+                Arc::new(follow_up_lane),
+            )
+            .unwrap();
+            let next = next_call(&follow_up).await;
+            if expects_free {
+                assert!(
+                    next.is_ok(),
+                    "{label}: lane must be free after settlement: {next:?}"
+                );
+            } else {
+                assert!(
+                    refused(&next),
+                    "{label}: failed settlement must keep lane held: {next:?}"
+                );
+            }
+        }
+    });
+
+    let [k0, k1, k2] = kick_runs;
+    let [a0, a1, a2] = audit_runs;
+    let [s0, s1, s2] = self_role_runs;
+    tokio::join!(k0, k1, k2, a0, a1, a2, s0, s1, s2);
+    kick_lock_pool.close().await;
+    audit_lock_pool.close().await;
+    self_role_lock_pool.close().await;
+    kick_admission_pool.close().await;
+    audit_admission_pool.close().await;
+    self_role_admission_pool.close().await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_kick_audit_mirror_and_self_role_still_timeout_and_hold_lane() {
+    use two_bot_core::audit_mirror::{AuditMirror, MirrorError};
+    use two_bot_discord::executor::self_roles::SelfRoleRestError;
+
+    let db = database().await;
+    let lock_pool = db.independent_pool().await.unwrap();
+
+    let kick_fut = async {
+        let token = "made-up-timeout-kick".to_owned();
+        let discord = SlowSettlementDiscord::start(
+            lock_pool.clone(),
+            token.clone(),
+            "DELETE",
+            Duration::from_secs(30),
+            Duration::ZERO,
+            204,
+            "",
+        )
+        .await;
+        let lane = PgSendAdmission::new(db.pool().clone(), &token).unwrap();
+        let rest = ActionExecutor::with_admission(
+            token.clone(),
+            Some(discord.origin.clone()),
+            Arc::new(lane),
+        )
+        .unwrap();
+
+        let result = rest
+            .kick_paced_guarded(
+                &GUILD.to_string(),
+                "3333",
+                "wire timeout",
+                |attempt| async move {
+                    if attempt.mutation_uncertain {
+                        Err("stop_after_uncertain")
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+
+        assert_eq!(result, Err("stop_after_uncertain"));
+        assert_eq!(discord.writes(), 1, "wire timeout must not replay DELETE");
+
+        let next_lane = PgSendAdmission::new(db.pool().clone(), &token).unwrap();
+        let next_rest = ActionExecutor::with_admission(
+            token,
+            Some(discord.origin.clone()),
+            Arc::new(next_lane),
+        )
+        .unwrap();
+        let next = next_call(&next_rest).await;
+        assert!(
+            refused(&next),
+            "uncertain kick timeout must keep lane occupied: {next:?}"
+        );
+    };
+
+    let audit_fut = async {
+        let token = "made-up-timeout-audit".to_owned();
+        let discord = SlowSettlementDiscord::start(
+            lock_pool.clone(),
+            token.clone(),
+            "POST",
+            Duration::from_secs(30),
+            Duration::ZERO,
+            200,
+            r#"{"id":"700"}"#,
+        )
+        .await;
+        let lane = PgSendAdmission::new(db.pool().clone(), &token).unwrap();
+        let rest = ActionExecutor::with_admission(
+            token.clone(),
+            Some(discord.origin.clone()),
+            Arc::new(lane),
+        )
+        .unwrap();
+
+        let posted = rest
+            .post_mirror_checked("600", "audit entry", "nonce-timeout", async {
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(posted, Err(MirrorError::Uncertain(_))),
+            "wire timeout must stay uncertain: {posted:?}"
+        );
+        assert_eq!(
+            discord.writes(),
+            1,
+            "wire timeout must not replay audit POST"
+        );
+
+        let next_lane = PgSendAdmission::new(db.pool().clone(), &token).unwrap();
+        let next_rest = ActionExecutor::with_admission(
+            token,
+            Some(discord.origin.clone()),
+            Arc::new(next_lane),
+        )
+        .unwrap();
+        let next = next_call(&next_rest).await;
+        assert!(
+            refused(&next),
+            "uncertain audit timeout must keep lane occupied: {next:?}"
+        );
+    };
+
+    let self_role_fut = async {
+        let token = "made-up-timeout-self-role".to_owned();
+        let discord = SlowSettlementDiscord::start(
+            lock_pool.clone(),
+            token.clone(),
+            "PUT",
+            Duration::from_secs(30),
+            Duration::ZERO,
+            204,
+            "",
+        )
+        .await;
+        let lane = PgSendAdmission::new(db.pool().clone(), &token).unwrap();
+        let rest = ActionExecutor::with_admission(
+            token.clone(),
+            Some(discord.origin.clone()),
+            Arc::new(lane),
+        )
+        .unwrap();
+
+        let exchange = rest
+            .self_role_step(
+                &GUILD.to_string(),
+                "100000000000000002",
+                "100000000000000003",
+                true,
+                || async { Ok(true) },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(exchange.result, Err(SelfRoleRestError::Ambiguous));
+        assert!(!exchange.response_received);
+        assert_eq!(exchange.response_status, None);
+        assert_eq!(discord.writes(), 1, "wire timeout must not replay role PUT");
+
+        let next_lane = PgSendAdmission::new(db.pool().clone(), &token).unwrap();
+        let next_rest = ActionExecutor::with_admission(
+            token,
+            Some(discord.origin.clone()),
+            Arc::new(next_lane),
+        )
+        .unwrap();
+        let next = next_call(&next_rest).await;
+        assert!(
+            refused(&next),
+            "uncertain self-role timeout must keep lane occupied: {next:?}"
+        );
+    };
+
+    tokio::join!(kick_fut, audit_fut, self_role_fut);
+    lock_pool.close().await;
+    db.close().await.unwrap();
+}

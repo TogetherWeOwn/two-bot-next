@@ -358,18 +358,17 @@ impl ChannelModerationRuntime {
         };
         // Discord's initial response deadline is three seconds. Leave a margin
         // rather than using the executor's five-second mutation abort here.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.executor.answer_interaction(
+        self.executor
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &defer,
-                crate::LanePolicy::InteractionCallback,
-            ),
-        )
-        .await
-        .map_err(|_| ChannelResponseError::Defer)?
-        .map_err(|_| ChannelResponseError::Defer)?;
+                crate::LanePolicy::InteractionCallbackBefore(
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+                ),
+            )
+            .await
+            .map_err(|_| ChannelResponseError::Defer)?;
         let result = self.execute(router, interaction).await;
         let text = match &result {
             Ok(Some(reply)) => reply.text.as_str(),

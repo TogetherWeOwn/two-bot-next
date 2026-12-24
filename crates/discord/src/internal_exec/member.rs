@@ -216,11 +216,11 @@ impl ActionExecutor {
     }
 
     #[inline(never)]
-    async fn member_mutation<T>(
+    async fn member_mutation<T: Send>(
         &self,
         request: Result<Request, twilight_http::Error>,
         timeout_ms: u64,
-        classify: impl FnOnce(&RawResponse) -> LaneVerdict<Result<T, MemberError>>,
+        classify: impl FnOnce(&RawResponse) -> LaneVerdict<Result<T, MemberError>> + Send,
     ) -> Result<T, MemberError> {
         let request = request.map_err(|_| {
             ActionError::new(

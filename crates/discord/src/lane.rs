@@ -102,9 +102,10 @@ pub enum LanePolicy {
     /// unused without sending, while an attempt admitted in time keeps its full
     /// wire timeout.
     TicketOpen,
-    /// Ticket open-rollback cleanup: wait up to [`TICKET_UNDO_LANE_WAIT`]
-    /// (100 ms poll) so a dead lane self-heals before cleanup gives up.
-    TicketUndo,
+    /// Ticket open-rollback cleanup: share one [`TICKET_UNDO_LANE_WAIT`]
+    /// deadline (100 ms poll) across cleanup steps so a dead lane self-heals
+    /// without stacking a fresh 65 s wait on each call.
+    TicketUndoUntil(Instant),
     /// Boot window: within [`BOOT_WINDOW_MS`] of executor construction wait up
     /// to [`BOOT_ADMISSION_BUDGET_MS`] (250 ms poll); afterwards fail fast.
     BootWindow,
@@ -139,6 +140,12 @@ pub(crate) enum AttemptBudget {
 }
 
 impl LanePolicy {
+    /// Shared open-rollback wait policy anchored at now plus [`TICKET_UNDO_LANE_WAIT`].
+    #[must_use]
+    pub fn ticket_undo() -> Self {
+        Self::TicketUndoUntil(Instant::now() + TICKET_UNDO_LANE_WAIT)
+    }
+
     pub(crate) async fn execute<T, F, Fut>(
         self,
         boot_until: Instant,
@@ -222,8 +229,10 @@ impl LanePolicy {
                 })
                 .await
             }
-            Self::TicketUndo => {
-                let deadline = Instant::now() + TICKET_UNDO_LANE_WAIT;
+            Self::TicketUndoUntil(deadline) => {
+                if Instant::now() >= deadline {
+                    return attempt(AttemptBudget::FullAttempt { start_by: None }).await;
+                }
                 retry_blocked_until(deadline, TICKET_LANE_POLL, |_| {
                     attempt(AttemptBudget::FullAttempt { start_by: None })
                 })
@@ -382,5 +391,39 @@ mod tests {
             assert_eq!(result.unwrap_err(), error);
             assert_eq!(attempts.get(), 1, "unknown or definitive error retried");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ticket_undo_until_shares_one_deadline_across_calls() {
+        let policy = LanePolicy::TicketUndoUntil(Instant::now() + Duration::from_millis(250));
+        let first_attempts = Cell::new(0);
+        let first: Result<(), DiscordError> = policy
+            .execute(Instant::now(), Duration::from_secs(5), |_| {
+                first_attempts.set(first_attempts.get() + 1);
+                std::future::ready(if first_attempts.get() < 3 {
+                    Err(DiscordError::Unavailable(
+                        AdmissionError::Blocked.to_string(),
+                    ))
+                } else {
+                    Ok(())
+                })
+            })
+            .await;
+        assert!(first.is_ok());
+
+        // Exhaust the shared deadline; a second cleanup step gets one fail-fast
+        // try with zero additional busy-lane wait retries.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let second_attempts = Cell::new(0);
+        let second: Result<(), DiscordError> = policy
+            .execute(Instant::now(), Duration::from_secs(5), |_| {
+                second_attempts.set(second_attempts.get() + 1);
+                std::future::ready(Err(DiscordError::Unavailable(
+                    AdmissionError::Blocked.to_string(),
+                )))
+            })
+            .await;
+        assert!(second.unwrap_err().is_admission_blocked());
+        assert_eq!(second_attempts.get(), 1);
     }
 }
