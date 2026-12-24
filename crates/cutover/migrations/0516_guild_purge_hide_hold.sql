@@ -2,7 +2,8 @@
 -- show whose they were. purged_guild_ids lists the guilds a purge emptied and names
 -- nobody in them. Both services withhold a listed guild's boards, ranks and profile
 -- voice line in this database for good. Other guilds keep theirs. A restore keeps
--- the list.
+-- the list. A purge before this migration left no trace, so the profile voice line
+-- and the Sparks board now also wait for staff confirmation, as both boards do.
 -- hides_guild_id is the guild the website's list and the staff confirmation were
 -- given for. They speak for no other guild the database comes to serve.
 SET LOCAL lock_timeout = '5s';
@@ -66,10 +67,14 @@ WHERE NOT m.is_bot
   AND NOT EXISTS (SELECT 1 FROM leaderboard_hides p
                   WHERE p.guild_id = m.guild_id AND p.member_id = m.member_id
                     AND to_jsonb(p) ->> 'source' IS DISTINCT FROM 'web')
-  -- After a guild purge nobody can say whose hides it deleted (migration 0516).
-  AND NOT EXISTS (SELECT 1 FROM web_contract_meta purged
-                  WHERE purged.singleton
-                    AND (to_jsonb(purged) -> 'purged_guild_ids') ? m.guild_id)
+  -- As both boards, only once staff confirmed every hide for this guild and no
+  -- purge here deleted them (migration 0516). A purge before 0516 left no trace,
+  -- so nothing short of that confirmation can show this guild's hides are whole.
+  AND EXISTS (SELECT 1 FROM web_contract_meta known
+              WHERE known.singleton
+                AND to_jsonb(known) ->> 'support_hides_confirmed_at' IS NOT NULL
+                AND to_jsonb(known) ->> 'hides_guild_id' = m.guild_id
+                AND NOT ((to_jsonb(known) -> 'purged_guild_ids') ? m.guild_id))
 $view$;
     visibility text := $view$
 SELECT cm.guild_id,

@@ -35,9 +35,12 @@ digest with its own live choices at `GET /leaderboards/discord-sync`, which the 
 reads before every board. It answers `{"list": "…"}` with the stored list's time on a
 match and `{"list": null}` otherwise. The route takes no input and names no member.
 A service withholds its boards unless every source is known. The site's list and the
-staff confirmation count only for the guild they were given for. Once a guild purge
-deleted a guild's hides, `leaderboard_visibility` stays unconfirmed and
-`member_voice_seeding` leaves out every member of that guild in that database for good.
+staff confirmation count only for the guild they were given for. `member_voice_seeding`,
+and with it `voice_seeding_leaderboard`, leaves out every member of a guild until staff
+confirm for it, because a guild purge before migration 0516 deleted that guild's hides
+and left no trace. Once a guild purge deleted a guild's hides since then,
+`leaderboard_visibility` stays unconfirmed and both voice views leave that guild out in
+that database for good.
 
 Game activity v1.3 serves fixed names and slugs in `web_v1.guild_game_activity`
 for the site guild. Each metric needs three eligible players. Session counts sum

@@ -515,10 +515,11 @@ pub async fn set_leaderboard_opt_out<'e>(
 }
 
 /// Replace every website hide with the website's full list as of `as_of_ms`.
-/// Returns false, and changes nothing, when a list at least as new already
-/// landed, the database belongs to another guild, or `as_of_ms` is over a
-/// minute ahead: storing that time would refuse every correct list until then.
-/// A staff confirmation given for another guild no longer counts.
+/// Returns true once this guild holds this list or a newer one, so a retry or a
+/// late delivery is not a failure. Returns false, and changes nothing, when the
+/// database belongs to another guild or `as_of_ms` is over a minute ahead:
+/// storing that time would refuse every correct list until then. A list or staff
+/// confirmation given for another guild no longer counts.
 pub async fn replace_web_hides(
     pool: &PgPool,
     guild: u64,
@@ -534,7 +535,8 @@ pub async fn replace_web_hides(
              support_hides_confirmed_at = CASE WHEN hides_guild_id = $1
                                                THEN support_hides_confirmed_at END
          WHERE singleton AND COALESCE(guild_id, $1) = $1
-           AND COALESCE(web_hides_synced_at < $2::text::timestamptz, true)
+           AND (web_hides_synced_at IS NULL OR web_hides_synced_at < $2::text::timestamptz
+                OR hides_guild_id <> $1)
            AND $2::text::timestamptz <= now() + interval '1 minute'",
     )
     .bind(&guild)
@@ -544,7 +546,16 @@ pub async fn replace_web_hides(
     .rows_affected()
         == 1;
     if !newer {
-        return Ok(false);
+        return sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM web_contract_meta
+                            WHERE singleton AND COALESCE(guild_id, $1) = $1
+                              AND hides_guild_id = $1
+                              AND web_hides_synced_at >= $2::text::timestamptz)",
+        )
+        .bind(&guild)
+        .bind(&as_of)
+        .fetch_one(&mut *tx)
+        .await;
     }
     // A hide saved after the list was read is not missing from it.
     sqlx::query(

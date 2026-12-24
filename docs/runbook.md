@@ -3236,9 +3236,11 @@ TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT +
   members have saved. The bot asks `/leaderboards/discord-sync` before every
   read, so a hide counts for every command sent after it is saved. Any change on the website
   withholds the boards until its 10-minute job delivers the new list. That job
-  pages `scheduled.failing` for `leaderboard:hides` when the bot refuses. Fix
-  that delivery, or the website if it is down.
-- Staff have not [confirmed support coverage](#confirm-support-coverage).
+  pages `scheduled.failing` for `leaderboard:hides` when the bot refuses. A retry
+  or late delivery of a list the bot already holds is not refused. Fix that
+  delivery, or the website if it is down.
+- Staff have not [confirmed support coverage](#confirm-support-coverage). Until
+  then the website's Sparks board and profile voice line are withheld as well.
 - A server purge deleted this server's hides here (the server is in
   `web_contract_meta.purged_guild_ids`). Nothing shows whose they were, so both services'
   boards, ranks and the website's profile voice line for that server stay closed in this
@@ -3295,6 +3297,25 @@ Never skip either check, apply 0511 another way, or move website traffic by hand
 Hides that members asked staff for before this release were never recorded. Until
 server staff say that every one is on record, both services withhold every
 leaderboard, rank and count. An empty or short table is not proof.
+
+A server purge before migration 0516 deleted that server's Discord hides and left no
+trace, and no check of the support sources finds them again. So before the first
+confirmation on a database that ran an earlier release, show that the bot never left
+this server since a Discord hide could be stored: the bot's own `joined_at` in the server, which Discord
+shows on its member profile, is earlier than
+`SELECT installed_on FROM _sqlx_migrations WHERE version = 483`, the first release that
+stored a Discord hide. Check that time on this database and on every database it was
+restored or copied from. If it is not earlier, or cannot be read, do not confirm. Close
+the server here for good instead, with the operator's database role:
+
+```sql
+UPDATE web_contract_meta
+   SET purged_guild_ids = array_append(purged_guild_ids, '<server id>')
+ WHERE singleton AND '<server id>' <> ALL (purged_guild_ids);
+```
+
+Its boards, ranks, Sparks board and profile voice line then stay closed in this
+database, also for members who never hid. Nothing can show who did.
 
 Only server staff who may already read those requests do the check. They keep the
 list where the requests are, and nothing from it goes into GitHub, chat, a log or

@@ -469,14 +469,17 @@ async fn boards_need_the_confirmed_website_list_and_confirmed_support_coverage(
         "it confirmed another list"
     );
     assert!(
-        !replace_web_hides(pool, guild, clock - 5_000, &[]).await?,
-        "a repeated delivery changes nothing"
+        replace_web_hides(pool, guild, clock - 5_000, &[]).await?,
+        "a repeated delivery is already done"
     );
     assert!(
-        !replace_web_hides(pool, guild, clock - 9_000, &[]).await?,
-        "a late older list changes nothing"
+        replace_web_hides(pool, guild, clock - 9_000, &[]).await?,
+        "a late older list is already superseded"
     );
-    assert!(hidden().await?);
+    assert!(
+        hidden().await? && !withheld(Some(clock - 5_000)).await,
+        "neither changed anything"
+    );
     assert!(replace_web_hides(pool, guild, clock - 1_000, &[]).await?);
     assert!(!hidden().await?);
 

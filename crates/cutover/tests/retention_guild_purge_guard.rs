@@ -557,14 +557,9 @@ async fn guild_purge_closes_that_guild_for_good_and_no_other() {
             .await
             .unwrap();
             let confirmed_for_it = guild == OTHER_GUILD && bound_to != Some(GONE_GUILD);
-            let voice = match guild {
-                GONE_GUILD => 0,
-                OTHER_GUILD => 1,
-                _ => 0,
-            };
             assert_eq!(
                 website,
-                (confirmed_for_it, voice),
+                (confirmed_for_it, i64::from(confirmed_for_it)),
                 "website bound to {guild} after binding {bound_to:?}"
             );
         }

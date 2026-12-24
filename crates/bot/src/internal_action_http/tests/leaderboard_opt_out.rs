@@ -177,15 +177,16 @@ async fn hides_sync_replaces_the_list_retries_safely_and_refuses_bad_scope() {
         .await
         .unwrap();
 
-    for (body, applied, hidden) in [
-        (&hide, true, true),
-        (&hide, false, true),
-        (&body(8_000, json!([])), false, true),
-        (&body(1_000, json!([])), true, false),
+    // A retry or a late older list is already done, so the website does not page.
+    for (body, hidden) in [
+        (&hide, true),
+        (&hide, true),
+        (&body(8_000, json!([])), true),
+        (&body(1_000, json!([])), false),
     ] {
         let (status, _, answer) = send(&enabled, body).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(answer["result"], json!({"applied": applied}));
+        assert_eq!(answer["result"], json!({"applied": true}));
         assert_eq!(preference(&db).await, hidden);
     }
     db.close().await.unwrap();

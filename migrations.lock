@@ -662,8 +662,8 @@
       "justification": "Replaces web_v1.rank_counts, rank_ladder and members in place so existing databases publish Prospect and Member only (#3581). No table, stored row, owner or grant changes, and it does nothing where the views do not exist yet."
     },
     "crates/cutover/migrations/0516_guild_purge_hide_hold.sql": {
-      "sha256": "4bf48422829af89498056beb61cef68c790eb7e1eb32cf45027c9cd4722e0603",
-      "justification": "Adds two web_contract_meta columns: the guilds whose purge deleted every leaderboard hide, which names no member, and the guild the website list and staff confirmation were given for. Both services withhold a listed guild's boards for good and take steps given for one guild for no other. Replaces web_v1.member_voice_seeding and web_v1.leaderboard_visibility in place with the same holds; no new table, owner or grant."
+      "sha256": "1978564e691dc91afdba3f9e34f2112bd84aa636675cd059570e4fbb2a3cd91b",
+      "justification": "Adds two web_contract_meta columns: the guilds whose purge deleted every leaderboard hide, which names no member, and the guild the website list and staff confirmation were given for. Both services withhold a listed guild's boards for good and take steps given for one guild for no other. Replaces web_v1.member_voice_seeding and web_v1.leaderboard_visibility in place with the same holds, and the voice view also waits for staff confirmation for its guild, since an older purge left no trace; no new table, owner or grant."
     }
   }
 }

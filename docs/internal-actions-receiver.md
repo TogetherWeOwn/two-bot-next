@@ -82,7 +82,7 @@ Retry identical bytes with the original key and a fresh signed nonce. If the rec
 The website's 10-minute job sends every member who hides from leaderboards there:
 `{"action":"leaderboard_hides.sync","guild_id":"…","as_of":"2026-12-01T00:00:00.000Z","member_ids":["…"]}`.
 `as_of` is the website database time of the read. The bot replaces its website hides in one transaction and never touches the other sources. It needs no `Idempotency-Key`.
-The result is `{"applied":true}`. It is `false`, with nothing changed, when a list at least as new already landed, `as_of` is more than a minute ahead, or the database belongs to another guild.
+The result is `{"applied":true}`, also for a retry or a late delivery once the bot holds this list or a newer one for the guild. It is `false`, with nothing changed, when `as_of` is more than a minute ahead or the database belongs to another guild.
 `/leaderboard` and `/rank` answer that they are unavailable until the website [confirms](bot-site-contract.md) that the stored list matches what its members have saved, so nobody is shown while a change is on its way.
 Web Jobs scope always accepts this action. The general staging receiver accepts it with the `leaderboard_opt_out` gate.
 
