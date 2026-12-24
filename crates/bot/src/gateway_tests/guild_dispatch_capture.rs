@@ -65,7 +65,6 @@ async fn reaches(db: &TestDb, runner: &mut JoinHandle<Result<(), sqlx::Error>>, 
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
     let db = TestDb::new().await;
     let guild = json!({"guild_id": GUILD});
@@ -79,17 +78,16 @@ async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
         false,
         vec![
             dispatch(3, "VOICE_CHANNEL_EFFECT_SEND", json!({})),
-            dispatch(4, "AUTO_MODERATION_ACTION_EXECUTION", guild.clone()),
+            dispatch(4, "AUTO_MODERATION_ACTION_EXECUTION", guild),
             dispatch(5, "CHANNEL_PINS_UPDATE", json!({"channel_id":"4"})),
-            dispatch(6, "TYPING_START", guild),
-            dispatch(7, "MESSAGE_POLL_VOTE_ADD", json!({})),
-            status_update(8),
+            dispatch(6, "MESSAGE_POLL_VOTE_ADD", json!({})),
+            status_update(7),
         ],
     )
     .await;
     let mut runner = spawn_capturing(&db, &mock.url).await;
     assert_eq!(mock.authentication().await["op"], 2);
-    reaches(&db, &mut runner, 8).await;
+    reaches(&db, &mut runner, 7).await;
     assert!(
         !runner.is_finished(),
         "a dropped frame never stops the runner"
@@ -102,7 +100,6 @@ async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
     let db = TestDb::new().await;
     // Twilight types WEBHOOKS_UPDATE and refuses this payload, so the frame

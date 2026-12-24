@@ -53,7 +53,7 @@ struct Passes {
 impl Passes {
     fn new(pool: &PgPool, mode: RetentionMode) -> Self {
         Self {
-            action: job(pool.clone(), mode).action,
+            action: job(pool.clone(), mode, Arc::default()).action,
         }
     }
 

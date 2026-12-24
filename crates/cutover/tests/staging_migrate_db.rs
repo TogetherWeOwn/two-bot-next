@@ -1,7 +1,7 @@
 //! Real SQLx interoperability proof for the staging migration runner.
 //! Only agent-testdb or the ephemeral CI service, never an application URL.
 //! Controller: python3 scripts/cargo_cache.py run -- test -p two-bot-cutover
-//! --test staging_migrate_db -- --ignored
+//! --test staging_migrate_db
 //!
 //! Shape: seed the exact 29-version staging ledger through a filtered SQLx
 //! migrator as a non-superuser member login under SET ROLE, then run the real
@@ -30,6 +30,8 @@ use sqlx::{
 };
 use two_bot_cutover::staging_migrate::{Chain, LedgerRow};
 
+#[path = "support/two_rank_web_views.rs"]
+mod two_rank_web_views;
 #[path = "support/warning_history_recovery.rs"]
 mod warning_history_recovery;
 
@@ -445,15 +447,23 @@ async fn seed_staging_state(fx: &Fixture) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn warning_history_recovers_on_current_schema() -> TestResult {
     warning_history_recovery::exercise(false).await
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn warning_history_recovers_on_retained_schema() -> TestResult {
     warning_history_recovery::exercise(true).await
+}
+
+#[tokio::test]
+async fn five_rank_website_views_become_two_through_the_runner() -> TestResult {
+    two_rank_web_views::upgrade().await
+}
+
+#[tokio::test]
+async fn a_new_database_without_website_views_still_gets_two_ranks() -> TestResult {
+    two_rank_web_views::fresh().await
 }
 
 async fn release_apply_observations(
@@ -633,7 +643,6 @@ async fn seed_release_pre(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn post_0482_expansion_reverts_both_chains_when_role_readback_fails() -> TestResult {
     use two_bot_cutover::staging_migrate::{
         apply_expansion, apply_release_schema, expansion_migrator, expansion_verification_sql,
@@ -1411,7 +1420,6 @@ async fn recovery_inventory_distinguishes_absent_and_wrong_kind_objects() -> Tes
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn real_sqlx_runner_cases() -> TestResult {
     let fx = Fixture::new().await?;
     let migrator = fx.url("agent_test", &fx.database);
@@ -2193,7 +2201,6 @@ async fn install_post_run_fault(
 /// Fault: the post-failure read is denied. The evidence must say unknown, never
 /// an empty ledger, and the original migration error must still be returned.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn post_failure_unreadable_ledger_is_unknown_not_empty() -> TestResult {
     let run = apply_with_post_run_read_fault(true, true).await?;
     assert_eq!(run.code, 1, "{}", run.stderr);
@@ -2219,7 +2226,6 @@ async fn post_failure_unreadable_ledger_is_unknown_not_empty() -> TestResult {
 
 /// Control: a readable ledger after a failed apply keeps the array output.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn post_failure_readable_ledger_keeps_array_output() -> TestResult {
     let run = apply_with_post_run_read_fault(false, true).await?;
     assert_eq!(run.code, 1, "{}", run.stderr);
@@ -2237,7 +2243,6 @@ async fn post_failure_readable_ledger_keeps_array_output() -> TestResult {
 /// Fault after a successful apply: refuse as unreadable, not as an incomplete
 /// ledger that reports an empty list.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn post_apply_unreadable_ledger_is_unknown_not_empty() -> TestResult {
     let run = apply_with_post_run_read_fault(true, false).await?;
     assert_eq!(run.code, 1, "{}", run.stderr);
@@ -2259,7 +2264,6 @@ async fn post_apply_unreadable_ledger_is_unknown_not_empty() -> TestResult {
 /// cutover evidence. Removing the `with_cutover_evidence` wiring or renaming
 /// the store key back fails this test.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn store_failure_keeps_committed_cutover_evidence() -> TestResult {
     let fx = Fixture::new().await?;
     seed_staging_state(&fx).await?;
@@ -2404,7 +2408,6 @@ async fn store_failure_keeps_committed_cutover_evidence() -> TestResult {
 /// reader's own session. Open sessions as another role and read through the
 /// plan-style RO login; the count must include them.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn connection_count_sees_other_roles_from_plan_login() -> TestResult {
     use two_bot_cutover::staging_migrate::CONNECTION_COUNT_SQL;
 
@@ -2445,7 +2448,6 @@ async fn connection_count_sees_other_roles_from_plan_login() -> TestResult {
 /// age, must never turn missing access or evidence into zero, and must never
 /// name a member or server.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResult {
     use two_bot_cutover::retention::{run_retention, RetentionMode};
 
@@ -2562,6 +2564,141 @@ async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResul
         let (code, _, err) = status(&fx.rologin).await;
         assert_eq!(code, 2);
         assert!(err.contains("can write"), "{err}");
+        admin.close().await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .await;
+    fx.finish().await?;
+    result
+}
+
+/// The first `community_facts` expiry deletes for good, so this count must follow
+/// each class's own limit, name nobody, and never read a failure as zero.
+#[tokio::test]
+async fn community_facts_census_counts_what_the_first_expiry_deletes() -> TestResult {
+    use two_bot_cutover::staging_migrate::{community_facts_census, RunError, Target};
+
+    const FACTS: &str = "
+        INSERT INTO community_facts (guild_id, event_type, source_event_id, actor_id, occurred_at,
+            source, classifier_version, classification, matched_rule, idempotency_key)
+        SELECT '777001', event_type, 'pending-' || n, '7770001', CASE WHEN at IS NULL THEN 'pending-date'
+            ELSE to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') END,
+            'fixture', 'v1', 'eligible_human', 'fixture', 'pending-' || n
+        FROM (SELECT row_number() OVER () AS n, event_type, at FROM (VALUES ";
+    const V12: &str = "timestamptz '2026-12-02T10:21:42Z'";
+    let ago =
+        |age: &str| format!("(now() AT TIME ZONE 'UTC' - interval '{age}') AT TIME ZONE 'UTC'");
+    let seed = |rows: Vec<(&str, String)>| {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(class, at)| format!("('{class}', {at})"))
+            .collect();
+        sqlx::AssertSqlSafe(format!(
+            "DELETE FROM community_facts; {FACTS}{}) v(event_type, at)) facts",
+            rows.join(", ")
+        ))
+    };
+    let counts = |total: u64, eligible: u64, unreadable: u64| json!({"total": total, "eligible": eligible, "unreadable": unreadable});
+
+    let fx = Fixture::new().await?;
+    let result = async {
+        let pool = fx.migrator_pool().await?;
+        Migrator::with_migrations(two_bot_cutover::staging_migrate::MIGRATOR.iter().cloned().collect())
+            .run(&pool)
+            .await?;
+        pool.close().await;
+        let mut admin = fx.scratch().await?;
+        let census = |user: &str| {
+            let url = fx.url(user, &fx.database);
+            let fx = &fx;
+            async move {
+                let (code, out, err) = fx
+                    .run("--community-facts", Some(url), &fx.host, &fx.database, RunExpect::default())
+                    .await;
+                let seen = format!("{out}{err}");
+                assert!(!seen.contains("77700") && !seen.contains("pending-"), "{seen}");
+                (code, out, err)
+            }
+        };
+
+        // Staging has no v12 date: 30 days for raw events, 90 for check-ins.
+        sqlx::raw_sql(seed(vec![
+            ("member_joined", ago("31 days")),
+            ("member_joined", ago("29 days")),
+            ("member_joined", "NULL".to_owned()),
+            ("event_attended", ago("91 days")),
+            ("event_attended", ago("89 days")),
+        ]))
+        .execute(&mut admin)
+        .await?;
+        let (code, out, err) = census(&fx.rologin).await;
+        assert_eq!((code, out.trim()), (1, "null"), "{err}");
+        assert!(err.contains("[cause=42501]"), "{err}");
+        admin
+            .execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO two_bot_migrator_ro")
+            .await?;
+        let (code, out, err) = census(&fx.rologin).await;
+        assert_eq!(code, 0, "{err}");
+        let report = manifest(&out);
+        assert_eq!((&report["target"], &report["v12_effective_at"]), (&json!("staging"), &Value::Null));
+        assert_eq!(report["provisional"], json!(["event_attended"]));
+        assert_eq!(report["classes"], json!({
+            "message_created": counts(0, 0, 0), "voice_session_started": counts(0, 0, 0),
+            "voice_session_ended": counts(0, 0, 0), "rules_accepted": counts(0, 0, 0),
+            "member_joined": counts(3, 1, 1), "event_attended": counts(2, 1, 0),
+        }));
+
+        // Production: rows from before v12 keep those limits, later ones get 13 and 25 months.
+        sqlx::raw_sql(seed(vec![
+            ("message_created", format!("LEAST({V12} - interval '1 second', {})", ago("31 days"))),
+            ("message_created", ago("13 months 1 hour")),
+            ("message_created", format!("GREATEST({V12}, {} + interval '1 hour')", ago("13 months"))),
+            ("event_attended", format!("LEAST({V12} - interval '1 second', {})", ago("91 days"))),
+            ("event_attended", ago("25 months 1 hour")),
+            ("event_attended", format!("GREATEST({V12}, {} + interval '1 hour')", ago("25 months"))),
+            ("event_attended", ago("89 days")),
+        ]))
+        .execute(&mut admin)
+        .await?;
+        let login = |user: &str| {
+            PgPoolOptions::new().connect_with(
+                admin_options(&fx.host, &fx.database).username(user).password(""),
+            )
+        };
+        let reader = login(&fx.rologin).await?;
+        let mut report = community_facts_census(&reader, Target::Production, SHA).await?;
+        assert_eq!(report["v12_effective_at"], "2026-12-02T10:21:42Z");
+        assert_eq!(report["classes"]["message_created"], counts(3, 2, 0));
+        assert_eq!(report["classes"]["event_attended"], counts(4, 2, 0));
+        // deletion-status.yml pads to 1024 bytes. A longer report would show in the public size.
+        for class in report["classes"].as_object_mut().expect("classes").values_mut() {
+            *class = counts(i64::MAX as u64, i64::MAX as u64, i64::MAX as u64);
+        }
+        assert!(report.to_string().len() <= 1024, "{report}");
+
+        // A class it does not know is a refusal, not a silent omission.
+        admin
+            .execute("ALTER TABLE community_facts DROP CONSTRAINT community_facts_event_type_check;
+                      UPDATE community_facts SET event_type = 'unlisted' WHERE event_type = 'message_created'")
+            .await?;
+        assert!(matches!(
+            community_facts_census(&reader, Target::Production, SHA).await,
+            Err(RunError::Refused(_))
+        ));
+        reader.close().await;
+
+        // Only a login that cannot write may read.
+        for login in [&fx.outsider, &fx.bothlogin] {
+            assert_eq!(census(login).await.0, 2);
+        }
+        admin
+            .execute(sqlx::AssertSqlSafe(format!("GRANT DELETE ON community_facts TO {}", fx.rologin)))
+            .await?;
+        let (code, _, err) = census(&fx.rologin).await;
+        assert_eq!(code, 2);
+        assert!(err.contains("can write"), "{err}");
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM community_facts").fetch_one(&mut admin).await?;
+        assert_eq!(kept, 7);
         admin.close().await?;
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     }
@@ -3115,7 +3252,7 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
                     if left {
                         handle_guild_delete(&queue, &GONE.to_string(), None).await.expect("queue");
                     } else {
-                        cancel_guild_purge(&queue, &GONE.to_string()).await.expect("cancel");
+                        cancel_guild_purge(&queue, &GONE.to_string(), None).await.expect("cancel");
                     }
                 });
                 moves.lock().expect("moves").push(left);
@@ -3271,7 +3408,7 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
             verdict(&check(rejoined.clone()).await),
             json!(["open", ["member_queued"], []])
         );
-        cancel_guild_purge(&admin, &GONE.to_string()).await?;
+        cancel_guild_purge(&admin, &GONE.to_string(), None).await?;
         assert_eq!(verdict(&check(rejoined.clone()).await), clear);
         // Discord knows the server but cannot serve it: not proof the bot is in it.
         let unavailable = Discord {

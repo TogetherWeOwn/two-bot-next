@@ -53,7 +53,6 @@ impl MockDiscord {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; explicitly run with --features db --ignored"]
 async fn onboarding_migration_store_and_mock_delivery() {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -246,7 +245,6 @@ async fn onboarding_migration_store_and_mock_delivery() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; explicitly run with --features db --ignored"]
 async fn suppressed_pair_gets_no_welcome_and_writes_no_rows() {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

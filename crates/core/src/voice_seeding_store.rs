@@ -6,6 +6,7 @@ use time::{Date, OffsetDateTime};
 use crate::funnel::format_iso_millis;
 use crate::leveling::{season_id_for_ms, XpAward};
 use crate::leveling_store::{credit_voice_seeding, lock_member_row, LevelingStoreError};
+use crate::privacy::{analytics_refused_in, lock_member_change, suppressed_in};
 use crate::voice_seeding::{
     qualified_starter_day, solo_days, SoloFlush, SparkCandidate, SOLO_VOICE_DAILY_CAP_MINUTES,
     SPARK_MIN_OVERLAP_SECONDS, SPARK_MIN_SOLO_LEAD_SECONDS,
@@ -45,10 +46,11 @@ struct Daily {
     qualified_starter_day: bool,
 }
 
+/// `members` pairs each member with the start of their part of the evidence.
 async fn begin_credit<'a>(
     pool: &'a PgPool,
     guild: &str,
-    members: &[u64],
+    members: &[(u64, u64)],
 ) -> Result<Option<Transaction<'a, Postgres>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -56,19 +58,9 @@ async fn begin_credit<'a>(
         .await?;
     // Match the analytics privacy writer's pair lock. Spark callers supply
     // snowflake order, so awards involving the same members cannot cycle.
-    for member in members {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("privacy:{guild}:{member}"))
-            .execute(&mut *tx)
-            .await?;
-        let suppressed: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)",
-        )
-        .bind(guild)
-        .bind(member.to_string())
-        .fetch_one(&mut *tx)
-        .await?;
-        if suppressed {
+    for &(member, began_at_ms) in members {
+        let began_at_ms = i64::try_from(began_at_ms).unwrap_or(i64::MAX);
+        if analytics_refused_in(&mut tx, guild, &member.to_string(), began_at_ms).await? {
             return Ok(None);
         }
     }
@@ -147,7 +139,15 @@ pub async fn record_spark(
         "{guild}:{channel}:{low}:{high}:{}",
         candidate.overlap_since_ms
     );
-    let Some(mut tx) = begin_credit(pool, &guild, &[low, high]).await? else {
+    let evidence = [low, high].map(|member| {
+        let began_at_ms = if member == candidate.starter_id {
+            candidate.solo_eligible_since_ms
+        } else {
+            candidate.overlap_since_ms
+        };
+        (member, began_at_ms)
+    });
+    let Some(mut tx) = begin_credit(pool, &guild, &evidence).await? else {
         return Ok(None);
     };
     sqlx::query("SELECT pg_advisory_xact_lock(483, hashtext($1))")
@@ -335,7 +335,7 @@ pub async fn record_solo(
         return Ok(Vec::new());
     }
     let guild = guild.to_string();
-    let Some(mut tx) = begin_credit(pool, &guild, &[member]).await? else {
+    let Some(mut tx) = begin_credit(pool, &guild, &[(member, range.start)]).await? else {
         return Ok(Vec::new());
     };
     let (member, channel) = (member.to_string(), channel.to_string());
@@ -410,6 +410,7 @@ pub async fn record_solo(
 
 /// Persist a Founding Regular badge after the runtime verifies the founding
 /// window and qualification. A repeated grant preserves the original window.
+/// An opted-out member gets no badge.
 pub async fn grant_founding_regular(
     pool: &PgPool,
     guild: u64,
@@ -426,16 +427,23 @@ pub async fn grant_founding_regular(
             "invalid founding badge scope".into(),
         ));
     }
+    let (guild, member) = (guild.to_string(), member.to_string());
+    let mut tx = pool.begin().await?;
+    lock_member_change(&mut tx, &guild, &member).await?;
+    if suppressed_in(&mut tx, &guild, &member).await? {
+        return Ok(false);
+    }
     let result = sqlx::query(
         "INSERT INTO member_badges (guild_id, member_id, badge_key, source_window)
          VALUES ($1, $2, 'founding_regular', $3)
          ON CONFLICT (guild_id, member_id, badge_key) DO NOTHING",
     )
-    .bind(guild.to_string())
-    .bind(member.to_string())
+    .bind(guild)
+    .bind(member)
     .bind(source_window)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(result.rows_affected() == 1)
 }
 

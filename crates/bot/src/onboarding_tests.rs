@@ -348,7 +348,6 @@ fn start_interaction(custom_id: &str, component_type: u8, author: &str, flags: u
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn start_entry_opens_and_completes_the_private_picker() {
     use std::sync::atomic::AtomicBool;
     use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
@@ -427,7 +426,6 @@ fn posts(mock: &MockRest) -> Vec<RestRequest> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_modes_dry_run_anchor_and_redelivery() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -469,7 +467,6 @@ async fn onboarding_runtime_modes_dry_run_anchor_and_redelivery() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_failed_send_retry_and_concurrent_process_guards() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -524,7 +521,6 @@ async fn onboarding_runtime_failed_send_retry_and_concurrent_process_guards() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_game_role_match_post_grant_routing_clear_and_dry_run() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -611,7 +607,6 @@ async fn onboarding_runtime_game_role_match_post_grant_routing_clear_and_dry_run
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_forum_fallback_and_anchor_picker_without_landing() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -682,7 +677,6 @@ async fn onboarding_runtime_forum_fallback_and_anchor_picker_without_landing() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_forum_is_not_a_plain_welcome_surface() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -708,7 +702,6 @@ async fn onboarding_runtime_forum_is_not_a_plain_welcome_surface() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_failed_role_writes_record_nothing() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -745,7 +738,6 @@ async fn onboarding_runtime_failed_role_writes_record_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_roleless_session_reselection_stale_menu_and_goodbye_mentions() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -845,7 +837,6 @@ async fn onboarding_runtime_roleless_session_reselection_stale_menu_and_goodbye_
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_hot_settings_and_live_channel_fences() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -927,7 +918,6 @@ async fn onboarding_runtime_hot_settings_and_live_channel_fences() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_session_picks_route_in_catalog_order() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -965,7 +955,6 @@ async fn onboarding_runtime_session_picks_route_in_catalog_order() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_goodbye_hot_setting_reaches_live_handler() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1021,7 +1010,6 @@ async fn onboarding_runtime_goodbye_hot_setting_reaches_live_handler() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_game_picker_withholds_invisible_destinations_and_dedupes_keys() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1158,7 +1146,6 @@ async fn assert_error_edit(mock: &MockRest, reply_count: usize) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_anchor_route_insert_failure_rolls_back_prompt() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1198,7 +1185,6 @@ async fn onboarding_runtime_anchor_route_insert_failure_rolls_back_prompt() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_member_read_failures_finish_the_defer_without_success_rows() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1242,7 +1228,6 @@ async fn onboarding_runtime_member_read_failures_finish_the_defer_without_succes
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_picker_insert_and_commit_failures_are_atomic_and_terminal() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1283,7 +1268,6 @@ async fn onboarding_runtime_picker_insert_and_commit_failures_are_atomic_and_ter
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_picker_settings_and_lock_failures_finish_the_defer() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1335,7 +1319,6 @@ async fn onboarding_runtime_picker_settings_and_lock_failures_finish_the_defer()
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_reply_failures_roll_back_success_and_attempt_one_error_edit() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1371,7 +1354,6 @@ async fn onboarding_runtime_reply_failures_roll_back_success_and_attempt_one_err
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_uncertain_callback_edits_without_replaying_roles() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1516,7 +1498,6 @@ async fn selected_picks(db: &TestSchema) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_partial_game_failure_commits_only_applied_grants() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1568,7 +1549,6 @@ async fn onboarding_runtime_partial_game_failure_commits_only_applied_grants() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_goodbye_clear_failure_posts_nothing_and_retries() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -1611,7 +1591,6 @@ async fn onboarding_runtime_goodbye_clear_failure_posts_nothing_and_retries() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_goodbye_releases_guard_even_when_goodbye_posting_is_gated_off() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

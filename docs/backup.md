@@ -392,12 +392,23 @@ on older targets. A failed restore leaves it unchanged. Restore also clears
 `backfill_metadata_daily_counts` and its `history-metadata:` cursors together
 so an authorized historical import can rebuild a consistent window. The store
 chain's `rollback_journal` and `rollback_watermarks` are excluded too: the journal is append-only
-cutover evidence (the `PgFunnelStore` funnel append and the production
-gateway batch writer in `crates/cutover/src/gateway_session.rs` journal each
-`events` insert inside the primary transaction under a savepoint best-effort
-via `journal::record_in`, and their rows stay re-capturable
-during the watch window), and restoring pre-backup watermarks could mark
+cutover evidence, and restoring pre-backup watermarks could mark
 post-backup writes as already journaled, silently breaking rollback coverage.
+The gateway journals each `events` row in the transaction that inserts it, on
+one of two paths:
+
+- A dispatch with no job, capture, lifecycle row, music departure, bot mark or
+  invite snapshot goes through the `gateway_apply_funnel()` trigger
+  (`crates/cutover/migrations/0503_gateway_funnel_commit.sql`). One call covers
+  up to four consecutive dispatches and journals all their rows in one bulk
+  insert. If that step fails, the trigger retries each row on its own.
+- Every other dispatch goes through `crates/cutover/src/gateway_session.rs`,
+  which journals each row with `journal::record_in` under its own savepoint.
+
+On both paths, a row that cannot be journaled is logged as a warning and its
+event is kept. [`rollback-delta`](rollback-delta.md) can still export that
+event, because it selects `events` rows by `recorded_at`, not by the journal.
+
 Migration ledgers (`_sqlx_migrations`, `schema_migrations` and the store
 chain's `_two_bot_migrations`) describe target DDL and are never restored.
 The dormant `live_sequence_watermarks` table is also excluded. Restore
@@ -408,6 +419,16 @@ Application archive restores preserve the destination's `event_social_deliveries
 ledger so an older archive cannot rewind accepted publications. For replacement
 databases, restore the ledger from a native database backup and keep the
 receiver's durable idempotency keys available while retrying delivery.
+It also preserves the destination's `retention_alerts` and `retention_purge_checks`.
+A restored purge gets a new `removal_id`, so nothing says that an alert covers it, and
+it raises its alert again. So does a row that a late return left in the queue.
+A replacement database starts without both tables, and the archive does not have them.
+Before you retire the old database, copy them with
+`pg_dump --data-only -t retention_alerts -t retention_purge_checks` and load that before
+the bot starts. The alerts keep their IDs, so the receiver recognizes those it has. If
+the old database is lost, no copy shows which alerts were waiting. The responsible person
+then reviews the held and overdue purges in the `retention_run` lines since the last
+alert that the receiver completed.
 Replay guards, idempotency records, gateway sessions, lease-bearing durable
 tables and audit history are **not** ephemeral exclusions. Derived `web_v1`
 views contain no independent table data; the website service's own separate
@@ -478,6 +499,18 @@ existed) carries no deleted-top high-water. Restore logs a warning and
 resumes past the restored rows and the target's own position only, so it does
 **not** meet the allocator gate on a fresh target. A mark covers allocations up
 to the dump: take a cutover or recovery dump with writers stopped.
+`scripts/rollback_readiness_probe.py` checks the serial, identity and both
+standalone sequences against those marks. It fails when a live position is past
+its mark or has none, which a new dump fixes.
+
+Sequences of excluded tables have no mark, and restore never moves them. An
+in-place restore keeps their positions. A fresh target counts from the start
+again. `scripts/rollback_readiness_probe.py` accepts that for
+`gateway_onboarding_jobs.id`, because the id is not used outside the bot. It
+accepts `music_favorites.id` and `music_playlists.id` only while the live
+sequence has never been used. The music Worker holds tokens made from favorite
+ids, and members type playlist ids into `/music playlist`, so a reused id could
+validate an old token or select a different playlist.
 
 PostgreSQL behavior references:
 - [Serial/identity ownership discovery](https://www.postgresql.org/docs/16/functions-info.html)

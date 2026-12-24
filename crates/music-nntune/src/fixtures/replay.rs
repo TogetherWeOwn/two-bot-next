@@ -3,6 +3,7 @@ use music_core::queue::{Limits, Queue, Track};
 use reqwest::Response;
 use serde::Deserialize;
 use serde_json::Value;
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Deserialize)]
@@ -40,7 +41,7 @@ impl Frame {
 #[derive(Deserialize)]
 pub struct Tape {
     pub track: String,
-    requester: u64,
+    requester: NonZeroU64,
     pub steps: Vec<(usize, String, String)>,
     pub requests: Vec<Frame>,
 }

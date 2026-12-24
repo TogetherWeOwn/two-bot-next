@@ -453,25 +453,21 @@ async fn queued_commands(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn queued_rsvp_is_deferred_within_three_seconds_and_drains_on_overflow() {
     queued_commands(false, None, false, true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn acknowledged_queue_drains_before_checkpoint_error_returns() {
     queued_commands(false, Some(CheckpointFailure::Rejected), false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn acknowledged_queue_drains_before_graceful_shutdown_returns() {
     queued_commands(false, None, true, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_and_feed_are_deferred_at_receipt_while_rsvp_is_pending() {
     let db = TestDb::new().await;
     let rest = lane_holding_rest(
@@ -545,7 +541,6 @@ async fn sticky_and_feed_are_deferred_at_receipt_while_rsvp_is_pending() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn invalid_application_identity_prevents_registry_and_gateway_startup() {
     let db = TestDb::new().await;
     for response in [

@@ -1231,6 +1231,13 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.facts.drain().await
     }
 
+    /// Facts lost to a full queue so far, per family. `None` when the queue
+    /// is poisoned. See [`DeferredCommunityFacts::dropped_counts`].
+    #[must_use]
+    pub fn dropped_facts(&self) -> Option<(u64, u64, u64)> {
+        self.facts.dropped_counts().ok()
+    }
+
     /// Whether a dispatch can write community facts or awards outside the
     /// funnel transaction. Treat an unreadable facts state as armed.
     #[must_use]

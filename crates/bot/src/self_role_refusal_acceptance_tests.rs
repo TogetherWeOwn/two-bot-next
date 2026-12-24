@@ -362,7 +362,6 @@ async fn component_category(
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn unavailable_snapshot_uses_safe_generic_retry_without_raw_error() -> TestResult {
     isolated(|pool| async move {
         let fx = RefusalFixture::new(pool, Policy::Unavailable, 204).await?;
@@ -390,7 +389,6 @@ async fn unavailable_snapshot_uses_safe_generic_retry_without_raw_error() -> Tes
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn unavailable_store_uses_safe_generic_retry_without_raw_error() -> TestResult {
     isolated(|pool| async move {
         let fx = RefusalFixture::new(pool, Policy::Healthy, 204).await?;
@@ -410,7 +408,6 @@ async fn unavailable_store_uses_safe_generic_retry_without_raw_error() -> TestRe
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn ambiguous_acknowledgement_never_admits_or_mutates_unchanged() -> TestResult {
     isolated(|pool| async move {
         let fx = RefusalFixture::new(pool, Policy::MissingRole, 503).await?;
@@ -438,7 +435,6 @@ async fn ambiguous_acknowledgement_never_admits_or_mutates_unchanged() -> TestRe
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn successful_component_and_duplicate_fences_unchanged() -> TestResult {
     isolated(|pool| async move {
         let fx = RefusalFixture::new(pool, Policy::Healthy, 204).await?;
@@ -490,7 +486,6 @@ async fn successful_component_and_duplicate_fences_unchanged() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn recovered_pending_evidence_is_not_a_definitive_refusal_unchanged() -> TestResult {
     isolated(|pool| async move {
         let fx = RefusalFixture::new(pool, Policy::AboveBot, 204).await?;
@@ -565,7 +560,6 @@ async fn recovered_pending_evidence_is_not_a_definitive_refusal_unchanged() -> T
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn policy_failure_after_mutation_stays_unresolved_unchanged() -> TestResult {
     isolated(|pool| async move {
         let fx = RefusalFixture::new(pool, Policy::LostPolicyAfterRemoval, 204).await?;

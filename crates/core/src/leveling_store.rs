@@ -51,6 +51,7 @@ use super::leveling::{
     RewardConfigError, VoiceSeedingRank, XpAward, XpSource, AWARD_COOLDOWN_SECONDS, MAX_STORED_XP,
     MESSAGE_DAILY_CAP_XP, MESSAGE_SHORT_MIN_LEN, MESSAGE_XP, VOICE_DAILY_CAP_XP,
 };
+use super::privacy::analytics_refused_in;
 
 /// Leveling runtime failure: invalid input vs database error.
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +69,29 @@ pub enum LevelingStoreError {
 
 fn validate_at(at_iso: &str) -> Result<i64, LevelingStoreError> {
     parse_iso_millis(at_iso).ok_or_else(|| LevelingStoreError::InvalidTimestamp(at_iso.to_owned()))
+}
+
+/// Lock every table an award writes, in the alphabetical order the retention
+/// sweep uses. Otherwise an award and a sweep can each wait for the other.
+/// `None` means the member's opt-out covers activity that began at `began_at_ms`.
+async fn begin_award(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+    began_at_ms: i64,
+) -> Result<Option<Transaction<'static, Postgres>>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if analytics_refused_in(&mut tx, guild_id, member_id, began_at_ms).await? {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    sqlx::query(
+        "LOCK TABLE member_levels, member_season_xp, xp_awards, xp_cooldowns
+         IN ROW EXCLUSIVE MODE",
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(Some(tx))
 }
 
 /// Core award path (legacy private `award`): cooldown-claim → XP upsert →
@@ -88,7 +112,9 @@ pub async fn award(
     if amount == 0 || amount > MAX_STORED_XP {
         return current_award(pool, guild_id, member_id).await;
     }
-    let mut tx = pool.begin().await?;
+    let Some(mut tx) = begin_award(pool, guild_id, member_id, at_ms).await? else {
+        return current_award(pool, guild_id, member_id).await;
+    };
 
     let cutoff_iso = format_iso_millis(at_ms - AWARD_COOLDOWN_SECONDS as i64 * 1000);
     let claimed: Option<(String,)> = sqlx::query_as(
@@ -502,7 +528,9 @@ pub async fn award_message(
 ) -> Result<XpAward, LevelingStoreError> {
     let at_ms = validate_at(at_iso)?;
     let at_norm = format_iso_millis(at_ms);
-    let mut tx = pool.begin().await?;
+    let Some(mut tx) = begin_award(pool, guild_id, member_id, at_ms).await? else {
+        return current_award(pool, guild_id, member_id).await;
+    };
     lock_member_row(&mut tx, guild_id, member_id).await?;
     let previous_xp = total_in_tx(&mut tx, guild_id, member_id).await?;
     let since =
@@ -689,7 +717,14 @@ pub async fn award_voice(
     }
     let at_ms = validate_at(at_iso)?;
     let at_norm = format_iso_millis(at_ms);
-    let mut tx = pool.begin().await?;
+    // The duration is rounded down to a second, so the session may have begun
+    // up to 999 ms earlier.
+    let duration_ms = i64::try_from(duration_seconds.saturating_mul(1000).saturating_add(999))
+        .unwrap_or(i64::MAX);
+    let began_at_ms = at_ms.saturating_sub(duration_ms);
+    let Some(mut tx) = begin_award(pool, guild_id, member_id, began_at_ms).await? else {
+        return current_award(pool, guild_id, member_id).await;
+    };
     lock_member_row(&mut tx, guild_id, member_id).await?;
     let since =
         seconds_since_last_award(&mut tx, guild_id, member_id, XpSource::Voice, at_ms).await?;
@@ -829,6 +864,10 @@ pub async fn apply_seasonal_decay(
     let as_of_ms = validate_at(as_of_iso)?;
     let as_of_norm = format_iso_millis(as_of_ms);
     let mut tx = pool.begin().await?;
+    // An opt-out then waits for this tick, or commits first and is seen below.
+    sqlx::query("LOCK TABLE member_season_xp, xp_awards IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
     let mut decayed = 0u64;
     let mut after = None::<String>;
     while decayed < 25 {
@@ -838,6 +877,8 @@ pub async fn apply_seasonal_decay(
              FROM member_season_xp WHERE guild_id = $1 AND season_id = $2
                AND ($3::text IS NULL OR member_id > $3)
                AND seasonal_xp > 0
+               AND NOT EXISTS (SELECT FROM privacy_opt_outs o
+                               WHERE o.guild_id = $1 AND o.member_id = member_season_xp.member_id)
                AND FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint <=
                    $4::bigint - (28::bigint + 7 * (GREATEST(decayed_weeks, 0)::bigint + 1)) * 86400000
              ORDER BY member_id LIMIT 25 FOR UPDATE",
@@ -1032,6 +1073,7 @@ async fn known_visibility(
 /// for a member hidden by any source. Members looking themselves up are
 /// refused only after their own `/privacy leaderboard-opt-out`, and count
 /// themselves. Hidden members disappear from everyone else's rank and count.
+/// An analytics opt-out reads as no stored activity, also to the member.
 /// A point lookup supplies the target XP while one pass counts visible members
 /// and the subset that ranks ahead of the target.
 pub async fn visible_rank(
@@ -1059,11 +1101,12 @@ pub async fn visible_rank(
                         WHERE guild_id = $1 AND member_id = $2 AND badge_key = 'founding_regular')
          FROM visibility
          LEFT JOIN member_levels m ON m.guild_id = $1 AND m.member_id = $2
+           AND NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
          CROSS JOIN LATERAL (
              SELECT COUNT(*) FILTER (WHERE l.xp > m.xp OR (l.xp = m.xp AND l.member_id < $2)) AS ahead,
                     COUNT(*) AS member_count
              FROM member_levels l WHERE l.guild_id = $1
-               AND (($4 AND l.member_id = $2) OR ",
+               AND (($4 AND l.member_id = m.member_id) OR ",
         shown_on_boards!("l.member_id"),
         ")
          ) AS tally

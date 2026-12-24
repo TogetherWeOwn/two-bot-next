@@ -387,6 +387,10 @@ pub async fn record_voice_ended_fact(
 }
 
 /// Upsert one stream heartbeat (legacy `markStreamCoverage`).
+///
+/// A row is one process's unbroken stretch. For the same end the longer one
+/// stays, so a process that started later cannot hide one that saw it all. Two
+/// stretches are never joined: nothing here proves that they touch.
 pub async fn mark_stream_coverage(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -402,7 +406,10 @@ pub async fn mark_stream_coverage(
          ON CONFLICT (guild_id, stream) DO UPDATE
            SET covered_from = excluded.covered_from,
                covered_through = excluded.covered_through,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at
+           WHERE excluded.covered_through > community_stream_heartbeats.covered_through
+              OR (excluded.covered_through = community_stream_heartbeats.covered_through
+                  AND excluded.covered_from < community_stream_heartbeats.covered_from)",
     )
     .bind(guild_id)
     .bind(stream)
@@ -867,9 +874,7 @@ mod tests {
     /// Voice session start→end round-trip (TOG-19605): one session inserts a
     /// start and an honestly-measured end, a duplicate start dedupes on
     /// `voice-start:{session_key}`, and both stream heartbeats are present.
-    /// Routed to a `check.yml` ignored-db-runtime step.
     #[tokio::test]
-    #[ignore = "needs a disposable test database; routed to a check.yml step"]
     async fn voice_session_start_end_round_trip_is_idempotent() {
         let Some(db) = test_db().await else {
             eprintln!("skipping community_store test: TWO_TEST_DATABASE_URL not set");
@@ -960,9 +965,8 @@ mod tests {
 
     /// Gateway `MessageCreate` round-trip (TOG-19603): one fact inserts, the
     /// duplicate delivery returns `false`, and the stream heartbeat is
-    /// present. Routed to a `check.yml` ignored-db-runtime step.
+    /// present.
     #[tokio::test]
-    #[ignore = "needs a disposable test database; routed to a check.yml step"]
     async fn message_created_fact_round_trip_is_idempotent() {
         let Some(db) = test_db().await else {
             eprintln!("skipping community_store test: TWO_TEST_DATABASE_URL not set");

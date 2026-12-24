@@ -1,0 +1,9 @@
+version	schedule	runs	checks	refusals	line 804	line 806
+base	listener on during every refusal	1	84	84	84	42
+base	listener, then refusals	7	4416	2400	0	0
+base	refusals, then listener	5	4416	2400	0	0
+base	side by side	40	4416	2400	2327 to 2396	1738 to 1789
+head	listener on during every refusal	1	84	84	84	42
+head	listener, then refusals	7	4416	2400	0	0
+head	refusals, then listener	5	4416	2400	0	0
+head	side by side	40	4416	2400	2382 to 2393	1779 to 1787

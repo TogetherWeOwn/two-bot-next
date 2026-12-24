@@ -46,6 +46,7 @@ const EXPECTED_DISPOSITIONS: &[(&str, &str)] = &[
     ("music_playlist_items", MANUAL_RECONCILE_REQUIRED),
     ("music_playlists", MANUAL_RECONCILE_REQUIRED),
     ("rank_ladder", ACCEPT_WITH_REASON),
+    ("retention_purge_checks", MANUAL_RECONCILE_REQUIRED),
     ("self_role_exchange_baselines", ACCEPT_WITH_REASON),
     ("steam_member_games", ACCEPT_WITH_REASON),
     ("steam_member_links", ACCEPT_WITH_REASON),

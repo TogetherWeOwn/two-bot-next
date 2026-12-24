@@ -11,7 +11,6 @@ async fn consumed(db: &TestDb) -> Option<bool> {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn armed_boot_identifies_over_a_fresh_checkpoint_then_ready_resumes() {
     let db = TestDb::new().await;
     let mut first = MockGateway::new(false, false).await;
@@ -65,7 +64,6 @@ async fn armed_boot_identifies_over_a_fresh_checkpoint_then_ready_resumes() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn arming_keeps_a_pending_directive_and_rearms_after_consumption() {
     let db = TestDb::new().await;
     db.store

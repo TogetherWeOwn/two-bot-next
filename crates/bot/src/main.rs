@@ -94,6 +94,7 @@ mod lifecycle_tests;
 mod logging;
 mod member_cli;
 mod member_runtime;
+mod membership;
 mod metrics_http;
 mod moderation_cli;
 mod moderation_recent_command;
@@ -119,10 +120,12 @@ mod ops_backfill;
 mod ops_http;
 mod preflight;
 mod privacy_command;
+mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
 mod restore_drill;
+mod retention_alerts;
 #[cfg(test)]
 mod retention_error_chain_acceptance_tests;
 mod retention_jobs;
@@ -482,6 +485,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
     }
 
     let voice_cache = voice_snapshot::new_shared_cache();
+    let membership = Arc::<membership::Membership>::default();
     let voice_clock = voice_snapshot::VoiceOccupancyClock::new();
     let state = state
         .with_event_permission_readback(event_permission_readback::Readback::from_env(
@@ -660,6 +664,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let state = Arc::clone(&gateway);
         let slot = Arc::clone(&automod_slot);
         let voice_cache = Arc::clone(&voice_cache);
+        let gateway_membership = Arc::clone(&membership);
         let self_roles = self_roles.clone();
         let member = member.clone();
         let linger_stop = stopping.clone();
@@ -1005,6 +1010,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         ),
                         channel_activity,
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
+                        membership: Some(gateway_membership),
+                        fact_capture: community_jobs::CaptureSpan::global(),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {
@@ -1111,6 +1118,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         eventsub_receiver,
         member,
         voice_cache,
+        membership,
     );
     let result = match gateway_task {
         Some(task) => supervise_gateway(task, http, gateway, shutdown).await,

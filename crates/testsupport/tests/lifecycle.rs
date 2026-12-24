@@ -250,3 +250,26 @@ async fn databases_are_migrated_isolated_and_removed_even_after_setup_failure() 
         .await
         .unwrap();
 }
+
+#[test]
+fn a_fixture_that_is_never_closed_still_removes_its_database() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        return;
+    };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let migrations = sqlx::migrate!("./tests/migrations");
+    let dropped = runtime().block_on(async {
+        let db = TestDatabase::create(&url, &migrations).await.unwrap();
+        db.name().to_owned()
+    });
+    runtime().block_on(async {
+        let witness = TestDatabase::create(&url, &migrations).await.unwrap();
+        assert_eq!(process_database_count(witness.pool(), &dropped).await, 0);
+        witness.close().await.unwrap();
+    });
+}

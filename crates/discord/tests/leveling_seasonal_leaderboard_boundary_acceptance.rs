@@ -30,7 +30,7 @@
 //! Run (disposable test DB only):
 //! TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_local \
 //! python3 scripts/cargo_cache.py run -- test -p two-bot-discord --features db \
-//!   --test leveling_seasonal_leaderboard_boundary_acceptance -- --ignored --test-threads=1
+//!   --test leveling_seasonal_leaderboard_boundary_acceptance -- --test-threads=1
 #[path = "support/rest_capture.rs"]
 mod rest_capture;
 
@@ -149,7 +149,6 @@ impl TestDb {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn routed_leaderboard_selected_season_flips_at_the_quarter_boundary() {
     assert_eq!(season_at(JUST_BEFORE_BOUNDARY), "2026-Q3");
     assert_eq!(season_at(AT_BOUNDARY), "2026-Q4");

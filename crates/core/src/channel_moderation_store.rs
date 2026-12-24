@@ -897,7 +897,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn channel_lane_blocks_distinct_keys_until_safe_release_or_finish() {
         let store = test_store().await;
         let first = ticket(&store, "first").await;
@@ -941,7 +940,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn finish_rolls_back_completion_and_lane_release_when_audit_fails() {
         let store = test_store().await;
         let winner = ticket(&store, "finish").await;
@@ -969,7 +967,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn finish_restoration_cleanup_is_atomic_and_generation_fenced() {
         let store = test_store().await;
         let winner = ticket_for_action(&store, "unlock", "moderation.unlock").await;
@@ -1018,7 +1015,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn stale_finish_cannot_audit_or_release_a_new_claim_generation() {
         let store = test_store().await;
         let old = ticket(&store, "renewed").await;
@@ -1061,7 +1057,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn lockdown_round_trip_stores_and_restores_exact_masks() {
         let store = test_store().await;
         let channel = "t-lock-roundtrip";
@@ -1111,7 +1106,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn repeated_lockdown_preserves_first_masks() {
         let store = test_store().await;
         let channel = "t-lock-repeat";
@@ -1156,7 +1150,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn live_unlock_refreshes_the_next_lockdown_seed_and_generation() {
         let store = test_store().await;
         let channel = "t-lock-refresh";
@@ -1206,7 +1199,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn delayed_unlock_cleanup_cannot_delete_a_later_lockdown() {
         let store = test_store().await;
         let channel = "t-lock-stale-cleanup";
@@ -1306,7 +1298,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn retried_cleanup_after_recreation_reports_stale() {
         let store = test_store().await;
         let channel = "t-lock-retry-cleanup";
@@ -1356,7 +1347,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn claim_complete_replay_refuses_reuse() {
         let store = test_store().await;
         let (guild, key) = ("g-claim", "t-claim-key");
@@ -1427,7 +1417,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn shared_timestamp_schema_preserves_channel_claim_and_audit_instants() {
         let store = test_store().await;
         let typed_columns: i64 = sqlx::query_scalar(
@@ -1506,7 +1495,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn release_returns_key_for_a_real_retry() {
         let store = test_store().await;
         let (guild, key) = ("g-release", "t-release-key");
@@ -1529,7 +1517,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn stale_claim_writes_cannot_affect_a_new_winner() {
         let store = test_store().await;
         let (guild, key) = ("g-stale", "key-stale");
@@ -1582,7 +1569,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn action_only_reuse_is_mismatch_in_flight_and_done() {
         let store = test_store().await;
         let (guild, key) = ("g-action", "key-action");
@@ -1611,7 +1597,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn timestamp_upgrade_preserves_legacy_rows_and_claim_generations() {
         let store = test_store().await;
         let claim = ticket(&store, "upgrade").await;
@@ -1650,7 +1635,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn shared_ledger_accepts_channel_and_member_timestamp_bindings() {
         let store = test_store().await;
         let types: Vec<String> = sqlx::query_scalar(
@@ -1697,7 +1681,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn audit_rows_are_written_once() {
         let store = test_store().await;
         let row = audit_row("audit-once", "moderation.lockdown", "locked_down");

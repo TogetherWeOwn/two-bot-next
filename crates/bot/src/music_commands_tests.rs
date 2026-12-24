@@ -2051,6 +2051,60 @@ async fn music_failure_in_a_flow_shows_its_reference_and_success_does_not() {
     }
 }
 
+#[tokio::test]
+async fn unavailable_lyrics_show_the_flow_reference_and_other_answers_do_not() {
+    let interaction = interaction(2, "10", "music", json!({"name": "lyrics", "type": 1}));
+    let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+    let unavailable = format!("Lyrics unavailable right now\n-# Ref: {reference}");
+    let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+    let lyrics = |text| json!({"kind": "lyrics", "description": text}).to_string();
+    let failed = lyrics("Lyrics unavailable right now");
+    let none = lyrics("No lyrics for this song");
+    for (case, voice, status, body, expected) in [
+        (
+            "Worker down",
+            Some(20),
+            "503 Down",
+            "".into(),
+            &*unavailable,
+        ),
+        ("provider down", Some(20), "200 OK", failed, &*unavailable),
+        ("not in voice", None, "200 OK", lyrics("La"), NOT_IN_VOICE),
+        (
+            "no lyrics",
+            Some(20),
+            "200 OK",
+            none,
+            "No lyrics for this song",
+        ),
+        ("lyrics", Some(20), "200 OK", lyrics("La"), "La"),
+    ] {
+        let (worker, _served) = serve(status, body).await;
+        let discord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = RoomHttp::for_loopback_test(discord.local_addr().unwrap().port()).unwrap();
+        let fixture = commands(Arc::new(worker));
+        let commands = MusicCommands {
+            guild_id: fixture.guild_id,
+            music: fixture.music,
+            replies: Arc::new(http),
+            jobs: fixture.jobs,
+            busy: fixture.busy,
+            owns: fixture.owns,
+            lyrics: fixture.lyrics,
+        };
+        commands.observe(&event, &cache(voice));
+        let exchange = async {
+            let ack = "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            exchange_open(&discord, ack).await;
+            exchange_open(&discord, ack).await.0
+        };
+        let edit = tokio::time::timeout(Duration::from_secs(5), exchange).await;
+        let edit = edit.expect("Discord received the defer and the lyrics edit");
+        let edit: Json = serde_json::from_str(edit.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(edit["embeds"][0]["description"], expected, "{case}");
+    }
+}
+
 const THIRD: &str = "22222222-3333-4444-8555-666666666666";
 
 fn lacks(mbid: &str, title: &str, artist: &str) -> Song {

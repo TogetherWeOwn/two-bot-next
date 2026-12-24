@@ -637,6 +637,17 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
         (format!("REVOKE SELECT ON public.members FROM {ro}"),
          format!("GRANT SELECT ON public.members TO {ro}")),
         (format!("GRANT {migrator} TO {ro}"), format!("REVOKE {migrator} FROM {ro}")),
+        (format!("GRANT SELECT ON public.retention_alerts TO {ro}"),
+         format!("REVOKE SELECT ON public.retention_alerts FROM {ro}")),
+        (format!("GRANT SELECT (removal_id) ON public.retention_purge_checks TO {ro}"),
+         format!("REVOKE SELECT (removal_id) ON public.retention_purge_checks FROM {ro}")),
+        ("GRANT SELECT ON public.retention_purge_checks TO PUBLIC".to_owned(),
+         "REVOKE SELECT ON public.retention_purge_checks FROM PUBLIC".to_owned()),
+        (format!("GRANT {runtime} TO {ro}"), format!("REVOKE {runtime} FROM {ro}")),
+        (format!("REVOKE UPDATE ON public.retention_alerts FROM {runtime}"),
+         format!("GRANT UPDATE ON public.retention_alerts TO {runtime}")),
+        (format!("REVOKE DELETE ON public.retention_purge_checks FROM {runtime}"),
+         format!("GRANT DELETE ON public.retention_purge_checks TO {runtime}")),
     ] {
         execute(pool, change.clone()).await?;
         require(!findings(pool, roles).await?.is_empty(), &format!("missed drift: {change}"))?;
@@ -1244,6 +1255,8 @@ async fn migrator_ro_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx:
         pool,
         ro,
         "SELECT version FROM public._sqlx_migrations; SELECT * FROM public.members; \
+         SELECT * FROM public.retention_guild_purge_queue; \
+         SELECT * FROM public.retention_deletion_requests; \
          SELECT * FROM public.discord_send_admission; \
          SELECT * FROM public.voice_create_reservations; SELECT * FROM public.events",
     )
@@ -1291,6 +1304,10 @@ async fn migrator_ro_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx:
         "SELECT * FROM web_v1.members",
         "SELECT * FROM public.member_erasure_audit",
         "SELECT * FROM public.invite_campaigns",
+        "SELECT * FROM public.retention_alerts",
+        "SELECT * FROM public.retention_purge_checks",
+        "COPY public.retention_alerts TO STDOUT",
+        "COPY public.retention_purge_checks (removal_id) TO STDOUT",
     ] {
         denied(pool, ro, sql).await?;
     }
@@ -1314,6 +1331,7 @@ async fn migrator_ro_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx:
         .execute(&probe)
         .await;
     probe.close().await;
+    read_only_login_probes(pool, roles, &login).await?;
     execute(pool, format!("REVOKE {ro} FROM {login}")).await?;
     execute(pool, format!("DROP ROLE {login}")).await?;
     require(
@@ -1321,6 +1339,48 @@ async fn migrator_ro_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx:
         "read-only login SET ROLE into migrator was not denied",
     )?;
     Ok(())
+}
+
+/// The staging check refuses a login that can read what the read-only group must not,
+/// whichever way it got there. Group verification cannot see a grant to the login itself.
+async fn read_only_login_probes(
+    pool: &PgPool,
+    roles: &[String],
+    login: &str,
+) -> Result<(), sqlx::Error> {
+    let ro = &roles[3];
+    let check = isolated(
+        include_str!("../../../sql/verify_read_only_login.sql"),
+        roles,
+    );
+    let options = pool.connect_options().as_ref().clone().username(login);
+    let options = options.options([("default_transaction_read_only", "on")]);
+    let passes = async || {
+        let probe = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await?;
+        let passes = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(check.clone()))
+            .fetch_one(&probe)
+            .await;
+        probe.close().await;
+        passes
+    };
+    require(passes().await?, "the read-only login did not pass")?;
+    for grant in [
+        "SELECT ON public.retention_alerts",
+        "SELECT (guild_purges_overdue) ON public.retention_alerts",
+        "SELECT ON public.retention_purge_checks",
+        "SELECT (removal_id) ON public.retention_purge_checks",
+    ] {
+        for grantee in [login, ro, "PUBLIC"] {
+            execute(pool, format!("GRANT {grant} TO {grantee}")).await?;
+            let passed = passes().await;
+            execute(pool, format!("REVOKE {grant} FROM {grantee}")).await?;
+            require(!passed?, &format!("login check missed GRANT {grant}"))?;
+        }
+    }
+    require(passes().await?, "the read-only login did not pass again")
 }
 
 /// Runs the login check as `login` the way the bot does: one read-only
@@ -2053,14 +2113,31 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
     let mut pending = Vec::new();
     for (version, migration) in &all {
         if !STAGING_LEDGER29.contains(version) {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(migration.clone()))
-                .execute(&migrator_pool)
+            execute(&migrator_pool, isolated(migration, &roles))
                 .await
                 .unwrap();
             pending.push(*version);
         }
     }
     require(!pending.is_empty(), "no pending migrations applied").unwrap();
+    // A deploy starts the bot on these tables before anyone applies the plan again.
+    for (role, may) in [(&roles[1], true), (&roles[3], false)] {
+        let right: bool = sqlx::query_scalar(
+            "SELECT bool_and(has_table_privilege($1::name, name, privilege) = $2)
+             FROM unnest(ARRAY['public.retention_alerts', 'public.retention_purge_checks']) AS name,
+                  unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS privilege",
+        )
+        .bind(role)
+        .bind(may)
+        .fetch_one(&migrator_pool)
+        .await
+        .unwrap();
+        require(
+            right,
+            "0513 must grant the runtime both tables and the plan role none",
+        )
+        .unwrap();
+    }
     two_bot_core::apply_web_contract(&migrator_pool)
         .await
         .unwrap();

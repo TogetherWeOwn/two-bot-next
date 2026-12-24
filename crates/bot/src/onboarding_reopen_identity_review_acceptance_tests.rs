@@ -70,7 +70,6 @@ async fn assert_no_opener_effects(db: &TestSchema, mock: &MockRest) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_worker_processes_registered_reopen_id_despite_stale_help_name() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -132,19 +131,16 @@ async fn worker_rejects(id: u64) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_worker_does_not_steal_registered_help_id_with_reopen_name() {
     worker_rejects(9002).await;
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_worker_rejects_unknown_id_in_known_scope_despite_reopen_name() {
     worker_rejects(9999).await;
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_registered_snapshot_keeps_existing_component_execution_control() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

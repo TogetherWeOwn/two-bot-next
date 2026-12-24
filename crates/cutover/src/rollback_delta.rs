@@ -194,11 +194,16 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "rank_snapshots", measure: TableMeasure::Columns(&["snapshot_at"]) },
     TableSpec { table: "rollback_journal", measure: TableMeasure::Columns(&["recorded_at"]) },
     TableSpec { table: "rollback_watermarks", measure: TableMeasure::Columns(&["updated_at"]) },
+    TableSpec { table: "retention_alerts", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec {
         table: "retention_deletion_requests",
         measure: TableMeasure::Columns(&["requested_at", "completed_at"]),
     },
     TableSpec { table: "retention_guild_purge_queue", measure: TableMeasure::Columns(&["enqueued_at"]) },
+    TableSpec {
+        table: "retention_purge_checks",
+        measure: TableMeasure::Unmeasurable("due_at is the deadline of the purge, not when the row was written", DISPOSITION_MANUAL_RECONCILE_REQUIRED),
+    },
     TableSpec { table: "scheduled_events", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "guild_event_tools", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "scheduled_events_claim", measure: TableMeasure::Columns(&["epoch"]) },

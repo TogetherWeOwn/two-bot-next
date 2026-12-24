@@ -44,10 +44,9 @@ pub(crate) fn db_class(error: &sqlx::Error) -> &'static str {
 
 /// Reason text for the gateway failure log line (TOG-25067): the
 /// `InvalidArgument` message verbatim, the [`db_class`] token for every
-/// other variant. Every `InvalidArgument` payload constructed on the gateway
-/// path is a string literal naming the failed inner step (never a URL,
-/// token or remote value); keep it that way — any other variant's `Display`
-/// can carry a connection URL or statement detail and must stay unlogged.
+/// other variant. `InvalidArgument` text must never carry a URL or token.
+/// Any other variant's `Display` can carry a connection URL or statement
+/// detail and must stay unlogged.
 #[must_use]
 pub(crate) fn failure_reason(error: &sqlx::Error) -> std::borrow::Cow<'_, str> {
     match error {

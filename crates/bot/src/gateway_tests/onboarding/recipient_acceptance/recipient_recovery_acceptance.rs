@@ -168,7 +168,6 @@ async fn wait_failure(case: &Case, runner: &Runner) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_recovery_concurrent_valid_jobs_and_sequence_redelivery_send_once() {
     let case = Case::new().await;
     let (mock, _) = recipient_discord(Evidence::Valid).await;

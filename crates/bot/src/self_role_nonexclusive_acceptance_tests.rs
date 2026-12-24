@@ -630,7 +630,6 @@ async fn assert_audit(
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn add_leaves_an_option_completed_by_another_event_after_prepare() -> TestResult {
     isolated(add_while_another_event_completes).await
 }
@@ -837,7 +836,6 @@ async fn settle_after_another_option_is_revoked(pool: PgPool) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn settlement_still_refuses_when_the_audited_option_reverted_unchanged() -> TestResult {
     isolated(settle_after_the_audited_option_reverts).await
 }
@@ -987,7 +985,6 @@ async fn compensation(pool: PgPool, case: Compensation) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn compensation_of_an_ambiguous_remove_does_not_restore_an_option_removed_meanwhile(
 ) -> TestResult {
     isolated(|pool| {
@@ -1107,7 +1104,6 @@ async fn replay(pool: PgPool, case: Replay) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn lease_expiry_replay_of_an_add_applies_only_the_audited_option() -> TestResult {
     isolated(|pool| replay(pool, Replay::Add)).await
 }
@@ -1184,7 +1180,6 @@ async fn interrupted(pool: PgPool, case: Interrupted) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn interrupted_exchange_recovery_does_not_restore_an_option_removed_meanwhile() -> TestResult
 {
     isolated(|pool| {
@@ -1326,7 +1321,6 @@ async fn idempotent_controls(pool: PgPool) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn live_hierarchy_validation_refuses_before_any_mutation_unchanged() -> TestResult {
     isolated(live_hierarchy_validation).await
 }
@@ -1358,7 +1352,6 @@ async fn live_hierarchy_validation(pool: PgPool) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn an_expired_claim_cannot_mutate_after_takeover_unchanged() -> TestResult {
     isolated(expired_claim_fence).await
 }

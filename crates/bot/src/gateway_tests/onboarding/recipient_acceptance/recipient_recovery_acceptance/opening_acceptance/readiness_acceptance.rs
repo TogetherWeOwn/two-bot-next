@@ -151,7 +151,6 @@ async fn recovery_finishes_after_ready(resume: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_gateway_recovery_finishing_after_ready_preserves_readiness() {
     recovery_finishes_after_ready(false).await;
 }

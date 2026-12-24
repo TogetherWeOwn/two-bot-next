@@ -5,6 +5,7 @@ mod common;
 use common::{MockRest, ScriptedResponse};
 use serde_json::{json, Value};
 use twilight_model::guild::Permissions;
+use two_bot_core::tickets::TranscriptNotice;
 use two_bot_discord::{
     executor::{ChannelPresence, TicketChannelRequest, TicketMessage},
     ActionExecutor,
@@ -119,9 +120,12 @@ async fn fixed_panel_and_controls_enforce_styles_and_controlled_mentions() {
     rest.post_ticket_message("600", TicketMessage::Panel)
         .await
         .unwrap();
-    rest.post_ticket_message("600", TicketMessage::Controls { opener_id: "500" })
-        .await
-        .unwrap();
+    for notice in [TranscriptNotice::NinetyDays, TranscriptNotice::TwoYears] {
+        let opener_id = "500";
+        rest.post_ticket_message("600", TicketMessage::Controls { opener_id, notice })
+            .await
+            .unwrap();
+    }
     let requests = mock.requests();
     let panel: Value = serde_json::from_slice(&requests[0].body).unwrap();
     let controls: Value = serde_json::from_slice(&requests[1].body).unwrap();
@@ -145,7 +149,15 @@ async fn fixed_panel_and_controls_enforce_styles_and_controlled_mentions() {
         controls["allowed_mentions"],
         json!({"parse":[],"roles":[],"users":["500"],"replied_user":false})
     );
-    assert!(controls["content"].as_str().unwrap().contains("90 days"));
+    let two_years: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert_eq!(
+        controls["content"],
+        "<@500> A staff member will help you.\nTranscripts are retained for 90 days after closing."
+    );
+    assert_eq!(
+        two_years["content"],
+        "<@500> A staff member will help you.\nTranscripts are retained for 2 years after closing."
+    );
     mock.shutdown().await;
 }
 

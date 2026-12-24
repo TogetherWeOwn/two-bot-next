@@ -214,7 +214,6 @@ fn last_reply(mock: &MockRest) -> String {
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn router_runs_create_signup_full_switch_leave_close_with_audit() {
     let db = TestDb::new().await;
     let mock = MockRest::start(
@@ -347,7 +346,6 @@ async fn router_runs_create_signup_full_switch_leave_close_with_audit() {
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn router_refuses_lfg_capacity_before_posting_and_names_the_close_command() {
     let db = TestDb::new().await;
     for n in 0..20 {
@@ -399,7 +397,6 @@ async fn router_refuses_lfg_capacity_before_posting_and_names_the_close_command(
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn router_persists_post_and_roles_before_discord_accepts() {
     let db = TestDb::new().await;
     let (mock, acceptance) = MockRest::start_gated(
@@ -454,7 +451,6 @@ async fn router_persists_post_and_roles_before_discord_accepts() {
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn router_recovers_ambiguous_post_by_own_nonce_without_duplicate_send() {
     let db = TestDb::new().await;
     let post = "lfg-7301";
@@ -497,7 +493,6 @@ async fn router_recovers_ambiguous_post_by_own_nonce_without_duplicate_send() {
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn router_cleans_failed_posts_but_preserves_unreadable_acceptance() {
     let db = TestDb::new().await;
     let cases = [
@@ -567,7 +562,6 @@ async fn router_cleans_failed_posts_but_preserves_unreadable_acceptance() {
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn router_recovers_persisted_post_without_replacing_closed_roles_or_signups() {
     let db = TestDb::new().await;
     let post = lfg::LfgPost {
@@ -641,7 +635,6 @@ async fn router_recovers_persisted_post_without_replacing_closed_roles_or_signup
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn router_refuses_cross_guild_post_targeting_including_id_only_leave() {
     let db = TestDb::new().await;
     let post = lfg::LfgPost {
@@ -706,7 +699,6 @@ async fn router_refuses_cross_guild_post_targeting_including_id_only_leave() {
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn router_fences_guild_permissions_and_disabled_announcements() {
     let db = TestDb::new().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
@@ -785,7 +777,6 @@ fn channel_requests_any(mock: &MockRest) -> usize {
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn router_refuses_invalid_close_ids_without_store_or_channel_mutation() {
     const REFUSAL: &str = "LFG id must be between 1 and 128 characters.";
     const MISSING_ROW: &str = "LFG was already closed or missing.";
@@ -1036,7 +1027,6 @@ fn channel_requests(mock: &MockRest, method: &str) -> usize {
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn rejected_signup_audit_reports_saved_join_and_audit_loss_without_refresh() {
     let db = TestDb::new().await;
     let post = "lfg-8101";
@@ -1079,7 +1069,6 @@ async fn rejected_signup_audit_reports_saved_join_and_audit_loss_without_refresh
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn rejected_close_audit_reports_saved_closure_and_audit_loss_without_refresh() {
     let db = TestDb::new().await;
     let post = "lfg-8201";
@@ -1134,7 +1123,6 @@ async fn rejected_close_audit_reports_saved_closure_and_audit_loss_without_refre
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn failed_refresh_patch_keeps_saved_signup_and_audit_with_warning_and_no_post() {
     let db = TestDb::new().await;
     let post = "lfg-8301";
@@ -1170,7 +1158,6 @@ async fn failed_refresh_patch_keeps_saved_signup_and_audit_with_warning_and_no_p
 }
 
 #[tokio::test]
-#[ignore = "needs agent-testdb or the CI service container"]
 async fn direct_replay_retries_refresh_without_duplicating_signup_audit_or_resurrecting_leaver() {
     let db = TestDb::new().await;
     let post = "lfg-8401";
@@ -1196,8 +1183,8 @@ async fn direct_replay_retries_refresh_without_duplicating_signup_audit_or_resur
     drop(rt);
     let fresh = db.fresh_pool().await;
     let replay_mock = MockRest::start(
-        vec![ScriptedResponse::status(200)],
-        ScriptedResponse::status(200),
+        vec![ScriptedResponse::json(200, json!({"id": "5000"}))],
+        ScriptedResponse::json(200, json!({"id": "5000"})),
     )
     .await;
     let executor = ActionExecutor::with_proxy("lfg-test-token".into(), Some(replay_mock.origin()))
@@ -1329,7 +1316,7 @@ async fn refuse_divergent_select(
         .await
         .unwrap();
     }
-    let mock = MockRest::start(vec![], ScriptedResponse::status(200)).await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5000"}))).await;
     let executor =
         ActionExecutor::with_proxy("lfg-test-token".into(), Some(mock.origin())).unwrap();
     let service = LfgInteractions::new(db.pool().clone());
@@ -1354,7 +1341,8 @@ async fn refuse_divergent_select(
     let fresh = db.independent_pool().await.unwrap();
     let before = select_snapshot(&fresh).await;
     assert_eq!(before["audits"].as_array().unwrap().len(), 1);
-    let replay_mock = MockRest::start(vec![], ScriptedResponse::status(200)).await;
+    let replay_mock =
+        MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5000"}))).await;
     let executor =
         ActionExecutor::with_proxy("lfg-test-token".into(), Some(replay_mock.origin())).unwrap();
     let restarted = LfgInteractions::new(fresh.clone());
@@ -1391,7 +1379,6 @@ async fn refuse_divergent_select(
 macro_rules! durable_select_divergence {
     ($name:ident, $original:expr, $divergent:expr, $guild:expr, $actor:expr) => {
         #[tokio::test]
-        #[ignore = "needs TWO_TEST_DATABASE_URL disposable database"]
         async fn $name() {
             refuse_divergent_select($original, $divergent, $guild, $actor).await;
         }
@@ -1463,7 +1450,6 @@ durable_select_divergence!(
 );
 
 #[tokio::test]
-#[ignore = "needs TWO_TEST_DATABASE_URL disposable database"]
 async fn durable_select_legacy_null_reason_cannot_prove_request_identity() {
     let db = durable_select_db().await;
     replay_post(db.pool(), "replay-a", GUILD).await;
@@ -1479,7 +1465,7 @@ async fn durable_select_legacy_null_reason_cannot_prove_request_identity() {
     assert_eq!(before["audits"].as_array().unwrap().len(), 1);
     assert!(before["audits"][0]["reason"].is_null());
     assert_eq!(before["signups"], json!([]));
-    let mock = MockRest::start(vec![], ScriptedResponse::status(200)).await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5000"}))).await;
     let executor =
         ActionExecutor::with_proxy("lfg-test-token".into(), Some(mock.origin())).unwrap();
     let service = LfgInteractions::new(fresh.clone());
@@ -1534,7 +1520,6 @@ async fn wait_for_select_lock(pool: &sqlx::PgPool, lock_type: &str) -> bool {
 }
 
 #[tokio::test]
-#[ignore = "needs TWO_TEST_DATABASE_URL disposable database"]
 async fn durable_select_concurrent_different_posts_serialize_before_the_first_audit_exists() {
     let db = durable_select_db().await;
     replay_post(db.pool(), "replay-a", GUILD).await;
@@ -1549,7 +1534,7 @@ async fn durable_select_concurrent_different_posts_serialize_before_the_first_au
         .execute(&mut *audit_gate)
         .await
         .unwrap();
-    let mock = MockRest::start(vec![], ScriptedResponse::status(200)).await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5000"}))).await;
     let first_service = LfgInteractions::new(db.pool().clone());
     let first_executor =
         ActionExecutor::with_proxy("lfg-test-token".into(), Some(mock.origin())).unwrap();

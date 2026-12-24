@@ -94,8 +94,10 @@ public.privacy_opt_out_audit r: actor text not null, guild_id text not null #2, 
 public.privacy_opt_outs r: guild_id text not null #1, member_id text not null, opted_out_at timestamp with time zone not null
 public.rank_ladder r: rank_key text not null, rank_label text not null, rank_order integer not null, role_id text
 public.rank_snapshots r: guild_id text not null #1, holders_count integer, member_count integer, rank_key text not null, snapshot_at text not null
-public.retention_deletion_requests r: completed_at timestamp with time zone, guild_id text not null #2, receipt_id text, request_id text not null, requested_at timestamp with time zone not null, status text not null, user_id text not null
-public.retention_guild_purge_queue r: enqueued_at timestamp with time zone not null, guild_id text not null #1
+public.retention_alerts r: created_at timestamp with time zone not null, guild_purges_overdue bigint not null, guild_purges_unconfirmed bigint not null, id uuid not null #1, next_attempt_at timestamp with time zone not null
+public.retention_deletion_requests r: completed_at timestamp with time zone, deadline_state text, guild_id text not null #2, receipt_id text, request_id text not null, requested_at timestamp with time zone not null, review_id uuid not null, status text not null, user_id text not null
+public.retention_guild_purge_queue r: enqueued_at timestamp with time zone not null, guild_id text not null #1, removal_id uuid not null
+public.retention_purge_checks r: due_at timestamp with time zone not null, finished boolean not null, overdue_alerted boolean not null, removal_id uuid not null, unconfirmed text not null
 public.rollback_journal r: id bigint not null #1, op text not null, pre_image text, recorded_at timestamp with time zone not null, row_identity text not null, table_name text not null
 public.rollback_watermarks r: last_journal_id bigint not null, table_name text not null, updated_at timestamp with time zone not null
 public.scheduled_events r: channel_id text, description text, event_id text not null #2, guild_id text not null #1, name text not null, starts_at text not null, status text not null, updated_at text not null
@@ -114,8 +116,8 @@ public.steam_member_games r: app_id bigint not null, discord_user_id text not nu
 public.steam_member_links r: discord_user_id text not null, guild_id text not null #1, last_synced_at timestamp with time zone, linked_at timestamp with time zone not null, profile_public boolean, steam_id64 text not null
 public.sticky_messages r: body text not null, channel_id text not null, claim_token text, claimed_at timestamp with time zone, created_at timestamp with time zone not null, created_by text not null, debounce_seconds integer not null, delivery_uncertain boolean not null, enabled boolean not null, guild_id text not null #1, last_message_id text, last_posted_at timestamp with time zone, updated_at timestamp with time zone not null, updated_by text not null
 public.stream_live_claims r: broadcaster_id text not null, channel_id text not null, claim_token text, claimed_at timestamp with time zone not null, content text not null, dedup_key text not null, delivered_at timestamp with time zone, message_id text, send_started_at timestamp with time zone, started_at text not null
-public.ticket_transcripts r: channel_id text not null, claimed_by text, content text not null, created_at text not null, guild_id text not null #2, message_count integer not null, opener_id text not null, purge_after text not null, ticket_id text not null
-public.tickets r: channel_id text, claimed_by text, closed_at text, closing_started_at text, created_at text not null, guild_id text not null #2, id text not null #1, opener_id text not null, status text not null
+public.ticket_transcripts r: channel_id text not null, claimed_by text, content text not null, created_at text not null, guild_id text not null #2, message_count integer not null, notice_receipt text, opener_id text not null, purge_after text not null, ticket_id text not null
+public.tickets r: channel_id text, claimed_by text, closed_at text, closing_started_at text, created_at text not null, guild_id text not null #2, id text not null #1, opener_id text not null, protected_channel_id text, status text not null, transcript_notice text, transcript_notice_receipt text
 public.voice_access_controls r: command_roles jsonb not null, guild_id text not null #1, required_role_id text, room_creation_enabled boolean not null
 public.voice_channel_templates r: channel_id text not null, guild_id text not null #1, name_template text not null, status_template text
 public.voice_command_role_members r: command text not null, guild_id text not null #1, role_id text not null

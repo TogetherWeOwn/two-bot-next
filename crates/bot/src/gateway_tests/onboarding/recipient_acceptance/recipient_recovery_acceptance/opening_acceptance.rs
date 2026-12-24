@@ -173,7 +173,6 @@ async fn opening_requires_dispatch(authentication: Authentication) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_gateway_cold_identify_waits_for_ready_before_claiming_retryable_welcome() {
     opening_requires_dispatch(Authentication::IdentifyReady).await;
 }
@@ -213,7 +212,6 @@ async fn omitted_flags_recovery(evidence: Evidence) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_omitted_bot_recovers_once_with_current_role_defaults() {
     omitted_flags_recovery(Evidence::OmittedBot).await;
 }
