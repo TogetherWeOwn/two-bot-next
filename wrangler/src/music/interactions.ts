@@ -132,17 +132,26 @@ export async function interaction(
   if (opened?.action === "lyrics" || opened?.action === "synced_lyrics") {
     if (!lyricsEnabled(env)) return Response.json({ type: 4, data: { flags: EPHEMERAL,
       embeds: [{ description: refusalContent(LYRICS_UNAVAILABLE) }], allowed_mentions: { parse: [] } } });
-    ctx.waitUntil((async () => {
-      let outcome: FollowupOutcome | undefined;
-      try {
-        outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView({ ...pressed, look: cardLook(payload.message) }, token, requestId);
-      } catch {
-        outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.editLyricsOutcome(application, token, refusalContent(LYRICS_UNAVAILABLE)));
-      }
-      if (outcome !== undefined) {
-        recordFollowup(ctx, requestId, "lyrics_initial", outcome);
-      }
-    })());
+    ctx.waitUntil(
+      (async () => {
+        let outcome: FollowupOutcome | undefined;
+        try {
+          outcome = await env.GUILD_MUSIC.getByName(pressed.guild).lyricView({ ...pressed, look: cardLook(payload.message) }, token, requestId);
+        } catch {
+          outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.editLyricsOutcome(application, token, refusalContent(LYRICS_UNAVAILABLE)));
+        }
+        if (outcome !== undefined) {
+          recordFollowup(ctx, requestId, "lyrics_initial", outcome);
+        }
+      })().catch((error: unknown) => {
+        console.warn(JSON.stringify({
+          event: "music_followup_handler_failed",
+          request_id: requestId,
+          delivery: "lyrics_initial",
+          error: error instanceof Error ? error.name : "unknown",
+        }));
+      }),
+    );
     return Response.json({ type: 5, data: { flags: EPHEMERAL } });
   }
   if (opened?.action === "settings") return await settingsResponse(payload, env, identity, until, true).catch(unavailable) ?? unavailable();
@@ -150,19 +159,28 @@ export async function interaction(
   if (opened?.action === "seek") return Response.json({ type: 4, data: seekPanel(env, identity, opened.marker, opened.revision, cardLook(payload.message).accent) });
   const pointer = INFO[opened?.action ?? ""];
   if (pointer) return Response.json({ type: 4, data: { content: pointer, flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
-  ctx.waitUntil((async () => {
-    let result: PressResult;
-    let rpcFailed = false;
-    try {
-      result = await env.GUILD_MUSIC.getByName(pressed.guild).press(pressed);
-    } catch {
-      rpcFailed = true;
-      result = UNAVAILABLE;
-    }
-    if (!result) return;
-    const { message } = typeof result === "string" ? { message: refusal(result, rpcFailed ? "rpc_failure" : "refused") } : result;
-    const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message));
-    recordFollowup(ctx, requestId, "card_reply", outcome);
-  })());
+  ctx.waitUntil(
+    (async () => {
+      let result: PressResult;
+      let rpcFailed = false;
+      try {
+        result = await env.GUILD_MUSIC.getByName(pressed.guild).press(pressed);
+      } catch {
+        rpcFailed = true;
+        result = UNAVAILABLE;
+      }
+      if (!result) return;
+      const { message } = typeof result === "string" ? { message: refusal(result, rpcFailed ? "rpc_failure" : "refused") } : result;
+      const outcome = await relayOutcome(() => env.DISCORD_FOLLOWUPS.deliverOutcome(application, token, message));
+      recordFollowup(ctx, requestId, "card_reply", outcome);
+    })().catch((error: unknown) => {
+      console.warn(JSON.stringify({
+        event: "music_followup_handler_failed",
+        request_id: requestId,
+        delivery: "card_reply",
+        error: error instanceof Error ? error.name : "unknown",
+      }));
+    }),
+  );
   return Response.json({ type: 6 });
 }
