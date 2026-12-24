@@ -35,7 +35,8 @@ impl LobbyBeacons {
         let member = member.id.get();
         let interaction = interaction.clone();
         let service = Arc::clone(self);
-        tokio::spawn(async move {
+        let flow = two_bot_discord::flow::interaction_meta(&interaction);
+        tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
             let _permit = permit;
             let Some(bot) = service
                 .bot_id()
@@ -87,7 +88,7 @@ impl LobbyBeacons {
                 .executor
                 .finish_interaction(interaction.application_id.get(), &interaction.token, reply)
                 .await;
-        });
+        }));
         true
     }
 
@@ -168,6 +169,7 @@ impl LobbyBeacons {
                 .await
                 .is_err()
         {
+            record_failure("lobby_store");
             return "I couldn’t save that preference. Try again.";
         }
         match mode {
@@ -191,6 +193,7 @@ impl LobbyBeacons {
             return UNAVAILABLE;
         };
         let Ok(_slot) = self.role_writes.try_lock() else {
+            record_failure("lobby_busy");
             return "A role change is in progress. Try again shortly.";
         };
         let guild = self.guild.to_string();
@@ -201,6 +204,7 @@ impl LobbyBeacons {
             .fetch_self_role_snapshot(&guild, &user, &bot.to_string())
             .await
         else {
+            record_failure("lobby_role");
             return UNAVAILABLE;
         };
         let panel = SelfRolePanel {
@@ -240,7 +244,10 @@ impl LobbyBeacons {
         {
             Ok(exchange) if exchange.result.is_ok() && add => "You’ll receive Voice Open pings.",
             Ok(exchange) if exchange.result.is_ok() => "You’ve dropped Voice Open pings.",
-            _ => "I couldn’t confirm the role change.",
+            _ => {
+                record_failure("lobby_role");
+                "I couldn’t confirm the role change."
+            }
         }
     }
 }
@@ -562,5 +569,90 @@ mod tests {
         server.abort();
         drop(service);
         db.close().await.expect("clean up fixture");
+    }
+
+    /// Presses lobby controls while Discord and the database are down, and
+    /// returns the one text the member sees for each.
+    async fn replies_while_down(controls: &[Interaction]) -> Vec<String> {
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(move |request: Request| {
+            let seen_tx = seen_tx.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                if parts.uri.path().contains("/guilds/") {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let bytes = axum::body::to_bytes(body, 4096)
+                    .await
+                    .expect("fixture body");
+                let body: Value = serde_json::from_slice(&bytes).expect("JSON body");
+                seen_tx.send(body).expect("record reply");
+                Json(json!({"id": "80"})).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let origin = format!("http://{}", listener.local_addr().expect("loopback"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(50))
+            .connect_lazy("postgres://fixture@127.0.0.1:1/fixture")
+            .expect("unreachable pool");
+        let service = lobby(
+            pool,
+            two_bot_discord::ActionExecutor::with_proxy("fixture".to_owned(), Some(origin))
+                .expect("loopback executor"),
+        );
+        let mut texts = Vec::new();
+        for control in controls {
+            let admission = ResponderAdmission::new();
+            assert!(service.dispatch(
+                control,
+                &two_bot_discord::command_identity::CommandIdentities::default(),
+                &admission,
+            ));
+            let every_permit = VOICE_RESPONDER_MAX_IN_FLIGHT as u32;
+            let _answered = tokio::time::timeout(
+                Duration::from_secs(5),
+                admission.permits.acquire_many(every_permit),
+            )
+            .await
+            .expect("the control was answered");
+            let mut shown = Vec::new();
+            while let Ok(body) = seen.try_recv() {
+                let content = body["content"]
+                    .as_str()
+                    .or(body["data"]["content"].as_str());
+                shown.extend(content.map(str::to_owned));
+            }
+            let [text] = shown.as_slice() else {
+                panic!("one member-visible text, got {shown:?}");
+            };
+            texts.push(text.clone());
+        }
+        server.abort();
+        texts
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_lobby_control_shows_a_reference() {
+        let quiet = |mode: &str| {
+            let options = json!([{"name": "mode", "type": 3, "value": mode}]);
+            control("quiet", 2, MEMBER, 70, options)
+        };
+        let role = |source| control("two:beacon:role:4", 3, MEMBER, source, Value::Null);
+        let shown =
+            replies_while_down(&[role(70), role(71), quiet("always"), quiet("session")]).await;
+        let reference = two_bot_core::reference::Reference::from_snowflake(10);
+        assert_eq!(
+            shown,
+            [
+                format!("{UNAVAILABLE}\n-# Ref: {reference}"),
+                UNAVAILABLE.to_owned(),
+                format!("I couldn’t save that preference. Try again.\n-# Ref: {reference}"),
+                "Join a voice channel to go quiet for this stay.".to_owned(),
+            ]
+        );
     }
 }

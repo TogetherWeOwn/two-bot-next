@@ -1183,6 +1183,24 @@ impl CommandRuntime {
             .is_some_and(|name| self.interactions.router.voice_owns_command(&name))
     }
 
+    /// Buttons and modals the voice sink answers, exactly once.
+    fn voice_control_owned(&self, interaction: &Interaction) -> bool {
+        use twilight_model::application::interaction::InteractionData;
+
+        let custom_id = match interaction.data.as_ref() {
+            Some(InteractionData::MessageComponent(data)) => &data.custom_id,
+            Some(InteractionData::ModalSubmit(data)) => &data.custom_id,
+            _ => return false,
+        };
+        voice_claims_custom_id(custom_id)
+            || (self.interactions.router.gates().voice
+                && two_bot_discord::lobby_beacon::decode(
+                    interaction,
+                    &self.executor.command_identities(),
+                )
+                .is_some())
+    }
+
     /// Yields `/music` only by an ID confirmed in this guild's receipt, never a name.
     pub(crate) fn music_owns_interaction(&self, interaction: &Interaction) -> bool {
         let identities = self.executor.command_identities();
@@ -1289,6 +1307,7 @@ impl CommandRuntime {
                 };
                 if self.yield_to_music(&interaction)
                     || self.voice_command_owned(&interaction)
+                    || self.voice_control_owned(&interaction)
                     || crate::onboarding::owns_welcome_preview(&interaction)
                     || crate::onboarding::is_preview_control(&interaction)
                     || crate::onboarding::is_start_control(&interaction)
@@ -1460,27 +1479,17 @@ impl CommandRuntime {
     /// not merely unserved. Voice-owned controls belong to the voice sink,
     /// which answers each exactly once; bot authors stay silent.
     async fn answer_stale_control(&self, interaction: &Interaction, routed: &RoutedInteraction) {
-        use two_bot_discord::lobby_beacon::decode;
-
-        let custom_id = match routed {
+        let unowned = matches!(
+            routed,
             RoutedInteraction::Component {
-                custom_id,
+                outcome: ComponentOutcome::Unknown,
+                ..
+            } | RoutedInteraction::Modal {
                 outcome: ComponentOutcome::Unknown,
                 ..
             }
-            | RoutedInteraction::Modal {
-                custom_id,
-                outcome: ComponentOutcome::Unknown,
-            } => custom_id,
-            _ => return,
-        };
-        if voice_claims_custom_id(custom_id)
-            || (self.interactions.router.gates().voice
-                && decode(interaction, &self.executor.command_identities()).is_some())
-        {
-            return;
-        }
-        if author_is_bot(interaction) {
+        );
+        if !unowned || self.voice_control_owned(interaction) || author_is_bot(interaction) {
             return;
         }
         self.answer(

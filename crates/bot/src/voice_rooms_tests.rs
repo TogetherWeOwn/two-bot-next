@@ -82,6 +82,8 @@ mod event_voice_category_acceptance;
 mod event_voice_channels_acceptance;
 #[path = "event_voice_channels_regression_tests.rs"]
 mod event_voice_channels_regression;
+#[path = "voice_failure_reference_tests.rs"]
+mod failure_reference;
 #[path = "voice_actor_fair_scheduling_acceptance_tests.rs"]
 mod fair_scheduling_acceptance;
 #[path = "voice_config_full_diff_acceptance_tests.rs"]

@@ -107,12 +107,13 @@ Example (field ordering is not a contract):
 Every member flow runs inside `two_bot_core::interaction_scope::run`, applied
 once where the bot spawns the flow's work (`two_bot_discord::flow`): shared
 command lanes (including custom commands), ticket components, busy replies,
-help and guild messages. The ordered gateway surfaces (RSVP, onboarding
-acknowledgement and jobs, voice rooms) are not yet scoped: their lines still
-carry `interaction_id`, and so the derived `ref`, wherever they log one. The
-scope is a task-local plus an `interaction` span, so the handler, store calls,
-follow-ups and work queued with `Instrument` all log the same `ref`,
-`interaction_id` and `command` without passing ids through call signatures.
+help, guild messages, voice-room interactions and lobby-beacon controls. The
+ordered gateway surfaces (RSVP, onboarding acknowledgement and jobs) are not
+yet scoped: their lines still carry `interaction_id`, and so the derived
+`ref`, wherever they log one. The scope is a task-local plus an `interaction`
+span, so the handler, store calls, follow-ups and work queued with `Instrument`
+all log the same `ref`, `interaction_id` and `command` without passing ids
+through call signatures.
 It adds no `.await` or I/O to the dispatch path.
 
 - `ref` is `Reference::from_snowflake(interaction_id)` (`crates/core/src/reference.rs`):
@@ -130,6 +131,10 @@ It adds no `.await` or I/O to the dispatch path.
   an existing component message and deferrals are never decorated, and the
   generic handler-failure copy already names the ref inline. Message flows
   (no interaction) log with a `ref` but never post one into a channel.
+- Voice-room replies follow the same rule through their own writer, and an
+  embed reply carries the line inside the embed. A store or Discord error, or a
+  voice worker that is cold, paused or silent, is a failure. A permission or
+  ownership refusal, a stale preview and a change that is still queued are not.
 - Each flow ends with one `interaction_completed` INFO line carrying `kind`,
   `outcome`, `error_class` (when failed) and `duration_ms`. Successful message
   flows stay silent, so volume tracks commands rather than chat. A dropped
