@@ -137,8 +137,6 @@ async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
     db.close().await;
 }
 
-/// The Worker suite proves its config builder passes each case's `env` to the
-/// container unchanged. Here a child process boots the gate from that `env`.
 #[test]
 fn poll_capture_gate_follows_the_deployment_config() {
     const CHILD: &str = "POLL_CAPTURE_CONFIG_CHILD";

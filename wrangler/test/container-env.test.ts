@@ -51,7 +51,6 @@ test("event-store capture bindings reach managed Containers but cannot be set by
   }
 });
 
-// The bot's poll capture gate runs on these same cases in gateway_tests/guild_dispatch_capture.rs.
 test("poll capture config reaches the Container as configured, prerequisites included", () => {
   const fixture = new URL("fixtures/event-store-polls.json", import.meta.url);
   const cases = JSON.parse(readFileSync(fixture, "utf8")) as { name: string; env: Record<string, string> }[];
