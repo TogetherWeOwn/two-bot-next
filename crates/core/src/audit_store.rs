@@ -13,8 +13,6 @@ use time::OffsetDateTime;
 
 use crate::audit::{delivery_nonce, AuditChannel, AuditEvent, AuditKind};
 
-pub const DELIVERY_LEASE_SECONDS: i64 = 300;
-pub const MAX_PENDING_ROWS: i64 = 25;
 /// Preflight-only failures park the row out of queue discovery for this long.
 /// Retry scheduling, never a POST attempt count; a later preparation clears it.
 pub const PREFLIGHT_DEFER_SECONDS: i64 = 60;

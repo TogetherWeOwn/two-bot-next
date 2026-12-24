@@ -286,36 +286,6 @@ async fn opt_out(
     Ok(OptOutOutcome::OptedOut(counts))
 }
 
-/// Whether the pair has a purge receipt younger than `cooldown_minutes`.
-/// Read-only inspection, not an authorization guard: member self-serve uses
-/// `opt_out_member_with_cooldown` to make the decision under the pair lock.
-/// Returns false when no receipt exists or the youngest receipt is older
-/// than the window. Read-only: no locks taken.
-pub async fn has_recent_opt_out(
-    db: &CutoverDb,
-    guild: &str,
-    member: &str,
-    cooldown_minutes: i32,
-) -> Result<bool, sqlx::Error> {
-    if !valid_identity(guild, member) {
-        return Err(sqlx::Error::InvalidArgument(
-            "invalid opt-out identity".into(),
-        ));
-    }
-    if cooldown_minutes <= 0 {
-        return Err(sqlx::Error::InvalidArgument(
-            "invalid opt-out cooldown".into(),
-        ));
-    }
-    let recent: bool = sqlx::query_scalar(RECENT_OPT_OUT_SQL)
-        .bind(guild)
-        .bind(member)
-        .bind(cooldown_minutes)
-        .fetch_one(db.pool())
-        .await?;
-    Ok(recent)
-}
-
 /// Remove the guild-scoped suppression row (opt-back-in). Returns true when
 /// a row was removed; afterwards the pair persists exactly as before the
 /// opt-out. Re-enabling writes no purge receipt: the receipt table records

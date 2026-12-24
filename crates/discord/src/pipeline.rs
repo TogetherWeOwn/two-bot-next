@@ -894,15 +894,6 @@ impl<
         }
     }
 
-    /// Stage a one-click expectation BEFORE the add call (see
-    /// [`ExpectedJoins::expect`]).
-    pub fn expect_join(&self, guild_id: Snowflake, member_id: Snowflake, source: String) {
-        self.expected_joins
-            .lock()
-            .expect("expected lock")
-            .expect(guild_id, member_id, source);
-    }
-
     /// Take the connect-time invite snapshot (mirrors the legacy `ClientReady`
     /// handler: per-guild baseline so the first join's growth diff measures
     /// against witnessed counters, not an empty table).

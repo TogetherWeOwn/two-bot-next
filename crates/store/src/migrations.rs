@@ -48,13 +48,3 @@ pub async fn migrate(pool: &Pool<Postgres>) -> Result<(), sqlx::Error> {
         .await
         .map_err(|e| sqlx::Error::Migrate(Box::new(e)))
 }
-
-/// Versions embedded in this build, ascending. Tests assert the foundation
-/// set is complete (0400–0405) without pinning the
-/// feature-block tail, which grows as slice cards land.
-#[must_use]
-pub fn embedded_versions() -> Vec<i64> {
-    let mut versions: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
-    versions.sort_unstable();
-    versions
-}
