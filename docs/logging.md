@@ -136,6 +136,8 @@ It adds no `.await` or I/O to the dispatch path.
   voice worker that is cold, paused or silent, is a failure. A permission or
   ownership refusal, a stale preview, a lobby card that closes during a press
   and a change that is still queued are not.
+- A lobby control above the responder's limit never runs, gets no reply and
+  finishes as `failed` (`lobby_dropped`).
 - A voice or lobby reply that Discord does not confirm is also a failure
   (`voice_delivery`, `lobby_delivery`), unless an earlier one is recorded. It is
   never retried, so the member may see no reference.

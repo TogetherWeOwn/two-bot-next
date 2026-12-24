@@ -15606,7 +15606,7 @@ where
             });
             if let Event::InteractionCreate(created) = event {
                 if let Ok(identities) = self.runtime.command_identities.read() {
-                    if beacon.dispatch(&created.0, &identities, &self.admission) {
+                    if beacon.dispatch(&created.0, &identities, &self.admission, received) {
                         return;
                     }
                 }
