@@ -101,6 +101,11 @@ until the durable hold allows it.
   so a slash command or a sticky does not have to wait for a whole burst of them. An
   answer that is still in line after 5 seconds is not sent and gets the same audit row.
 
+  The attempt row of a text command says how far it got. With the reason `queued` it was
+  never sent. If the bot stops then, it answers when Discord repeats the message after the
+  restart. `delivery_pending` is set just before the send. Without a result row, the
+  outcome is unknown, and the bot never sends that answer again.
+
   Some calls never wait for a lookup:
 
   - A staff audit post, because it goes out right after its permission. A refusal by the

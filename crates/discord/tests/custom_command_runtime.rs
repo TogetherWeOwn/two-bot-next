@@ -335,10 +335,11 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
     );
     expire_actor_window(&pool).await;
     assert!(
-        store::claim_text_attempt(&pool, "2222", "3333", "faq", 61, &two_bot_core::now_iso())
+        store::queue_text_attempt(&pool, "2222", "3333", "faq", 61, &two_bot_core::now_iso())
             .await
             .unwrap()
     );
+    assert!(store::start_text_attempt(&pool, 61).await.unwrap());
     assert_eq!(
         restarted
             .handle_message(&message(61, "!faq"), Unmatched, true, Some("Test guild"))
@@ -347,6 +348,24 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
         TextCommandOutcome::AlreadyAttempted
     );
     assert_eq!(mock.requests().len(), 1);
+
+    // A process that stopped while the member waited for a turn sent nothing.
+    expire_actor_window(&pool).await;
+    assert!(
+        store::queue_text_attempt(&pool, "2222", "3333", "faq", 62, &two_bot_core::now_iso())
+            .await
+            .unwrap()
+    );
+    let repeated = message(62, "!faq");
+    let another = runtime(pool.clone(), &mock, true);
+    let (a, b) = tokio::join!(
+        restarted.handle_message(&repeated, Unmatched, true, Some("Test guild")),
+        another.handle_message(&repeated, Unmatched, true, Some("Test guild")),
+    );
+    let outcomes = [a.unwrap(), b.unwrap()];
+    assert!(outcomes.contains(&TextCommandOutcome::Delivered));
+    assert!(outcomes.contains(&TextCommandOutcome::AlreadyAttempted));
+    assert_eq!(mock.requests().len(), 2);
     mock.shutdown().await;
     pool.close().await;
 }

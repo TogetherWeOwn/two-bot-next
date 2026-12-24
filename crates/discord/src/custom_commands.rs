@@ -565,75 +565,81 @@ impl CustomCommandRuntime {
         }
         let actor = message.author.id.to_string();
         if let Some(refusal) = self
-            .claim_text_attempt(&guild, &actor, &row.name, message.id.get(), &admitted_at)
+            .queue_text_attempt(&guild, &actor, &row.name, message.id.get(), &admitted_at)
             .await
             .map_err(|_| CustomCommandError::Storage)?
         {
-            // The stored attempt holds the window that applies.
-            self.text_cooldowns.lock().await.release(
-                guild_id,
-                message.author.id.get(),
-                message.id.get(),
-            );
+            self.release_text_cooldown(guild_id, message).await;
             return Ok(refusal);
         }
         let user_mention = format!("<@{}>", message.author.id);
         let channel_mention = format!("<#{}>", message.channel_id);
         // Remainder after the trigger token is the `{args}` input verbatim.
-        // The attempt is already claimed, so over-long input refuses before
-        // any send with a definitive failed result — no channel correction,
-        // mirroring render failures.
+        // Over-long input refuses before any send with a definitive failed
+        // result — no channel correction, mirroring render failures.
         let args = capture_prefix_args(&message.content);
-        if validate_args(args).is_err() {
-            let record =
-                AuditRecord::run(&guild, &actor, &row.name, false, Some(ARGS_TOO_LONG_REASON));
-            self.audit(&record, &format!("custom:text:result:{}", message.id))
-                .await?;
-            return Err(CustomCommandError::Render);
-        }
-        let rendered = render_prefix_response(
-            guild_name,
-            &row.template,
-            args,
-            &user_mention,
-            &message.author.name,
-            &channel_mention,
-        )
-        .map_err(|refusal| match refusal {
-            PrefixRenderRefusal::Context => CustomCommandError::Context,
-            PrefixRenderRefusal::Render => CustomCommandError::Render,
-        });
-        let (result, reason) = match rendered {
-            // An answer still in line when its member may ask again is not sent.
-            Ok(content) => match tokio::time::timeout(COOLDOWN, self.answer_turn.lock()).await {
-                Err(_) => (Err(CustomCommandError::NotSent), Some("not_sent")),
-                Ok(_turn) => {
-                    tokio::time::sleep(ANSWER_GAP).await;
-                    match self
-                        .executor
-                        .post_message_with_blocked_retry(
-                            &message.channel_id.to_string(),
-                            &content,
-                            Some(message.id.get()),
-                        )
-                        .await
-                    {
-                        Ok(_) => (Ok(()), None),
-                        Err(error) if error.is_admission_blocked() => {
-                            (Err(CustomCommandError::NotSent), Some("not_sent"))
-                        }
-                        Err(error) if error.is_safe_pre_mutation() => {
-                            (Err(CustomCommandError::Delivery), Some("delivery_failed"))
-                        }
-                        Err(_) => return Err(CustomCommandError::DeliveryUnknown),
-                    }
+        let rendered = if validate_args(args).is_err() {
+            Err((CustomCommandError::Render, ARGS_TOO_LONG_REASON))
+        } else {
+            render_prefix_response(
+                guild_name,
+                &row.template,
+                args,
+                &user_mention,
+                &message.author.name,
+                &channel_mention,
+            )
+            .map_err(|refusal| match refusal {
+                PrefixRenderRefusal::Context => {
+                    (CustomCommandError::Context, "context_unavailable")
                 }
-            },
-            Err(CustomCommandError::Context) => (
-                Err(CustomCommandError::Context),
-                Some("context_unavailable"),
-            ),
-            Err(error) => (Err(error), Some("render_failed")),
+                PrefixRenderRefusal::Render => (CustomCommandError::Render, "render_failed"),
+            })
+        };
+        // An answer still in line when its member may ask again is not sent.
+        let turn = match rendered {
+            Ok(_) => tokio::time::timeout(COOLDOWN, self.answer_turn.lock())
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        if turn.is_some() {
+            // Pause before the attempt starts: a stop that cancels one answer hands its
+            // turn to the next, which is then cancelled here while still `queued`.
+            tokio::time::sleep(ANSWER_GAP).await;
+        }
+        // Nothing was sent so far, so after a restart a repeat of this message starts
+        // over. From here on the outcome is unknown until there is a result.
+        if !store::start_text_attempt(&self.pool, message.id.get())
+            .await
+            .map_err(|_| CustomCommandError::Storage)?
+        {
+            self.release_text_cooldown(guild_id, message).await;
+            return Ok(TextCommandOutcome::AlreadyAttempted);
+        }
+        let (result, reason) = match (rendered, turn) {
+            (Err((error, reason)), _) => (Err(error), Some(reason)),
+            (Ok(_), None) => (Err(CustomCommandError::NotSent), Some("not_sent")),
+            (Ok(content), Some(_turn)) => {
+                match self
+                    .executor
+                    .post_message_with_blocked_retry(
+                        &message.channel_id.to_string(),
+                        &content,
+                        Some(message.id.get()),
+                    )
+                    .await
+                {
+                    Ok(_) => (Ok(()), None),
+                    Err(error) if error.is_admission_blocked() => {
+                        (Err(CustomCommandError::NotSent), Some("not_sent"))
+                    }
+                    Err(error) if error.is_safe_pre_mutation() => {
+                        (Err(CustomCommandError::Delivery), Some("delivery_failed"))
+                    }
+                    Err(_) => return Err(CustomCommandError::DeliveryUnknown),
+                }
+            }
         };
         self.audit(
             &AuditRecord::run(&guild, &actor, &row.name, result.is_ok(), reason),
@@ -644,8 +650,17 @@ impl CustomCommandRuntime {
         Ok(TextCommandOutcome::Delivered)
     }
 
-    /// Commit the attempt that permits one send, or say why there is none.
-    async fn claim_text_attempt(
+    /// The stored attempt of a refused message holds the window that applies.
+    async fn release_text_cooldown(&self, guild_id: u64, message: &Message) {
+        self.text_cooldowns.lock().await.release(
+            guild_id,
+            message.author.id.get(),
+            message.id.get(),
+        );
+    }
+
+    /// Commit the attempt that waits for its turn, or say why there is none.
+    async fn queue_text_attempt(
         &self,
         guild: &str,
         actor: &str,
@@ -659,7 +674,7 @@ impl CustomCommandRuntime {
                 .await?
             {
                 Some(TextCommandOutcome::CoolingDown)
-            } else if store::claim_text_attempt(&mut *tx, guild, actor, name, message, at).await? {
+            } else if store::queue_text_attempt(&mut *tx, guild, actor, name, message, at).await? {
                 None
             } else {
                 Some(TextCommandOutcome::AlreadyAttempted)

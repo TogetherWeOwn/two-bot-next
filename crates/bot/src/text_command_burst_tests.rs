@@ -22,14 +22,45 @@ const FIRST: u64 = 10_000;
 struct World {
     db: TestDatabase,
     mock: MockRest,
+    origin: String,
     runtime: Arc<CommandRuntime>,
     _guard: CommandDispatchGuard,
+}
+
+/// One start of the bot. Only the database outlives it.
+fn start_bot(db: &TestDatabase, origin: &str) -> (Arc<CommandRuntime>, CommandDispatchGuard) {
+    let lane = PgSendAdmission::new(db.pool().clone(), TOKEN).unwrap();
+    let runtime = CommandRuntime::new(
+        db.pool().clone(),
+        ActionExecutor::with_admission(TOKEN.to_owned(), Some(origin.to_owned()), Arc::new(lane))
+            .unwrap(),
+        router_with_commands(gates(true, false)),
+        GUILD,
+        true,
+    );
+    let vars = HashMap::from(
+        [
+            ("TWO_AUTOMATIONS", "1"),
+            ("TWO_TEXT_COMMANDS", "1"),
+            ("TWO_AUTOMOD", "0"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned())),
+    );
+    runtime.initialize_custom_commands_for_test(
+        GatewayCommandConfig::from_map_for_activation(GUILD, &vars, true).unwrap(),
+    );
+    let guard = runtime.dispatch_guard();
+    (runtime, guard)
 }
 
 impl World {
     /// A bot with `!faq`, a sticky that is due, and a Discord that takes
     /// `delay` for each answer.
     async fn new(delay: Duration) -> Self {
+        Self::with_first_answer(delay, delay).await
+    }
+
+    async fn with_first_answer(first: Duration, delay: Duration) -> Self {
         let url = std::env::var("TWO_TEST_DATABASE_URL")
             .expect("TWO_TEST_DATABASE_URL must name the disposable test bootstrap; never skip");
         let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
@@ -66,40 +97,35 @@ impl World {
         .await
         .expect("seed due sticky"));
 
-        let script = (0..200)
-            .map(|_| RestResponse {
-                status: 200,
-                body: None,
-                delay,
-            })
+        let answer = |delay| RestResponse {
+            status: 200,
+            body: None,
+            delay,
+        };
+        let script = std::iter::once(answer(first))
+            .chain((0..200).map(|_| answer(delay)))
             .collect();
         let (mock, origin) = MockRest::start_script(script).await;
-        let lane = PgSendAdmission::new(db.pool().clone(), TOKEN).unwrap();
-        let runtime = CommandRuntime::new(
-            db.pool().clone(),
-            ActionExecutor::with_admission(TOKEN.to_owned(), Some(origin), Arc::new(lane)).unwrap(),
-            router_with_commands(gates(true, false)),
-            GUILD,
-            true,
-        );
-        let vars = HashMap::from(
-            [
-                ("TWO_AUTOMATIONS", "1"),
-                ("TWO_TEXT_COMMANDS", "1"),
-                ("TWO_AUTOMOD", "0"),
-            ]
-            .map(|(key, value)| (key.to_owned(), value.to_owned())),
-        );
-        runtime.initialize_custom_commands_for_test(
-            GatewayCommandConfig::from_map_for_activation(GUILD, &vars, true).unwrap(),
-        );
-        let _guard = runtime.dispatch_guard();
+        let (runtime, _guard) = start_bot(&db, &origin);
         Self {
             db,
             mock,
+            origin,
             runtime,
             _guard,
         }
+    }
+
+    /// The bot stops where it is and starts again. The call that it was making
+    /// left the lane held, which ends by itself only after a minute.
+    async fn restart(&mut self) {
+        let (runtime, guard) = start_bot(&self.db, &self.origin);
+        drop(std::mem::replace(&mut self._guard, guard));
+        self.runtime = runtime;
+        sqlx::query("DELETE FROM public.discord_send_admission")
+            .execute(self.db.pool())
+            .await
+            .expect("free the lane");
     }
 
     /// Another Discord call of the bot that has the lane until it completes.
@@ -150,6 +176,24 @@ impl World {
                     .into_iter()
                     .map(|(id, result)| (id.rsplit(':').next().unwrap().parse().unwrap(), result))
                     .collect();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits until `count` commands have an attempt row, and returns the reasons.
+    async fn attempts(&self, count: usize) -> Vec<String> {
+        let end = Instant::now() + Duration::from_secs(4);
+        loop {
+            let rows: Vec<String> = sqlx::query_scalar(
+                "SELECT reason FROM automation_audit_log
+                 WHERE action = 'command.text_attempt' ORDER BY reason",
+            )
+            .fetch_all(self.db.pool())
+            .await
+            .expect("text command attempts");
+            if rows.len() >= count || Instant::now() >= end {
+                return rows;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -269,6 +313,42 @@ async fn a_blocked_lane_drops_no_command_and_no_unrelated_message() {
     assert!(world.receive(2, CHANNEL, "good evening"));
     assert_eq!(world.sticky_runs(2).await, ["post_failed", "ok"]);
     assert!(world.answers().await.is_empty(), "no answer comes late");
+    world.close().await;
+}
+
+/// The bot stops while Discord has one answer and the other members wait. Discord
+/// then repeats every message, as it does for events after the last checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_answers_who_was_waiting_and_repeats_no_uncertain_answer() {
+    let mut world = World::with_first_answer(Duration::from_secs(30), Duration::ZERO).await;
+    world.burst(MEMBERS);
+    world.attempts(MEMBERS as usize).await;
+    let end = Instant::now() + Duration::from_secs(4);
+    while world.answers().await.is_empty() && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let uncertain = world.answers().await;
+    assert_eq!(uncertain.len(), 1, "Discord has exactly one answer");
+
+    world.restart().await;
+    let attempts = world.attempts(MEMBERS as usize).await;
+    world.burst(MEMBERS);
+    let results = world.results(MEMBERS - 1).await;
+    let answers = world.answers().await;
+    let unanswered = (FIRST..FIRST + MEMBERS)
+        .filter(|id| !answers.contains_key(id))
+        .count();
+    assert_eq!(unanswered, 0, "members without an answer: {results:?}");
+    assert!(answers.values().all(|sent| *sent == 1), "{answers:?}");
+    for id in uncertain.keys() {
+        assert_eq!(results.get(id), None, "an unknown outcome stays unknown");
+    }
+    let count = |reason| attempts.iter().filter(|found| *found == reason).count();
+    assert_eq!(
+        (count("queued"), count("delivery_pending")),
+        (MEMBERS as usize - 1, 1),
+        "the records tell an unsent answer from an uncertain one"
+    );
     world.close().await;
 }
 

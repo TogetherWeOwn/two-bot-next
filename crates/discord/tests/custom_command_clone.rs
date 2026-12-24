@@ -119,7 +119,7 @@ impl Fixture {
         )
         .await
         .expect("source run history");
-        assert!(store::claim_text_attempt(
+        assert!(store::queue_text_attempt(
             db.pool(),
             GUILD,
             "7777",
@@ -129,6 +129,9 @@ impl Fixture {
         )
         .await
         .expect("source delivery/replay fence"));
+        assert!(store::start_text_attempt(db.pool(), PREFIX_MESSAGE)
+            .await
+            .expect("source send permit"));
         let fail_publication = Arc::new(AtomicBool::new(false));
         let failure = Arc::clone(&fail_publication);
         let http = MockRest::with_responder(move |request| {
