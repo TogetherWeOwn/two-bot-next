@@ -2960,3 +2960,270 @@ async fn a_lost_lfg_post_that_is_over_costs_no_click_and_loses_its_menu() {
     two_jobs_read_a_channel_in_turn(4081, true, true).await;
     two_jobs_read_a_channel_in_turn(4091, false, true).await;
 }
+
+/// Discord says with an accepted edit that the channel's limit is used up. The
+/// next edit there is not sent before the limit ends, and the bot gives up on
+/// it after five seconds. That edit is lost and ends the round. The next round, 15
+/// seconds after this one began, still sends the last edit of the other giveaway.
+#[tokio::test]
+async fn a_limited_channel_costs_no_other_giveaway_its_last_edit() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (limited_channel, lost_channel) = ("1550102030405060804", "1550102030405060805");
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let limited = create_giveaway(fixture.pool(), &mock, 871, "Limited", 90, 1).await;
+    let due = create_giveaway(fixture.pool(), &mock, 872, "Due", 90, 1).await;
+    let lost = create_giveaway(fixture.pool(), &mock, 873, "Lost", 90, 1).await;
+    let mut used_up = ScriptedResponse::json(200, json!({"id": "871"}));
+    for (name, value) in [
+        ("bucket", "edits"),
+        ("remaining", "0"),
+        ("reset-after", "8"),
+    ] {
+        let header = (format!("x-ratelimit-{name}"), value.to_owned());
+        used_up.headers.push(header);
+    }
+    answer(&answers, "871", used_up);
+    let giveaways = production(fixture.pool(), &mock);
+    place(fixture.pool(), &limited, limited_channel, "871", 50).await;
+    assert!(giveaways.refresh(GUILD).await.is_ok());
+    assert_eq!(edits_of(&mock, "871"), 1, "this edit uses up the limit");
+
+    place(fixture.pool(), &limited, limited_channel, "871", 20).await;
+    place(fixture.pool(), &due, CHANNEL, "872", 28).await;
+    place(fixture.pool(), &lost, lost_channel, "pending", 90 * MINUTE).await;
+    let history = history_with(lost_channel, "873", &lost);
+    answer(&answers, lost_channel, history);
+    let failed = giveaways.refresh(GUILD).await;
+    assert!(
+        matches!(failed, Err(GiveawayJobError::Rest(_))),
+        "the job reports the limited edit: {failed:?}"
+    );
+    assert_eq!(edits_of(&mock, "871"), 1, "nothing is sent into the limit");
+
+    sqlx::query("UPDATE giveaways SET ends_at = ends_at - interval '10 seconds' WHERE id = $1")
+        .bind(&due)
+        .execute(fixture.pool())
+        .await
+        .expect("the rest of the 15 seconds");
+    assert!(giveaways.refresh(GUILD).await.is_ok());
+    assert_eq!(edits_of(&mock, "872"), 1, "last edit of the other giveaway");
+    assert!(giveaways.refresh(GUILD).await.is_ok());
+    let row = giveaway_row(fixture.pool(), &lost).await;
+    assert_eq!(row.message_id, "873", "the search goes on");
+    assert_eq!(edits_of(&mock, "872"), 1);
+    fixture.close().await;
+}
+
+/// The bot's supervisor treats the two differently.
+#[tokio::test]
+async fn a_database_failure_is_not_reported_as_a_discord_failure() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let refused = create_giveaway(fixture.pool(), &mock, 881, "Refused", 90, 1).await;
+    let unsaved = create_giveaway(fixture.pool(), &mock, 882, "Unsaved", 90, 1).await;
+    place(fixture.pool(), &refused, CHANNEL, "881", 40 * MINUTE).await;
+    place(fixture.pool(), &unsaved, CHANNEL, "882", 50 * MINUTE).await;
+    answer(&answers, "881", ScriptedResponse::status(503));
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'made-up database failure'; END $$;
+         CREATE TRIGGER refuse BEFORE INSERT ON automation_audit_log FOR EACH ROW
+             WHEN (NEW.action = 'giveaway.refresh' AND NEW.target_key = '882')
+             EXECUTE FUNCTION refuse();",
+    )
+    .execute(fixture.pool())
+    .await
+    .expect("break the database for one giveaway");
+    let giveaways = GiveawayRuntime::new(fixture.pool().clone(), executor(&mock));
+    let failed = giveaways.refresh(GUILD).await;
+    assert!(
+        matches!(failed, Err(GiveawayJobError::Rest(_))),
+        "{failed:?}"
+    );
+    let failed = giveaways.refresh(GUILD).await;
+    assert!(
+        matches!(failed, Err(GiveawayJobError::Database(_))),
+        "{failed:?}"
+    );
+    assert_eq!(edits_of(&mock, "881"), 1);
+    fixture.close().await;
+}
+
+/// A known limit of the send lane. The search doesn't share it. The lane takes
+/// one call at a time, and a click waits for it for 2.5 seconds. While a slower
+/// read is on its way, the click gets no answer and no entry. The member has to
+/// click again, and that counts once.
+#[tokio::test]
+async fn any_slow_read_can_cost_a_click() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (answers, gate) = (Answers::default(), Arc::new(ResponseGate::default()));
+    let mock = start_answers(&answers, Some(Arc::clone(&gate))).await;
+    let open = create_giveaway(fixture.pool(), &mock, 901, "Open", 90, 1).await;
+    answer(&answers, CHANNEL, ScriptedResponse::json(200, json!([])));
+    let rest = production_executor(fixture.pool(), &mock);
+    let clicks = clicks(fixture.pool(), rest.clone());
+    let read = tokio::spawn(async move {
+        let history = format!("/channels/{CHANNEL}/messages?limit=1");
+        rest.get_json_strict(&history).await.is_ok()
+    });
+    gate.wait_for_request().await;
+    let click = button(902, ALICE, &format!("gw:{open}"));
+    assert!(clicks.handle(&click).await.unwrap());
+    assert!(!read.is_finished(), "the read is still on its way");
+    assert_eq!(entries(fixture.pool(), &open).await, 0, "the lost click");
+    gate.release();
+    assert!(read.await.unwrap());
+    let click = button(903, ALICE, &format!("gw:{open}"));
+    assert!(clicks.handle(&click).await.unwrap());
+    assert_eq!(entries(fixture.pool(), &open).await, 1, "the second click");
+    fixture.close().await;
+}
+
+/// Discord refuses the first of four slow countdown edits, which ends the round, and a
+/// member of another giveaway clicks meanwhile. Later rounds send every other edit once
+/// and look for the lost message.
+#[tokio::test]
+async fn a_click_costs_no_healthy_giveaway_its_edit() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let lost_channel = "1550102030405060806";
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let open = create_giveaway(fixture.pool(), &mock, 971, "Open", 300, 1).await;
+    let lost = create_giveaway(fixture.pool(), &mock, 972, "Lost", 90, 1).await;
+    place(fixture.pool(), &lost, lost_channel, "pending", 90 * MINUTE).await;
+    let history = history_with(lost_channel, "700", &lost);
+    answer(&answers, lost_channel, history);
+    let mut due = Vec::new();
+    for (id, status) in [(973, 404), (974, 200), (975, 200), (976, 404)] {
+        let message = id.to_string();
+        let giveaway = create_giveaway(fixture.pool(), &mock, id, &message, 90, 1).await;
+        let minutes = 30 + due.len() as i64;
+        place(
+            fixture.pool(),
+            &giveaway,
+            CHANNEL,
+            &message,
+            minutes * MINUTE,
+        )
+        .await;
+        let reply = ScriptedResponse::json(status, json!({"id": message}));
+        answer(&answers, &message, reply.delayed(SLOW));
+        due.push(message);
+    }
+    let receipt = ScriptedResponse::status(204);
+    let slow = std::time::Duration::from_millis(300);
+    answer(&answers, CLICK, receipt.delayed(slow));
+    let job = production(fixture.pool(), &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, "/messages/973").await;
+    the_first_click_counts(fixture.pool(), &mock, 977, &open).await;
+    assert!(round.await.unwrap().is_err(), "the job reports the refusal");
+
+    let job = production(fixture.pool(), &mock);
+    assert!(job.refresh(GUILD).await.is_err());
+    assert!(job.refresh(GUILD).await.is_ok());
+    for message in &due {
+        assert_eq!(edits_of(&mock, message), 1, "edits of {message}");
+    }
+    let row = giveaway_row(fixture.pool(), &lost).await;
+    assert_eq!(row.message_id, "700", "the search goes on");
+    assert_eq!(entries(fixture.pool(), &open).await, 1);
+    fixture.close().await;
+}
+
+/// Two pages of 1.5 seconds each would keep a click out for longer than it
+/// waits.
+#[tokio::test]
+async fn the_first_click_counts_between_two_pages_of_a_slow_search() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let open = create_giveaway(fixture.pool(), &mock, 961, "Open", 90, 1).await;
+    let lost = create_giveaway(fixture.pool(), &mock, 962, "Lost", 90, 1).await;
+    place(fixture.pool(), &lost, CHANNEL, "pending", 70 * MINUTE).await;
+    let page: Vec<Value> = (0..100)
+        .map(|n| {
+            json!({"id": common::fresh_message_id(n), "channel_id": CHANNEL,
+                   "author": {"id": "55"}, "components": []})
+        })
+        .collect();
+    let page = ScriptedResponse::json(200, json!(page));
+    answer(&answers, CHANNEL, page.delayed(SLOW));
+    let job = production(fixture.pool(), &mock);
+    let search = tokio::spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, "/messages?").await;
+    let last_page = history_with(CHANNEL, "700", &lost);
+    answer(&answers, CHANNEL, last_page.delayed(SLOW));
+    the_first_click_counts(fixture.pool(), &mock, 963, &open).await;
+    // The click also edits its giveaway's message. When that edit has the send
+    // lane, the search goes on in the next round.
+    let _ = search.await.unwrap();
+    let job = production(fixture.pool(), &mock);
+    assert!(job.refresh(GUILD).await.is_ok());
+    let row = giveaway_row(fixture.pool(), &lost).await;
+    assert_eq!(row.message_id, "700", "the search goes on");
+    fixture.close().await;
+}
+
+/// Staff can stop a giveaway while a round works. The round must not show it as open
+/// again.
+#[tokio::test]
+async fn a_round_shows_no_stopped_giveaway_as_open_again() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let slow = create_giveaway(fixture.pool(), &mock, 951, "Slow", 90, 1).await;
+    let cancelled = create_giveaway(fixture.pool(), &mock, 952, "Cancelled", 90, 1).await;
+    let paused = create_giveaway(fixture.pool(), &mock, 953, "Paused", 90, 1).await;
+    place(fixture.pool(), &slow, CHANNEL, "951", 30 * MINUTE).await;
+    place(fixture.pool(), &cancelled, CHANNEL, "952", 40 * MINUTE).await;
+    place(fixture.pool(), &paused, CHANNEL, "953", 50 * MINUTE).await;
+    let reply = ScriptedResponse::json(200, json!({"id": "951"}));
+    answer(
+        &answers,
+        "951",
+        reply.delayed(std::time::Duration::from_secs(1)),
+    );
+    let job = production(fixture.pool(), &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, "/messages/951").await;
+    tokio::join!(
+        staff(fixture.pool(), &mock, 954, "cancel", &cancelled),
+        staff(fixture.pool(), &mock, 955, "pause", &paused),
+    );
+    let _ = round.await.unwrap();
+    let job = production(fixture.pool(), &mock);
+    assert!(job.refresh(GUILD).await.is_ok());
+    let requests = mock.requests();
+    for message in ["952", "953"] {
+        let edits = |request: &&RestRequest| {
+            request.method == "PATCH" && request.path.ends_with(&format!("/messages/{message}"))
+        };
+        let last = requests.iter().rfind(edits).expect("an edit");
+        let card: Value = serde_json::from_slice(&last.body).unwrap();
+        let off = &card["components"][0]["components"][0]["disabled"];
+        assert_eq!(*off, true, "the button of {message}");
+    }
+    for (id, status) in [(&cancelled, "cancelled"), (&paused, "paused")] {
+        assert_eq!(status_and_message(fixture.pool(), id).await.0, status);
+    }
+    fixture.close().await;
+}

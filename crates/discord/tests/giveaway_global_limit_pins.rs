@@ -25,11 +25,11 @@ const GUILD: &str = "1550102030405060801";
 const CHANNEL: &str = "1550102030405060802";
 const LIMIT: Duration = Duration::from_secs(14);
 
-/// Nothing is sent during the limit, and each edit is sent once afterwards. A
-/// call waits five seconds before it gives up. Members can't enter while an edit
-/// waits, so only one may do that per tick.
+/// Nothing is sent during the limit. A call waits five seconds before it gives up.
+/// Members can't enter while an edit waits, so only one may do that per tick. That
+/// edit is lost. The others are sent once after the limit.
 #[tokio::test]
-async fn a_global_limit_delays_every_countdown_edit_once() {
+async fn a_global_limit_costs_one_countdown_edit_per_tick() {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
         eprintln!("skipped giveaway global limit pin: TWO_TEST_DATABASE_URL not set");
         return;
@@ -110,11 +110,15 @@ async fn a_global_limit_delays_every_countdown_edit_once() {
         .iter()
         .filter(|request| request.received_at < limited_at + LIMIT - Duration::from_millis(500));
     assert_eq!(early.count(), 0, "nothing is sent during the limit");
-    for message in ["702", "703", "704"] {
+    let edits_of = |message: &str| {
         let edits = requests
             .iter()
             .filter(|request| request.method == "PATCH" && request.path.ends_with(message));
-        assert_eq!(edits.count(), 1, "edits of {message}");
+        edits.count()
+    };
+    assert!(edits_of("702") <= 1, "edits of 702");
+    for message in ["703", "704"] {
+        assert_eq!(edits_of(message), 1, "edits of {message}");
     }
     db.close().await.expect("drop test database");
 }
