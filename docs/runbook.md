@@ -4187,7 +4187,9 @@ only when they use the same authoritative database. A held durable lane does
 not expire or clear on process restart.
 The paced floor is 110 ms (kick floor 350 ms). Sticky message POST and interaction
 callback/edit use single five-second attempts without that pacing path; a sticky
-POST failure releases its claim so later message activity can try again.
+POST that provably left nothing in the channel releases its claim so later message
+activity can try again. A lane refusal is such a proof, and the sticky first waits up
+to 2.5 seconds for the lane.
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 
@@ -4743,7 +4745,7 @@ database error belongs in these facts or command logs.
 
 Pause still requires an unclaimed open row. Resume locks the paused row and
 adds the nonnegative paused span before reopening entries. Extend locks an
-open or paused row, adds the validated duration and preserves its status.
+unclaimed open or paused row, adds the validated duration and preserves its status.
 Unknown/foreign targets, wrong states and invalid deadlines create neither a
 transition nor a success fact. Audit insertion failure rolls back the change
 and returns `Giveaway unavailable; try again later.` without a message refresh.

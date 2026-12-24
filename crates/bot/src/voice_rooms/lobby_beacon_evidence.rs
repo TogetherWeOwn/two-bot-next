@@ -183,6 +183,8 @@ pub struct BeaconState {
     pub dwell: HashMap<u64, Option<Dwell>>,
     pub cards: HashMap<u64, OpenCard>,
     pub live: Option<LiveGuild>,
+    /// Members whose role press is still being handled.
+    pub role_presses: HashSet<u64>,
     pub may_send: bool,
 }
 

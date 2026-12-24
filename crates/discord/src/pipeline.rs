@@ -72,6 +72,10 @@ pub struct JoinObservation {
 /// block or await: hand the join to a queue and return.
 pub trait JoinObserver: Send + Sync {
     fn observe_join(&self, join: JoinObservation);
+
+    /// Somebody joined whom the bot must not record. An observer that needs to know
+    /// who it is, or that stores something about them, ignores it.
+    fn observe_unrecorded_join(&self, _guild_id: u64, _joined_at_ms: i64) {}
 }
 
 /// A destructive-potential audit-log entry, handed to a runtime observer. No
@@ -86,10 +90,32 @@ pub struct AuditLogObservation {
     pub target_id: Option<u64>,
 }
 
+impl AuditLogObservation {
+    #[must_use]
+    pub fn new(entry: &twilight_model::guild::audit_log::AuditLogEntry) -> Option<Self> {
+        Some(Self {
+            guild_id: entry.guild_id?.get(),
+            entry_id: entry.id.get(),
+            action: entry.action_type,
+            executor_id: entry.user_id.map(|id| id.get()),
+            target_id: entry.target_id.map(|id| id.get()),
+        })
+    }
+}
+
 /// Receives audit-log entries from the serial gateway writer. Implementations
 /// must not block or await: hand the entry to a queue and return.
 pub trait AuditEntryObserver: Send + Sync {
     fn observe_audit_entry(&self, entry: AuditLogObservation);
+
+    /// The entry names somebody whom the bot must not record. Nothing of it may be
+    /// stored, and no store, log or message may name them.
+    fn observe_unrecorded_audit_entry(
+        &self,
+        _entry: AuditLogObservation,
+        _executor_on_record: bool,
+    ) {
+    }
 }
 
 /// One voice session boundary, handed to a runtime observer after the cache
@@ -847,6 +873,24 @@ impl<
         let _ = self.join_observer.set(observer);
     }
 
+    /// See [`JoinObserver::observe_unrecorded_join`].
+    pub fn observe_unrecorded_join(&self, guild_id: u64, joined_at_ms: i64) {
+        if let Some(observer) = self.join_observer.get() {
+            observer.observe_unrecorded_join(guild_id, joined_at_ms);
+        }
+    }
+
+    /// See [`AuditEntryObserver::observe_unrecorded_audit_entry`].
+    pub fn observe_unrecorded_audit_entry(
+        &self,
+        entry: AuditLogObservation,
+        executor_on_record: bool,
+    ) {
+        if let Some(observer) = self.audit_entry_observer.get() {
+            observer.observe_unrecorded_audit_entry(entry, executor_on_record);
+        }
+    }
+
     /// Register the audit-entry observer. First registration wins, like joins.
     pub fn set_audit_entry_observer(&self, observer: Arc<dyn AuditEntryObserver>) {
         let _ = self.audit_entry_observer.set(observer);
@@ -1383,16 +1427,11 @@ impl<
             }
             Event::GuildAuditLogEntryCreate(created) => {
                 self.cache.update(event);
-                if let (Some(observer), Some(guild_id)) =
-                    (self.audit_entry_observer.get(), created.guild_id)
-                {
-                    observer.observe_audit_entry(AuditLogObservation {
-                        guild_id: guild_id.get(),
-                        entry_id: created.id.get(),
-                        action: created.action_type,
-                        executor_id: created.user_id.map(|id| id.get()),
-                        target_id: created.target_id.map(|id| id.get()),
-                    });
+                if let (Some(observer), Some(entry)) = (
+                    self.audit_entry_observer.get(),
+                    AuditLogObservation::new(created),
+                ) {
+                    observer.observe_audit_entry(entry);
                 }
             }
             _ => {

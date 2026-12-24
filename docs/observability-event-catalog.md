@@ -51,6 +51,8 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `member dispatch outside the checkpoint guild` | `crates/bot/src/gateway.rs` (`run_shard`) | A member add, update or remove from another guild skips member effects and proceeds to checkpoint commit. The warning has fixed `msg` value `gateway_member_dispatch_skipped` and includes `dispatch_kind`, `source_guild_id`, `shard` and `sequence` |
 | `gateway onboarding job invalid` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Dispatch-worker durable onboarding payload failed to serialize; recorded as a typed error, checkpoint unchanged |
 | `onboarding interaction interrupted; member must reselect` | `crates/bot/src/gateway.rs` (`onboarding_queue`) | Durable onboarding job recovered without callback credentials; kept as interruption receipt |
+| `onboarding message outcome unknown; not sent again` | `crates/cutover/src/gateway_session.rs` (`recover_onboarding_jobs`) | A start found a welcome or goodbye whose send had begun; the job (`job_id`) is closed as `interrupted`, because the message may have arrived |
+| `queued onboarding message not sent` | `crates/bot/src/onboarding.rs` (`QueueRow::withheld`) | A queued welcome or goodbye was completed without its message; `reason` says what could not be proven about the job (`job_id`). See the [onboarding guide](onboarding-operator-guide.md#failure-signals-and-triage) |
 | `invite counter read unavailable; retaining snapshot` | `crates/bot/src/gateway.rs` (`HttpInvites::current`) | REST invite read failed; persisted baseline kept instead of an empty listing |
 | `interaction acknowledgement blocked; advancing past lost callback` | `crates/bot/src/gateway.rs` (`complete_acknowledgement`) | Ordered RSVP acknowledgement hit send-admission Blocked; checkpoint advances past the lost callback without replaying uncertain effects |
 | `interaction response failed; not replaying command` | `crates/bot/src/gateway.rs` (`complete_acknowledgement`, three sites) | Ordered RSVP preparation or completion failed without admission blockage; command advances without replaying uncertain effects |
@@ -534,10 +536,11 @@ continue to use `receiver_bind_failed`.
 
 | Event | Callsite (stable anchor) | Level | Fields | Meaning |
 | --- | --- | --- | --- | --- |
-| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: cumulative refusals for this responder instance | All 16 responder permits are occupied. The refused interaction sends no callback and runs no command; no detached busy-response task is started. |
+| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: cumulative unanswered interactions for this responder instance | All 16 responder permits are occupied. The refused interaction sends no callback and runs no command. For a voice-room interaction, all 8 busy replies are occupied too, and each one also logs `interaction_completed` with `error_class` `voice_dropped`. |
+| `voice busy reply failed; not retried` | `crates/bot/src/voice_rooms.rs` (`VoiceResponder::refuse_busy`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `error`: the bounded `RoomHttpError` text | All 16 responder permits were occupied and Discord did not confirm the one busy reply. The command did not run. |
 
-The counter increments on every refusal. The warning is sampled at most once
-per 60-second wall-clock window per responder, shared across guilds and
+The counter increments on every unanswered interaction. The warning is sampled
+at most once per 60-second wall-clock window per responder, shared across guilds and
 interaction kinds; suppressed warnings do not extend the window. `dropped`
 is a log field, not a metrics series. No interaction token, command arguments,
 member name or response body is logged. This execution bound is distinct from

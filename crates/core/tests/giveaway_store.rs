@@ -22,6 +22,7 @@
 //! boot runner applies, so neither copy can silently lose the constraint.
 
 use sqlx::types::time::OffsetDateTime;
+use two_bot_core::giveaway::MemberStanding;
 use two_bot_core::giveaway_store as store;
 use two_bot_core::giveaway_store::{NewDraw, NewGiveaway};
 use two_bot_testsupport::TestDatabase;
@@ -446,6 +447,71 @@ async fn pause_resume_extend_move_the_lifecycle() -> Result<(), sqlx::Error> {
             .is_none(),
         "a cancelled row does not extend"
     );
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+#[tokio::test]
+async fn extended_giveaway_is_not_drawn_before_its_new_end() -> Result<(), sqlx::Error> {
+    let Some(fixture) = connect("extended_giveaway_is_not_drawn_before_its_new_end").await else {
+        return Ok(());
+    };
+    let pool = fixture.pool().clone();
+    let claim_due = |now: i64, token: &'static str| {
+        let pool = pool.clone();
+        async move {
+            store::claim_due_giveaway(&pool, GUILD, at(now), at(now - 600), token)
+                .await
+                .map(|row| row.map(|row| row.id))
+        }
+    };
+    let extensions = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM automation_audit_log WHERE action = 'giveaway.extend'",
+        )
+        .fetch_one(&pool)
+    };
+
+    let drawn = Some("gw_drawn".to_owned());
+    store::create_giveaway(&pool, &new_giveaway("gw_drawn", at(3_600))).await?;
+    assert_eq!(claim_due(3_600, "stopped").await?, drawn);
+    let claimed = store::get_giveaway(&pool, GUILD, "gw_drawn").await?;
+    let refused = store::extend_giveaway(&pool, GUILD, "gw_drawn", 3_600, at(3_601)).await?;
+    assert_eq!(refused, None, "a claimed draw refuses the extension");
+    assert_eq!(
+        store::get_giveaway(&pool, GUILD, "gw_drawn").await?,
+        claimed
+    );
+    assert_eq!(extensions().await?, 0, "a refusal is not audited as done");
+    assert_eq!(claim_due(4_200, "next").await?, drawn, "the draw recovers");
+    let draw = new_draw("gw_drawn", 0, None, SEED_0);
+    assert!(
+        store::commit_draw_from(&pool, &draw, "next", at(4_200), "open")
+            .await?
+            .is_some()
+    );
+    let owed = store::list_owed_announcements(&pool, GUILD, at(4_200), 25).await?;
+    assert_eq!(owed.len(), 1, "its winners are still announced");
+
+    let open = Some("gw_open".to_owned());
+    store::create_giveaway(&pool, &new_giveaway("gw_open", at(3_600))).await?;
+    for (end, member) in [(4_200, "100000000000000001"), (4_800, "100000000000000002")] {
+        let extended = store::extend_giveaway(&pool, GUILD, "gw_open", 600, at(end - 599)).await?;
+        assert_eq!(extended, Some(at(end)));
+        assert_eq!(claim_due(end - 1, "early").await?, None);
+        let standing = MemberStanding {
+            role_ids: Vec::new(),
+            account_age_days: 0,
+            guild_age_days: 0,
+        };
+        assert_eq!(
+            store::admit_entry(&pool, GUILD, "gw_open", member, &standing, at(end - 1)).await?,
+            store::EntryAdmission::Entered
+        );
+        assert_eq!(claim_due(end, "failed").await?, open);
+        assert!(store::release_claim(&pool, GUILD, "gw_open", "failed", at(end)).await?);
+    }
+    assert_eq!(extensions().await?, 2);
     fixture.close().await.expect("drop test database");
     Ok(())
 }
