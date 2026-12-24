@@ -2,6 +2,8 @@
 //! the parent's guarded, isolated TestDb. All database tests are opt-in.
 #[path = "feed_list_pages_acceptance.rs"]
 mod feed_list_pages_acceptance;
+#[path = "help_replay.rs"]
+mod help_replay;
 
 use super::*;
 
