@@ -34,6 +34,8 @@ const HOME_ID: u64 = 444_444_444_444_444_444;
 const DOWN: RangeInclusive<u64> = 101..=102;
 /// In the same write as RESUMED.
 const BUFFERED: RangeInclusive<u64> = 201..=205;
+/// Pressed while the bot recovers, behind events that are not presses.
+const LATE: RangeInclusive<u64> = 301..=304;
 /// Pressed after recovery.
 const FRESH: RangeInclusive<u64> = 501..=501;
 
@@ -102,6 +104,14 @@ impl World {
             press["d"]["member"]["user"]["id"] = json!(member(id));
             self.offered_at.insert(id, tokio::time::Instant::now());
             self.push(session, "INTERACTION_CREATE", press["d"].take());
+        }
+    }
+
+    /// Events that are not presses.
+    fn noise(&mut self, session: usize, count: usize) {
+        for _ in 0..count {
+            let deleted = json!({"id":"7","channel_id":"10","guild_id":HOME});
+            self.push(session, "MESSAGE_DELETE", deleted);
         }
     }
 
@@ -612,7 +622,10 @@ impl Down {
     /// the presses in `again` once more, and Discord refused to acknowledge those
     /// twice. The choices ended as given.
     async fn each_press_once(&self, again: RangeInclusive<u64>, choices: &[(u64, Choice)]) {
-        let ids: Vec<u64> = DOWN.chain(BUFFERED).chain(FRESH).collect();
+        let mut ids: Vec<u64> = self
+            .discord
+            .see(|world| world.offered_at.keys().copied().collect());
+        ids.retain(|id| choices.iter().all(|(choice, _)| choice != id));
         let mut expected: BTreeMap<_, _> = ids
             .iter()
             .map(|id| {
@@ -1011,12 +1024,7 @@ async fn steady_input_does_not_postpone_the_new_session() {
     let mut sent = 0;
     tokio::time::timeout(Duration::from_secs(15), async {
         while down.discord.identifies() == 1 {
-            down.discord.change(|world| {
-                for _ in 0..20 {
-                    let deleted = json!({"id":"7","channel_id":"10","guild_id":HOME});
-                    world.push(0, "MESSAGE_DELETE", deleted);
-                }
-            });
+            down.discord.change(|world| world.noise(0, 20));
             sent += 20;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -1029,6 +1037,66 @@ async fn steady_input_does_not_postpone_the_new_session() {
         started.elapsed()
     );
     down.finish(bot, &memory, 0..=0, Choice::Routed, "steady input")
+        .await;
+}
+
+/// The dispatch queue has no room for the events in front of the press, and
+/// nothing leaves it while the save waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_behind_more_events_than_the_queue_holds_is_answered() {
+    let down = Down::alone().await;
+    let memory = Memory::cold(&down.db);
+    let hold = down.hold_saves().await;
+    let bot = down.start(&memory).await;
+    until("the buffered presses are read", || {
+        answers(&down.rest).contains_key(&CHOICE)
+    })
+    .await;
+    let late = *LATE.start();
+    down.discord.change(|world| {
+        world.noise(0, 2 * crate::dispatch::DISPATCH_BACKLOG);
+        world.press(0, late..=late);
+    });
+    until("the late press is acknowledged before the save", || {
+        answers(&down.rest).contains_key(&late)
+    })
+    .await;
+    assert_eq!(down.discord.identifies(), 1, "the save is still pending");
+    hold.rollback().await.unwrap();
+    until("the new session", || down.discord.identifies() == 2).await;
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "full queue")
+        .await;
+}
+
+/// Ordinary traffic, about 85 events a second and a press every second, goes on
+/// from RESUME until the bot has recovered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn presses_among_ordinary_traffic_are_answered_across_the_switch() {
+    let down = Down::new().await;
+    let memory = Memory::cold(&down.db);
+    let bot = down.start(&memory).await;
+    until("RESUME", || {
+        down.discord.see(|world| world.opened.len() == 2)
+    })
+    .await;
+    let mut presses = LATE.zip(1..).peekable();
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        down.discord.change(|world| {
+            // Discord sends to the session that is open now.
+            let session = world.sessions.len() - 1;
+            world.noise(session, 1);
+            if let Some((id, _)) =
+                presses.next_if(|(_, second)| started.elapsed() >= Duration::from_secs(*second))
+            {
+                world.press(session, id..=id);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    until("the new session", || down.discord.identifies() == 2).await;
+    down.answered(LATE).await;
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "ordinary traffic")
         .await;
 }
 
