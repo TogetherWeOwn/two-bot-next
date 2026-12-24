@@ -1,0 +1,13 @@
+[environment]
+python-version = "3.11"
+python-platform = "linux"
+extra-paths = [
+  "scripts",
+  "scripts/ci",
+  ".github/scripts",
+  "wrangler/scripts",
+  "tests/event_write_cutoff",
+  "tests/experiment-3458",
+  "tests/experiment-3468",
+  "tests/voice_templates",
+]

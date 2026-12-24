@@ -4,7 +4,7 @@ TEST_ARGS ?=
 
 export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 
-.PHONY: setup fmt fmt-check lint typecheck test deny build check check-changed staged staged-migrations
+.PHONY: setup fmt fmt-check lint typecheck test deny build check check-changed staged staged-migrations staged-python python-check
 
 setup:
 	cargo fetch --locked
@@ -36,7 +36,13 @@ check: fmt-check lint typecheck test deny
 check-changed:
 	bash scripts/check-changed.sh
 
-staged: staged-migrations
+python-check:
+	bash scripts/lint-python.sh
+
+staged-python:
+	@bash scripts/lint-python.sh --staged
+
+staged: staged-python staged-migrations
 	bash .config/rust-checks.sh all
 
 # Checks a copy of the tree Git is about to commit, not the working files. `write-tree`
