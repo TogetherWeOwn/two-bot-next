@@ -1754,3 +1754,203 @@ async fn an_old_lost_message_gets_its_turn_after_failing_channels() {
     let case = |id, newer| an_old_lost_message_gets_its_turn(id, newer, failure.clone());
     tokio::join!(case(1140, 99), case(1150, 100), case(1160, 101));
 }
+
+/// An open giveaway whose message is known, and a cancelled one whose message is
+/// lost in another channel. `production` reads that channel in its first round.
+async fn open_and_lost(
+    fixture: &Fixture,
+    mock: &MockRest,
+    answers: &Answers,
+    id: u64,
+) -> [String; 2] {
+    let pool = fixture.pool();
+    let open = create_giveaway(pool, mock, id, "Open", 300, 1).await;
+    let lost = create_giveaway(pool, mock, id + 1, "Lost", 90, 1).await;
+    place(pool, &lost, LOST_CHANNEL, "pending", 90 * MINUTE).await;
+    staff(pool, mock, id + 2, "cancel", &lost).await;
+    answer(
+        answers,
+        LOST_CHANNEL,
+        history_with(LOST_CHANNEL, "700", &lost),
+    );
+    [open, lost]
+}
+
+const LOST_CHANNEL: &str = "1550102030405060806";
+
+/// Discord answers the edit that turns a lost button off with 503. That says
+/// nothing about other channels. So the next click still counts and gets its
+/// answer, and the next countdown edit still goes out. When Discord accepts edits
+/// again, the button is turned off once.
+#[tokio::test]
+async fn a_closing_edit_that_gets_503_costs_no_click_and_no_countdown_edit() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let [open, _] = open_and_lost(&fixture, &mock, &answers, 1201).await;
+    answer(&answers, "700", ScriptedResponse::status(503));
+    let job = production(pool, &mock);
+    let clicks = clicks(pool, production_executor(pool, &mock));
+    for (round, member) in (1..=4).zip(1_550_102_030_405_061_000_u64..) {
+        while edits_of(&mock, "700") < round {
+            let _ = job.refresh(GUILD).await;
+        }
+        let click = button(member, &member.to_string(), &format!("gw:{open}"));
+        assert!(clicks.handle(&click).await.unwrap());
+        assert_eq!(entries(pool, &open).await, round as i64, "click {round}");
+        let reply = mock.requests().pop().expect("reply to the click");
+        let reply = String::from_utf8_lossy(&reply.body).into_owned();
+        assert!(reply.contains("You entered"), "click {round}: {reply}");
+    }
+    let due = create_giveaway(pool, &mock, 1204, "1204", 90, 1).await;
+    place(pool, &due, CHANNEL, "1204", 50 * MINUTE).await;
+    assert!(job.refresh(GUILD).await.is_ok(), "the countdown edit");
+    assert_eq!(edits_of(&mock, "1204"), 1, "the countdown edit");
+
+    answers.lock().unwrap().remove("700");
+    for _ in 0..30 {
+        let _ = job.refresh(GUILD).await;
+    }
+    assert_eq!(edits_of(&mock, "700"), 5, "turned off, and then left alone");
+    fixture.close().await;
+}
+
+/// A 503 does not say that the edit had no effect. The bot looks at the message
+/// before it edits it again.
+#[tokio::test]
+async fn a_closing_edit_that_took_effect_despite_a_503_is_not_repeated() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    let [_, lost] = open_and_lost(&fixture, &mock, &answers, 1211).await;
+    answer(&answers, "700", ScriptedResponse::status(503));
+    let job = production(fixture.pool(), &mock);
+    while edits_of(&mock, "700") == 0 {
+        let _ = job.refresh(GUILD).await;
+    }
+    let off = json!({"type": 2, "custom_id": format!("gw:{lost}"), "disabled": true});
+    let history = json!([{
+        "id": "700", "channel_id": LOST_CHANNEL, "author": {"id": "99"},
+        "components": [{"type": 1, "components": [off]}],
+    }]);
+    answer(&answers, LOST_CHANNEL, ScriptedResponse::json(200, history));
+    answers.lock().unwrap().remove("700");
+    for _ in 0..30 {
+        assert!(job.refresh(GUILD).await.is_ok());
+    }
+    assert_eq!(edits_of(&mock, "700"), 1, "no second edit");
+    assert_eq!(pages_of(&mock).len(), 2, "one more look");
+    fixture.close().await;
+}
+
+/// Discord never accepts the closing edit of one message. The bot tries it less
+/// and less often, and another lost message is still turned off.
+#[tokio::test]
+async fn a_closing_edit_that_always_gets_503_is_tried_less_often() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    open_and_lost(&fixture, &mock, &answers, 1221).await;
+    answer(&answers, "700", ScriptedResponse::status(503));
+    let job = production(pool, &mock);
+    for _ in 0..45 {
+        let _ = job.refresh(GUILD).await;
+    }
+    let edits = edits_of(&mock, "700");
+    assert!((5..=10).contains(&edits), "{edits} edits in 45 rounds");
+    let other = create_giveaway(pool, &mock, 1224, "Other", 90, 1).await;
+    place(pool, &other, CHANNEL, "pending", 90 * MINUTE).await;
+    staff(pool, &mock, 1225, "cancel", &other).await;
+    answer(&answers, CHANNEL, history_with(CHANNEL, "710", &other));
+    for _ in 0..30 {
+        let _ = job.refresh(GUILD).await;
+    }
+    assert_eq!(edits_of(&mock, "710"), 1, "the other message");
+    fixture.close().await;
+}
+
+/// Discord does not answer the closing edit at all. It may still work on it, so
+/// the send lane stays taken for up to a minute, as after every such edit. That
+/// may cost clicks. So the bot sends no other closing edit for an hour, also not
+/// for another message.
+#[tokio::test]
+async fn a_closing_edit_without_an_answer_is_the_only_one_for_an_hour() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    open_and_lost(&fixture, &mock, &answers, 1231).await;
+    let other = create_giveaway(pool, &mock, 1234, "Other", 90, 1).await;
+    place(pool, &other, CHANNEL, "pending", 90 * MINUTE).await;
+    staff(pool, &mock, 1235, "cancel", &other).await;
+    let slow = ScriptedResponse::json(200, json!({"id": "99"})).truncated_body();
+    answer(&answers, CHANNEL, history_with(CHANNEL, "710", &other));
+    answer(&answers, "700", slow.clone());
+    answer(&answers, "710", slow);
+    let job = production(pool, &mock);
+    let closings = || edits_of(&mock, "700") + edits_of(&mock, "710");
+    while closings() == 0 {
+        let _ = job.refresh(GUILD).await;
+    }
+    assert!(lane_is_taken(pool).await, "the outcome is unknown");
+    answers.lock().unwrap().remove("700");
+    answers.lock().unwrap().remove("710");
+    free_the_lane(pool).await;
+    for _ in 0..239 {
+        assert!(job.refresh(GUILD).await.is_ok());
+    }
+    assert_eq!(closings(), 1, "one closing edit in an hour");
+    for _ in 0..5 {
+        assert!(job.refresh(GUILD).await.is_ok());
+    }
+    assert_eq!(closings(), 3, "both messages are turned off");
+    fixture.close().await;
+}
+
+/// A 429 is a limit for the whole bot, also when only the closing edit gets it.
+/// So no other call goes out until the limit ends.
+#[tokio::test]
+async fn a_closing_edit_that_gets_429_holds_every_call_back() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let answers = Answers::default();
+    let mock = start_answers(&answers, None).await;
+    open_and_lost(&fixture, &mock, &answers, 1241).await;
+    answer(&answers, "700", ScriptedResponse::rate_limited(30.0, "30"));
+    let job = production(fixture.pool(), &mock);
+    while edits_of(&mock, "700") == 0 {
+        let _ = job.refresh(GUILD).await;
+    }
+    let sent = mock.requests().len();
+    let other = production_executor(fixture.pool(), &mock);
+    let path = format!("/channels/{CHANNEL}/messages?limit=1");
+    assert!(other.get_json_strict(&path).await.is_err());
+    assert_eq!(mock.requests().len(), sent, "refused before it is sent");
+    fixture.close().await;
+}
+
+async fn lane_is_taken(pool: &Pool<Postgres>) -> bool {
+    sqlx::query_scalar("SELECT bool_or(in_flight) FROM discord_send_admission")
+        .fetch_one(pool)
+        .await
+        .expect("read the lane")
+}
+
+/// A minute later.
+async fn free_the_lane(pool: &Pool<Postgres>) {
+    sqlx::query(
+        "UPDATE discord_send_admission SET in_flight_since_ms = in_flight_since_ms - 61000",
+    )
+    .execute(pool)
+    .await
+    .expect("a minute later");
+}
