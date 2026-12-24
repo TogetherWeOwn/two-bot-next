@@ -17,10 +17,15 @@ pub struct Error;
 pub enum DiscordError {
     #[error("offline Discord unavailable")]
     Unavailable(String),
+    #[error("offline Discord refusal")]
+    Rejected(String),
 }
 
 impl DiscordError {
     pub fn is_safe_pre_mutation(&self) -> bool {
+        false
+    }
+    pub fn is_admission_blocked(&self) -> bool {
         false
     }
 }
@@ -690,6 +695,16 @@ impl ActionExecutor {
         _channel: &str,
         _nonce: &str,
         _bot: u64,
+    ) -> Result<Option<String>, DiscordError> {
+        panic!("create is outside this offline acceptance slice")
+    }
+    pub async fn find_own_card(
+        &self,
+        _channel: &str,
+        _bot: u64,
+        _since: time::OffsetDateTime,
+        _custom_id: &str,
+        _nonce: &str,
     ) -> Result<Option<String>, DiscordError> {
         panic!("create is outside this offline acceptance slice")
     }

@@ -4567,9 +4567,29 @@ id; the server resolves guild, message, deadline, status, requirements and
 capacity.
 
 The giveaway row is recorded before its message posts. If sending or the
-message-id attachment fails, never blindly re-post: inspect the channel for
-a delivered message and cancel the recorded id if needed. An unconfirmed
-definition holds an active slot and takes no entries.
+message-id attachment fails, never blindly re-post. After two minutes
+`giveaway_countdown` looks for a delivered message with this giveaway's button
+and attaches it. This job runs only while `TWO_AUTOMATIONS` is on. While it is
+off, nothing looks for the message.
+
+A tick that has no countdown edit to send reads one page of 100 messages for one
+giveaway, and the next such tick goes on from there. If Discord does not answer,
+the job fails, the log says `giveaway message search failed` with the giveaway's
+id, and a later tick tries again. If staff pause the giveaway during the search,
+the bot attaches the message after the resume. If the giveaway is cancelled or
+drawn during the search, the bot turns the message's button off and leaves the
+recorded row as it is.
+
+The bot remembers a search only while it runs. If it restarts after the cancel or
+the draw and before that last edit, the message keeps its button and nothing
+looks for it again. The button refuses everyone. Delete the message by hand. The
+recorded row needs no change and holds no active slot.
+
+If the button of an open giveaway still refuses entries and the log has no such
+line, the bot did not find the message yet, or it lacks View Channel or Read
+Message History there. Correct the permission and restart the bot to make it look
+again. Otherwise delete the message if there is one, and cancel the recorded id,
+which holds an active slot.
 
 `giveaway_countdown` ticks every 15 seconds; durable claims permit at most
 one cosmetic refresh at each 1h, 10min, 1min and ending-soon threshold

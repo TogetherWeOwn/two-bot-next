@@ -403,7 +403,9 @@ impl LfgInteractions {
                                             "accepted message missing id".into(),
                                         )
                                     });
-                                    let recovered = if error.is_safe_pre_mutation() {
+                                    let never_sent = error.is_safe_pre_mutation()
+                                        || error.is_admission_blocked();
+                                    let recovered = if never_sent {
                                         None
                                     } else {
                                         executor
@@ -772,17 +774,28 @@ impl LfgInteractions {
         }
         let mut unrecovered = false;
         if post.message_id.is_none() {
-            match executor
-                .recover_message_by_nonce(&post.channel_id, &lfg::lfg_nonce(id), bot_user_id)
-                .await
-            {
+            let found = executor
+                .find_own_card(
+                    &post.channel_id,
+                    bot_user_id,
+                    parse(&post.created_at)?,
+                    &lfg::lfg_custom_id(id),
+                    &lfg::lfg_nonce(id),
+                )
+                .await;
+            match found {
                 Ok(Some(message_id)) => {
                     store::save_lfg_message_id(&self.pool, guild_id, id, &message_id).await?;
                 }
                 Ok(None) => unrecovered = true,
-                Err(_) => {
+                Err(DiscordError::Rejected(_)) => {
                     unrecovered = true;
-                    lifecycle_warning("lfg orphan recovery unreadable; closing retained row");
+                    lifecycle_warning("lfg orphan recovery refused; closing retained row");
+                }
+                // The message may be live, so keep the row until a read answers.
+                Err(error) if !expired => return Err(error.into()),
+                Err(_) => {
+                    lifecycle_warning("lfg orphan recovery unreadable; closing expired row");
                 }
             }
         }
