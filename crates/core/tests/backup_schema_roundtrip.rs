@@ -2394,6 +2394,11 @@ async fn v3_prefix_restores_into_migrated_schema_without_retaining_newer_target_
                 vec![vec![Some("true".into()), Some("0".into())]],
                 "only required singleton is initialized"
             );
+        } else if table == "retention_guild_purge_queue" {
+            assert_eq!(
+                &after[table], archived,
+                "a purge the target had waiting stays queued with its time"
+            );
         } else {
             assert!(
                 after[table].rows.is_empty(),
