@@ -1665,7 +1665,7 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
     sqlx::raw_sql(
         "UPDATE web_contract_meta
          SET guild_id = '100000000000000001', web_hides_synced_at = now(),
-             support_hides_confirmed_at = now();
+             support_hides_confirmed_at = now(), purged_guild_ids = '{100000000000000008}';
          INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
          VALUES ('100000000000000001', 42, '2025-01-01T00:00:00Z');
          INSERT INTO leaderboard_hides (guild_id, member_id) VALUES ('100000000000000001', '7');",
@@ -1762,7 +1762,8 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         assert_eq!(populated, 1);
         sqlx::query(
             "UPDATE web_contract_meta SET contract_version = $1, guild_id = 'destination',
-                 web_hides_synced_at = now(), support_hides_confirmed_at = now()",
+                 web_hides_synced_at = now(), support_hides_confirmed_at = now(),
+                 purged_guild_ids = '{100000000000000009}'",
         )
         .bind(installed)
         .execute(pool)
@@ -1801,6 +1802,16 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         assert!(
             !known,
             "boards withhold until the website sends its list and staff confirm again"
+        );
+        let purged: Vec<String> =
+            sqlx::query_scalar("SELECT purged_guild_ids FROM web_contract_meta")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            purged,
+            ["100000000000000008", "100000000000000009"],
+            "rows from before a guild purge do not undo it"
         );
         let hides: Vec<(String, String)> =
             sqlx::query_as("SELECT member_id, source FROM leaderboard_hides")

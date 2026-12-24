@@ -89,6 +89,7 @@ impl TestDb {
             .expect("create migrated test database; no credential fallback");
         let pool = fixture.pool().clone();
         sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+            .bind(GUILD.to_string())
             .execute(&pool)
             .await
             .expect("known website hides");

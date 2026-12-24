@@ -209,6 +209,7 @@ async fn leaderboard_success_completes_via_edit_with_current_season_values() {
         .await
         .expect("migrated test database; no credential fallback");
     sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .bind(GUILD_S)
         .execute(db.pool())
         .await
         .expect("known website hides");

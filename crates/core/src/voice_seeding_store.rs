@@ -516,9 +516,9 @@ pub async fn set_leaderboard_opt_out<'e>(
 
 /// Replace every website hide with the website's full list as of `as_of_ms`.
 /// Returns false, and changes nothing, when a list at least as new already
-/// landed, the database belongs to another guild, a guild purge deleted hides
-/// here, or `as_of_ms` is over a minute ahead: storing that time would refuse
-/// every correct list until then.
+/// landed, the database belongs to another guild, or `as_of_ms` is over a
+/// minute ahead: storing that time would refuse every correct list until then.
+/// A staff confirmation given for another guild no longer counts.
 pub async fn replace_web_hides(
     pool: &PgPool,
     guild: u64,
@@ -530,11 +530,12 @@ pub async fn replace_web_hides(
     let mut tx = pool.begin().await?;
     let newer = sqlx::query(
         "UPDATE web_contract_meta
-         SET web_hides_synced_at = $2::text::timestamptz
+         SET web_hides_synced_at = $2::text::timestamptz, hides_guild_id = $1,
+             support_hides_confirmed_at = CASE WHEN hides_guild_id = $1
+                                               THEN support_hides_confirmed_at END
          WHERE singleton AND COALESCE(guild_id, $1) = $1
            AND COALESCE(web_hides_synced_at < $2::text::timestamptz, true)
-           AND $2::text::timestamptz <= now() + interval '1 minute'
-           AND server_purged_at IS NULL",
+           AND $2::text::timestamptz <= now() + interval '1 minute'",
     )
     .bind(&guild)
     .bind(&as_of)
@@ -578,6 +579,7 @@ pub async fn support_coverage(pool: &PgPool, guild: u64) -> Result<(i64, bool), 
         "SELECT (SELECT count(*) FROM leaderboard_hides WHERE guild_id = $1 AND source = 'support'),
                 EXISTS (SELECT FROM web_contract_meta
                         WHERE singleton AND COALESCE(guild_id, $1) = $1
+                          AND hides_guild_id = $1
                           AND support_hides_confirmed_at IS NOT NULL)",
     )
     .bind(guild.to_string())
@@ -587,7 +589,8 @@ pub async fn support_coverage(pool: &PgPool, guild: u64) -> Result<(i64, bool), 
 
 /// Confirm or withdraw that coverage. Both services withhold their boards until
 /// it is confirmed. No hide changes either way. Returns false for another
-/// guild's database, and refuses to confirm once a guild purge deleted hides here.
+/// guild's database, and refuses to confirm once a guild purge deleted this
+/// guild's hides here. A website list given for another guild no longer counts.
 pub async fn set_support_coverage(
     pool: &PgPool,
     guild: u64,
@@ -595,9 +598,12 @@ pub async fn set_support_coverage(
 ) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE web_contract_meta
-         SET support_hides_confirmed_at = CASE WHEN $2 THEN now() END
+         SET support_hides_confirmed_at = CASE WHEN $2 THEN now() END,
+             hides_guild_id = CASE WHEN $2 THEN $1 ELSE hides_guild_id END,
+             web_hides_synced_at = CASE WHEN NOT $2 OR hides_guild_id = $1
+                                        THEN web_hides_synced_at END
          WHERE singleton AND COALESCE(guild_id, $1) = $1
-           AND NOT ($2 AND server_purged_at IS NOT NULL)",
+           AND NOT ($2 AND $1 = ANY (purged_guild_ids))",
     )
     .bind(guild.to_string())
     .bind(confirmed)

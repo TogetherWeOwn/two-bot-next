@@ -338,6 +338,8 @@ pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     ("web_contract_meta", "web_hides_synced_at"),
     // A support hide recorded after the backup is gone, so staff confirm again.
     ("web_contract_meta", "support_hides_confirmed_at"),
+    // The guild those two were given for goes with them.
+    ("web_contract_meta", "hides_guild_id"),
     // Names a row of retention_purge_checks, which is not archived. A restored purge
     // must raise its alert again rather than count on one that may be lost.
     ("retention_guild_purge_queue", "removal_id"),

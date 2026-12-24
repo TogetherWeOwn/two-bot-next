@@ -71,6 +71,7 @@ async fn both_member_projections_filter_bots_exclusions_and_opt_outs() {
     let state: (bool, Option<String>, bool) = sqlx::query_as(known).fetch_one(pool).await.unwrap();
     assert_eq!(state, (false, None, true));
     sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .bind("1")
         .execute(pool)
         .await
         .unwrap();

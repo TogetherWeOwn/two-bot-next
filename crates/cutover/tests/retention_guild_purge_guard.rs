@@ -11,6 +11,7 @@
 //! user data, no secrets in code or comments.
 
 use sqlx::PgPool;
+use two_bot_core::leveling_store::seasonal_leaderboard;
 use two_bot_core::voice_seeding_store::{replace_web_hides, set_support_coverage};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::retention::{
@@ -418,19 +419,18 @@ async fn unrelated_pending_does_not_hide_internal_guard() {
     db.close().await.unwrap();
 }
 
-/// A guild purge takes every hide, and nothing shows whose they were. Its time
-/// keeps both boards and the profile voice line of that guild's database closed
-/// for good: no staff confirmation, website list, direct write or contract replay
-/// reopens them. Another guild's database stays open, and purge counts and the
-/// dry run are unchanged.
+/// A guild purge takes every hide of that guild, and nothing shows whose they
+/// were. Whatever guild the database is bound to, that guild's boards and profile
+/// voice line stay closed for good: no staff confirmation, website list or contract
+/// replay reopens them. Another guild opens as before with its hides honored, steps
+/// given for one guild never open another, and purge counts and the dry run are
+/// unchanged.
 #[tokio::test]
-async fn guild_purge_closes_the_boards_of_that_guild_for_good() {
+async fn guild_purge_closes_that_guild_for_good_and_no_other() {
+    const NEVER_PURGED: &str = "333333333333333335";
+    const SEASON: &str = "2026-Q4";
     let mut purged = Vec::new();
-    for (bound_to, closed) in [
-        (Some(GONE_GUILD), true),
-        (None, true),
-        (Some(OTHER_GUILD), false),
-    ] {
+    for bound_to in [Some(GONE_GUILD), None, Some(OTHER_GUILD)] {
         let Some(db) = database().await else { return };
         let pool = db.pool();
         two_bot_core::apply_web_contract(pool).await.unwrap();
@@ -445,6 +445,7 @@ async fn guild_purge_closes_the_boards_of_that_guild_for_good() {
         .await
         .unwrap();
         sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+            .bind(GONE_GUILD)
             .execute(pool)
             .await
             .unwrap();
@@ -453,14 +454,12 @@ async fn guild_purge_closes_the_boards_of_that_guild_for_good() {
             .execute(pool)
             .await
             .unwrap();
-        let state = "SELECT count(*) FILTER (WHERE server_purged_at IS NOT NULL) * 10
-                          + count(*) FILTER (WHERE web_hides_synced_at IS NOT NULL
-                                               AND support_hides_confirmed_at IS NOT NULL)
-                     FROM web_contract_meta";
+        let listed = "SELECT count(*) FROM web_contract_meta, unnest(purged_guild_ids) AS guild
+                      WHERE guild = '333333333333333333'";
         handle_guild_delete(pool, GONE_GUILD, None).await.unwrap();
 
         let dry = run_retention(pool, RetentionMode::DryRun).await.unwrap();
-        assert_eq!(count(pool, state).await, 1, "the dry run changes nothing");
+        assert_eq!(count(pool, listed).await, 0, "the dry run changes nothing");
         let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
         assert_eq!(live.guild_rows_purged, dry.guild_rows_purged);
         assert_eq!(
@@ -473,54 +472,102 @@ async fn guild_purge_closes_the_boards_of_that_guild_for_good() {
             1,
             "only the other guild's hide survives"
         );
+        assert_eq!(count(pool, listed).await, 1, "bound to {bound_to:?}");
 
-        // Members come back with new activity, and everything that could vouch
-        // for the hides again tries to.
+        // Members of both guilds come back with new activity, and everything that
+        // could vouch for the hides again tries to.
         for guild in [GONE_GUILD, OTHER_GUILD] {
-            sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
+            for member in [MEMBER, PENDING_MEMBER] {
+                sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
+                    .bind(guild)
+                    .bind(member)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO member_season_xp (guild_id, season_id, member_id, seasonal_xp, updated_at)
+                     VALUES ($1, $3, $2, 100, now())",
+                )
                 .bind(guild)
-                .bind(PENDING_MEMBER)
+                .bind(member)
+                .bind(SEASON)
                 .execute(pool)
                 .await
                 .unwrap();
-            sqlx::query(
-                "INSERT INTO voice_seeding_daily
-                   (guild_id, member_id, utc_day, season_id, sparks_started, qualified_starter_day)
-                 VALUES ($1, $2, (now() AT TIME ZONE 'UTC')::date,
-                         to_char(date_trunc('week', now() AT TIME ZONE 'UTC'), 'YYYY-\"Q\"Q'), 1, true)",
-            )
-            .bind(guild)
-            .bind(PENDING_MEMBER)
-            .execute(pool)
-            .await
-            .unwrap();
+                sqlx::query(
+                    "INSERT INTO voice_seeding_daily
+                       (guild_id, member_id, utc_day, season_id, sparks_started, qualified_starter_day)
+                     VALUES ($1, $2, (now() AT TIME ZONE 'UTC')::date,
+                             to_char(date_trunc('week', now() AT TIME ZONE 'UTC'), 'YYYY-\"Q\"Q'), 1, true)",
+                )
+                .bind(guild)
+                .bind(member)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
         }
-        let guild: u64 = bound_to.unwrap_or(GONE_GUILD).parse().unwrap();
-        let confirmed = set_support_coverage(pool, guild, true).await.unwrap();
+        two_bot_core::apply_web_contract(pool).await.unwrap();
+        two_bot_store::apply_web_contract(pool).await.unwrap();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64;
-        let listed = replace_web_hides(pool, guild, now_ms, &[]).await.unwrap();
-        assert_eq!((confirmed, listed), (!closed, !closed));
-        let blanket =
-            sqlx::query("UPDATE web_contract_meta SET support_hides_confirmed_at = now()")
-                .execute(pool)
-                .await;
-        assert_eq!(blanket.is_err(), closed, "a direct confirmation");
-        two_bot_core::apply_web_contract(pool).await.unwrap();
-        two_bot_store::apply_web_contract(pool).await.unwrap();
+        for (step, guild) in [GONE_GUILD, OTHER_GUILD].into_iter().enumerate() {
+            let id: u64 = guild.parse().unwrap();
+            let at = now_ms + step as i64;
+            let landed = replace_web_hides(pool, id, at, &[]).await.unwrap();
+            let confirmed = set_support_coverage(pool, id, true).await.unwrap();
+            let list = two_bot_core::funnel::format_iso_millis(at);
+            let board = seasonal_leaderboard(pool, guild, SEASON, 25, Some(&list))
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| row.member_id)
+                        .collect::<Vec<_>>()
+                });
+            let serves = bound_to.is_none_or(|bound| bound == guild);
+            let opens = serves && guild == OTHER_GUILD;
+            assert_eq!(
+                (landed, confirmed),
+                (serves, opens),
+                "{guild} bound to {bound_to:?}"
+            );
+            match board {
+                Ok(shown) => assert!(
+                    opens && shown == [PENDING_MEMBER],
+                    "{guild} shows {shown:?}"
+                ),
+                Err(_) => assert!(!opens, "{guild} bound to {bound_to:?} stays closed"),
+            }
+        }
 
-        assert_eq!(
-            count(pool, state).await,
-            if closed { 10 } else { 1 },
-            "confirmations bound to {bound_to:?}"
-        );
-        assert_eq!(
-            count(pool, "SELECT count(*) FROM web_v1.member_voice_seeding").await,
-            i64::from(!closed),
-            "profile voice line bound to {bound_to:?}"
-        );
+        // What the website reads, as counter and event writes bind each guild.
+        for guild in [GONE_GUILD, OTHER_GUILD, NEVER_PURGED] {
+            sqlx::query("UPDATE web_contract_meta SET guild_id = $1")
+                .bind(guild)
+                .execute(pool)
+                .await
+                .unwrap();
+            let website: (bool, i64) = sqlx::query_as(
+                "SELECT (SELECT support_hides_confirmed FROM web_v1.leaderboard_visibility),
+                        (SELECT count(*) FROM web_v1.member_voice_seeding)",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            let confirmed_for_it = guild == OTHER_GUILD && bound_to != Some(GONE_GUILD);
+            let voice = match guild {
+                GONE_GUILD => 0,
+                OTHER_GUILD => 1,
+                _ => 0,
+            };
+            assert_eq!(
+                website,
+                (confirmed_for_it, voice),
+                "website bound to {guild} after binding {bound_to:?}"
+            );
+        }
         db.close().await.unwrap();
     }
     assert!(

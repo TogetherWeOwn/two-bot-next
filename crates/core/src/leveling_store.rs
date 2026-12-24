@@ -1042,7 +1042,9 @@ macro_rules! shown_on_boards {
 /// hides is known there. `confirmed_list` is the list the website just said
 /// matches its members' choices, and it must be the list stored here. Staff must
 /// also have confirmed that earlier support hides are recorded: an empty table
-/// does not say so. Read the board from the returned transaction. A list that
+/// does not say so. Both must have been given for this guild, and a guild purge
+/// that deleted its hides here refuses it for good (migration 0516). Read the
+/// board from the returned transaction. A list that
 /// lands after this check may already be out of date, and could drop a hide.
 async fn known_visibility(
     pool: &PgPool,
@@ -1055,6 +1057,7 @@ async fn known_visibility(
     let known: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM web_contract_meta
                         WHERE singleton AND COALESCE(guild_id, $1) = $1
+                          AND hides_guild_id = $1 AND $1 <> ALL (purged_guild_ids)
                           AND web_hides_synced_at = $2::text::timestamptz
                           AND support_hides_confirmed_at IS NOT NULL)",
     )

@@ -1,19 +1,19 @@
--- A guild purge deletes every leaderboard hide of the guild, and nothing here can
--- show whose they were. server_purged_at is when a purge last did that. It names
--- nobody. While it is set, the website's list time and the staff's confirmation
--- stay empty, so both services withhold their boards in this database for good:
--- no confirmation, list, replay, restart or later purge brings them back.
+-- A guild purge deletes every leaderboard hide of that guild, and nothing here can
+-- show whose they were. purged_guild_ids lists the guilds a purge emptied and names
+-- nobody in them. Both services withhold a listed guild's boards, ranks and profile
+-- voice line in this database for good. Other guilds keep theirs. A restore keeps
+-- the list.
+-- hides_guild_id is the guild the website's list and the staff confirmation were
+-- given for. They speak for no other guild the database comes to serve.
 SET LOCAL lock_timeout = '5s';
 ALTER TABLE web_contract_meta
-    ADD COLUMN server_purged_at TIMESTAMPTZ,
-    ADD CONSTRAINT web_contract_meta_purge_withholds_boards CHECK (
-        server_purged_at IS NULL
-        OR (web_hides_synced_at IS NULL AND support_hides_confirmed_at IS NULL));
+    ADD COLUMN purged_guild_ids TEXT[] NOT NULL DEFAULT '{}',
+    ADD COLUMN hides_guild_id TEXT;
 
--- The profile voice line has no gate. sql/web_v1.sql holds the same view, but no
--- deploy runs that file on an existing database, so older website releases would
--- read the line without the purge hold. This replaces it where it exists, as 0515
--- does, keeping its owner, grants and columns.
+-- Neither view has its new hold where it already exists. sql/web_v1.sql holds the
+-- same views, but no deploy runs that file before the new release starts, so older
+-- website releases would read them without it. This replaces them where they exist,
+-- as 0515 does, keeping their owners, grants and columns.
 DO $migration$
 DECLARE
     -- The schema name apply_web_contract uses for the same tables.
@@ -69,7 +69,25 @@ WHERE NOT m.is_bot
   -- After a guild purge nobody can say whose hides it deleted (migration 0516).
   AND NOT EXISTS (SELECT 1 FROM web_contract_meta purged
                   WHERE purged.singleton
-                    AND to_jsonb(purged) ->> 'server_purged_at' IS NOT NULL)
+                    AND (to_jsonb(purged) -> 'purged_guild_ids') ? m.guild_id)
+$view$;
+    visibility text := $view$
+SELECT cm.guild_id,
+       -- Read through JSON so this file still applies before migration 0516 adds
+       -- the columns. Until then nothing counts as confirmed.
+       COALESCE(meta.support_hides_confirmed_at IS NOT NULL
+                AND to_jsonb(meta) ->> 'hides_guild_id' = cm.guild_id
+                AND NOT ((to_jsonb(meta) -> 'purged_guild_ids') ? cm.guild_id), false)
+         AS support_hides_confirmed,
+       CASE WHEN to_jsonb(meta) ->> 'hides_guild_id' = cm.guild_id
+            THEN to_char(meta.web_hides_synced_at AT TIME ZONE 'UTC',
+                         'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS web_list,
+       (SELECT encode(sha256(convert_to(COALESCE(
+                   string_agg(h.member_id, ',' ORDER BY h.member_id COLLATE "C"), ''), 'UTF8')), 'hex')
+          FROM leaderboard_hides h
+         WHERE h.guild_id = cm.guild_id AND h.source = 'web') AS web_hides_digest
+FROM web_v1.contract_meta cm
+JOIN web_contract_meta meta ON meta.singleton
 $view$;
 BEGIN
     IF EXISTS (SELECT FROM pg_catalog.pg_class c
@@ -77,6 +95,12 @@ BEGIN
                WHERE n.nspname = web AND c.relname = 'member_voice_seeding') THEN
         EXECUTE format('CREATE OR REPLACE VIEW %I.member_voice_seeding WITH (security_barrier = true) AS ', web)
             || replace(definition, 'web_v1', quote_ident(web));
+    END IF;
+    IF EXISTS (SELECT FROM pg_catalog.pg_class c
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = web AND c.relname = 'leaderboard_visibility') THEN
+        EXECUTE format('CREATE OR REPLACE VIEW %I.leaderboard_visibility WITH (security_barrier = true) AS ', web)
+            || replace(visibility, 'web_v1', quote_ident(web));
     END IF;
 END
 $migration$;

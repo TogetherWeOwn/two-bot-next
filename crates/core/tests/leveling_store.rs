@@ -46,6 +46,7 @@ async fn database() -> TestDatabase {
             .expect("migration re-runs cleanly");
     }
     sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .bind(GUILD)
         .execute(fixture.pool())
         .await
         .expect("known website hides");

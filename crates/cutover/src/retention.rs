@@ -826,7 +826,7 @@ async fn run_retention_core(
                 before.join(", "),
                 after.join(", ")
             );
-            // A guild purge closes the boards in that row. The website's list
+            // A guild purge lists its guild in that row. The website's list
             // takes it before the hides, so take it before the hides too.
             sqlx::query("SELECT FROM web_contract_meta WHERE singleton FOR UPDATE")
                 .execute(&mut *tx)
@@ -2390,13 +2390,14 @@ async fn purge_guild(
         .execute(&mut **tx)
         .await?
         .rows_affected();
-    // The purge took every hide, and nothing shows whose they were. This time keeps
-    // both services' boards closed in this database for good (migration 0516).
+    // The purge took every hide of this guild, and nothing shows whose they were.
+    // Listing the guild keeps both services' boards, ranks and profile voice line
+    // for it closed in this database for good, whichever guild the database serves
+    // (migration 0516). The list names no member.
     sqlx::query(
         "UPDATE web_contract_meta
-         SET server_purged_at = now(), web_hides_synced_at = NULL,
-             support_hides_confirmed_at = NULL
-         WHERE singleton AND COALESCE(guild_id, $1) = $1",
+         SET purged_guild_ids = array_append(purged_guild_ids, $1)
+         WHERE singleton AND $1 <> ALL (purged_guild_ids)",
     )
     .bind(guild_id)
     .execute(&mut **tx)

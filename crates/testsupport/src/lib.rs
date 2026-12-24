@@ -21,10 +21,11 @@ pub fn rustls_provider() -> rustls::crypto::CryptoProvider {
 /// Read time of the website's list that [`KNOWN_HIDES`] stores.
 pub const KNOWN_LIST: &str = "2026-12-20T00:00:00.000Z";
 
-/// Every source of leaderboard hides is known, so boards can be read once the
-/// website confirms [`KNOWN_LIST`].
+/// Every source of leaderboard hides is known for the guild bound as `$1`, so
+/// its boards can be read once the website confirms [`KNOWN_LIST`].
 pub const KNOWN_HIDES: &str = "UPDATE web_contract_meta
-    SET web_hides_synced_at = '2026-12-20T00:00:00Z', support_hides_confirmed_at = now()";
+    SET web_hides_synced_at = '2026-12-20T00:00:00Z', support_hides_confirmed_at = now(),
+        hides_guild_id = $1";
 
 /// The website's answer to the bot's question about hides: status and body.
 /// Returns its origin. The thread serves until the test process ends.

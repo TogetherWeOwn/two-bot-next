@@ -2895,6 +2895,7 @@ async fn shared_runtime_routes_leveling_once_with_legacy_visibility_and_guild_fe
             .await
             .expect("migrated test database; no credential fallback");
     sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .bind(GUILD_S)
         .execute(db.pool())
         .await
         .expect("known website hides");

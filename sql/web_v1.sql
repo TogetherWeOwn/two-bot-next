@@ -400,7 +400,7 @@ WHERE NOT m.is_bot
   -- After a guild purge nobody can say whose hides it deleted (migration 0516).
   AND NOT EXISTS (SELECT 1 FROM web_contract_meta purged
                   WHERE purged.singleton
-                    AND to_jsonb(purged) ->> 'server_purged_at' IS NOT NULL);
+                    AND (to_jsonb(purged) -> 'purged_guild_ids') ? m.guild_id);
 
 -- Visibility preferences are enforced by the profile projection before
 -- either seasonal or lifetime results can be assembled.
@@ -497,14 +497,21 @@ FROM web_v1.contract_meta cm
 JOIN privacy_opt_outs p ON p.guild_id = cm.guild_id;
 
 -- Whether hides are known. The website withholds its boards until staff have
--- confirmed that earlier support hides are recorded. It compares the digest with
+-- confirmed that earlier support hides are recorded, for this guild, and for good
+-- once a guild purge deleted its hides (migration 0516). It compares the digest with
 -- its own saved choices and, on a match, vouches for that list to the bot.
 CREATE OR REPLACE VIEW web_v1.leaderboard_visibility
 WITH (security_barrier = true) AS
 SELECT cm.guild_id,
-       meta.support_hides_confirmed_at IS NOT NULL AS support_hides_confirmed,
-       to_char(meta.web_hides_synced_at AT TIME ZONE 'UTC',
-               'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS web_list,
+       -- Read through JSON so this file still applies before migration 0516 adds
+       -- the columns. Until then nothing counts as confirmed.
+       COALESCE(meta.support_hides_confirmed_at IS NOT NULL
+                AND to_jsonb(meta) ->> 'hides_guild_id' = cm.guild_id
+                AND NOT ((to_jsonb(meta) -> 'purged_guild_ids') ? cm.guild_id), false)
+         AS support_hides_confirmed,
+       CASE WHEN to_jsonb(meta) ->> 'hides_guild_id' = cm.guild_id
+            THEN to_char(meta.web_hides_synced_at AT TIME ZONE 'UTC',
+                         'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS web_list,
        (SELECT encode(sha256(convert_to(COALESCE(
                    string_agg(h.member_id, ',' ORDER BY h.member_id COLLATE "C"), ''), 'UTF8')), 'hex')
           FROM leaderboard_hides h

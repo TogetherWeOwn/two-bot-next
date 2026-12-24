@@ -101,7 +101,7 @@ async fn run() -> i32 {
             let confirm = args.has("confirm-coverage");
             if apply && !set_support_coverage(db.pool(), guild, confirm).await? {
                 refuse(
-                    "this database belongs to another guild, or a guild purge deleted hides here",
+                    "this database belongs to another guild, or a guild purge deleted this guild's hides here",
                 );
             }
             let (recorded, confirmed) = support_coverage(db.pool(), guild).await?;

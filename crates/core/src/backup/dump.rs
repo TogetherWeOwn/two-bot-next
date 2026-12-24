@@ -588,6 +588,15 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     } else {
         None
     };
+    // Rows from before a guild purge do not undo it: the guilds this target lists
+    // stay listed beside the archive's (migration 0516). Read through JSON, because
+    // an older target lacks the column.
+    let purged_guilds: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT guild FROM web_contract_meta meta,
+             jsonb_array_elements_text(COALESCE(to_jsonb(meta) -> 'purged_guild_ids', '[]')) AS guild",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     let mut suspended = Vec::new();
     for (table, trigger) in [
         ("guild_settings", "trg_guild_settings_revision"),
@@ -984,6 +993,22 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         .bind(version)
         .execute(&mut *tx)
         .await?;
+    }
+
+    if !purged_guilds.is_empty() {
+        let kept = sqlx::query(
+            "UPDATE web_contract_meta
+             SET purged_guild_ids = ARRAY(SELECT DISTINCT unnest(purged_guild_ids || $1::text[]) ORDER BY 1)
+             WHERE singleton",
+        )
+        .bind(&purged_guilds)
+        .execute(&mut *tx)
+        .await?;
+        if kept.rows_affected() != 1 {
+            return Err(DbDumpError::Refused(
+                "the target lists purged guilds, and the restore left no web contract row to keep them in".into(),
+            ));
+        }
     }
 
     if missing.contains(&"guild_settings_revision") {

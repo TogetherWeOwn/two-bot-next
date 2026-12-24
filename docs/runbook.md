@@ -3239,10 +3239,14 @@ TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT +
   pages `scheduled.failing` for `leaderboard:hides` when the bot refuses. Fix
   that delivery, or the website if it is down.
 - Staff have not [confirmed support coverage](#confirm-support-coverage).
-- A server purge deleted this server's hides here (`web_contract_meta.server_purged_at`).
-  Nothing shows whose they were, so both services' boards and the website's profile voice
-  line stay closed in this database for good. Confirming coverage is refused, and no
-  website list or restart opens them.
+- A server purge deleted this server's hides here (the server is in
+  `web_contract_meta.purged_guild_ids`). Nothing shows whose they were, so both services'
+  boards, ranks and the website's profile voice line for that server stay closed in this
+  database for good. Confirming coverage is refused, and no website list, restart or
+  restore opens them. Other servers are not affected.
+- The website's list or the staff confirmation was given while the database served
+  another server (`web_contract_meta.hides_guild_id`). Both steps count again once given
+  for this one.
 
 Never edit `leaderboard_hides` or `web_contract_meta` by hand to bring the
 boards back: it would show members who chose to be hidden.
@@ -3386,6 +3390,7 @@ What closes the boards depends on the kind of backup:
 
 - **The bot's own archive**, restored with `two-bot restore`. The restore clears the
   website's list time and the support coverage, so both services withhold their boards.
+  It keeps every purged server the target already lists, beside those in the archive.
   Go to [Reconcile and reopen](#reconcile-and-reopen).
 - **A copy of the whole database**, such as a provider backup, a point-in-time recovery, a
   restored branch or a `pg_dump`. It keeps the list time and the old confirmation. The
@@ -3420,6 +3425,10 @@ What closes the boards depends on the kind of backup:
 2. Replace the restored `leaderboard_hides` and `privacy_opt_outs` rows with the current
    rows from the old database. Compare both sides before the bot or the website uses the
    restored one. They must be the same, so a choice that a member cleared is gone too.
+   Add every server in the old database's `web_contract_meta.purged_guild_ids` to the
+   restored one's, keeping its own, so a purge from after the backup still closes that
+   server. Its boards stay closed, but if the bot is not in that server, its rows are back
+   from the backup and no purge is queued. Tell the Privacy owner before you go on.
 3. Start the bot and the website on the restored database. `/leaderboard`, `/rank` and the
    website's member board must all answer "unavailable".
 4. Wait for the website's next 10-minute list. `web_list` in `web_v1.leaderboard_visibility`
