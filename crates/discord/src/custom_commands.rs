@@ -9,7 +9,7 @@ use std::{
 };
 
 use sqlx::PgPool;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 use twilight_model::{
     application::interaction::{
         application_command::{CommandData, CommandOptionValue},
@@ -95,6 +95,12 @@ impl InteractionHandler for Registration {
 /// The message whose stored attempt refused the last lookup of a member, and when.
 type LastRefusal = Option<(u64, tokio::time::Instant)>;
 
+/// How many text commands may wait for an earlier lookup of their member, in total and
+/// for one member. Each keeps one of the 64 slots for text commands, so half of the
+/// slots stay free for lookups and answers. More are refused.
+const WAITING_LOOKUPS: usize = 32;
+const WAITING_LOOKUPS_PER_MEMBER: usize = 8;
+
 type PublishedCommands = Option<Arc<[two_bot_core::CommandDefinition]>>;
 
 /// Fixed availability copy for a failed definition lookup: generic fixed
@@ -153,6 +159,7 @@ pub struct CustomCommandRuntime {
     text_cooldowns: Arc<Mutex<ActorCooldowns>>,
     /// Per member, held by the one text command that is being looked up.
     text_lookups: Arc<Mutex<HashMap<u64, Arc<Mutex<LastRefusal>>>>>,
+    waiting_lookups: Arc<Semaphore>,
     /// Held by the one text answer that may ask for the send lane. However many
     /// members wait for an answer, other Discord calls compete with only one.
     answer_turn: Arc<Mutex<()>>,
@@ -185,6 +192,7 @@ impl CustomCommandRuntime {
             registry: Arc::new(Mutex::new(())),
             text_cooldowns: Arc::new(Mutex::new(ActorCooldowns::default())),
             text_lookups: Arc::default(),
+            waiting_lookups: Arc::new(Semaphore::new(WAITING_LOOKUPS)),
             answer_turn: Arc::new(Mutex::new(())),
             published_commands: Arc::new(RwLock::new(None)),
             text_commands: None,
@@ -551,7 +559,9 @@ impl CustomCommandRuntime {
         let guild_id = message.guild_id.expect("fenced guild").get();
         // The lookup of an earlier message may still give the window back, so wait for it.
         let arrived = tokio::time::Instant::now();
-        let mut lookup = self.text_lookup_turn(message.author.id.get()).await;
+        let Some(mut lookup) = self.text_lookup_turn(message.author.id.get()).await else {
+            return Ok(TextCommandOutcome::CoolingDown);
+        };
         // If a stored attempt refused it, only the message of that attempt is looked up too.
         if lookup.is_some_and(|(holder, at)| arrived <= at && holder != message.id.get()) {
             return Ok(TextCommandOutcome::CoolingDown);
@@ -672,14 +682,24 @@ impl CustomCommandRuntime {
         Ok(TextCommandOutcome::Delivered)
     }
 
-    /// Wait until no other message of this member is being looked up, in order of arrival.
-    async fn text_lookup_turn(&self, actor: u64) -> OwnedMutexGuard<LastRefusal> {
+    /// Wait until no other message of this member is being looked up, in the order in
+    /// which their tasks get here. `None` if too many wait, or after a whole cooldown.
+    async fn text_lookup_turn(&self, actor: u64) -> Option<OwnedMutexGuard<LastRefusal>> {
         let turn = {
             let mut lookups = self.text_lookups.lock().await;
             lookups.retain(|_, turn| Arc::strong_count(turn) > 1);
-            Arc::clone(lookups.entry(actor).or_default())
+            let turn = lookups.entry(actor).or_default();
+            if let Ok(free) = Arc::clone(turn).try_lock_owned() {
+                return Some(free);
+            }
+            // The map and the lookup itself have one each.
+            if Arc::strong_count(turn) >= 2 + WAITING_LOOKUPS_PER_MEMBER {
+                return None;
+            }
+            Arc::clone(turn)
         };
-        turn.lock_owned().await
+        let _waiting = self.waiting_lookups.try_acquire().ok()?;
+        tokio::time::timeout(COOLDOWN, turn.lock_owned()).await.ok()
     }
 
     /// The stored attempt of a refused message holds the window that applies.
