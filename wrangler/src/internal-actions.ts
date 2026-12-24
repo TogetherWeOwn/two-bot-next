@@ -305,7 +305,9 @@ export async function handleActionsIngress(
     });
     try {
       const upstream = await Promise.race([forwardPromise, deadline]);
-      if (upstream === "timeout" || upstream.headers.has(FORWARDING_TIMEOUT_HEADER)) {
+      // The snapshot relay shares this deadline and can answer it first, also while it reads the body.
+      if (upstream === "timeout" || upstream.headers.has(FORWARDING_TIMEOUT_HEADER) ||
+        (snapshot && (upstream.status === 504 || upstream.status === 408))) {
         abortOrphan();
         return refuse(504, "upstream_timeout", true, undefined, requestId, release);
       }
@@ -323,6 +325,19 @@ export async function handleActionsIngress(
 }
 
 const RELAYED_RESPONSE_HEADERS = ["content-type", "idempotent-replay", "retry-after"];
+
+/** The request may have waited for the object since the Worker set its deadline. */
+export function callerDeadline(request: Request, budget: number): number {
+  return Math.min(Number(request.headers.get(FORWARDING_DEADLINE_HEADER)) || Infinity, Date.now() + budget);
+}
+
+/**
+ * Aborts at `deadline`. Call it inside the ownership gate: a timer made before
+ * the gate opens cannot fire until the gate closes.
+ */
+export function remainingTime(deadline: number): AbortSignal {
+  return AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+}
 
 export function boundRead<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;
