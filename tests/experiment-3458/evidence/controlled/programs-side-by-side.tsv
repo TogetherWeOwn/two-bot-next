@@ -1,0 +1,9 @@
+version	run	hits of crates/testsupport/src/lib.rs:370
+base	1	3
+base	2	2
+base	3	1
+base	4	2
+head	1	2
+head	2	1
+head	3	0
+head	4	3

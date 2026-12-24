@@ -27,8 +27,7 @@
 //! guild-mismatched interaction only reaches the runtime check this way.
 //! No live Discord (loopback mock REST) and no application database (a fresh
 //! disposable `agent-testdb` slice per drive, same as the sibling dispatch
-//! acceptance). The ignored runtime lane runs these serially; the tests still
-//! hold `MODERATION_METRICS_LOCK` and slice the process-wide capture by offset.
+//! acceptance). The tests hold `MODERATION_METRICS_LOCK` and slice the process-wide capture by offset.
 
 #![cfg(test)]
 
@@ -339,7 +338,6 @@ async fn assert_refused(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn authority_refusal_logs_guild_mismatch_cause() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = cause_database().await;

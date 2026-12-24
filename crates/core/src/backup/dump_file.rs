@@ -307,6 +307,8 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "discord_send_admission",
     "live_sequence_watermarks",
     "event_social_deliveries",
+    "retention_alerts",
+    "retention_purge_checks",
     "gateway_onboarding_jobs",
     "automation_command_registry_resync",
     "rollback_journal",
@@ -336,6 +338,9 @@ pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     ("members", "stay_proven"),
     // Says that the record has not changed without the bot.
     ("gateway_sessions", "verified_checkpoint"),
+    // Names a row of retention_purge_checks, which is not archived. A restored purge
+    // must raise its alert again rather than count on one that may be lost.
+    ("retention_guild_purge_queue", "removal_id"),
 ];
 
 /// True when `table.column` is allocated by the destination, see

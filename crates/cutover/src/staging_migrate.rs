@@ -43,6 +43,10 @@ use crate::intake_cap::{read_bytes_capped, IntakeReadError, INTAKE_CAP_LABEL};
 mod absent_servers;
 pub use absent_servers::{layout_changes, run_absent_servers};
 
+#[path = "community_facts_census.rs"]
+mod community_facts_census;
+pub use community_facts_census::{community_facts_census, run_community_facts_census};
+
 #[path = "deletion_status.rs"]
 mod deletion_status;
 pub use deletion_status::run_deletion_status;

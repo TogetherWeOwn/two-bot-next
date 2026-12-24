@@ -102,8 +102,7 @@ async fn malformed_event_elements_and_optionals_never_reach_storage() {
                 &executor(&mock),
                 "2222",
                 &ObservationLane::default(),
-                &shutdown,
-                false
+                &shutdown
             )
             .await,
             Err(ErrorClass::Rest),
@@ -182,8 +181,7 @@ async fn stopped_or_closed_attempts_and_queued_observations_do_no_io() {
                     &rest,
                     "2222",
                     &ObservationLane::default(),
-                    &shutdown,
-                    false
+                    &shutdown
                 )
                 .await,
                 Ok(())
@@ -194,7 +192,7 @@ async fn stopped_or_closed_attempts_and_queued_observations_do_no_io() {
         let observation = ObservationLane::default();
         let held = observation.lock().await;
         let (stop, shutdown) = watch::channel(false);
-        let attempt = run_once(kind, &pool, &rest, "2222", &observation, &shutdown, false);
+        let attempt = run_once(kind, &pool, &rest, "2222", &observation, &shutdown);
         tokio::pin!(attempt);
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut attempt)
@@ -299,24 +297,14 @@ async fn rank_rescans_after_a_stale_handoff_or_a_failed_counter_tick() {
                     &rest,
                     guild,
                     &observation,
-                    &shutdown,
-                    false
+                    &shutdown
                 )
                 .await,
                 Err(ErrorClass::Rest)
             );
         }
         assert_eq!(
-            run_once(
-                Kind::Rank,
-                db.pool(),
-                &rest,
-                guild,
-                &observation,
-                &shutdown,
-                false
-            )
-            .await,
+            run_once(Kind::Rank, db.pool(), &rest, guild, &observation, &shutdown).await,
             Err(ErrorClass::Rest)
         );
         let requests = mock.requests();
@@ -358,16 +346,7 @@ async fn malformed_responses_preserve_full_mirror_and_valid_replacement_is_atomi
     let rest = executor(&mock);
     for snapshot in &snapshots {
         assert_eq!(
-            run_once(
-                Kind::Events,
-                pool,
-                &rest,
-                "2222",
-                &observation,
-                &shutdown,
-                false
-            )
-            .await,
+            run_once(Kind::Events, pool, &rest, "2222", &observation, &shutdown).await,
             Err(ErrorClass::Rest),
             "{snapshot}"
         );
@@ -425,16 +404,7 @@ async fn malformed_responses_preserve_full_mirror_and_valid_replacement_is_atomi
     .await;
     let rest = executor(&mock);
     assert_eq!(
-        run_once(
-            Kind::Events,
-            pool,
-            &rest,
-            "2222",
-            &observation,
-            &shutdown,
-            false
-        )
-        .await,
+        run_once(Kind::Events, pool, &rest, "2222", &observation, &shutdown).await,
         Err(ErrorClass::Database)
     );
     assert_eq!(
@@ -442,17 +412,9 @@ async fn malformed_responses_preserve_full_mirror_and_valid_replacement_is_atomi
         before,
         "failed replacement was not atomic"
     );
-    run_once(
-        Kind::Events,
-        pool,
-        &rest,
-        "2222",
-        &observation,
-        &shutdown,
-        false,
-    )
-    .await
-    .unwrap();
+    run_once(Kind::Events, pool, &rest, "2222", &observation, &shutdown)
+        .await
+        .unwrap();
     type EventRow = (String, Option<String>, Option<String>, String, String);
     let rows: Vec<EventRow> = sqlx::query_as(
         "SELECT event_id, channel_id, description, starts_at, updated_at FROM scheduled_events WHERE guild_id='2222' ORDER BY event_id"
@@ -471,17 +433,9 @@ async fn malformed_responses_preserve_full_mirror_and_valid_replacement_is_atomi
             .await
             .unwrap();
     assert_eq!(pin, "2222");
-    run_once(
-        Kind::Events,
-        pool,
-        &rest,
-        "2222",
-        &observation,
-        &shutdown,
-        false,
-    )
-    .await
-    .unwrap();
+    run_once(Kind::Events, pool, &rest, "2222", &observation, &shutdown)
+        .await
+        .unwrap();
     let remaining: Vec<String> =
         sqlx::query_scalar("SELECT guild_id FROM scheduled_events ORDER BY guild_id")
             .fetch_all(pool)
@@ -535,8 +489,7 @@ async fn duplicate_event_ids_never_reach_storage() {
                 &executor(&mock),
                 "2222",
                 &ObservationLane::default(),
-                &shutdown,
-                false
+                &shutdown
             )
             .await,
             Err(ErrorClass::Rest),
@@ -561,8 +514,7 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
     }
     let members = json!([{"user":{"id":"1000","bot":false},"roles":["11"]}]);
     let roles = json!({"roles":[
-        {"id":"11","name":"Prospect"}, {"id":"12","name":"Member"},
-        {"id":"13","name":"Soldier"}, {"id":"14","name":"Veteran"}, {"id":"15","name":"Legend"}
+        {"id":"11","name":"Prospect"}, {"id":"12","name":"Member"}
     ]});
     let mock = MockRest::start(
         vec![
@@ -583,7 +535,6 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
             "2222",
             &observation,
             &shutdown,
-            false,
         )
         .await
         .unwrap();
@@ -637,7 +588,7 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
             let rest = executor(&mock);
             let observation = observation.clone();
             tokio::spawn(async move {
-                run_once(kind, &pool, &rest, "2222", &observation, &shutdown, false).await
+                run_once(kind, &pool, &rest, "2222", &observation, &shutdown).await
             })
         };
         tokio::time::timeout(Duration::from_secs(5), gate.wait_for_request())
@@ -669,7 +620,6 @@ async fn stop_during_fetch_discards_snapshot_results_without_post_shutdown_publi
             "2222",
             &observation,
             &stop.subscribe(),
-            false,
         )
         .await;
         assert_eq!(next, Ok(()));
@@ -728,7 +678,6 @@ async fn run_events_tick(body: Value) -> (Result<(), ErrorClass>, usize) {
         "2222",
         &ObservationLane::default(),
         &shutdown,
-        false,
     )
     .await;
     let requests = mock.requests().len();
@@ -777,8 +726,7 @@ async fn stale_tick_returns_ok_and_writes_nothing() {
             &executor(&mock),
             "2222",
             &ObservationLane::default(),
-            &shutdown,
-            false
+            &shutdown
         )
         .await,
         Ok(())

@@ -150,7 +150,6 @@ async fn fill_to_cap(ledger: &PgAssistantCapLedger, guild: Snowflake, now: i64) 
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn migration_creates_monthly_builds_table_and_is_idempotent() {
     let fx = Fixture::new().await;
     migrate(&fx.pool)
@@ -177,7 +176,6 @@ async fn migration_creates_monthly_builds_table_and_is_idempotent() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn cap_refusal_at_the_limit_counts_nothing() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -200,7 +198,6 @@ async fn cap_refusal_at_the_limit_counts_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn month_rollover_after_cap_december_to_january() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -222,7 +219,6 @@ async fn month_rollover_after_cap_december_to_january() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn guilds_are_isolated() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -250,7 +246,6 @@ async fn guilds_are_isolated() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn counts_survive_a_new_ledger_instance() {
     let fx = Fixture::new().await;
     {
@@ -274,7 +269,6 @@ async fn counts_survive_a_new_ledger_instance() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn concurrent_attempts_never_exceed_the_cap() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -319,7 +313,6 @@ async fn concurrent_attempts_never_exceed_the_cap() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn zero_guild_is_refused_and_writes_nothing() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
@@ -339,7 +332,6 @@ async fn zero_guild_is_refused_and_writes_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn clock_before_the_stored_month_is_refused_and_writes_nothing() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();

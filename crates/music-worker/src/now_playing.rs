@@ -827,8 +827,8 @@ mod edit_budget_tests {
     fn a_live_track_card_falls_back_to_its_hint() {
         let (config, _) = fixture();
         let hint = |title: &str| LiveHint {
-            title: title.into(),
-            artist: "Band".into(),
+            title: title.to_owned().try_into().unwrap(),
+            artist: "Band".to_owned().try_into().unwrap(),
             release: None,
             art_url: None,
         };

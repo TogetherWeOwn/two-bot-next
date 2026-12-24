@@ -265,6 +265,11 @@ Safety rails, verified in code:
   These fixed refusals exit 2, name `code=` and `next_action=`, and never echo
   rejected values.
 
+Do not run `backfill` or `backfill-messages` on a server that uses tickets or
+has used them, not even with `--dry-run`. In every build they choose channels by
+name and never check for tickets, so they read ticket channels. This also holds
+after a [roll-forward](runbook.md#4-roll-forward-and-start-history-again).
+
 Staging-name-only recipe (no secrets, no live run performed for this
 doc; Operator cards own execution and bindings):
 
@@ -354,6 +359,8 @@ Burst triage:
   second copy of those pages.
 
 ## Bounded historical message metadata
+
+A command built without migration `0514` can read an open two-year ticket. Keep every command in this section stopped from before the release that adds `0514` until that release is verified, and during any rollback past it. Stop them again [before Tickets goes live](runbook.md#what-may-wait-until-tickets-goes-live). [How to suspend, confirm and restart](runbook.md#before-migration-0514-and-any-rollback-past-it)
 
 ### Production
 

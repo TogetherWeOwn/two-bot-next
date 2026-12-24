@@ -36,12 +36,14 @@ test = [
     { name = "executor_regressions", path = "tests/executor_regressions.rs" },
     { name = "funnel_replay", path = "tests/funnel_replay.rs" },
     { name = "giveaway_actor_audit_acceptance", path = "tests/giveaway_actor_audit_acceptance.rs" },
+    { name = "giveaway_announcement", path = "tests/giveaway_announcement.rs" },
     { name = "giveaway_inspect_acceptance", path = "tests/giveaway_inspect_acceptance.rs" },
     { name = "giveaway_options_acceptance", path = "tests/giveaway_options_acceptance.rs" },
     { name = "giveaway_recovery_pins", path = "tests/giveaway_recovery_pins.rs" },
     { name = "giveaway_repeat_resume_acceptance", path = "tests/giveaway_repeat_resume_acceptance.rs" },
     { name = "governed_read_cancellation_acceptance", path = "tests/governed_read_cancellation_acceptance.rs" },
     { name = "interaction_reference", path = "tests/interaction_reference.rs" },
+    { name = "interaction_reply_lane", path = "tests/interaction_reply_lane.rs" },
     { name = "interaction_routing", path = "tests/interaction_routing.rs" },
     { name = "internal_channel_moderation", path = "tests/internal_channel_moderation.rs" },
     { name = "internal_events", path = "tests/internal_events.rs" },
@@ -85,8 +87,10 @@ test = [
     { name = "rsvp_runtime", path = "tests/rsvp_runtime.rs" },
     { name = "s2_prototype", path = "tests/s2_prototype.rs" },
     { name = "self_roles_rest", path = "tests/self_roles_rest.rs" },
+    { name = "send_lane_release", path = "tests/send_lane_release.rs" },
     { name = "ticket_creation_receipt_acceptance", path = "tests/ticket_creation_receipt_acceptance.rs" },
     { name = "ticket_executor", path = "tests/ticket_executor.rs" },
+    { name = "sticky_store_live", path = "tests/sticky_store_live.rs" },
 ]
 
 [package]
@@ -100,8 +104,6 @@ license.workspace = true
 [features]
 default = []
 db = ["two-bot-core/db", "dep:sqlx"]
-# Explicit service-DB acceptance lane; no credentialed Discord traffic.
-db-tests = ["db"]
 # Loopback-only origin seam for downstream acceptance tests; never enabled by runtime.
 test-support = []
 

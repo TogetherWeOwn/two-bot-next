@@ -20,7 +20,10 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
         || options.get_socket().is_some()
         || options.get_username() != "agent_test"
         || options.get_options().is_some()
-        || options.get_database() != Some("agent_test")
+        || !matches!(
+            options.get_database(),
+            Some("agent_test" | "two_bot_test_ci")
+        )
         || options
             .to_url_lossy()
             .password()
@@ -32,7 +35,6 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
 }
 
 #[tokio::test]
-#[ignore = "requires explicit agent-testdb / CI service-container URL"]
 async fn flags_are_guild_scoped_half_open_deduplicated_and_activity_protected() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test-container URL required");
     let options = test_options(&url).expect("refusing non-test database");

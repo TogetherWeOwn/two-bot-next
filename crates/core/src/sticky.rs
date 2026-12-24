@@ -562,30 +562,6 @@ pub mod store {
         Ok(done.rows_affected() > 0)
     }
 
-    /// Release only the claim this attempt acquired (`store.releaseStickyPost`,
-    /// proven no-send path — preserves a newer claim). Disarming the fence
-    /// rides the same token gate, so a stale release can neither free a
-    /// newer attempt's window nor clear its uncertainty. Callers must only
-    /// release after a definitive outcome; ambiguous outcomes keep the fence.
-    pub async fn release_sticky_post(
-        pool: &Pool<Postgres>,
-        guild_id: &str,
-        channel_id: &str,
-        claim_token: &str,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE sticky_messages SET claim_token = NULL, claimed_at = NULL,
-               delivery_uncertain = FALSE
-              WHERE guild_id = $1 AND channel_id = $2 AND claim_token = $3",
-        )
-        .bind(guild_id)
-        .bind(channel_id)
-        .bind(claim_token)
-        .execute(pool)
-        .await?;
-        Ok(())
-    }
-
     /// Re-arm the delivery fence without touching the claim. For an
     /// unconfirmed orphan cleanup (obsolete completion or failed record):
     /// a live unrecorded replacement may exist, so future attempts must hold

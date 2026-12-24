@@ -68,7 +68,7 @@ use twilight_model::{
         application_command::CommandOptionValue, Interaction, InteractionData, InteractionType,
     },
     channel::message::{Message, MessageFlags},
-    gateway::GatewayReaction,
+    gateway::{payload::incoming::GuildCreate, GatewayReaction},
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
 };
 use two_bot::voice_rooms::voice_claims_custom_id;
@@ -110,7 +110,11 @@ use two_bot_discord::{
     publish_commands, register_channel_handlers, response_for_slash, route_interaction,
     ActionExecutor, ChannelModerationRuntime, DiscordError, LevelingRuntime, RoutedInteraction,
 };
-use two_bot_discord::{executor::InteractionAck, interactions::text_response};
+use two_bot_discord::{
+    executor::InteractionAck,
+    interactions::text_response,
+    repost::{release_sticky_post, FailedPost, NotPosted},
+};
 
 use crate::activation::BootActivation;
 use crate::db_log::{
@@ -180,13 +184,15 @@ pub type VoiceKickVote =
 pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 
 /// Separate admission budgets prevent message bursts or registry pacing from
-/// consuming interaction acknowledgement capacity. No queued/spawned waiters.
+/// consuming interaction acknowledgement capacity. No queued/spawned waiters, except
+/// one in the registry lane: a publication for a return to the configured server waits
+/// for the one that Discord may still be refusing. `registry_synced` puts them in order.
 /// `PRIVILEGED` is reserved for permission-gated slash commands from members who
 /// hold the permission; open interactions never enter it, so a burst of them
 /// cannot starve moderation. `BUSY` carries the one-call "busy" replies.
 /// `REACTIONS` keeps self-role reaction bursts off the message lane, so neither
 /// burst can discard the other's automations.
-pub(crate) const DISPATCH_LIMITS: [usize; 6] = [16, 16, 1, 8, 8, 8];
+pub(crate) const DISPATCH_LIMITS: [usize; 6] = [16, 16, 2, 8, 8, 8];
 pub(crate) const LANE_MESSAGES: usize = 0;
 pub(crate) const LANE_INTERACTIONS: usize = 1;
 const LANE_REGISTRY: usize = 2;
@@ -333,6 +339,8 @@ pub struct CommandRuntime {
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
     voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
     game_price: OnceLock<two_bot::game_price::PriceLookup>,
+    /// When the opt-out policy starts; read from the environment on first use.
+    pub(crate) opt_out_policy: OnceLock<crate::privacy_opt_out_question::OptOutPolicy>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -436,6 +444,7 @@ impl CommandRuntime {
             voice_kick_vote: Mutex::new(None),
             voice_beacons: Mutex::new(None),
             game_price: OnceLock::new(),
+            opt_out_policy: OnceLock::new(),
             live_override: Mutex::new(None),
             music_yielded: Mutex::new(VecDeque::new()),
         })
@@ -485,6 +494,24 @@ impl CommandRuntime {
             .expect("command live override")
             .clone()
             .or_else(crate::settings_jobs::live)
+    }
+
+    fn opt_out_policy(&self) -> crate::privacy_opt_out_question::OptOutPolicy {
+        *self
+            .opt_out_policy
+            .get_or_init(crate::privacy_opt_out_question::OptOutPolicy::from_env)
+    }
+
+    /// The staff alert channel: a stored setting wins over the deployment's.
+    fn staff_alert_channel(&self, live: Option<&LiveSettings>) -> Option<String> {
+        use crate::raid_runtime::{is_snowflake, CHANNEL_KEY};
+        live.and_then(|live| {
+            live.env_snapshot(Some(&self.guild_id.to_string()))
+                .remove(CHANNEL_KEY)
+        })
+        .or_else(|| std::env::var(CHANNEL_KEY).ok())
+        .map(|channel| channel.trim().to_owned())
+        .filter(|channel| is_snowflake(channel))
     }
 
     pub(crate) fn published_commands(&self) -> Option<Arc<[two_bot_core::CommandDefinition]>> {
@@ -812,6 +839,16 @@ impl CommandRuntime {
                     runtime.publish_registry_if_resync_pending(None).await;
                 });
                 return true;
+            }
+            // The boot publication failed if the bot was not in the server.
+            Event::GuildCreate(created)
+                if created.id().get() == self.guild_id
+                    && matches!(created.as_ref(), GuildCreate::Available(_)) =>
+            {
+                let runtime = Arc::clone(self);
+                self.spawn(LANE_REGISTRY, async move {
+                    runtime.publish_registry(None).await;
+                });
             }
             Event::InteractionCreate(interaction)
                 if self
@@ -1724,6 +1761,16 @@ impl CommandRuntime {
                             .await;
                     }
                 }
+                ComponentHandler::PrivacyOptOut => {
+                    crate::privacy_opt_out_question::answer(
+                        &self.pool,
+                        &self.executor,
+                        interaction,
+                        self.opt_out_policy(),
+                        self.staff_alert_channel(live).as_deref(),
+                    )
+                    .await;
+                }
                 _ => {}
             }
             return;
@@ -1896,6 +1943,9 @@ impl CommandRuntime {
                 let reply =
                     crate::next_event_command::reply(&self.pool, &self.executor, interaction).await;
                 self.finish(interaction, reply).await;
+            }
+            "privacy" if self.opt_out_policy().asks(interaction) => {
+                crate::privacy_opt_out_question::ask(&self.pool, &self.executor, interaction).await;
             }
             "privacy" => {
                 let voice = self
@@ -2241,7 +2291,7 @@ impl CommandRuntime {
 
         match self
             .executor
-            .post_message(&channel_id, &grant.body, Some(attempt))
+            .post_sticky(&channel_id, &grant.body, attempt, &claim_token)
             .await
         {
             Ok(message_id)
@@ -2281,7 +2331,10 @@ impl CommandRuntime {
                         // absence keeps that shape; an unconfirmed cleanup
                         // re-arms the fence instead of authorizing a
                         // duplicate, and a removed row stays absent.
-                        match self.delete_orphan(&channel_id, &message_id).await {
+                        match self
+                            .delete_orphan(&channel_id, &message_id, &claim_token)
+                            .await
+                        {
                             Ok(_) => ActivityOutcome::Held,
                             Err(err) => {
                                 let cause = discord_class(&err);
@@ -2301,9 +2354,12 @@ impl CommandRuntime {
                             reason = db_class(&err),
                             "sticky record failed; confirming orphan absence"
                         );
-                        match self.delete_orphan(&channel_id, &message_id).await {
-                            Ok(_) => {
-                                self.release(&guild_id, &channel_id, &claim_token).await;
+                        match self
+                            .delete_orphan(&channel_id, &message_id, &claim_token)
+                            .await
+                        {
+                            Ok(not_posted) => {
+                                self.release(&guild_id, &channel_id, not_posted).await;
                                 self.audit(
                                     &guild_id,
                                     None,
@@ -2335,21 +2391,17 @@ impl CommandRuntime {
                     .await;
                 ActivityOutcome::Held
             }
-            Err(err) => {
+            Err(FailedPost {
+                error: err,
+                not_posted,
+            }) => {
                 // Only a proven no-send reopens the window (explicit
                 // rejection, rate limit, local guard, or a pre-wire
                 // admission refusal — none of them reached Discord as a
                 // mutation). Timeouts, transport losses and ambiguous
                 // statuses re-arm the fence: the post may be live.
-                let admission_refused = err.is_admission_blocked()
-                    || matches!(
-                        discord_class(&err),
-                        "admission_storage_unavailable"
-                            | "admission_configuration_invalid"
-                            | "admission_stale_claim"
-                    );
-                if admission_refused || err.proves_no_effect() {
-                    self.release(&guild_id, &channel_id, &claim_token).await;
+                if let Some(not_posted) = not_posted {
+                    self.release(&guild_id, &channel_id, not_posted).await;
                     self.audit(
                         &guild_id,
                         None,
@@ -3050,10 +3102,8 @@ impl CommandRuntime {
     /// Release this attempt's claim after a definitive outcome; failure
     /// leaves the delivery fence armed for an administrator reset (the claim
     /// itself still expires in 60s, but expiry no longer authorizes a post).
-    async fn release(&self, guild_id: &str, channel_id: &str, claim_token: &str) {
-        if let Err(err) =
-            store::release_sticky_post(&self.pool, guild_id, channel_id, claim_token).await
-        {
+    async fn release(&self, guild_id: &str, channel_id: &str, not_posted: NotPosted) {
+        if let Err(err) = release_sticky_post(&self.pool, guild_id, channel_id, not_posted).await {
             warn!(
                 reason = db_class(&err),
                 "sticky claim release failed; uncertainty fence retained"
@@ -3061,18 +3111,17 @@ impl CommandRuntime {
         }
     }
 
-    /// Confirming orphan delete: `Ok(true)` deleted, `Ok(false)` already
-    /// absent (both proven — a retry is safe), `Err` the orphan may still be
-    /// live. An unconfirmed cleanup is never reported as success; the caller
-    /// keeps or re-arms the delivery fence.
+    /// Confirming orphan delete: `Err` means the orphan may still be live, and
+    /// the caller keeps or re-arms the delivery fence.
     async fn delete_orphan(
         &self,
         channel_id: &str,
         message_id: &str,
-    ) -> Result<bool, DiscordError> {
+        claim_token: &str,
+    ) -> Result<NotPosted, DiscordError> {
         let outcome = self
             .executor
-            .delete_message_with_absence_receipt(channel_id, message_id, ORPHAN_REASON)
+            .delete_unrecorded_sticky(channel_id, message_id, ORPHAN_REASON, claim_token)
             .await;
         if let Err(err) = &outcome {
             warn!(

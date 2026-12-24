@@ -49,10 +49,10 @@ const SETTINGS_READ_MAX: Duration = Duration::from_millis(1500);
 
 const THRESHOLD_KEY: &str = "TWO_RAID_JOIN_THRESHOLD";
 const WINDOW_KEY: &str = "TWO_RAID_WINDOW_SECONDS";
-const CHANNEL_KEY: &str = "DISCORD_STAFF_ALERT_CHANNEL_ID";
+pub(crate) const CHANNEL_KEY: &str = "DISCORD_STAFF_ALERT_CHANNEL_ID";
 const SETTING_KEYS: [&str; 3] = [THRESHOLD_KEY, WINDOW_KEY, CHANNEL_KEY];
 
-fn is_snowflake(value: &str) -> bool {
+pub(crate) fn is_snowflake(value: &str) -> bool {
     (17..=20).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
 }
 

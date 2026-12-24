@@ -17,7 +17,6 @@ use two_bot_core::member_moderation_store::PgMemberModerationStore;
 use two_bot_core::{ModerationAction, ModerationActor, ModerationPolicy, ModerationTarget};
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_completion_loss_suppresses_redundant_in_progress_audit() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "100000000000000001");

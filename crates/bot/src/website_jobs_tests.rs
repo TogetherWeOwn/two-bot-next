@@ -6,12 +6,12 @@ mod live_settings_context_fixture;
 use serde_json::json;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-use two_bot_core::{activation::LiveCapability, apply_web_contract, RankKey};
+use two_bot_core::{apply_web_contract, RankKey};
 use two_bot_testsupport::{guard_database_url, TestDatabase};
 
 use crate::{
     activation::fixtures,
-    discord_test_common::{MockRest, RestRequest, ScriptedResponse},
+    discord_test_common::{MockRest, ScriptedResponse},
 };
 
 use crate::tracing_capture;
@@ -19,7 +19,10 @@ use crate::tracing_capture;
 #[path = "website_event_age_acceptance_tests.rs"]
 mod website_event_age_acceptance_tests;
 
-const HOME_RANK_FIXTURE: &str = "prospect=11,member=12,soldier=13,veteran=14,legend=15";
+const HOME_RANK_FIXTURE: &str = "prospect=11,member=12";
+
+/// Key, member count, holders count and snapshot time from `web_v1.rank_counts`.
+type RankCountRow = (String, Option<i32>, Option<i32>, Option<String>);
 
 #[test]
 fn rank_deadlines_follow_every_tenth_counter_deadline() {
@@ -44,26 +47,23 @@ fn rank_deadlines_follow_every_tenth_counter_deadline() {
 
 fn renamed_home_rank_roles() -> Value {
     json!({"id": LIVE_GUILD_ID, "roles": [
-        {"id": "11", "name": "Prospect", "managed": false},
-        {"id": "12", "name": "Member", "managed": false},
-        {"id": "13", "name": "Grunt", "managed": false},
-        {"id": "14", "name": "Senior", "managed": false},
-        {"id": "15", "name": "Champion", "managed": false},
-        {"id": "16", "name": "Legend", "managed": false},
+        {"id": "11", "name": "Newcomer", "managed": false},
+        {"id": "12", "name": "Regular", "managed": false},
+        {"id": "13", "name": "Member", "managed": false},
     ]})
 }
 
 #[test]
 fn home_rank_ids_require_current_unmanaged_roles_without_name_fallback() {
-    let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(HOME_RANK_FIXTURE), true);
+    let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(HOME_RANK_FIXTURE));
     let roles = renamed_home_rank_roles();
     let ladder = config.resolve(LIVE_GUILD_ID, &roles).unwrap();
-    assert_eq!(ladder[4].key, RankKey::Legend);
-    assert_eq!(ladder[4].role_id, "15");
-    assert!(!config.may_heal());
+    assert_eq!(ladder.len(), 2);
+    assert_eq!(ladder[1].key, RankKey::Member);
+    assert_eq!(ladder[1].role_id, "12");
 
     let mut missing = roles.clone();
-    missing["roles"].as_array_mut().unwrap().remove(4);
+    missing["roles"].as_array_mut().unwrap().remove(1);
     let capture = tracing_capture::Capture::default();
     tracing::subscriber::with_default(capture.clone(), || {
         assert_eq!(
@@ -72,20 +72,20 @@ fn home_rank_ids_require_current_unmanaged_roles_without_name_fallback() {
         );
     });
     let log = capture.text();
-    assert!(log.contains("Legend missing"));
-    assert!(!log.contains("Grunt"));
+    assert!(log.contains("Member missing"));
+    assert!(!log.contains("Newcomer"));
     assert!(!log.contains(LIVE_GUILD_ID));
     let mut duplicate = roles.clone();
     duplicate["roles"]
         .as_array_mut()
         .unwrap()
-        .push(roles["roles"][4].clone());
+        .push(roles["roles"][1].clone());
     assert_eq!(
         config.resolve(LIVE_GUILD_ID, &duplicate),
         Err(ErrorClass::Configuration)
     );
     let mut managed = roles.clone();
-    managed["roles"][4]["managed"] = json!(true);
+    managed["roles"][1]["managed"] = json!(true);
     assert_eq!(
         config.resolve(LIVE_GUILD_ID, &managed),
         Err(ErrorClass::Configuration)
@@ -96,11 +96,8 @@ fn home_rank_ids_require_current_unmanaged_roles_without_name_fallback() {
         config.resolve(LIVE_GUILD_ID, &wrong_guild),
         Err(ErrorClass::Rest)
     );
-    let outside = RankLadderConfig::for_guild("2222", Some(HOME_RANK_FIXTURE), true);
-    assert!(matches!(
-        outside,
-        RankLadderConfig::ByName { rank_heal: true }
-    ));
+    let outside = RankLadderConfig::for_guild("2222", Some(HOME_RANK_FIXTURE));
+    assert!(matches!(outside, RankLadderConfig::ByName));
     assert_eq!(
         outside.resolve("2222", &wrong_guild),
         Err(ErrorClass::Configuration)
@@ -111,15 +108,17 @@ fn home_rank_ids_require_current_unmanaged_roles_without_name_fallback() {
 fn home_rank_config_refuses_invalid_or_incomplete_bindings() {
     for config in [
         "".to_owned(),
-        "prospect=11,member=12,soldier=13,veteran=14".to_owned(),
-        HOME_RANK_FIXTURE.replace("legend=15", "legend=14"),
-        HOME_RANK_FIXTURE.replace("legend=15", "legend=015"),
-        HOME_RANK_FIXTURE.replace("legend=15", &format!("legend={}", u128::from(u64::MAX) + 1)),
-        HOME_RANK_FIXTURE.replace("legend=15", &format!("legend={LIVE_GUILD_ID}")),
-        HOME_RANK_FIXTURE.replace("legend=15", "soldier=15"),
+        "prospect=11".to_owned(),
+        "member=12,prospect=11".to_owned(),
+        format!("{HOME_RANK_FIXTURE},soldier=13,veteran=14,legend=15"),
+        HOME_RANK_FIXTURE.replace("member=12", "member=11"),
+        HOME_RANK_FIXTURE.replace("member=12", "member=012"),
+        HOME_RANK_FIXTURE.replace("member=12", &format!("member={}", u128::from(u64::MAX) + 1)),
+        HOME_RANK_FIXTURE.replace("member=12", &format!("member={LIVE_GUILD_ID}")),
+        HOME_RANK_FIXTURE.replace("member=12", "prospect=12"),
         format!("{HOME_RANK_FIXTURE},"),
     ] {
-        let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(&config), false);
+        let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(&config));
         assert_eq!(
             config.resolve(LIVE_GUILD_ID, &renamed_home_rank_roles()),
             Err(ErrorClass::Configuration)
@@ -128,7 +127,7 @@ fn home_rank_config_refuses_invalid_or_incomplete_bindings() {
 }
 
 #[tokio::test]
-async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
+async fn home_rank_tick_publishes_member_without_prospect_and_fails_closed_on_a_missing_role() {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
         assert!(
             std::env::var("GITHUB_ACTIONS").is_err(),
@@ -146,16 +145,40 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
         sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
             .bind(LIVE_GUILD_ID).bind((9100 + index).to_string()).bind(start).execute(pool).await.unwrap();
     }
+    // What the five-rank ladder left behind.
+    for sql in [
+        "UPDATE rank_ladder SET role_id = '15' WHERE rank_key = 'legend'",
+        "INSERT INTO rank_snapshots (guild_id, rank_key, member_count, holders_count, snapshot_at)
+         VALUES ('326474832151838730', 'legend', 7, 7, '2026-12-01T00:00:00.000Z')",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    let retired = || {
+        sqlx::query_as::<_, (String, Option<String>, i32, String)>(
+            "SELECT r.rank_label, r.role_id, s.member_count, s.snapshot_at
+               FROM rank_ladder r JOIN rank_snapshots s USING (rank_key)
+              WHERE rank_key = 'legend'",
+        )
+        .fetch_one(pool)
+    };
+    let retired_before = retired().await.unwrap();
 
-    let mut first_page: Vec<_> = (1..1000).map(|id| member(id, true, &[])).collect();
-    first_page.push(member(1000, false, &["11", "12", "13", "14", "15"]));
+    let mut missing_member_role = renamed_home_rank_roles();
+    missing_member_role["roles"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    let mut first_page: Vec<_> = (1..998).map(|id| member(id, true, &[])).collect();
+    first_page.push(member(998, false, &["11"]));
+    first_page.push(member(999, false, &["11", "12"]));
+    first_page.push(member(1000, false, &["12"]));
     let mock = MockRest::start(
         vec![
             ScriptedResponse::json(200, json!(first_page)),
-            ScriptedResponse::json(200, json!([member(1001, false, &[])])),
+            ScriptedResponse::json(200, json!([member(1001, false, &["15"])])),
             ScriptedResponse::json(200, renamed_home_rank_roles()),
-            ScriptedResponse::json(200, json!([member(1000, false, &["15"])])),
-            ScriptedResponse::json(200, renamed_home_rank_roles()),
+            ScriptedResponse::json(200, json!([member(1000, false, &["11"])])),
+            ScriptedResponse::json(200, missing_member_role),
         ],
         ScriptedResponse::status(500),
     )
@@ -163,11 +186,11 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
     let rest = executor(&mock);
     let observation = ObservationLane::default();
     let (_shutdown, receiver) = watch::channel(false);
-    let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(HOME_RANK_FIXTURE), true);
+    let config = RankLadderConfig::for_guild(LIVE_GUILD_ID, Some(HOME_RANK_FIXTURE));
 
     let (counter, rank) = tokio::join!(
         biased;
-        run_once(Kind::Counter, pool, &rest, LIVE_GUILD_ID, &observation, &receiver, false),
+        run_once(Kind::Counter, pool, &rest, LIVE_GUILD_ID, &observation, &receiver),
         snapshot_once(Kind::Rank, pool, &rest, LIVE_GUILD_ID, &observation, &receiver, config),
     );
     counter.unwrap();
@@ -178,13 +201,63 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
         discord_route(&requests[2].path),
         format!("/guilds/{LIVE_GUILD_ID}")
     );
-    let read = || {
-        sqlx::query_as::<_, (String, i32, String)>(
-        "SELECT s.rank_key, s.member_count, s.snapshot_at FROM rank_snapshots s JOIN rank_ladder r USING (rank_key) WHERE s.guild_id=$1 AND s.rank_key='legend' AND r.role_id='15'",
-    ).bind(LIVE_GUILD_ID).fetch_one(pool)
+    let published = || async {
+        let counts: Vec<RankCountRow> = sqlx::query_as(
+            "SELECT rank_key, member_count, holders_count, snapshot_at
+               FROM web_v1.rank_counts ORDER BY rank_order",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let members: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT member_id, rank_key FROM member_ranks ORDER BY member_id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        (counts, members)
     };
-    let before = read().await.unwrap();
-    assert_eq!((&*before.0, before.1), ("legend", 1));
+    let before = published().await;
+    let counts: Vec<_> = before
+        .0
+        .iter()
+        .map(|(key, count, holders, _)| (key.as_str(), *count, *holders))
+        .collect();
+    assert_eq!(
+        counts,
+        [("prospect", Some(1), Some(2)), ("member", Some(2), Some(2))]
+    );
+    let ranks: Vec<_> = before
+        .1
+        .iter()
+        .map(|(id, rank)| (id.as_str(), rank.as_deref()))
+        .collect();
+    assert_eq!(
+        ranks,
+        [
+            ("1000", Some("member")),
+            ("1001", None),
+            ("998", Some("prospect")),
+            ("999", Some("member")),
+        ],
+        "a Member without Prospect publishes; a retired role gives no rank"
+    );
+    let ladder: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT rank_key, role_id FROM web_v1.rank_ladder ORDER BY role_id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        ladder,
+        [
+            ("prospect".to_owned(), Some("11".to_owned())),
+            ("member".to_owned(), Some("12".to_owned())),
+        ]
+    );
+    assert_eq!(
+        retired().await.unwrap(),
+        retired_before,
+        "old rows are kept"
+    );
 
     observation.watch.mark_dirty();
     assert_eq!(
@@ -200,7 +273,11 @@ async fn home_rank_tick_publishes_renamed_roles_and_refuses_nonnested_roster() {
         .await,
         Err(ErrorClass::Configuration)
     );
-    assert_eq!(read().await.unwrap(), before);
+    assert_eq!(
+        published().await,
+        before,
+        "a missing role publishes nothing"
+    );
     let requests = mock.requests();
     assert_eq!(requests.len(), 5);
     let member_route = format!("/guilds/{LIVE_GUILD_ID}/members");
@@ -357,38 +434,8 @@ async fn tick(
     guild: &str,
     observation: &ObservationLane,
 ) -> Result<(), ErrorClass> {
-    tick_gated(kind, pool, rest, guild, observation, true).await
-}
-
-async fn tick_gated(
-    kind: Kind,
-    pool: &PgPool,
-    rest: &ActionExecutor,
-    guild: &str,
-    observation: &ObservationLane,
-    rank_heal: bool,
-) -> Result<(), ErrorClass> {
     let (_stop, shutdown) = watch::channel(false);
-    run_once(kind, pool, rest, guild, observation, &shutdown, rank_heal).await
-}
-
-/// Twilight percent-encodes `X-Audit-Log-Reason` on the wire (`-` arrives as
-/// `%2D`, spaces as `%20`), so assertions decode the captured header first.
-fn decode_reason(header: &str) -> Option<String> {
-    let mut bytes = Vec::new();
-    let input = header.as_bytes();
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'%' {
-            let hex = header.get(i + 1..i + 3)?;
-            bytes.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            bytes.push(input[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(bytes).ok()
+    run_once(kind, pool, rest, guild, observation, &shutdown).await
 }
 
 fn executor(mock: &MockRest) -> ActionExecutor {
@@ -507,31 +554,6 @@ async fn bot_floor_scan_errors_do_not_retry_or_report_a_count() {
     }
 }
 
-/// Hand-built single-grant plan: grant Member ("12") to fixture member 1001.
-fn heal_plan_single() -> Vec<RankHeal> {
-    vec![RankHeal {
-        member_id: "1001".to_owned(),
-        key: RankKey::Member,
-        role_id: "12".to_owned(),
-    }]
-}
-
-/// Guild role array with ladder roles 11-15 at positions 1-5; the bot holds
-/// `bot_role`. The heal reads hierarchy from this already-fetched payload.
-fn heal_roles(bot_role: &str, bot_position: i64) -> Value {
-    let mut roles = vec![
-        json!({"id": "11", "name": "Prospect", "position": 1}),
-        json!({"id": "12", "name": "Member", "position": 2}),
-        json!({"id": "13", "name": "Soldier", "position": 3}),
-        json!({"id": "14", "name": "Veteran", "position": 4}),
-        json!({"id": "15", "name": "Legend", "position": 5}),
-    ];
-    if !["11", "12", "13", "14", "15"].contains(&bot_role) {
-        roles.push(json!({"id": bot_role, "name": "Bot", "position": bot_position}));
-    }
-    Value::Array(roles)
-}
-
 /// Discord path without the API prefix or query string.
 fn discord_route(path: &str) -> &str {
     let path = path.strip_prefix("/api/v10").unwrap_or(path);
@@ -539,281 +561,6 @@ fn discord_route(path: &str) -> &str {
         Some((route, _)) => route,
         None => path,
     }
-}
-
-/// `PUT /guilds/2222/members/{id}/roles/{role}` as `(member, role)`.
-fn member_role_target(route: &str) -> Option<(&str, &str)> {
-    let rest = route.strip_prefix("/guilds/2222/members/")?;
-    let (id, role) = rest.split_once("/roles/")?;
-    if id.is_empty() || role.is_empty() || id.contains('/') || role.contains('/') {
-        return None;
-    }
-    Some((id, role))
-}
-
-fn point_member(id: &str, roles: &[String]) -> Value {
-    json!({"user": {"id": id, "bot": false}, "roles": roles})
-}
-
-/// Route-aware heal fixture. Bot identity is `999`. Member `1001` currently
-/// holds Soldier (`13`), not Member, so a Member grant stays eligible after a
-/// point read. A 204 PUT sticks that role; any other PUT status leaves member
-/// truth unchanged. Unknown routes panic.
-async fn start_heal_mock(put_status: u16, bot_roles: Vec<String>) -> MockRest {
-    let members = Arc::new(std::sync::Mutex::new(HashMap::from([(
-        "1001".to_owned(),
-        vec!["13".to_owned()],
-    )])));
-    MockRest::with_responder(move |request: &RestRequest| {
-        let route = discord_route(&request.path);
-        if request.method == "GET" && route == "/users/@me" {
-            return ScriptedResponse::json(200, json!({"id": "999", "bot": true}));
-        }
-        if request.method == "GET" && route == "/guilds/2222/members/999" {
-            return ScriptedResponse::json(200, json!({"roles": bot_roles.clone()}));
-        }
-        if request.method == "GET" && route == "/guilds/2222/members/1001" {
-            let roles = members
-                .lock()
-                .expect("member truth")
-                .get("1001")
-                .cloned()
-                .expect("member 1001");
-            return ScriptedResponse::json(200, point_member("1001", &roles));
-        }
-        if request.method == "PUT" {
-            if put_status == 204 {
-                if let Some((id, role)) = member_role_target(route) {
-                    let mut members = members.lock().expect("member truth");
-                    let held = members.entry(id.to_owned()).or_default();
-                    if !held.iter().any(|have| have == role) {
-                        held.push(role.to_owned());
-                    }
-                    held.sort();
-                }
-            }
-            return ScriptedResponse::status(put_status);
-        }
-        panic!("unexpected mock Discord route: {} {route}", request.method);
-    })
-    .await
-}
-
-fn open_shutdown() -> (watch::Sender<bool>, watch::Receiver<bool>) {
-    watch::channel(false)
-}
-
-#[tokio::test]
-async fn rank_heal_grants_missing_rungs_with_audit_reason() {
-    let mock = start_heal_mock(204, vec!["10".to_owned()]).await;
-    let (_stop, shutdown) = open_shutdown();
-    let healed = heal_rank_ladder(
-        &executor(&mock),
-        "2222",
-        &heal_roles("10", 99),
-        &heal_plan_single(),
-        &shutdown,
-    )
-    .await;
-    assert_eq!(healed, Ok(true));
-    let requests = mock.requests();
-    assert_eq!(
-        requests.len(),
-        4,
-        "member revalidation must precede the grant: {requests:?}"
-    );
-    let put_at = requests
-        .iter()
-        .position(|request| request.method == "PUT")
-        .expect("role grant");
-    assert!(
-        put_at > 0
-            && requests[put_at - 1].method == "GET"
-            && requests[put_at - 1].path == "/api/v10/guilds/2222/members/1001",
-        "member revalidation must precede the grant: {requests:?}"
-    );
-    let put = &requests[put_at];
-    assert_eq!(put.path, "/api/v10/guilds/2222/members/1001/roles/12");
-    let reason = put
-        .header("x-audit-log-reason")
-        .expect("audit reason header");
-    assert_eq!(
-        decode_reason(reason).as_deref(),
-        Some(RANK_SELF_HEAL_AUDIT_REASON),
-        "{reason}"
-    );
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn rank_heal_refuses_targets_at_or_above_the_bot() {
-    for (plan, roles) in [
-        (
-            vec![RankHeal {
-                member_id: "1001".to_owned(),
-                key: RankKey::Veteran,
-                role_id: "14".to_owned(),
-            }],
-            heal_roles("13", 3),
-        ),
-        (
-            heal_plan_single(),
-            json!([
-                {"id": "10", "name": "Bot", "position": 99},
-                {"id": "11", "name": "Prospect", "position": 1},
-                {"id": "12", "name": "Member"},
-            ]),
-        ),
-    ] {
-        let mock = start_heal_mock(204, vec!["13".to_owned()]).await;
-        let (_stop, shutdown) = open_shutdown();
-        assert_eq!(
-            heal_rank_ladder(&executor(&mock), "2222", &roles, &plan, &shutdown).await,
-            Err(ErrorClass::Configuration)
-        );
-        assert!(
-            mock.requests()
-                .iter()
-                .all(|request| request.method != "PUT"),
-            "refused heal must not mutate"
-        );
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn rank_heal_maps_grant_failures_to_precise_classes() {
-    for (put_status, expected) in [(403, ErrorClass::Configuration), (500, ErrorClass::Rest)] {
-        let mock = start_heal_mock(put_status, vec!["10".to_owned()]).await;
-        let (_stop, shutdown) = open_shutdown();
-        assert_eq!(
-            heal_rank_ladder(
-                &executor(&mock),
-                "2222",
-                &heal_roles("10", 99),
-                &heal_plan_single(),
-                &shutdown
-            )
-            .await,
-            Err(expected),
-            "PUT {put_status}"
-        );
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn rank_heal_stops_before_wire_on_shutdown() {
-    let mock = start_heal_mock(204, vec!["10".to_owned()]).await;
-    let (_stop, shutdown) = watch::channel(true);
-    assert_eq!(
-        heal_rank_ladder(
-            &executor(&mock),
-            "2222",
-            &heal_roles("10", 99),
-            &heal_plan_single(),
-            &shutdown
-        )
-        .await,
-        Ok(false)
-    );
-    assert!(mock.requests().is_empty());
-    mock.shutdown().await;
-}
-
-/// A refused identity never grants: the live pair is not cleared for the
-/// rank-heal capability, so a non-cumulative ladder keeps the old
-/// `Configuration` refusal with no PUT and nothing published.
-#[test]
-fn rank_tick_refused_identity_sends_no_put() {
-    assert!(
-        fixtures::staging().permitted(LiveCapability::RankHeal),
-        "staging pair heals rank ladders"
-    );
-    for (label, activation) in fixtures::refused() {
-        assert!(
-            !activation.permitted(LiveCapability::RankHeal),
-            "{label} must not heal rank ladders"
-        );
-    }
-    let capture = tracing_capture::Capture::default();
-    tracing::subscriber::with_default(capture.clone(), || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
-                assert!(
-                    std::env::var("GITHUB_ACTIONS").is_err(),
-                    "CI must supply the guarded test database"
-                );
-                eprintln!("SKIP refused rank-heal integration: TWO_TEST_DATABASE_URL is not set");
-                return;
-            };
-            let fixture = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
-                .await
-                .expect("create migrated agent-testdb fixture");
-            let pool = fixture.pool().clone();
-            apply_web_contract(&pool).await.unwrap();
-            let guild = "2222";
-            for (index, anomaly) in two_bot_core::RAID_ANOMALIES.iter().enumerate() {
-                let (start, _) =
-                    two_bot_core::window_bounds(anomaly.start, anomaly.end).unwrap();
-                sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
-                    .bind(guild).bind((9000 + index).to_string()).bind(start).execute(&pool).await.unwrap();
-            }
-            let roster = json!([
-                member(1001, false, &["12"]),
-                member(9000, false, &[]),
-                member(9001, false, &[]),
-                member(9002, false, &[]),
-            ]);
-            let roles = json!({"roles": [
-                {"id":"10","name":"Bot","position":99},
-                {"id":"11","name":"Prospect","position":1},
-                {"id":"12","name":"Member","position":2},
-                {"id":"13","name":"Soldier","position":3},
-                {"id":"14","name":"Veteran","position":4},
-                {"id":"15","name":"Legend","position":5},
-            ]});
-            let mock = MockRest::start(
-                vec![
-                    ScriptedResponse::json(200, roster),
-                    ScriptedResponse::json(200, roles),
-                ],
-                ScriptedResponse::status(500),
-            )
-            .await;
-            let observation = Arc::new(ObservationLane::default());
-            assert_eq!(
-                tick_gated(Kind::Rank, &pool, &executor(&mock), guild, &observation, false).await,
-                Err(ErrorClass::Configuration)
-            );
-            let requests = mock.requests();
-            assert_eq!(requests.len(), 2, "{requests:?}");
-            assert!(
-                requests.iter().all(|request| request.method != "PUT"),
-                "refused heal must not mutate"
-            );
-            let published: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM rank_snapshots WHERE guild_id=$1")
-                    .bind(guild)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(published, 0, "refused heal publishes nothing");
-            mock.shutdown().await;
-            fixture
-                .close()
-                .await
-                .expect("drop disposable test database");
-            assert!(
-                capture.text().contains("self-heal refused for this identity"),
-                "refusal names the fence"
-            );
-        });
-    });
 }
 
 #[tokio::test]
@@ -890,7 +637,7 @@ async fn rank_diagnostic_capture_reproduces_collision_and_detects_same_case_leak
     }
 }
 
-/// A ladder missing the top rung refuses with `Configuration`, writes
+/// A ladder missing the Member rung refuses with `Configuration`, writes
 /// nothing, sends no Discord write, and names the failing rung by its fixed
 /// label. Attribute the global capture to the exercised tick, including its
 /// dependency diagnostics, without including fixture setup or sibling tests.
@@ -923,9 +670,6 @@ async fn rank_tick_missing_rung_names_the_rung_and_writes_nothing() {
     let members = json!([member(1000, false, &["11"])]);
     let roles = json!({"roles": [
         {"id": "11", "name": "Prospect"},
-        {"id": "12", "name": "Member"},
-        {"id": "13", "name": "Soldier"},
-        {"id": "14", "name": "Veteran"},
         {"id": probe_id, "name": probe_name},
     ]});
     let mock = MockRest::start(
@@ -966,7 +710,7 @@ async fn rank_tick_missing_rung_names_the_rung_and_writes_nothing() {
         .await
         .expect("drop disposable test database");
     assert!(
-        logs.contains("Legend missing matches=0"),
+        logs.contains("Member missing matches=0"),
         "missing exact rung diagnostic in logs"
     );
     for leaked in [probe_id.as_str(), probe_name] {
@@ -976,133 +720,6 @@ async fn rank_tick_missing_rung_names_the_rung_and_writes_nothing() {
             "logs leaked synthetic {leaked:?}: {record:?}"
         );
     }
-}
-
-/// Builder pin for the identity-binding guard behind C1/D8: a point-member
-/// read bound to a different user id is unproven evidence, even when its
-/// roles look nested. Deleting the user-id check in `rank_repair_member`
-/// turns this red. Offline: no database.
-#[tokio::test]
-async fn rank_repair_member_rejects_misbound_user_id() {
-    let mock = MockRest::start(
-        vec![ScriptedResponse::json(
-            200,
-            json!({"user": {"id": "1002", "bot": false}, "roles": ["11"]}),
-        )],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    assert_eq!(
-        rank_repair_member(&executor(&mock), "2222", "1001").await,
-        Err(ErrorClass::Rest)
-    );
-    mock.shutdown().await;
-
-    let mock = MockRest::start(
-        vec![ScriptedResponse::json(
-            200,
-            json!({"user": {"id": "1001", "bot": false}, "roles": ["11"]}),
-        )],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let observed = rank_repair_member(&executor(&mock), "2222", "1001")
-        .await
-        .expect("correctly bound member verifies");
-    assert_eq!(
-        observed.map(|member| member.user_id),
-        Some("1001".to_owned())
-    );
-    mock.shutdown().await;
-}
-
-/// Builder pin for the wrong-identity publication hazard: the point read for
-/// 1001 returns a record bound to 1002 carrying nested Prospect-only roles.
-/// Without the user-id check the tick would publish Ok with the wrong member;
-/// with it the tick fails closed with no PUT and no publication. Lives here
-/// (not in the frozen acceptance file) per its builder contract.
-#[tokio::test]
-async fn rank_tick_wrong_identity_with_nested_roles_fails_closed() {
-    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
-        assert!(
-            std::env::var("GITHUB_ACTIONS").is_err(),
-            "CI must supply the guarded test database"
-        );
-        eprintln!("SKIP wrong-identity nested integration: TWO_TEST_DATABASE_URL is not set");
-        return;
-    };
-    let fixture = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
-        .await
-        .expect("create migrated agent-testdb fixture");
-    let pool = fixture.pool().clone();
-    apply_web_contract(&pool).await.unwrap();
-    let guild = "2222";
-    for (index, anomaly) in two_bot_core::RAID_ANOMALIES.iter().enumerate() {
-        let (start, _) = two_bot_core::window_bounds(anomaly.start, anomaly.end).unwrap();
-        sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
-            .bind(guild).bind((9000 + index).to_string()).bind(start).execute(&pool).await.unwrap();
-    }
-    let roster = json!([
-        member(1000, false, &["11"]),
-        member(1001, false, &["12"]),
-        member(9000, false, &[]),
-        member(9001, false, &[]),
-        member(9002, false, &[]),
-    ]);
-    let roles_doc = json!({"roles": [
-        {"id":"10","name":"Bot","position":99},
-        {"id":"11","name":"Prospect","position":1},
-        {"id":"12","name":"Member","position":2},
-        {"id":"13","name":"Soldier","position":3},
-        {"id":"14","name":"Veteran","position":4},
-        {"id":"15","name":"Legend","position":5},
-    ]});
-    let mock = MockRest::with_responder(move |request: &RestRequest| {
-        let route = discord_route(&request.path);
-        if request.method == "GET" && route == "/guilds/2222" {
-            return ScriptedResponse::json(200, roles_doc.clone());
-        }
-        if request.method == "GET" && route == "/guilds/2222/members" {
-            return ScriptedResponse::json(200, roster.clone());
-        }
-        if request.method == "GET" && route == "/users/@me" {
-            return ScriptedResponse::json(200, json!({"id": "999", "bot": true}));
-        }
-        if request.method == "GET" && route == "/guilds/2222/members/999" {
-            return ScriptedResponse::json(200, json!({"roles": ["10"]}));
-        }
-        if request.method == "GET" && route == "/guilds/2222/members/1001" {
-            return ScriptedResponse::json(
-                200,
-                json!({"user": {"id": "1002", "bot": false}, "roles": ["11"]}),
-            );
-        }
-        if request.method == "PUT" {
-            return ScriptedResponse::status(204);
-        }
-        panic!("unexpected mock Discord route: {} {route}", request.method);
-    })
-    .await;
-    let observation = Arc::new(ObservationLane::default());
-    let outcome = tick(Kind::Rank, &pool, &executor(&mock), guild, &observation).await;
-    assert!(outcome.is_err(), "misbound nested evidence fails closed");
-    let requests = mock.requests();
-    assert!(
-        requests.iter().all(|request| request.method != "PUT"),
-        "misbound evidence must not grant: {requests:?}"
-    );
-    let published: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM rank_snapshots WHERE guild_id=$1")
-            .bind(guild)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(published, 0, "misbound evidence publishes nothing");
-    mock.shutdown().await;
-    fixture
-        .close()
-        .await
-        .expect("drop disposable test database");
 }
 
 /// A lazy pool that never connects: reaching storage surfaces `Database`, so
@@ -1170,7 +787,6 @@ async fn run_events_tick_raw(wire: Vec<u8>) -> (Result<(), ErrorClass>, usize) {
         "2222",
         &ObservationLane::default(),
         &shutdown,
-        false,
     )
     .await;
     let requests = mock.requests().len();

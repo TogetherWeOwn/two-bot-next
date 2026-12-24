@@ -631,7 +631,6 @@ async fn welcome_restart(pending: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
 async fn onboarding_gateway_cold_restart_recovers_ungated_join_once() {
     welcome_restart(false).await;
 }
@@ -777,7 +776,6 @@ async fn unavailable_permission_restart(goodbye: bool, failure: PauseAt) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
 async fn onboarding_gateway_unavailable_member_evidence_retains_welcome_for_restart() {
     unavailable_permission_restart(false, PauseAt::UnavailableMember).await;
 }
@@ -888,7 +886,6 @@ async fn terminal_permission_noop(goodbye: bool, configured_empty: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
 async fn onboarding_gateway_configured_empty_destinations_are_terminal_noops() {
     for goodbye in [false, true] {
         terminal_permission_noop(goodbye, true).await;
@@ -896,7 +893,6 @@ async fn onboarding_gateway_configured_empty_destinations_are_terminal_noops() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
 async fn onboarding_gateway_interrupted_callback_is_token_free_and_requires_reselection() {
     let db = TestDb::new().await;
     let paused = Arc::new(AtomicBool::new(true));
@@ -1018,7 +1014,6 @@ fn durable_welcome() -> GatewayJob {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn onboarding_gateway_outbox_transaction_rollback_duplicate_and_capacity_32() {
     let db = TestDb::new().await;
     let result = bounded(async {

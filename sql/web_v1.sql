@@ -14,6 +14,9 @@
 -- with CREATE OR REPLACE by `two_bot_core::website_store::apply_web_contract`.
 -- Applying it twice is a no-op.
 --
+-- No deploy runs this file on an existing database. An edited view reaches
+-- production only through a migration that replaces it, as 0515 does.
+--
 -- That also gives us a free guard rail. CREATE OR REPLACE VIEW can append a
 -- column but cannot rename, reorder, remove or retype one. So a change that
 -- would silently break the website FAILS here, loudly, at deploy time - and a
@@ -127,7 +130,7 @@ LEFT JOIN LATERAL (
 ) c ON TRUE;
 
 -- ---------------------------------------------------------------------------
--- rank_counts - one row per rank, always all five, in ladder order
+-- rank_counts - always two rows, Prospect then Member
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE VIEW web_v1.rank_counts AS
 SELECT
@@ -146,6 +149,8 @@ LEFT JOIN LATERAL (
   ORDER BY r.snapshot_at DESC
   LIMIT 1
 ) s ON TRUE
+-- Rows of ranks that left the ladder stay in storage but are never published.
+WHERE l.rank_key IN ('prospect', 'member')
 ORDER BY l.rank_order;
 
 -- ---------------------------------------------------------------------------
@@ -157,7 +162,8 @@ ORDER BY l.rank_order;
 -- until the rank collector matches the rung to a guild role; a NULL is an
 -- unmatched rung, never a missing one.
 CREATE OR REPLACE VIEW web_v1.rank_ladder AS
-SELECT rank_key, role_id FROM rank_ladder;
+SELECT rank_key, role_id FROM rank_ladder
+WHERE rank_key IN ('prospect', 'member');
 
 -- ---------------------------------------------------------------------------
 -- members - one row per human member, for profile pages
@@ -182,7 +188,8 @@ SELECT
                 - (m.joined_at AT TIME ZONE 'UTC')::date
             )
        END AS tenure_days,
-  mr.rank_key,
+  CASE WHEN mr.rank_key IN ('prospect', 'member')
+       THEN mr.rank_key END AS rank_key,
   (m.left_at IS NULL) AS is_current_member
 FROM members m
 LEFT JOIN member_ranks mr

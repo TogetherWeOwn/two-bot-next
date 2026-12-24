@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,10 +19,25 @@ pub struct Track {
 /// What the card shows for a track NNTune is still fetching and cannot describe yet.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct LiveHint {
-    pub title: String,
-    pub artist: String,
-    pub release: Option<String>,
-    pub art_url: Option<String>,
+    pub title: HintText,
+    pub artist: HintText,
+    pub release: Option<HintText>,
+    pub art_url: Option<HintText>,
+}
+
+/// At most 1,024 characters.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String")]
+pub struct HintText(String);
+
+impl TryFrom<String> for HintText {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        (text.chars().count() <= 1024)
+            .then_some(Self(text))
+            .ok_or("a live hint is too long")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,10 +63,18 @@ pub enum AddError {
     MemberCap,
 }
 
-/// A queue as a replacement player rebuilds it. The next release restores this one's save,
-/// so a field added later needs `#[serde(default)]`.
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
+/// A queue as a replacement player rebuilds it. Reading one refuses a state no queue can be in.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "SavedFields", into = "SavedFields")]
 pub struct SavedQueue {
+    current: Option<Playing>,
+    upcoming: VecDeque<Entry>,
+    loop_mode: LoopMode,
+    shuffle: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SavedFields {
     current: Option<SavedEntry>,
     position_ms: u64,
     upcoming: Vec<SavedEntry>,
@@ -58,7 +82,7 @@ pub struct SavedQueue {
     shuffle: bool,
 }
 
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 struct SavedEntry {
     recording_mbid: String,
     duration_ms: u64,
@@ -73,46 +97,128 @@ impl SavedQueue {
     pub fn recordings(&self) -> impl Iterator<Item = &str> {
         self.current
             .iter()
+            .map(|playing| &playing.entry)
             .chain(&self.upcoming)
-            .map(|entry| entry.recording_mbid.as_str())
+            .map(|entry| entry.track.recording_mbid.as_str())
     }
 }
 
-impl From<&Entry> for SavedEntry {
-    fn from(entry: &Entry) -> Self {
+impl From<SavedQueue> for SavedFields {
+    fn from(saved: SavedQueue) -> Self {
+        let position = saved.current.as_ref().map(|playing| playing.position);
         Self {
-            recording_mbid: entry.track.recording_mbid.clone(),
-            duration_ms: u64::try_from(entry.track.duration.as_millis()).unwrap_or(u64::MAX),
-            requester: entry.requester.map(|id| id.to_string()),
-            priority: entry.priority,
-            requested_at_ms: entry.requested_at_ms,
-            live: entry.live.as_deref().cloned(),
+            position_ms: position.map_or(0, millis),
+            current: saved.current.map(|playing| playing.entry.into()),
+            upcoming: saved.upcoming.into_iter().map(SavedEntry::from).collect(),
+            loop_mode: saved.loop_mode,
+            shuffle: saved.shuffle,
         }
     }
 }
 
-impl From<SavedEntry> for Entry {
-    fn from(saved: SavedEntry) -> Self {
+impl TryFrom<SavedFields> for SavedQueue {
+    type Error = &'static str;
+
+    fn try_from(saved: SavedFields) -> Result<Self, Self::Error> {
+        let position = Duration::from_millis(saved.position_ms);
+        let current = match saved.current.map(Entry::try_from).transpose()? {
+            Some(entry) if position > entry.track.duration => {
+                return Err("the position is past the end of the playing song");
+            }
+            Some(entry) => Some(Playing { entry, position }),
+            None if saved.upcoming.is_empty() => return Err("a saved queue needs a song"),
+            // An older release can leave the last song's position beside the waiting songs.
+            None => None,
+        };
+        Ok(Self {
+            current,
+            upcoming: saved
+                .upcoming
+                .into_iter()
+                .map(Entry::try_from)
+                .collect::<Result<Vec<_>, _>>()?
+                .into(),
+            loop_mode: saved.loop_mode,
+            shuffle: saved.shuffle,
+        })
+    }
+}
+
+impl From<Entry> for SavedEntry {
+    fn from(entry: Entry) -> Self {
+        let request = entry.request.as_ref();
         Self {
+            recording_mbid: entry.track.recording_mbid.clone(),
+            duration_ms: millis(entry.track.duration),
+            requester: request.map(|request| request.member.to_string()),
+            priority: entry.priority,
+            requested_at_ms: request.and_then(|request| request.at_ms),
+            live: request.and_then(|request| request.live.as_deref().cloned()),
+        }
+    }
+}
+
+impl TryFrom<SavedEntry> for Entry {
+    type Error = &'static str;
+
+    fn try_from(saved: SavedEntry) -> Result<Self, Self::Error> {
+        let request = match saved.requester {
+            Some(member) => Some(Request {
+                member: member
+                    .parse()
+                    .map_err(|_| "the requester is not a member ID")?,
+                at_ms: saved.requested_at_ms,
+                live: saved.live.map(Arc::new),
+            }),
+            None if saved.requested_at_ms.is_some() || saved.live.is_some() => {
+                return Err("a request time or live hint needs a requester");
+            }
+            None => None,
+        };
+        Ok(Self {
             track: Arc::new(Track {
                 recording_mbid: saved.recording_mbid,
                 duration: Duration::from_millis(saved.duration_ms),
             }),
-            requester: saved.requester.and_then(|id| id.parse().ok()),
+            request,
             priority: saved.priority,
-            requested_at_ms: saved.requested_at_ms,
-            live: saved.live.map(Arc::new),
-        }
+        })
     }
 }
 
-#[derive(Clone)]
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Debug)]
 struct Entry {
     track: Arc<Track>,
-    requester: Option<u64>,
+    /// `None` for a song autoplay picked.
+    request: Option<Request>,
     priority: bool,
-    requested_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct Request {
+    member: NonZeroU64,
+    at_ms: Option<u64>,
     live: Option<Arc<LiveHint>>,
+}
+
+impl Entry {
+    fn requester(&self) -> Option<NonZeroU64> {
+        self.request.as_ref().map(|request| request.member)
+    }
+
+    fn live(&self) -> Option<&LiveHint> {
+        self.request.as_ref()?.live.as_deref()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Playing {
+    entry: Entry,
+    position: Duration,
 }
 
 /// Live queue. Drop or stop on session teardown.
@@ -122,10 +228,9 @@ pub struct Queue {
     revision: u64,
     limits: Limits,
     upcoming: VecDeque<Entry>,
-    current: Option<Entry>,
+    current: Option<Playing>,
     previous: Option<Entry>,
     recent: VecDeque<Arc<Track>>,
-    position: Duration,
 }
 
 impl Queue {
@@ -136,7 +241,6 @@ impl Queue {
             current: None,
             previous: None,
             recent: VecDeque::new(),
-            position: Duration::ZERO,
             loop_mode: LoopMode::Off,
             shuffle_enabled: false,
             revision: 0,
@@ -144,13 +248,18 @@ impl Queue {
     }
 
     /// Place the track in the next slot when `play_next` is set.
-    pub fn add(&mut self, requester: u64, track: Track, play_next: bool) -> Result<(), AddError> {
+    pub fn add(
+        &mut self,
+        requester: NonZeroU64,
+        track: Track,
+        play_next: bool,
+    ) -> Result<(), AddError> {
         self.add_requested(requester, track, play_next, None, None)
     }
 
     pub fn add_requested(
         &mut self,
-        requester: u64,
+        requester: NonZeroU64,
         track: Track,
         play_next: bool,
         requested_at_ms: Option<u64>,
@@ -165,10 +274,12 @@ impl Queue {
         }
         let entry = Entry {
             track: Arc::new(track),
-            requester: Some(requester),
+            request: Some(Request {
+                member: requester,
+                at_ms: requested_at_ms,
+                live: live.map(Arc::new),
+            }),
             priority: play_next,
-            requested_at_ms,
-            live: live.map(Arc::new),
         };
         if play_next {
             self.upcoming.push_front(entry);
@@ -179,9 +290,9 @@ impl Queue {
         Ok(())
     }
 
-    pub fn has_pending_request(&self, requester: u64, recording_mbid: &str) -> bool {
+    pub fn has_pending_request(&self, requester: NonZeroU64, recording_mbid: &str) -> bool {
         self.upcoming.iter().any(|entry| {
-            entry.requester == Some(requester)
+            entry.requester() == Some(requester)
                 && entry
                     .track
                     .recording_mbid
@@ -190,16 +301,17 @@ impl Queue {
     }
 
     pub(crate) fn check_length(&self, track: &Track) -> Result<(), AddError> {
-        (!track.duration.is_zero() && track.duration <= self.limits.max_track_length)
+        // A save holds whole milliseconds, so a shorter song would not come back.
+        (millis(track.duration) > 0 && track.duration <= self.limits.max_track_length)
             .then_some(())
             .ok_or(AddError::TrackLength)
     }
 
-    fn request_count(&self, requester: u64) -> usize {
+    fn request_count(&self, requester: NonZeroU64) -> usize {
         self.upcoming
             .iter()
-            .chain(&self.current)
-            .filter(|entry| entry.requester == Some(requester))
+            .chain(self.playing())
+            .filter(|entry| entry.requester() == Some(requester))
             .count()
     }
 
@@ -217,12 +329,12 @@ impl Queue {
         let first = self
             .upcoming
             .iter()
-            .rposition(|queued| queued.requester == entry.requester)
+            .rposition(|queued| queued.requester() == entry.requester())
             .map_or(0, |index| index + 1);
         let mut served = HashSet::new();
         if first == 0 {
-            for entry in self.current.iter().chain(self.upcoming.front()) {
-                served.insert(entry.requester);
+            for entry in self.playing().into_iter().chain(self.upcoming.front()) {
+                served.insert(entry.requester());
             }
         }
         let index = self
@@ -230,7 +342,7 @@ impl Queue {
             .iter()
             .enumerate()
             .skip(first.max(1))
-            .find_map(|(index, queued)| (!served.insert(queued.requester)).then_some(index))
+            .find_map(|(index, queued)| (!served.insert(queued.requester())).then_some(index))
             .unwrap_or(self.upcoming.len());
         self.upcoming.insert(index, entry);
     }
@@ -240,17 +352,21 @@ impl Queue {
     }
 
     pub fn current(&self) -> Option<&Track> {
-        self.current.as_ref().map(|entry| entry.track.as_ref())
+        self.playing().map(|entry| entry.track.as_ref())
+    }
+
+    fn playing(&self) -> Option<&Entry> {
+        self.current.as_ref().map(|playing| &playing.entry)
     }
 
     pub fn current_request(&self) -> Option<(u64, Option<u64>)> {
-        let entry = self.current.as_ref()?;
-        Some((entry.requester?, entry.requested_at_ms))
+        let request = self.playing()?.request.as_ref()?;
+        Some((request.member.get(), request.at_ms))
     }
 
     /// Set while the playing track was queued as a live fetch.
     pub fn current_live(&self) -> Option<&LiveHint> {
-        self.current.as_ref()?.live.as_deref()
+        self.playing()?.live()
     }
 
     pub fn current_requester(&self) -> Option<u64> {
@@ -258,11 +374,13 @@ impl Queue {
     }
 
     pub fn upcoming_live(&self) -> impl ExactSizeIterator<Item = Option<&LiveHint>> + '_ {
-        self.upcoming.iter().map(|entry| entry.live.as_deref())
+        self.upcoming.iter().map(Entry::live)
     }
 
     pub fn upcoming_requesters(&self) -> impl ExactSizeIterator<Item = Option<u64>> + '_ {
-        self.upcoming.iter().map(|entry| entry.requester)
+        self.upcoming
+            .iter()
+            .map(|entry| entry.requester().map(NonZeroU64::get))
     }
 
     /// Queue positions are zero-based, excluding the playing track.
@@ -273,10 +391,10 @@ impl Queue {
     }
 
     /// Remove only this requester's pending entries, keeping the remaining order.
-    pub fn remove_requester(&mut self, requester: u64) {
+    pub fn remove_requester(&mut self, requester: NonZeroU64) {
         let before = self.upcoming.len();
         self.upcoming
-            .retain(|entry| entry.requester != Some(requester));
+            .retain(|entry| entry.requester() != Some(requester));
         if self.upcoming.len() != before {
             self.bump();
         }
@@ -344,15 +462,17 @@ impl Queue {
     }
 
     pub fn seek(&mut self, position: Duration) -> bool {
-        if self.current().is_none_or(|track| position > track.duration) {
-            return false;
+        match &mut self.current {
+            Some(playing) if position <= playing.entry.track.duration => {
+                playing.position = position;
+                true
+            }
+            _ => false,
         }
-        self.position = position;
-        true
     }
 
     pub fn position(&self) -> Option<Duration> {
-        self.current.as_ref().map(|_| self.position)
+        self.current.as_ref().map(|playing| playing.position)
     }
 
     pub fn start_next(&mut self) -> Option<&Track> {
@@ -372,14 +492,20 @@ impl Queue {
     }
 
     fn advance(&mut self, loop_mode: LoopMode) -> Option<&Track> {
-        if let Some(mut finished) = self.current.take() {
-            finished.live = None;
+        if let Some(Playing {
+            entry: mut finished,
+            ..
+        }) = self.current.take()
+        {
+            if let Some(request) = &mut finished.request {
+                request.live = None;
+            }
             if loop_mode == LoopMode::Track
-                && (finished.requester.is_some() || self.upcoming.is_empty())
+                && (finished.request.is_some() || self.upcoming.is_empty())
             {
                 return Some(self.start(finished));
             }
-            if loop_mode == LoopMode::Queue && finished.requester.is_some() {
+            if loop_mode == LoopMode::Queue && finished.request.is_some() {
                 self.push(Entry {
                     priority: false,
                     ..finished.clone()
@@ -395,7 +521,7 @@ impl Queue {
     pub fn has_previous(&self) -> bool {
         self.previous.as_ref().is_some_and(|previous| {
             let requested = previous
-                .requester
+                .requester()
                 .is_some_and(|requester| self.request_count(requester) >= self.limits.per_member);
             !requested
                 || self
@@ -413,9 +539,11 @@ impl Queue {
         let entry = self.previous.take()?;
         self.upcoming
             .retain(|queued| !Arc::ptr_eq(&queued.track, &entry.track));
-        if let Some(mut interrupted) = self.current.take() {
-            interrupted.priority = true;
-            self.upcoming.push_front(interrupted);
+        if let Some(Playing { entry, .. }) = self.current.take() {
+            self.upcoming.push_front(Entry {
+                priority: true,
+                ..entry
+            });
         }
         Some(self.start(entry))
     }
@@ -423,9 +551,8 @@ impl Queue {
     /// Nothing when there is no song to bring back.
     pub fn save(&self) -> Option<SavedQueue> {
         (self.current.is_some() || !self.upcoming.is_empty()).then(|| SavedQueue {
-            current: self.current.as_ref().map(SavedEntry::from),
-            position_ms: u64::try_from(self.position.as_millis()).unwrap_or(u64::MAX),
-            upcoming: self.upcoming.iter().map(SavedEntry::from).collect(),
+            current: self.current.clone(),
+            upcoming: self.upcoming.clone(),
             loop_mode: self.loop_mode,
             shuffle: self.shuffle_enabled,
         })
@@ -434,23 +561,25 @@ impl Queue {
     /// Rebuild a saved queue, keeping its order and the playing song's position.
     /// A song queued before the restore arrived keeps playing, ahead of the saved ones.
     pub fn restore(&mut self, saved: SavedQueue, max_upcoming: usize) {
-        let entries =
-            |list: Vec<SavedEntry>| list.into_iter().map(Entry::from).collect::<VecDeque<_>>();
-        let current = saved.current.map(Entry::from);
-        let mut upcoming = entries(saved.upcoming);
+        let SavedQueue {
+            current,
+            mut upcoming,
+            loop_mode,
+            shuffle,
+        } = saved;
         let fits = |entry: &Entry| self.check_length(&entry.track).is_ok();
         upcoming.retain(fits);
-        let current = current.filter(fits);
+        let current = current.filter(|playing| fits(&playing.entry));
         if self.current.is_some() || !self.upcoming.is_empty() {
+            let current = current.map(|playing| playing.entry);
             self.upcoming.extend(current.into_iter().chain(upcoming));
         } else {
-            self.loop_mode = saved.loop_mode;
-            self.shuffle_enabled = saved.shuffle;
+            self.loop_mode = loop_mode;
+            self.shuffle_enabled = shuffle;
             self.upcoming = upcoming;
-            if let Some(entry) = current {
-                let position = Duration::from_millis(saved.position_ms).min(entry.track.duration);
+            if let Some(Playing { entry, position }) = current {
                 self.start(entry);
-                self.position = position;
+                self.seek(position);
             }
         }
         self.upcoming.truncate(max_upcoming);
@@ -475,7 +604,7 @@ impl Queue {
 
     /// The unplayed songs, else the ones just played, in play order.
     pub fn restorable(&self) -> Vec<Arc<Track>> {
-        let unplayed = self.current.iter().chain(&self.upcoming);
+        let unplayed = self.playing().into_iter().chain(&self.upcoming);
         let mut songs: Vec<_> = unplayed.map(|entry| entry.track.clone()).collect();
         if songs.is_empty() {
             let played = self.recent.iter().take(RESTORE_TRACKS).rev();
@@ -495,9 +624,7 @@ impl Queue {
         Some(self.start(Entry {
             priority: false,
             track: Arc::new(track),
-            requester: None,
-            requested_at_ms: None,
-            live: None,
+            request: None,
         }))
     }
 
@@ -507,8 +634,9 @@ impl Queue {
         self.recent.retain(|recent| &recent.recording_mbid != id);
         self.recent.truncate(RECENT_TRACKS - 1);
         self.recent.push_front(entry.track.clone());
-        self.position = Duration::ZERO;
-        self.current.insert(entry).track.as_ref()
+        let position = Duration::ZERO;
+        let playing = self.current.insert(Playing { entry, position });
+        playing.entry.track.as_ref()
     }
 
     fn bump(&mut self) {

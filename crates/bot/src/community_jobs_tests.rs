@@ -68,14 +68,27 @@ fn enabled_gates() -> ScorecardGates {
     }
 }
 
+impl State {
+    /// An enabled scorecard over a real capture span.
+    pub(crate) fn scoring(capture: Arc<CaptureSpan>) -> Self {
+        Self {
+            capture,
+            ..fresh_state(enabled_gates(), 14)
+        }
+    }
+}
+
 fn fresh_state(gates: ScorecardGates, inactivity_days: u64) -> State {
     State {
-        capture_started_at: "2026-09-01T00:00:00.000Z".to_owned(),
+        capture: CaptureSpan::of(
+            parse_iso_millis("2026-09-01T00:00:00.000Z").unwrap(),
+            i64::MAX,
+        ),
         classifier_version: "community-v1".to_owned(),
         gates,
         inactivity_days,
         inactivity_sweep: Mutex::new(None),
-        scorecard_lane: Mutex::new(()),
+        scorecard_lane: Mutex::new(None),
         probe_lease: Mutex::new(None),
     }
 }
@@ -594,7 +607,6 @@ async fn stale_probe_lease_is_taken_over() {
 /// redelivered burst loses the idempotency race (`record_fact` returns
 /// `false`), so retried joins never inflate counts.
 #[tokio::test]
-#[ignore = "needs a disposable test database; routed to a check.yml step"]
 async fn member_join_fact_round_trip_dedupes() {
     use two_bot_core::community_store::{member_join_fact, member_join_metadata, record_fact};
     use two_bot_core::{classify, ClassifyInput};

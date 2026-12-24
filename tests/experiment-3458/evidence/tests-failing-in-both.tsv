@@ -1,0 +1,21 @@
+test	first line of its message
+cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump	use a newly created dedicated publication regression database
+seeded_aggregates_render_exactly_guild_scoped_and_read_only	refusing non-test database: "test-container target only"
+legacy_copy_applies_url_sslmode_to_the_socket	legacy_copy sslmode=disable: binary did not refuse within 20s (dialed instead?)
+legacy_copy_required_policy_refuses_loopback_plaintext_before_any_socket	legacy_copy: binary did not refuse within 20s (dialed instead?)
+absent_servers_are_found_without_a_log_or_queue_row	non-test database refused
+audit_429_retry_after_pauses_without_losing_place	audit-log route must ride the rate-limit client (TOG-): "unsupported GET path: /guilds//audit-logs?limit=2"
+audit_cursor_persists_per_window_and_resumes_mid_window	audit-log route must ride the rate-limit client (TOG-): "unsupported GET path: /guilds//audit-logs?limit=2&before="
+audit_log_pagination_limit_1_to_100_before_after_covers_45d_window	audit-log route must ride the rate-limit client (TOG-): "unsupported GET path: /guilds//audit-logs?limit=2"
+audit_log_requests_ride_rate_limit_client_never_direct_rest	audit-log route must ride the rate-limit client (TOG-): "unsupported GET path: /guilds//audit-logs?limit=50"
+audit_rows_hold_ids_timestamps_enums_only	called `Result::unwrap()` on an `Err` value: Database(PgDatabaseError { severity: Error, code: "42P01", message: "relation \"backfill_audit_entries\" 
+bans_fetch_applies_blocklist_and_counts_everyone	bans fetch through the rate-limit client: "unsupported GET path: /guilds//bans?limit="
+bans_invites_onboarding_resume_continues_from_persisted_cursors	family fetch through the rate-limit client: "unsupported GET path: /guilds//bans?limit=&after="
+invite_rows_hold_metadata_only	family fetch through the rate-limit client: "unsupported GET path: /guilds//invites"
+onboarding_rows_hold_ids_enums_metadata_only	family fetch through the rate-limit client: "unsupported GET path: /guilds//onboarding"
+blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting	event-users catch-up for the blocklist case: "event-users read failed for /guilds//scheduled-events//users?limit=100: unsupported GET path: /guilds//s
+event_users_paginate_through_rate_limit_client_with_max_100	event-users catch-up through the rate-limit client: "event-users read failed for /guilds//scheduled-events//users?limit=100: unsupported GET path: /gu
+persisted_rows_hold_ids_timestamps_enums_only	called `Result::unwrap()` on an `Err` value: Database(PgDatabaseError { severity: Error, code: "42P01", message: "relation \"backfill_event_users\" do
+pins_list_through_rate_limit_client_persists_metadata_only	pins catch-up through the rate-limit client: "pins read failed for /channels//messages/pins: unsupported GET path: /channels//messages/pins"
+reaction_users_paginate_through_rate_limit_client	reaction-users catch-up through the rate-limit client: "reaction-users read failed for /channels//messages//reactions/fixture-emoji?limit=100: unsuppo
+resume_continues_from_persisted_cursors_per_family	resumed read through the rate-limit client: "unsupported GET path: /guilds//scheduled-events//users?limit=100&after="

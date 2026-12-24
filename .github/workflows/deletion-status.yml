@@ -1,9 +1,9 @@
 name: deletion-status
 
-# Read-only counts of the two deletion queues and of level role choices, for
-# scripts/deletion_status.py. This repository is public, so its logs and
-# artifacts are too: the counts leave the job only as a fixed-size message
-# sealed to the caller's one-use key.
+# Read-only counts for scripts/deletion_status.py: the two deletion queues and
+# level role choices, or what the first community_facts expiry deletes. This
+# repository is public, so its logs and artifacts are too: the counts leave the
+# job only as a fixed-size message sealed to the caller's one-use key.
 on:
   workflow_dispatch:
     inputs:
@@ -16,6 +16,11 @@ on:
         description: One-use certificate from scripts/deletion_status.py
         type: string
         required: true
+      report:
+        description: What to count
+        type: choice
+        options: [deletion-status, community-facts]
+        default: deletion-status
 
 permissions: {}
 
@@ -50,6 +55,9 @@ jobs:
       deployment: false
     container:
       image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,6 +70,7 @@ jobs:
       - name: Read and seal the counts
         env:
           TARGET: ${{ inputs.target }}
+          REPORT: ${{ inputs.report }}
           RECIPIENT: ${{ inputs.recipient }}
           TWO_BOT_STAGING_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_STAGING_PLAN_DATABASE_URL }}
           TWO_BOT_PRODUCTION_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
@@ -72,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$RECIPIENT" | base64 -d > recipient.pem
-          report="$(./target/debug/staging-migrate --target "$TARGET" --deletion-status \
+          report="$(./target/debug/staging-migrate --target "$TARGET" "--$REPORT" \
             --source-sha "$GITHUB_SHA" "--$TARGET-host" "$HOST" "--$TARGET-database" "$DATABASE" \
             "--$TARGET-branch-id" "$BRANCH_ID" \
             --recovery-evidence-ref deletion-status --acl-plan-ref deletion-status)"
