@@ -100,7 +100,7 @@
           "components": [
             {
               "type": 10,
-              "content": "### <:NowPlaying:9034>  Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend\n-# 4:05\n-# `03`・Autoplay"
+              "content": "### <:NowPlaying:9034>  Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend\n-# 4:05\n-# Now playing・Autoplay"
             }
           ],
           "accessory": {
@@ -115,21 +115,21 @@
         },
         {
           "type": 10,
-          "content": "**A Rather Long Song Title Th...** - Short\n-# `04`・<@123456789012345678>"
+          "content": "**A Rather Long Song Title Th...** - Short\n-# `01`"
         },
         {
           "type": 14
         },
         {
           "type": 10,
-          "content": "**A Rather Long Song Title Th...** - Short\n-# `05`"
+          "content": "**A Rather Long Song Title Th...** - Short\n-# `02`・<@123456789012345678>"
         },
         {
           "type": 14
         },
         {
           "type": 10,
-          "content": "**A Rather Long Song Title Th...** - Short\n-# `06`・<@123456789012345678>"
+          "content": "**A Rather Long Song Title Th...** - Short\n-# `03`"
         },
         {
           "type": 14
