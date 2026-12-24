@@ -84,8 +84,9 @@ pub const MODERATION_TIMEOUT_MS: u64 = 5_000;
 /// acknowledgement window. Only provably pre-wire admission-Blocked failures
 /// may consume it; every other error returns immediately with no retry.
 pub const RECEIPT_ADMISSION_BUDGET_MS: u64 = 2_500;
-/// Budget for one read of a search for a lost message, ms. It ends before a click
-/// that came with it gives up on the lane. A read that is cut off frees the lane.
+/// Budget for one read of a search for a lost message, ms. It is shorter than a click
+/// waits for the lane, so one read alone makes no click give up. Together with other
+/// calls it still can. A read that is cut off frees the lane.
 const SEARCH_READ_MS: u64 = 2_000;
 /// Backoff between admission-Blocked retries, ms.
 pub const BLOCKED_RETRY_SLEEP_MS: u64 = 20;
@@ -2096,6 +2097,18 @@ impl ActionExecutor {
         let deadline = Instant::now() + Duration::from_millis(SEARCH_READ_MS);
         let res = self
             .lookup_once(&Request::from_route(&route), &[200], deadline)
+            .await?;
+        serde_json::from_slice(&res.body)
+            .map_err(|_| DiscordError::Unavailable("invalid JSON response".into()))
+    }
+
+    /// [`Self::read_for_search`] without turns. After a lookup, the calls that it kept from
+    /// a busy lane go one by one, and a click behind them can give up.
+    pub(crate) async fn read_briefly(&self, path: &str) -> Result<serde_json::Value, DiscordError> {
+        let request = Request::from_route(&raw_get_route(path).map_err(DiscordError::Rejected)?);
+        let budget = Duration::from_millis(SEARCH_READ_MS);
+        let res = self
+            .call_once_raw_lane_for(&request, &[200], Some(false), budget)
             .await?;
         serde_json::from_slice(&res.body)
             .map_err(|_| DiscordError::Unavailable("invalid JSON response".into()))

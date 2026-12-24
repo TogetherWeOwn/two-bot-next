@@ -19,8 +19,8 @@ const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 
 pub(super) struct OwnCard<'a> {
     pub channel_id: &'a str,
-    /// This bot's user id, if the caller has it.
-    pub bot: Option<u64>,
+    /// This bot's user id.
+    pub bot: u64,
     /// When the job started that sent the message.
     pub since: OffsetDateTime,
     /// Of its button or menu.
@@ -28,20 +28,34 @@ pub(super) struct OwnCard<'a> {
     pub nonce: &'a str,
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct Found {
+    pub id: String,
+    /// Its button or menu is turned off.
+    pub disabled: bool,
+}
+
 /// What one page of the history shows.
 #[derive(Debug, PartialEq)]
 pub(super) enum Look {
-    Found(String),
-    /// Not here. The next page has the messages before this one.
-    Older(u64),
+    Found(Found),
+    /// Not here. The next page has the messages after this one.
+    Newer(u64),
     /// Not there at all, or the bot may not read the history. Discord answers
     /// with an empty list then.
     Absent,
 }
 
+struct Page {
+    found: Option<Found>,
+    oldest: u64,
+    newest: u64,
+    full: bool,
+}
+
 impl ActionExecutor {
     /// The id of the bot's message with this button or menu, from up to
-    /// [`PAGES`] pages of the channel's history.
+    /// [`PAGES`] pages of the channel's history. Newest messages first.
     pub(crate) async fn find_own_card(
         &self,
         channel_id: &str,
@@ -52,66 +66,91 @@ impl ActionExecutor {
     ) -> Result<Option<String>, DiscordError> {
         let card = OwnCard {
             channel_id,
-            bot: Some(bot),
+            bot,
             since,
             custom_id,
             nonce,
         };
-        let mut before = None;
+        let mut bound = String::new();
         for _ in 0..PAGES {
-            match self.look_for_card(&card, before).await? {
-                Look::Found(id) => return Ok(Some(id)),
-                Look::Older(id) => before = Some(id),
-                Look::Absent => return Ok(None),
+            let history = self.read_for_search(&history_path(&card, &bound)).await?;
+            let page = read_history(&card, &history)?;
+            if let Some(found) = page.found {
+                return Ok(Some(found.id));
             }
+            if !page.full || page.oldest < id_at(since - CLOCK_SLACK) {
+                return Ok(None);
+            }
+            bound = format!("&before={}", page.oldest);
         }
         tracing::warn!("message history bound reached before the job's start");
         Ok(None)
     }
 
-    /// Read one page, newest messages first. An answer that is no message list
-    /// is `Rejected`, because asking again would not change it.
+    /// Read one page of the messages from `card.since` until `sent_within`
+    /// later, oldest first. What was written after that makes no search longer.
     pub(super) async fn look_for_card(
         &self,
         card: &OwnCard<'_>,
-        before: Option<u64>,
+        sent_within: time::Duration,
+        after: Option<u64>,
     ) -> Result<Look, DiscordError> {
-        let unreadable = || DiscordError::Rejected("unreadable message history".into());
-        let mut path = format!("/channels/{}/messages?limit={PAGE}", card.channel_id);
-        if let Some(id) = before {
-            path = format!("{path}&before={id}");
-        }
-        let Value::Array(page) = self.read_for_search(&path).await? else {
-            return Err(unreadable());
-        };
-        let mut oldest = u64::MAX;
-        for message in &page {
-            let id = message_id(message, card.channel_id).ok_or_else(unreadable)?;
-            oldest = oldest.min(id);
-            if (has_control(message, card.custom_id) || message["nonce"] == card.nonce)
-                && message["author"]["id"] == self.own_id(card.bot).await?
-            {
-                return Ok(Look::Found(id.to_string()));
-            }
-        }
-        let started_ms = (card.since - CLOCK_SLACK).unix_timestamp() * 1_000 - DISCORD_EPOCH_MS;
-        let reached_start = page.len() < PAGE || ((oldest >> 22) as i64) < started_ms;
-        Ok(if reached_start {
-            Look::Absent
-        } else {
-            Look::Older(oldest)
+        let after = after.unwrap_or_else(|| id_at(card.since - CLOCK_SLACK));
+        let path = history_path(card, &format!("&after={after}"));
+        let page = read_history(card, &self.read_briefly(&path).await?)?;
+        let more = page.full && page.newest < id_at(card.since + sent_within + CLOCK_SLACK);
+        Ok(match page.found {
+            Some(found) => Look::Found(found),
+            None if more => Look::Newer(page.newest),
+            None => Look::Absent,
         })
     }
 
-    async fn own_id(&self, known: Option<u64>) -> Result<String, DiscordError> {
-        if let Some(id) = known {
-            return Ok(id.to_string());
-        }
-        self.read_for_search("/users/@me").await?["id"]
+    pub(super) async fn own_id(&self) -> Result<u64, DiscordError> {
+        self.read_briefly("/users/@me").await?["id"]
             .as_str()
-            .map(str::to_owned)
+            .and_then(|id| id.parse().ok())
             .ok_or_else(|| DiscordError::Unavailable("bot identity unknown".into()))
     }
+}
+
+fn history_path(card: &OwnCard<'_>, bound: &str) -> String {
+    format!("/channels/{}/messages?limit={PAGE}{bound}", card.channel_id)
+}
+
+/// An answer that is no message list is `Rejected`, because asking again would
+/// not change it.
+fn read_history(card: &OwnCard<'_>, history: &Value) -> Result<Page, DiscordError> {
+    let unreadable = || DiscordError::Rejected("unreadable message history".into());
+    let messages = history.as_array().ok_or_else(unreadable)?;
+    let mut page = Page {
+        found: None,
+        oldest: u64::MAX,
+        newest: 0,
+        full: messages.len() >= PAGE,
+    };
+    for message in messages {
+        let id = message_id(message, card.channel_id).ok_or_else(unreadable)?;
+        page.oldest = page.oldest.min(id);
+        page.newest = page.newest.max(id);
+        let control = control(message, card.custom_id);
+        if (control.is_some() || message["nonce"] == card.nonce)
+            && message["author"]["id"] == card.bot.to_string()
+        {
+            page.found = Some(Found {
+                id: id.to_string(),
+                disabled: control.is_some_and(|control| control["disabled"] == true),
+            });
+            break;
+        }
+    }
+    Ok(page)
+}
+
+/// The lowest message id that Discord gives at `time`.
+fn id_at(time: OffsetDateTime) -> u64 {
+    let ms = time.unix_timestamp() * 1_000 - DISCORD_EPOCH_MS;
+    u64::try_from(ms).unwrap_or(0) << 22
 }
 
 /// The message id of a well-formed history row of this channel.
@@ -127,10 +166,9 @@ fn message_id(row: &Value, channel_id: &str) -> Option<u64> {
     id(&row["id"]).filter(|_| sender.is_some() && known_nonce && row["channel_id"] == channel_id)
 }
 
-fn has_control(message: &Value, custom_id: &str) -> bool {
-    let children = |value: &Value| value["components"].as_array().cloned().unwrap_or_default();
+fn control<'a>(message: &'a Value, custom_id: &str) -> Option<&'a Value> {
+    let children = |value: &'a Value| value["components"].as_array().into_iter().flatten();
     children(message)
-        .iter()
         .flat_map(children)
-        .any(|control| control["custom_id"] == custom_id)
+        .find(|control| control["custom_id"] == custom_id)
 }

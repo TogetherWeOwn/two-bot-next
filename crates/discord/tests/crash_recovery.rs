@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use twilight_model::application::interaction::Interaction;
 use twilight_model::gateway::event::Event;
 use two_bot_core::{
-    giveaway_store::{self, NewDraw, NewGiveaway},
+    giveaway_store::{self, GiveawayRow, NewDraw, NewGiveaway},
     leveling::LevelRoleReward,
     leveling_store,
     lfg::{self, LfgPost, LfgRole, LfgSelectAction, LfgStatus},
@@ -71,12 +71,62 @@ const GIVEAWAY_TIMES: &[(&str, &[&str])] = &[
 ];
 const GIVEAWAY: &str = "1550102030405060900";
 
+/// Two supervised jobs run every 15 seconds and retry errors, one that draws and
+/// one that edits countdowns and looks for lost messages. Either can come first,
+/// and here the draw does. See [`giveaway_search_first`] for the other order.
 fn giveaway_recover(process: Process) -> Work<'static, ()> {
     Box::pin(async move {
         let runtime = GiveawayRuntime::new(process.pool.clone(), executor(&process));
-        // The supervised job runs both every 15 seconds and retries errors.
         let _ = runtime.tick(GUILD).await;
         let _ = runtime.refresh(GUILD).await;
+    })
+}
+
+fn giveaway_search_first(process: Process) -> Work<'static, ()> {
+    Box::pin(async move {
+        let runtime = GiveawayRuntime::new(process.pool.clone(), executor(&process));
+        let _ = runtime.refresh(GUILD).await;
+        let _ = runtime.tick(GUILD).await;
+    })
+}
+
+/// Staff cancel or end the giveaway a minute after its create, when a killed
+/// process keeps the send lane from nobody any more. The bot may not look for the
+/// message yet, so only the restart after that one can turn its button off. An
+/// earlier command is not covered. Its own edit of a message that the bot knows
+/// can find the lane taken, and nothing repeats that edit.
+fn giveaway_staff(process: Process, command: &'static str) -> Work<'static, ()> {
+    Box::pin(async move {
+        let saved = giveaway_store::get_giveaway(&process.pool, GUILD, GIVEAWAY).await;
+        let now = OffsetDateTime::now_utc();
+        let ready = |row: GiveawayRow| now - row.created_at > time::Duration::minutes(1);
+        if saved.unwrap().is_some_and(ready) {
+            let options = json!([{"name": command, "type": 1, "options": [
+                {"name": "id", "type": 3, "value": GIVEAWAY},
+            ]}]);
+            GiveawayRuntime::new(process.pool.clone(), executor(&process))
+                .command(&slash(1550102030405060902, "giveaway", options))
+                .await;
+        }
+        giveaway_recover(process).await;
+    })
+}
+
+fn create_giveaway<const MINUTES: i64>(process: Process) -> Work<'static, ()> {
+    Box::pin(async move {
+        let create = slash(
+            GIVEAWAY.parse().unwrap(),
+            "giveaway",
+            json!([{"name": "create", "type": 1, "options": [
+                {"name": "prize", "type": 3, "value": "Test prize"},
+                {"name": "duration-minutes", "type": 4, "value": MINUTES},
+                {"name": "winners", "type": 4, "value": 1},
+                {"name": "channel", "type": 7, "value": CHANNEL},
+            ]}]),
+        );
+        GiveawayRuntime::new(process.pool.clone(), executor(&process))
+            .command(&create)
+            .await;
     })
 }
 
@@ -155,27 +205,13 @@ async fn judge_winners(pool: &PgPool, discord: &Discord, members: u64) -> Outcom
     }
 }
 
+/// The giveaway stays open here. See [`GIVEAWAY_ONE_MINUTE`] and the lanes
+/// after it for one that ends before the bot may look for its message.
 static GIVEAWAY_CREATE: Lane = Lane {
     name: "giveaway_create",
     aged: GIVEAWAY_TIMES,
     seed: |_, _| Box::pin(async {}),
-    act: |process| {
-        Box::pin(async move {
-            let create = slash(
-                GIVEAWAY.parse().unwrap(),
-                "giveaway",
-                json!([{"name": "create", "type": 1, "options": [
-                    {"name": "prize", "type": 3, "value": "Test prize"},
-                    {"name": "duration-minutes", "type": 4, "value": 1440},
-                    {"name": "winners", "type": 4, "value": 1},
-                    {"name": "channel", "type": 7, "value": CHANNEL},
-                ]}]),
-            );
-            GiveawayRuntime::new(process.pool.clone(), executor(&process))
-                .command(&create)
-                .await;
-        })
-    },
+    act: create_giveaway::<1440>,
     recover: giveaway_recover,
     settle: None,
     judge: |pool, discord| {
@@ -211,6 +247,126 @@ async fn giveaway_create() {
         sweep.assert_only(&allowed);
         assert!(!sweep.blocks_lane);
     }
+}
+
+/// An ended giveaway whose message is there. Its button must be off, and there
+/// must be `winners` winners posts. A message that the bot had to look for is
+/// edited once.
+async fn judge_ended(pool: &PgPool, discord: &Discord, winners: usize) -> Outcome {
+    let saved = giveaway_store::get_giveaway(pool, GUILD, GIVEAWAY).await;
+    let (cards, posts): (Vec<_>, Vec<_>) = discord
+        .visible(CHANNEL)
+        .into_iter()
+        .partition(|message| message.components.is_array());
+    let Some(saved) = saved.unwrap() else {
+        assert!(cards.is_empty() && posts.is_empty());
+        return Outcome::Unsaved;
+    };
+    let off = |card: &crash::Message| card.components[0]["components"][0]["disabled"] == true;
+    let entries = giveaway_store::entry_count(pool, GUILD, GIVEAWAY).await;
+    assert_eq!(entries.unwrap(), 0);
+    match cards.as_slice() {
+        _ if posts.len() > winners || cards.len() > 1 => Outcome::Repeated,
+        [card] if !off(card) => Outcome::Stray,
+        [card] if saved.message_id == "pending" && card.edits != 1 => Outcome::Repeated,
+        [_] if posts.len() == winners => Outcome::Once,
+        _ => Outcome::Held,
+    }
+}
+
+/// A giveaway that ends before or while the bot looks for its lost message.
+const fn ended(
+    name: &'static str,
+    act: fn(Process) -> Work<'static, ()>,
+    recover: fn(Process) -> Work<'static, ()>,
+) -> Lane {
+    Lane {
+        name,
+        aged: GIVEAWAY_TIMES,
+        seed: |_, _| Box::pin(async {}),
+        act,
+        recover,
+        settle: None,
+        judge: |pool, discord| Box::pin(judge_ended(pool, discord, 1)),
+        twice: false,
+    }
+}
+
+static GIVEAWAY_ONE_MINUTE: Lane = ended(
+    "giveaway_one_minute",
+    create_giveaway::<1>,
+    giveaway_recover,
+);
+static GIVEAWAY_ONE_MINUTE_SEARCH_FIRST: Lane = ended(
+    "giveaway_one_minute_search_first",
+    create_giveaway::<1>,
+    giveaway_search_first,
+);
+/// Down for ten minutes, past the deadline.
+static GIVEAWAY_FOUR_MINUTES: Lane = ended(
+    "giveaway_four_minutes",
+    create_giveaway::<4>,
+    giveaway_recover,
+);
+static GIVEAWAY_FOUR_MINUTES_SEARCH_FIRST: Lane = ended(
+    "giveaway_four_minutes_search_first",
+    create_giveaway::<4>,
+    giveaway_search_first,
+);
+static GIVEAWAY_STAFF_END: Lane = ended("giveaway_staff_end", create_giveaway::<1440>, |process| {
+    giveaway_staff(process, "end")
+});
+static GIVEAWAY_STAFF_CANCEL: Lane = Lane {
+    judge: |pool, discord| Box::pin(judge_ended(pool, discord, 0)),
+    ..ended(
+        "giveaway_staff_cancel",
+        create_giveaway::<1440>,
+        |process| giveaway_staff(process, "cancel"),
+    )
+};
+
+async fn closes_the_message(lane: &'static Lane, test: &'static str) {
+    if let Some(sweep) = sweep(lane, test, &MIGRATIONS).await {
+        // #3499: a message that was never sent waits for staff.
+        let mut allowed = vec![Outcome::Once, Outcome::Unsaved, Outcome::Held];
+        if history_hidden() {
+            allowed.push(Outcome::Stray);
+        }
+        sweep.assert_only(&allowed);
+        assert!(!sweep.blocks_lane);
+    }
+}
+
+#[tokio::test]
+async fn giveaway_one_minute() {
+    closes_the_message(&GIVEAWAY_ONE_MINUTE, "giveaway_one_minute").await;
+}
+
+#[tokio::test]
+async fn giveaway_one_minute_search_first() {
+    let test = "giveaway_one_minute_search_first";
+    closes_the_message(&GIVEAWAY_ONE_MINUTE_SEARCH_FIRST, test).await;
+}
+
+#[tokio::test]
+async fn giveaway_four_minutes() {
+    closes_the_message(&GIVEAWAY_FOUR_MINUTES, "giveaway_four_minutes").await;
+}
+
+#[tokio::test]
+async fn giveaway_four_minutes_search_first() {
+    let test = "giveaway_four_minutes_search_first";
+    closes_the_message(&GIVEAWAY_FOUR_MINUTES_SEARCH_FIRST, test).await;
+}
+
+#[tokio::test]
+async fn giveaway_staff_end() {
+    closes_the_message(&GIVEAWAY_STAFF_END, "giveaway_staff_end").await;
+}
+
+#[tokio::test]
+async fn giveaway_staff_cancel() {
+    closes_the_message(&GIVEAWAY_STAFF_CANCEL, "giveaway_staff_cancel").await;
 }
 
 static GIVEAWAY_DRAW: Lane = Lane {

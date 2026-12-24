@@ -1013,6 +1013,31 @@ pub async fn list_active(
         .bind(guild_id).bind(MAX_OPEN_GIVEAWAYS).fetch_all(pool).await
 }
 
+/// Giveaways whose message id was never saved although the create, which was
+/// before `created_before`, is over. An ended one counts too, because its button
+/// can still look open, but only if it ended after `ended_after`. Open ones come
+/// first, then the newest.
+pub async fn list_lost_messages(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    created_before: OffsetDateTime,
+    ended_after: OffsetDateTime,
+) -> Result<Vec<GiveawayRow>, sqlx::Error> {
+    const LIMIT: i64 = 100;
+    sqlx::query_as(
+        "SELECT * FROM giveaways
+          WHERE guild_id = $1 AND message_id = 'pending' AND created_at < $2
+            AND (status IN ('open', 'paused') OR updated_at > $3)
+          ORDER BY status IN ('open', 'paused') DESC, created_at DESC, id LIMIT $4",
+    )
+    .bind(guild_id)
+    .bind(created_before)
+    .bind(ended_after)
+    .bind(LIMIT)
+    .fetch_all(pool)
+    .await
+}
+
 /// Admission result; duplicate clicks are not writes and never refresh counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryAdmission {

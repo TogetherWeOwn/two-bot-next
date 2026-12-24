@@ -8,7 +8,14 @@
 //! outside state as one right before the second, so cutting on both sides of
 //! every change covers every instruction of a serial job.
 //!
+//! That holds for the job, the recovery and the restarts that a lane has, and
+//! for nothing else. Another order of the recovery jobs, or a giveaway that ends
+//! before its message is found, needs a lane of its own. Each restart runs the
+//! recovery once in a new process. Jobs that run at the same time, a busy channel
+//! and what a running bot keeps in memory between two rounds are not covered.
+//!
 //! Restarts do not wait. The parent moves saved times into the past instead.
+//! Message ids keep the time at which the message was really sent.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -851,8 +858,8 @@ impl World {
     }
 }
 
-/// How long after the kill each restart looks at the job again: while the
-/// send lane is still blocked, after it frees, and after every lease here.
+/// How long each restart comes after the one before it: while the send lane is
+/// still blocked, after it frees, and after every lease here.
 const RESTARTS: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(60),
