@@ -90,6 +90,8 @@ select = [
 "**/*_selftest.py" = ["S101", "PLW1510"]
 "**/*_smoke.py" = ["S101", "PLW1510"]
 # Files changed by open pull requests at adoption time.
+"scripts/check-migrations.py" = ["PLW1510"]
+"scripts/check_migration_rollback_safe.py" = ["PLW1510"]
 "scripts/ci/coverage_partition.py" = ["PLW1510"]
 "scripts/ci/test_workflows.py" = ["F402"]
 "scripts/test_rollback_readiness_probe.py" = ["RUF059"]

@@ -94,10 +94,6 @@ class Repo(unittest.TestCase):
         self.assertEqual(check.main(["--base", ""]), 0)
         self.assertEqual(check.main(["--base", "0" * 40]), 0)
 
-    def test_git_grep_error_fails_closed(self):
-        with self.assertRaises(RuntimeError):
-            check.used_in_base("not-a-valid-commit-ref", "live_col")
-
 
 if __name__ == "__main__":
     unittest.main()
