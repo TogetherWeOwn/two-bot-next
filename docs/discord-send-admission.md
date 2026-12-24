@@ -101,10 +101,16 @@ until the durable hold allows it.
   so a slash command or a sticky does not have to wait for a whole burst of them. An
   answer that is still in line after 5 seconds is not sent and gets the same audit row.
 
-  The attempt row of a text command says how far it got. With the reason `queued` it was
-  never sent. If the bot stops then, it answers when Discord repeats the message after the
-  restart. `delivery_pending` is set just before the send. Without a result row, the
-  outcome is unknown, and the bot never sends that answer again.
+  The attempt row of a text command says how far it got:
+
+  - `queued`: the bot did not try to send an answer. The bot never picks up such a row by
+    itself. A restart usually resumes after the saved gateway position, so Discord does not
+    repeat most of these messages and they stay `queued`. If Discord does repeat one, the
+    command may wait for its turn again. The repeat counts for the member's cooldown from
+    that moment, in every process. It can be refused by the cooldown or end as `not_sent`.
+  - `delivery_pending`: the command left the line. This is set once, before every outcome,
+    also for an answer that is refused or waited too long. The result row has the outcome.
+    Without a result row the outcome is unknown. The bot never tries such a command again.
 
   Some calls never wait for a lookup:
 

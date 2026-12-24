@@ -608,8 +608,8 @@ impl CustomCommandRuntime {
             // turn to the next, which is then cancelled here while still `queued`.
             tokio::time::sleep(ANSWER_GAP).await;
         }
-        // Nothing was sent so far, so after a restart a repeat of this message starts
-        // over. From here on the outcome is unknown until there is a result.
+        // Nothing was sent so far, so a repeat of this message after a restart may wait
+        // again. From here on the outcome is unknown until there is a result.
         if !store::start_text_attempt(&self.pool, message.id.get())
             .await
             .map_err(|_| CustomCommandError::Storage)?

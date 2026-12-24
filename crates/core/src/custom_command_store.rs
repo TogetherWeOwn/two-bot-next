@@ -79,8 +79,10 @@ pub async fn load_audit(
 /// was already permitted for it by [`start_text_attempt`].
 ///
 /// A `queued` attempt was never sent, whatever became of the process that wrote it, so
-/// a repeat of the same message may wait again. It keeps its first timestamp. Older
-/// versions of the bot refuse every existing attempt.
+/// a repeat of the same message may wait again. The repeat moves `created_at` to
+/// `at_iso`, never back, so [`text_attempt_is_cooling_down`] counts it in every process.
+/// After [`start_text_attempt`] nothing moves it. Older versions of the bot refuse every
+/// existing attempt.
 pub async fn queue_text_attempt<'c>(
     executor: impl Executor<'c, Database = Postgres>,
     guild_id: &str,
@@ -93,7 +95,8 @@ pub async fn queue_text_attempt<'c>(
         "INSERT INTO automation_audit_log AS attempt
            (id, guild_id, actor_id, action, target_key, outcome, reason, created_at)
          VALUES ($1, $2, $3, 'command.text_attempt', $4, 'unknown', 'queued', $5::text::timestamptz)
-         ON CONFLICT (id) DO UPDATE SET reason = attempt.reason WHERE attempt.reason = 'queued'",
+         ON CONFLICT (id) DO UPDATE SET created_at = GREATEST(attempt.created_at, excluded.created_at)
+           WHERE attempt.reason = 'queued'",
     )
     .bind(format!("custom:text:attempt:{message_id}"))
     .bind(guild_id)
