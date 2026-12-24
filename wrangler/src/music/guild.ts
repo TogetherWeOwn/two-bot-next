@@ -55,6 +55,11 @@ type Card = {
   message: string | null; ended: number; failures: number; cursor: string | null; scan: number | null; alerted: number; proofs: number;
 };
 
+/** The last history page an alarm read. `opened` and `closed`: the bot could read history before and after it. */
+type HistoryPage = {
+  identity: number; channel: string; after: string; cursor: string; messages: Record<string, unknown>[]; opened: boolean; closed: boolean;
+};
+
 class CleanupError extends Error {
   readonly retryAfter: number | undefined;
   constructor(reason: string, retryAfter?: number) {
@@ -138,6 +143,15 @@ function settingsChange(body: Uint8Array, legacy: boolean): ({ guild_id: string 
 
 function snowflakeAt(time: number): string {
   return String((BigInt(Math.max(time, Number(DISCORD_EPOCH))) - DISCORD_EPOCH) << 22n);
+}
+
+const scannedTo = (card: Card) => card.cursor ?? snowflakeAt(card.started - MINUTE);
+
+/** Whether `page` holds every message a read from this card's own position would need next. */
+function covers(page: HistoryPage, card: Card): boolean {
+  const after = BigInt(scannedTo(card));
+  return page.identity === card.identity && page.channel === card.channel && BigInt(page.after) <= after
+    && (page.messages.length < 100 || after < BigInt(page.cursor)) && (page.opened || card.cursor !== null);
 }
 
 const CONTROL = /^twm:([a-z0-9]{20}):(\d{1,20}):(?:previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|reverse_queue|clear_queue|clear_history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|browse|settings|restore|autoplay|join)$/;
@@ -1006,17 +1020,21 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", now + retryDelay(card.failures + 1, now - card.ended), card.marker);
     }
     await this.#arm();
+    // Neighbours in a channel's history run back to back, so one page can serve them all.
+    cards.sort((a, b) => a.identity - b.identity || Number(BigInt(a.channel) - BigInt(b.channel))
+      || Number(BigInt(scannedTo(a)) - BigInt(scannedTo(b))));
+    const shared: { page?: HistoryPage | undefined } = {};
     const limited = new Map<number, number>();
     for (const card of cards) {
       const until = limited.get(card.identity);
       if (until === undefined) {
-        const limit = await this.#cleanCard(card, now);
+        const limit = await this.#cleanCard(card, now, shared);
         if (limit !== undefined) limited.set(card.identity, limit);
       } else this.sql.exec("UPDATE cards SET due = max(due, ?) WHERE marker = ?", until, card.marker);
     }
   }
 
-  async #cleanCard(card: Card, now: number): Promise<number | undefined> {
+  async #cleanCard(card: Card, now: number, shared: { page?: HistoryPage | undefined }): Promise<number | undefined> {
     const token = this.env[`MUSIC_BOT_TOKEN_${card.identity}`];
     try {
       if (!token) fail("unconfigured");
@@ -1036,7 +1054,6 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         return;
       }
       const scan = card.cursor === null ? now : card.scan!;
-      const after = card.cursor ?? snowflakeAt(card.started - MINUTE);
       // A pass counts only if the bot could read history before its first page and after its last:
       // without Read Message History, Discord answers with an empty page.
       const proven = async () => {
@@ -1044,22 +1061,31 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         if (readable === false) fail("history_unreadable");
         return readable === true;
       };
-      if (card.cursor === null && !await proven()) return this.#retire(card.marker);
-      const page = await this.#read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history", [UNKNOWN_CHANNEL], HISTORY_BYTES);
-      if (page === GONE) return this.#retire(card.marker);
-      if (!Array.isArray(page) || page.length > 100) fail("history_shape");
-      const ids = page.map((message) => String(message?.id));
-      if (page.some((message, index) => !SNOWFLAKE.test(ids[index]!) || BigInt(ids[index]!) <= BigInt(after)
-        || message?.channel_id !== card.channel || typeof message?.author?.id !== "string" || !SNOWFLAKE.test(message.author.id)
-        || (message.author.id === self && !Array.isArray(message.components)))) fail("history_shape");
+      let page = shared.page;
+      if (!page || !covers(page, card)) {
+        shared.page = undefined;
+        const after = scannedTo(card), opened = card.cursor === null;
+        if (opened && !await proven()) return this.#retire(card.marker);
+        const messages = await this.#read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history", [UNKNOWN_CHANNEL], HISTORY_BYTES);
+        if (messages === GONE) return this.#retire(card.marker);
+        if (!Array.isArray(messages) || messages.length > 100) fail("history_shape");
+        const ids = messages.map((message) => String(message?.id));
+        if (messages.some((message, index) => !SNOWFLAKE.test(ids[index]!) || BigInt(ids[index]!) <= BigInt(after)
+          || message?.channel_id !== card.channel || typeof message?.author?.id !== "string" || !SNOWFLAKE.test(message.author.id)
+          || (message.author.id === self && !Array.isArray(message.components)))) fail("history_shape");
+        const cursor = ids.reduce((max, id) => (BigInt(id) > BigInt(max) ? id : max), after);
+        page = shared.page = { identity: card.identity, channel: card.channel, after, cursor, messages, opened, closed: false };
+      }
       // Delete every copy: a create retried past its nonce window can leave two.
-      for (const message of page.filter(ours)) await remove(String(message.id));
-      const cursor = ids.reduce((max, id) => (BigInt(id) > BigInt(max) ? id : max), after);
-      if (page.length === 100 && BigInt(cursor) < BigInt(snowflakeAt(scan))) {
-        this.sql.exec("UPDATE cards SET cursor = ?, scan = ?, due = ? WHERE marker = ?", cursor, scan, now, card.marker);
+      for (const message of page.messages.filter(ours)) await remove(String(message.id));
+      if (page.messages.length === 100 && BigInt(page.cursor) < BigInt(snowflakeAt(scan))) {
+        this.sql.exec("UPDATE cards SET cursor = ?, scan = ?, due = ? WHERE marker = ?", page.cursor, scan, now, card.marker);
         return;
       }
-      if (!await proven()) return this.#retire(card.marker);
+      if (!page.closed) {
+        if (!await proven()) return this.#retire(card.marker);
+        page.closed = true;
+      }
       const begun = card.begun ?? card.started;
       const settled = card.state !== "unresolved" || scan >= begun + SETTLED_MS;
       if (settled && card.proofs >= 1) return this.#retire(card.marker);

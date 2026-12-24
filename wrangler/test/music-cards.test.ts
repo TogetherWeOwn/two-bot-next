@@ -798,3 +798,168 @@ test("a history page past 8 MiB is cancelled shortly past the cap", async (t) =>
   assert.equal(reason, "history_size");
   assert.ok(stream.seen.pulled > 8 * MIB && stream.seen.pulled <= 8 * MIB + 256 * KIB, `pulled ${stream.seen.pulled} bytes`);
 });
+
+const MARKERS = ["a", "b", "c", "d", "e"].map((letter) => letter.repeat(20));
+/** Chatter takes even offsets, so one copy per marker lands between messages on every page. */
+const COPY = (index: number) => sf(1041 + index * 90);
+/** Discord's `after` paging over one channel: the oldest 100 messages past the boundary, newest first. */
+const paged = (messages: { id: string }[]) => (call: Call) => {
+  const after = BigInt(new URLSearchParams(call.path.split("?")[1]).get("after")!);
+  return Response.json(messages.filter(({ id }) => BigInt(id) > after)
+    .sort((a, b) => Number(BigInt(a.id) - BigInt(b.id))).slice(0, 100).reverse());
+};
+const chatter = (count: number, from = 1000) => Array.from({ length: count }, (_, index) =>
+  ({ id: sf(from + index * 2), channel_id: CHANNEL, author: { id: "500000000000000001" }, components: [] }));
+const permissionReads = (calls: Call[]) => calls.filter((call) => call.method === "GET"
+  && [`/channels/${CHANNEL}`, `/guilds/${GUILD}`, `/guilds/${GUILD}/members/${BOT}`].includes(call.path));
+
+/** Ends one card per marker, each started a second after the last, over two leases of one identity. */
+async function endFive({ music, time }: ReturnType<typeof setup>) {
+  for (const [epoch, markers] of [[1, MARKERS.slice(0, 3)], [2, MARKERS.slice(3)]] as const) {
+    await music.lease(GUILD, CHANNEL);
+    for (const marker of markers) {
+      assert.equal(await music.cardBegin(1, epoch, marker), true);
+      await music.cardSettled(1, epoch, marker, null);
+      time.now += 1000;
+    }
+    await music.release(1, epoch);
+  }
+}
+
+test("five records over one three-page history read each page once per pass, and each retires on two proven passes", async (t) => {
+  const messages = [...chatter(230), ...MARKERS.map((marker, index) => card(COPY(index), BOT, marker))];
+  const run = setup(t, discord((call) => {
+    if (call.method === "DELETE") messages.splice(messages.findIndex(({ id }) => call.path.endsWith(id)), 1);
+    else if (history(call)) return paged(messages)(call);
+  }));
+  const { calls, cards, fire, state, time, drain } = run;
+  await endFive(run);
+  for (let wake = 0; wake < 3; wake++) await fire();
+  assert.deepEqual(deletes(calls).sort(), MARKERS.map((_, index) => COPY(index)).sort());
+  assert.equal(cards().length, 5, "one pass is not proof");
+  assert.equal(state.alarm, time.now + MINUTE);
+  const reads = () => [calls.filter(history).length, permissionReads(calls).length];
+  const first = reads();
+  await drain();
+  assert.deepEqual(cards(), []);
+  t.diagnostic(`history and permission reads: pass one ${first}, both passes ${reads()}`);
+  assert.deepEqual([first, reads()], [[3, 6], [6, 12]]);
+});
+
+test("a shared last page retires no record when history is unreadable after it", async (t) => {
+  const overwrites: unknown[] = [];
+  const run = setup(t, discord((call) => {
+    if (!history(call)) return undefined;
+    overwrites.splice(0, 1, { id: GUILD, type: 0, allow: "0", deny: READABLE });
+    return Response.json([]);
+  }, overwrites));
+  await endFive(run);
+  for (let pass = 0; pass < 3; pass++) {
+    overwrites.length = 0;
+    run.time.now = Math.max(run.time.now, run.state.alarm!);
+    await run.fire();
+  }
+  assert.deepEqual(run.cards().map((row) => row.failures), [3, 3, 3, 3, 3]);
+});
+
+test("a record starting its pass never rests on a page read before its own permission check", async (t) => {
+  const messages: { id: string }[] = chatter(100, 1);
+  let hidden = false;
+  const run = setup(t, discord((call) => {
+    if (!history(call)) return undefined;
+    // One unreadable moment: Discord answers an empty page, and access is back by the next request.
+    if (hidden) return hidden = false, Response.json([]);
+    return paged(messages)(call);
+  }));
+  const { music, time, fire, calls, cards, ended } = run;
+  await ended(null);
+  time.now += 10 * MINUTE;
+  await fire();
+  assert.equal(cards()[0]!.cursor, sf(199));
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 2, NEWER);
+  await music.cardSettled(1, 2, NEWER, null);
+  await music.release(1, 2);
+  const copy = String(((BigInt(time.now) - 1_420_070_400_000n) << 22n) + 1n);
+  messages.push(card(copy, BOT, NEWER));
+  hidden = true;
+  await fire();
+  assert.deepEqual(deletes(calls), [copy]);
+});
+
+test("an ambiguous create sharing pages with settled records still waits out its settle window", async (t) => {
+  const messages: { id: string }[] = chatter(3);
+  const run = setup(t, discord((call) => (history(call) ? paged(messages)(call) : undefined)));
+  const { music, time, state, fire, calls, cards } = run;
+  const started = time.now;
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 1, MARKER);
+  await music.cardBegin(1, 1, NEWER);
+  await music.cardSettled(1, 1, NEWER, null);
+  await music.release(1, 1);
+  await fire();
+  time.now = state.alarm!;
+  await fire();
+  assert.deepEqual(cards().map((row) => [row.marker, row.state]), [[MARKER, "unresolved"]]);
+  messages.push(card(sf(5000), BOT, MARKER));
+  time.now = started + SETTLED_MS;
+  await fire();
+  assert.deepEqual(deletes(calls), [sf(5000)]);
+  assert.equal(cards().length, 1);
+  time.now += MINUTE;
+  await fire();
+  assert.deepEqual(cards(), []);
+});
+
+test("a 429 on a shared page is one request, and every waiting record keeps Retry-After", async (t) => {
+  let limited = true;
+  const run = setup(t, discord((call) => {
+    if (!history(call)) return undefined;
+    return limited ? new Response(null, { status: 429, headers: { "retry-after": "600" } }) : paged(chatter(3))(call);
+  }));
+  const { calls, cards, fire, time, drain } = run;
+  await endFive(run);
+  await fire();
+  assert.equal(calls.filter(history).length, 1);
+  assert.deepEqual(cards().map((row) => row.failures).sort(), [0, 0, 0, 0, 1]);
+  assert.deepEqual(new Set(cards().map((row) => row.due)), new Set([time.now + 10 * MINUTE]));
+  limited = false;
+  await drain();
+  assert.deepEqual(cards(), []);
+});
+
+test("a page is shared only within its own channel", async (t) => {
+  const OTHER = "200000000000000002";
+  const run = setup(t, (call) => {
+    const channel = /^\/channels\/(\d+)\/messages\?/.exec(call.path)?.[1];
+    if (channel) return Response.json([card(sf(channel === CHANNEL ? 1 : 2), BOT, channel === CHANNEL ? MARKER : NEWER, channel)]);
+    if (call.path === `/channels/${OTHER}`) return Response.json({ guild_id: GUILD, permission_overwrites: [] });
+    return discord(() => undefined)(call);
+  });
+  const { music, calls, fire, ended } = run;
+  await ended(null);
+  await music.lease(GUILD, OTHER);
+  await music.cardBegin(1, 2, NEWER);
+  await music.cardSettled(1, 2, NEWER, null);
+  await music.release(1, 2);
+  await fire();
+  assert.deepEqual(calls.filter((call) => call.method === "DELETE").map((call) => call.path).sort(),
+    [`/channels/${CHANNEL}/messages/${sf(1)}`, `/channels/${OTHER}/messages/${sf(2)}`]);
+});
+
+test("a record a full page does not reach reads on from its own position", async (t) => {
+  const messages: { id: string }[] = chatter(230);
+  const run = setup(t, discord((call) => (history(call) ? paged(messages)(call) : undefined)));
+  const { music, time, fire, calls, ended } = run;
+  await ended(null);
+  time.now += 10 * MINUTE;
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 2, NEWER);
+  await music.cardSettled(1, 2, NEWER, null);
+  await music.release(1, 2);
+  const copy = String(((BigInt(time.now) - 1_420_070_400_000n) << 22n) + 1n);
+  messages.push(card(copy, BOT, NEWER));
+  await fire();
+  assert.equal(calls.filter(history).length, 2);
+  assert.deepEqual(deletes(calls), [copy]);
+});
