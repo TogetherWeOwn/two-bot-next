@@ -329,6 +329,11 @@ fn ban(kind: &str) -> Frame {
     (kind.into(), fields, None, json!({}))
 }
 
+fn webhook_change() -> Frame {
+    let fields = json!({"channel_id": CHANNEL});
+    ("WEBHOOKS_UPDATE".into(), fields, None, json!({}))
+}
+
 async fn stored(pool: &PgPool, event_type: &str) -> i64 {
     sqlx::query_scalar(
         "SELECT COALESCE(sum(COALESCE(dispatch_count, 1)), 0)::bigint FROM event_store WHERE event_type = $1",
@@ -341,16 +346,28 @@ async fn stored(pool: &PgPool, event_type: &str) -> i64 {
 
 /// A second bot starts while the first still runs. Discord sends the same events to both.
 #[tokio::test]
-async fn two_connections_store_each_event_once() {
+async fn only_the_newest_connection_stores_what_can_happen_twice() {
     with_fixture(|pool| async move {
         let [first, second] =
             [0, 1].map(|_| GatewaySessionStore::new(pool.clone(), GUILD.into(), 0));
         let [mut one, mut two] =
             ["sentinel-one", "sentinel-two"].map(|id| session(id, 0, now_ms()));
-        feed(&first, &[ban("GUILD_BAN_ADD")], &mut one).await;
+        let integration = (
+            "INTEGRATION_CREATE".into(),
+            json!({"id": "7"}),
+            None,
+            json!({}),
+        );
+        let both = [integration, ban("GUILD_BAN_ADD")];
+        feed(&first, &both, &mut one).await;
         second.load_for_boot().await.unwrap();
-        feed(&second, &[ban("GUILD_BAN_ADD")], &mut two).await;
-        assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, 1);
+        feed(&second, &both, &mut two).await;
+        assert_eq!(stored(&pool, "INTEGRATION_CREATE").await, 1, "it has an ID");
+        assert_eq!(
+            stored(&pool, "GUILD_BAN_ADD").await,
+            2,
+            "it may be a new ban"
+        );
 
         for frame in [ban("GUILD_BAN_REMOVE"), ban("GUILD_BAN_ADD")] {
             one.updated_at_ms += 10;
@@ -360,7 +377,7 @@ async fn two_connections_store_each_event_once() {
             assert!(reason.contains("record changed from outside"), "{reason}");
             feed(&second, &[frame], &mut two).await;
         }
-        assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, 2, "two real bans");
+        assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, 3);
         assert_eq!(stored(&pool, "GUILD_BAN_REMOVE").await, 1);
     })
     .await;
@@ -377,6 +394,51 @@ async fn the_same_event_long_after_counts_again() {
             feed(&store, &[ban("GUILD_BAN_ADD")], &mut cursor).await;
             assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, total);
         }
+    })
+    .await;
+}
+
+/// The sequence says what came first. The clock may be set back in between.
+#[tokio::test]
+async fn a_ban_counts_again_while_the_clock_is_set_back() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let start = now_ms();
+        let mut cursor = session("sentinel-clock", 0, start);
+        for (kind, seconds, total) in [
+            ("GUILD_BAN_ADD", 0, 1),
+            ("GUILD_BAN_REMOVE", -20, 1),
+            ("GUILD_BAN_ADD", -10, 2),
+            ("GUILD_BAN_ADD", -5, 2),
+        ] {
+            cursor.updated_at_ms = start + seconds * 1_000;
+            feed(&store, &[ban(kind)], &mut cursor).await;
+            assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, total, "{seconds} s");
+        }
+    })
+    .await;
+}
+
+/// Nothing is stored while a server has the activity log off.
+#[tokio::test]
+async fn a_ban_counts_again_after_the_log_was_off() {
+    with_fixture(|pool| async move {
+        let db = CutoverDb::from_pool(pool.clone());
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-off", 0, now_ms());
+        for (on, kind) in [
+            (true, "GUILD_BAN_ADD"),
+            (false, "GUILD_BAN_REMOVE"),
+            (true, "GUILD_BAN_ADD"),
+        ] {
+            set_analytics_settings(&db, GUILD, true, on, true)
+                .await
+                .unwrap();
+            cursor.updated_at_ms = two_bot_core::funnel::now_millis_for_test();
+            feed(&store, &[ban(kind)], &mut cursor).await;
+        }
+        assert_eq!(stored(&pool, "GUILD_BAN_REMOVE").await, 0);
+        assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, 2);
     })
     .await;
 }
@@ -420,12 +482,12 @@ async fn member_event(
 const JOINED: (EventType, &str) = (EventType::MemberJoin, "GUILD_MEMBER_ADD");
 const LEFT: (EventType, &str) = (EventType::MemberLeave, "GUILD_MEMBER_REMOVE");
 
-/// A member who leaves twice came back in between, and the bot can miss that. So a second leave is a
-/// repeat only while nothing was missed.
-async fn leaves_count_again_after_missed_events(pool: PgPool, step_ms: i64) {
+/// A member who leaves twice came back in between, and one who is banned twice was unbanned. The bot can
+/// miss that. So a second leave or ban is a repeat only while nothing was missed.
+async fn leaves_and_bans_count_again_after_missed_events(pool: PgPool, step_ms: i64) {
     let mut store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
     let mut cursor = session("sentinel-leave", 0, now_ms() - 60_000);
-    let mut leaves = 0;
+    let (mut leaves, mut bans) = (0, 0);
     for (between, real) in [
         ("the start", true),
         ("nothing", false),
@@ -449,7 +511,7 @@ async fn leaves_count_again_after_missed_events(pool: PgPool, step_ms: i64) {
             "missed events" => store.unverify().await.unwrap(),
             "missed events, then another one" => {
                 store.unverify().await.unwrap();
-                feed(&store, &[ban("GUILD_BAN_ADD")], &mut next()).await;
+                feed(&store, &[webhook_change()], &mut next()).await;
                 next();
             }
             "the end of the session" => cursor.session_id = "sentinel-next".into(),
@@ -471,19 +533,23 @@ async fn leaves_count_again_after_missed_events(pool: PgPool, step_ms: i64) {
         assert_eq!(
             seen,
             (history, leaves),
-            "after {between}, {step_ms} ms apart"
+            "leaves after {between}, {step_ms} ms apart"
         );
+        bans += i64::from(real && between != "the return");
+        feed(&store, &[ban("GUILD_BAN_ADD")], &mut cursor).await;
+        let seen = stored(&pool, "GUILD_BAN_ADD").await;
+        assert_eq!(seen, bans, "bans after {between}, {step_ms} ms apart");
     }
 }
 
 #[tokio::test]
-async fn a_leave_after_missed_events_counts_again() {
-    with_fixture(|pool| leaves_count_again_after_missed_events(pool, 1_000)).await;
+async fn a_leave_or_ban_after_missed_events_counts_again() {
+    with_fixture(|pool| leaves_and_bans_count_again_after_missed_events(pool, 1_000)).await;
 }
 
 #[tokio::test]
-async fn a_leave_after_missed_events_counts_again_in_the_same_millisecond() {
-    with_fixture(|pool| leaves_count_again_after_missed_events(pool, 0)).await;
+async fn a_leave_or_ban_after_missed_events_counts_again_in_the_same_millisecond() {
+    with_fixture(|pool| leaves_and_bans_count_again_after_missed_events(pool, 0)).await;
 }
 
 /// Two webhooks added to one channel look the same as one event delivered twice.
@@ -492,13 +558,7 @@ async fn events_that_cannot_be_told_apart_are_all_kept() {
     with_fixture(|pool| async move {
         let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
         let mut cursor = session("sentinel-alike", 0, now_ms());
-        let frame: Frame = (
-            "WEBHOOKS_UPDATE".into(),
-            json!({"channel_id": "300000000000000003"}),
-            None,
-            json!({}),
-        );
-        feed(&store, &[frame.clone(), frame], &mut cursor).await;
+        feed(&store, &[webhook_change(), webhook_change()], &mut cursor).await;
         assert_eq!(stored(&pool, "WEBHOOKS_UPDATE").await, 2);
     })
     .await;

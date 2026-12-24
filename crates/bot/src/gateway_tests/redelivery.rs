@@ -198,16 +198,123 @@ async fn real_repeats_in_one_burst_all_count() {
     assert_eq!(stored_after(events.clone()).await, each_once(&events));
 }
 
-/// The bot may have missed that the member came back.
+/// The bot may have missed that a member came back, or that a reaction or a ban was taken back.
 #[tokio::test]
-async fn a_leave_repeats_the_one_before_only_if_nothing_was_missed() {
+async fn an_event_repeats_the_one_before_only_if_nothing_was_missed() {
     let user = json!({"id":MEMBER,"username":"mock-member","discriminator":"0"});
-    let left = ("GUILD_MEMBER_REMOVE", json!({"guild_id":GUILD,"user":user}));
-    for (events, leaves) in [
-        (vec![left.clone(), left.clone()], 1),
-        (vec![left.clone(), MISSED, left], 2),
-    ] {
-        let expected = BTreeMap::from([("GUILD_MEMBER_REMOVE".to_owned(), leaves)]);
-        assert_eq!(stored_after(events).await, expected);
+    // Past the two edits, `history` has threes of an event, what undoes it, and the event again.
+    let mut events: Vec<_> = history()[2..].iter().step_by(3).cloned().collect();
+    events.push(("GUILD_MEMBER_REMOVE", json!({"guild_id":GUILD,"user":user})));
+    for (between, times) in [(vec![], 1), (vec![MISSED], 2)] {
+        let delivered = events
+            .iter()
+            .flat_map(|event| [vec![event.clone()], between.clone(), vec![event.clone()]].concat())
+            .collect();
+        let expected = events.iter().map(|(kind, _)| ((*kind).to_owned(), times));
+        assert_eq!(stored_after(delivered).await, expected.collect());
     }
+}
+
+/// Keeps every save that needs this lock waiting until the transaction ends.
+async fn hold(pool: &PgPool, lock: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held
+}
+
+async fn wait_until(what: &str, done: impl AsyncFn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("waited too long until {what}"));
+}
+
+/// One writer saves the reactions and another one the clears. Either can be behind.
+#[tokio::test]
+async fn a_reaction_after_a_clear_counts_whichever_is_saved_first() {
+    let [reaction, (_, on_message), ..] = &reactions_with_clears()[..] else {
+        panic!("a reaction and a clear");
+    };
+    let mut on_emoji = on_message.clone();
+    on_emoji["emoji"] = reaction.1["emoji"].clone();
+    for (clear, cleared) in [
+        ("MESSAGE_REACTION_REMOVE_ALL", on_message.clone()),
+        ("MESSAGE_REACTION_REMOVE_EMOJI", on_emoji),
+    ] {
+        for (behind, saved_first) in [
+            (format!("gateway:{GUILD}:0"), reaction.0),
+            (format!("event-identity:{GUILD}"), clear),
+        ] {
+            let db = database().await;
+            let held = hold(db.pool(), &behind).await;
+            // The last one is a copy.
+            let events = vec![
+                reaction.clone(),
+                (clear, cleared.clone()),
+                reaction.clone(),
+                reaction.clone(),
+            ];
+            let connection = Connection::open(db.pool(), events).await;
+            wait_until(saved_first, async || {
+                counts(db.pool()).await.contains_key(saved_first)
+            })
+            .await;
+            held.rollback().await.unwrap();
+            wait_sequence(&connection.store, connection.last).await;
+            connection.finish().await;
+            let stored = counts(db.pool()).await;
+            db.close().await.unwrap();
+            let expected = BTreeMap::from([(reaction.0.to_owned(), 2), (clear.to_owned(), 1)]);
+            assert_eq!(stored, expected, "{saved_first} was saved first");
+        }
+    }
+}
+
+/// What the bot could not save is missing from the history too.
+#[tokio::test]
+async fn a_reaction_after_a_lost_batch_counts() {
+    let db = database().await;
+    let (capture, writer) = two_bot::channel_activity::Capture::start(
+        db.pool().clone(),
+        GUILD.parse().unwrap(),
+        Some("1"),
+    )
+    .unwrap();
+    let text = json!({"d": reactions_with_clears()[0].1}).to_string();
+    let deliver = |kind: &str, sequence| {
+        let kind = two_bot::channel_activity::Kind::from_dispatch(kind);
+        capture.observe(
+            kind,
+            &text,
+            "one",
+            sequence,
+            two_bot_core::funnel::now_millis_for_test(),
+        );
+    };
+    deliver("MESSAGE_REACTION_ADD", 1);
+    wait_until("the reaction is saved", async || {
+        !counts(db.pool()).await.is_empty()
+    })
+    .await;
+    let held = hold(db.pool(), &format!("event-identity:{GUILD}")).await;
+    deliver("MESSAGE_REACTION_REMOVE", 2);
+    wait_until("the removal is lost", async || !capture.health().healthy()).await;
+    held.rollback().await.unwrap();
+    deliver("MESSAGE_REACTION_ADD", 3);
+    deliver("MESSAGE_REACTION_ADD", 4);
+    drop(capture);
+    writer.await.unwrap();
+    let stored = counts(db.pool()).await;
+    db.close().await.unwrap();
+    assert_eq!(
+        stored,
+        BTreeMap::from([("MESSAGE_REACTION_ADD".to_owned(), 2)])
+    );
 }
