@@ -396,7 +396,11 @@ WHERE NOT m.is_bot
   -- this view before migration 0511 adds the column.
   AND NOT EXISTS (SELECT 1 FROM leaderboard_hides p
                   WHERE p.guild_id = m.guild_id AND p.member_id = m.member_id
-                    AND to_jsonb(p) ->> 'source' IS DISTINCT FROM 'web');
+                    AND to_jsonb(p) ->> 'source' IS DISTINCT FROM 'web')
+  -- After a guild purge nobody can say whose hides it deleted (migration 0516).
+  AND NOT EXISTS (SELECT 1 FROM web_contract_meta purged
+                  WHERE purged.singleton
+                    AND to_jsonb(purged) ->> 'server_purged_at' IS NOT NULL);
 
 -- Visibility preferences are enforced by the profile projection before
 -- either seasonal or lifetime results can be assembled.

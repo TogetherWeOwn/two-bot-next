@@ -7,6 +7,8 @@ use two_bot_core::{database_roles, RankRole, RosterMember};
 use two_bot_cutover::staging_migrate::Chain;
 
 const VERSION: i64 = 515;
+/// 0516 also replaces a website view where it exists, so it is pending with 0515.
+const PENDING: [i64; 2] = [VERSION, 516];
 const GUILD: &str = "guild-two-ranks";
 const VIEWS: [&str; 3] = ["rank_counts", "rank_ladder", "members"];
 const FIVE_RANKS: &str = include_str!("../fixtures/web_v1_five_ranks.sql");
@@ -233,7 +235,7 @@ pub async fn upgrade() -> TestResult {
     assert_eq!(ladder(&reader).await?.len(), 5);
 
     let planned = plan(&fx).await;
-    assert_eq!(planned.pending, [VERSION]);
+    assert_eq!(planned.pending, PENDING);
     assert!(planned.store_pending.is_empty());
 
     // The migration role may replace only its own views. Another owner stops
@@ -250,7 +252,7 @@ pub async fn upgrade() -> TestResult {
     assert_eq!(cards(&reader).await?, five);
     owner("two_bot_migrator").execute(&mut admin).await?;
     assert_eq!(contract_shape(&mut admin).await?, shape);
-    assert_eq!(plan(&fx).await.pending, [VERSION]);
+    assert_eq!(plan(&fx).await.pending, PENDING);
 
     let (code, output) = apply(&fx, &planned).await;
     assert_eq!(code, 0, "{output}");
@@ -281,11 +283,15 @@ pub async fn upgrade() -> TestResult {
 
     // Both contract files must define exactly what the migrations left. A later
     // edit to one of these views needs its own migration to reach production.
+    let voice = "SELECT pg_get_viewdef('web_v1.member_voice_seeding'::regclass)";
     let migrated = definitions(&migrator).await?;
+    let migrated_voice: String = sqlx::query_scalar(voice).fetch_one(&migrator).await?;
     two_bot_core::apply_web_contract(&migrator).await?;
     assert_eq!(definitions(&migrator).await?, migrated);
     two_bot_store::apply_web_contract(&migrator).await?;
     assert_eq!(definitions(&migrator).await?, migrated);
+    let replayed_voice: String = sqlx::query_scalar(voice).fetch_one(&migrator).await?;
+    assert_eq!(replayed_voice, migrated_voice);
 
     publish(&fx, &reader).await?;
     let retired: i64 = sqlx::query_scalar(

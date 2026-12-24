@@ -3239,6 +3239,10 @@ TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT +
   pages `scheduled.failing` for `leaderboard:hides` when the bot refuses. Fix
   that delivery, or the website if it is down.
 - Staff have not [confirmed support coverage](#confirm-support-coverage).
+- A server purge deleted this server's hides here (`web_contract_meta.server_purged_at`).
+  Nothing shows whose they were, so both services' boards and the website's profile voice
+  line stay closed in this database for good. Confirming coverage is refused, and no
+  website list or restart opens them.
 
 Never edit `leaderboard_hides` or `web_contract_meta` by hand to bring the
 boards back: it would show members who chose to be hidden.

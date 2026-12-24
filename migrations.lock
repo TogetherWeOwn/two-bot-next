@@ -660,6 +660,10 @@
     "crates/cutover/migrations/0515_two_rank_web_views.sql": {
       "sha256": "c19862eb30f5689578a1a898d506de66cc055b40c863d28e9d34705be6b6544e",
       "justification": "Replaces web_v1.rank_counts, rank_ladder and members in place so existing databases publish Prospect and Member only (#3581). No table, stored row, owner or grant changes, and it does nothing where the views do not exist yet."
+    },
+    "crates/cutover/migrations/0516_guild_purge_hide_hold.sql": {
+      "sha256": "57ce2eeca15665c29256007dc3d0b5e865f14c3411ef2ed18ce851b828c33c77",
+      "justification": "Records when a guild purge deleted every leaderboard hide, which names nobody, and keeps the website list time and staff confirmation empty while it is set, so both services withhold their boards for good. Replaces web_v1.member_voice_seeding in place with the same hold; no table, stored row, owner or grant changes."
     }
   }
 }

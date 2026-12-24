@@ -11,6 +11,7 @@
 //! user data, no secrets in code or comments.
 
 use sqlx::PgPool;
+use two_bot_core::voice_seeding_store::{replace_web_hides, set_support_coverage};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::retention::{
     handle_guild_delete, request_user_deletion, run_retention, RetentionMode, RetentionReport,
@@ -415,4 +416,115 @@ async fn unrelated_pending_does_not_hide_internal_guard() {
     )
     .await;
     db.close().await.unwrap();
+}
+
+/// A guild purge takes every hide, and nothing shows whose they were. Its time
+/// keeps both boards and the profile voice line of that guild's database closed
+/// for good: no staff confirmation, website list, direct write or contract replay
+/// reopens them. Another guild's database stays open, and purge counts and the
+/// dry run are unchanged.
+#[tokio::test]
+async fn guild_purge_closes_the_boards_of_that_guild_for_good() {
+    let mut purged = Vec::new();
+    for (bound_to, closed) in [
+        (Some(GONE_GUILD), true),
+        (None, true),
+        (Some(OTHER_GUILD), false),
+    ] {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        two_bot_core::apply_web_contract(pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO leaderboard_hides (guild_id, member_id, source)
+             VALUES ($1, $3, 'discord'), ($1, $3, 'web'), ($1, $3, 'support'), ($2, $3, 'discord')",
+        )
+        .bind(GONE_GUILD)
+        .bind(OTHER_GUILD)
+        .bind(MEMBER)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE web_contract_meta SET guild_id = $1")
+            .bind(bound_to)
+            .execute(pool)
+            .await
+            .unwrap();
+        let state = "SELECT count(*) FILTER (WHERE server_purged_at IS NOT NULL) * 10
+                          + count(*) FILTER (WHERE web_hides_synced_at IS NOT NULL
+                                               AND support_hides_confirmed_at IS NOT NULL)
+                     FROM web_contract_meta";
+        handle_guild_delete(pool, GONE_GUILD, None).await.unwrap();
+
+        let dry = run_retention(pool, RetentionMode::DryRun).await.unwrap();
+        assert_eq!(count(pool, state).await, 1, "the dry run changes nothing");
+        let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
+        assert_eq!(live.guild_rows_purged, dry.guild_rows_purged);
+        assert_eq!(
+            (live.guild_purges_failed, live.guild_purges_deferred),
+            (0, 0)
+        );
+        purged.push(live.guild_rows_purged);
+        assert_eq!(
+            count(pool, "SELECT count(*) FROM leaderboard_hides").await,
+            1,
+            "only the other guild's hide survives"
+        );
+
+        // Members come back with new activity, and everything that could vouch
+        // for the hides again tries to.
+        for guild in [GONE_GUILD, OTHER_GUILD] {
+            sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
+                .bind(guild)
+                .bind(PENDING_MEMBER)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO voice_seeding_daily
+                   (guild_id, member_id, utc_day, season_id, sparks_started, qualified_starter_day)
+                 VALUES ($1, $2, (now() AT TIME ZONE 'UTC')::date,
+                         to_char(date_trunc('week', now() AT TIME ZONE 'UTC'), 'YYYY-\"Q\"Q'), 1, true)",
+            )
+            .bind(guild)
+            .bind(PENDING_MEMBER)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let guild: u64 = bound_to.unwrap_or(GONE_GUILD).parse().unwrap();
+        let confirmed = set_support_coverage(pool, guild, true).await.unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let listed = replace_web_hides(pool, guild, now_ms, &[]).await.unwrap();
+        assert_eq!((confirmed, listed), (!closed, !closed));
+        let blanket =
+            sqlx::query("UPDATE web_contract_meta SET support_hides_confirmed_at = now()")
+                .execute(pool)
+                .await;
+        assert_eq!(blanket.is_err(), closed, "a direct confirmation");
+        two_bot_core::apply_web_contract(pool).await.unwrap();
+        two_bot_store::apply_web_contract(pool).await.unwrap();
+
+        assert_eq!(
+            count(pool, state).await,
+            if closed { 10 } else { 1 },
+            "confirmations bound to {bound_to:?}"
+        );
+        assert_eq!(
+            count(pool, "SELECT count(*) FROM web_v1.member_voice_seeding").await,
+            i64::from(!closed),
+            "profile voice line bound to {bound_to:?}"
+        );
+        db.close().await.unwrap();
+    }
+    assert!(
+        purged.iter().all(|rows| *rows == purged[0]),
+        "the hold is not counted as purged rows, got {purged:?}"
+    );
 }
