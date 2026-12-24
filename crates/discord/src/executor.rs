@@ -4358,7 +4358,10 @@ impl ActionExecutor {
     /// cannot overrun the budget with its own transport wait. A Blocked
     /// attempt never reached the wire, so retrying it cannot double-send;
     /// every other error returns immediately with no retry.
-    async fn retry_admission_blocked<T, F, Fut>(&self, attempt: F) -> Result<T, DiscordError>
+    pub(crate) async fn retry_admission_blocked<T, F, Fut>(
+        &self,
+        attempt: F,
+    ) -> Result<T, DiscordError>
     where
         F: FnMut(Duration) -> Fut,
         Fut: std::future::Future<Output = Result<T, DiscordError>>,

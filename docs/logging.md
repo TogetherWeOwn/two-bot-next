@@ -141,10 +141,17 @@ It adds no `.await` or I/O to the dispatch path.
 - A voice or lobby reply that Discord does not confirm is also a failure
   (`voice_delivery`, `lobby_delivery`), unless an earlier one is recorded. It is
   never retried, so the member may see no reference.
+- A voice-room interaction above the responder's limit never runs and finishes
+  as `failed`: `voice_busy` when a busy reply was attempted, `voice_dropped` when
+  that lane was full too and the member got no reply.
 - Each flow ends with one `interaction_completed` INFO line carrying `kind`,
   `outcome`, `error_class` (when failed) and `duration_ms`. Successful message
   flows stay silent, so volume tracks commands rather than chat. A dropped
   flow (timeout, abort, shutdown) reports `cancelled`.
+- `/help` and its page buttons follow the delivery rule too. A reply that Discord does
+  not confirm is `help_delivery`. This includes each use that finds the send lane
+  held by an earlier unconfirmed call. A use above the limits, or already too late
+  to answer, is `help_dropped`: nothing is sent.
 - `set_completion_hook` lets one in-process observer count completions. Its
   `command_static` is a bounded label for metric dimensions: a built-in slash
   name or a fixed component label, never a custom command name.
@@ -189,6 +196,11 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `gateway_failed` | Durable gateway task failed; no SQL/task error or URL |
 | `live_generation_retired` | Dormant live-hub intake retires a pending or active generation; `reason` is `disconnect`, `session_changed`, `guild_baseline_changed`, `baseline_timeout`, `member_request_refused` or `dispatch_refused` |
 | `live_delivery_failed` | Dormant live-hub worker drops a delta; `reason` is `queue_full` (DEBUG), `expired`, `retry_exhausted` or `rejected` |
+| `live_feed_misconfigured` | `TWO_LIVE_SITE_ORIGIN` is set but is not an https origin, or the web-jobs key is missing; the feed stays off |
+| `live_feed_started` | The bot posts the server's live state to the site from now on |
+| `live_feed_down` | The first failed post after a good one; `reason` is `rejected`, `unavailable` or `timeout`. Retries go on without more lines |
+| `live_feed_restored` | A post was accepted again; `failures` |
+| `live_feed_too_large` | More rooms or people than the contract allows; nothing is posted |
 | `http_listening` | Listener bound; `addr` (bind address only) |
 | `startup_phase_finished` | Boot step finished; `startup_phase` and monotonic `duration_ms` |
 | `command_registry_published` | Discord stored the guild command set; `count`, and `/music`'s `music_subcommands` and `music_lyrics`, read from its receipt |

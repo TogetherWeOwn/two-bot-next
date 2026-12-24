@@ -4,16 +4,19 @@ use std::future::Future;
 use std::sync::{atomic::Ordering, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::FutureExt;
 use tokio::time::Instant;
 use tracing::warn;
 use twilight_gateway::Event;
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::http::interaction::InteractionResponse;
 use two_bot_core::help::cursor::{Cursor, LIFETIME_SECONDS};
+use two_bot_core::interaction_scope::{record_failure, FlowMeta};
 use two_bot_discord::executor::{InteractionAck, RECEIPT_ADMISSION_BUDGET_MS};
 use two_bot_discord::help_navigation::{
     source_cursor, DiscoveryCallbackKind, DiscoveryPlan, HelpRecovery,
 };
+use two_bot_discord::DiscordError;
 
 use super::{CommandRuntime, DispatchTasks, RegistrySyncError, LANE_INTERACTIONS};
 use crate::db_log::discord_class;
@@ -43,6 +46,23 @@ impl HelpTasks {
             lane.retain(|task| !task.handle.is_finished());
         }
     }
+}
+
+/// Finish a Help use that gets no callback as one failure.
+pub(super) fn finish_dropped(ack: Option<InteractionAck>, flow: Option<FlowMeta>) {
+    // Ready on its first poll, so the record needs no task.
+    let dropped = InteractionAck::track(ack, async { record_failure("help_dropped") });
+    let _ = two_bot_discord::flow::in_flow(flow, dropped).now_or_never();
+}
+
+/// Mark the current Help flow failed: Discord did not confirm its callback.
+pub(super) fn record_undelivered(interaction_id: u64, error: &DiscordError) {
+    record_failure("help_delivery");
+    warn!(
+        interaction_id,
+        reason = discord_class(error),
+        "help callback failed"
+    );
 }
 
 impl DispatchTasks {
@@ -155,13 +175,9 @@ impl CommandRuntime {
         let id = interaction.id.get();
         let ack = self.interaction_ack(interaction, received);
         let flow = two_bot_discord::flow::interaction_meta(interaction);
-        let record_unanswered = || {
-            if let (Some(ack), Some(flow)) = (ack, &flow) {
-                ack.record_unanswered(flow);
-            }
-        };
+        let drop_unanswered = || finish_dropped(ack, flow.clone());
         if Instant::now() >= deadline {
-            record_unanswered();
+            drop_unanswered();
             return true;
         }
         let mut tasks = self.tasks.lock().expect("command task scope");
@@ -170,6 +186,7 @@ impl CommandRuntime {
             let interaction = interaction.clone();
             let work = InteractionAck::track(ack, async move {
                 if Instant::now() >= deadline {
+                    record_failure("help_dropped");
                     return;
                 }
                 let now = SystemTime::now()
@@ -193,7 +210,7 @@ impl CommandRuntime {
                     }
                     Err(recovery) => {
                         if let HelpRecovery::Busy { .. } | HelpRecovery::CannotBuild = recovery {
-                            two_bot_core::interaction_scope::record_failure("help_unavailable");
+                            record_failure("help_unavailable");
                         }
                         (recovery.response(), None)
                     }
@@ -209,16 +226,12 @@ impl CommandRuntime {
                     )
                     .await
                 {
-                    warn!(
-                        interaction_id = id,
-                        reason = discord_class(&error),
-                        "help callback failed"
-                    );
+                    record_undelivered(id, &error);
                 }
             });
             two_bot_discord::flow::in_flow(flow.clone(), work)
         };
-        let _ = tasks.spawn_help(actor.get(), id, work, record_unanswered);
+        let _ = tasks.spawn_help(actor.get(), id, work, drop_unanswered);
         true
     }
 

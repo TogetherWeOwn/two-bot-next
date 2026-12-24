@@ -402,9 +402,9 @@ pub const MODERATION_ENFORCEMENT_OUTCOMES: &[&str] = &[
 ];
 /// Dispatch-lane names for `two_bot_dispatch_drops_total{lane}`, in the bot's
 /// `DISPATCH_LIMITS` order (messages, interactions, registry, privileged,
-/// busy, reactions). Length must equal the lane count; unknown names collapse
-/// to the trailing `reactions` slot only when the allowlist grows, never to a
-/// dynamic label.
+/// busy, reactions). The lane for text commands has no name of its own: its drops
+/// count as `messages`. Unknown names collapse to the trailing `reactions` slot
+/// only when the allowlist grows, never to a dynamic label.
 ///
 /// Saturation-drop policy (TOG-19878): the counter increments on **every**
 /// saturation drop in `spawn_first`, including the busy-lane path. Logs emit
