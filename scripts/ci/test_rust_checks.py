@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+"""Tests for the shared Rust check definition and worktree hook wiring."""
+
+import os
+from pathlib import Path
+import pty
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "TWO_BOT_PREPUSH_CHAINING",
+    "TWO_BOT_PREPUSH_STAMP",
+    "TWO_BOT_PREPUSH_REMOTE",
+    "TWO_BOT_BASE_REF",
+    "TWO_BOT_PREPUSH_STATE_DIR",
+    "TWO_BOT_PREPUSH_TARGET_DIR",
+    "TWO_BOT_PREPUSH_NO_FETCH",
+    "TWO_BOT_PREPUSH_BOAT_ID",
+)
+
+
+def clean_git_env(extra=None):
+    env = {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def git(cwd, *args, env=None, check=True):
+    return subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+        cwd=cwd,
+        env=env or clean_git_env(),
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def write_exec(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+class SharedDefinitionContractTests(unittest.TestCase):
+    def test_ci_makefile_and_hooks_share_one_rust_check_script(self):
+        script = ROOT / ".config/rust-checks.sh"
+        self.assertTrue(script.is_file())
+        self.assertTrue(script.stat().st_mode & stat.S_IXUSR)
+
+        for rel in (".githooks/pre-push", ".githooks/install.sh", "scripts/prepush"):
+            path = ROOT / rel
+            self.assertTrue(path.is_file(), rel)
+            self.assertTrue(path.stat().st_mode & stat.S_IXUSR, rel)
+
+        ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        rust_steps = {
+            step["name"]: step.get("run", "")
+            for step in ci["jobs"]["rust"]["steps"]
+            if "name" in step
+        }
+        self.assertIn("bash .config/rust-checks.sh fmt", rust_steps["Check formatting"])
+        self.assertIn("bash .config/rust-checks.sh check-bot-test", rust_steps["Start the build beside the lints"])
+        self.assertIn("bash .config/rust-checks.sh clippy-workspace", rust_steps["Check lints"])
+        self.assertIn("bash .config/rust-checks.sh clippy-core-db", rust_steps["Check lints (two-bot-core with db only)"])
+        self.assertIn("bash .config/rust-checks.sh rustdoc", rust_steps["Check rustdoc"])
+
+        for step_name in (
+            "Check formatting",
+            "Check lints",
+            "Check lints (two-bot-core with db only)",
+            "Check rustdoc",
+        ):
+            self.assertNotIn("cargo ", rust_steps[step_name], step_name)
+
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("bash .githooks/install.sh", makefile)
+        self.assertIn("bash .config/rust-checks.sh fmt", makefile)
+        self.assertIn("bash .config/rust-checks.sh lint", makefile)
+        self.assertIn("bash .config/rust-checks.sh all", makefile)
+
+        setup_wt = (ROOT / "scripts/setup-worktree.sh").read_text(encoding="utf-8")
+        self.assertIn(".githooks/install.sh", setup_wt)
+
+    def test_keep_only_rust_retains_shared_rust_checks_script(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            for rel in (".github/actions/ci-inputs", ".github/ci-inputs"):
+                shutil.copytree(ROOT / rel, repo / rel)
+            shutil.copy2(ROOT / ".config/rust-checks.sh", (repo / ".config").mkdir() or repo / ".config/rust-checks.sh")
+            git(repo, "init", "-q")
+            git(repo, "add", "--all")
+            git(repo, "commit", "-q", "-m", "init")
+            subprocess.run(
+                ["bash", ".github/actions/ci-inputs/inputs.sh", "keep-only", "rust"],
+                cwd=repo,
+                env=clean_git_env(),
+                check=True,
+                timeout=30,
+            )
+            self.assertTrue((repo / ".config/rust-checks.sh").is_file())
+
+
+class HookInstallAndChainingTests(unittest.TestCase):
+    def make_repo_with_remote(self, td, stub_rust_checks=None):
+        base = Path(td)
+        remote = base / "remote.git"
+        repo = base / "repo"
+        git(base, "init", "--bare", "-q", str(remote))
+        git(base, "init", "-q", "-b", "main", str(repo))
+        git(repo, "remote", "add", "origin", str(remote))
+
+        for rel in (".githooks/install.sh", ".githooks/pre-push", ".githooks/pre-commit", "scripts/prepush"):
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+        if stub_rust_checks is None:
+            dst = repo / ".config/rust-checks.sh"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / ".config/rust-checks.sh", dst)
+        else:
+            write_exec(repo / ".config/rust-checks.sh", stub_rust_checks)
+
+        (repo / "README.md").write_text("init\n", encoding="utf-8")
+        git(repo, "add", "--all")
+        git(repo, "commit", "-q", "-m", "init")
+        git(repo, "push", "-q", "-u", "origin", "main")
+        return repo, remote
+
+    def test_install_without_existing_hooks_wires_githooks_directly(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "hook.log"
+            stub = f"#!/usr/bin/env bash\necho \"prepush:$*\" >> {log}\nexit 0\n"
+            repo, _ = self.make_repo_with_remote(td, stub)
+            subprocess.run(["bash", ".githooks/install.sh"], cwd=repo, env=clean_git_env(), check=True, timeout=30)
+            self.assertEqual(git(repo, "config", "--get", "core.hooksPath").stdout.strip(), ".githooks")
+
+            git(repo, "checkout", "-q", "-b", "feat/clean")
+            (repo / "README.md").write_text("updated\n", encoding="utf-8")
+            git(repo, "add", "README.md")
+            git(repo, "commit", "-q", "--no-verify", "-m", "update")
+            git(repo, "push", "-q", "origin", "feat/clean")
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["prepush:prepush origin " + str(Path(td) / "remote.git")])
+
+    def test_install_chains_third_party_hooks_preserves_secret_refusal_and_runs_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "events.log"
+            global_hooks = Path(td) / "global-hooks"
+            global_cfg = Path(td) / "gitconfig"
+            write_exec(
+                global_hooks / "commit-msg",
+                f"#!/usr/bin/env bash\necho commit-msg >> {log}\n",
+            )
+            write_exec(
+                global_hooks / "pre-push",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+echo upstream-pre-push >> {log}
+if [ "${{SIMULATE_SECRET_BLOCK:-0}}" = "1" ]; then
+  echo "Push blocked: secret marker" >&2
+  exit 1
+fi
+""",
+            )
+            global_cfg.write_text(f"[core]\n\thooksPath = {global_hooks}\n", encoding="utf-8")
+            env = clean_git_env({"GIT_CONFIG_GLOBAL": str(global_cfg)})
+
+            stub = f"""#!/usr/bin/env bash
+set -euo pipefail
+echo tracked-pre-push >> {log}
+if [ "${{SIMULATE_LINT_FAIL:-0}}" = "1" ]; then
+  exit 1
+fi
+"""
+            repo, remote = self.make_repo_with_remote(td, stub)
+            wt = Path(td) / "wt-1"
+            git(repo, "worktree", "add", "-q", "-b", "feat/wt", str(wt), "main", env=env)
+
+            for _ in range(2):
+                subprocess.run(["bash", ".githooks/install.sh"], cwd=wt, env=env, check=True, timeout=30)
+
+            self.assertEqual(git(repo, "config", "--get", "core.hooksPath", env=env).stdout.strip(), str(global_hooks))
+            self.assertIn("two-bot-chained-hooks", git(wt, "config", "--get", "core.hooksPath", env=env).stdout.strip())
+
+            (wt / "README.md").write_text("from wt\n", encoding="utf-8")
+            git(wt, "add", "README.md", env=env)
+            git(wt, "commit", "-q", "-m", "wt change", env=env)
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["commit-msg"])
+
+            log.write_text("", encoding="utf-8")
+            blocked = git(wt, "push", "origin", "feat/wt", env={**env, "SIMULATE_SECRET_BLOCK": "1"}, check=False)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["upstream-pre-push"])
+            self.assertEqual(git(remote, "branch", "--list", "feat/wt").stdout.strip(), "")
+
+            log.write_text("", encoding="utf-8")
+            failed = git(wt, "push", "origin", "feat/wt", env={**env, "SIMULATE_LINT_FAIL": "1"}, check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["upstream-pre-push", "tracked-pre-push"])
+            self.assertEqual(git(remote, "branch", "--list", "feat/wt").stdout.strip(), "")
+
+            log.write_text("", encoding="utf-8")
+            git(wt, "push", "-q", "origin", "feat/wt", env=env)
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["upstream-pre-push", "tracked-pre-push"])
+            self.assertIn("feat/wt", git(remote, "branch", "--list", "feat/wt").stdout)
+
+    def test_chaining_with_legacy_two_bot_hooks_and_global_dispatcher_runs_gate_exactly_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "events.log"
+            legacy_dir = Path(td) / "two-bot-hooks"
+            write_exec(
+                legacy_dir / "pre-push.previous",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+echo global-never-public >> {log}
+if git cat-file -e HEAD:.githooks/pre-push 2>/dev/null; then
+  root="$(git rev-parse --show-toplevel)"
+  refs="$(mktemp)"
+  trap 'rm -f -- "$refs"' EXIT
+  cat > "$refs"
+  "$root/.githooks/pre-push" "$@" < "$refs"
+fi
+echo global-lfs >> {log}
+""",
+            )
+            write_exec(
+                legacy_dir / "pre-push",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+[ "${{TWO_BOT_PREPUSH_CHAINING:-}}" != 1 ] || exit 0
+echo legacy-never-public >> {log}
+updates="$(mktemp)"
+trap 'rm -f -- "$updates"' EXIT
+cat > "$updates"
+if git cat-file -e HEAD:.githooks/pre-push 2>/dev/null; then
+  scripts/prepush --push < "$updates"
+fi
+if [ -x "$0.previous" ]; then
+  TWO_BOT_PREPUSH_CHAINING=1 "$0.previous" "$@" < "$updates"
+fi
+""",
+            )
+
+            stub = f"#!/usr/bin/env bash\necho rust-check-ran >> {log}\n"
+            repo, _ = self.make_repo_with_remote(td, stub)
+            git(repo, "config", "core.hooksPath", str(legacy_dir))
+            wt = Path(td) / "wt-legacy"
+            git(repo, "worktree", "add", "-q", "-b", "feat/legacy", str(wt), "main")
+            subprocess.run(["bash", ".githooks/install.sh"], cwd=wt, env=clean_git_env(), check=True, timeout=30)
+
+            (wt / "README.md").write_text("legacy chain test\n", encoding="utf-8")
+            git(wt, "add", "README.md")
+            git(wt, "commit", "-q", "--no-verify", "-m", "change")
+            git(wt, "push", "-q", "origin", "feat/legacy")
+
+            events = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(events.count("rust-check-ran"), 1, events)
+            self.assertIn("legacy-never-public", events)
+            self.assertIn("global-never-public", events)
+            self.assertIn("global-lfs", events)
+
+    def test_install_expands_tilde_core_hooks_path_and_preserves_blocking_hooks(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td) / "home"
+            tilde_hooks = fake_home / ".config/git/hooks"
+            log = Path(td) / "tilde.log"
+            write_exec(tilde_hooks / "commit-msg", f"#!/usr/bin/env bash\necho commit-msg >> {log}\n")
+            write_exec(
+                tilde_hooks / "pre-push",
+                f"#!/usr/bin/env bash\necho secret-block >> {log}\nexit 1\n",
+            )
+            global_cfg = Path(td) / "gitconfig"
+            global_cfg.write_text("[core]\n\thooksPath = ~/.config/git/hooks\n", encoding="utf-8")
+            env = clean_git_env({"HOME": str(fake_home), "GIT_CONFIG_GLOBAL": str(global_cfg)})
+
+            stub = f"#!/usr/bin/env bash\necho rust-check >> {log}\n"
+            repo, remote = self.make_repo_with_remote(td, stub)
+            wt = Path(td) / "wt-tilde"
+            git(repo, "worktree", "add", "-q", "-b", "feat/tilde", str(wt), "main", env=env)
+            subprocess.run(["bash", ".githooks/install.sh"], cwd=wt, env=env, check=True, timeout=30)
+
+            (wt / "README.md").write_text("tilde test\n", encoding="utf-8")
+            git(wt, "add", "README.md", env=env)
+            git(wt, "commit", "-q", "-m", "tilde commit", env=env)
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["commit-msg"])
+
+            log.write_text("", encoding="utf-8")
+            blocked = git(wt, "push", "origin", "feat/tilde", env=env, check=False)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["secret-block"])
+            self.assertEqual(git(remote, "branch", "--list", "feat/tilde").stdout.strip(), "")
+
+    def test_legacy_two_bot_hooks_without_remote_arg_still_fetches_live_origin_main(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            remote = base / "remote.git"
+            repo = base / "repo"
+            clone2 = base / "clone2"
+            legacy_dir = base / "two-bot-hooks"
+            git(base, "init", "--bare", "-q", str(remote))
+            git(base, "init", "-q", "-b", "main", str(repo))
+            git(repo, "remote", "add", "origin", str(remote))
+
+            for rel in (
+                ".github/actions/ci-inputs/inputs.sh",
+                ".config/rust-checks.sh",
+                ".githooks/install.sh",
+                ".githooks/pre-push",
+                "scripts/prepush",
+            ):
+                dst = repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+
+            (repo / ".github/ci-inputs").mkdir(parents=True, exist_ok=True)
+            (repo / ".github/ci-inputs/not-rust.txt").write_text("docs\n", encoding="utf-8")
+            (repo / "src").mkdir(parents=True, exist_ok=True)
+            (repo / "src/lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            (repo / "Cargo.toml").write_text("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n", encoding="utf-8")
+            git(repo, "add", "--all")
+            git(repo, "commit", "-q", "-m", "initial")
+            git(repo, "push", "-q", "-u", "origin", "main")
+
+            write_exec(
+                legacy_dir / "pre-push",
+                """#!/usr/bin/env bash
+set -euo pipefail
+updates="$(mktemp)"
+trap 'rm -f -- "$updates"' EXIT
+cat > "$updates"
+if git cat-file -e HEAD:.githooks/pre-push 2>/dev/null; then
+  scripts/prepush --push < "$updates"
+fi
+""",
+            )
+            git(repo, "config", "core.hooksPath", str(legacy_dir))
+            wt = base / "wt-stale"
+            git(repo, "worktree", "add", "-q", "-b", "feat/stale-live-main", str(wt), "main")
+            git(wt, "config", "branch.feat/stale-live-main.t3-merge-base-ref", "refs/remotes/origin/main")
+            subprocess.run(["bash", ".githooks/install.sh"], cwd=wt, env=clean_git_env(), check=True, timeout=30)
+
+            git(base, "clone", "-q", "-b", "main", str(remote), str(clone2))
+            (clone2 / "src/main_break.rs").write_text("// REMOVED_ON_LIVE_MAIN\n", encoding="utf-8")
+            git(clone2, "add", "src/main_break.rs")
+            git(clone2, "commit", "-q", "--no-verify", "-m", "advance live main")
+            git(clone2, "push", "-q", "--no-verify", "origin", "main")
+
+            bin_dir = base / "stub-bin"
+            bin_dir.mkdir(exist_ok=True)
+            write_exec(
+                bin_dir / "cargo",
+                """#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "metadata" ]; then
+  printf '{"packages":[{"name":"demo"}]}\\n'
+  exit 0
+fi
+if grep -q 'REMOVED_ON_LIVE_MAIN' src/main_break.rs 2>/dev/null; then
+  echo "error[E0433]: symbol removed on live origin/main" >&2
+  exit 101
+fi
+""",
+            )
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            (wt / "src/lib.rs").write_text("pub fn uses_old() {}\n", encoding="utf-8")
+            git(wt, "add", "src/lib.rs", env=env)
+            git(wt, "commit", "-q", "--no-verify", "-m", "stale branch commit", env=env)
+
+            res = git(wt, "push", "origin", "feat/stale-live-main", env=env, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("symbol removed on live origin/main", res.stderr)
+            self.assertEqual(git(remote, "branch", "--list", "feat/stale-live-main").stdout.strip(), "")
+
+    def test_install_in_main_checkout_then_linked_worktree_runs_gate_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "double.log"
+            global_hooks = Path(td) / "global-hooks"
+            global_cfg = Path(td) / "gitconfig"
+            write_exec(global_hooks / "pre-push", f"#!/usr/bin/env bash\necho global-pre-push >> {log}\n")
+            global_cfg.write_text(f"[core]\n\thooksPath = {global_hooks}\n", encoding="utf-8")
+            env = clean_git_env({"GIT_CONFIG_GLOBAL": str(global_cfg)})
+
+            stub = f"#!/usr/bin/env bash\necho rust-check-ran >> {log}\n"
+            repo, _ = self.make_repo_with_remote(td, stub)
+            subprocess.run(["bash", ".githooks/install.sh"], cwd=repo, env=env, check=True, timeout=30)
+
+            wt = Path(td) / "wt-after-main"
+            git(repo, "worktree", "add", "-q", "-b", "feat/after-main", str(wt), "main", env=env)
+            subprocess.run(["bash", ".githooks/install.sh"], cwd=wt, env=env, check=True, timeout=30)
+
+            (wt / "README.md").write_text("wt change\n", encoding="utf-8")
+            git(wt, "add", "README.md", env=env)
+            git(wt, "commit", "-q", "--no-verify", "-m", "change", env=env)
+            git(wt, "push", "-q", "origin", "feat/after-main", env=env)
+
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["global-pre-push", "rust-check-ran"])
+
+
+class PrepushTreeSemanticsTests(unittest.TestCase):
+    def make_synthetic_repo(self, td):
+        base = Path(td)
+        remote = base / "remote.git"
+        repo = base / "repo"
+        git(base, "init", "--bare", "-q", str(remote))
+        git(base, "init", "-q", "-b", "main", str(repo))
+        git(repo, "remote", "add", "origin", str(remote))
+
+        for rel in (".github/actions/ci-inputs/inputs.sh", ".config/rust-checks.sh", ".githooks/pre-push"):
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+
+        (repo / ".github/ci-inputs").mkdir(parents=True, exist_ok=True)
+        (repo / ".github/ci-inputs/not-rust.txt").write_text(
+            "# non-rust inputs\ndocs\nwrangler/wrangler.toml\n",
+            encoding="utf-8",
+        )
+        (repo / "docs").mkdir(parents=True, exist_ok=True)
+        (repo / "docs/README.md").write_text("docs v1\n", encoding="utf-8")
+        (repo / "wrangler").mkdir(parents=True, exist_ok=True)
+        (repo / "wrangler/wrangler.toml").write_text("name = 'demo'\n", encoding="utf-8")
+        (repo / "src").mkdir(parents=True, exist_ok=True)
+        (repo / "src/lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+        (repo / "src/stable.rs").write_text("pub fn stable() {}\n", encoding="utf-8")
+        (repo / "Cargo.toml").write_text("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n", encoding="utf-8")
+
+        git(repo, "add", "--all")
+        git(repo, "commit", "-q", "-m", "initial")
+        git(repo, "push", "-q", "-u", "origin", "main")
+        return repo, remote
+
+    def make_stub_bin(self, td, script_body):
+        bin_dir = Path(td) / "stub-bin"
+        bin_dir.mkdir(exist_ok=True)
+        write_exec(bin_dir / "cargo", script_body)
+        return bin_dir
+
+    def test_prepush_skips_non_rust_prunes_not_rust_merges_base_and_preserves_mtimes(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, remote = self.make_synthetic_repo(td)
+            invocations = Path(td) / "cargo.log"
+            fake_cargo = f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "metadata" ]; then
+  printf '{{"packages":[{{"name":"demo"}}]}}\\n'
+  exit 0
+fi
+printf '%s | cwd=%s | has_wrangler=%s | has_main_change=%s\\n' \\
+  "$*" "$PWD" \\
+  "$(test -f wrangler/wrangler.toml && echo yes || echo no)" \\
+  "$(test -f src/from_main.rs && echo yes || echo no)" >> {invocations}
+if grep -q 'NEEDS_WRANGLER' src/lib.rs 2>/dev/null && [ ! -f wrangler/wrangler.toml ]; then
+  echo "error: couldn't read wrangler/wrangler.toml" >&2
+  exit 101
+fi
+if grep -q 'USE_DELETED_MAIN_FN' src/lib.rs 2>/dev/null && grep -q 'DELETED_ON_MAIN' src/from_main.rs 2>/dev/null; then
+  echo "error[E0433]: symbol removed on main" >&2
+  exit 101
+fi
+"""
+            bin_dir = self.make_stub_bin(td, fake_cargo)
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            git(repo, "config", "core.hooksPath", ".githooks", env=env)
+
+            git(repo, "checkout", "-q", "-b", "docs/only", "main", env=env)
+            (repo / "docs/README.md").write_text("docs v2\n", encoding="utf-8")
+            git(repo, "add", "docs/README.md", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "docs only", env=env)
+            git(repo, "push", "-q", "origin", "docs/only", env=env)
+            self.assertFalse(invocations.exists())
+
+            git(repo, "push", "-q", "origin", ":docs/only", env=env)
+            self.assertFalse(invocations.exists())
+
+            git(repo, "checkout", "-q", "-b", "feat/pruned", "main", env=env)
+            git(repo, "checkout", "-q", "main", env=env)
+            (repo / "src/from_main.rs").write_text("// DELETED_ON_MAIN\n", encoding="utf-8")
+            git(repo, "add", "src/from_main.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "main change", env=env)
+            git(repo, "push", "-q", "--no-verify", "origin", "main", env=env)
+
+            git(repo, "checkout", "-q", "feat/pruned", env=env)
+            (repo / "src/lib.rs").write_text("// NEEDS_WRANGLER\n", encoding="utf-8")
+            git(repo, "add", "src/lib.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "read wrangler", env=env)
+            res = git(repo, "push", "origin", "feat/pruned", env=env, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("couldn't read wrangler/wrangler.toml", res.stderr)
+            self.assertEqual(git(remote, "branch", "--list", "feat/pruned").stdout.strip(), "")
+            self.assertTrue((repo / "wrangler/wrangler.toml").is_file())
+            log_text = invocations.read_text(encoding="utf-8")
+            self.assertIn("has_wrangler=no", log_text)
+            self.assertIn("has_main_change=yes", log_text)
+
+            stable_in_tree = repo / "target/prepush/tree/src/stable.rs"
+            self.assertTrue(stable_in_tree.is_file())
+            mtime_before = stable_in_tree.stat().st_mtime_ns
+            time.sleep(0.05)
+
+            (repo / ".github/ci-inputs/not-rust.txt").write_text("# non-rust inputs\ndocs\n", encoding="utf-8")
+            git(repo, "add", ".github/ci-inputs/not-rust.txt", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "keep wrangler.toml", env=env)
+            invocations.write_text("", encoding="utf-8")
+            git(repo, "push", "-q", "origin", "feat/pruned", env=env)
+            self.assertIn("has_wrangler=yes", invocations.read_text(encoding="utf-8"))
+            self.assertEqual(stable_in_tree.stat().st_mtime_ns, mtime_before)
+
+            (repo / "src/lib.rs").write_text("// USE_DELETED_MAIN_FN\n", encoding="utf-8")
+            git(repo, "add", "src/lib.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "stale call", env=env)
+            res2 = git(repo, "push", "origin", "feat/pruned", env=env, check=False)
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("symbol removed on main", res2.stderr)
+
+            git(repo, "checkout", "-q", "main", env=env)
+            (repo / "src/stable.rs").write_text("pub fn stable_main() {}\n", encoding="utf-8")
+            git(repo, "add", "src/stable.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "conflict on main", env=env)
+            git(repo, "push", "-q", "--no-verify", "origin", "main", env=env)
+
+            git(repo, "checkout", "-q", "feat/pruned", env=env)
+            (repo / "src/stable.rs").write_text("pub fn stable_branch() {}\n", encoding="utf-8")
+            git(repo, "add", "src/stable.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "conflict on branch", env=env)
+            invocations.write_text("", encoding="utf-8")
+            res3 = git(repo, "push", "origin", "feat/pruned", env=env, check=False)
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertIn("conflicts with base", res3.stderr)
+            self.assertEqual(invocations.read_text(encoding="utf-8"), "")
+
+    def test_prepush_fails_closed_when_git_diff_tree_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self.make_synthetic_repo(td)
+            real_git = shutil.which("git")
+            bin_dir = self.make_stub_bin(td, "#!/usr/bin/env bash\nexit 0\n")
+            write_exec(
+                bin_dir / "git",
+                f"""#!/usr/bin/env bash
+for arg in "$@"; do
+  if [ "$arg" = "diff-tree" ]; then
+    echo "fatal: simulated diff-tree failure" >&2
+    exit 128
+  fi
+done
+exec {real_git} "$@"
+""",
+            )
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            git(repo, "checkout", "-q", "-b", "feat/diff-tree-fail", "main", env=env)
+            (repo / "src/lib.rs").write_text("pub fn changed() {}\n", encoding="utf-8")
+            git(repo, "add", "src/lib.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "rust change", env=env)
+
+            res = subprocess.run(
+                ["bash", ".config/rust-checks.sh", "prepush", "--commit", "HEAD", "--base", "main"],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("failed to classify changed CI inputs", res.stderr)
+
+    def test_prepush_fails_closed_on_invalid_not_rust_pathspec(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, remote = self.make_synthetic_repo(td)
+            bin_dir = self.make_stub_bin(td, "#!/usr/bin/env bash\nexit 0\n")
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            git(repo, "config", "core.hooksPath", ".githooks", env=env)
+
+            git(repo, "checkout", "-q", "-b", "feat/bad-pathspec", "main", env=env)
+            (repo / ".github/ci-inputs/not-rust.txt").write_text(":(invalid-magic)docs\n", encoding="utf-8")
+            git(repo, "add", ".github/ci-inputs/not-rust.txt", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "invalid pathspec", env=env)
+
+            res = git(repo, "push", "origin", "feat/bad-pathspec", env=env, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("failed to classify changed CI inputs", res.stderr)
+            self.assertEqual(git(remote, "branch", "--list", "feat/bad-pathspec").stdout.strip(), "")
+
+    def test_prepush_interactive_tty_checks_head_without_hanging(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self.make_synthetic_repo(td)
+            invocations = Path(td) / "tty-cargo.log"
+            bin_dir = self.make_stub_bin(
+                td,
+                f"""#!/usr/bin/env bash
+if [ "${{1:-}}" = "metadata" ]; then
+  printf '{{"packages":[{{"name":"demo"}}]}}\\n'
+  exit 0
+fi
+printf '%s\\n' "$*" >> {invocations}
+""",
+            )
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            git(repo, "checkout", "-q", "-b", "feat/tty", "main", env=env)
+            (repo / "src/lib.rs").write_text("pub fn tty_test() {}\n", encoding="utf-8")
+            git(repo, "add", "src/lib.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "tty change", env=env)
+
+            master, slave = pty.openpty()
+            try:
+                proc = subprocess.run(
+                    ["bash", ".config/rust-checks.sh", "prepush"],
+                    cwd=repo,
+                    env=env,
+                    stdin=slave,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+            finally:
+                os.close(master)
+                os.close(slave)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(invocations.is_file())
+            self.assertIn("clippy", invocations.read_text(encoding="utf-8"))
+
+    def test_parallel_lanes_retries_sequentially_on_single_slot_exit_75(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self.make_synthetic_repo(td)
+            slot_lock = Path(td) / "slot.lock"
+            runs_log = Path(td) / "slot-runs.log"
+            bin_dir = self.make_stub_bin(
+                td,
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "metadata" ]; then
+  printf '{{"packages":[{{"name":"demo"}}]}}\\n'
+  exit 0
+fi
+if [ "${{1:-}}" = "fmt" ]; then
+  exit 0
+fi
+exec 8>"{slot_lock}"
+if ! flock -n 8; then
+  echo "Local build capacity reserved. Use Boat for this build." >&2
+  exit 75
+fi
+sleep 0.2
+printf '%s\\n' "$1" >> "{runs_log}"
+""",
+            )
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            proc = subprocess.run(
+                ["bash", ".config/rust-checks.sh", "all"],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            ran = runs_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(ran.count("clippy"), 2, ran)
+            self.assertEqual(ran.count("check"), 1, ran)
+            self.assertEqual(ran.count("doc"), 1, ran)
+
+    def test_prepush_fails_closed_with_boat_hint_on_exit_75(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, remote = self.make_synthetic_repo(td)
+            bin_dir = self.make_stub_bin(
+                td,
+                """#!/usr/bin/env bash
+if [ "${1:-}" = "metadata" ]; then
+  printf '{"packages":[{"name":"demo"}]}\\n'
+  exit 0
+fi
+if [ "${1:-}" = "fmt" ]; then
+  exit 0
+fi
+echo "Local build capacity reserved. Use Boat for this build." >&2
+exit 75
+""",
+            )
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            git(repo, "config", "core.hooksPath", ".githooks", env=env)
+            git(repo, "checkout", "-q", "-b", "feat/exit-75", "main", env=env)
+            (repo / "src/lib.rs").write_text("pub fn reserved() {}\n", encoding="utf-8")
+            git(repo, "add", "src/lib.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "rust edit", env=env)
+
+            res = git(repo, "push", "origin", "feat/exit-75", env=env, check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("TWO_BOT_PREPUSH_BOAT_ID", res.stderr)
+            self.assertEqual(git(remote, "branch", "--list", "feat/exit-75").stdout.strip(), "")
+
+    def test_prepush_boat_offload_syncs_pruned_tree_preserves_mtimes_and_refuses_on_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, remote = self.make_synthetic_repo(td)
+            fake_boat_home = Path(td) / "boat-home"
+            fake_boat_home.mkdir()
+            boat_log = Path(td) / "boat.log"
+            bin_dir = self.make_stub_bin(
+                td,
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "metadata" ]; then
+  printf '{{"packages":[{{"name":"demo"}}]}}\\n'
+  exit 0
+fi
+printf 'cargo:%s|wrangler=%s\\n' "$1" "$(test -f wrangler/wrangler.toml && echo yes || echo no)" >> "{boat_log}"
+if grep -q 'FAIL_ON_BOAT' src/lib.rs 2>/dev/null; then
+  echo "error: failed on boat" >&2
+  exit 101
+fi
+""",
+            )
+            write_exec(
+                bin_dir / "boat",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+sub="$1"
+id="$2"
+shift 2
+[ "$id" = "bx_test" ]
+if [ "$sub" = "ssh" ]; then
+  cmd="${{1//\\/home\\/user/{fake_boat_home}}}"
+  exec bash -c "$cmd"
+elif [ "$sub" = "exec" ]; then
+  cwd=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --timeout) shift 2 ;;
+      --cwd) cwd="${{2/\\/home\\/user/{fake_boat_home}}}"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  cmd="${{1//\\/home\\/user/{fake_boat_home}}}"
+  cd "$cwd"
+  exec bash -c "$cmd"
+fi
+exit 2
+""",
+            )
+            env = clean_git_env({
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "TWO_BOT_PREPUSH_BOAT_ID": "bx_test",
+            })
+            git(repo, "config", "core.hooksPath", ".githooks", env=env)
+
+            git(repo, "checkout", "-q", "-b", "feat/boat", "main", env=env)
+            (repo / "src/lib.rs").write_text("// FAIL_ON_BOAT\n", encoding="utf-8")
+            git(repo, "add", "src/lib.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "broken on boat", env=env)
+            failed = git(repo, "push", "origin", "feat/boat", env=env, check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("failed on boat", failed.stderr)
+            self.assertEqual(git(remote, "branch", "--list", "feat/boat").stdout.strip(), "")
+            self.assertIn("wrangler=no", boat_log.read_text(encoding="utf-8"))
+
+            synced_stable = next(fake_boat_home.glob("two-bot-prepush/*/tree/src/stable.rs"))
+            mtime_before = synced_stable.stat().st_mtime_ns
+            time.sleep(0.05)
+
+            (repo / "src/lib.rs").write_text("pub fn fixed_on_boat() {}\n", encoding="utf-8")
+            git(repo, "add", "src/lib.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "fixed on boat", env=env)
+            git(repo, "push", "-q", "origin", "feat/boat", env=env)
+            self.assertEqual(synced_stable.stat().st_mtime_ns, mtime_before)
+            self.assertIn("feat/boat", git(remote, "branch", "--list", "feat/boat").stdout)
+
+    def test_sequential_exit_75_retry_propagates_first_command_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self.make_synthetic_repo(td)
+            slot_lock = Path(td) / "slot.lock"
+            retried_cmd = Path(td) / "retried.txt"
+            second_ran = Path(td) / "second.log"
+            bin_dir = self.make_stub_bin(
+                td,
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "metadata" ]; then
+  printf '{{"packages":[{{"name":"demo"}}]}}\\n'
+  exit 0
+fi
+if [ "${{1:-}}" = "fmt" ]; then
+  exit 0
+fi
+exec 8>"{slot_lock}"
+if ! flock -n 8; then
+  printf '%s\\n' "$1" > "{retried_cmd}"
+  exit 75
+fi
+sleep 0.15
+if [ -f "{retried_cmd}" ]; then
+  target="$(cat "{retried_cmd}")"
+  if [ "$1" = "$target" ] && {{ [ "$1" = "check" ] || [[ " $* " == *" --workspace "* ]]; }}; then
+    echo "error: retried first command failed" >&2
+    exit 101
+  fi
+  if [ "$target" = "clippy" ] && [ "$1" = "clippy" ] && [[ " $* " == *" -p two-bot-core "* ]]; then
+    echo "ran-second" >> "{second_ran}"
+  fi
+  if [ "$target" = "check" ] && [ "$1" = "doc" ]; then
+    echo "ran-second" >> "{second_ran}"
+  fi
+fi
+""",
+            )
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            proc = subprocess.run(
+                ["bash", ".config/rust-checks.sh", "all"],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 101, proc.stderr)
+            self.assertIn("retried first command failed", proc.stderr)
+            self.assertFalse(second_ran.exists())
+
+    def test_prepush_boat_offload_refuses_on_sync_failure_and_handles_type_transitions(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, remote = self.make_synthetic_repo(td)
+            fake_boat_home = Path(td) / "boat-home"
+            fake_boat_home.mkdir()
+            exec_log = Path(td) / "boat-exec.log"
+            bin_dir = self.make_stub_bin(
+                td,
+                """#!/usr/bin/env bash
+if [ "${1:-}" = "metadata" ]; then
+  printf '{"packages":[{"name":"demo"}]}\\n'
+  exit 0
+fi
+exit 0
+""",
+            )
+            write_exec(
+                bin_dir / "boat",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+sub="$1"
+id="$2"
+shift 2
+[ "$id" = "bx_test" ]
+if [ "$sub" = "ssh" ]; then
+  if [ "${{FAIL_BOAT_SSH:-0}}" = "1" ]; then
+    echo "ssh sync failed" >&2
+    exit 255
+  fi
+  cmd="${{1//\\/home\\/user/{fake_boat_home}}}"
+  exec bash -c "$cmd"
+elif [ "$sub" = "exec" ]; then
+  echo "exec-ran" >> "{exec_log}"
+  cwd=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --timeout) shift 2 ;;
+      --cwd) cwd="${{2/\\/home\\/user/{fake_boat_home}}}"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  cmd="${{1//\\/home\\/user/{fake_boat_home}}}"
+  cd "$cwd"
+  exec bash -c "$cmd"
+fi
+exit 2
+""",
+            )
+            env = clean_git_env({
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "TWO_BOT_PREPUSH_BOAT_ID": "bx_test",
+            })
+            git(repo, "config", "core.hooksPath", ".githooks", env=env)
+            git(repo, "checkout", "-q", "-b", "feat/boat-types", "main", env=env)
+
+            (repo / "src/a").mkdir()
+            (repo / "src/a/file.txt").write_text("in dir\n", encoding="utf-8")
+            (repo / "src/b").write_text("plain file\n", encoding="utf-8")
+            os.symlink("stable.rs", repo / "src/c")
+            (repo / "src/delete_me.rs").write_text("pub fn bye() {}\n", encoding="utf-8")
+            git(repo, "add", "--all", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "setup types", env=env)
+            git(repo, "push", "-q", "origin", "feat/boat-types", env=env)
+
+            remote_tree = next(fake_boat_home.glob("two-bot-prepush/*/tree"))
+            self.assertTrue((remote_tree / "src/a/file.txt").is_file())
+            self.assertTrue((remote_tree / "src/b").is_file())
+            self.assertTrue((remote_tree / "src/c").is_symlink())
+            self.assertTrue((remote_tree / "src/delete_me.rs").is_file())
+
+            shutil.rmtree(repo / "src/a")
+            os.symlink("stable.rs", repo / "src/a")
+            (repo / "src/b").unlink()
+            (repo / "src/b").mkdir()
+            (repo / "src/b/nested.txt").write_text("now dir\n", encoding="utf-8")
+            (repo / "src/c").unlink()
+            (repo / "src/c").write_text("now file\n", encoding="utf-8")
+            (repo / "src/delete_me.rs").unlink()
+            git(repo, "add", "--all", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "flip types", env=env)
+            git(repo, "push", "-q", "origin", "feat/boat-types", env=env)
+
+            self.assertTrue((remote_tree / "src/a").is_symlink())
+            self.assertEqual(os.readlink(remote_tree / "src/a"), "stable.rs")
+            self.assertTrue((remote_tree / "src/b/nested.txt").is_file())
+            self.assertFalse((remote_tree / "src/c").is_symlink())
+            self.assertEqual((remote_tree / "src/c").read_text(encoding="utf-8"), "now file\n")
+            self.assertEqual((remote_tree / "src/stable.rs").read_text(encoding="utf-8"), "pub fn stable() {}\n")
+            self.assertFalse((remote_tree / "src/delete_me.rs").exists())
+
+            exec_log.write_text("", encoding="utf-8")
+            (repo / "src/lib.rs").write_text("pub fn never_synced() {}\n", encoding="utf-8")
+            git(repo, "add", "src/lib.rs", env=env)
+            git(repo, "commit", "-q", "--no-verify", "-m", "ssh fails", env=env)
+            failed = git(repo, "push", "origin", "feat/boat-types", env={**env, "FAIL_BOAT_SSH": "1"}, check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("ssh sync failed", failed.stderr)
+            self.assertEqual(exec_log.read_text(encoding="utf-8"), "")
+            self.assertNotEqual(
+                git(remote, "rev-parse", "refs/heads/feat/boat-types").stdout.strip(),
+                git(repo, "rev-parse", "HEAD").stdout.strip(),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

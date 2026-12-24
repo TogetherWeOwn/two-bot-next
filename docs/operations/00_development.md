@@ -26,6 +26,17 @@ tests against a disposable Postgres service, the Worker and deploy-tooling check
 (`worker check`) and the container smoke (`container smoke`). Its aggregate gate is the
 `Check` job.
 
+Local hooks and CI share one Rust check definition in
+[`.config/rust-checks.sh`](../../.config/rust-checks.sh). `make setup` and
+`scripts/setup-worktree.sh` run `.githooks/install.sh` to wire `.githooks/pre-push` in every
+worktree while keeping any pre-existing `core.hooksPath` hooks active. Before a push leaves the
+machine, `.config/rust-checks.sh prepush` computes the trial merge with the target base branch,
+applies `.github/actions/ci-inputs/inputs.sh keep-only rust` in `target/prepush/tree`, and runs
+formatting, workspace clippy with all features, `two-bot-core` `db`-only clippy, standalone
+`two-bot` test checks, and `rustdoc` with `-D warnings`. When local build capacity is reserved
+(exit `75`), set `TWO_BOT_PREPUSH_BOAT_ID=<sandbox-id>` to run the same shared check on your
+Boat sandbox before the push.
+
 Rust builds
 on the shared development host go through the bounded Cargo pool:
 

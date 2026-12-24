@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${1:-}" = "--push" ]; then
+  shift
+fi
+
+if [ -n "${TWO_BOT_PREPUSH_STAMP:-}" ] && [ -s "$TWO_BOT_PREPUSH_STAMP" ]; then
+  exit 0
+fi
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+if [ -n "${TWO_BOT_PREPUSH_STAMP:-}" ]; then
+  printf 'ran\n' > "$TWO_BOT_PREPUSH_STAMP"
+fi
+
+if [ "$#" -eq 0 ] && [ -n "${TWO_BOT_PREPUSH_REMOTE:-}" ]; then
+  exec bash "$root/.config/rust-checks.sh" prepush "$TWO_BOT_PREPUSH_REMOTE"
+fi
+exec bash "$root/.config/rust-checks.sh" prepush "$@"
