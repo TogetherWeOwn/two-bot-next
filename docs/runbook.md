@@ -4327,6 +4327,13 @@ spool. Sticky lookup/claim DB failures skip reposting; sticky/feed command
 failures produce failure replies. Command tasks are detached **before** the
 checkpoint commits, so not every Discord effect belongs to that transaction.
 
+A scheduled message moves the channel's sticky below it without a member's message.
+The `scheduled_messages` ticker does this in the first tick that can post after the
+cooldown ends. A tick starts every 15 seconds, and a slow one delays the next.
+If Discord refuses the sticky, `automation_audit_log` gets `sticky.run` / `post_failed`
+with the reason `scheduled_repost_refused`. The ticker then waits for the next
+scheduled message. An uncertain sticky stays locked until an administrator resets it.
+
 Periodic `counter`, `rank`, `scheduled_events` and conditionally registered
 `presence_probe`, `community_scorecard`, `inactivity` jobs can fail `database`
 while the gateway component remains ready. Ordinary job failure is recorded and

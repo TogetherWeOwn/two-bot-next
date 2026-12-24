@@ -135,6 +135,7 @@ mod retention_runtime_tests;
 mod roster_watch;
 mod schedule_runtime;
 mod scheduled_jobs;
+mod scheduled_sticky;
 mod server;
 mod settings_jobs;
 #[cfg(test)]
