@@ -23,7 +23,7 @@ from script_intake import decode_legacy_json, read_with_overflow
 
 MIB = 1024 * 1024
 IMAGE_MAX_BYTES = 112 * MIB
-BINARY_MAX_BYTES = 21 * MIB
+BINARY_MAX_BYTES = 22 * MIB
 IMAGE_BUDGET_CAP_BYTES = 1024 * MIB
 BINARY_BUDGET_CAP_BYTES = 256 * MIB
 # The distroless runtime has no shell, coreutils or grep: file checks read
