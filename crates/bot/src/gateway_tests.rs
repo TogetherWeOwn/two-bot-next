@@ -45,6 +45,8 @@ mod rsvp;
 mod supervised_reconnect;
 mod transport;
 mod voice;
+mod voice_capture;
+mod voice_restore;
 
 const GUILD: &str = "2222";
 const RESUME_URL: &str = "wss://gateway.discord.gg";

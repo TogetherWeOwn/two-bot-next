@@ -702,6 +702,9 @@ pub struct Pipeline<
     expected_joins: Mutex<ExpectedJoins>,
     classifier: C,
     voice_chains: VoiceChains,
+    /// Rooms saved before this process started, by guild and member. They stand in for
+    /// the cache until the first full guild snapshot.
+    saved_voice_rooms: Mutex<HashMap<(Snowflake, Snowflake), Snowflake>>,
     /// Voice/member effects hold a read guard; lifecycle gaps take the write
     /// guard through invalidation and cache update. A gap cannot overtake an
     /// in-flight start/end, and retiring chains cannot fork a member's lock.
@@ -805,6 +808,7 @@ impl<
             expected_joins: Mutex::new(ExpectedJoins::new()),
             classifier,
             voice_chains: VoiceChains::default(),
+            saved_voice_rooms: Mutex::default(),
             voice_continuity: RwLock::new(()),
             vanity_guilds: Mutex::new(HashSet::new()),
             join_observer: OnceLock::new(),
@@ -812,6 +816,16 @@ impl<
             voice_transition_observer: OnceLock::new(),
             message_content_delivered: AtomicBool::new(true),
         }
+    }
+
+    /// Give the rooms members were in at the last checkpoint, before the shard runs.
+    pub fn restore_voice_rooms(
+        &self,
+        guild_id: Snowflake,
+        rooms: impl IntoIterator<Item = (Snowflake, Snowflake)>,
+    ) {
+        let rooms = rooms.into_iter().map(|(m, room)| ((guild_id, m), room));
+        *self.saved_voice_rooms.lock().expect("saved voice rooms") = rooms.collect();
     }
 
     /// Declare whether the shard feeding this pipeline subscribed
@@ -1057,12 +1071,24 @@ impl<
         match event {
             Event::Ready(_) | Event::Resumed => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
+                // A resumed session delivered everything since the checkpoint; a new one did not.
+                if matches!(event, Event::Ready(_)) {
+                    self.saved_voice_rooms
+                        .lock()
+                        .expect("saved voice rooms")
+                        .clear();
+                }
                 self.drop_sessions_on_reconnect();
                 self.reset_voice_occupancy(None, None);
                 self.cache.update(event);
             }
             Event::GuildCreate(gc) => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
+                // The snapshot says who is in a room of this guild now.
+                self.saved_voice_rooms
+                    .lock()
+                    .expect("saved voice rooms")
+                    .retain(|(guild, _), _| *guild != gc.id().get());
                 match gc.as_ref() {
                     twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
                         let gid = guild.id.get();
@@ -1272,6 +1298,12 @@ impl<
                     .voice_state(user_id_key(member_id), guild_id_key(guild_id))
                     .map(|v| v.channel_id().get())
                     .filter(|_| new_channel.is_none() || in_roster != Some(false));
+                let saved_channel = self
+                    .saved_voice_rooms
+                    .lock()
+                    .expect("saved voice rooms")
+                    .remove(&(guild_id, member_id));
+                let old_channel = old_channel.or(saved_channel);
                 if old_channel == new_channel {
                     self.cache.update(event);
                     return;

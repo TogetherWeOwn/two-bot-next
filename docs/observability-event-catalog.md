@@ -389,6 +389,7 @@ entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 | `retention` | `retention_jobs.rs` (`job`) | Retention pass every 15 min (`dry_run` or `execute` mode); a database failure aborts the pass and retries next cadence; formerly counted under `other` |
 | `event_social` | `event_social.rs` (`publisher_job`) | Event-social discovery and webhook delivery every 60 s; formerly counted under `other` |
 | `retention_alerts` | `retention_alerts.rs` (`delivery_job`) | Delivery of queued retention alerts every 60 s, registered only when the webhook is configured; fails while an alert is undelivered |
+| `member_count` | `member_count.rs` (`count_job`) | Private read-only Member count every 10 min, registered only with `TWO_MEMBER_COUNT=1` in the home guild; see [member-count.md](member-count.md) |
 | `giveaway_countdown` | `giveaway_runtime.rs` (`register`) | Giveaway countdown refresh every 15 s under the automations gate; formerly counted under `other` |
 | `giveaway_draw` | `giveaway_runtime.rs` (`register_draw`) | Giveaway due-scan draw every 15 s under the automations gate; formerly counted under `other` |
 
