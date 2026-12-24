@@ -2310,8 +2310,11 @@ impl CommandRuntime {
                 {
                     Ok(true) => {
                         if let Some(previous) = grant.previous_message_id {
-                            self.delete_quiet(&channel_id, &previous, RETIRE_REASON)
-                                .await;
+                            Self::log_failed_cleanup(
+                                self.executor
+                                    .delete_replaced_sticky(&channel_id, &previous, RETIRE_REASON)
+                                    .await,
+                            );
                         }
                         self.audit(
                             &guild_id,
@@ -3084,19 +3087,23 @@ impl CommandRuntime {
         }
     }
 
-    /// Best-effort message delete: cleanup failures are logged, never fatal
-    /// (legacy swallows them the same way).
-    async fn delete_quiet(&self, channel_id: &str, message_id: &str, reason: &str) {
-        if let Err(err) = self
-            .executor
-            .delete_message(channel_id, message_id, reason)
-            .await
-        {
+    /// Cleanup failures are logged, never fatal (legacy swallows them the same way).
+    fn log_failed_cleanup(deleted: Result<(), DiscordError>) {
+        if let Err(err) = deleted {
             warn!(
                 reason = discord_class(&err),
                 "sticky cleanup delete failed; continuing"
             );
         }
+    }
+
+    /// Best-effort message delete in one attempt.
+    async fn delete_quiet(&self, channel_id: &str, message_id: &str, reason: &str) {
+        Self::log_failed_cleanup(
+            self.executor
+                .delete_message(channel_id, message_id, reason)
+                .await,
+        );
     }
 
     /// Release this attempt's claim after a definitive outcome; failure

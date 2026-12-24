@@ -92,7 +92,10 @@ until the durable hold allows it.
   the call again for up to six seconds. An attempt that gets the lane after that gives it
   back unused. Interaction callbacks, interaction edits and answers to text commands such
   as `!faq` try again for up to 2.5 seconds. If the lane stays busy, a text command writes
-  a `failed` audit row with the reason `not_sent`.
+  a `failed` audit row with the reason `not_sent`. A sticky repost tries again for up to
+  2.5 seconds too, for its post and for the delete of the copy it replaces. If the lane
+  stays busy during the post, the sticky stays where it is, and the next message in the
+  channel can move it.
 
   Some calls never wait for a lookup:
 
