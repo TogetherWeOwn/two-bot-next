@@ -601,6 +601,127 @@ async fn a_repeat_of_a_queued_command_shares_the_cooldown_with_other_processes()
     db.close().await.expect("drop only the owned test database");
 }
 
+/// After a restart Discord repeats a member's messages: one that may already have been
+/// answered, one that still waits, and one that the cooldown refused.
+#[tokio::test]
+async fn a_repeat_of_a_started_command_leaves_the_waiting_one_its_turn() {
+    use TextCommandOutcome::{AlreadyAttempted, CoolingDown, Delivered};
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    // Seconds since the waiting command took the stored window: it ended, or it still
+    // refuses the member's other messages.
+    for (started, age, refusal) in [(8000, 60, AlreadyAttempted), (8010, 1, CoolingDown)] {
+        let (waiting, refused) = (started + 1, started + 2);
+        left_queued(pool, started, age + 6).await;
+        assert!(store::start_text_attempt(pool, started).await.unwrap());
+        left_queued(pool, waiting, age).await;
+        let bot_pool = db.independent_pool().await.expect("restarted bot pool");
+        let bot = runtime(bot_pool.clone(), &mock, true);
+        let sent = mock.requests().len();
+
+        // The first repeat is still being looked up when the others arrive.
+        let mut slow = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE automation_audit_log IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *slow)
+            .await
+            .unwrap();
+        let (first, (second, third, ())) =
+            tokio::join!(say(&bot, message(started, "!faq")), async {
+                until_a_lookup_waits(&mut slow).await;
+                tokio::join!(
+                    say(&bot, message(waiting, "!faq")),
+                    say(&bot, message(refused, "!faq")),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        slow.commit().await.unwrap();
+                    },
+                )
+            });
+        assert_eq!(
+            [first, second, third],
+            [Ok(refusal), Ok(Delivered), Ok(CoolingDown)],
+            "the started, the waiting and the refused command, {age} s"
+        );
+        let answers = bodies(&mock);
+        assert_eq!(answers.len(), sent + 1);
+        assert_eq!(answers[sent]["nonce"], waiting);
+
+        // The answer takes the member's window in every process, and this one refuses
+        // without its database.
+        let other = runtime(pool.clone(), &mock, true);
+        assert_eq!(
+            say(&other, message(started + 3, "!faq")).await,
+            Ok(CoolingDown)
+        );
+        bot_pool.close().await;
+        for id in [started, refused, started + 4] {
+            assert_eq!(say(&bot, message(id, "!faq")).await, Ok(CoolingDown));
+        }
+        assert_eq!(mock.requests().len(), sent + 1);
+        age_stored_attempts(pool).await;
+    }
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// However many messages a member sends during a lookup that the cooldown refuses, that
+/// lookup answers for all of them.
+#[tokio::test]
+async fn a_refused_lookup_answers_for_the_messages_that_waited_for_it() {
+    use TextCommandOutcome::CoolingDown;
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    left_queued(pool, 8100, 1).await;
+    let bot = runtime(pool.clone(), &mock, true);
+
+    let mut slow = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE automation_audit_log IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *slow)
+        .await
+        .unwrap();
+    let (first, (second, third, ())) = tokio::join!(say(&bot, message(8101, "!faq")), async {
+        until_a_lookup_waits(&mut slow).await;
+        // A lookup of its own would find no command and ignore the message.
+        sqlx::query("UPDATE automation_commands SET enabled = FALSE")
+            .execute(&mut *slow)
+            .await
+            .unwrap();
+        tokio::join!(
+            say(&bot, message(8102, "!faq")),
+            say(&bot, message(8103, "!faq")),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                slow.commit().await.unwrap();
+            },
+        )
+    });
+    assert_eq!([first, second, third], [const { Ok(CoolingDown) }; 3]);
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// Returns once another connection waits for the attempts that `holder` has locked.
+async fn until_a_lookup_waits(holder: &mut sqlx::PgConnection) {
+    let waits = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks
+             WHERE relation = 'automation_audit_log'::regclass AND NOT granted)",
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), waits)
+        .await
+        .expect("a lookup waits");
+}
+
 /// The window moves only to a later repeat, and only until the send may start.
 #[tokio::test]
 async fn repeats_stop_moving_the_window_once_the_send_may_start() {
