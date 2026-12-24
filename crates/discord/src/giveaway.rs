@@ -642,7 +642,7 @@ impl GiveawayRuntime {
 
     /// One round of the countdown job. It edits countdowns, or it reads one page
     /// of a search for a lost entry message. So a search never goes before an edit
-    /// that is due, and other calls wait for one page at a time.
+    /// that is due.
     pub async fn refresh(&self, guild: &str) -> Result<(), GiveawayJobError> {
         let effects = EFFECTS.lock().await;
         let rows = store::list_active(&self.pool, guild).await?;
@@ -810,8 +810,7 @@ impl GiveawayRuntime {
         }
     }
 
-    /// Turn off the button of an ended giveaway. No member waits for that, and
-    /// each try keeps the send lane from calls that members do wait for. So the
+    /// Turn off the button of an ended giveaway. No member waits for that, so the
     /// tries become rare when they fail.
     async fn close_lost_card(
         &self,

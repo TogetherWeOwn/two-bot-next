@@ -54,14 +54,16 @@ installed by this change.
    button of an ended giveaway whose message id was never saved. No member waits for
    them, and Discord may never answer them. A click has 2.5 seconds for admission and
    its own answer, so a click cannot wait for such a call, however short its limit is.
-   `ActionExecutor::send_for_search` takes the lane like any other call, gives it back
-   and only then sends. So these calls are refused while another call has the lane or a
-   hold is in force, and they are paced and counted. If the lane cannot be given back,
-   nothing is sent. While they wait for an answer, for two seconds at most, any other
-   call can go out next to them. A 429 still installs its hold, also without a body and
-   while another call has the lane. If the database refuses that hold, the lane is not
-   held. A process that dies while it waits leaves no occupancy. One that dies in the
-   moment between taking the lane and giving it back leaves it to the lease as usual.
+   `ActionExecutor::send_for_search` takes the lane like any other call, gives it back and
+   only then sends. So these calls are refused while another call has the lane or a hold
+   is in force, and they are paced and counted. The search for a lost LFG message waits
+   for its turn after a lookup, and it also ends that turn before it sends. If the lane
+   cannot be given back, nothing is sent. While they wait for an answer, for two seconds
+   at most, any other call can go out next to them. A 429 still installs its hold, also
+   without a body and while another call has the lane. If the database refuses that hold,
+   the lane is not held. A process that dies while it waits leaves no occupancy. One that
+   dies in the moment between taking the lane and giving it back leaves it to the lease as
+   usual.
    The fence keeps an uncertain effect from being repeated, and the edit has none to
    repeat: nothing else edits that message, and the same edit twice leaves the same
    message. The job also reads the message again before another try, and does not edit

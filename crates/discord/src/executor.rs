@@ -361,14 +361,16 @@ enum CallbackAdmission {
     /// See [`ActionExecutor::starting_by`].
     StartBy(Instant),
     /// Give the lane back and then send. See [`ActionExecutor::send_for_search`].
-    GiveBackFirst,
+    GiveBackFirst {
+        in_turn: bool,
+    },
 }
 
 /// Whether nothing is lost if the outcome of a call stays unknown, because the same
 /// call can be sent again. Such a call gives its own admission back however it ends,
 /// also after its caller is gone.
 fn settles_as_read(request: &Request, admission: CallbackAdmission) -> bool {
-    request.method() == Method::Get || matches!(admission, CallbackAdmission::GiveBackFirst)
+    request.method() == Method::Get || matches!(admission, CallbackAdmission::GiveBackFirst { .. })
 }
 
 enum SendBudget {
@@ -932,6 +934,14 @@ impl HyperTransport {
             .map_err(|e| format!("build request: {e}"))?;
         let callback = !strict && is_interaction_callback(request);
         let read = settles_as_read(request, callback_admission);
+        // Kept only until the lane is given back, so no call waits for the answer.
+        let turn = match (callback_admission, deadline) {
+            (CallbackAdmission::GiveBackFirst { in_turn: true }, Some(at)) => {
+                let wait = at.saturating_duration_since(Instant::now());
+                self.turns.take(wait).await
+            }
+            _ => None,
+        };
         let mut permit = match (&self.admission, deadline) {
             (None, _) if strict => {
                 return Err(two_bot_core::send_admission::AdmissionError::Configuration.into())
@@ -980,11 +990,12 @@ impl HyperTransport {
             }
             return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
         }
-        if matches!(callback_admission, CallbackAdmission::GiveBackFirst) {
+        if matches!(callback_admission, CallbackAdmission::GiveBackFirst { .. }) {
             if let (Some(held), Some(admission)) = (permit.take(), &self.admission) {
                 permit = Some(held.give_back(Arc::clone(admission)).await?);
             }
         }
+        drop(turn);
         let mut unsent = UnsentStrict(if strict {
             permit
                 .take()
@@ -2104,10 +2115,16 @@ impl ActionExecutor {
     /// member waits for it, so it keeps no other call waiting. It takes its turn on the
     /// send lane, gives the lane back and only then goes out. So it does not go out
     /// while another call has the lane or a limit is in force. A 429 still holds every
-    /// call back. Use it only for a call that can be sent twice without harm.
-    async fn send_for_search(&self, request: &Request) -> Result<RawResponse, DiscordError> {
+    /// call back. Use it only for a call that can be sent twice without harm. With
+    /// `in_turn` it waits for a lookup that has the lane, for a caller that gives up
+    /// after one refusal.
+    async fn send_for_search(
+        &self,
+        request: &Request,
+        in_turn: bool,
+    ) -> Result<RawResponse, DiscordError> {
         let deadline = Instant::now() + Duration::from_millis(SEARCH_CALL_MS);
-        let admission = CallbackAdmission::GiveBackFirst;
+        let admission = CallbackAdmission::GiveBackFirst { in_turn };
         let (res, _) = self
             .send_with_deadline(request, Some(false), deadline, admission)
             .await?;
@@ -2117,9 +2134,10 @@ impl ActionExecutor {
     pub(crate) async fn read_for_search(
         &self,
         path: &str,
+        in_turn: bool,
     ) -> Result<serde_json::Value, DiscordError> {
         let request = Request::from_route(&raw_get_route(path).map_err(DiscordError::Rejected)?);
-        let res = self.send_for_search(&request).await?;
+        let res = self.send_for_search(&request, in_turn).await?;
         serde_json::from_slice(&res.body)
             .map_err(|_| DiscordError::Unavailable("invalid JSON response".into()))
     }
@@ -3561,7 +3579,7 @@ impl ActionExecutor {
         components: &[serde_json::Value],
     ) -> Result<(), DiscordError> {
         let req = Self::update_message_request(channel_id, message_id, content, components)?;
-        mutation_receipt_id(&self.send_for_search(&req).await?.body).map(drop)
+        mutation_receipt_id(&self.send_for_search(&req, false).await?.body).map(drop)
     }
 
     /// Shared PATCH builder for message edits: the same ceiling, snowflake,
