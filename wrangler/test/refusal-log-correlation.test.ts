@@ -27,7 +27,7 @@ const SIGNED = {
   "x-two-key-id": "synthetic-progress-key", "x-two-timestamp": "1700000000",
   "x-two-nonce": "synthetic-nonce-0123456789abcdef", "x-two-signature": SIGNATURE,
 };
-const DEADLINES = [5_000, 6_000, 10_000];
+const OPS_READ_DEADLINE_MS = 6_000;
 
 let clients = 0;
 
@@ -111,17 +111,29 @@ const ROUTES = [
   { path: "/ops/backfill/progress", logged: "/ops/backfill/progress", headers: SIGNED, body: "ops unavailable\n" },
 ];
 
-const stalled = () => new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => {}) });
+/** Expires the ops read deadline on demand. A native timeout signal is unref'd, so Node can exit before it fires. */
+function manualDeadline(t: TestContext): () => void {
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", (ms: number) =>
+    ms === OPS_READ_DEADLINE_MS ? deadline.signal : timeout.call(AbortSignal, ms));
+  return () => deadline.abort(new DOMException("synthetic deadline", "TimeoutError"));
+}
 
-const FAILURES: { name: string; upstream: () => Promise<Response>; status: number; detail: Record<string, unknown>; expires?: true }[] = [
+/** Expires the deadline at the first read; a zero high-water mark keeps the stream from pulling before that. */
+const stalled = (expire: () => void) => new ReadableStream<Uint8Array>({
+  pull() { expire(); return new Promise<void>(() => {}); },
+}, { highWaterMark: 0 });
+
+const FAILURES: { name: string; upstream: (expire: () => void) => Promise<Response>; status: number; detail: Record<string, unknown> }[] = [
   { name: "a fetch that throws", status: 504, detail: { reason: "fetch_failed" },
     upstream: async () => { throw new Error(UPSTREAM_SECRET); } },
-  { name: "a fetch that never answers", status: 504, detail: { reason: "timeout" }, expires: true,
-    upstream: () => new Promise<Response>(() => {}) },
+  { name: "a fetch that never answers", status: 504, detail: { reason: "timeout" },
+    upstream: (expire) => { expire(); return new Promise<Response>(() => {}); } },
   { name: "a refused upstream status", status: 504, detail: { reason: "upstream_status", upstream_status: 500 },
     upstream: async () => new Response(UPSTREAM_SECRET, { status: 500 }) },
-  { name: "a body that never ends", status: 504, detail: { reason: "timeout" }, expires: true,
-    upstream: async () => new Response(stalled()) },
+  { name: "a body that never ends", status: 504, detail: { reason: "timeout" },
+    upstream: async (expire) => new Response(stalled(expire)) },
   { name: "a body that breaks", status: 504, detail: { reason: "body_failed" },
     upstream: async () => new Response(new ReadableStream({ pull(c) { c.error(new Error(UPSTREAM_SECRET)); } })) },
   { name: "a body over the limit", status: 502, detail: { reason: "body_too_large" },
@@ -132,11 +144,8 @@ for (const route of ROUTES) {
   for (const failure of FAILURES) {
     test(`${route.path} logs ${failure.name} once with the response's request id`, async (t) => {
       const h = await harness(t);
-      if (failure.expires) {
-        const timeout = AbortSignal.timeout;
-        t.mock.method(AbortSignal, "timeout", (ms: number) => timeout.call(AbortSignal, DEADLINES.includes(ms) ? 20 : ms));
-      }
-      t.mock.method(h.bot, "containerFetch", failure.upstream);
+      const expire = manualDeadline(t);
+      t.mock.method(h.bot, "containerFetch", () => failure.upstream(expire));
       const response = await h.send(`${route.path}?view=${QUERY_SECRET}`, { headers: route.headers });
       assert.equal(response.status, failure.status);
       assert.equal(response.headers.get("x-request-id"), REQUEST_ID);
