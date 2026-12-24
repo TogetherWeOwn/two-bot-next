@@ -114,6 +114,8 @@ until the durable hold allows it.
   - `delivery_pending`: the command left the line. This is set once, before every outcome,
     also for an answer that is refused or waited too long. The result row has the outcome.
     Without a result row the outcome is unknown. The bot never tries such a command again.
+    A repeat of it takes no new cooldown: other commands of the same member that arrive
+    during its lookup wait for the result and are then checked in order.
 
   Some calls never wait for a lookup:
 

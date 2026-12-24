@@ -3,12 +3,13 @@
 //! No gateway listener here: the runtime injects this service into its dispatch.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 
 use sqlx::PgPool;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use twilight_model::{
     application::interaction::{
         application_command::{CommandData, CommandOptionValue},
@@ -91,6 +92,9 @@ impl InteractionHandler for Registration {
     }
 }
 
+/// The message whose stored attempt refused the last lookup of a member, and when.
+type LastRefusal = Option<(u64, tokio::time::Instant)>;
+
 type PublishedCommands = Option<Arc<[two_bot_core::CommandDefinition]>>;
 
 /// Fixed availability copy for a failed definition lookup: generic fixed
@@ -147,6 +151,8 @@ pub struct CustomCommandRuntime {
     application_id: u64,
     registry: Arc<Mutex<()>>,
     text_cooldowns: Arc<Mutex<ActorCooldowns>>,
+    /// Per member, held by the one text command that is being looked up.
+    text_lookups: Arc<Mutex<HashMap<u64, Arc<Mutex<LastRefusal>>>>>,
     /// Held by the one text answer that may ask for the send lane. However many
     /// members wait for an answer, other Discord calls compete with only one.
     answer_turn: Arc<Mutex<()>>,
@@ -178,6 +184,7 @@ impl CustomCommandRuntime {
             application_id,
             registry: Arc::new(Mutex::new(())),
             text_cooldowns: Arc::new(Mutex::new(ActorCooldowns::default())),
+            text_lookups: Arc::default(),
             answer_turn: Arc::new(Mutex::new(())),
             published_commands: Arc::new(RwLock::new(None)),
             text_commands: None,
@@ -542,6 +549,13 @@ impl CustomCommandRuntime {
             return Ok(TextCommandOutcome::Ignored);
         };
         let guild_id = message.guild_id.expect("fenced guild").get();
+        // The lookup of an earlier message may still give the window back, so wait for it.
+        let arrived = tokio::time::Instant::now();
+        let mut lookup = self.text_lookup_turn(message.author.id.get()).await;
+        // If a stored attempt refused it, only the message of that attempt is looked up too.
+        if lookup.is_some_and(|(holder, at)| arrived <= at && holder != message.id.get()) {
+            return Ok(TextCommandOutcome::CoolingDown);
+        }
         if !self.text_cooldowns.lock().await.admit(
             guild_id,
             message.author.id.get(),
@@ -565,13 +579,21 @@ impl CustomCommandRuntime {
         }
         let actor = message.author.id.to_string();
         if let Some(refusal) = self
-            .queue_text_attempt(&guild, &actor, &row.name, message.id.get(), &admitted_at)
+            .queue_text_attempt(
+                &guild,
+                &actor,
+                &row.name,
+                message.id.get(),
+                &admitted_at,
+                &mut lookup,
+            )
             .await
             .map_err(|_| CustomCommandError::Storage)?
         {
             self.release_text_cooldown(guild_id, message).await;
             return Ok(refusal);
         }
+        drop(lookup);
         let user_mention = format!("<@{}>", message.author.id);
         let channel_mention = format!("<#{}>", message.channel_id);
         // Remainder after the trigger token is the `{args}` input verbatim.
@@ -650,6 +672,16 @@ impl CustomCommandRuntime {
         Ok(TextCommandOutcome::Delivered)
     }
 
+    /// Wait until no other message of this member is being looked up, in order of arrival.
+    async fn text_lookup_turn(&self, actor: u64) -> OwnedMutexGuard<LastRefusal> {
+        let turn = {
+            let mut lookups = self.text_lookups.lock().await;
+            lookups.retain(|_, turn| Arc::strong_count(turn) > 1);
+            Arc::clone(lookups.entry(actor).or_default())
+        };
+        turn.lock_owned().await
+    }
+
     /// The stored attempt of a refused message holds the window that applies.
     async fn release_text_cooldown(&self, guild_id: u64, message: &Message) {
         self.text_cooldowns.lock().await.release(
@@ -667,18 +699,20 @@ impl CustomCommandRuntime {
         name: &str,
         message: u64,
         at: &str,
+        last_refusal: &mut LastRefusal,
     ) -> Result<Option<TextCommandOutcome>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        let refusal =
-            if store::text_attempt_is_cooling_down(&mut tx, guild, actor, message, at, COOLDOWN)
+        let refusal = if let Some(holder) =
+            store::text_attempt_holding_cooldown(&mut tx, guild, actor, message, at, COOLDOWN)
                 .await?
-            {
-                Some(TextCommandOutcome::CoolingDown)
-            } else if store::queue_text_attempt(&mut *tx, guild, actor, name, message, at).await? {
-                None
-            } else {
-                Some(TextCommandOutcome::AlreadyAttempted)
-            };
+        {
+            *last_refusal = Some((holder, tokio::time::Instant::now()));
+            Some(TextCommandOutcome::CoolingDown)
+        } else if store::queue_text_attempt(&mut *tx, guild, actor, name, message, at).await? {
+            None
+        } else {
+            Some(TextCommandOutcome::AlreadyAttempted)
+        };
         tx.commit().await?;
         Ok(refusal)
     }
