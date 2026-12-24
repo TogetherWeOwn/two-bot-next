@@ -360,8 +360,6 @@ impl ContainmentStore {
     }
 }
 
-/// Legacy interval `(occurred − window, min(occurred + window, now + 5s)]`
-/// over counted rows; the policy recomputes the sliding maximum from these.
 async fn blocking_incident(
     connection: &mut PgConnection,
     guild: &str,
@@ -384,6 +382,8 @@ async fn blocking_incident(
         .transpose()
 }
 
+/// Legacy interval `(occurred − window, min(occurred + window, now + 5s)]`
+/// over counted rows; the policy recomputes the sliding maximum from these.
 async fn heat_evidence(
     tx: &mut PgConnection,
     policy: &ContainmentPolicy,
