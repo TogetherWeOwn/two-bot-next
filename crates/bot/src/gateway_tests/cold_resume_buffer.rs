@@ -2,8 +2,9 @@
 //! Presses that arrive with RESUMED, while the bot still saves it and before it
 //! opens the new session a cold cache needs (#3644).
 //!
-//! Real `/rsvp` commands run against a fake Discord gateway and REST API. The
-//! fake keeps a session's dispatches for RESUME and starts a new one empty.
+//! Real `/rsvp` commands and onboarding menu choices run against a fake Discord
+//! gateway and REST API. The fake keeps a session's dispatches for RESUME and
+//! starts a new one empty.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -12,6 +13,7 @@ use std::sync::Mutex;
 use tokio::sync::watch;
 use twilight_model::channel::Channel;
 use two_bot::voice_rooms::{RoomWrites, VoiceEventSink, VoiceRuntime, WriteGuard};
+use two_bot_core::onboarding::{EVENT_CHANNEL_ROUTED, SESSION_SELECT_ID};
 use two_bot_core::voice_rooms::CreatorChannel;
 use two_bot_core::voice_text_channel::TextChannelPlan;
 use two_bot_core::{ClassifierConfig, InteractionRouter, RouterGates};
@@ -20,8 +22,9 @@ use two_bot_discord::interactions::InteractionRuntime;
 use two_bot_discord::voice_rooms::{RoomChannelAttributes, RoomHttpError};
 use two_bot_discord::ActionExecutor;
 
-use crate::discord_test_common::{MockRest, ScriptedResponse};
+use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use crate::membership::Membership;
+use crate::onboarding::OnboardingRuntime;
 use crate::voice_snapshot::{new_shared_cache, read_voice_total};
 
 const HOME: &str = "444444444444444444";
@@ -34,12 +37,34 @@ const BUFFERED: RangeInclusive<u64> = 201..=205;
 /// Pressed after recovery.
 const FRESH: RangeInclusive<u64> = 501..=501;
 
-/// How the resumed connection ends while the bot still saves RESUMED.
+/// Onboarding menu choices. This one is made while the bot is down, and Discord
+/// takes [`SLOW`] to answer the first question the bot asks about its member.
+const SLOW_CHOICE: u64 = 103;
+const SLOW: Duration = Duration::from_secs(3);
+/// Right behind the buffered presses.
+const CHOICE: u64 = 206;
+/// Made after recovery.
+const FRESH_CHOICE: u64 = 502;
+
+/// What came of an onboarding choice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Choice {
+    /// Acknowledged, recorded and answered, once each.
+    Routed,
+    /// Another process got it again. Discord refused the second
+    /// acknowledgement, so the member is asked to choose again.
+    AskedAgain,
+    /// A lost connection ended it before anything was recorded.
+    Cancelled,
+}
+
+/// How a connection ends.
 #[derive(Clone, Copy, PartialEq)]
 enum End {
-    /// The connection goes away. The session can be resumed.
+    /// The connection goes away without a close frame. Twilight resumes the
+    /// session and does not report it, so nothing is cancelled.
     Cut,
-    /// Discord asks for a new connection (opcode 7). So can this one.
+    /// Discord asks for a new connection (opcode 7). The session can be resumed.
     Reconnect,
     /// Close code 4009, or opcode 9 without resume: the session is gone.
     TimedOut,
@@ -55,6 +80,7 @@ struct World {
     /// `(opcode, session, sequence)` of every IDENTIFY and RESUME.
     opened: Vec<(u64, usize, u64)>,
     opened_at: Vec<tokio::time::Instant>,
+    offered_at: BTreeMap<u64, tokio::time::Instant>,
     /// Offer the buffered presses with the next RESUMED.
     press_with_resumed: bool,
     end: Option<End>,
@@ -73,10 +99,28 @@ impl World {
         for id in ids {
             let mut press = rsvp::interaction(id, "going");
             press["d"]["guild_id"] = json!(HOME);
-            press["d"]["member"]["user"]["id"] = json!((10_000 + id).to_string());
+            press["d"]["member"]["user"]["id"] = json!(member(id));
+            self.offered_at.insert(id, tokio::time::Instant::now());
             self.push(session, "INTERACTION_CREATE", press["d"].take());
         }
     }
+
+    fn choose(&mut self, session: usize, id: u64) {
+        let mut choice = rsvp::interaction(id, "going");
+        let packet = &mut choice["d"];
+        packet["guild_id"] = json!(HOME);
+        packet["token"] = json!(format!("mock-choice-{id}"));
+        packet["member"]["user"]["id"] = json!(member(id));
+        packet["type"] = json!(3);
+        packet["data"] =
+            json!({"custom_id":SESSION_SELECT_ID,"component_type":3,"values":["find-players"]});
+        self.offered_at.insert(id, tokio::time::Instant::now());
+        self.push(session, "INTERACTION_CREATE", packet.take());
+    }
+}
+
+fn member(id: u64) -> String {
+    (10_000 + id).to_string()
 }
 
 #[derive(Clone)]
@@ -194,6 +238,7 @@ impl Discord {
                 world.push(session, "RESUMED", json!({}));
                 if std::mem::take(&mut world.press_with_resumed) {
                     world.press(session, BUFFERED);
+                    world.choose(session, CHOICE);
                 }
                 Some((session, usize::try_from(sequence).unwrap()))
             }
@@ -211,8 +256,12 @@ impl Discord {
         look(&self.world.lock().unwrap())
     }
 
-    fn press(&self, ids: RangeInclusive<u64>) {
-        self.change(|world| world.press(world.sessions.len() - 1, ids));
+    fn press_fresh(&self) {
+        self.change(|world| {
+            let session = world.sessions.len() - 1;
+            world.press(session, FRESH);
+            world.choose(session, FRESH_CHOICE);
+        });
     }
 
     fn identifies(&self) -> usize {
@@ -228,8 +277,22 @@ async fn rest() -> MockRest {
         match request.method.as_str() {
             "GET" if path.contains("/members/") => {
                 let user = path.rsplit('/').next().unwrap();
-                ScriptedResponse::json(200, json!({"user":{"id":user},"roles":[]}))
+                let found = ScriptedResponse::json(200, json!({"user":{"id":user},"roles":[]}));
+                if user == member(SLOW_CHOICE) {
+                    return found.delayed(SLOW);
+                }
+                found
             }
+            "GET" if path.ends_with(&format!("/guilds/{HOME}")) => {
+                ScriptedResponse::json(200, json!({"id":HOME,"owner_id":"1"}))
+            }
+            "GET" if path.ends_with("/roles") => {
+                ScriptedResponse::json(200, json!([{"id":HOME,"permissions":"1024"}]))
+            }
+            "GET" if path.ends_with("/channels/10") => ScriptedResponse::json(
+                200,
+                json!({"id":"10","guild_id":HOME,"type":0,"permission_overwrites":[]}),
+            ),
             "GET" if path.contains("scheduled-events") => ScriptedResponse::json(
                 200,
                 json!({"id":"1546451670500642999","guild_id":HOME,"status":1}),
@@ -252,24 +315,38 @@ async fn rest() -> MockRest {
     .await
 }
 
-/// What the member of each press saw: `(acknowledgements, final replies)`.
-fn answers(rest: &MockRest) -> BTreeMap<u64, (usize, usize)> {
-    let mut answers = BTreeMap::<u64, (usize, usize)>::new();
-    for request in rest.requests() {
-        let Some((_, token)) = request.path.split_once("mock-rsvp-") else {
-            continue;
-        };
-        let id = token.split('/').next().unwrap().parse().unwrap();
+const SAVED: &str = "RSVP saved: going";
+const ROUTED: &str = "On it - head to <#10>.";
+const CHOOSE_AGAIN: &str = "Please open the menu and try again.";
+const REPLIES: [&str; 3] = [SAVED, ROUTED, CHOOSE_AGAIN];
+
+/// The requests that answer a press, with its ID.
+fn answering(rest: &MockRest) -> Vec<(u64, RestRequest)> {
+    let requests = rest.requests().into_iter();
+    requests
+        .filter_map(|request| {
+            let (_, token) = request.path.split_once("mock-")?;
+            let id = token.split(['-', '/']).nth(1).unwrap().parse().unwrap();
+            Some((id, request))
+        })
+        .collect()
+}
+
+/// What the member of each press saw: the number of acknowledgements, and every
+/// final reply.
+fn answers(rest: &MockRest) -> BTreeMap<u64, (usize, Vec<&'static str>)> {
+    let mut answers = BTreeMap::<u64, (usize, Vec<&'static str>)>::new();
+    for (id, request) in answering(rest) {
         let answer = answers.entry(id).or_default();
+        let body = String::from_utf8(request.body).unwrap();
         if request.path.ends_with("/callback") {
-            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let body: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(body["type"], 5, "a deferred reply");
             answer.0 += 1;
         } else {
             assert_eq!(request.method, "PATCH");
-            let body = String::from_utf8(request.body).unwrap();
-            assert!(body.contains("RSVP saved: going"), "{body}");
-            answer.1 += 1;
+            let reply = REPLIES.iter().find(|reply| body.contains(**reply));
+            answer.1.push(*reply.unwrap_or_else(|| panic!("{body}")));
         }
     }
     answers
@@ -417,6 +494,25 @@ impl Bot {
             0,
             ClassifierConfig::default(),
         ));
+        let settings = [
+            ("DISCORD_GUILD_ID", HOME),
+            ("TWO_ONBOARDING_MODE", "session"),
+            ("TWO_ONBOARDING_DRY_RUN", "0"),
+            ("DISCORD_LANDING_CHANNEL_IDS", "12"),
+            ("DISCORD_GOODBYE_CHANNEL_IDS", "13"),
+            ("DISCORD_SESSION_LOOKING_TO_PLAY_CHANNEL_ID", "10"),
+            ("DISCORD_SESSION_LOBBY_VOICE_CHANNEL_ID", "11"),
+        ];
+        let onboarding = OnboardingRuntime::new(
+            db.pool.clone(),
+            ActionExecutor::with_proxy(TOKEN.into(), Some(rest.origin())).unwrap(),
+            &settings
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .into(),
+            HOME_ID,
+            999,
+        )
+        .unwrap();
         let state = Arc::new(RwLock::new(GatewayState::Armed));
         let mut shard_state = crate::gateway::ShardState::from(Arc::clone(&state));
         shard_state.membership = Some(Arc::clone(&memory.membership));
@@ -427,7 +523,7 @@ impl Bot {
             shard_state,
             db.store.clone(),
             Some(interactions),
-            None,
+            Some(Arc::new(onboarding)),
             None,
             None,
             Some(Arc::clone(&memory.voice) as Arc<dyn VoiceEventSink>),
@@ -506,33 +602,85 @@ impl Down {
         until(&format!("final replies for {ids:?}"), || {
             let answers = answers(&self.rest);
             let mut ids = ids.clone();
-            ids.all(|id| answers.get(&id).is_some_and(|answer| answer.1 > 0))
+            ids.all(|id| answers.get(&id).is_some_and(|answer| !answer.1.is_empty()))
         })
         .await;
     }
 
-    /// Each press got one acknowledgement and one final reply, and changed its
-    /// member's RSVP once, in the order Discord sent them.
-    async fn each_press_once(&self) {
-        self.each_press_once_replaying(0..=0).await;
-    }
-
-    /// As above, but a later process got the presses in `again` once more.
-    /// Discord refuses their second acknowledgement.
-    async fn each_press_once_replaying(&self, again: RangeInclusive<u64>) {
+    /// Each press got one acknowledgement in time and one final reply, and changed
+    /// its member's RSVP once, in the order Discord sent them. A later process got
+    /// the presses in `again` once more, and Discord refused to acknowledge those
+    /// twice. The choices ended as given.
+    async fn each_press_once(&self, again: RangeInclusive<u64>, choices: &[(u64, Choice)]) {
         let ids: Vec<u64> = DOWN.chain(BUFFERED).chain(FRESH).collect();
-        let once: BTreeMap<_, _> = ids
+        let mut expected: BTreeMap<_, _> = ids
             .iter()
-            .map(|id| (*id, (1 + usize::from(again.contains(id)), 1)))
+            .map(|id| {
+                let acknowledged = 1 + usize::from(again.contains(id));
+                (*id, (acknowledged, vec![SAVED]))
+            })
             .collect();
-        assert_eq!(answers(&self.rest), once);
+        let mut routed = Vec::new();
+        for (id, choice) in choices {
+            let (acknowledged, reply) = match choice {
+                Choice::Routed => (1, Some(ROUTED)),
+                Choice::AskedAgain => (2, Some(CHOOSE_AGAIN)),
+                Choice::Cancelled => (1, None),
+            };
+            let reply = reply.into_iter().collect();
+            expected.insert(*id, (acknowledged, reply));
+            if *choice == Choice::Routed {
+                routed.push(member(*id));
+            }
+        }
+        assert_eq!(answers(&self.rest), expected);
         let actors: Vec<String> =
             sqlx::query_scalar("SELECT actor_id FROM announcements_audit_log ORDER BY created_at")
                 .fetch_all(&self.db.pool)
                 .await
                 .unwrap();
-        let members: Vec<_> = ids.iter().map(|id| (10_000 + id).to_string()).collect();
-        assert_eq!(actors, members);
+        assert_eq!(actors, ids.iter().copied().map(member).collect::<Vec<_>>());
+        let recorded: Vec<String> = sqlx::query_scalar(
+            "SELECT member_id FROM events WHERE event_type = $1 ORDER BY member_id",
+        )
+        .bind(EVENT_CHANNEL_ROUTED)
+        .fetch_all(&self.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded, routed, "each routed choice is recorded once");
+        self.acknowledged_in_time();
+    }
+
+    /// Discord drops a press that is not acknowledged within three seconds.
+    fn acknowledged_in_time(&self) {
+        self.discord.see(|world| {
+            let mut seen = std::collections::HashSet::new();
+            for (id, request) in answering(&self.rest) {
+                if request.path.ends_with("/callback") && seen.insert(id) {
+                    let offered = world.offered_at[&id].max(world.opened_at[1]);
+                    let waited = request.received_at.saturating_duration_since(offered);
+                    assert!(waited < Duration::from_secs(3), "{id} waited {waited:?}");
+                }
+            }
+        });
+    }
+
+    /// The bot has finished with this many choices.
+    async fn choices_finished(&self, count: i64) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM gateway_onboarding_jobs WHERE state IN ('completed', 'interrupted')",
+            )
+            .fetch_one(&self.db.pool)
+            .await
+            .unwrap()
+                < count
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the choices finish");
     }
 
     /// Every save waits for as long as this transaction is open.
@@ -563,13 +711,37 @@ impl Down {
         assert_eq!(saved.sequence, 2, "nothing is saved yet");
     }
 
-    async fn finish(self, bot: Bot, memory: &Memory, again: RangeInclusive<u64>, name: &str) {
+    /// The bot recovers and answers fresh presses, and [`CHOICE`] ended as given.
+    async fn finish(
+        self,
+        bot: Bot,
+        memory: &Memory,
+        again: RangeInclusive<u64>,
+        choice: Choice,
+        name: &str,
+    ) {
+        let choices = [(CHOICE, choice)];
+        self.finish_with(bot, memory, again, &choices, name).await;
+    }
+
+    async fn finish_with(
+        self,
+        bot: Bot,
+        memory: &Memory,
+        again: RangeInclusive<u64>,
+        choices: &[(u64, Choice)],
+        name: &str,
+    ) {
         memory.recovered().await;
         wait_connected(&bot.state).await;
-        self.discord.press(FRESH);
+        self.discord.press_fresh();
         self.answered(FRESH).await;
-        self.trace(name);
-        self.each_press_once_replaying(again).await;
+        self.answered(FRESH_CHOICE..=FRESH_CHOICE).await;
+        let mut choices = choices.to_vec();
+        choices.push((FRESH_CHOICE, Choice::Routed));
+        self.choices_finished(choices.len() as i64).await;
+        self.trace(name).await;
+        self.each_press_once(again, &choices).await;
         let session = self.discord.see(|world| world.sessions.len() - 1);
         self.saved(session).await;
         bot.stop().await;
@@ -585,7 +757,13 @@ impl Down {
     }
 
     /// Offered, written to the socket and answered are separate facts.
-    fn trace(&self, name: &str) {
+    async fn trace(&self, name: &str) {
+        let choices: Vec<(i64, String)> =
+            sqlx::query_as("SELECT seq, state FROM gateway_onboarding_jobs ORDER BY id")
+                .fetch_all(&self.db.pool)
+                .await
+                .unwrap();
+        eprintln!("TRACE {name} saved choices={choices:?}");
         self.discord.see(|world| {
             let ids = |packets: &[Value]| -> Vec<String> {
                 let presses = packets.iter().filter(|p| p["t"] == "INTERACTION_CREATE");
@@ -609,14 +787,15 @@ impl Down {
             let since = |at: tokio::time::Instant| {
                 at.saturating_duration_since(world.opened_at[1]).as_millis()
             };
-            let requests = self.rest.requests();
-            let acknowledged: Vec<_> = requests
+            let requests = answering(&self.rest);
+            let (acknowledged, replied): (Vec<_>, Vec<_>) = requests
                 .iter()
-                .filter(|request| request.path.ends_with("/callback"))
-                .map(|request| since(request.received_at))
-                .collect();
+                .map(|(id, request)| (request, (*id, since(request.received_at))))
+                .partition(|(request, _)| request.path.ends_with("/callback"));
+            let [acknowledged, replied] = [acknowledged, replied]
+                .map(|requests| requests.into_iter().map(|(_, at)| at).collect::<Vec<_>>());
             eprintln!(
-                "TRACE {name} ms after RESUME: opened={:?} acknowledged={acknowledged:?}",
+                "TRACE {name} ms after RESUME: opened={:?} acknowledged={acknowledged:?} replied={replied:?}",
                 world
                     .opened_at
                     .iter()
@@ -638,33 +817,82 @@ async fn presses_that_arrive_with_a_cold_resume_are_answered_once() {
     let memory = Memory::cold(&down.db);
     let bot = down.start(&memory).await;
     memory.recovered().await;
-    wait_connected(&bot.state).await;
-    down.discord.press(FRESH);
-    down.answered(FRESH).await;
-    down.trace("cold");
     assert_eq!(down.discord.identifies(), 2, "one new session");
-    down.each_press_once().await;
-    down.saved(1).await;
-    bot.stop().await;
-    down.close().await;
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "cold")
+        .await;
 }
 
 /// The control: nothing asks for a new session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presses_that_arrive_with_a_warm_resume_are_answered_once() {
     let down = Down::new().await;
-    let bot = down.start(&down.memory).await;
+    let memory = down.memory.clone();
+    let bot = down.start(&memory).await;
     down.answered(BUFFERED).await;
-    wait_connected(&bot.state).await;
-    down.discord.press(FRESH);
-    down.answered(FRESH).await;
-    down.trace("warm");
     assert_eq!(down.discord.identifies(), 1, "the session is kept");
-    down.memory.recovered().await;
-    down.each_press_once().await;
-    down.saved(0).await;
-    bot.stop().await;
-    down.close().await;
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "warm")
+        .await;
+}
+
+/// The bot is still working on a choice when it opens the new session, or, with
+/// a warm cache, while it keeps the old one. A lost connection ends that work.
+async fn a_choice_takes_long(warm: bool, lost: bool, name: &str) {
+    let down = Down::new().await;
+    down.discord.change(|world| world.choose(0, SLOW_CHOICE));
+    let memory = if warm {
+        down.memory.clone()
+    } else {
+        Memory::cold(&down.db)
+    };
+    let bot = down.start(&memory).await;
+    let asked = member(SLOW_CHOICE);
+    until("the bot starts on the slow choice", || {
+        let requests = down.rest.requests();
+        requests
+            .iter()
+            .any(|request| request.path.ends_with(&asked))
+    })
+    .await;
+    if !warm {
+        until("the new session", || {
+            down.discord
+                .see(|world| world.written.get(1).is_some_and(|written| *written > 0))
+        })
+        .await;
+    }
+    let answers = answers(&down.rest);
+    assert_eq!(answers[&SLOW_CHOICE], (1, vec![]), "still at work");
+    if lost {
+        down.discord
+            .change(|world| world.end = Some(End::Reconnect));
+    }
+    let end = if lost {
+        Choice::Cancelled
+    } else {
+        Choice::Routed
+    };
+    let choices = [(SLOW_CHOICE, end), (CHOICE, end)];
+    down.finish_with(bot, &memory, 0..=0, &choices, name).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_choice_outlives_the_switch_to_a_new_session() {
+    a_choice_takes_long(false, false, "slow choice, cold").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_choice_completes_on_a_warm_resume() {
+    a_choice_takes_long(true, false, "slow choice, warm").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_lost_after_the_switch_cancels_waiting_choices() {
+    a_choice_takes_long(false, true, "slow choice, cold, lost").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_lost_after_a_warm_resume_cancels_waiting_choices() {
+    a_choice_takes_long(true, true, "slow choice, warm, lost").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -678,7 +906,8 @@ async fn a_slow_save_delays_neither_the_answers_nor_changes_the_order() {
     assert_eq!(down.discord.identifies(), 1, "the save is still pending");
     hold.rollback().await.unwrap();
     until("the new session", || down.discord.identifies() == 2).await;
-    down.finish(bot, &memory, 0..=0, "slow save").await;
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "slow save")
+        .await;
 }
 
 /// RESUMED cannot be saved, so the bot stops. The next process gets the same
@@ -718,7 +947,8 @@ async fn a_failed_save_keeps_the_cursor_and_repeats_no_effect() {
         .unwrap();
     let memory = Memory::cold(&down.db);
     let bot = down.start(&memory).await;
-    down.finish(bot, &memory, BUFFERED, "failed save").await;
+    down.finish(bot, &memory, BUFFERED, Choice::AskedAgain, "failed save")
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -734,7 +964,8 @@ async fn a_stop_during_the_save_saves_the_presses_it_answered() {
     down.saved(0).await;
     let memory = Memory::cold(&down.db);
     let bot = down.start(&memory).await;
-    down.finish(bot, &memory, 0..=0, "stop").await;
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "stop")
+        .await;
 }
 
 /// The process dies with its answers sent and nothing saved.
@@ -762,7 +993,8 @@ async fn a_crash_during_the_save_repeats_no_effect() {
     assert_eq!(down.db.store.load().await.unwrap().unwrap().sequence, 2);
     let memory = Memory::cold(&down.db);
     let bot = down.start(&memory).await;
-    down.finish(bot, &memory, 101..=205, "crash").await;
+    down.finish(bot, &memory, 101..=205, Choice::AskedAgain, "crash")
+        .await;
 }
 
 /// More dispatches than the bot can keep up with do not hold up the new session.
@@ -781,9 +1013,8 @@ async fn steady_input_does_not_postpone_the_new_session() {
         while down.discord.identifies() == 1 {
             down.discord.change(|world| {
                 for _ in 0..20 {
-                    let mut packet = leave(0);
-                    packet["d"]["guild_id"] = json!(HOME);
-                    world.push(0, "GUILD_MEMBER_REMOVE", packet["d"].take());
+                    let deleted = json!({"id":"7","channel_id":"10","guild_id":HOME});
+                    world.push(0, "MESSAGE_DELETE", deleted);
                 }
             });
             sent += 20;
@@ -797,10 +1028,11 @@ async fn steady_input_does_not_postpone_the_new_session() {
         "TRACE steady input: new session after {:?}, offered {sent}, saved so far {read}",
         started.elapsed()
     );
-    down.finish(bot, &memory, 0..=0, "steady input").await;
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "steady input")
+        .await;
 }
 
-async fn connection_ends_during_the_save(end: End, name: &str) {
+async fn connection_ends_during_the_save(end: End, choice: Choice, name: &str) {
     let down = Down::alone().await;
     let memory = Memory::cold(&down.db);
     let hold = down.hold_saves().await;
@@ -816,25 +1048,25 @@ async fn connection_ends_during_the_save(end: End, name: &str) {
     memory.recovered().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(down.discord.identifies(), 2, "one new session, not two");
-    down.finish(bot, &memory, 0..=0, name).await;
+    down.finish(bot, &memory, 0..=0, choice, name).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_connection_during_the_save_opens_one_new_session() {
-    connection_ends_during_the_save(End::Cut, "cut").await;
+    connection_ends_during_the_save(End::Cut, Choice::Routed, "cut").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reconnect_request_during_the_save_opens_one_new_session() {
-    connection_ends_during_the_save(End::Reconnect, "reconnect").await;
+    connection_ends_during_the_save(End::Reconnect, Choice::Cancelled, "reconnect").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_session_during_the_save_opens_one_new_session() {
-    connection_ends_during_the_save(End::TimedOut, "timed out").await;
+    connection_ends_during_the_save(End::TimedOut, Choice::Cancelled, "timed out").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_session_during_the_save_opens_one_new_session() {
-    connection_ends_during_the_save(End::Invalid, "invalid").await;
+    connection_ends_during_the_save(End::Invalid, Choice::Cancelled, "invalid").await;
 }
