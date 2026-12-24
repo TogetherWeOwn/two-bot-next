@@ -44,6 +44,11 @@ globalThis.setTimeout = (run, ms, ...args) => {
   lateTimer = false;
   return later(run, ms + ${LATE_MS}, ...args);
 };
+// A request marked fixture-slow-ownership has its deadline pass during its own ownership check: the clock is
+// past it before the timer fires.
+let slowOwnership = false, ahead = 0;
+const now = Date.now.bind(Date);
+Date.now = () => now() + ahead;
 export class TwoBotContainer extends Bot {
   constructor(ctx, env) {
     built++;
@@ -61,6 +66,13 @@ export class TwoBotContainer extends Bot {
     };
     Object.defineProperty(ctx, "container", { value: container });
     super(ctx, env);
+    const require = this.ownership.require.bind(this.ownership);
+    this.ownership.require = async (id, ...caller) => {
+      const owner = await require(id, ...caller);
+      // Admission checks only the object's own deployment. The route then checks the caller's.
+      if (caller.length && slowOwnership) [slowOwnership, ahead] = [false, ${DEADLINE_MS}];
+      return owner;
+    };
   }
 }
 export default {
@@ -68,6 +80,7 @@ export default {
   fetch(request, env, ctx) {
     if (new URL(request.url).pathname === "/fixture") return Response.json({ lines, built });
     if (request.headers.has("fixture-late-worker")) lateSignal = lateTimer = true;
+    [slowOwnership, ahead] = [request.headers.has("fixture-slow-ownership"), 0];
     return worker.fetch(request, env, ctx);
   },
 };`;
@@ -123,7 +136,7 @@ const ROUTES: Route[] = [{
   }),
   verified: (headers, body) => headers.get("twitch-eventsub-message-signature") === mac(SECRET,
     `${headers.get("twitch-eventsub-message-id")}${headers.get("twitch-eventsub-message-timestamp")}${body}`) &&
-    // The Worker signs the current webhook secret for the receiver on every delivery.
+    // The object also sends the current webhook secret and signs its digest with the reload key.
     headers.get("x-two-eventsub-secret") === SECRET && headers.get("x-two-eventsub-signature") === mac(RELOAD,
     `POST\n${EVENTSUB_PATH}\n${headers.get("x-two-eventsub-timestamp")}\n${headers.get("x-two-eventsub-nonce")}\n${headers.get("x-request-id")}\n${sha256(SECRET)}`),
   reply: {},
@@ -274,6 +287,21 @@ for (const route of ROUTES) {
     assert.equal(read.status, 200);
     assert.ok(read.ms < DEADLINE_MS / 4, `the object was held ${read.ms} ms past the caller's deadline`);
     h.stalls.clear();
+    assertAnswered(route, await h.send(route));
+    assert.equal((await h.state()).built, 1);
+  });
+
+  test(`workerd: ${route.name} whose deadline passes during its ownership check is never sent`, async (t) => {
+    const h = await harness(t);
+    await h.takeover(0);
+    assert.equal((await h.call("/health")).status, 200);
+    const sent = await h.send(route, route.body, { "fixture-slow-ownership": "1" });
+    assert.equal(sent.status, 504);
+    assert.equal(JSON.parse(sent.text).error.code, "upstream_timeout");
+    assert.ok(sent.ms < DEADLINE_MS, `the check answered, not the Worker's timer after ${sent.ms} ms`);
+    assert.equal(h.seen.filter((one) => one.path === route.path).length, 0, "no receiver call");
+    const { lines } = await h.state();
+    assert.ok(lines.some((line) => line.includes("deadline_expired") && line.includes(sent.id)));
     assertAnswered(route, await h.send(route));
     assert.equal((await h.state()).built, 1);
   });
