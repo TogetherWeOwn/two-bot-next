@@ -27,8 +27,10 @@ use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, Pool, Postgres, Row};
 use twilight_model::application::interaction::Interaction;
 use two_bot_core::{
-    commands::PERM_MANAGE_GUILD, giveaway_store, send_admission::PgSendAdmission, ClassifierConfig,
-    InteractionRouter, RouterGates,
+    commands::PERM_MANAGE_GUILD,
+    giveaway_store,
+    send_admission::{PgSendAdmission, SendAdmission as _},
+    ClassifierConfig, InteractionRouter, RouterGates,
 };
 use two_bot_discord::{
     giveaway::{GiveawayJobError, GiveawayRuntime},
@@ -1142,6 +1144,9 @@ async fn a_search_does_not_hold_the_lock_that_entries_need() {
 /// not for two.
 const SLOW: std::time::Duration = std::time::Duration::from_millis(1_500);
 
+/// Longer than any call of the bot waits for an answer.
+const NEVER: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn sent(mock: &MockRest, path: &str) {
     let seen = async {
         while !mock.requests().iter().any(|r| r.path.contains(path)) {
@@ -1818,17 +1823,16 @@ async fn a_closing_edit_that_gets_503_costs_no_click_and_no_countdown_edit() {
     fixture.close().await;
 }
 
-/// A 503 does not say that the edit had no effect. The bot looks at the message
-/// before it edits it again.
-#[tokio::test]
-async fn a_closing_edit_that_took_effect_despite_a_503_is_not_repeated() {
+/// The closing edit worked, but the bot gets an answer that does not say so. It
+/// looks at the message before it edits it again.
+async fn a_closing_edit_that_took_effect_is_not_repeated(id: u64, response: ScriptedResponse) {
     let Some(fixture) = pool().await else {
         return;
     };
     let answers = Answers::default();
     let mock = start_answers(&answers, None).await;
-    let [_, lost] = open_and_lost(&fixture, &mock, &answers, 1211).await;
-    answer(&answers, "700", ScriptedResponse::status(503));
+    let [_, lost] = open_and_lost(&fixture, &mock, &answers, id).await;
+    answer(&answers, "700", response);
     let job = production(fixture.pool(), &mock);
     while edits_of(&mock, "700") == 0 {
         let _ = job.refresh(GUILD).await;
@@ -1848,26 +1852,36 @@ async fn a_closing_edit_that_took_effect_despite_a_503_is_not_repeated() {
     fixture.close().await;
 }
 
+#[tokio::test]
+async fn a_closing_edit_that_took_effect_despite_a_503_is_not_repeated() {
+    a_closing_edit_that_took_effect_is_not_repeated(1211, ScriptedResponse::status(503)).await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_that_took_effect_without_an_answer_is_not_repeated() {
+    let accepted = ScriptedResponse::json(200, json!({"id": "700"}));
+    a_closing_edit_that_took_effect_is_not_repeated(1216, accepted.truncated_body()).await;
+}
+
 /// Discord never accepts the closing edit of one message. The bot tries it less
 /// and less often, and another lost message is still turned off.
-#[tokio::test]
-async fn a_closing_edit_that_always_gets_503_is_tried_less_often() {
+async fn a_closing_edit_that_always_fails_is_tried_less_often(id: u64, response: ScriptedResponse) {
     let Some(fixture) = pool().await else {
         return;
     };
     let (pool, answers) = (fixture.pool(), Answers::default());
     let mock = start_answers(&answers, None).await;
-    open_and_lost(&fixture, &mock, &answers, 1221).await;
-    answer(&answers, "700", ScriptedResponse::status(503));
+    open_and_lost(&fixture, &mock, &answers, id).await;
+    answer(&answers, "700", response);
     let job = production(pool, &mock);
     for _ in 0..45 {
         let _ = job.refresh(GUILD).await;
     }
     let edits = edits_of(&mock, "700");
     assert!((5..=10).contains(&edits), "{edits} edits in 45 rounds");
-    let other = create_giveaway(pool, &mock, 1224, "Other", 90, 1).await;
+    let other = create_giveaway(pool, &mock, id + 3, "Other", 90, 1).await;
     place(pool, &other, CHANNEL, "pending", 90 * MINUTE).await;
-    staff(pool, &mock, 1225, "cancel", &other).await;
+    staff(pool, &mock, id + 4, "cancel", &other).await;
     answer(&answers, CHANNEL, history_with(CHANNEL, "710", &other));
     for _ in 0..30 {
         let _ = job.refresh(GUILD).await;
@@ -1876,58 +1890,253 @@ async fn a_closing_edit_that_always_gets_503_is_tried_less_often() {
     fixture.close().await;
 }
 
-/// Discord does not answer the closing edit at all. It may still work on it, so
-/// the send lane stays taken for up to a minute, as after every such edit. That
-/// may cost clicks. So the bot sends no other closing edit for an hour, also not
-/// for another message.
 #[tokio::test]
-async fn a_closing_edit_without_an_answer_is_the_only_one_for_an_hour() {
+async fn a_closing_edit_that_always_gets_503_is_tried_less_often() {
+    let refused = ScriptedResponse::status(503);
+    a_closing_edit_that_always_fails_is_tried_less_often(1221, refused).await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_that_never_gets_an_answer_is_tried_less_often() {
+    let cut = ScriptedResponse::json(200, json!({"id": "700"})).truncated_body();
+    a_closing_edit_that_always_fails_is_tried_less_often(1226, cut).await;
+}
+
+/// Discord accepts no closing edit at all. Three lost messages then do not make the
+/// tries three times as frequent.
+#[tokio::test]
+async fn closing_edits_that_all_fail_share_one_pause() {
     let Some(fixture) = pool().await else {
         return;
     };
     let (pool, answers) = (fixture.pool(), Answers::default());
     let mock = start_answers(&answers, None).await;
-    open_and_lost(&fixture, &mock, &answers, 1231).await;
-    let other = create_giveaway(pool, &mock, 1234, "Other", 90, 1).await;
-    place(pool, &other, CHANNEL, "pending", 90 * MINUTE).await;
-    staff(pool, &mock, 1235, "cancel", &other).await;
-    let slow = ScriptedResponse::json(200, json!({"id": "99"})).truncated_body();
-    answer(&answers, CHANNEL, history_with(CHANNEL, "710", &other));
-    answer(&answers, "700", slow.clone());
-    answer(&answers, "710", slow);
+    let messages = ["750", "751", "752"];
+    for (id, message) in (1371..).step_by(2).zip(messages) {
+        let lost = create_giveaway(pool, &mock, id, message, 90, 1).await;
+        let channel = format!("1550102030405070{message}");
+        place(pool, &lost, &channel, "pending", 90 * MINUTE).await;
+        staff(pool, &mock, id + 1, "cancel", &lost).await;
+        answer(&answers, &channel, history_with(&channel, message, &lost));
+        answer(&answers, message, ScriptedResponse::status(503));
+    }
     let job = production(pool, &mock);
-    let closings = || edits_of(&mock, "700") + edits_of(&mock, "710");
-    while closings() == 0 {
+    for _ in 0..45 {
         let _ = job.refresh(GUILD).await;
     }
-    assert!(lane_is_taken(pool).await, "the outcome is unknown");
-    answers.lock().unwrap().remove("700");
-    answers.lock().unwrap().remove("710");
-    free_the_lane(pool).await;
-    for _ in 0..239 {
-        assert!(job.refresh(GUILD).await.is_ok());
+    let edits: usize = messages
+        .map(|message| edits_of(&mock, message))
+        .iter()
+        .sum();
+    assert!((12..=18).contains(&edits), "{edits} edits in 45 rounds");
+    fixture.close().await;
+}
+
+/// A new member clicks on `giveaway`, is entered and is told so.
+async fn a_click_counts(pool: &Pool<Postgres>, mock: &MockRest, member: u64, giveaway: &str) {
+    let told = || {
+        let requests = mock.requests().into_iter();
+        let replies = requests.filter(|request| request.path.contains("/webhooks/"));
+        replies
+            .filter(|reply| String::from_utf8_lossy(&reply.body).contains("You entered"))
+            .count()
+    };
+    let (entered, replies) = (entries(pool, giveaway).await, told());
+    let clicks = clicks(pool, production_executor(pool, mock));
+    let click = button(member, &member.to_string(), &format!("gw:{giveaway}"));
+    let handled = clicks.handle(&click).await;
+    assert!(matches!(handled, Ok(true)), "click {member}: {handled:?}");
+    assert_eq!(entries(pool, giveaway).await, entered + 1, "click {member}");
+    assert_eq!(told(), replies + 1, "reply to click {member}");
+}
+
+/// Discord answers the closing edit late, in part or not at all, or the job is cut
+/// off while it waits. Then nobody knows whether the edit worked. A member who
+/// clicks during it and one who clicks right after it still get in, and the next
+/// countdown edit still goes out. When Discord answers again, the button is turned
+/// off once.
+async fn a_closing_edit_costs_no_click(id: u64, response: ScriptedResponse, cut_off: bool) {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let [open, _] = open_and_lost(&fixture, &mock, &answers, id).await;
+    answer(&answers, "700", response);
+    let job = production(pool, &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, "/messages/700").await;
+    if cut_off {
+        round.abort();
     }
-    assert_eq!(closings(), 1, "one closing edit in an hour");
+    let member = 1_550_102_030_405_062_000 + id;
+    a_click_counts(pool, &mock, member, &open).await;
+    assert!(!matches!(round.await, Ok(Ok(()))), "no success");
+    a_click_counts(pool, &mock, member + 1, &open).await;
+
+    let due = create_giveaway(pool, &mock, id + 3, "Due", 90, 1).await;
+    place(pool, &due, CHANNEL, "710", 50 * MINUTE).await;
+    let job = production(pool, &mock);
+    assert!(job.refresh(GUILD).await.is_ok(), "the countdown edit");
+    assert_eq!(edits_of(&mock, "710"), 1, "the countdown edit");
+    assert_eq!(edits_of(&mock, "700"), 1, "one closing edit so far");
+
+    answers.lock().unwrap().remove("700");
     for _ in 0..5 {
         assert!(job.refresh(GUILD).await.is_ok());
     }
-    assert_eq!(closings(), 3, "both messages are turned off");
+    assert_eq!(edits_of(&mock, "700"), 2, "turned off, and then left alone");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_that_gets_503_after_3_seconds_costs_no_click() {
+    let late = ScriptedResponse::status(503).delayed(2 * SLOW);
+    a_closing_edit_costs_no_click(1251, late, false).await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_that_gets_503_after_4_5_seconds_costs_no_click() {
+    let late = ScriptedResponse::status(503).delayed(3 * SLOW);
+    a_closing_edit_costs_no_click(1261, late, false).await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_without_an_answer_costs_no_click() {
+    let silent = ScriptedResponse::status(503).delayed(NEVER);
+    a_closing_edit_costs_no_click(1271, silent, false).await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_whose_answer_stops_after_the_headers_costs_no_click() {
+    let accepted = ScriptedResponse::json(200, json!({"id": "700"}));
+    a_closing_edit_costs_no_click(1281, accepted.delayed_body(NEVER), false).await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_whose_answer_is_cut_short_costs_no_click() {
+    let accepted = ScriptedResponse::json(200, json!({"id": "700"}));
+    a_closing_edit_costs_no_click(1291, accepted.truncated_body(), false).await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_that_the_job_cuts_off_costs_no_click() {
+    let silent = ScriptedResponse::status(503).delayed(NEVER);
+    a_closing_edit_costs_no_click(1301, silent, true).await;
+}
+
+/// A lookup in the background has the send lane when the bot wants to send the
+/// closing edit, and then a member clicks. The closing edit does not go before the
+/// click. It comes in a later round.
+#[tokio::test]
+async fn a_closing_edit_does_not_queue_before_a_click() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let [open, _] = open_and_lost(&fixture, &mock, &answers, 1311).await;
+    answer(
+        &answers,
+        "700",
+        ScriptedResponse::status(503).delayed(NEVER),
+    );
+    answer(
+        &answers,
+        "@me",
+        ScriptedResponse::json(200, json!([])).delayed(SLOW),
+    );
+    let job = production(pool, &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, "/messages?").await;
+    // The closing edit comes half a second after that page.
+    let pause = std::time::Duration::from_millis(250);
+    tokio::time::sleep(pause).await;
+    let lookups = production_executor(pool, &mock);
+    let lookup = tokio::spawn(async move { lookups.servers().await });
+    sent(&mock, "/guilds").await;
+    tokio::time::sleep(2 * pause).await;
+    a_click_counts(pool, &mock, 1_550_102_030_405_063_311, &open).await;
+    assert!(lookup.await.unwrap().is_ok(), "the lookup");
+    let _ = round.await.unwrap();
+
+    answers.lock().unwrap().remove("700");
+    let before = edits_of(&mock, "700");
+    let job = production(pool, &mock);
+    for _ in 0..5 {
+        assert!(job.refresh(GUILD).await.is_ok());
+    }
+    assert_eq!(edits_of(&mock, "700"), before + 1, "turned off once");
+    fixture.close().await;
+}
+
+/// While the closing edit waits for its answer, its reservation of the send lane
+/// runs out and another worker takes the lane. The end of the edit does not take it
+/// away from that worker.
+#[tokio::test]
+async fn a_closing_edit_gives_back_no_reservation_of_another_worker() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    open_and_lost(&fixture, &mock, &answers, 1321).await;
+    answer(
+        &answers,
+        "700",
+        ScriptedResponse::status(503).delayed(NEVER),
+    );
+    let job = production(pool, &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, "/messages/700").await;
+    a_minute_later(pool).await;
+    let other = PgSendAdmission::new(pool.clone(), "mock-token").unwrap();
+    let reservation = other.admit().await.expect("the lane");
+    assert!(round.await.unwrap().is_err());
+    assert!(lane_is_taken(pool).await, "still the other worker's");
+    reservation.complete(None).await.expect("still its own");
+    assert!(!lane_is_taken(pool).await);
+    fixture.close().await;
+}
+
+/// Only the closing edit of a lost message gives the lane back without an answer.
+/// After a countdown edit without one, the lane stays taken as before.
+#[tokio::test]
+async fn a_countdown_edit_without_an_answer_still_keeps_the_lane() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let due = create_giveaway(pool, &mock, 1331, "Due", 90, 1).await;
+    place(pool, &due, CHANNEL, "730", 50 * MINUTE).await;
+    let accepted = ScriptedResponse::json(200, json!({"id": "730"}));
+    answer(&answers, "730", accepted.truncated_body());
+    assert!(production(pool, &mock).refresh(GUILD).await.is_err());
+    assert_eq!(edits_of(&mock, "730"), 1);
+    assert!(lane_is_taken(pool).await);
     fixture.close().await;
 }
 
 /// A 429 is a limit for the whole bot, also when only the closing edit gets it.
 /// So no other call goes out until the limit ends.
-#[tokio::test]
-async fn a_closing_edit_that_gets_429_holds_every_call_back() {
+async fn a_closing_edit_with_a_429_holds_every_call_back(id: u64, response: ScriptedResponse) {
     let Some(fixture) = pool().await else {
         return;
     };
     let answers = Answers::default();
     let mock = start_answers(&answers, None).await;
-    open_and_lost(&fixture, &mock, &answers, 1241).await;
-    answer(&answers, "700", ScriptedResponse::rate_limited(30.0, "30"));
+    let [_, lost] = open_and_lost(&fixture, &mock, &answers, id).await;
+    // The rate guard of the process remembers this message's limit for all tests.
+    let message = id.to_string();
+    let history = history_with(LOST_CHANNEL, &message, &lost);
+    answer(&answers, LOST_CHANNEL, history);
+    answer(&answers, &message, response);
     let job = production(fixture.pool(), &mock);
-    while edits_of(&mock, "700") == 0 {
+    while edits_of(&mock, &message) == 0 {
         let _ = job.refresh(GUILD).await;
     }
     let sent = mock.requests().len();
@@ -1935,7 +2144,34 @@ async fn a_closing_edit_that_gets_429_holds_every_call_back() {
     let path = format!("/channels/{CHANNEL}/messages?limit=1");
     assert!(other.get_json_strict(&path).await.is_err());
     assert_eq!(mock.requests().len(), sent, "refused before it is sent");
+    assert!(
+        !lane_is_taken(fixture.pool()).await,
+        "a limit, no lost call"
+    );
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_that_gets_429_holds_every_call_back() {
+    let limited = ScriptedResponse::rate_limited(30.0, "30");
+    a_closing_edit_with_a_429_holds_every_call_back(1241, limited).await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_that_gets_429_without_a_body_holds_every_call_back() {
+    let limited = || ScriptedResponse::rate_limited(30.0, "30");
+    let (cut, stopped) = (limited().truncated_body(), limited().delayed_body(NEVER));
+    tokio::join!(
+        a_closing_edit_with_a_429_holds_every_call_back(1341, cut),
+        a_closing_edit_with_a_429_holds_every_call_back(1351, stopped),
+    );
+}
+
+/// Without a time in its answer, nobody knows when the limit ends.
+#[tokio::test]
+async fn a_closing_edit_that_gets_429_without_a_time_holds_every_call_back() {
+    let limited = ScriptedResponse::json(429, json!({"retry_after": 30.0}));
+    a_closing_edit_with_a_429_holds_every_call_back(1361, limited.truncated_body()).await;
 }
 
 async fn lane_is_taken(pool: &Pool<Postgres>) -> bool {
@@ -1945,8 +2181,7 @@ async fn lane_is_taken(pool: &Pool<Postgres>) -> bool {
         .expect("read the lane")
 }
 
-/// A minute later.
-async fn free_the_lane(pool: &Pool<Postgres>) {
+async fn a_minute_later(pool: &Pool<Postgres>) {
     sqlx::query(
         "UPDATE discord_send_admission SET in_flight_since_ms = in_flight_since_ms - 61000",
     )
