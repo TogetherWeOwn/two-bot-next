@@ -1141,7 +1141,6 @@ mod tests {
                         validated_retry_after_header: None,
                         retry_after_header: None,
                         body: Vec::new(),
-                        completion: None,
                     });
                 }
                 let ordinary = tokio::spawn({

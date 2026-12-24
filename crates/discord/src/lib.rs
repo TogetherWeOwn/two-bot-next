@@ -45,6 +45,7 @@ pub mod internal_channel_moderation;
 pub mod internal_events;
 #[cfg(feature = "db")]
 pub mod internal_member_moderation;
+pub mod lane;
 #[cfg(feature = "db")]
 pub mod leveling_runtime;
 #[cfg(feature = "db")]
@@ -102,6 +103,7 @@ pub use interactions::{
     text_response, DispatchOptions, InteractionReplyTransport, RoutedInteraction,
 };
 pub use internal_events::{event_status_name, scheduled_event_body, EventActionError, EventCall};
+pub use lane::{LanePolicy, LaneVerdict, SettledExchange};
 pub use pipeline::{
     build_cache, AuditEntryObserver, AuditLogObservation, ChannelClassifier, InviteSource,
     JoinObservation, JoinObserver, MemPipeline, MessageEligibility, NoClassification, NoInvites,

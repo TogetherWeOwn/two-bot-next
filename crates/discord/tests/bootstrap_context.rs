@@ -341,15 +341,18 @@ fn two_clients(mock: &MockRest) -> (ActionExecutor, ActionExecutor, Arc<AtomicBo
 
 async fn create(tickets: &ActionExecutor) -> Result<String, DiscordError> {
     tickets
-        .create_ticket_channel(&TicketChannelRequest {
-            guild_id: "2222",
-            category_id: "200",
-            staff_role_id: "300",
-            bot_id: "400",
-            opener_id: "500",
-            username: "member",
-            reservation_id: "reservation",
-        })
+        .create_ticket_channel(
+            &TicketChannelRequest {
+                guild_id: "2222",
+                category_id: "200",
+                staff_role_id: "300",
+                bot_id: "400",
+                opener_id: "500",
+                username: "member",
+                reservation_id: "reservation",
+            },
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
 }
 
@@ -380,7 +383,13 @@ async fn a_lookup_does_not_cost_a_ticket_its_channel_or_its_first_message() {
                     CREATE => create(&tickets).await,
                     _ => {
                         let claimed = TicketMessage::Claimed { staff_id: "300" };
-                        tickets.post_ticket_message("600", claimed).await
+                        tickets
+                            .post_ticket_message(
+                                "600",
+                                claimed,
+                                two_bot_discord::LanePolicy::FailFast,
+                            )
+                            .await
                     }
                 }
             };
@@ -459,9 +468,9 @@ async fn the_calls_that_waited_for_a_lookup_all_go_before_the_next_one() {
     let calls = async {
         wait_for(&mock, LIST).await;
         tokio::join!(
-            tickets.fetch_ticket_channel("4444"),
-            tickets.fetch_ticket_channel("4444"),
-            tickets.fetch_ticket_channel("4444"),
+            tickets.fetch_ticket_channel("4444", two_bot_discord::LanePolicy::FailFast),
+            tickets.fetch_ticket_channel("4444", two_bot_discord::LanePolicy::FailFast),
+            tickets.fetch_ticket_channel("4444", two_bot_discord::LanePolicy::FailFast),
         )
     };
     let ((), (first, second, third)) = tokio::join!(lookups, calls);
@@ -503,10 +512,20 @@ const OTHER_CALLS: [OtherCall; 7] = [
     ("the answer to a button", |rest| {
         let kind = InteractionResponseType::DeferredChannelMessageWithSource;
         let later = InteractionResponse { kind, data: None };
-        Box::pin(async move { rest.answer_interaction(1, "token", &later).await.is_ok() })
+        Box::pin(async move {
+            rest.answer_interaction(1, "token", &later, two_bot_discord::LanePolicy::FailFast)
+                .await
+                .is_ok()
+        })
     }),
     ("a checked read", |rest| {
-        Box::pin(async { matches!(rest.get_json_strict("/channels/4444").await, Ok(Some(_))) })
+        Box::pin(async {
+            matches!(
+                rest.get_json_strict("/channels/4444", two_bot_discord::LanePolicy::FailFast)
+                    .await,
+                Ok(Some(_))
+            )
+        })
     }),
     ("a single read", |rest| {
         Box::pin(async { matches!(rest.get_json_once("/channels/4444").await, Ok(Some(_))) })

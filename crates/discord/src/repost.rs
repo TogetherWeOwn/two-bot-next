@@ -47,15 +47,20 @@ impl ActionExecutor {
         nonce: u64,
         claim_token: &str,
     ) -> Result<String, FailedPost> {
-        self.post_message(channel_id, content, Some(nonce))
-            .await
-            .map_err(|error| {
-                let unsent = error.proves_no_effect() || refused_by_lane(&error);
-                FailedPost {
-                    not_posted: unsent.then(|| NotPosted::under(claim_token)),
-                    error,
-                }
-            })
+        self.post_message(
+            channel_id,
+            content,
+            Some(nonce),
+            crate::LanePolicy::FailFast,
+        )
+        .await
+        .map_err(|error| {
+            let unsent = error.proves_no_effect() || refused_by_lane(&error);
+            FailedPost {
+                not_posted: unsent.then(|| NotPosted::under(claim_token)),
+                error,
+            }
+        })
     }
 
     /// Post a scheduled message under its claim. A lane storage failure counts as

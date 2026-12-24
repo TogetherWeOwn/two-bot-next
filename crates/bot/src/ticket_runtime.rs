@@ -20,17 +20,14 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 use twilight_model::{application::interaction::Interaction, guild::Permissions};
-use two_bot_core::{
-    funnel::now_millis_for_test, metrics, send_admission::IN_FLIGHT_LEASE_MS,
-    settings::LiveSettings, tickets::*,
-};
+use two_bot_core::{funnel::now_millis_for_test, metrics, settings::LiveSettings, tickets::*};
 use two_bot_cutover::{
     retention::V12Cutover,
     tickets::{OpenResult, StoreError, TicketStore},
 };
 use two_bot_discord::{
     executor::{ChannelPresence, TicketChannelRequest, TicketMessage},
-    ActionExecutor, DiscordError,
+    ActionExecutor, DiscordError, LanePolicy,
 };
 
 use crate::interaction_admission::{UserSlot, UserSlots, PER_USER_IN_FLIGHT};
@@ -42,12 +39,6 @@ const RECOVERY_TIMEOUT: Duration = Duration::from_secs(240);
 const PURGE_TIMEOUT: Duration = Duration::from_secs(60);
 const BUTTON_TIMEOUT: Duration = Duration::from_secs(120);
 const LANE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long an opening waits for another call to give the send lane back. A call has
-/// it for up to 5 seconds, and for up to one more to settle.
-const OPEN_LANE_WAIT: Duration = Duration::from_secs(6);
-/// An opening that is undone also waits for the lease of a call that never settled.
-const UNDO_LANE_WAIT: Duration = Duration::from_millis(IN_FLIGHT_LEASE_MS as u64 + 5_000);
-const LANE_POLL: Duration = Duration::from_millis(100);
 const RECOVERY_ITEM_TIMEOUT: Duration = Duration::from_secs(20);
 const RECOVERY_ROWS_BUDGET: Duration = Duration::from_secs(180);
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(6);
@@ -132,26 +123,6 @@ async fn bounded<T>(duration: Duration, work: impl Future<Output = Result<T>>) -
     tokio::time::timeout(duration, work)
         .await
         .unwrap_or(Err(Failure::Timeout))
-}
-
-/// Try again for up to `wait` while another call has the send lane. That refusal proves
-/// that nothing was sent. Every other failure ends this. `attempt` gets the end of the wait,
-/// and none begins after it.
-async fn once_send_lane_is_free<T, F>(wait: Duration, attempt: impl Fn(Instant) -> F) -> Result<T>
-where
-    F: Future<Output = Result<T>>,
-{
-    let end = Instant::now() + wait;
-    loop {
-        let result = attempt(end).await;
-        if !matches!(&result, Err(error) if error.send_lane_is_taken()) {
-            return result;
-        }
-        tokio::time::sleep_until(end.min(Instant::now() + LANE_POLL)).await;
-        if Instant::now() >= end {
-            return result;
-        }
-    }
 }
 
 /// The gateway owns this scope. Dropping a cancelled shard also cancels all
@@ -1075,12 +1046,10 @@ impl TicketRuntime {
     async fn open(&self, opener: &str, username: &str) -> Result<String> {
         let config = self.live_config();
         let bot_id = self.bot_id()?;
-        let category = once_send_lane_is_free(OPEN_LANE_WAIT, |end| {
-            let rest = self.executor.starting_by(end);
-            let category = &config.category_id;
-            async move { Ok(rest.fetch_ticket_channel(category).await?) }
-        })
-        .await?;
+        let category = self
+            .executor
+            .fetch_ticket_channel(&config.category_id, LanePolicy::TicketOpen)
+            .await?;
         match category {
             ChannelPresence::Present(doc) => self.validate_channel(&doc, &config.category_id, 4)?,
             ChannelPresence::Absent => return Err(Failure::InvalidEvidence),
@@ -1140,12 +1109,12 @@ impl TicketRuntime {
             username,
             reservation_id: &ticket.id,
         };
-        let created = once_send_lane_is_free(OPEN_LANE_WAIT, |end| {
-            let rest = self.executor.starting_by(end);
-            let request = &request;
-            async move { Ok(rest.create_ticket_channel(request).await?) }
-        });
-        let channel = match created.await {
+        let created = self
+            .executor
+            .create_ticket_channel(&request, LanePolicy::TicketOpen)
+            .await
+            .map_err(Failure::from);
+        let channel = match created {
             Ok(channel) => channel,
             Err(error) => {
                 let refused =
@@ -1174,16 +1143,15 @@ impl TicketRuntime {
             }
         };
         let ticket = self.store.start_notice(&ticket.id, &channel).await?;
-        let posted = once_send_lane_is_free(OPEN_LANE_WAIT, |end| {
-            let rest = self.executor.starting_by(end);
-            let (ticket, channel) = (&ticket, &channel);
-            async move { self.post_notice(&rest, ticket, channel).await }
-        });
-        if let Err(error) = posted.await {
+        if let Err(error) = self
+            .post_notice(&ticket, &channel, LanePolicy::TicketOpen)
+            .await
+        {
             self.store
                 .queue_open_rollback(&ticket.id, now_millis_for_test())
                 .await?;
-            once_send_lane_is_free(UNDO_LANE_WAIT, |_| self.cleanup(&ticket.id, &channel)).await?;
+            self.cleanup(&ticket.id, &channel, LanePolicy::TicketUndo)
+                .await?;
             return Err(error);
         }
         Ok(format!("Your ticket is ready: <#{channel}>."))
@@ -1195,7 +1163,11 @@ impl TicketRuntime {
     async fn post_claim_marker(&self, channel: &str, staff_id: &str) {
         if self
             .executor
-            .post_ticket_message(channel, TicketMessage::Claimed { staff_id })
+            .post_ticket_message(
+                channel,
+                TicketMessage::Claimed { staff_id },
+                LanePolicy::FailFast,
+            )
             .await
             .is_err()
         {
@@ -1219,19 +1191,16 @@ impl TicketRuntime {
 
     /// Post the controls with the ticket's own terms and keep Discord's receipt.
     /// The first receipt opens a ticket that is still being created.
-    async fn post_notice(
-        &self,
-        rest: &ActionExecutor,
-        ticket: &Ticket,
-        channel: &str,
-    ) -> Result<()> {
-        let receipt = rest
+    async fn post_notice(&self, ticket: &Ticket, channel: &str, policy: LanePolicy) -> Result<()> {
+        let receipt = self
+            .executor
             .post_ticket_message(
                 channel,
                 TicketMessage::Controls {
                     opener_id: &ticket.opener_id,
                     notice: ticket.terms(),
                 },
+                policy,
             )
             .await?;
         self.store.confirm_notice(&ticket.id, &receipt).await?;
@@ -1276,12 +1245,17 @@ impl TicketRuntime {
         self.store
             .save_transcript(&ticket.id, started_at, now_millis_for_test(), snapshot)
             .await?;
-        self.cleanup(&ticket.id, channel).await?;
+        self.cleanup(&ticket.id, channel, LanePolicy::FailFast)
+            .await?;
         Ok((truncated, notice))
     }
 
     async fn channel_document(&self, channel: &str) -> Result<Value> {
-        match self.executor.fetch_ticket_channel(channel).await? {
+        match self
+            .executor
+            .fetch_ticket_channel(channel, LanePolicy::FailFast)
+            .await?
+        {
             ChannelPresence::Present(doc) => {
                 self.validate_channel(&doc, channel, 0)?;
                 Ok(doc)
@@ -1339,7 +1313,11 @@ impl TicketRuntime {
         channel: &str,
         config: &TicketConfig,
     ) -> Result<()> {
-        let present = match self.executor.fetch_ticket_channel(channel).await? {
+        let present = match self
+            .executor
+            .fetch_ticket_channel(channel, LanePolicy::FailFast)
+            .await?
+        {
             ChannelPresence::Present(doc) => {
                 self.verify_creation_channel(&doc, ticket, channel, config)?;
                 let unanswered = ticket
@@ -1347,7 +1325,9 @@ impl TicketRuntime {
                     .as_ref()
                     .is_some_and(|notice| notice.delivery == NoticeDelivery::Unknown);
                 if unanswered && doc.get("last_message_id") != Some(&Value::Null) {
-                    return self.post_notice(&self.executor, ticket, channel).await;
+                    return self
+                        .post_notice(ticket, channel, LanePolicy::FailFast)
+                        .await;
                 }
                 true
             }
@@ -1362,7 +1342,9 @@ impl TicketRuntime {
             .queue_open_rollback(&ticket.id, now_millis_for_test())
             .await?;
         if present {
-            self.executor.delete_ticket_channel(channel).await?;
+            self.executor
+                .delete_ticket_channel(channel, LanePolicy::FailFast)
+                .await?;
         }
         self.store
             .finish_cleanup(&ticket.id, now_millis_for_test())
@@ -1454,20 +1436,20 @@ impl TicketRuntime {
         Ok(capture.finish())
     }
 
-    async fn cleanup(&self, id: &str, channel: &str) -> Result<()> {
+    async fn cleanup(&self, id: &str, channel: &str, policy: LanePolicy) -> Result<()> {
         let ticket = self.store.get(id).await?.ok_or(Failure::InvalidEvidence)?;
         if ticket.status != TicketStatus::CleanupPending
             || ticket.channel_id.as_deref() != Some(channel)
         {
             return Err(Failure::InvalidEvidence);
         }
-        match self.executor.fetch_ticket_channel(channel).await? {
+        match self.executor.fetch_ticket_channel(channel, policy).await? {
             ChannelPresence::Present(doc) => {
                 self.validate_channel(&doc, channel, 0)?;
                 if ticket.closing_started_at.is_none() {
                     self.verify_creation_channel(&doc, &ticket, channel, &self.live_config())?;
                 }
-                self.executor.delete_ticket_channel(channel).await?;
+                self.executor.delete_ticket_channel(channel, policy).await?;
             }
             ChannelPresence::Absent => {}
         }
@@ -1725,7 +1707,8 @@ impl TicketRuntime {
                 self.rollback_creating(ticket, &channel_id, &config).await?;
             }
             RecoveryAction::RetryCleanup { channel_id } => {
-                self.cleanup(&ticket.id, &channel_id).await?
+                self.cleanup(&ticket.id, &channel_id, LanePolicy::FailFast)
+                    .await?
             }
             RecoveryAction::RecoverSavedClose { started_at } => {
                 let ticket = self
@@ -1738,13 +1721,18 @@ impl TicketRuntime {
                         .channel_id
                         .as_deref()
                         .ok_or(Failure::InvalidEvidence)?,
+                    LanePolicy::FailFast,
                 )
                 .await?;
             }
             RecoveryAction::RestoreOpenerThenReopen {
                 channel_id,
                 started_at,
-            } => match self.executor.fetch_ticket_channel(&channel_id).await? {
+            } => match self
+                .executor
+                .fetch_ticket_channel(&channel_id, LanePolicy::FailFast)
+                .await?
+            {
                 ChannelPresence::Absent => {
                     self.store
                         .abandon_unsaved_close(&ticket.id, started_at, now_millis_for_test())
@@ -1765,7 +1753,11 @@ impl TicketRuntime {
 
     async fn ensure_controls(&self, ticket: &Ticket, channel: &str) -> Result<()> {
         let config = self.live_config();
-        let doc = match self.executor.fetch_ticket_channel(channel).await? {
+        let doc = match self
+            .executor
+            .fetch_ticket_channel(channel, LanePolicy::FailFast)
+            .await?
+        {
             ChannelPresence::Present(doc) => {
                 self.validate_channel(&doc, channel, 0)?;
                 doc
@@ -1804,7 +1796,8 @@ impl TicketRuntime {
         if isolated > 0 {
             return Err(Failure::InvalidEvidence);
         }
-        self.post_notice(&self.executor, ticket, channel).await
+        self.post_notice(ticket, channel, LanePolicy::FailFast)
+            .await
     }
 
     async fn ensure_panel(&self) -> Result<()> {
@@ -1827,7 +1820,11 @@ impl TicketRuntime {
                 return Err(Failure::InvalidEvidence);
             }
             self.executor
-                .post_ticket_message(&config.panel_channel_id, TicketMessage::Panel)
+                .post_ticket_message(
+                    &config.panel_channel_id,
+                    TicketMessage::Panel,
+                    LanePolicy::FailFast,
+                )
                 .await?;
         }
         Ok(())

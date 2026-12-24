@@ -31,7 +31,7 @@ pub use real_core::{
 };
 pub use two_bot_discord::{
     route_interaction, ChannelCall, ChannelCallOutcome, DiscordError, EveryoneOverwrite,
-    RoutedInteraction,
+    LanePolicy, RoutedInteraction,
 };
 
 pub mod router {
@@ -486,39 +486,43 @@ impl ActionExecutor {
             .clone()
     }
 
-    pub async fn answer_interaction_with_blocked_retry(
+    pub async fn answer_interaction(
         &self,
         _interaction_id: u64,
         _interaction_token: &str,
         _response: &twilight_model::http::interaction::InteractionResponse,
+        _policy: LanePolicy,
     ) -> Result<(), DiscordError> {
         Ok(())
     }
 
-    pub async fn edit_interaction_response_with_blocked_retry(
+    pub async fn edit_interaction_response(
         &self,
         _application_id: u64,
         _interaction_token: &str,
         _content: &str,
+        _policy: LanePolicy,
     ) -> Result<(), DiscordError> {
         Ok(())
     }
 
-    pub async fn edit_interaction_response_without_mention_neutralization_with_blocked_retry(
+    pub async fn edit_interaction_response_without_mention_neutralization(
         &self,
         _application_id: u64,
         _interaction_token: &str,
         _content: &str,
+        _policy: LanePolicy,
     ) -> Result<(), DiscordError> {
         panic!("read-command replies are outside this offline acceptance slice")
     }
 
-    pub async fn edit_interaction_response_with_components_and_blocked_retry(
+    pub async fn edit_interaction_response_with_components(
         &self,
         _application_id: u64,
         _interaction_token: &str,
         _content: &str,
         _components: &[twilight_model::channel::message::Component],
+        _policy: LanePolicy,
     ) -> Result<(), DiscordError> {
         panic!("preview renders are outside this offline acceptance slice")
     }

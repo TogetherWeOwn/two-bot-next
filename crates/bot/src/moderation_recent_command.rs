@@ -164,6 +164,7 @@ pub(crate) async fn handle_command(
             interaction.application_id.get(),
             &interaction.token,
             &reply,
+            two_bot_discord::LanePolicy::FailFast,
         )
         .await
     {

@@ -46,7 +46,12 @@ async fn original_response_edit_suppresses_mentions_bounds_content_and_validates
     let mock = MockRest::start(vec![receipt(), receipt()], ScriptedResponse::status(500)).await;
     let executor = executor_for(&mock);
     executor
-        .edit_interaction_response(1234, "synthetic-webhook-token", "@everyone <@3333> result")
+        .edit_interaction_response(
+            1234,
+            "synthetic-webhook-token",
+            "@everyone <@3333> result",
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .unwrap();
     let requests = mock.requests();
@@ -62,7 +67,12 @@ async fn original_response_edit_suppresses_mentions_bounds_content_and_validates
     assert_eq!(body["allowed_mentions"]["roles"], serde_json::json!([]));
     assert!(matches!(
         executor
-            .edit_interaction_response(0, "synthetic-webhook-token", "result")
+            .edit_interaction_response(
+                0,
+                "synthetic-webhook-token",
+                "result",
+                two_bot_discord::LanePolicy::FailFast,
+            )
             .await,
         Err(DiscordError::Rejected(_))
     ));
@@ -72,7 +82,12 @@ async fn original_response_edit_suppresses_mentions_bounds_content_and_validates
         "invalid id never reaches the wire"
     );
     executor
-        .edit_interaction_response(1234, "synthetic-webhook-token", &"x".repeat(2001))
+        .edit_interaction_response(
+            1234,
+            "synthetic-webhook-token",
+            &"x".repeat(2001),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .unwrap();
     let requests = mock.requests();
@@ -553,7 +568,9 @@ async fn message_ceiling_counts_utf16_units() {
     .await;
     let text = "😀".repeat(1001);
     assert_eq!(text.encode_utf16().count(), 2002);
-    let result = executor_for(&mock).post_message(CHANNEL, &text, None).await;
+    let result = executor_for(&mock)
+        .post_message(CHANNEL, &text, None, two_bot_discord::LanePolicy::FailFast)
+        .await;
     assert!(
         result.is_err(),
         "2002 UTF-16 units produced {result:?}; {} wire requests",

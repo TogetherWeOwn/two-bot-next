@@ -157,6 +157,7 @@ impl ActionExecutor {
     pub async fn create_ticket_channel(
         &self,
         input: &TicketChannelRequest<'_>,
+        policy: LanePolicy,
     ) -> Result<String, DiscordError> {
         let guild = snowflake(input.guild_id)?;
         let category = snowflake(input.category_id)?;
@@ -172,11 +173,11 @@ impl ActionExecutor {
                 .topic(&topic)
                 .permission_overwrites(&overwrites),
         )?;
-        let mut res = self.call_once_raw_paced(req, &[200, 201]).await?;
-        let doc = ticket_json(&res).map_err(|_| invalid_ticket_receipt("malformed_document"))?;
-        let id = input.verify_receipt(&doc)?;
-        res.complete().await;
-        Ok(id)
+        self.call_mutation_with_policy(&req, &[200, 201], Some(false), policy, |res| {
+            let doc = ticket_json(res).map_err(|_| invalid_ticket_receipt("malformed_document"))?;
+            input.verify_receipt(&doc)
+        })
+        .await
     }
 
     /// A successful guild-wide query is required before orphan absence is inferred.
@@ -185,7 +186,9 @@ impl ActionExecutor {
         guild_id: &str,
     ) -> Result<Vec<Value>, DiscordError> {
         let req = Self::request_of(self.inner.factory.guild_channels(snowflake(guild_id)?))?;
-        let res = self.call_once_raw_paced(req, &[200]).await?;
+        let res = self
+            .call_get_with_policy(&req, &[200], Some(false), LanePolicy::FailFast)
+            .await?;
         serde_json::from_slice(&res.body)
             .map_err(|_| DiscordError::Unavailable("invalid guild channel list".into()))
     }
@@ -193,9 +196,12 @@ impl ActionExecutor {
     pub async fn fetch_ticket_channel(
         &self,
         channel_id: &str,
+        policy: LanePolicy,
     ) -> Result<ChannelPresence<Value>, DiscordError> {
         let req = Self::request_of(self.inner.factory.channel(snowflake(channel_id)?))?;
-        let res = self.call_once_raw_paced(req, &[200, 404]).await?;
+        let res = self
+            .call_get_with_policy(&req, &[200, 404], Some(false), policy)
+            .await?;
         if res.status == 404 {
             return if unknown_channel(&res) {
                 Ok(ChannelPresence::Absent)
@@ -261,7 +267,9 @@ impl ActionExecutor {
         }
 
         let req = Self::request_of(self.inner.factory.guild_member(guild, bot))?;
-        let res = self.call_once_raw_paced(req, &[200]).await?;
+        let res = self
+            .call_get_with_policy(&req, &[200], Some(false), LanePolicy::FailFast)
+            .await?;
         let member_doc = ticket_json(&res)?;
         if ticket_evidence_id(&member_doc["user"]["id"])? != bot.get() {
             return Err(invalid_ticket_permissions());
@@ -273,7 +281,9 @@ impl ActionExecutor {
             .map(ticket_evidence_id)
             .collect::<Result<std::collections::HashSet<_>, _>>()?;
         let req = Self::request_of(self.inner.factory.roles(guild))?;
-        let res = self.call_once_raw_paced(req, &[200]).await?;
+        let res = self
+            .call_get_with_policy(&req, &[200], Some(false), LanePolicy::FailFast)
+            .await?;
         let roles_doc = ticket_json(&res)?;
         let roles = roles_doc
             .as_array()
@@ -318,14 +328,20 @@ impl ActionExecutor {
         Ok(permissions & required == required)
     }
 
-    pub async fn delete_ticket_channel(&self, channel_id: &str) -> Result<(), DiscordError> {
+    pub async fn delete_ticket_channel(
+        &self,
+        channel_id: &str,
+        policy: LanePolicy,
+    ) -> Result<(), DiscordError> {
         let req = Self::request_of(self.inner.factory.delete_channel(snowflake(channel_id)?))?;
-        let mut res = self.call_once_raw_paced(req, &[200, 204, 404]).await?;
-        if res.status == 404 && !unknown_channel(&res) {
-            return Err(throw_for_status(&res));
-        }
-        res.complete().await;
-        Ok(())
+        self.call_mutation_with_policy(&req, &[200, 204, 404], Some(false), policy, |res| {
+            if res.status == 404 && !unknown_channel(res) {
+                Err(throw_for_status(res))
+            } else {
+                Ok(())
+            }
+        })
+        .await
     }
 
     /// Preserve every existing opener overwrite bit except SendMessages.
@@ -358,15 +374,17 @@ impl ActionExecutor {
                 .factory
                 .update_channel_permission(snowflake(channel_id)?, &overwrite),
         )?;
-        let mut res = self.call_once_raw_paced(req, &[200, 204]).await?;
-        res.complete().await;
-        Ok(())
+        self.call_mutation_with_policy(&req, &[200, 204], Some(false), LanePolicy::FailFast, |_| {
+            Ok(())
+        })
+        .await
     }
 
     pub async fn post_ticket_message(
         &self,
         channel_id: &str,
         message: TicketMessage<'_>,
+        policy: LanePolicy,
     ) -> Result<String, DiscordError> {
         let (content, buttons, opener) = match message {
             TicketMessage::Panel => (
@@ -415,16 +433,17 @@ impl ActionExecutor {
         .body(bytes)
         .build()
         .map_err(|e| DiscordError::Rejected(format!("build: {e}")))?;
-        let mut res = self.call_once_raw_paced(req, &[200, 201]).await?;
-        let doc = ticket_json(&res)?;
-        let id = doc
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| DiscordError::Unavailable("ticket message omitted id".into()))?;
-        snowflake::<MessageMarker>(id)
-            .map_err(|_| DiscordError::Unavailable("invalid ticket message id".into()))?;
-        res.complete().await;
-        Ok(id.to_owned())
+        self.call_mutation_with_policy(&req, &[200, 201], Some(false), policy, |res| {
+            let doc = ticket_json(res)?;
+            let id = doc
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DiscordError::Unavailable("ticket message omitted id".into()))?;
+            snowflake::<MessageMarker>(id)
+                .map_err(|_| DiscordError::Unavailable("invalid ticket message id".into()))?;
+            Ok(id.to_owned())
+        })
+        .await
     }
 }
 

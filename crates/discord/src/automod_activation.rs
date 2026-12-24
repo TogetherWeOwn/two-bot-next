@@ -438,7 +438,11 @@ impl RestAutomodFacts {
     }
 
     async fn get(&self, path: &str, step: &'static str) -> Option<Value> {
-        match self.executor.get_json_strict(path).await {
+        match self
+            .executor
+            .get_json_strict(path, crate::LanePolicy::FailFast)
+            .await
+        {
             Ok(value) => value,
             Err(error) => {
                 let warn = {

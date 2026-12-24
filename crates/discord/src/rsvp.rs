@@ -99,10 +99,11 @@ pub async fn prepare_rsvp_interaction(
     let outcome = live_gate_announcements_slash(outcome, announcements_live);
     if let Some(response) = response_for_slash(&outcome) {
         executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &response,
+                crate::LanePolicy::InteractionCallback,
             )
             .await?;
         return Ok(PreparedRsvp {
@@ -120,7 +121,7 @@ pub async fn prepare_rsvp_interaction(
         return Ok(PreparedRsvp::ignored());
     }
     executor
-        .answer_interaction_with_blocked_retry(
+        .answer_interaction(
             interaction.id.get(),
             &interaction.token,
             &InteractionResponse {
@@ -130,6 +131,7 @@ pub async fn prepare_rsvp_interaction(
                     ..Default::default()
                 }),
             },
+            crate::LanePolicy::InteractionCallback,
         )
         .await?;
     Ok(PreparedRsvp {
@@ -175,11 +177,12 @@ pub async fn complete_rsvp_interaction(
         };
     let embed = rsvp_reply_embed(result);
     executor
-        .edit_interaction_response_embed_and_components_with_blocked_retry(
+        .edit_interaction_response_embed_and_components(
             interaction.application_id.get(),
             &interaction.token,
             &embed,
             event_link.as_ref().map(|row| row.as_slice()),
+            crate::LanePolicy::Receipt,
         )
         .await?;
     Ok(true)
@@ -216,7 +219,10 @@ enum Membership {
 
 async fn guild_membership(executor: &ActionExecutor, guild_id: &str, user_id: &str) -> Membership {
     match executor
-        .get_json_strict_with_blocked_retry(&format!("/guilds/{guild_id}/members/{user_id}"))
+        .get_json_strict(
+            &format!("/guilds/{guild_id}/members/{user_id}"),
+            crate::LanePolicy::ReceiptBounded,
+        )
         .await
     {
         Ok(Some(member))
@@ -536,7 +542,10 @@ async fn execute(
             }
             let member_id_str = member_id.to_string();
             let live_member = executor
-                .get_json_strict(&format!("/guilds/{guild_id}/members/{member_id_str}"))
+                .get_json_strict(
+                    &format!("/guilds/{guild_id}/members/{member_id_str}"),
+                    crate::LanePolicy::FailFast,
+                )
                 .await
                 .map_err(|_| "Unable to verify attendance member.")?
                 .ok_or("That member is not in this server.")?;

@@ -1042,13 +1042,23 @@ impl CommandRuntime {
                 BusyCallback::SharedDeferSlash(received) => {
                     runtime
                         .executor
-                        .answer_interaction_since_receipt(id, token, &response, received)
+                        .answer_interaction(
+                            id,
+                            token,
+                            &response,
+                            two_bot_discord::LanePolicy::InteractionCallbackSince(received),
+                        )
                         .await
                 }
                 BusyCallback::Standard => {
                     runtime
                         .executor
-                        .answer_interaction(id, token, &response)
+                        .answer_interaction(
+                            id,
+                            token,
+                            &response,
+                            two_bot_discord::LanePolicy::FailFast,
+                        )
                         .await
                 }
             };
@@ -2198,7 +2208,7 @@ impl CommandRuntime {
         }
         if self
             .executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &InteractionResponse {
@@ -2208,6 +2218,7 @@ impl CommandRuntime {
                         ..Default::default()
                     }),
                 },
+                two_bot_discord::LanePolicy::InteractionCallback,
             )
             .await
             .is_err()
@@ -2254,10 +2265,11 @@ impl CommandRuntime {
         };
         if self
             .executor
-            .edit_interaction_response_with_blocked_retry(
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 &reply,
+                two_bot_discord::LanePolicy::Receipt,
             )
             .await
             .is_err()
@@ -3055,15 +3067,13 @@ impl CommandRuntime {
     ) -> Result<(), two_bot_discord::DiscordError> {
         let id = interaction.id.get();
         let token = &interaction.token;
-        if let Some(received) = received {
-            self.executor
-                .answer_interaction_since_receipt(id, token, response, received)
-                .await
-        } else {
-            self.executor
-                .answer_interaction_with_blocked_retry(id, token, response)
-                .await
-        }
+        let policy = match received {
+            Some(received) => two_bot_discord::LanePolicy::InteractionCallbackSince(received),
+            None => two_bot_discord::LanePolicy::InteractionCallback,
+        };
+        self.executor
+            .answer_interaction(id, token, response, policy)
+            .await
     }
 
     fn preview_metrics(&self) -> &two_bot_core::metrics::Metrics {
@@ -3083,7 +3093,12 @@ impl CommandRuntime {
     ) {
         if let Err(err) = self
             .executor
-            .answer_interaction_with_blocked_retry_before(id, token, &response, deadline)
+            .answer_interaction(
+                id,
+                token,
+                &response,
+                two_bot_discord::LanePolicy::InteractionCallbackBefore(deadline),
+            )
             .await
         {
             warn!(
@@ -3098,10 +3113,11 @@ impl CommandRuntime {
     async fn finish(&self, interaction: &Interaction, content: impl AsRef<str>) {
         if let Err(err) = self
             .executor
-            .edit_interaction_response_with_blocked_retry(
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 content.as_ref(),
+                two_bot_discord::LanePolicy::Receipt,
             )
             .await
         {

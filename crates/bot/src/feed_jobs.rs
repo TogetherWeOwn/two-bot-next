@@ -731,7 +731,7 @@ async fn reconcile(
         return Err(ErrorClass::Timeout);
     }
     let me = rest
-        .get_json_strict("/users/@me")
+        .get_json_strict("/users/@me", two_bot_discord::LanePolicy::FailFast)
         .await
         .map_err(|_| ErrorClass::Rest)?
         .ok_or(ErrorClass::Rest)?;

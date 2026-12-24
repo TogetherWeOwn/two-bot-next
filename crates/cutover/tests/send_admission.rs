@@ -114,7 +114,12 @@ async fn cutover_success_releases_lane_and_live_unguarded_constructor_refuses() 
         .unwrap()
         .unwrap()
         .is_empty());
-    gate.admit().await.unwrap().complete(None).await.unwrap();
+    gate.admit()
+        .await
+        .unwrap()
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     let unguarded = RestClient::new("cutover-fixture".to_owned());
     assert!(matches!(
         unguarded.guild_channels(Id::new(111111111111111111)).await,

@@ -348,7 +348,7 @@ async fn target_state(
     protected: &HashSet<String>,
 ) -> Result<TargetState, String> {
     let get = |path: String| async move {
-        ex.get_json_strict(&path)
+        ex.get_json_strict(&path, two_bot_discord::LanePolicy::FailFast)
             .await
             .map_err(|_| "Discord safety read failed; stop and check authorized access".to_owned())
     };

@@ -476,7 +476,10 @@ async fn hold_lane(pool: &sqlx::PgPool, time: Duration) -> tokio::task::JoinHand
     let permit = lane(pool).admit().await.expect("the lane is free");
     tokio::spawn(async move {
         tokio::time::sleep(time).await;
-        permit.complete(None).await.expect("the lane is given back");
+        permit
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .expect("the lane is given back");
     })
 }
 
@@ -552,7 +555,10 @@ async fn a_text_command_gives_up_on_a_lane_that_stays_busy_and_says_not_sent() {
     );
 
     // A free lane does not bring the old message back.
-    other_call.complete(None).await.unwrap();
+    other_call
+        .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+        .await
+        .unwrap();
     assert_eq!(
         say(&runtime, message(81, "!faq")).await,
         Ok(TextCommandOutcome::AlreadyAttempted)

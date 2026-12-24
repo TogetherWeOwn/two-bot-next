@@ -115,11 +115,12 @@ async fn show(
     components: &[Component],
 ) {
     if let Err(err) = executor
-        .edit_interaction_response_with_components_and_blocked_retry(
+        .edit_interaction_response_with_components(
             interaction.application_id.get(),
             &interaction.token,
             content,
             components,
+            two_bot_discord::LanePolicy::ReceiptBounded,
         )
         .await
     {
@@ -180,7 +181,12 @@ pub(crate) async fn answer(
         data: None,
     };
     if let Err(err) = executor
-        .answer_interaction_with_blocked_retry(interaction.id.get(), &interaction.token, &deferred)
+        .answer_interaction(
+            interaction.id.get(),
+            &interaction.token,
+            &deferred,
+            two_bot_discord::LanePolicy::InteractionCallback,
+        )
         .await
     {
         tracing::warn!(interaction_id = %interaction.id.get(), reason = discord_class(&err), "privacy answer defer failed");

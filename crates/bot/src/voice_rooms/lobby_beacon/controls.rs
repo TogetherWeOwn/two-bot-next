@@ -57,7 +57,12 @@ impl LobbyBeacons {
                     .unwrap_or_else(|| ephemeral_no_mentions_response(UNAVAILABLE));
                 let sent = service
                     .executor
-                    .answer_interaction(interaction.id.get(), &interaction.token, &response)
+                    .answer_interaction(
+                        interaction.id.get(),
+                        &interaction.token,
+                        &response,
+                        two_bot_discord::LanePolicy::FailFast,
+                    )
                     .await;
                 if sent.is_err() {
                     record_failure("lobby_delivery");
@@ -73,7 +78,12 @@ impl LobbyBeacons {
             };
             if service
                 .executor
-                .answer_interaction(interaction.id.get(), &interaction.token, &response)
+                .answer_interaction(
+                    interaction.id.get(),
+                    &interaction.token,
+                    &response,
+                    two_bot_discord::LanePolicy::FailFast,
+                )
                 .await
                 .is_err()
             {
@@ -472,7 +482,9 @@ mod tests {
         .await
         .expect("the button was answered");
 
-        let next = process().post_message("900", "next", None).await;
+        let next = process()
+            .post_message("900", "next", None, two_bot_discord::LanePolicy::FailFast)
+            .await;
         assert_eq!(next.expect("next call from another process"), "80");
         let mut methods = Vec::new();
         while let Ok((method, _, _)) = requests.try_recv() {

@@ -458,10 +458,11 @@ impl InteractionRuntime {
     ) -> Result<bool, crate::DiscordError> {
         if self
             .executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &deferred_response(true),
+                crate::LanePolicy::InteractionCallback,
             )
             .await
             .is_err()
@@ -768,10 +769,11 @@ impl InteractionRuntime {
         }
         let reply = result.unwrap_or_else(|error| error.replace("lfg-list", command));
         self.executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &text_response(InteractionReply::new(reply, true)),
+                crate::LanePolicy::InteractionCallback,
             )
             .await?;
         Ok(true)
@@ -814,10 +816,11 @@ impl InteractionRuntime {
                 .and_then(|pilot| crate::lfg_list::pilot_channel(pilot, interaction));
             if channel.is_none() {
                 self.executor
-                    .answer_interaction_with_blocked_retry(
+                    .answer_interaction(
                         interaction.id.get(),
                         &interaction.token,
                         &text_response(InteractionReply::new(PILOT_REFUSAL, true)),
+                        crate::LanePolicy::InteractionCallback,
                     )
                     .await?;
                 return Ok(true);
@@ -843,10 +846,11 @@ impl InteractionRuntime {
                 ..
             } => {
                 self.executor
-                    .answer_interaction_with_blocked_retry(
+                    .answer_interaction(
                         interaction.id.get(),
                         &interaction.token,
                         &refusal_response(refusal),
+                        crate::LanePolicy::InteractionCallback,
                     )
                     .await?;
                 return Ok(true);
@@ -951,13 +955,14 @@ impl InteractionRuntime {
         };
         if let Err(LfgError::CoolingDown) = &request {
             self.executor
-                .answer_interaction_with_blocked_retry(
+                .answer_interaction(
                     interaction.id.get(),
                     &interaction.token,
                     &text_response(InteractionReply::new(
                         LfgError::CoolingDown.to_string(),
                         true,
                     )),
+                    crate::LanePolicy::InteractionCallback,
                 )
                 .await?;
             return Ok(true);
@@ -978,10 +983,11 @@ impl InteractionRuntime {
         // Acknowledge before locks, SQL or paced REST can exceed Discord's 3 s window.
         // https://docs.discord.com/developers/interactions/receiving-and-responding#interaction-response
         self.executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &deferred,
+                crate::LanePolicy::InteractionCallback,
             )
             .await?;
         let seat_edit_request = matches!(&request, Ok(LfgRequest::EditSeats { .. }));
@@ -1041,10 +1047,11 @@ impl InteractionRuntime {
             }
         };
         self.executor
-            .edit_interaction_response_with_blocked_retry(
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 &reply,
+                crate::LanePolicy::Receipt,
             )
             .await?;
         Ok(true)

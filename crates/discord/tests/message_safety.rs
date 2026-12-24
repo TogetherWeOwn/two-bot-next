@@ -42,10 +42,22 @@ fn sends_message(call: &ChannelCall) -> bool {
 async fn every_message_sending_action_carries_explicit_mention_policy() {
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "99"}))).await;
     let exec = ActionExecutor::with_proxy("fixture-token".to_owned(), Some(mock.origin())).unwrap();
-    exec.post_message("4444", INJECTION, None).await.unwrap();
-    exec.post_message("4444", INJECTION, Some(42))
-        .await
-        .unwrap();
+    exec.post_message(
+        "4444",
+        INJECTION,
+        None,
+        two_bot_discord::LanePolicy::FailFast,
+    )
+    .await
+    .unwrap();
+    exec.post_message(
+        "4444",
+        INJECTION,
+        Some(42),
+        two_bot_discord::LanePolicy::FailFast,
+    )
+    .await
+    .unwrap();
     for nonce in [None, Some("43".to_owned()), Some("oa_fixture".to_owned())] {
         let call = ChannelCall::PostMessage {
             channel_id: "4444".to_owned(),
@@ -74,13 +86,23 @@ async fn every_message_sending_action_carries_explicit_mention_policy() {
                 ..Default::default()
             }),
         };
-        exec.answer_interaction(5555, "fixture-interaction-token", &response)
-            .await
-            .unwrap();
-    }
-    exec.edit_interaction_response(5555, "fixture-interaction-token", INJECTION)
+        exec.answer_interaction(
+            5555,
+            "fixture-interaction-token",
+            &response,
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .unwrap();
+    }
+    exec.edit_interaction_response(
+        5555,
+        "fixture-interaction-token",
+        INJECTION,
+        two_bot_discord::LanePolicy::FailFast,
+    )
+    .await
+    .unwrap();
     let requests = mock.requests();
     assert_eq!(requests.len(), 9);
     for request in requests {
@@ -111,7 +133,8 @@ async fn unsendable_creates_are_rejected_after_rendering_without_http() {
         ] {
             assert!(two_bot_core::validate_body(&body).is_err());
             assert!(matches!(
-                exec.post_message("4444", &body, None).await,
+                exec.post_message("4444", &body, None, two_bot_discord::LanePolicy::FailFast)
+                    .await,
                 Err(DiscordError::Rejected(_))
             ));
             let call = ChannelCall::PostMessage {
@@ -131,8 +154,13 @@ async fn unsendable_creates_are_rejected_after_rendering_without_http() {
                 }),
             };
             assert!(matches!(
-                exec.answer_interaction(5555, "fixture-interaction-token", &response)
-                    .await,
+                exec.answer_interaction(
+                    5555,
+                    "fixture-interaction-token",
+                    &response,
+                    two_bot_discord::LanePolicy::FailFast,
+                )
+                .await,
                 Err(DiscordError::Rejected(_))
             ));
         }
@@ -141,8 +169,13 @@ async fn unsendable_creates_are_rejected_after_rendering_without_http() {
         "type": 4, "data": {"content": "\u{200b}".repeat(1999) + "😀", "embeds": [{"type": "rich", "description": "\u{feff}"}]},
     })).unwrap();
     assert!(matches!(
-        exec.answer_interaction(5555, "fixture-interaction-token", &response)
-            .await,
+        exec.answer_interaction(
+            5555,
+            "fixture-interaction-token",
+            &response,
+            two_bot_discord::LanePolicy::FailFast,
+        )
+        .await,
         Err(DiscordError::Rejected(_))
     ));
     assert!(mock.requests().is_empty());

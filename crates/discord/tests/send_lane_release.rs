@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use two_bot_core::{leveling::RewardRolePlan, send_admission::PgSendAdmission};
 use two_bot_discord::{
     executor::{StagingRevokeFence, TicketChannelRequest, TicketMessage},
-    ActionExecutor, DiscordError,
+    ActionExecutor, DiscordError, LanePolicy,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -72,15 +72,18 @@ impl Write {
                     .await
             }
             CreateTicketChannel => rest
-                .create_ticket_channel(&TicketChannelRequest {
-                    guild_id: &GUILD.to_string(),
-                    category_id: "200",
-                    staff_role_id: "300",
-                    bot_id: "400",
-                    opener_id: "500",
-                    username: "member",
-                    reservation_id: "reservation",
-                })
+                .create_ticket_channel(
+                    &TicketChannelRequest {
+                        guild_id: &GUILD.to_string(),
+                        category_id: "200",
+                        staff_role_id: "300",
+                        bot_id: "400",
+                        opener_id: "500",
+                        username: "member",
+                        reservation_id: "reservation",
+                    },
+                    LanePolicy::FailFast,
+                )
                 .await
                 .map(|id| assert_eq!(id, "600")),
             SetTicketPermission => {
@@ -88,10 +91,17 @@ impl Write {
                     .await
             }
             PostTicketMessage => rest
-                .post_ticket_message("600", TicketMessage::Claimed { staff_id: "300" })
+                .post_ticket_message(
+                    "600",
+                    TicketMessage::Claimed { staff_id: "300" },
+                    LanePolicy::FailFast,
+                )
                 .await
                 .map(|id| assert_eq!(id, "700")),
-            DeleteTicketChannel => rest.delete_ticket_channel("600").await,
+            DeleteTicketChannel => {
+                rest.delete_ticket_channel("600", LanePolicy::FailFast)
+                    .await
+            }
         }
     }
 
@@ -159,7 +169,9 @@ fn process(db: &TestDatabase, discord: &MockRest, write: Write) -> ActionExecuto
 }
 
 async fn next_call(rest: &ActionExecutor) -> Result<(), DiscordError> {
-    rest.post_message("900", "next", None).await.map(|_| ())
+    rest.post_message("900", "next", None, LanePolicy::FailFast)
+        .await
+        .map(|_| ())
 }
 
 fn refused(result: &Result<(), DiscordError>) -> bool {

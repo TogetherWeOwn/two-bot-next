@@ -380,7 +380,16 @@ impl RaidDelivery {
             Ok(false) => return Delivery::Undeliverable,
             Err(_) => return Delivery::Failed,
         }
-        match self.executor.post_message(channel, content, None).await {
+        match self
+            .executor
+            .post_message(
+                channel,
+                content,
+                None,
+                two_bot_discord::LanePolicy::FailFast,
+            )
+            .await
+        {
             Ok(_) => Delivery::Posted,
             Err(_) => Delivery::Failed,
         }

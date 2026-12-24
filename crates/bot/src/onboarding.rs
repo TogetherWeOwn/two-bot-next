@@ -501,6 +501,7 @@ impl OnboardingRuntime {
                     interaction.id.get(),
                     &interaction.token,
                     &defer_ephemeral(),
+                    two_bot_discord::LanePolicy::FailFast,
                 ),
             )
             .await,
@@ -689,7 +690,11 @@ impl OnboardingRuntime {
         member_id: u64,
     ) -> Result<FreshRecipient, RuntimeError> {
         let path = format!("/guilds/{guild_id}/members/{member_id}");
-        match self.executor.get_json_strict(&path).await {
+        match self
+            .executor
+            .get_json_strict(&path, two_bot_discord::LanePolicy::FailFast)
+            .await
+        {
             Ok(Some(body)) => fresh_recipient(member_id, &body),
             Ok(None) => Ok(FreshRecipient::Ineligible),
             Err(_) => Err(RuntimeError::Member),
@@ -1389,10 +1394,11 @@ impl OnboardingRuntime {
     async fn reply(&self, interaction: &Interaction, content: &str) -> Result<(), RuntimeError> {
         tokio::time::timeout(
             Duration::from_secs(5),
-            self.executor.edit_interaction_response_with_blocked_retry(
+            self.executor.edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 content,
+                two_bot_discord::LanePolicy::Receipt,
             ),
         )
         .await
@@ -1408,13 +1414,13 @@ impl OnboardingRuntime {
     ) -> Result<(), RuntimeError> {
         tokio::time::timeout(
             Duration::from_secs(5),
-            self.executor
-                .edit_interaction_response_with_components_and_blocked_retry(
-                    interaction.application_id.get(),
-                    &interaction.token,
-                    content,
-                    components,
-                ),
+            self.executor.edit_interaction_response_with_components(
+                interaction.application_id.get(),
+                &interaction.token,
+                content,
+                components,
+                two_bot_discord::LanePolicy::ReceiptBounded,
+            ),
         )
         .await
         .map_err(|_| RuntimeError::Discord)?

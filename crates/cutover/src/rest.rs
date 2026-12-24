@@ -154,7 +154,7 @@ impl RestClient {
         self.inner.requests.fetch_add(1, Ordering::Relaxed);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let (response, _) = transport
-            .send_request(&request, Some(deadline))
+            .send_get(&request, Some(deadline))
             .await
             .map_err(RestError::Wire)?;
         Ok((response.status, response.body))
@@ -330,7 +330,7 @@ impl RestClient {
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (res, _) = transport
-                .send_request(&request, Some(deadline))
+                .send_get(&request, Some(deadline))
                 .await
                 .map_err(RestError::Wire)?;
             match res.status {
@@ -366,7 +366,7 @@ impl RestClient {
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (res, _) = transport
-                .send_request(&request, Some(deadline))
+                .send_get(&request, Some(deadline))
                 .await
                 .map_err(RestError::Wire)?;
             match res.status {
@@ -497,6 +497,15 @@ impl RestClient {
         channel_id: Id<ChannelMarker>,
         reason: &str,
     ) -> Result<DeleteOutcome, RestError> {
+        enum DeleteStep {
+            Deleted,
+            AlreadyGone,
+            Forbidden,
+            RateLimited { wait_ms: u64 },
+            ServerError,
+            Other(u16),
+        }
+
         let transport = self
             .inner
             .transport
@@ -512,23 +521,41 @@ impl RestClient {
                 .try_into_request()?;
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let (mut res, _) = transport
-                .send_request(&request, Some(deadline))
+            let settled = transport
+                .send_mutation(&request, Some(deadline), |res| match res.status {
+                    200..=299 => two_bot_discord::LaneVerdict::Sent(DeleteStep::Deleted),
+                    404 => two_bot_discord::LaneVerdict::Refused(DeleteStep::AlreadyGone),
+                    403 => two_bot_discord::LaneVerdict::Refused(DeleteStep::Forbidden),
+                    429 => two_bot_discord::LaneVerdict::Refused(DeleteStep::RateLimited {
+                        wait_ms: res.retry_after_wait_ms(),
+                    }),
+                    500..=599 => two_bot_discord::LaneVerdict::Unknown(DeleteStep::ServerError),
+                    status if two_bot_discord::is_definitive_rejection(status) => {
+                        two_bot_discord::LaneVerdict::Refused(DeleteStep::Other(status))
+                    }
+                    status => two_bot_discord::LaneVerdict::Unknown(DeleteStep::Other(status)),
+                })
                 .await
                 .map_err(RestError::Wire)?;
-            match res.status {
-                200..=299 => {
-                    res.complete().await;
-                    return Ok(DeleteOutcome::Deleted);
+            match settled.value {
+                DeleteStep::Deleted => return Ok(DeleteOutcome::Deleted),
+                DeleteStep::AlreadyGone => return Ok(DeleteOutcome::AlreadyGone),
+                DeleteStep::Forbidden => return Err(RestError::Wire("HTTP 403".to_owned())),
+                DeleteStep::RateLimited { wait_ms } if attempt < 4 => {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 }
-                404 => return Ok(DeleteOutcome::AlreadyGone),
-                403 => return Err(RestError::Wire("HTTP 403".to_owned())),
-                429 if attempt < 4 => {
-                    tokio::time::sleep(Duration::from_millis(res.retry_after_wait_ms())).await;
+                DeleteStep::RateLimited { .. } => {
+                    return Err(RestError::Wire("HTTP 429".to_owned()));
                 }
-                500..=599 if attempt < 4 => tokio::time::sleep(backoff_duration(attempt)).await,
-                500..=599 => return Err(RestError::Wire("HTTP 5xx retry exhausted".to_owned())),
-                _ => return Err(RestError::Wire(format!("HTTP {}", res.status))),
+                DeleteStep::ServerError if attempt < 4 => {
+                    tokio::time::sleep(backoff_duration(attempt)).await;
+                }
+                DeleteStep::ServerError => {
+                    return Err(RestError::Wire("HTTP 5xx retry exhausted".to_owned()));
+                }
+                DeleteStep::Other(status) => {
+                    return Err(RestError::Wire(format!("HTTP {status}")));
+                }
             }
         }
         unreachable!("last attempt always returns")

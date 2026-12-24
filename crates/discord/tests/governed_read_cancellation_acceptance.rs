@@ -159,7 +159,10 @@ impl SendCompletion for ObservedCompletion {
             if let Some(gate) = &self.probe.completion_gate {
                 let _barrier = gate.acquire().await.expect("completion barrier open");
             }
-            self.inner.complete(cooldown).await?;
+            let _ = self
+                .inner
+                .finish(two_bot_core::send_admission::LaneOutcome::Refused(cooldown))
+                .await?;
             self.probe.settled.add_permits(1);
             Ok(())
         })
@@ -334,11 +337,18 @@ fn caller(transport: Arc<HyperTransport>, request: Request) -> (JoinHandle<()>, 
     let published = Arc::new(AtomicUsize::new(0));
     let publication = Arc::clone(&published);
     let caller = tokio::spawn(async move {
-        if transport
-            .send_request(&request, Some(tokio::time::Instant::now() + ATTEMPT))
-            .await
-            .is_ok()
-        {
+        let deadline = Some(tokio::time::Instant::now() + ATTEMPT);
+        let ok = if request.method() == twilight_http::request::Method::Get {
+            transport.send_get(&request, deadline).await.is_ok()
+        } else {
+            transport
+                .send_mutation(&request, deadline, |_| {
+                    two_bot_discord::LaneVerdict::Unknown(())
+                })
+                .await
+                .is_ok()
+        };
+        if ok {
             publication.fetch_add(1, Ordering::SeqCst);
         }
     });
@@ -363,7 +373,7 @@ async fn uncancelled_read_settles_and_a_second_executor_uses_the_same_pg_lane() 
     let peer = Peer::start(200, "", "[]", false, false).await;
     let wire = transport(&peer, admission.clone());
     let result = wire
-        .send_request(&get(), Some(tokio::time::Instant::now() + ATTEMPT))
+        .send_get(&get(), Some(tokio::time::Instant::now() + ATTEMPT))
         .await;
     assert!(result.is_ok(), "uncancelled real exchange");
     assert!(

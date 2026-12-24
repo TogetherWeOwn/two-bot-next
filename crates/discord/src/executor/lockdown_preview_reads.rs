@@ -22,7 +22,7 @@ use twilight_model::id::{
 
 use two_bot_core::lockdown_preview::{OverwriteSnapshot, RoleSnapshot};
 
-use super::{snowflake, ActionExecutor, DiscordError};
+use super::{snowflake, ActionExecutor, DiscordError, LanePolicy};
 
 /// Validated channel identity plus every overwrite row, exactly as read.
 /// The `@everyone` row is the `kind == 0, id == guild_id` entry when present.
@@ -199,7 +199,9 @@ impl ActionExecutor {
         let channel: Id<ChannelMarker> =
             snowflake(channel_id).map_err(|_| rejected("invalid channel id"))?;
         let req = Self::request_of(self.inner.factory.channel(channel))?;
-        let res = self.call_once_raw_paced(req, &[200]).await?;
+        let res = self
+            .call_get_with_policy(&req, &[200], Some(false), LanePolicy::FailFast)
+            .await?;
         let doc: Value =
             serde_json::from_slice(&res.body).map_err(|_| rejected("channel body is not JSON"))?;
         parse_preview_channel(channel_id, guild_id, &doc)
@@ -217,7 +219,9 @@ impl ActionExecutor {
         let guild: Id<GuildMarker> =
             snowflake(guild_id).map_err(|_| rejected("invalid guild id"))?;
         let req = Self::request_of(self.inner.factory.roles(guild))?;
-        let res = self.call_once_raw_paced(req, &[200]).await?;
+        let res = self
+            .call_get_with_policy(&req, &[200], Some(false), LanePolicy::FailFast)
+            .await?;
         let doc: Value = serde_json::from_slice(&res.body)
             .map_err(|_| rejected("role list body is not JSON"))?;
         parse_preview_roles(&doc)

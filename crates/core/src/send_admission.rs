@@ -12,6 +12,21 @@
 use sha2::{Digest, Sha256};
 use std::{fmt, future::Future, pin::Pin};
 
+/// A held lane self-heals past this age (database clock, ms). One admitted
+/// attempt holds the lane for a single HTTP exchange (5 s wire plus 5 s body
+/// budgets and receipt validation), and every in-process retry loop is bounded
+/// (5 tries, 5 s each, 500/1000/2000/4000 ms backoffs: under 35 s all-in), so
+/// 60 s can never be consumed by the same process retrying the same intent.
+/// Only a new process past 60 s can reclaim, and those carry new intents,
+/// except the idempotent boot registry PUT and effect-claim-governed resume
+/// paths, which own intent safety at their own layer (nonces, idempotent verbs,
+/// claim fences). Cross-restart resend of an uncertain mutation is therefore
+/// the consciously accepted trade for never wedging boot forever. Indefinite
+/// and finite-cooldown holds never heal: they are deliberate pacing, not dead
+/// holders. Reclaiming bumps the generation, so the dead holder's late
+/// completion lands as `StaleClaim` and cannot release the new holder.
+pub const IN_FLIGHT_LEASE_MS: i64 = 60_000;
+
 pub type AdmissionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type ClaimFuture<'a> = AdmissionFuture<'a, Result<AdmissionPermit, AdmissionError>>;
 
@@ -110,6 +125,32 @@ async fn before_claim_cutoff<F: Future>(
         .map_err(|_| AdmissionError::Deadline)?
 }
 
+/// Every taken Discord send lane must finish with one of these three verdicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneOutcome {
+    /// Confirmed send (or completed read): release occupancy with no cooldown.
+    Sent,
+    /// Never reached Discord or Discord definitively refused it: release occupancy
+    /// and install any returned rate-limit cooldown.
+    Refused(Option<SendCooldown>),
+    /// Delivery outcome is unknown (timeout, transport error, 5xx, bad receipt,
+    /// unexpected status): keep occupancy held until the lease expires or
+    /// reconciliation runs. Never turn an unknown outcome into a second send.
+    Unknown,
+}
+
+/// Proof that a taken send lane was explicitly finished as [`LaneOutcome::Sent`],
+/// [`LaneOutcome::Refused`], or [`LaneOutcome::Unknown`].
+///
+/// Code outside this module cannot forge one:
+///
+/// ```compile_fail,E0451
+/// use two_bot_core::send_admission::LaneFinished;
+/// let forged = LaneFinished(());
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct LaneFinished(());
+
 pub trait SendCompletion: Send {
     fn complete(
         self: Box<Self>,
@@ -117,18 +158,72 @@ pub trait SendCompletion: Send {
     ) -> AdmissionFuture<'static, Result<(), AdmissionError>>;
 }
 
-/// Consuming completion prevents reuse; dropping does nothing intentionally.
+/// Consuming lane claim. Must be finished via [`Self::finish`] as `Sent`,
+/// `Refused`, or `Unknown`; dropping on cancellation or crash intentionally
+/// leaves the lane occupied so an unknown delivery stays unknown.
+///
+/// Forgetting to finish a permit fails compilation under `-D warnings`:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use two_bot_core::send_admission::{AdmissionError, AdmissionPermit, SendAdmission};
+/// async fn forgot(gate: &dyn SendAdmission) -> Result<(), AdmissionError> {
+///     gate.admit().await?;
+///     Ok(())
+/// }
+/// ```
+#[must_use = "every taken send lane must finish as Sent, Refused, or Unknown via finish(...)"]
 pub struct AdmissionPermit(Box<dyn SendCompletion>);
 
 impl AdmissionPermit {
-    #[must_use]
     pub fn new(completion: Box<dyn SendCompletion>) -> Self {
         Self(completion)
     }
 
-    pub async fn complete(self, cooldown: Option<SendCooldown>) -> Result<(), AdmissionError> {
-        self.0.complete(cooldown).await
+    pub async fn finish(self, outcome: LaneOutcome) -> Result<LaneFinished, AdmissionError> {
+        match outcome {
+            LaneOutcome::Sent => self.0.complete(None).await.map(|()| LaneFinished(())),
+            LaneOutcome::Refused(cooldown) => {
+                self.0.complete(cooldown).await.map(|()| LaneFinished(()))
+            }
+            LaneOutcome::Unknown => Ok(LaneFinished(())),
+        }
     }
+}
+
+/// Take the send lane, run `work`, and finish the lane with the returned
+/// [`LaneOutcome`]. Dropping the future before `work` returns intentionally
+/// keeps the lane occupied so an uncertain send stays unknown.
+///
+/// When `deadline` is `Some(at)`, both acquiring and finishing the lane are
+/// bounded by `at`.
+pub async fn run_in_lane<T, Fut>(
+    admission: &dyn SendAdmission,
+    deadline: Option<tokio::time::Instant>,
+    work: impl FnOnce() -> Fut,
+) -> Result<(T, Result<LaneFinished, AdmissionError>), AdmissionError>
+where
+    Fut: Future<Output = (T, LaneOutcome)>,
+{
+    let permit = match deadline {
+        Some(at) => tokio::time::timeout_at(at, admission.admit())
+            .await
+            .map_err(|_| AdmissionError::Deadline)??,
+        None => admission.admit().await?,
+    };
+    let (value, outcome) = work().await;
+    let settled = if outcome == LaneOutcome::Unknown {
+        permit.finish(LaneOutcome::Unknown).await
+    } else {
+        match deadline {
+            Some(at) => tokio::time::timeout_at(at, permit.finish(outcome))
+                .await
+                .map_err(|_| AdmissionError::Deadline)
+                .and_then(|result| result),
+            None => permit.finish(outcome).await,
+        }
+    };
+    Ok((value, settled))
 }
 
 /// Unguarded fixtures can target only explicit loopback HTTP, never Discord.
@@ -154,7 +249,7 @@ pub fn is_loopback_http(origin: &str) -> bool {
 #[cfg(feature = "db")]
 mod postgres;
 #[cfg(feature = "db")]
-pub use postgres::{PgSendAdmission, IN_FLIGHT_LEASE_MS};
+pub use postgres::PgSendAdmission;
 
 #[cfg(test)]
 mod tests {
