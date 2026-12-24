@@ -556,3 +556,19 @@ async fn only_an_open_post_waits_for_another_search() {
         assert_eq!(f.finish().await.len(), reads, "{starts_at}: reads");
     }
 }
+
+/// A worker does not wait for its own search, or a post whose search keeps failing would
+/// keep every later post of the channel waiting too.
+#[tokio::test]
+async fn one_sweep_looks_for_every_lost_post_of_a_channel() {
+    let ids = ["lfg-97911", "lfg-97912"];
+    let f = Fixture::with_history(200, json!([])).await;
+    for id in ids {
+        f.seed(&post(id, None, "2199-01-01T00:00:00.000Z")).await;
+    }
+    f.tick(clock(), 20).await;
+    for id in ids {
+        assert_eq!(f.saved(id).await.status, LfgStatus::Closed, "{id}");
+    }
+    assert_eq!(f.finish().await.len(), ids.len(), "one read for each");
+}
