@@ -59,6 +59,7 @@ def get(path, headers=None):
         with no_redirect_opener(use_proxy=False).open(request, timeout=TIMEOUT_SECONDS) as response:
             status, body = response.status, read_with_overflow(response, METRICS_BODY_BYTES)
     except urllib.error.HTTPError as error:
+        error.close()
         raise Refused("redirect_refused" if 300 <= error.code < 400 else f"http_{error.code}") from None
     except (OSError, http.client.HTTPException):
         raise Refused("read_failed") from None

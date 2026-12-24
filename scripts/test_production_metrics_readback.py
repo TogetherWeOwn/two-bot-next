@@ -8,6 +8,7 @@ import sys
 import threading
 import unittest
 from unittest.mock import patch
+import warnings
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import production_metrics_readback as readback
@@ -65,7 +66,8 @@ def run(routes=None, token=TOKEN):
     printed = io.StringIO()
     try:
         with patch.object(readback, "PRODUCTION_URL", f"http://127.0.0.1:{server.server_port}"), \
-                redirect_stdout(printed), redirect_stderr(printed):
+                redirect_stdout(printed), redirect_stderr(printed), warnings.catch_warnings():
+            warnings.simplefilter("always")
             code = readback.main({"PRODUCTION_METRICS_SCRAPE_TOKEN": token})
     finally:
         server.shutdown()
@@ -114,8 +116,8 @@ class ReadbackTests(unittest.TestCase):
         for status, word in ((401, "http_401"), (504, "http_504"), (204, "http_204"), (302, "redirect_refused")):
             with self.subTest(status):
                 code, printed, received = run({DEFAULT_PATH: [(status, b"")]})
-                self.assertEqual(code, 1)
-                self.assertIn(f"view=default FAIL ({word})\n", printed)
+                self.assertEqual((code, [line.partition(" view=")[2] for line in printed.splitlines()]),
+                                 (1, [f"default FAIL ({word})", "event-store PASS"]))
                 self.assertNotIn("/elsewhere", [path for path, _ in received])
 
     def test_a_deploy_during_the_read_fails_the_run(self):
