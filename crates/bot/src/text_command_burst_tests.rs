@@ -139,9 +139,13 @@ impl World {
 
     /// One message as the gateway hands it over. False if the bot dropped it.
     fn receive(&self, id: u64, channel: u64, content: &str) -> bool {
+        self.receive_from(id, id, channel, content)
+    }
+
+    fn receive_from(&self, member: u64, id: u64, channel: u64, content: &str) -> bool {
         let mut message = message(id, channel, false, Some(GUILD));
         message.id = Id::new(id);
-        message.author.id = Id::new(id);
+        message.author.id = Id::new(member);
         message.content = content.to_owned();
         let event = Event::MessageCreate(Box::new(MessageCreate {
             channel_type: None,
@@ -379,4 +383,61 @@ async fn a_burst_over_the_limit_is_counted_and_leaves_room_for_other_messages() 
     assert_eq!(world.assert_accounted_for(limit as u64).await, 0);
     other_call.complete(None).await.unwrap();
     world.close().await;
+}
+
+/// The database is stuck for some members only, and they keep on sending commands.
+async fn stalled_members_leave_room(stalled: u64) {
+    const EACH: u64 = 70;
+    let world = World::new(Duration::ZERO).await;
+    let other_pool = world.db.independent_pool().await.unwrap();
+    let mut stuck = other_pool.begin().await.unwrap();
+    for member in 1..=stalled {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("custom:text:attempt:{GUILD_S}:{member}"))
+            .execute(&mut *stuck)
+            .await
+            .unwrap();
+    }
+    let sent_by = |member: u64| (0..EACH).map(move |n| member * 1_000 + n);
+    let mut most = 0;
+    for n in 0..EACH {
+        for member in 1..=stalled {
+            world.receive_from(member, member * 1_000 + n, COMMAND_CHANNEL, "!faq");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        most = most.max(world.runtime.lane_in_flight(LANE_TEXT_COMMANDS));
+    }
+    let refused = world.runtime.dispatch_drops_total(LANE_TEXT_COMMANDS);
+
+    let taken = world.burst(5);
+    let answered = world.results(5).await.len();
+    assert_eq!(
+        (refused, taken, answered),
+        (0, 5, 5),
+        "dropped messages, and other members taken and answered. {most} slots were in use"
+    );
+
+    stuck.commit().await.unwrap();
+    let end = Instant::now() + Duration::from_secs(8);
+    while world.runtime.lane_in_flight(LANE_TEXT_COMMANDS) > 0 && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let answers = world.answers().await;
+    for member in 1..=stalled {
+        let got: usize = sent_by(member).filter_map(|id| answers.get(&id)).sum();
+        assert_eq!(got, 1, "answers for stalled member {member}");
+    }
+    other_pool.close().await;
+    world.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_member_leaves_room_for_the_others() {
+    stalled_members_leave_room(1).await;
+}
+
+/// They hold four of the five database connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn four_stalled_members_leave_room_for_the_others() {
+    stalled_members_leave_room(4).await;
 }
