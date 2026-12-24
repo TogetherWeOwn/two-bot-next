@@ -123,6 +123,7 @@ fn history_path(card: &OwnCard<'_>, bound: &str) -> String {
 fn read_history(card: &OwnCard<'_>, history: &Value) -> Result<Page, DiscordError> {
     let unreadable = || DiscordError::Rejected("unreadable message history".into());
     let messages = history.as_array().ok_or_else(unreadable)?;
+    let bot = card.bot.to_string();
     let mut page = Page {
         found: None,
         oldest: u64::MAX,
@@ -134,9 +135,7 @@ fn read_history(card: &OwnCard<'_>, history: &Value) -> Result<Page, DiscordErro
         page.oldest = page.oldest.min(id);
         page.newest = page.newest.max(id);
         let control = control(message, card.custom_id);
-        if (control.is_some() || message["nonce"] == card.nonce)
-            && message["author"]["id"] == card.bot.to_string()
-        {
+        if (control.is_some() || message["nonce"] == card.nonce) && message["author"]["id"] == bot {
             page.found = Some(Found {
                 id: id.to_string(),
                 disabled: control.is_some_and(|control| control["disabled"] == true),

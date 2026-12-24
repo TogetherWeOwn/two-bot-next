@@ -1371,7 +1371,7 @@ async fn the_first_click_counts_before_a_slow_closing_edit() {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
     Cancel,
-    StaffEnd,
+    Early,
     Deadline,
 }
 
@@ -1442,7 +1442,7 @@ async fn a_giveaway_that_ended_before_its_search(
     wait_for(pool, &lost, down).await;
     match end {
         End::Cancel => staff(pool, &mock, id + 1, "cancel", &lost).await,
-        End::StaffEnd => staff(pool, &mock, id + 1, "end", &lost).await,
+        End::Early => staff(pool, &mock, id + 1, "end", &lost).await,
         End::Deadline => {}
     }
     for _ in 0..2 {
@@ -1503,8 +1503,8 @@ async fn a_lost_message_is_closed_after_a_cancel_at_47_seconds() {
 
 #[tokio::test]
 async fn a_lost_message_is_closed_after_staff_end_it_at_47_seconds() {
-    a_giveaway_that_ended_before_its_search(1020, 60, 47, End::StaffEnd, true).await;
-    a_giveaway_that_ended_before_its_search(1025, 60, 47, End::StaffEnd, false).await;
+    a_giveaway_that_ended_before_its_search(1020, 60, 47, End::Early, true).await;
+    a_giveaway_that_ended_before_its_search(1025, 60, 47, End::Early, false).await;
 }
 
 #[tokio::test]
