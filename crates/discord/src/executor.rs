@@ -3540,6 +3540,26 @@ impl ActionExecutor {
         Ok(())
     }
 
+    /// Turn off the button of a message whose id was never saved. After any other
+    /// edit, only an answer that shows what the edit did gives the send lane back.
+    /// Here every complete answer does, also a 5xx. Nothing else edits this
+    /// message, and a second edit changes nothing more, so there is no effect to
+    /// protect. The inner result is that answer. The outer error means that the
+    /// edit was not sent, or that no complete answer came. Then the lane stays
+    /// taken as after any other edit.
+    pub(crate) async fn close_lost_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        content: &str,
+        components: &[serde_json::Value],
+    ) -> Result<Result<(), DiscordError>, DiscordError> {
+        let req = Self::update_message_request(channel_id, message_id, content, components)?;
+        let (mut res, _) = self.send_with_timeout(&req, Some(false)).await?;
+        res.complete().await;
+        Ok(accept(res, &[200]).and_then(|res| mutation_receipt_id(&res.body).map(drop)))
+    }
+
     /// Shared PATCH builder for message edits: the same ceiling, snowflake,
     /// body and route validation for refreshes and close-repair retries.
     fn update_message_request(

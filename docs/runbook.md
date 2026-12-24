@@ -4605,6 +4605,16 @@ every open or paused giveaway without a message, and for those that changed last
 the past seven days if they were cancelled or drawn. A button that it finds turned
 off is not edited again.
 
+If the edit that turns a button off fails, the job fails and the log says `giveaway
+message not closed` with the giveaway's id. After a 403 or 404 the bot leaves that
+message alone until a restart. After any other failure it tries again, with at most
+one such edit per tick. Before another try it reads the message, and it does nothing
+if the button is off. After a giveaway's second failure in a row no button is turned
+off for one tick, after the third for two, and so on up to 20 ticks, which is about
+five minutes. An edit that gets no answer at all can keep the send lane busy for up
+to a minute, and clicks and countdown edits in that minute can be lost. So after one
+the bot turns no button off for about an hour. A restart forgets these waits.
+
 If a button still refuses everyone and the log has no such line, the bot did not
 find the message yet, or it lacks View Channel or Read Message History there.
 Correct the permission and restart the bot to make it look again. Otherwise delete

@@ -28,7 +28,7 @@ pub(super) struct OwnCard<'a> {
     pub nonce: &'a str,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Found {
     pub id: String,
     /// Its button or menu is turned off.
