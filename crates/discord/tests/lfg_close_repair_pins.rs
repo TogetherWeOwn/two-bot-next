@@ -1,10 +1,10 @@
 //! Builder-owned pins for the durable close-refresh repair contract.
-//! Covers five behaviours the protected acceptance suite does not probe:
+//! Covers six behaviours the protected acceptance suite does not probe:
 //! a message first bound to an already-closed post re-arms repair, rows
 //! deferred past the sweep clock cannot crowd expiry work out of the shared
 //! 20-row batch, a lost message is found by its menu or never replaced, the search
-//! for it keeps no other call waiting, and a post whose message was never sent is
-//! not kept.
+//! for it keeps no other call waiting and itself waits for a lookup, and a post whose
+//! message was never sent is not kept.
 //! Only Discord is doubled; close, repair, locks, migrations and restart use
 //! real stores, as in the protected acceptance target.
 #![cfg(feature = "db")]
@@ -135,6 +135,20 @@ impl Fixture {
         }
     }
 
+    /// An executor with the real send lane, and that lane.
+    fn production(&self) -> (ActionExecutor, Arc<PgSendAdmission>) {
+        let lane = Arc::new(PgSendAdmission::new(self.db.pool().clone(), TOKEN).unwrap());
+        let origin = Some(self.rest.origin());
+        let executor = ActionExecutor::with_admission(TOKEN.into(), origin, lane.clone());
+        (executor.expect("loopback executor"), lane)
+    }
+
+    async fn first_request(&self) {
+        while self.rest.requests().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     async fn seed(&self, row: &LfgPost) {
         let roles = lfg::spec_roles(
             &row.id,
@@ -252,19 +266,20 @@ async fn recovery_bound_message_rearms_repair_after_a_failed_closed_edit() {
     assert_only_closed_edits(&requests, &["5001"]);
 }
 
+fn menu(id: &str, author: u64) -> ScriptedResponse {
+    let menu = json!({"type": 3, "custom_id": lfg::lfg_custom_id(id)});
+    let row = json!({"type": 1, "components": [menu]});
+    let message = json!({"id": "5001", "channel_id": CHANNEL,
+        "author": {"id": author.to_string(), "bot": true}, "components": [row]});
+    ScriptedResponse::json(200, json!([message]))
+}
+
 /// The bot stopped between Discord accepting the message and the save of its
 /// id. History returns no nonce here, because Discord does not promise one.
 /// The post is closed only when Discord says that the message is not there or
 /// that the bot may not look, and it is never posted again.
 #[tokio::test]
 async fn a_lost_message_is_found_by_its_menu_and_never_posted_again() {
-    let menu = |id: &str, author: u64| {
-        let menu = json!({"type": 3, "custom_id": lfg::lfg_custom_id(id)});
-        let row = json!({"type": 1, "components": [menu]});
-        let message = json!({"id": "5001", "channel_id": CHANNEL,
-            "author": {"id": author.to_string(), "bot": true}, "components": [row]});
-        ScriptedResponse::json(200, json!([message]))
-    };
     let id = "lfg-97801";
     let cases = [
         ("found", menu(id, BOT), LfgStatus::Open, Some("5001")),
@@ -352,8 +367,9 @@ async fn a_post_whose_message_was_never_sent_is_not_kept() {
     assert_eq!(posts.count(), 1);
 }
 
-/// Discord does not answer the search for a lost message. A call that a member waits
-/// for gets the send lane meanwhile, and the post is kept for the next sweep.
+/// Discord does not answer the search for a lost message. A click that another worker
+/// kept from the send lane for a moment still goes out at once, and the post is kept
+/// for the next sweep.
 #[tokio::test]
 async fn a_search_without_an_answer_keeps_no_other_call_waiting() {
     let f = Fixture::with_history(200, json!([])).await;
@@ -361,21 +377,56 @@ async fn a_search_without_an_answer_keeps_no_other_call_waiting() {
     f.seed(&post(id, None, "2199-01-01T00:00:00.000Z")).await;
     let never = std::time::Duration::from_secs(60);
     *f.history.lock().unwrap() = ScriptedResponse::status(503).delayed(never);
-    let lane = Arc::new(PgSendAdmission::new(f.db.pool().clone(), TOKEN).unwrap());
-    let origin = Some(f.rest.origin());
-    let executor = ActionExecutor::with_admission(TOKEN.into(), origin, lane.clone()).unwrap();
+    let (executor, lane) = f.production();
     let service = LfgInteractions::new(f.db.pool().clone());
     let member = async {
-        while f.rest.requests().is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        f.first_request().await;
         let reservation = lane.admit().await.expect("the lane");
-        reservation.complete(None).await.expect("still its own");
+        let worker = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reservation.complete(None).await.expect("still its own");
+        };
+        let defer = two_bot_discord::interactions::deferred_response(true);
+        let click = executor.answer_interaction_with_blocked_retry(97_951, "click", &defer);
+        let clicked = std::time::Instant::now();
+        let (answered, ()) = tokio::join!(click, worker);
+        assert!(answered.is_ok(), "the click: {answered:?}");
+        assert!(clicked.elapsed() < std::time::Duration::from_secs(1));
     };
     let sweep = service.sweep_lifecycle(&executor, GUILD, BOT, clock(), 20);
     let (_, ()) = tokio::join!(sweep, member);
     let saved = f.saved(id).await;
     assert_eq!((saved.status, saved.message_id), (LfgStatus::Open, None));
     let requests = f.finish().await;
-    assert!(requests.iter().all(|r| r.method == "GET"), "nothing posted");
+    let mut calls = requests
+        .iter()
+        .filter(|r| !r.path.contains("/interactions/"));
+    assert!(calls.all(|r| r.method == "GET"), "nothing posted");
+}
+
+/// The post has expired, and a lookup has the send lane when the search for its lost
+/// message starts. The search waits for the lookup. If it gave up, the post would be
+/// closed and its message would stay open.
+#[tokio::test]
+async fn a_search_waits_for_a_lookup_that_has_the_lane() {
+    let f = Fixture::with_history(200, json!([])).await;
+    let id = "lfg-97961";
+    f.seed(&post(id, None, OLD)).await;
+    let slow = std::time::Duration::from_millis(500);
+    *f.history.lock().unwrap() = ScriptedResponse::json(200, json!([])).delayed(slow);
+    let (executor, _) = f.production();
+    let lookups = executor.clone();
+    let lookup = tokio::spawn(async move { lookups.servers().await });
+    f.first_request().await;
+    *f.history.lock().unwrap() = menu(id, BOT);
+    let service = LfgInteractions::new(f.db.pool().clone());
+    let sweep = service.sweep_lifecycle(&executor, GUILD, BOT, clock(), 20);
+    let _ = sweep.await;
+    assert!(lookup.await.unwrap().is_ok(), "the lookup");
+    let saved = f.saved(id).await;
+    assert_eq!(saved.message_id.as_deref(), Some("5001"));
+    assert_eq!(saved.status, LfgStatus::Closed);
+    let requests = f.finish().await;
+    assert_eq!(edits(&requests).len(), 1);
+    assert_only_closed_edits(&requests, &["5001"]);
 }

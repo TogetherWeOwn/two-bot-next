@@ -2026,6 +2026,38 @@ async fn a_closing_edit_that_the_job_cuts_off_costs_no_click() {
     a_closing_edit_costs_no_click(1301, silent, true).await;
 }
 
+/// The job is cut off right after its closing edit took the send lane, while the
+/// database is slow to give the lane back. The next click still counts.
+#[tokio::test]
+async fn a_closing_edit_that_the_job_cuts_off_before_it_goes_out_costs_no_click() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let [open, _] = open_and_lost(&fixture, &mock, &answers, 1501).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$;
+         CREATE TRIGGER slow BEFORE UPDATE ON discord_send_admission
+           FOR EACH ROW WHEN (NOT NEW.in_flight) EXECUTE FUNCTION slow()",
+    )
+    .execute(pool)
+    .await
+    .expect("slow to free the lane");
+    let job = production(pool, &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, READ.1).await;
+    while !lane_is_taken(pool).await {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(edits_of(&mock, "700"), 0, "not sent yet");
+    round.abort();
+    a_click_counts(pool, &mock, 1_550_102_030_405_063_501, &open).await;
+    fixture.close().await;
+}
+
 /// A lookup in the background has the send lane when the bot wants to send the
 /// closing edit, and then a member clicks. The closing edit does not go before the
 /// click. It comes in a later round.
@@ -2207,7 +2239,7 @@ async fn clicks_during_a_silent_call_count(id: u64, call: Call, members: u64, ms
     let job = production(pool, &mock);
     let round = tokio::spawn(async move { job.refresh(GUILD).await });
     sent(&mock, call.1).await;
-    let before = mock.requests().len();
+    let (began, before) = (tokio::time::Instant::now(), mock.requests().len());
     let mut all = tokio::task::JoinSet::new();
     for member in (1_550_102_030_405_064_000 + 10 * id..).take(members as usize) {
         let clicks = clicks(pool, production_executor(pool, &mock));
@@ -2222,6 +2254,9 @@ async fn clicks_during_a_silent_call_count(id: u64, call: Call, members: u64, ms
         .filter(|request| request.path.ends_with("/callback"));
     assert_eq!(callbacks.count(), members as usize, "one callback each");
     assert!(round.await.unwrap().is_err(), "the job reports the call");
+    // Four such calls and three pauses end within the 15 seconds until the next round.
+    let limit = std::time::Duration::from_millis(3_300);
+    assert!(began.elapsed() < limit, "the job gives up in time");
     let later = 1_550_102_030_405_064_009 + 10 * id;
     a_click_counts(pool, &mock, later, &open).await;
 
