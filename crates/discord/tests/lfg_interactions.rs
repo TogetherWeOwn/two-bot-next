@@ -1606,7 +1606,12 @@ async fn durable_select_concurrent_different_posts_serialize_before_the_first_au
         second_result.is_err(),
         "contender must refuse the now-durable divergent receipt: {second_result:?}"
     );
-    for key in ["posts", "roles", "signups"] {
+    // The first join has no confirmed message edit yet, and then it has.
+    let mut posts = before["posts"].clone();
+    assert_eq!(posts[0]["close_refresh_pending"], true);
+    posts[0]["close_refresh_pending"] = json!(false);
+    assert_eq!(after["posts"], posts, "contender changed posts");
+    for key in ["roles", "signups"] {
         assert_eq!(after[key], before[key], "contender changed {key}");
     }
     assert_eq!(after["audits"].as_array().unwrap().len(), 1);
