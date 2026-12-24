@@ -33,6 +33,18 @@ class Findings(unittest.TestCase):
         self.assertEqual(self.kinds("ALTER TABLE t ALTER COLUMN a SET NOT NULL;"), [("drop", "a")])
         self.assertEqual(self.kinds("ALTER TABLE t ALTER COLUMN a TYPE TEXT;"), [("drop", "a")])
 
+    def test_view_function_type_drops_and_renames(self):
+        self.assertEqual(self.kinds("DROP VIEW IF EXISTS web_v1.rank_counts;"), [("drop", "rank_counts")])
+        self.assertEqual(self.kinds("DROP MATERIALIZED VIEW mv_stats;"), [("drop", "mv_stats")])
+        self.assertEqual(self.kinds("ALTER VIEW web_v1.rank_counts RENAME TO rank_counts_v2;"), [("drop", "rank_counts")])
+        self.assertEqual(self.kinds("ALTER VIEW web_v1.rank_counts RENAME COLUMN rank_key TO rk;"), [("drop", "rank_key")])
+        self.assertEqual(self.kinds("DROP FUNCTION IF EXISTS public.live_fn(bigint);"), [("drop", "live_fn")])
+        self.assertEqual(self.kinds('DROP FUNCTION IF EXISTS "public"."live_fn"(bigint), other_fn(int) CASCADE;'), [("drop", "live_fn"), ("drop", "other_fn")])
+        self.assertEqual(self.kinds("ALTER FUNCTION public.live_fn(bigint) RENAME TO old_fn;"), [("drop", "live_fn")])
+        self.assertEqual(self.kinds("ALTER FUNCTION public.live_fn RENAME TO old_fn;"), [("drop", "live_fn")])
+        self.assertEqual(self.kinds("DROP TYPE IF EXISTS rank_kind;"), [("drop", "rank_kind")])
+        self.assertEqual(self.kinds("ALTER TYPE rank_kind RENAME VALUE 'prospect' TO 'rookie';"), [("drop", "prospect")])
+
     def test_safe_statements(self):
         for sql in (
             "CREATE TABLE t (id BIGINT NOT NULL, name TEXT NOT NULL);",
@@ -93,6 +105,14 @@ class Repo(unittest.TestCase):
     def test_missing_base_passes(self):
         self.assertEqual(check.main(["--base", ""]), 0)
         self.assertEqual(check.main(["--base", "0" * 40]), 0)
+
+    def test_dropping_view_used_in_live_code_fails(self):
+        (Path(self.dir) / "sql").mkdir()
+        (Path(self.dir) / "sql/web_v1.sql").write_text("CREATE VIEW web_v1.live_view AS SELECT 1;\n")
+        run("git", "add", "-A", cwd=self.dir)
+        run("git", "commit", "-qm", "add view", cwd=self.dir)
+        self.base = run("git", "rev-parse", "HEAD", cwd=self.dir)
+        self.assertEqual(self.check("DROP VIEW IF EXISTS web_v1.live_view;\n"), 1)
 
 
 if __name__ == "__main__":
