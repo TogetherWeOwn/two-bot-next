@@ -963,3 +963,41 @@ test("a record a full page does not reach reads on from its own position", async
   assert.equal(calls.filter(history).length, 2);
   assert.deepEqual(deletes(calls), [copy]);
 });
+
+const denied = () => Response.json({ guild_id: GUILD, permission_overwrites: [{ id: GUILD, type: 0, allow: "0", deny: READABLE }] });
+for (const { closing, answer, retiredByAnswer } of [
+  { closing: "finds history unreadable", answer: denied, retiredByAnswer: 0 },
+  { closing: "gets a 500", answer: () => new Response(null, { status: 500 }), retiredByAnswer: 0 },
+  { closing: "loses its connection", answer: () => { throw new TypeError("fetch failed"); }, retiredByAnswer: 0 },
+  { closing: "gets a malformed channel", answer: () => Response.json({ guild_id: GUILD }), retiredByAnswer: 0 },
+  // Unknown Channel retires the record that asked. By the second pass every other card is already deleted.
+  { closing: "gets Unknown Channel", answer: () => missing(10003), retiredByAnswer: 1 },
+]) {
+  test(`a page whose closing check ${closing} is proof for no other record`, async (t) => {
+    const messages = MARKERS.map((marker, index) => card(COPY(index), BOT, marker));
+    let armed = false, hidden = false;
+    const run = setup(t, discord((call) => {
+      if (call.method === "DELETE") messages.splice(messages.findIndex(({ id }) => call.path.endsWith(id)), 1);
+      else if (history(call)) {
+        if (!armed) return paged(messages)(call);
+        // Access is lost as this page is read and is back right after the next permission check.
+        armed = false, hidden = true;
+        return Response.json([]);
+      } else if (call.path === `/channels/${CHANNEL}` && hidden) {
+        hidden = false;
+        return answer();
+      }
+    }));
+    await endFive(run);
+    for (let pass = 0; pass < 2; pass++) {
+      armed = true;
+      run.time.now = Math.max(run.time.now, run.state.alarm!);
+      await run.fire();
+    }
+    armed = false;
+    await run.drain(20);
+    t.diagnostic(`cards left: ${messages.length}`);
+    assert.equal(messages.length, retiredByAnswer, "cards left in the channel with no record");
+    assert.deepEqual(run.cards(), []);
+  });
+}
