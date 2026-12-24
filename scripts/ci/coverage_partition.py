@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import hashlib
+import itertools
 import os
 import re
 import resource
@@ -16,6 +17,8 @@ INNER_RUNNER_ENV = "TWO_COV_INNER_RUNNER"
 ARG_BUDGET = 1_000_000
 LIST_TIMEOUT_SECONDS = 300
 OUTPUT_CAP_BYTES = 64 * 1024 * 1024
+# The libtest options that read the next argument as their value.
+VALUE_OPTIONS = {"--color", "--format", "--logfile", "--shuffle-seed", "--skip", "--test-threads", "-Z"}
 
 
 def parse_partition(value):
@@ -82,12 +85,30 @@ def runnable(final, chosen, args):
     return sorted(set(chosen) - set(listing(final + ["--ignored"])))
 
 
-def plan(command, index, count):
-    names = listing(command)
+def split_args(args):
+    """Separate libtest options, with their values, from positional filters."""
+    options, filters = [], []
+    rest = iter(args)
+    for arg in rest:
+        if arg == "--":
+            filters.extend(rest)
+        elif arg in VALUE_OPTIONS:
+            options.extend([arg, *itertools.islice(rest, 1)])
+        else:
+            (options if arg.startswith("-") else filters).append(arg)
+    return options, filters
+
+
+def plan(command, args, index, count):
+    options, filters = split_args(args)
+    names = listing([*command, *options, *filters])
     chosen = select(names, index, count)
     if not chosen:
         return None, names, chosen
-    final = command + ["--exact", *chosen]
+    # The chosen names replace the original filters, which would select their
+    # own tests again. libtest rejects a repeated --exact.
+    exact = [] if "--exact" in options else ["--exact"]
+    final = [*command, *options, *exact, *chosen]
     if sum(len(arg.encode()) + 1 for arg in final) > ARG_BUDGET:
         raise ValueError("libtest argument budget exceeded")
     if listing(final) != chosen:
@@ -109,16 +130,16 @@ def main(argv=None):
                           r"member_moderation_db-[0-9a-f]{16}\Z", argv[0])):
         print(f"{label}: reserved for a dedicated coverage leg", flush=True)
         return 0
-    command = shlex.split(os.environ.get(INNER_RUNNER_ENV, "")) + list(argv)
+    command = [*shlex.split(os.environ.get(INNER_RUNNER_ENV, "")), argv[0]]
     raw = os.environ.get(PARTITION_ENV, "")
     if not raw:
-        os.execvp(command[0], command)
+        os.execvp(command[0], [*command, *argv[1:]])
     try:
         index, count = parse_partition(raw)
         inventory = os.environ.get(INVENTORY_ENV, "")
         if not inventory:
             raise ValueError(f"{INVENTORY_ENV} must name the inventory file")
-        final, names, chosen = plan(command, index, count)
+        final, names, chosen = plan(command, argv[1:], index, count)
         expected = runnable(final, chosen, argv[1:]) if final else []
         digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
         with open(inventory, "a", encoding="utf-8") as record:
