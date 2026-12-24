@@ -119,15 +119,22 @@ impl<W: SequenceWatermark> LiveSnapshotEndpoint<W> {
                 ErrorCode::Malformed,
             )
         })?;
-        let verified = AuthenticatedRequest::verify(
-            &headers.auth,
-            &raw,
-            &scope.keys,
-            SKEW_SECONDS,
-            now_ms(),
-            &mut self.clock.lock().expect("clock lock"),
-        )
-        .map_err(Failure::from_action)?;
+        let verified = {
+            #[expect(
+                clippy::expect_used,
+                reason = "auth clock critical section only reads and advances monotonic timestamps"
+            )]
+            let mut clock = self.clock.lock().expect("clock lock");
+            AuthenticatedRequest::verify(
+                &headers.auth,
+                &raw,
+                &scope.keys,
+                SKEW_SECONDS,
+                now_ms(),
+                &mut clock,
+            )
+            .map_err(Failure::from_action)?
+        };
         let burned = verified
             .burn_durably(&self.store)
             .await
@@ -136,12 +143,16 @@ impl<W: SequenceWatermark> LiveSnapshotEndpoint<W> {
             key_id: &scope.key_id,
             guild_id: scope.guild_id,
         };
-        let grant = burned
-            .authorize_live_snapshot(
-                Some(&authority),
-                &mut self.buckets.lock().expect("buckets lock"),
-            )
-            .map_err(Failure::from_action)?;
+        let grant = {
+            #[expect(
+                clippy::expect_used,
+                reason = "rate-limit bucket critical section performs only infallible counter updates"
+            )]
+            let mut buckets = self.buckets.lock().expect("buckets lock");
+            burned
+                .authorize_live_snapshot(Some(&authority), &mut buckets)
+                .map_err(Failure::from_action)?
+        };
 
         let Some(owner) = self.owner.upgrade() else {
             return Err(Failure::code(ErrorCode::DiscordUnavailable));

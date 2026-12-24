@@ -10,6 +10,8 @@
 //! with keys sorted lexicographically, `undefined` fields dropped, arrays in
 //! order. Hashes of the same snapshot agree across the two implementations.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -165,14 +167,14 @@ fn base64_decode_standard(seg: &str) -> Result<Vec<u8>, ()> {
         &owned
     };
     let bytes = seg.as_bytes();
-    let pad = if bytes.ends_with(b"==") {
-        2
-    } else if bytes.ends_with(b"=") {
-        1
+    let (body, pad) = if let Some(body) = bytes.strip_suffix(b"==") {
+        (body, 2)
+    } else if let Some(body) = bytes.strip_suffix(b"=") {
+        (body, 1)
     } else {
-        0
+        (bytes, 0)
     };
-    if bytes[..bytes.len() - pad].contains(&b'=') {
+    if body.contains(&b'=') {
         return Err(());
     }
     let mut vals = Vec::with_capacity(bytes.len());
@@ -280,7 +282,12 @@ pub const GUILD_CONFIG_FIELDS: &[&str] = &[
 /// matching the TypeScript shape field-for-field.
 pub fn stable(value: &Value) -> String {
     match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) =>
+        {
+            #[expect(
+                clippy::expect_used,
+                reason = "JSON scalar values serialize to UTF-8 strings infallibly"
+            )]
             serde_json::to_string(value).expect("json scalar serialises")
         }
         Value::Array(items) => {
@@ -288,11 +295,18 @@ pub fn stable(value: &Value) -> String {
             format!("[{}]", parts.join(","))
         }
         Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .iter()
-                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), stable(&map[*k])))
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let parts: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "JSON object keys are UTF-8 strings and serialize infallibly"
+                    )]
+                    let encoded_key = serde_json::to_string(k).expect("json key serialises");
+                    format!("{encoded_key}:{}", stable(v))
+                })
                 .collect();
             format!("{{{}}}", parts.join(","))
         }
@@ -303,17 +317,7 @@ pub fn stable(value: &Value) -> String {
 #[must_use]
 pub fn config_hash(value: &Value) -> String {
     let digest = Sha256::digest(stable(value).as_bytes());
-    hex_of(&digest)
-}
-
-fn hex_of(digest: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    hex::encode(digest)
 }
 
 /// The normalised form the seal covers: fixed guild fields, roles/channels/
@@ -749,7 +753,9 @@ fn accepted_spec_value(guild_id: &str) -> Value {
                     });
                     if TEXT_CHANNEL_NAMES.contains(channel) {
                         if let Some(topic) = channel_topic(channel) {
-                            obj["topic"] = Value::String(topic.to_owned());
+                            if let Some(map) = obj.as_object_mut() {
+                                map.insert("topic".to_owned(), Value::String(topic.to_owned()));
+                            }
                         }
                     }
                     obj

@@ -203,7 +203,7 @@ jobs:
         run: |
           python3 scripts/generate_command_reference.py
           cargo fmt --all --check
-          cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+          bash .config/rust-checks.sh clippy-workspace
 
   test:
     name: Release tests

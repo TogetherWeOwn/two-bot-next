@@ -59,6 +59,10 @@ impl Seeding {
             .origin
             .1
             .saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX));
+        #[expect(
+            clippy::expect_used,
+            reason = "voice seeding observer critical section performs only infallible in-memory tracking"
+        )]
         let mut observer = self.observer.lock().expect("voice seeding lock");
         let claims = observer.observe(self.guild, event, cache, live, now);
         if !claims.is_empty() && self.credits.try_send(claims).is_err() {

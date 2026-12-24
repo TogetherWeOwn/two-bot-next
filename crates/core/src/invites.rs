@@ -364,12 +364,7 @@ impl<S: InviteSnapshotStore> InviteTracker<S> {
         now_ms: Option<i64>,
     ) -> Vec<String> {
         let now = now_ms.unwrap_or_else(wall_millis);
-        let last = self
-            .last_observed_ms
-            .lock()
-            .expect("freshness lock")
-            .get(&guild_id)
-            .copied();
+        let last = self.lock_freshness().get(&guild_id).copied();
         let stale = is_snapshot_stale(last, now);
         let prev: HashMap<String, u64> = self
             .store
@@ -391,11 +386,16 @@ impl<S: InviteSnapshotStore> InviteTracker<S> {
         self.store.store_all(guild_id, current);
         let live: HashSet<String> = current.iter().map(|s| s.code.clone()).collect();
         self.store.delete_missing(guild_id, &live);
-        self.last_observed_ms
-            .lock()
-            .expect("freshness lock")
-            .insert(guild_id, now);
+        self.lock_freshness().insert(guild_id, now);
         grew
+    }
+
+    fn lock_freshness(&self) -> std::sync::MutexGuard<'_, HashMap<Snowflake, i64>> {
+        #[expect(
+            clippy::expect_used,
+            reason = "freshness map critical sections only read or insert timestamps"
+        )]
+        self.last_observed_ms.lock().expect("freshness lock")
     }
 
     /// Seed a newly created code without treating it as a complete guild
@@ -488,19 +488,25 @@ impl MemSnapshots {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Snowflake, HashMap<String, InviteState>>> {
+        #[expect(
+            clippy::expect_used,
+            reason = "in-memory snapshot critical sections only read or update map entries"
+        )]
+        self.tables.lock().expect("snapshot lock")
+    }
 }
 
 impl InviteSnapshotStore for MemSnapshots {
     fn load(&self, guild_id: Snowflake) -> Vec<InviteState> {
-        self.tables
-            .lock()
-            .expect("snapshot lock")
+        self.lock()
             .get(&guild_id)
             .map_or_else(Vec::new, |t| t.values().cloned().collect())
     }
 
     fn store_all(&self, guild_id: Snowflake, states: &[InviteState]) {
-        let mut tables = self.tables.lock().expect("snapshot lock");
+        let mut tables = self.lock();
         let table = tables.entry(guild_id).or_default();
         for s in states {
             table.insert(s.code.clone(), s.clone());
@@ -508,12 +514,7 @@ impl InviteSnapshotStore for MemSnapshots {
     }
 
     fn delete_missing(&self, guild_id: Snowflake, live_codes: &HashSet<String>) {
-        if let Some(table) = self
-            .tables
-            .lock()
-            .expect("snapshot lock")
-            .get_mut(&guild_id)
-        {
+        if let Some(table) = self.lock().get_mut(&guild_id) {
             table.retain(|code, _| live_codes.contains(code));
         }
     }

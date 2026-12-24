@@ -329,21 +329,25 @@ impl MemRoomStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MemRooms> {
+        #[expect(
+            clippy::expect_used,
+            reason = "in-memory room store critical sections perform only infallible collection updates"
+        )]
+        self.inner.lock().expect("room store lock")
+    }
 }
 
 impl RoomStore for MemRoomStore {
     fn add_creator(&self, creator: CreatorChannel) {
-        self.inner
-            .lock()
-            .expect("room store lock")
+        self.lock()
             .creators
             .insert((creator.guild_id, creator.channel_id), creator);
     }
 
     fn remove_creator(&self, guild_id: Snowflake, channel_id: Snowflake) -> bool {
-        self.inner
-            .lock()
-            .expect("room store lock")
+        self.lock()
             .creators
             .remove(&(guild_id, channel_id))
             .is_some()
@@ -351,9 +355,7 @@ impl RoomStore for MemRoomStore {
 
     fn creators(&self, guild_id: Snowflake) -> Vec<CreatorChannel> {
         let mut out: Vec<CreatorChannel> = self
-            .inner
             .lock()
-            .expect("room store lock")
             .creators
             .values()
             .filter(|c| c.guild_id == guild_id)
@@ -364,44 +366,26 @@ impl RoomStore for MemRoomStore {
     }
 
     fn creator_for(&self, guild_id: Snowflake, channel_id: Snowflake) -> Option<CreatorChannel> {
-        self.inner
-            .lock()
-            .expect("room store lock")
-            .creators
-            .get(&(guild_id, channel_id))
-            .cloned()
+        self.lock().creators.get(&(guild_id, channel_id)).cloned()
     }
 
     fn add_room(&self, room: VoiceRoom) {
-        self.inner
-            .lock()
-            .expect("room store lock")
+        self.lock()
             .rooms
             .insert((room.guild_id, room.channel_id), room);
     }
 
     fn remove_room(&self, guild_id: Snowflake, channel_id: Snowflake) -> Option<VoiceRoom> {
-        self.inner
-            .lock()
-            .expect("room store lock")
-            .rooms
-            .remove(&(guild_id, channel_id))
+        self.lock().rooms.remove(&(guild_id, channel_id))
     }
 
     fn room_for(&self, guild_id: Snowflake, channel_id: Snowflake) -> Option<VoiceRoom> {
-        self.inner
-            .lock()
-            .expect("room store lock")
-            .rooms
-            .get(&(guild_id, channel_id))
-            .cloned()
+        self.lock().rooms.get(&(guild_id, channel_id)).cloned()
     }
 
     fn rooms_in_guild(&self, guild_id: Snowflake) -> Vec<VoiceRoom> {
         let mut out: Vec<VoiceRoom> = self
-            .inner
             .lock()
-            .expect("room store lock")
             .rooms
             .values()
             .filter(|r| r.guild_id == guild_id)
@@ -413,9 +397,7 @@ impl RoomStore for MemRoomStore {
 
     fn rooms_for_owner(&self, guild_id: Snowflake, owner_id: Snowflake) -> Vec<VoiceRoom> {
         let mut out: Vec<VoiceRoom> = self
-            .inner
             .lock()
-            .expect("room store lock")
             .rooms
             .values()
             .filter(|r| r.guild_id == guild_id && r.owner_id == owner_id)
@@ -426,9 +408,7 @@ impl RoomStore for MemRoomStore {
     }
 
     fn add_companion(&self, companion: TextCompanion) {
-        self.inner
-            .lock()
-            .expect("room store lock")
+        self.lock()
             .companions
             .insert((companion.guild_id, companion.room_channel_id), companion);
     }
@@ -438,11 +418,7 @@ impl RoomStore for MemRoomStore {
         guild_id: Snowflake,
         room_channel_id: Snowflake,
     ) -> Option<TextCompanion> {
-        self.inner
-            .lock()
-            .expect("room store lock")
-            .companions
-            .remove(&(guild_id, room_channel_id))
+        self.lock().companions.remove(&(guild_id, room_channel_id))
     }
 
     fn companion_for(
@@ -450,9 +426,7 @@ impl RoomStore for MemRoomStore {
         guild_id: Snowflake,
         room_channel_id: Snowflake,
     ) -> Option<TextCompanion> {
-        self.inner
-            .lock()
-            .expect("room store lock")
+        self.lock()
             .companions
             .get(&(guild_id, room_channel_id))
             .cloned()
@@ -642,6 +616,14 @@ impl RenameCoalescer {
         Self::default()
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, CoalescerInner> {
+        #[expect(
+            clippy::expect_used,
+            reason = "rename coalescer critical sections perform only infallible map updates"
+        )]
+        self.inner.lock().expect("coalescer lock")
+    }
+
     /// Propose `desired` for `channel_id` whose live name is `current`.
     pub fn propose(
         &self,
@@ -650,7 +632,7 @@ impl RenameCoalescer {
         desired: &str,
         _now_ms: u64,
     ) -> ProposeOutcome {
-        let mut inner = self.inner.lock().expect("coalescer lock");
+        let mut inner = self.lock();
         if desired == current {
             inner.pending.remove(&channel_id);
             return ProposeOutcome::Unchanged;
@@ -670,7 +652,7 @@ impl RenameCoalescer {
     /// Names ready to apply now: pending, and the channel's rename budget
     /// has recovered. Drains them and stamps the budget.
     pub fn take_due(&self, now_ms: u64) -> Vec<(Snowflake, String)> {
-        let mut inner = self.inner.lock().expect("coalescer lock");
+        let mut inner = self.lock();
         let mut due = Vec::new();
         let ready: Vec<Snowflake> = inner
             .pending
@@ -695,7 +677,7 @@ impl RenameCoalescer {
 
     /// Forget a deleted channel, including its pending name and budget.
     pub fn forget(&self, channel_id: Snowflake) {
-        let mut inner = self.inner.lock().expect("coalescer lock");
+        let mut inner = self.lock();
         inner.pending.remove(&channel_id);
         inner.applied_at_ms.remove(&channel_id);
     }
@@ -703,7 +685,7 @@ impl RenameCoalescer {
     /// Pending renames held back by the budget. Diagnostics and tests.
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.inner.lock().expect("coalescer lock").pending.len()
+        self.lock().pending.len()
     }
 
     /// The still-queued rename for one channel, if any. The folded-duplicate
@@ -712,9 +694,7 @@ impl RenameCoalescer {
     /// name, so a diverged entry cannot hold a name forever.
     #[must_use]
     pub fn pending_for(&self, channel_id: Snowflake) -> Option<String> {
-        self.inner
-            .lock()
-            .expect("coalescer lock")
+        self.lock()
             .pending
             .get(&channel_id)
             .map(|pending| pending.name.clone())
@@ -1028,7 +1008,9 @@ impl QueueInner {
                 .iter()
                 .position(|q| q.action.channel_id() == Some(*channel_id))
             {
-                action.action = queue.remove(index).expect("pending rename").action;
+                if let Some(removed) = queue.remove(index) {
+                    action.action = removed.action;
+                }
             }
         }
         queue.push_front(action);
@@ -1055,12 +1037,20 @@ impl ActionQueue {
         Self::default()
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueInner> {
+        #[expect(
+            clippy::expect_used,
+            reason = "action queue critical sections perform only infallible collection updates"
+        )]
+        self.inner.lock().expect("queue lock")
+    }
+
     /// Enqueue a write; returns its id. Always admits, with no pending cap.
     /// All current production producers use this path to preserve accepted
     /// commands and lifecycle writes. [`Self::try_enqueue`] is an opt-in API
     /// for future sheddable producers, not an enforced production queue bound.
     pub fn enqueue(&self, guild_id: Snowflake, action: RoomAction) -> u64 {
-        let mut inner = self.inner.lock().expect("queue lock");
+        let mut inner = self.lock();
         if let Some(id) = Self::coalesce_pending(&mut inner, guild_id, &action) {
             return id;
         }
@@ -1076,7 +1066,7 @@ impl ActionQueue {
     /// pending entry) are not refusals: they return the existing id without
     /// touching the counter, even past the cap.
     pub fn try_enqueue(&self, guild_id: Snowflake, action: RoomAction) -> Option<u64> {
-        let mut inner = self.inner.lock().expect("queue lock");
+        let mut inner = self.lock();
         if let Some(id) = Self::coalesce_pending(&mut inner, guild_id, &action) {
             return Some(id);
         }
@@ -1094,7 +1084,7 @@ impl ActionQueue {
     /// coalescing overwrites are not refusals.
     #[must_use]
     pub fn overflow_dropped(&self) -> u64 {
-        self.inner.lock().expect("queue lock").overflow_dropped
+        self.lock().overflow_dropped
     }
 
     /// Overwrite a still-queued entry the new action supersedes, returning
@@ -1174,7 +1164,7 @@ impl ActionQueue {
     /// every completion via `mark_succeeded`, `mark_rate_limited` or
     /// `mark_failed` before another write for that guild can begin.
     pub fn pop_due(&self, guild_id: Snowflake, now_ms: u64) -> Option<QueuedAction> {
-        let mut inner = self.inner.lock().expect("queue lock");
+        let mut inner = self.lock();
         if inner.in_flight.contains_key(&guild_id) {
             return None;
         }
@@ -1247,7 +1237,7 @@ impl ActionQueue {
 
     /// Release a successful write. Duplicate/stale completions are ignored.
     pub fn mark_succeeded(&self, action: &QueuedAction) -> bool {
-        let mut inner = self.inner.lock().expect("queue lock");
+        let mut inner = self.lock();
         let ok = Self::release(&mut inner, action);
         if ok {
             inner.enqueued_at.remove(&action.id);
@@ -1274,7 +1264,7 @@ impl ActionQueue {
         now_ms: u64,
         action: QueuedAction,
     ) -> bool {
-        let mut inner = self.inner.lock().expect("queue lock");
+        let mut inner = self.lock();
         if guild_id != action.guild_id || !Self::release(&mut inner, &action) {
             return false;
         }
@@ -1294,7 +1284,7 @@ impl ActionQueue {
     /// The executor failed without a 429: requeue at the front with
     /// backoff, or dead-letter after [`QUEUE_MAX_ATTEMPTS`].
     pub fn mark_failed(&self, action: QueuedAction, reason: String, now_ms: u64) -> bool {
-        let mut inner = self.inner.lock().expect("queue lock");
+        let mut inner = self.lock();
         if !Self::release(&mut inner, &action) {
             return false;
         }
@@ -1330,7 +1320,7 @@ impl ActionQueue {
     /// across the whole dispatch, so in-flight needs no fence of its own.
     #[must_use]
     pub fn has_queued_kick(&self, vote_id: Snowflake) -> bool {
-        let inner = self.inner.lock().expect("queue lock");
+        let inner = self.lock();
         [&inner.urgent, &inner.deferred].iter().any(|lanes| {
             lanes.values().any(|queue| {
                 queue.iter().any(|queued| {
@@ -1349,7 +1339,7 @@ impl ActionQueue {
     /// coalescer but not yet dispatched still blocks a folded duplicate.
     #[must_use]
     pub fn queued_rename_for(&self, guild_id: Snowflake, channel_id: Snowflake) -> Option<String> {
-        let inner = self.inner.lock().expect("queue lock");
+        let inner = self.lock();
         inner.deferred.get(&guild_id).and_then(|queue| {
             queue.iter().find_map(|queued| match &queued.action {
                 RoomAction::RenameRoom {
@@ -1364,37 +1354,25 @@ impl ActionQueue {
     /// Access lost on a room (spec V1): its actions wait, nothing retries.
     /// Returns true only when the lane changes from active to suspended.
     pub fn suspend(&self, guild_id: Snowflake, channel_id: Snowflake) -> bool {
-        self.inner
-            .lock()
-            .expect("queue lock")
-            .suspended
-            .insert((guild_id, channel_id))
+        self.lock().suspended.insert((guild_id, channel_id))
     }
 
     /// Access restored: pending actions for the room may run again.
     /// Returns true only when the lane changes from suspended to active.
     pub fn resume(&self, guild_id: Snowflake, channel_id: Snowflake) -> bool {
-        self.inner
-            .lock()
-            .expect("queue lock")
-            .suspended
-            .remove(&(guild_id, channel_id))
+        self.lock().suspended.remove(&(guild_id, channel_id))
     }
 
     #[must_use]
     pub fn is_suspended(&self, guild_id: Snowflake, channel_id: Snowflake) -> bool {
-        self.inner
-            .lock()
-            .expect("queue lock")
-            .suspended
-            .contains(&(guild_id, channel_id))
+        self.lock().suspended.contains(&(guild_id, channel_id))
     }
 
     /// Drop every pending action touching the channel (room deleted by hand
     /// or forgotten by reconcile). Returns the dropped actions' ids so
     /// callers can settle their waiters instead of leaving them orphaned.
     pub fn drain_for_channel(&self, guild_id: Snowflake, channel_id: Snowflake) -> Vec<u64> {
-        let mut inner = self.inner.lock().expect("queue lock");
+        let mut inner = self.lock();
         let mut dropped = Vec::new();
         for lane in [true, false] {
             let queue = if lane {
@@ -1430,9 +1408,7 @@ impl ActionQueue {
     /// Whether the guild is waiting out a Discord rate limit.
     #[must_use]
     pub fn backed_off(&self, guild_id: Snowflake, now_ms: u64) -> bool {
-        self.inner
-            .lock()
-            .expect("queue lock")
+        self.lock()
             .guild_not_before_ms
             .get(&guild_id)
             .is_some_and(|t| now_ms < *t)
@@ -1441,7 +1417,7 @@ impl ActionQueue {
     /// Pending (urgent, deferred) counts for the guild. Diagnostics/tests.
     #[must_use]
     pub fn pending_counts(&self, guild_id: Snowflake) -> (usize, usize) {
-        let inner = self.inner.lock().expect("queue lock");
+        let inner = self.lock();
         let len = |m: &HashMap<Snowflake, VecDeque<QueuedAction>>| {
             m.get(&guild_id).map_or(0, VecDeque::len)
         };
@@ -1455,7 +1431,7 @@ impl ActionQueue {
     /// is hung.
     #[must_use]
     pub fn oldest_pending_at(&self, guild_id: Snowflake) -> Option<std::time::Instant> {
-        let inner = self.inner.lock().expect("queue lock");
+        let inner = self.lock();
         [&inner.urgent, &inner.deferred]
             .iter()
             .filter_map(|lanes| lanes.get(&guild_id))
@@ -1479,13 +1455,13 @@ impl ActionQueue {
     /// [`Self::failed_dropped`]).
     #[must_use]
     pub fn failed(&self) -> Vec<FailedAction> {
-        self.inner.lock().expect("queue lock").failed.clone()
+        self.lock().failed.clone()
     }
 
     /// Dead letters evicted by the cap so far.
     #[must_use]
     pub fn failed_dropped(&self) -> u64 {
-        self.inner.lock().expect("queue lock").failed_dropped
+        self.lock().failed_dropped
     }
 }
 

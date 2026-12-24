@@ -1781,6 +1781,10 @@ impl MemberQueues {
         Fut: Future<Output = T> + Send,
     {
         let lock = {
+            #[expect(
+                clippy::expect_used,
+                reason = "member queue map critical sections only prune weak refs and insert entries"
+            )]
             let mut locks = self.locks.lock().expect("member queues lock");
             locks.retain(|_, lock| lock.strong_count() > 0);
             let entry = locks
@@ -1814,6 +1818,10 @@ impl MemMemberStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, MemInner> {
+        #[expect(
+            clippy::expect_used,
+            reason = "in-memory moderation store critical sections perform only infallible map updates"
+        )]
         self.inner.lock().expect("mem moderation store lock")
     }
 
@@ -2029,7 +2037,11 @@ impl MemberModerationStore for MemMemberStore {
                 }
             }
         }
-        inner.bans.get_mut(request_id).expect("checked ban").state = BanState::Accepted;
+        let ban = inner
+            .bans
+            .get_mut(request_id)
+            .ok_or_else(|| StoreError::new("ban record missing after validation"))?;
+        ban.state = BanState::Accepted;
         Ok(())
     }
 
@@ -2074,8 +2086,12 @@ impl MemberModerationStore for MemMemberStore {
                 "historical reconciliation audit already exists",
             ));
         }
+        let ban = inner
+            .bans
+            .get_mut(request_id)
+            .ok_or_else(|| StoreError::new("ban record missing after validation"))?;
+        ban.state = BanState::Accepted;
         inner.audits.push(audit);
-        inner.bans.get_mut(request_id).expect("checked ban").state = BanState::Accepted;
         if let Some(job) = inner.unbans.get_mut(request_id) {
             if job.guild_id == guild_id
                 && job.user_id == user_id
@@ -2264,7 +2280,7 @@ impl MemberModerationStore for MemMemberStore {
                     }
                     inner.claim_sequence += 1;
                     let token = format!("mem-{}", inner.claim_sequence);
-                    let stored = inner.unbans.get_mut(&id).expect("checked schedule");
+                    let stored = inner.unbans.get_mut(&id)?;
                     stored.state = UnbanState::Running;
                     stored.claim_token = Some(token.clone());
                     Some(UnbanJob {
@@ -2356,10 +2372,11 @@ impl MemberModerationStore for MemMemberStore {
                 .checked_add(1)
                 .ok_or_else(|| StoreError::new("unban retry generation exhausted"))?;
             inner.ban_sequence = generation;
-            let row = inner.unbans.get_mut(request_id).expect("checked claim");
-            row.state = UnbanState::Pending;
-            row.claim_token = None;
-            row.retry_generation = Some(generation);
+            if let Some(row) = inner.unbans.get_mut(request_id) {
+                row.state = UnbanState::Pending;
+                row.claim_token = None;
+                row.retry_generation = Some(generation);
+            }
         }
         Ok(())
     }
@@ -2419,36 +2436,34 @@ impl MockMemberDiscord {
         Self::default()
     }
 
+    fn lock(&self) -> MutexGuard<'_, MockInner> {
+        #[expect(
+            clippy::expect_used,
+            reason = "mock Discord double critical sections only record calls and scripted errors"
+        )]
+        self.inner.lock().expect("mock discord lock")
+    }
+
     /// Fail every call to `method` (`"ban"`, `"unban"`, `"kick"`,
     /// `"timeout"`) with `err` until [`MockMemberDiscord::clear_failure`]
     /// removes the entry.
     pub fn fail_with(&self, method: &'static str, err: DiscordError) {
-        self.inner
-            .lock()
-            .expect("mock discord lock")
-            .fail
-            .insert(method, err);
+        self.lock().fail.insert(method, err);
     }
 
     /// Remove a scripted failure.
     pub fn clear_failure(&self, method: &'static str) {
-        self.inner
-            .lock()
-            .expect("mock discord lock")
-            .fail
-            .remove(method);
+        self.lock().fail.remove(method);
     }
 
     /// Every Discord call attempted, in order.
     pub fn calls(&self) -> Vec<DiscordCall> {
-        self.inner.lock().expect("mock discord lock").calls.clone()
+        self.lock().calls.clone()
     }
 
     /// How many times `method` was attempted.
     pub fn call_count(&self, method: &'static str) -> usize {
-        self.inner
-            .lock()
-            .expect("mock discord lock")
+        self.lock()
             .calls
             .iter()
             .filter(|c| match c {
@@ -2461,7 +2476,7 @@ impl MockMemberDiscord {
     }
 
     fn attempt(&self, method: &'static str, call: DiscordCall) -> Result<(), DiscordError> {
-        let mut inner = self.inner.lock().expect("mock discord lock");
+        let mut inner = self.lock();
         inner.calls.push(call);
         inner.fail.get(method).cloned().map_or(Ok(()), Err)
     }

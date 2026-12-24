@@ -819,7 +819,7 @@ printf '%s\\n' "$1" >> "{runs_log}"
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             ran = runs_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(ran.count("clippy"), 2, ran)
+            self.assertEqual(ran.count("clippy"), 4, ran)
             self.assertEqual(ran.count("check"), 1, ran)
             self.assertEqual(ran.count("doc"), 1, ran)
 
@@ -1282,6 +1282,39 @@ exit 2
             self.assertNotIn('"type":"attached"', res.stderr)
             self.assertNotIn('"type":"stderr"', res.stderr)
             self.assertEqual(git(remote, "branch", "--list", "feat/boat-json").stdout.strip(), "")
+
+    def test_clippy_commands_enforce_production_lib_bins_strictly_before_tests(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self.make_synthetic_repo(td)
+            invocations = Path(td) / "clippy-args.log"
+            bin_dir = self.make_stub_bin(
+                td,
+                f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "{invocations}"
+exit 0
+""",
+            )
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            for subcmd in ("clippy-workspace", "clippy-core-db"):
+                proc = subprocess.run(
+                    ["bash", ".config/rust-checks.sh", subcmd],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = invocations.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 4, lines)
+            self.assertIn("--workspace --lib --bins --all-features --locked -- -D warnings", lines[0])
+            self.assertNotIn("-A clippy::unwrap_used", lines[0])
+            self.assertNotIn("-A clippy::expect_used", lines[0])
+            self.assertIn("--workspace --tests --examples --benches --all-features --locked", lines[1])
+            self.assertIn("-p two-bot-core --features db --lib --bins --locked -- -D warnings", lines[2])
+            self.assertNotIn("-A clippy::unwrap_used", lines[2])
+            self.assertNotIn("-A clippy::expect_used", lines[2])
+            self.assertIn("-p two-bot-core --features db --tests --examples --benches --locked", lines[3])
 
 
 if __name__ == "__main__":

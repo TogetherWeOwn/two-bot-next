@@ -65,12 +65,20 @@ impl VoiceReceipts {
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        #[expect(
+            clippy::expect_used,
+            reason = "voice receipt state critical sections perform only infallible collection updates"
+        )]
+        self.state.lock().expect("voice receipts")
+    }
+
     /// Call once for each received dispatch, before it is handed to the writer.
     pub fn observe(&self, event: &Event, observed_at: &str) {
         let Some(at) = two_bot_core::parse_iso_millis(observed_at) else {
             return;
         };
-        let mut state = self.state.lock().expect("voice receipts");
+        let mut state = self.lock_state();
         state.since_ms.get_or_insert(at);
         match event {
             Event::Ready(_) => {
@@ -120,7 +128,7 @@ impl VoiceReceipts {
 
     /// Forget what is older than a day, also when no voice event arrives.
     pub fn expire(&self, now_ms: i64) {
-        self.state.lock().expect("voice receipts").prune(now_ms);
+        self.lock_state().prune(now_ms);
     }
 
     #[cfg(test)]
@@ -138,7 +146,7 @@ impl VoiceReceipts {
         sessions: &[VoiceSession],
     ) -> CaptureReport {
         let (received, since_ms) = {
-            let mut state = self.state.lock().expect("voice receipts");
+            let mut state = self.lock_state();
             state.prune(read_at_ms);
             let window = read_at_ms - WINDOW_MS..read_at_ms - SETTLE_MS;
             let received: Vec<Boundary> = state

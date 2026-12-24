@@ -268,7 +268,13 @@ impl MemberDelta {
 
 fn quoted_list(ids: &[String]) -> String {
     ids.iter()
-        .map(|id| serde_json::to_string(id).expect("string serializes"))
+        .map(|id| {
+            #[expect(
+                clippy::expect_used,
+                reason = "UTF-8 strings serialize to JSON infallibly"
+            )]
+            serde_json::to_string(id).expect("string serializes")
+        })
         .collect::<Vec<_>>()
         .join(",")
 }

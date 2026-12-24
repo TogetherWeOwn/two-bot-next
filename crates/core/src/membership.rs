@@ -3,6 +3,7 @@
 //! Occurrence determines join attribution; observation determines presence.
 //! REST may reconfirm an old join without inventing a new occurrence. All
 //! comparisons retain PostgreSQL's microsecond precision, not epoch millis.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
@@ -34,16 +35,39 @@ pub struct MembershipClock {
     last_micros: std::sync::Mutex<Option<i128>>,
 }
 
+/// Microsecond bounds for years `0000..=9999` UTC (`0000-01-01T00:00:00.000000Z`
+/// through `9999-12-31T23:59:59.999999Z`), matching [`normalize_timestamp`].
+const MIN_CLOCK_MICROS: i128 = -62_167_219_200_000_000;
+const MAX_CLOCK_MICROS: i128 = 253_402_300_799_999_999;
+
+fn format_utc_micros(utc: OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.microsecond()
+    )
+}
+
 impl MembershipClock {
     pub fn next_at(&self, wall_millis: i64) -> String {
+        #[expect(
+            clippy::expect_used,
+            reason = "membership clock critical section performs only infallible integer arithmetic"
+        )]
         let mut last = self.last_micros.lock().expect("membership clock");
-        let wall = i128::from(wall_millis) * 1000;
-        let next = last.map_or(wall, |previous| wall.max(previous + 1));
+        let wall = (i128::from(wall_millis) * 1000).clamp(MIN_CLOCK_MICROS, MAX_CLOCK_MICROS);
+        let next = last
+            .map_or(wall, |previous| wall.max(previous.saturating_add(1)))
+            .clamp(MIN_CLOCK_MICROS, MAX_CLOCK_MICROS);
         *last = Some(next);
         let time = OffsetDateTime::from_unix_timestamp_nanos(next * 1000)
-            .expect("supported membership clock range");
-        normalize_timestamp(&time.format(&Rfc3339).expect("UTC timestamp"))
-            .expect("microsecond timestamp")
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        format_utc_micros(time)
     }
 }
 
@@ -72,11 +96,13 @@ pub fn normalize_timestamp(value: &str) -> Option<String> {
     // The parser truncates after nine fractional digits. Check the original
     // fraction so submicrosecond evidence cannot disappear during parsing.
     if input.as_bytes().get(19) == Some(&b'.')
-        && input.as_bytes()[20..]
-            .iter()
-            .take_while(|digit| digit.is_ascii_digit())
-            .skip(6)
-            .any(|digit| *digit != b'0')
+        && input.as_bytes().get(20..).is_some_and(|fraction| {
+            fraction
+                .iter()
+                .take_while(|digit| digit.is_ascii_digit())
+                .skip(6)
+                .any(|digit| *digit != b'0')
+        })
     {
         return None;
     }
@@ -86,16 +112,7 @@ pub fn normalize_timestamp(value: &str) -> Option<String> {
     if !(0..=9999).contains(&utc.year()) || utc.nanosecond() % 1000 != 0 {
         return None;
     }
-    Some(format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
-        utc.year(),
-        u8::from(utc.month()),
-        utc.day(),
-        utc.hour(),
-        utc.minute(),
-        utc.second(),
-        utc.microsecond()
-    ))
+    Some(format_utc_micros(utc))
 }
 
 /// Observation hints deliberately use the legacy UTC 3–6 digit wire shape.
@@ -156,14 +173,16 @@ pub fn set_observation(row: &mut StoredRow, hint: &str) {
     if !is_membership(row.event_type) || valid_observation(hint).is_none() {
         return;
     }
-    if !row
-        .metadata
-        .as_ref()
-        .is_some_and(serde_json::Value::is_object)
-    {
-        row.metadata = Some(serde_json::json!({}));
+    match row.metadata.as_mut() {
+        Some(serde_json::Value::Object(map)) => {
+            map.insert("membershipObservedAt".to_owned(), hint.into());
+        }
+        _ => {
+            let mut map = serde_json::Map::new();
+            map.insert("membershipObservedAt".to_owned(), hint.into());
+            row.metadata = Some(serde_json::Value::Object(map));
+        }
     }
-    row.metadata.as_mut().expect("object metadata")["membershipObservedAt"] = hint.into();
 }
 
 /// Rebuild from immutable occurrences plus monotonic observation metadata.
@@ -242,5 +261,46 @@ impl MembershipProjection {
                 .and_then(|(_, r)| normalize_timestamp(&r.occurred_at)),
             inactive_flagged_at,
         })
+    }
+}
+
+#[cfg(test)]
+mod panic_regression_tests {
+    use super::*;
+
+    #[test]
+    fn membership_clock_clamps_extreme_wall_millis_without_panicking() {
+        let min_clock = MembershipClock::default();
+        let min_ts = min_clock.next_at(i64::MIN);
+        assert_eq!(min_ts, "0000-01-01T00:00:00.000000Z");
+        assert_eq!(normalize_timestamp(&min_ts), Some(min_ts.clone()));
+
+        let max_clock = MembershipClock::default();
+        let max_ts = max_clock.next_at(i64::MAX);
+        assert_eq!(max_ts, "9999-12-31T23:59:59.999999Z");
+        let second_max_ts = max_clock.next_at(i64::MAX);
+        assert_eq!(second_max_ts, "9999-12-31T23:59:59.999999Z");
+    }
+
+    #[test]
+    fn set_observation_replaces_non_object_metadata_without_panicking() {
+        let mut row = StoredRow {
+            guild_id: 1,
+            member_id: Some(2),
+            event_type: EventType::MemberJoin,
+            source: "gateway".to_owned(),
+            occurred_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            dedupe_token: None,
+            metadata: Some(serde_json::json!(["unexpected"])),
+            idempotency_key: "k1".to_owned(),
+        };
+        set_observation(&mut row, "2026-01-02T00:00:00.000Z");
+        assert_eq!(
+            row.metadata
+                .as_ref()
+                .and_then(|v| v.get("membershipObservedAt"))
+                .and_then(serde_json::Value::as_str),
+            Some("2026-01-02T00:00:00.000Z")
+        );
     }
 }

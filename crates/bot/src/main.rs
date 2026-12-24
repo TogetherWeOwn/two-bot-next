@@ -20,6 +20,10 @@ mod backup_cli_pool_open_tests;
 #[cfg(test)]
 mod backup_stable_error_codes_acceptance_tests;
 mod command_analytics;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3650, #3607, #3500, #3486, and #3451 edit this module; audited 0 outside-data panics"
+)]
 mod command_runtime;
 #[cfg(test)]
 mod command_runtime_tests;
@@ -49,8 +53,16 @@ mod event_social;
 mod eventsub_delivery;
 mod eventsub_http;
 mod eventsub_reconcile;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3486 edits this module; audited 0 outside-data panics"
+)]
 mod feed_jobs;
 mod game_night;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3650, #3640, #3500, and #3486 edit this module; audited 0 outside-data panics"
+)]
 mod gateway;
 mod gateway_capture;
 mod gateway_lifecycle_capture;
@@ -69,9 +81,17 @@ mod giveaway_runtime;
 mod home_stats_command;
 #[cfg(test)]
 mod hotpath_settings_test_support;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
+)]
 mod interaction_admission;
 #[cfg(test)]
 mod interaction_composition_tests;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3650, #3619, #3486, and #3451 edit this module; audited 0 outside-data panics"
+)]
 mod internal_action_http;
 pub use internal_action_http::live_snapshot::LiveSnapshotEndpoint;
 mod event_store_metrics;
@@ -133,6 +153,10 @@ mod retention_jobs;
 #[cfg(test)]
 mod retention_runtime_tests;
 mod roster_watch;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3486 edits this module; audited 0 outside-data panics"
+)]
 mod schedule_runtime;
 mod scheduled_jobs;
 mod server;
@@ -152,6 +176,10 @@ mod staging_music_fixture_reconcile;
 mod steam_jobs;
 #[cfg(test)]
 mod ticket_component_admission_acceptance_tests;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3650 and #3500 edit this module; audited 0 outside-data panics"
+)]
 mod ticket_runtime;
 #[cfg(test)]
 #[path = "../../core/tests/support/tracing_capture.rs"]
@@ -502,14 +530,30 @@ async fn run(cli_args: &[String], row_staging: bool) {
     let receiver = match receiver_config {
         Some(mut receiver_config) => {
             let token = internal_receiver_prerequisites(&config, receiver_config.web_jobs_guild())
-                .expect("validated receiver prerequisites");
-            let pool = store
-                .as_ref()
-                .expect("required receiver store")
-                .pool()
-                .clone();
+                .unwrap_or_else(|_| {
+                    tracing::error!(
+                        error_class = "receiver_prerequisites_invalid",
+                        "internal-action startup refused"
+                    );
+                    std::process::exit(1);
+                });
+            let Some(db) = store.as_ref() else {
+                tracing::error!(
+                    error_class = "receiver_store_missing",
+                    "internal-action startup refused"
+                );
+                std::process::exit(1);
+            };
+            let pool = db.pool().clone();
             let snapshot = receiver_config.take_live_snapshot_key().map(|key| {
-                let guild = twilight_model::id::Id::new(config.guild_id.expect("validated guild"));
+                let Some(guild_id) = config.guild_id.and_then(std::num::NonZeroU64::new) else {
+                    tracing::error!(
+                        error_class = "receiver_prerequisites_invalid",
+                        "internal-action startup refused"
+                    );
+                    std::process::exit(1);
+                };
+                let guild = twilight_model::id::Id::from(guild_id);
                 let (live, _) = two_bot::live_gateway::LiveGateway::for_guild(guild, pool.clone());
                 let owner = Arc::new(RwLock::new(live));
                 let snapshot = LiveSnapshotEndpoint::new(
@@ -651,30 +695,31 @@ async fn run(cli_args: &[String], row_staging: bool) {
     let mut latch_rx = shutdown.subscribe();
     let latch_observer = tokio::spawn(async move {
         let _ = latch_rx.wait_for(|latched| *latched).await;
-        *latch_mark_task.lock().expect("latch mark") = Some(Instant::now());
+        *lock_latch_mark(&latch_mark_task) = Some(Instant::now());
     });
     let worker_supervisors: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let automod_slot: automod_gateway::Slot = Arc::default();
-    let gateway_task = if let Ok((token, _, guild_id)) = gateway_prerequisites(&config) {
-        let token = token.to_owned();
-        let failure_slot = state.failure.clone();
-        let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
-        let statbot_capture_writers = Arc::clone(&state.statbot_capture_writers);
-        let music_callback = state.music_callback();
-        let state = Arc::clone(&gateway);
-        let slot = Arc::clone(&automod_slot);
-        let voice_cache = Arc::clone(&voice_cache);
-        let gateway_membership = Arc::clone(&membership);
-        let self_roles = self_roles.clone();
-        let member = member.clone();
-        let linger_stop = stopping.clone();
-        let worker_shutdown = shutdown.clone();
-        let worker_supervisors_task = Arc::clone(&worker_supervisors);
-        let gateway_span = logging::gateway_span(guild_id);
-        let task = async move {
-            let outcome: Result<Result<(), gateway_failure::StepFailure>, _> =
+    let gateway_task = match gateway_prerequisites(&config) {
+        Ok((token, _, guild_id)) => {
+            let token = token.to_owned();
+            let failure_slot = state.failure.clone();
+            let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
+            let statbot_capture_writers = Arc::clone(&state.statbot_capture_writers);
+            let music_callback = state.music_callback();
+            let state = Arc::clone(&gateway);
+            let slot = Arc::clone(&automod_slot);
+            let voice_cache = Arc::clone(&voice_cache);
+            let gateway_membership = Arc::clone(&membership);
+            let self_roles = self_roles.clone();
+            let member = member.clone();
+            let linger_stop = stopping.clone();
+            let worker_shutdown = shutdown.clone();
+            let worker_supervisors_task = Arc::clone(&worker_supervisors);
+            let gateway_span = logging::gateway_span(guild_id);
+            let task = async move {
+                let outcome: Result<Result<(), gateway_failure::StepFailure>, _> =
                 std::panic::AssertUnwindSafe(async {
                     let db = store.ok_or_else(|| {
                         step_failure(
@@ -686,7 +731,15 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         )
                     })?;
                     let gateway_db = open_checkpoint_pool
-                        .expect("configured gateway has a checkpoint pool result")
+                        .ok_or_else(|| {
+                            step_failure(
+                                FailureClass::GatewayPoolConnectFailed,
+                                "gateway_pool_connect",
+                                sqlx::Error::InvalidArgument(
+                                    "checkpoint pool missing for configured gateway".into(),
+                                ),
+                            )
+                        })?
                         .await
                         .unwrap_or_else(|_| {
                             Err(sqlx::Error::InvalidArgument(
@@ -883,10 +936,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         guild_id,
                         worker_shutdown.subscribe(),
                     );
-                    worker_supervisors_task
-                        .lock()
-                        .expect("worker supervisors")
-                        .push(raid_supervisor);
+                    lock_worker_supervisors(&worker_supervisors_task).push(raid_supervisor);
                     let (join_chain, risk_supervisor) = join_risk_runtime::chain_from_env(
                         pool.clone(),
                         raid_executor.clone(),
@@ -896,10 +946,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     );
                     pipeline.set_join_observer(join_chain);
                     if let Some(supervisor) = risk_supervisor {
-                        worker_supervisors_task
-                            .lock()
-                            .expect("worker supervisors")
-                            .push(supervisor);
+                        lock_worker_supervisors(&worker_supervisors_task).push(supervisor);
                     }
                     if let Some((containment, supervisor)) = containment_runtime::start_from_env(
                         pool.clone(),
@@ -907,10 +954,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         guild_id,
                         worker_shutdown.subscribe(),
                     ) {
-                        worker_supervisors_task
-                            .lock()
-                            .expect("worker supervisors")
-                            .push(supervisor);
+                        lock_worker_supervisors(&worker_supervisors_task).push(supervisor);
                         pipeline.set_audit_entry_observer(containment);
                     }
                     let vars: std::collections::HashMap<String, String> =
@@ -1078,35 +1122,43 @@ async fn run(cli_args: &[String], row_staging: bool) {
                 })
                 .catch_unwind()
                 .await;
-            let failed = match outcome {
-                Ok(Ok(())) => None,
-                Ok(Err(failed)) => Some(failed),
-                Err(_) => Some(step_failure(
-                    FailureClass::GatewayTaskPanicked,
-                    "gateway_panic",
-                    sqlx::Error::InvalidArgument("gateway task panicked".into()),
-                )),
-            };
-            match failed {
-                None => Ok(()),
-                Some(failed) => {
-                    let linger = shutdown::failure_linger(failed.class);
-                    publish_gateway_failure(&state, &failure_slot, &failed, linger_stop, linger)
+                let failed = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(failed)) => Some(failed),
+                    Err(_) => Some(step_failure(
+                        FailureClass::GatewayTaskPanicked,
+                        "gateway_panic",
+                        sqlx::Error::InvalidArgument("gateway task panicked".into()),
+                    )),
+                };
+                match failed {
+                    None => Ok(()),
+                    Some(failed) => {
+                        let linger = shutdown::failure_linger(failed.class);
+                        publish_gateway_failure(
+                            &state,
+                            &failure_slot,
+                            &failed,
+                            linger_stop,
+                            linger,
+                        )
                         .await;
-                    Err(failed.error)
+                        Err(failed.error)
+                    }
                 }
-            }
-        };
-        Some(tokio::spawn(task.instrument(gateway_span)))
-    } else {
-        *gateway.write().await = GatewayState::Unconfigured;
-        info!(
-            msg = "gateway_parked",
-            missing = gateway_prerequisites(&config).unwrap_err(),
-            status = ?ComponentStatus::Down,
-            "gateway prerequisites missing; gateway parked, /readyz reports down"
-        );
-        None
+            };
+            Some(tokio::spawn(task.instrument(gateway_span)))
+        }
+        Err(missing) => {
+            *gateway.write().await = GatewayState::Unconfigured;
+            info!(
+                msg = "gateway_parked",
+                missing,
+                status = ?ComponentStatus::Down,
+                "gateway prerequisites missing; gateway parked, /readyz reports down"
+            );
+            None
+        }
     };
 
     let http = serve(
@@ -1128,15 +1180,11 @@ async fn run(cli_args: &[String], row_staging: bool) {
     };
     activity_drained.send_replace(true);
     latch_observer.abort();
-    let elapsed = latch_mark
-        .lock()
-        .expect("latch mark")
+    let elapsed = lock_latch_mark(&latch_mark)
         .map(|latched_at| latched_at.elapsed())
         .unwrap_or_default();
     eventsub_reconcile::join(reconcile_task, reconcile_join_budget(elapsed)).await;
-    let supervisors = worker_supervisors
-        .lock()
-        .expect("worker supervisors")
+    let supervisors = lock_worker_supervisors(&worker_supervisors)
         .drain(..)
         .collect::<Vec<_>>();
     join_worker_supervisors(supervisors, &latch_mark).await;
@@ -1391,14 +1439,32 @@ fn reconcile_join_budget(elapsed_since_latch: Duration) -> Duration {
 /// remaining budget instead of stacking a fresh drain per worker. A zero
 /// budget still reaps an already-finished supervisor and only aborts one
 /// that outlived the deadline it already had concurrently.
+fn lock_latch_mark(
+    latch_mark: &std::sync::Mutex<Option<Instant>>,
+) -> std::sync::MutexGuard<'_, Option<Instant>> {
+    #[expect(
+        clippy::expect_used,
+        reason = "shutdown latch mark critical sections perform only Option<Instant> reads and writes"
+    )]
+    latch_mark.lock().expect("latch mark")
+}
+
+fn lock_worker_supervisors(
+    supervisors: &std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+) -> std::sync::MutexGuard<'_, Vec<tokio::task::JoinHandle<()>>> {
+    #[expect(
+        clippy::expect_used,
+        reason = "worker supervisor list critical sections perform only Vec push and drain"
+    )]
+    supervisors.lock().expect("worker supervisors")
+}
+
 async fn join_worker_supervisors(
     supervisors: Vec<tokio::task::JoinHandle<()>>,
     latch_mark: &std::sync::Mutex<Option<Instant>>,
 ) {
     for mut supervisor in supervisors {
-        let elapsed = latch_mark
-            .lock()
-            .expect("latch mark")
+        let elapsed = lock_latch_mark(latch_mark)
             .map(|latched_at| latched_at.elapsed())
             .unwrap_or_default();
         let budget = shutdown::deadline().saturating_sub(elapsed);

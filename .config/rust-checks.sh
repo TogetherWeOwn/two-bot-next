@@ -12,8 +12,8 @@ Makefile, and local pre-push hooks.
 
 Subcommands:
   fmt               Check formatting for every workspace package in parallel
-  clippy-workspace  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-  clippy-core-db    cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings
+  clippy-workspace  cargo clippy --workspace (--lib --bins strict; --tests --examples --benches allow unwrap/expect)
+  clippy-core-db    cargo clippy -p two-bot-core --features db (--lib --bins strict; --tests --examples --benches allow unwrap/expect)
   check-bot-test    cargo check --profile test -p two-bot --lib --bins --features two-bot-core/db --locked
   rustdoc           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
   lint              Run clippy-workspace, clippy-core-db, check-bot-test, and rustdoc in parallel lanes
@@ -90,11 +90,21 @@ run_fmt() {
 }
 
 run_clippy_workspace() {
-  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+  cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings
+  cargo clippy --workspace --tests --examples --benches --all-features --locked -- \
+    -D warnings \
+    -A clippy::unwrap_used \
+    -A clippy::expect_used \
+    -A unfulfilled_lint_expectations
 }
 
 run_clippy_core_db() {
-  cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings
+  cargo clippy -p two-bot-core --features db --lib --bins --locked -- -D warnings
+  cargo clippy -p two-bot-core --features db --tests --examples --benches --locked -- \
+    -D warnings \
+    -A clippy::unwrap_used \
+    -A clippy::expect_used \
+    -A unfulfilled_lint_expectations
 }
 
 run_check_bot_test() {

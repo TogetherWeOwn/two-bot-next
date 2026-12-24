@@ -27,6 +27,8 @@
 //! S6 stores), Discord deletion + sanction execution (twilight adapter),
 //! containment/anti-nuke heat scoring (slice 5).
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -309,29 +311,32 @@ fn is_word_gap(c: char) -> bool {
 /// must appear in order (gaps skipped), the character before the first and
 /// after the last must not be a word character (or the string edge).
 fn matches_bad_word(content: &[char], word: &[char]) -> bool {
-    if word.is_empty() || word.len() > content.len() {
+    let Some((&first, tail)) = word.split_first() else {
+        return false;
+    };
+    if word.len() > content.len() {
         return false;
     }
-    for start in 0..content.len() {
-        if start > 0 && is_word_char(content[start - 1]) {
+    for (start, &ch) in content.iter().enumerate() {
+        if start > 0 && content.get(start - 1).is_some_and(|c| is_word_char(*c)) {
             continue;
         }
-        if content[start] != word[0] {
+        if ch != first {
             continue;
         }
         let mut pos = start + 1;
         let mut ok = true;
-        for wc in &word[1..] {
-            while pos < content.len() && is_word_gap(content[pos]) {
+        for &wc in tail {
+            while content.get(pos).is_some_and(|c| is_word_gap(*c)) {
                 pos += 1;
             }
-            if pos >= content.len() || content[pos] != *wc {
+            if content.get(pos) != Some(&wc) {
                 ok = false;
                 break;
             }
             pos += 1;
         }
-        if ok && (pos >= content.len() || !is_word_char(content[pos])) {
+        if ok && content.get(pos).is_none_or(|c| !is_word_char(*c)) {
             return true;
         }
     }
@@ -612,9 +617,17 @@ pub(crate) fn has_external_link(content: &str, allowed: &[String]) -> bool {
     static BARE: OnceLock<Regex> = OnceLock::new();
     static BARE_LEFT_EXCLUSION: OnceLock<Regex> = OnceLock::new();
     let explicit = EXPLICIT.get_or_init(|| {
+        #[expect(
+            clippy::expect_used,
+            reason = "compile-time constant explicit URL regex pattern pinned by unit tests"
+        )]
         Regex::new(r"(?iu)(?:https?://|www\.)[^\s<]+").expect("static explicit URL pattern")
     });
     let bare = BARE.get_or_init(|| {
+        #[expect(
+            clippy::expect_used,
+            reason = "compile-time constant bare-domain regex pattern over static BARE_TLDS pinned by unit tests"
+        )]
         Regex::new(&format!(
             r"(?iu)(?:[\p{{L}}\p{{N}}](?:[\p{{L}}\p{{N}}-]{{0,61}}[\p{{L}}\p{{N}}])?\.)+(?:{})(?:/[^\s<]*)?",
             BARE_TLDS.join("|")
@@ -622,6 +635,10 @@ pub(crate) fn has_external_link(content: &str, allowed: &[String]) -> bool {
         .expect("static bare-domain pattern")
     });
     let excluded = BARE_LEFT_EXCLUSION.get_or_init(|| {
+        #[expect(
+            clippy::expect_used,
+            reason = "compile-time constant bare-domain left-exclusion regex pattern pinned by unit tests"
+        )]
         Regex::new(r"[\p{L}\p{N}@._/\\-]").expect("static bare-domain left exclusion")
     });
     for (pattern, is_bare) in [(explicit, false), (bare, true)] {
@@ -631,17 +648,19 @@ pub(crate) fn has_external_link(content: &str, allowed: &[String]) -> bool {
             // advance one character, not the entire match: its optional path
             // can contain a later candidate with a valid boundary.
             if is_bare
-                && content[..found.start()]
-                    .char_indices()
-                    .next_back()
-                    .is_some_and(|(at, _)| excluded.is_match(&content[at..found.start()]))
+                && content
+                    .get(..found.start())
+                    .and_then(|prefix| prefix.char_indices().next_back())
+                    .is_some_and(|(at, _)| {
+                        content
+                            .get(at..found.start())
+                            .is_some_and(|ch| excluded.is_match(ch))
+                    })
             {
-                offset = found.start()
-                    + content[found.start()..]
-                        .chars()
-                        .next()
-                        .expect("nonempty match")
-                        .len_utf8();
+                let Some(ch) = content.get(found.start()..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                offset = found.start() + ch.len_utf8();
                 continue;
             }
             offset = found.end();
@@ -806,8 +825,10 @@ fn finish_sanctions(
         return Err(AutomodGateError::SanctionsMustStartAtOne);
     }
     for window in sanctions.windows(2) {
-        if window[0].violations == window[1].violations {
-            return Err(AutomodGateError::DuplicateSanctionThreshold);
+        if let [left, right] = window {
+            if left.violations == right.violations {
+                return Err(AutomodGateError::DuplicateSanctionThreshold);
+            }
         }
     }
     Ok(sanctions)
@@ -978,29 +999,29 @@ pub fn validate_automod_rules(
                 continue;
             }
         };
-        let id_ok = rule
+        let Some(id) = rule
             .get("id")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(is_snowflake);
-        if !id_ok {
+            .filter(|id| is_snowflake(id))
+        else {
             problems.push(format!(
                 "{at} has an invalid Discord rule id: {}",
                 rule.get("id")
                     .map_or("missing".to_owned(), |v| v.to_string())
             ));
             continue;
-        }
-        let name_ok = rule
+        };
+        let Some(name) = rule
             .get("name")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|n| !n.trim().is_empty());
-        if !name_ok {
+            .filter(|n| !n.trim().is_empty())
+        else {
             problems.push(format!("{at} has no name"));
             continue;
-        }
+        };
         out.push(AutomodExportRule {
-            id: rule["id"].as_str().expect("checked").to_owned(),
-            name: rule["name"].as_str().expect("checked").to_owned(),
+            id: id.to_owned(),
+            name: name.to_owned(),
             raw: raw.clone(),
         });
     }
@@ -1405,5 +1426,15 @@ mod tests {
         assert_eq!(first[1].raw, payload[1]);
         let second = validate_automod_rules(&payload).expect("valid again");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn export_validation_missing_name_and_multibyte_bare_link_do_not_panic() {
+        let payload = serde_json::json!([{"id": "123456789012345678"}]);
+        let err = validate_automod_rules(&payload).expect_err("missing name must fail");
+        assert!(err.problems.iter().any(|p| p.contains("has no name")));
+
+        assert!(!has_external_link("héllo/example.org/path", &[]));
+        assert!(has_external_link("héllo example.com/path", &[]));
     }
 }

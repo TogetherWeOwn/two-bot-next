@@ -34,5 +34,9 @@ pub struct Evidence {
 /// caller terminates it on write).
 #[must_use]
 pub fn render(evidence: &Evidence) -> String {
+    #[expect(
+        clippy::expect_used,
+        reason = "Evidence contains only JSON-serializable primitives, strings, and structs"
+    )]
     serde_json::to_string(evidence).expect("evidence serializes to JSON")
 }
