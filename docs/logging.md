@@ -44,7 +44,7 @@ Docker explicitly sets `LOG_FORMAT=json`; native runs also default to JSON.
 | `version` | Bot release version (workspace semver), promoted from the flow span onto every flow line; `build_sha` identifies the exact image on every line |
 | `ref` | Member-facing reference: the line's `interaction_id` (or a message flow's message id) as 13 Crockford base-32 characters. 1:1 and reversible; see [Member-visible references](#member-visible-references) |
 | `command` | Flow label, names only: slash name plus subcommand names (`lfg create`), `component:<label>` / `modal:<label>` from a fixed table of the bot's own `custom_id` prefixes, or `message`. Never option values or free text |
-| `kind`, `outcome`, `error_class`, `duration_ms` | On `interaction_completed`: `slash`/`component`/`modal`/`message`; `ok`/`failed`/`panicked`/`cancelled`; a static class (`handler_error`, `handler_panic`, `dispatch_busy`, or the emitting `two_bot*` module); elapsed milliseconds |
+| `kind`, `outcome`, `error_class`, `duration_ms` | On `interaction_completed`: `slash`/`component`/`modal`/`message`; `ok`/`failed`/`panicked`/`cancelled`/`already_answered`; a static class (`handler_error`, `handler_panic`, `dispatch_busy`, or the emitting `two_bot*` module); elapsed milliseconds |
 | `spans` | Root-to-leaf list of named spans and typed fields; omitted when no span applies |
 | `code`, `count`, `hot_keys`, `revision` | Numeric bounded status/counters/revisions |
 | `signal`, `missing`, `reason`, `message_type` | Short bounded classifications/binding names, not raw provider data |
@@ -152,6 +152,13 @@ It adds no `.await` or I/O to the dispatch path.
   not confirm is `help_delivery`. This includes each use that finds the send lane
   held by an earlier unconfirmed call. A use above the limits, or already too late
   to answer, is `help_dropped`: nothing is sent.
+- After a restart or a reconnect Discord can repeat a `/help` that the bot already
+  answered. The bot answers again, because the first reply may be lost. If Discord says
+  that the use already has a reply, the repeat finishes as `already_answered`: the member
+  sees one reply, and no metric or analytics row counts the repeat. So one
+  `interaction_id` can have two lines, one per attempt. A repeat that never reaches
+  Discord still finishes as `help_dropped` or `help_delivery`, also when the first
+  attempt was `ok`.
 - `set_completion_hook` lets one in-process observer count completions. Its
   `command_static` is a bounded label for metric dimensions: a built-in slash
   name or a fixed component label, never a custom command name.
