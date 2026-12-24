@@ -126,4 +126,4 @@ class ScriptIntakeTests(unittest.TestCase):
             parse_row(bool_val)
 
         with self.assertRaisesRegex(ValueError, r"item\.count must be an integer"):
-            require_int({"count": True}, "count", label="item")
+            require_int(expect_object({"count": True}), "count", label="item")

@@ -42,12 +42,19 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from script_intake import (
+    JsonObject,
+    canonical_json,
     decode_json,
     expect_list,
     expect_object,
+    has_field,
     no_redirect_opener,
+    optional_bool,
+    optional_object,
     optional_str,
+    optional_value,
     read_with_overflow,
+    require_nullable_int,
     require_str,
 )
 sys.path.pop(0)
@@ -119,9 +126,11 @@ class Cloudflare:
     def __init__(self, token: str, account: str, http: Callable[..., tuple[int, object]] = http):
         self.t, self.a, self.http = token, account, http
 
-    def get_all(self, path: str, key: str | None = None) -> list[dict[str, object]]:
-        out: list[dict[str, object]] = []
-        page, cursor, seen = 1, None, set()
+    def get_all(self, path: str, key: str | None = None) -> list[JsonObject]:
+        out: list[JsonObject] = []
+        page = 1
+        cursor: str | None = None
+        seen: set[str] = set()
         while True:
             sep = "&" if "?" in path else "?"
             q = f"cursor={urllib.parse.quote(cursor)}" if cursor else f"page={page}"
@@ -129,30 +138,34 @@ class Cloudflare:
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code} {str(raw_body)[:200]}")
             body = expect_object(raw_body, label=f"GET {path} response", error=RuntimeError)
-            if body.get("success") is False:
+            if optional_bool(body, "success", label=f"GET {path} response", error=RuntimeError) is False:
                 raise RuntimeError(f"GET {path}: Cloudflare returned success=false")
-            raw_res = body.get("result")
+            raw_res = optional_value(body, "result")
             if raw_res is None:
                 res_list: list[object] = []
-            elif isinstance(raw_res, dict):  # R2 buckets
-                inner = raw_res.get(key or "buckets", [])
-                res_list = expect_list(inner, label=f"GET {path} result.{key or 'buckets'}", error=RuntimeError)
+            elif isinstance(raw_res, (dict, JsonObject)):  # R2 buckets
+                res_obj = expect_object(raw_res, label=f"GET {path} result", error=RuntimeError)
+                inner = optional_value(res_obj, key or "buckets")
+                res_list = [] if inner is None else expect_list(inner, label=f"GET {path} result.{key or 'buckets'}", error=RuntimeError)
             else:
                 res_list = expect_list(raw_res, label=f"GET {path} result", error=RuntimeError)
             rows = [expect_object(row, label=f"GET {path} item", error=RuntimeError) for row in res_list]
-            first = json.dumps(rows[0], sort_keys=True) if rows else None
-            if not rows or first in seen:  # empty, or an endpoint that ignores paging
+            first = canonical_json(rows[0]) if rows else None
+            if not rows or first is None or first in seen:  # empty, or an endpoint that ignores paging
                 return out
             seen.add(first)
             out += rows
-            raw_info = body.get("result_info")
-            info = expect_object(raw_info, label=f"GET {path} result_info", error=RuntimeError) if raw_info is not None else {}
+            info = optional_object(body, "result_info", label=f"GET {path} response", error=RuntimeError) or JsonObject({})
             next_cursor = optional_str(info, "cursor", label=f"GET {path} result_info", error=RuntimeError)
             if next_cursor:
                 cursor = next_cursor
                 continue
-            total_count = info.get("total_count")
-            if len(rows) < 100 or (isinstance(total_count, int) and not isinstance(total_count, bool) and len(out) >= total_count):
+            total_count = (
+                require_nullable_int(info, "total_count", label=f"GET {path} result_info", low=0, error=RuntimeError)
+                if has_field(info, "total_count")
+                else None
+            )
+            if len(rows) < 100 or (total_count is not None and len(out) >= total_count):
                 return out
             page += 1
 
@@ -177,7 +190,7 @@ class Cloudflare:
         return code in (200, 204, 404), code, body
 
 
-def _row(raw: object, label: str) -> dict[str, object]:
+def _row(raw: object, label: str) -> JsonObject:
     return expect_object(raw, label=label, error=RuntimeError)
 
 

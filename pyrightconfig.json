@@ -1,0 +1,38 @@
+{
+  "pythonVersion": "3.11",
+  "pythonPlatform": "Linux",
+  "typeCheckingMode": "basic",
+  "extraPaths": [
+    "scripts",
+    "scripts/ci",
+    ".github/scripts",
+    "wrangler/scripts",
+    "tests/event_write_cutoff",
+    "tests/experiment-3458",
+    "tests/experiment-3468",
+    "tests/voice_templates"
+  ],
+  "exclude": [
+    "**/node_modules",
+    "**/target",
+    "**/.git",
+    "**/.venv",
+    "**/.t3",
+    "**/.wrangler",
+    "**/__pycache__"
+  ],
+  "reportAny": "error",
+  "reportUnknownVariableType": "error",
+  "reportUnknownArgumentType": "error",
+  "reportUnknownMemberType": "error",
+  "baselineFile": ".basedpyright/baseline.json",
+  "executionEnvironments": [
+    {
+      "root": "scripts/script_intake.py",
+      "reportAny": "none",
+      "reportUnknownVariableType": "none",
+      "reportUnknownArgumentType": "none",
+      "reportUnknownMemberType": "none"
+    }
+  ]
+}

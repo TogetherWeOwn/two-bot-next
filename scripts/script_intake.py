@@ -7,7 +7,18 @@ import urllib.request
 
 METRICS_BODY_BYTES = 128 * 1024
 
-JsonObject = dict[str, object]
+
+class JsonObject:
+    """Opaque validated JSON object; fields must be read through typed accessors."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: Mapping[str, object]) -> None:
+        self._data: dict[str, object] = dict(data)
+
+    def __repr__(self) -> str:
+        return f"JsonObject({self._data!r})"
+
 
 _JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
 
@@ -30,8 +41,8 @@ def unique_object(
     *,
     error: type[Exception] = ValueError,
     message: str | Callable[[str], str] = "duplicate JSON object key",
-) -> JsonObject:
-    result: JsonObject = {}
+) -> dict[str, object]:
+    result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
             raise error(message(key) if callable(message) else message)
@@ -78,9 +89,11 @@ def expect_object(
     label: str = "JSON payload",
     error: type[Exception] = ValueError,
 ) -> JsonObject:
+    if isinstance(value, JsonObject):
+        return value
     if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
         raise error(f"{label} must be a JSON object")
-    return value
+    return JsonObject(value)
 
 
 def expect_list(
@@ -91,23 +104,35 @@ def expect_list(
 ) -> list[object]:
     if not isinstance(value, list):
         raise error(f"{label} must be a JSON array")
-    return value
+    return list(value)
+
+
+def has_field(obj: JsonObject, key: str) -> bool:
+    return key in obj._data
+
+
+def optional_value(obj: JsonObject, key: str) -> object:
+    return obj._data.get(key)
+
+
+def canonical_json(obj: JsonObject) -> str:
+    return json.dumps(obj._data, sort_keys=True)
 
 
 def require_field(
-    obj: Mapping[str, object],
+    obj: JsonObject,
     key: str,
     *,
     label: str = "JSON object",
     error: type[Exception] = ValueError,
 ) -> object:
-    if key not in obj:
+    if key not in obj._data:
         raise error(f"{label} missing required field {key!r}")
-    return obj[key]
+    return obj._data[key]
 
 
 def require_str(
-    obj: Mapping[str, object],
+    obj: JsonObject,
     key: str,
     *,
     label: str = "JSON object",
@@ -122,7 +147,7 @@ def require_str(
 
 
 def require_bool(
-    obj: Mapping[str, object],
+    obj: JsonObject,
     key: str,
     *,
     label: str = "JSON object",
@@ -134,8 +159,23 @@ def require_bool(
     return value
 
 
+def optional_bool(
+    obj: JsonObject,
+    key: str,
+    *,
+    label: str = "JSON object",
+    error: type[Exception] = ValueError,
+) -> bool | None:
+    if key not in obj._data or obj._data[key] is None:
+        return None
+    value = obj._data[key]
+    if not isinstance(value, bool):
+        raise error(f"{label}.{key} must be a boolean or null")
+    return value
+
+
 def require_int(
-    obj: Mapping[str, object],
+    obj: JsonObject,
     key: str,
     *,
     label: str = "JSON object",
@@ -152,7 +192,7 @@ def require_int(
 
 
 def require_nullable_int(
-    obj: Mapping[str, object],
+    obj: JsonObject,
     key: str,
     *,
     label: str = "JSON object",
@@ -171,7 +211,7 @@ def require_nullable_int(
 
 
 def require_object(
-    obj: Mapping[str, object],
+    obj: JsonObject,
     key: str,
     *,
     label: str = "JSON object",
@@ -180,8 +220,20 @@ def require_object(
     return expect_object(require_field(obj, key, label=label, error=error), label=f"{label}.{key}", error=error)
 
 
+def optional_object(
+    obj: JsonObject,
+    key: str,
+    *,
+    label: str = "JSON object",
+    error: type[Exception] = ValueError,
+) -> JsonObject | None:
+    if key not in obj._data or obj._data[key] is None:
+        return None
+    return expect_object(obj._data[key], label=f"{label}.{key}", error=error)
+
+
 def require_list(
-    obj: Mapping[str, object],
+    obj: JsonObject,
     key: str,
     *,
     label: str = "JSON object",
@@ -191,15 +243,15 @@ def require_list(
 
 
 def optional_str(
-    obj: Mapping[str, object],
+    obj: JsonObject,
     key: str,
     *,
     label: str = "JSON object",
     error: type[Exception] = ValueError,
 ) -> str | None:
-    if key not in obj or obj[key] is None:
+    if key not in obj._data or obj._data[key] is None:
         return None
-    value = obj[key]
+    value = obj._data[key]
     if not isinstance(value, str):
         raise error(f"{label}.{key} must be a string or null")
     return value

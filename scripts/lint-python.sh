@@ -2,7 +2,8 @@
 set -euo pipefail
 
 RUFF_VERSION="0.17.8"
-TY_VERSION="1.5.0"
+BASEDPYRIGHT_VERSION="1.40.3"
+BASEDPYRIGHT_SHA256="4909b980a0b0114876f3338afcc2597376a6bf48bd46576efa6d3b51d8fcba8b"
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -78,10 +79,6 @@ resolve_astral_tool() {
     ruff_aarch64-unknown-linux-gnu) sha="331d7d3e4a1c2f2faf54336f796c5b77f31befd57fab370b9eeec02b29c46e19" ;;
     ruff_x86_64-apple-darwin)       sha="5e195932481573e33ff329a081bf115d0f6aa551d81375810e6a23dcdedf6fb4" ;;
     ruff_aarch64-apple-darwin)      sha="4a03725c823daa642e533db3a50b8d76b11149626ec39b0bcc1ad4b356704f5b" ;;
-    ty_x86_64-unknown-linux-gnu)    sha="de0fbbcdecc1de7c6afc6f27719e342786113836ee1dc493c998b5a311e95e2e" ;;
-    ty_aarch64-unknown-linux-gnu)   sha="c36bc9968dcc9dd8788bd220eef0b3d988e9e160cb4326ef43fb2796466eddd2" ;;
-    ty_x86_64-apple-darwin)         sha="64919a4531c11e0af258d966fd0f87cb8e9db60d708885be50be695f2dce80ca" ;;
-    ty_aarch64-apple-darwin)        sha="96d7d389ffea673a1e5e2c4123a47eb59ea5726af0ffa120f9f7e3925afc2d0b" ;;
     *) echo "no pinned checksum for ${tool} on ${target}" >&2; exit 1 ;;
   esac
   url="https://github.com/${repo}/releases/download/${version}/${asset}"
@@ -99,37 +96,178 @@ resolve_astral_tool() {
   printf '%s\n' "$bin"
 }
 
-ensure_stdlib_venv() {
-  local venv="$cache_root/stdlib-venv-3.11"
-  if [[ ! -f "$venv/pyvenv.cfg" || ! -d "$venv/lib/python3.11/site-packages" ]]; then
-    mkdir -p "$venv/lib/python3.11/site-packages"
-    cat > "$venv/pyvenv.cfg" <<'CFG'
-home = /usr/bin
-include-system-site-packages = false
-version = 3.11.0
-CFG
+resolve_basedpyright() {
+  local dir="$cache_root/basedpyright-${BASEDPYRIGHT_VERSION}"
+  local entry="$dir/package/index.js"
+  local url tmp_dir lock_dir
+  if [[ -f "$entry" ]]; then
+    printf '%s\n' "$entry"
+    return 0
   fi
-  printf '%s\n' "$venv"
+  url="https://registry.npmjs.org/basedpyright/-/basedpyright-${BASEDPYRIGHT_VERSION}.tgz"
+  mkdir -p "$cache_root"
+  tmp_dir=$(mktemp -d "$cache_root/basedpyright-tmp.XXXXXX")
+  if ! curl -fsSL --retry 3 -o "$tmp_dir/pkg.tgz" "$url" \
+    || ! sha256_check "$BASEDPYRIGHT_SHA256" "$tmp_dir/pkg.tgz" \
+    || ! tar -xzf "$tmp_dir/pkg.tgz" -C "$tmp_dir"; then
+    rm -rf "$tmp_dir"
+    exit 1
+  fi
+  rm -f "$tmp_dir/pkg.tgz"
+  lock_dir="$cache_root/.basedpyright-${BASEDPYRIGHT_VERSION}.lock"
+  if mkdir "$lock_dir" 2>/dev/null; then
+    if [[ ! -f "$entry" ]]; then
+      rm -rf "$dir"
+      mv "$tmp_dir" "$dir"
+    else
+      rm -rf "$tmp_dir"
+    fi
+    rmdir "$lock_dir" 2>/dev/null || true
+    printf '%s\n' "$entry"
+    return 0
+  fi
+  if [[ -f "$entry" ]]; then
+    rm -rf "$tmp_dir"
+    printf '%s\n' "$entry"
+  else
+    printf '%s\n' "$tmp_dir/package/index.js"
+  fi
+}
+
+ensure_stdlib_venv() {
+  local venv="$cache_root/stdlib-venv-3.11-bp"
+  if [[ ! -x "$venv/bin/python" || ! -f "$venv/pyvenv.cfg" ]]; then
+    mkdir -p "$cache_root"
+    local tmp_venv
+    tmp_venv=$(mktemp -d "$cache_root/stdlib-venv-tmp.XXXXXX")
+    python3 -m venv --without-pip "$tmp_venv"
+    if [[ ! -x "$venv/bin/python" ]]; then
+      rm -rf "$venv"
+      mv "$tmp_venv" "$venv"
+    else
+      rm -rf "$tmp_venv"
+    fi
+  fi
+  printf '%s\n' "$venv/bin/python"
+}
+
+compact_baseline() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  python3 - "$file" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+data = json.loads(p.read_text(encoding="utf-8"))
+files = data.get("files", {})
+lines = ['{"files":{']
+items = sorted(files.items())
+for i, (k, v) in enumerate(items):
+    comma = "," if i + 1 < len(items) else ""
+    lines.append(f'{json.dumps(k)}:{json.dumps(v, separators=(",", ":"))}{comma}')
+lines.append("}}")
+p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+}
+
+run_rollback_probe_tests() {
+  local workdir="$1"
+  [[ -f "$workdir/scripts/test_rollback_readiness_probe.py" ]] || return 0
+  (
+    cd "$workdir"
+    python3 -I -B -m unittest discover -s scripts -p test_rollback_readiness_probe.py >/dev/null
+  )
 }
 
 run_checks() {
   local workdir="$1"
   shift
-  local ruff_bin ty_bin stdlib_venv
+  local ruff_bin bp_entry stdlib_py
   ruff_bin=$(resolve_astral_tool "ruff" "$RUFF_VERSION" "astral-sh/ruff")
-  ty_bin=$(resolve_astral_tool "ty" "$TY_VERSION" "astral-sh/ty")
-  stdlib_venv=$(ensure_stdlib_venv)
-  local ty_args=(check --no-progress --project "$workdir" --python "$stdlib_venv")
-  if [[ "$update_baseline" -eq 1 ]]; then
-    ty_args+=(--baseline "$workdir/.ty-baseline.json" --update-baseline)
-  elif [[ -f "$workdir/.ty-baseline.json" ]]; then
-    ty_args+=(--baseline "$workdir/.ty-baseline.json")
+  bp_entry=$(resolve_basedpyright)
+  stdlib_py=$(ensure_stdlib_venv)
+
+  local full_mode=0
+  if [[ "$#" -eq 0 || ( "$#" -eq 1 && "$1" == "." ) ]]; then
+    full_mode=1
   fi
+
+  if [[ "$update_baseline" -eq 1 ]]; then
+    (
+      cd "$workdir"
+      "$ruff_bin" check --no-cache -- .
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --writebaseline >/dev/null || true
+    )
+    compact_baseline "$workdir/.basedpyright/baseline.json"
+    if [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
+      (
+        cd "$workdir/.github/scripts"
+        env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --writebaseline >/dev/null || true
+      )
+      compact_baseline "$workdir/.basedpyright/github-scripts-baseline.json"
+    fi
+    (
+      cd "$workdir"
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
+    )
+    if [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
+      (
+        cd "$workdir/.github/scripts"
+        env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
+      )
+    fi
+    run_rollback_probe_tests "$workdir"
+    return 0
+  fi
+
+  if [[ "$full_mode" -eq 1 ]]; then
+    (
+      cd "$workdir"
+      "$ruff_bin" check --no-cache -- .
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
+    )
+    if [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
+      (
+        cd "$workdir/.github/scripts"
+        env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
+      )
+    fi
+    run_rollback_probe_tests "$workdir"
+    return 0
+  fi
+
+  local gh_py=()
+  local other_py=()
+  local check_probe_tests=0
+  local path
+  for path in "$@"; do
+    case "$path" in
+      .github/scripts/*) gh_py+=("${path#.github/scripts/}") ;;
+      *) other_py+=("$path") ;;
+    esac
+    case "$path" in
+      scripts/rollback_readiness_probe.py|scripts/test_rollback_readiness_probe.py|scripts/script_intake.py)
+        check_probe_tests=1
+        ;;
+    esac
+  done
+
   (
     cd "$workdir"
     "$ruff_bin" check --no-cache -- "$@"
-    env -u VIRTUAL_ENV -u CONDA_PREFIX "$ty_bin" "${ty_args[@]}" -- "$@"
+    if [[ "${#other_py[@]}" -gt 0 ]]; then
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" "${other_py[@]}"
+    fi
   )
+  if [[ "${#gh_py[@]}" -gt 0 && -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
+    (
+      cd "$workdir/.github/scripts"
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" "${gh_py[@]}"
+    )
+  fi
+  if [[ "$check_probe_tests" -eq 1 ]]; then
+    run_rollback_probe_tests "$workdir"
+  fi
 }
 
 if [[ "$staged" -eq 0 ]]; then
@@ -154,7 +292,7 @@ collect_changed() {
 
 while IFS= read -r -d '' path; do
   case "$path" in
-    ruff.toml|ty.toml|.ty-baseline.json|scripts/lint-python.sh)
+    ruff.toml|pyrightconfig.json|.github/scripts/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
       config_changed=1
       ;;
     *.py)

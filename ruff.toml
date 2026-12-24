@@ -77,18 +77,38 @@ select = [
   "RUF043",
   "RUF059",
   "T10",
+  "TID251",
   "DTZ011",
   "DTZ012",
 ]
 
+[lint.flake8-tidy-imports.banned-api]
+"json.load".msg = "Parse outside JSON through scripts/script_intake.py instead of raw json.load."
+"json.loads".msg = "Parse outside JSON through scripts/script_intake.py instead of raw json.loads."
+"json.JSONDecoder".msg = "Parse outside JSON through scripts/script_intake.py instead of raw json.JSONDecoder."
+
 [lint.per-file-ignores]
-"**/test_*.py" = ["S101", "PLW1510"]
-"**/test-*.py" = ["S101", "PLW1510"]
-"tests/**/*.py" = ["S101", "PLW1510"]
-"crates/**/tests/**/*.py" = ["S101", "PLW1510"]
-"**/*_acceptance.py" = ["S101", "PLW1510"]
-"**/*_selftest.py" = ["S101", "PLW1510"]
-"**/*_smoke.py" = ["S101", "PLW1510"]
+"scripts/script_intake.py" = ["TID251"]
+"**/test_*.py" = ["S101", "PLW1510", "TID251"]
+"**/test-*.py" = ["S101", "PLW1510", "TID251"]
+"tests/**/*.py" = ["S101", "PLW1510", "TID251"]
+"crates/**/tests/**/*.py" = ["S101", "PLW1510", "TID251"]
+"**/*_acceptance.py" = ["S101", "PLW1510", "TID251"]
+"**/*_selftest.py" = ["S101", "PLW1510", "TID251"]
+"**/*_smoke.py" = ["S101", "PLW1510", "TID251"]
+# Untouched legacy scripts that still call json.load/json.loads directly.
+"scripts/cargo_cache.py" = ["TID251"]
+"scripts/check-secret-debug.py" = ["TID251"]
+"scripts/ci/check-unwrap-request-paths.py" = ["TID251"]
+"scripts/ci/plan-coverage-shards.py" = ["TID251"]
+"scripts/deploy_id.py" = ["TID251"]
+"scripts/digest_resolve.py" = ["TID251"]
+"scripts/generate_command_reference.py" = ["TID251"]
+"scripts/runtime-image-evidence.py" = ["TID251"]
+"scripts/staging_edge_cases.py" = ["TID251"]
+"scripts/staging_smoke_run.py" = ["TID251"]
+"scripts/voice_denied_copy.py" = ["TID251"]
+"wrangler/scripts/music-deploy.py" = ["TID251"]
 # Files changed by open pull requests at adoption time.
 "scripts/check-migrations.py" = ["PLW1510"]
 "scripts/check_migration_rollback_safe.py" = ["PLW1510"]
