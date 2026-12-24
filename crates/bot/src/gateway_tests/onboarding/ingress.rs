@@ -57,7 +57,7 @@ async fn onboarding_gateway_ingress_overflow_fails_closed_and_cancels_pending_ch
             .await
             .expect("owner must not panic")
             .expect_err("finite ingress must fail closed");
-        assert!(error.to_string().contains("dispatch"));
+        assert!(error.to_string().contains("checkpoint deadline exceeded"));
         assert_ne!(*runner.state.read().await, GatewayState::Connected);
         lock.rollback().await.unwrap();
         assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 1);

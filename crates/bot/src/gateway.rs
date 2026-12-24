@@ -631,7 +631,7 @@ fn ingress_capacity_failure() -> sqlx::Error {
 /// Fatal-runner reason fence: at most 512 chars of the dispatch-supervisor
 /// reason reach the surfaced runner error (logs + `operation`). Log-volume
 /// class `session`: the runner fails at most a handful of times per process
-/// lifetime. Today every reason is one of six `&'static str` literals from
+/// lifetime. Today every reason is one of five `&'static str` literals from
 /// `dispatch_bounded` (the `JoinError` payload is discarded there), so the
 /// bound is defense in depth: it holds even if a future supervisor returns a
 /// larger payload. Char-boundary truncation keeps the surfaced string valid

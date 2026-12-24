@@ -3624,7 +3624,11 @@ that Discord will accept RESUME.
 
 Funnel effects, member projections/activity and checkpoint advancement commit
 in one transaction. Same-session sequences at/below the committed sequence are
-duplicates, not replayed effects. Checkpoint I/O is bounded by the smaller of
+duplicates, not replayed effects. A burst that fills the 64-event dispatch
+queue pauses reading (`gateway_backlog_full`) and does not restart the bot. A
+handler stuck for 20 seconds does: `gateway_failed` gives the reason
+`dispatch I/O deadline exceeded`, and RESUME replays the events that never ran.
+Checkpoint I/O is bounded by the smaller of
 5 seconds and one-quarter of the HELLO heartbeat interval, with readiness
 `starting` while it runs. Initialization/hydration has a different budget.
 

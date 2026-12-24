@@ -886,6 +886,7 @@ struct Values {
     game_price_cache_hits: u64,
     game_price_link_renders: u64,
     rsvp_refused: u64,
+    dispatch_waits: u64,
     onboarding_start: [u64; 2],
     latency_micros: Option<u64>,
     handler: Histogram,
@@ -1290,6 +1291,15 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.rsvp_refused = values.rsvp_refused.saturating_add(1);
+    }
+
+    /// The gateway dispatch queue was full, so reading paused until a slot freed.
+    pub fn gateway_dispatch_wait(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.dispatch_waits = values.dispatch_waits.saturating_add(1);
     }
 
     pub fn onboarding_start(&self, completed: bool) {
@@ -2356,6 +2366,12 @@ impl Metrics {
             "two_bot_gateway_rsvp_refused_total",
             "counter",
             values.rsvp_refused,
+        );
+        scalar(
+            &mut out,
+            "two_bot_gateway_dispatch_waits_total",
+            "counter",
+            values.dispatch_waits,
         );
         header(
             &mut out,
@@ -5069,7 +5085,9 @@ mod tests {
         metrics.gateway_missed_events(0);
         metrics.gateway_missed_events(3);
         metrics.gateway_rsvp_refused();
+        metrics.gateway_dispatch_wait();
         let text = metrics.render(None);
+        assert!(text.contains("two_bot_gateway_dispatch_waits_total 1\n"));
         assert!(text.contains("two_bot_gateway_disconnects_total 1\n"));
         assert!(text.contains("two_bot_gateway_missed_events_total 3\n"));
         assert!(text.contains("two_bot_gateway_rsvp_refused_total 1\n"));
