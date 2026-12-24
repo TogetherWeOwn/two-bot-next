@@ -54,6 +54,8 @@ mod text_command_burst_tests;
 
 #[path = "custom_command_list_pages_acceptance.rs"]
 mod custom_command_list_pages_acceptance;
+#[path = "help_delivery_lane_tests.rs"]
+mod help_delivery_lane_tests;
 #[path = "help_detail_acceptance.rs"]
 mod help_detail_acceptance;
 #[path = "help_focus_acceptance.rs"]
