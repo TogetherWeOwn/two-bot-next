@@ -2026,8 +2026,8 @@ async fn a_closing_edit_that_the_job_cuts_off_costs_no_click() {
     a_closing_edit_costs_no_click(1301, silent, true).await;
 }
 
-/// The job is cut off right after its closing edit took the send lane, while the
-/// database is slow to give the lane back. The next click still counts.
+/// The job is cut off while the database is still saving that its closing edit has the
+/// send lane. The lane is given back all the same, so the next click counts.
 #[tokio::test]
 async fn a_closing_edit_that_the_job_cuts_off_before_it_goes_out_costs_no_click() {
     let Some(fixture) = pool().await else {
@@ -2040,16 +2040,23 @@ async fn a_closing_edit_that_the_job_cuts_off_before_it_goes_out_costs_no_click(
     sqlx::raw_sql(
         "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
            $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END $$;
-         CREATE TRIGGER slow BEFORE UPDATE ON discord_send_admission
-           FOR EACH ROW WHEN (NOT NEW.in_flight) EXECUTE FUNCTION slow()",
+         CREATE CONSTRAINT TRIGGER slow AFTER UPDATE ON discord_send_admission
+           DEFERRABLE INITIALLY DEFERRED
+           FOR EACH ROW WHEN (NEW.in_flight) EXECUTE FUNCTION slow()",
     )
     .execute(pool)
     .await
-    .expect("slow to free the lane");
+    .expect("slow to save who has the lane");
     let job = production(pool, &mock);
     let round = tokio::spawn(async move { job.refresh(GUILD).await });
     sent(&mock, READ.1).await;
-    while !lane_is_taken(pool).await {
+    let saving = "SELECT EXISTS (SELECT FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event = 'PgSleep')";
+    while !sqlx::query_scalar::<_, bool>(saving)
+        .fetch_one(pool)
+        .await
+        .expect("read the activity")
+    {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert_eq!(edits_of(&mock, "700"), 0, "not sent yet");
