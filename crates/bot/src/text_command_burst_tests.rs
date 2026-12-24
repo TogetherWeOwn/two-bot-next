@@ -261,7 +261,7 @@ async fn a_blocked_lane_drops_no_command_and_no_unrelated_message() {
         world.receive(1, CHANNEL, "good morning"),
         "the burst made the bot drop an unrelated message"
     );
-    // It was handled. The held lane refused the repost, which is #3599.
+    // It was handled. The lane stayed busy for longer than a sticky waits.
     assert_eq!(world.sticky_runs(1).await, ["post_failed"]);
     assert_eq!(world.assert_accounted_for(MEMBERS).await, 0);
 

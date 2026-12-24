@@ -98,8 +98,8 @@ until the durable hold allows it.
   channel can move it.
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
-  so a slash command does not have to wait for a whole burst of them. An answer that is
-  still in line after 5 seconds is not sent and gets the same audit row.
+  so a slash command or a sticky does not have to wait for a whole burst of them. An
+  answer that is still in line after 5 seconds is not sent and gets the same audit row.
 
   Some calls never wait for a lookup:
 
