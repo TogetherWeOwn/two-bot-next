@@ -2129,6 +2129,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_onboarding = onboarding.clone();
     let in_flight_acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let behind_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
     let receive_liveness = CheckpointLiveness::new(saved.as_ref(), fact_capture);
@@ -2188,6 +2189,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let onboarding = receive_onboarding.clone();
             let in_flight_acks = Arc::clone(&in_flight_acks);
             let in_flight_rsvp = Arc::clone(&in_flight_rsvp);
+            let behind_refresh = Arc::clone(&behind_refresh);
             let pipeline = Arc::clone(&receive_pipeline);
             let voice = receive_voice.clone();
             let capture = capture.clone();
@@ -2519,6 +2521,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             false
                         });
+                        // A new session follows, and it loses whatever is still unread
+                        // here. Keep the queue for presses: other events would fill it
+                        // and pause reading in front of them.
+                        if bootstrap.is_some()
+                            && !matches!(event, Some(Event::InteractionCreate(_) | Event::Resumed))
+                        {
+                            continue;
+                        }
                         let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
@@ -2581,7 +2591,16 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                             .map_err(|_| {
                                                 sqlx::Error::InvalidArgument("interaction drain stopped".into())
                                             })?;
-                                        dispatch.completion = Some(completion);
+                                        // The writer waits for an RSVP to finish, except for those
+                                        // read during a cold refresh and any queued behind them:
+                                        // that wait would fill the queue of the new session.
+                                        let alone = in_flight_rsvp.load(Ordering::Acquire) == 1;
+                                        let behind = bootstrap.is_some()
+                                            || (behind_refresh.load(Ordering::Acquire) && !alone);
+                                        behind_refresh.store(behind, Ordering::Release);
+                                        if !behind {
+                                            dispatch.completion = Some(completion);
+                                        }
                                     }
                                     None => {
                                         // At capacity an RSVP interaction refuses
