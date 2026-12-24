@@ -198,9 +198,10 @@ class DeployGateScript(unittest.TestCase):
     def test_no_committed_environment_turns_on_poll_capture(self):
         config = tomllib.loads((ROOT / "wrangler/wrangler.toml").read_text())
         self.assertLessEqual({"staging", "production"}, set(config["env"]))
-        for name, scope in {"root": config, **config["env"]}.items():
+        self.assertNotIn("TWO_EVENT_STORE_POLLS", config.get("vars", {}))
+        for name, environment in config["env"].items():
             with self.subTest(environment=name):
-                self.assertNotIn("TWO_EVENT_STORE_POLLS", scope.get("vars", {}))
+                self.assertNotIn("TWO_EVENT_STORE_POLLS", environment.get("vars", {}))
 
     def test_production_render_strips_poll_capture(self):
         source, out = self.root / "wrangler.toml", self.root / "deploy.json"
