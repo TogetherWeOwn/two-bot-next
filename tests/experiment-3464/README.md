@@ -258,6 +258,7 @@ Kept on purpose, because a copy and a real second event look exactly the same an
 - automod actions without a message ID
 - message updates without an edit time, as when someone pins a message that was never edited
 - server snapshots, and removals of the bot from the server
+- a leave after a restart, a new session or missed events. The member may have come back in between. The results above are from before this rule, so there a leave after a restart counts once.
 - cleared reactions, and a reaction on a message that was cleared within the 300 seconds
 
 Not fixed here:

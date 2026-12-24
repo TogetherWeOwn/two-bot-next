@@ -70,6 +70,10 @@ stored again.
 A real second time has something different in between: a member who is banned twice
 was unbanned first.
 
+A second leave of a member is a repeat only if the running bot stored the first one and
+has missed no event since. After a gap, a new session or a restart it counts again,
+because the member may have come back in between.
+
 For some kinds a repeat and a real second event look the same with nothing recorded in
 between. They keep one row for each delivery, so a real one is never lost:
 webhook and integration list changes, pin changes, voice effects, thread list

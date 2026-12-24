@@ -71,6 +71,15 @@ struct Held {
     stored: Option<String>,
 }
 
+/// The commits of this process since it last missed an event. Not told by time, because
+/// two events can come in the same millisecond, and a clock can go back.
+struct Stretch {
+    /// Session and sequence of the first one.
+    name: String,
+    /// The last row in `events` before it.
+    after_event: i64,
+}
+
 impl Held {
     fn new(session_id: &str, sequence: i64, trust: Trust) -> Self {
         let trusted = match trust {
@@ -372,7 +381,7 @@ pub struct LifecycleCapture {
 
 impl LifecycleCapture {
     /// One delivery can carry several thread members, so those keys name the member too.
-    fn dedup_key(&self, delivery: &str) -> String {
+    fn dedup_key(&self, delivery: &str, identity: Option<&EventIdentity>) -> String {
         let key = match self.event_type {
             "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "THREAD_MEMBER_UPDATE" => {
                 format!("activity:dispatch:{delivery}")
@@ -382,7 +391,7 @@ impl LifecycleCapture {
                 _ => format!("lifecycle:{delivery}"),
             },
         };
-        event_identity::dedup_key(key, self.identity.as_deref())
+        event_identity::dedup_key(key, identity)
     }
 }
 
@@ -398,25 +407,38 @@ async fn insert_lifecycle(
     guild: &str,
     session: &GatewaySession,
     rows: &[LifecycleCapture],
+    stretch: &str,
 ) -> Result<(), sqlx::Error> {
     let hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
     let delivery = format!("{guild}:{hash}:{}", session.sequence);
+    let identities: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let identity = row.identity.as_deref().cloned()?;
+            Some(match row.event_type {
+                "GUILD_MEMBER_REMOVE" => identity.in_stretch(stretch),
+                _ => identity,
+            })
+        })
+        .collect();
     let incoming: Vec<_> = rows
         .iter()
-        .map(|row| Incoming {
+        .zip(&identities)
+        .map(|(row, identity)| Incoming {
             event_type: row.event_type,
-            identity: row.identity.as_deref(),
+            identity: identity.as_ref(),
             at_us: session.updated_at_ms * 1_000,
         })
         .collect();
     let repeated = event_identity::repeats(tx, guild, &incoming).await?;
     let rows: Vec<_> = rows
         .iter()
+        .zip(&identities)
         .zip(repeated)
         .filter(|(_, repeated)| !repeated)
-        .map(|(capture, _)| LifecycleRow {
+        .map(|((capture, identity), _)| LifecycleRow {
             capture,
-            dedup_key: capture.dedup_key(&delivery),
+            dedup_key: capture.dedup_key(&delivery, identity.as_ref()),
         })
         .collect();
     sqlx::query(
@@ -539,6 +561,8 @@ pub struct GatewaySessionStore {
     /// Allows one write at a time. If the row is not as this process left it, see
     /// [`record_changed`].
     writer: Arc<tokio::sync::Mutex<Option<Held>>>,
+    /// None before the first full commit.
+    stretch: Arc<tokio::sync::Mutex<Option<Stretch>>>,
     /// Pool for [`Self::touch`]; never the writer's single connection.
     refresh_pool: Option<PgPool>,
 }
@@ -551,6 +575,7 @@ impl GatewaySessionStore {
             shard_id,
             resume_policy: Default::default(),
             writer: Arc::default(),
+            stretch: Arc::default(),
             refresh_pool: None,
         }
     }
@@ -1067,7 +1092,7 @@ impl GatewaySessionStore {
         struct DispatchState {
             duplicate: bool,
             verified_checkpoint: Option<String>,
-            already_left: bool,
+            left_in: Option<i64>,
             session_id: Option<String>,
             seq: Option<i64>,
             suppressed_members: Vec<String>,
@@ -1087,10 +1112,11 @@ impl GatewaySessionStore {
                 LEFT JOIN gateway_sessions prior ON prior.guild_id = $1 AND prior.shard_id = $2
              )
              SELECT duplicate, verified_checkpoint, checkpoint.session_id, checkpoint.seq,
-                    EXISTS (
-                        SELECT FROM members WHERE guild_id = $1 AND member_id = $5
-                          AND left_at >= to_timestamp($6::double precision / 1000) - $7 * interval '1 second'
-                    ) AS already_left,
+                    (SELECT max(e.id) FROM events e JOIN members m USING (guild_id, member_id)
+                     WHERE guild_id = $1 AND member_id = $5 AND e.event_type = 'member_leave'
+                       AND m.left_at IS NOT NULL
+                       AND e.occurred_at >= to_timestamp($6::double precision / 1000)
+                                            - $7 * interval '1 second') AS left_in,
                     CASE WHEN duplicate THEN '{}'::text[] ELSE ARRAY(
                         SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
                     ) END AS suppressed_members,
@@ -1102,7 +1128,11 @@ impl GatewaySessionStore {
         .bind(self.shard_id)
         .bind(&session.session_id)
         .bind(sequence)
-        .bind(leave.and_then(|leave| leave.member_id).map(|id| id.to_string()))
+        .bind(
+            leave
+                .and_then(|leave| leave.member_id)
+                .map(|id| id.to_string()),
+        )
         .bind(session.updated_at_ms)
         .bind(event_identity::REDELIVERY_WINDOW_SECONDS)
         .fetch_one(&mut *tx)
@@ -1133,11 +1163,24 @@ impl GatewaySessionStore {
             .execute(&mut *tx)
             .await?;
         }
+        let mut stretch = self.stretch.lock().await;
+        if trust != Trust::Whole {
+            *stretch = None;
+        }
+        let stretch = match &mut *stretch {
+            Some(stretch) => stretch,
+            none => none.insert(Stretch {
+                name: format!("{}:{sequence}", session.session_id),
+                after_event: sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM events")
+                    .fetch_one(&mut *tx)
+                    .await?,
+            }),
+        };
         let ended = match leave {
             Some(leave) => Some(end_stay(&mut tx, &self.guild_id, leave).await?),
             None => None,
         };
-        if state.already_left {
+        if state.left_in.is_some_and(|id| id > stretch.after_event) {
             // Joining again clears `left_at`, so this is the same leave. The first one ended
             // the proven stay, so only its goodbye is sent, and that needs `left_at` unchanged.
             batch
@@ -1200,7 +1243,7 @@ impl GatewaySessionStore {
                 .await?;
         }
         if activity_on && !lifecycle.is_empty() {
-            insert_lifecycle(&mut tx, &self.guild_id, session, lifecycle).await?;
+            insert_lifecycle(&mut tx, &self.guild_id, session, lifecycle, &stretch.name).await?;
         }
         for (guild_id, member_id) in batch.bots {
             if guild_id.to_string() != self.guild_id {

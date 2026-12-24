@@ -219,6 +219,15 @@ impl EventIdentity {
             ..self
         }
     }
+
+    /// A member who leaves twice came back in between, and the bot may have missed that. So leaves are
+    /// equal only within one stretch of events without a gap.
+    pub fn in_stretch(self, stretch: &str) -> Self {
+        Self {
+            content: short_hash(&format!("{stretch}{}", self.content), 8),
+            ..self
+        }
+    }
 }
 
 /// A row about to be stored: its event type, identity and event time in Unix microseconds.
