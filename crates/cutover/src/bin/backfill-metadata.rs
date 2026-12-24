@@ -40,6 +40,7 @@ async fn run() -> Result<(), String> {
     if args.has("help") {
         eprintln!("Usage: backfill-metadata --apply --guild ID --channel ID [--max-pages=N] [--allow-live-guild]\n\
                    Requires TWO_ANALYTICS_BACKFILL_ENABLED=1. Maximum {MAX_PAGES_PER_RUN} history pages per invocation.\n\
+                   --check-statbot-capture only reads production readiness and requires PRODUCTION_WORKER_URL.\n\
                    For a pending protected history receipt, see recovery-preflight in the backfill runbook.\n\
                    For a snapshot, use --snapshot RESOURCE [--cursor VALUE]. See the backfill runbook.");
         return Ok(());
@@ -275,10 +276,13 @@ async fn apply_history_page(
 }
 
 fn require_capture(
-    _origin: Option<&str>,
+    origin: Option<&str>,
     fetch: impl FnOnce(&str) -> Option<Vec<u8>>,
 ) -> Result<(), HistoryError> {
-    fetch(&format!("{PRODUCTION_ORIGIN}/readyz"))
+    let origin = origin
+        .filter(|origin| *origin == PRODUCTION_ORIGIN)
+        .ok_or(HistoryError::CaptureOrigin)?;
+    fetch(&format!("{origin}/readyz"))
         .filter(|reply| capture_ready(reply))
         .map(drop)
         .ok_or(HistoryError::CaptureUnavailable)
