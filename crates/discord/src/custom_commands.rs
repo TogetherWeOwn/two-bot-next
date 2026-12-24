@@ -41,6 +41,7 @@ use two_bot_core::{
 use crate::{
     automation_admission::{ActorCooldowns, COOLDOWN},
     custom_command_prefix_render::{render_prefix_response, PrefixRenderRefusal},
+    executor::BLOCKED_RETRY_SLEEP_MS,
     interactions::{
         publish_commands, refusal_response, route_interaction, text_response, RoutedInteraction,
     },
@@ -122,6 +123,11 @@ fn note_lookup_outage(class: &'static str) {
     );
 }
 
+/// How long a text answer leaves the send lane free before it asks for it. A call
+/// that waits for the lane asks every [`BLOCKED_RETRY_SLEEP_MS`], so it gets in
+/// between two answers. The rest is time for its database query.
+const ANSWER_GAP: Duration = Duration::from_millis(BLOCKED_RETRY_SLEEP_MS + 5);
+
 /// Saved-but-pending suffix for a committed management mutation whose
 /// registry publication failed. Names the durable pending state and the
 /// automatic resync, and deliberately carries no restart instruction and
@@ -141,6 +147,9 @@ pub struct CustomCommandRuntime {
     application_id: u64,
     registry: Arc<Mutex<()>>,
     text_cooldowns: Arc<Mutex<ActorCooldowns>>,
+    /// Held by the one text answer that may ask for the send lane. However many
+    /// members wait for an answer, other Discord calls compete with only one.
+    answer_turn: Arc<Mutex<()>>,
     /// Exact merged set from the last confirmed full-registry PUT. Clones share
     /// this snapshot; committed DB changes alone must not advance discovery.
     published_commands: Arc<RwLock<PublishedCommands>>,
@@ -169,6 +178,7 @@ impl CustomCommandRuntime {
             application_id,
             registry: Arc::new(Mutex::new(())),
             text_cooldowns: Arc::new(Mutex::new(ActorCooldowns::default())),
+            answer_turn: Arc::new(Mutex::new(())),
             published_commands: Arc::new(RwLock::new(None)),
             text_commands: None,
         }
@@ -594,26 +604,31 @@ impl CustomCommandRuntime {
             PrefixRenderRefusal::Render => CustomCommandError::Render,
         });
         let (result, reason) = match rendered {
-            Ok(content) => {
-                match self
-                    .executor
-                    .post_message_with_blocked_retry(
-                        &message.channel_id.to_string(),
-                        &content,
-                        Some(message.id.get()),
-                    )
-                    .await
-                {
-                    Ok(_) => (Ok(()), None),
-                    Err(error) if error.is_admission_blocked() => {
-                        (Err(CustomCommandError::NotSent), Some("not_sent"))
+            // An answer still in line when its member may ask again is not sent.
+            Ok(content) => match tokio::time::timeout(COOLDOWN, self.answer_turn.lock()).await {
+                Err(_) => (Err(CustomCommandError::NotSent), Some("not_sent")),
+                Ok(_turn) => {
+                    tokio::time::sleep(ANSWER_GAP).await;
+                    match self
+                        .executor
+                        .post_message_with_blocked_retry(
+                            &message.channel_id.to_string(),
+                            &content,
+                            Some(message.id.get()),
+                        )
+                        .await
+                    {
+                        Ok(_) => (Ok(()), None),
+                        Err(error) if error.is_admission_blocked() => {
+                            (Err(CustomCommandError::NotSent), Some("not_sent"))
+                        }
+                        Err(error) if error.is_safe_pre_mutation() => {
+                            (Err(CustomCommandError::Delivery), Some("delivery_failed"))
+                        }
+                        Err(_) => return Err(CustomCommandError::DeliveryUnknown),
                     }
-                    Err(error) if error.is_safe_pre_mutation() => {
-                        (Err(CustomCommandError::Delivery), Some("delivery_failed"))
-                    }
-                    Err(_) => return Err(CustomCommandError::DeliveryUnknown),
                 }
-            }
+            },
             Err(CustomCommandError::Context) => (
                 Err(CustomCommandError::Context),
                 Some("context_unavailable"),

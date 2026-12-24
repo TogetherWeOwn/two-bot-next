@@ -97,6 +97,10 @@ until the durable hold allows it.
   stays busy during the post, the sticky stays where it is, and the next message in the
   channel can move it.
 
+  Answers to text commands go one at a time and leave the lane free for 25 ms in between,
+  so a slash command does not have to wait for a whole burst of them. An answer that is
+  still in line after 5 seconds is not sent and gets the same audit row.
+
   Some calls never wait for a lookup:
 
   - A staff audit post, because it goes out right after its permission. A refusal by the

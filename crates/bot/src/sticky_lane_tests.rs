@@ -5,7 +5,7 @@ use super::{
     gates, message, router_with_commands, wait_for, ActivityOutcome, CommandRuntime, CHANNEL,
     CHANNEL_S, GUILD, GUILD_S,
 };
-use crate::command_runtime::LANE_MESSAGES;
+use crate::command_runtime::{LANE_MESSAGES, LANE_TEXT_COMMANDS};
 use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use crate::gateway_commands::GatewayCommandConfig;
 use serde_json::{json, Value};
@@ -267,7 +267,9 @@ async fn a_sticky_moves_while_text_commands_are_answered() {
             false,
             Some(GUILD),
         ));
-        wait_for(|| bot.lane_in_flight(LANE_MESSAGES) == 0, "all messages").await;
+        let lanes = [LANE_MESSAGES, LANE_TEXT_COMMANDS];
+        let idle = || lanes.iter().all(|lane| bot.lane_in_flight(*lane) == 0);
+        wait_for(idle, "all messages").await;
 
         assert_eq!(discord.texts_in(COMMANDS), vec!["answer"; commands]);
         assert_eq!(
