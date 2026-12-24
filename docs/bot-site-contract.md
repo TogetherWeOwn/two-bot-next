@@ -1,10 +1,10 @@
 # Bot↔site contract v2 — Ember Hours (two-bot-next ↔ two-web-next)
 
-**Verdict: buildable as designed on the transports that already exist. Two deltas to the design are named in §13; everything else is contract, not new infrastructure.** Settled by the Engineering Lead in the internal decision record. Supersedes the earlier live-voice contract; clauses carried over unchanged are marked *(v1 §n)* and stay binding. Source design: the Ember Hours web design (owner decision: build Ember Hours in full; the Living Lobby plan is retired). This document decides; it does not enable (§15).
+**Verdict: buildable as designed on the transports that already exist, plus the signed live feed in §3. Two deltas to the design are named in §13; everything else is contract, not new infrastructure.** Settled by the Engineering Lead in the internal decision record. Supersedes the earlier live-voice contract; clauses carried over unchanged are marked *(v1 §n)* and stay binding. Source design: the Ember Hours web design (owner decision: build Ember Hours in full; the Living Lobby plan is retired). This document decides; it does not enable (§15).
 
 ## 0. Ground facts (verified in code, 2026-11-03)
 
-- **Two transports already exist and v2 adds no third.**
+- **Two transports already exist. The live feed (§3) is the third, and the only one the bot starts.**
   1. **Signed actions:** `POST /internal/actions`, HMAC-SHA256 v1 signing (`src/bot/signer.ts` site-side; `crates/core/src/internal_actions.rs` bot-side), durable nonce burn, per-key buckets (20 burst / 1 s⁻¹), closed refusal vocabulary, relayed answers stripped of free text (`docs/internal-actions-receiver.md`). Catalogue on `origin/main`: 20 verbs including `voice.snapshot` (merged). Every verb except `role.assign`, `announcement.post`, `event.upsert` sits behind a default-off `TWO_INTERNAL_ALLOW_*` flag, forwarded deliberately through `wrangler/src/container-env.ts`.
   2. **`web_v1` read views:** bot-owned SQL views in the shared Postgres (`crates/store/sql/web_v1.sql` — "everything the website is allowed to read"), site is a read-only consumer (`docs/web-v1-contract.md` in two-web-next; consumed at `src/counts.ts:111,120`). Views today: `contract_meta`, `live_counts`, `rank_counts`, `rank_ladder`, `members`, `member_milestones`, `upcoming_events`, `next_event`, `funnel_*`. View edits may only append columns; anything else is a `web_v2` schema.
 - `needs_reconciliation` appears **nowhere in site code** today; retry decisions ride the wire `retryable` flag with a fallback table (`src/bot/client-retry.ts:7-13`). §11 assigns the site handling.
@@ -15,7 +15,7 @@
 - `internal_action_log` (bot DB) already records every signed action: `audit_id, intent_id, phase, caller_hash, action, guild_id, actor_id, target_id, response_code, http_status, evidence_code, created_at` (+ `resource_id`, `affected`, `outcome`, `stop_reason`). It is never pruned. Two different things are called "log" in §6 and must not be conflated: (a) the **bot-side facts publication log**, a durable outbox the bot derives as a whitelisted projection of this table (bot-wire kinds only, read through `botlog.read`), never the table itself; and (b) the **site feed**, the public bot log the site composes in its own database from those pulled facts plus its own site-origin lines (such as `echo.frozen`). Only (a) is on the wire.
 - Both in-flight bot branches add a migration numbered `0471`. Whichever merges second renumbers (§12).
 
-**Transport rule:** Live who-is-where, attendance and the bot log travel on signed actions. `web_v1` carries guild aggregates, directory facts and the Voice Seeding v1.2 projections. The site never queries bot tables outside `web_v1`, and the bot never gets site DB credentials *(v1 §4)*.
+**Transport rule:** Live who-is-where travels on the live feed (§3), with `voice.snapshot` as the same facts on request. Attendance and the bot log travel on signed actions. `web_v1` carries guild aggregates, directory facts and the Voice Seeding v1.2 projections. The site never queries bot tables outside `web_v1`, and the bot never gets site DB credentials *(v1 §4)*.
 
 Voice Seeding v1.2 adds `member_voice_seeding` for member profiles and
 `voice_seeding_leaderboard` for the members-only board. Both omit bots, excluded
@@ -32,7 +32,7 @@ sampling. Guild settings also apply on read. `last_active_at` is the sample's UT
 
 ## 1. Transport, signing, versioning (carried + pinned)
 
-- **No push, no websocket, no bot→site callback in v2.** All flows are site-initiated polls or calls: synchronous reads (2.5 s budget, `event.read` precedent), synchronous self-move (5 s), queued mutations and cron pulls through `src/jobs/*`. The Discord-button accept/decline cut stands *(v1 §8.1)*.
+- **The live feed (§3) is the only bot→site push.** Every other flow is a site-initiated poll or call: synchronous reads (2.5 s budget, `event.read` precedent), synchronous self-move (5 s), queued mutations and cron pulls through `src/jobs/*`. The Discord-button accept/decline cut stands *(v1 §8.1)*.
 - **Signing stays v1 HMAC for now.** The designed-but-unimplemented signing v2 (`docs/internal-action-signing-v2.md`, audience/caller/expiry binding) is a separate, already-specified migration. Every verb in this contract is defined scheme-agnostically over the same route and envelope, so the signing flip changes headers only. **Production enablement of any member-affecting verb (§7) requires either signing v2 active or the existing F-gate acceptance of the v1 residual risk on the rollout card** — that call belongs to the rollout, not to this document. (Naming note: "contract v2" here and "signing v2" there are different version lines; neither implies the other.)
 - **Versioning *(v1 §9)*:** payloads carry `v`; new fields are additive; parsers ignore unknowns and fail closed on malformed knowns; a breaking change is a new verb or a `v` bump deployed site-first (site tolerates old, then bot emits new). `web_v1` additions follow that file's append-only rule and bump `contract_version`.
 - **Envelope:** unchanged relayed-answer contract — `{ok:true, request_id, result}` or `{ok:false, request_id, error:{code,message:"request refused",retryable}}`, `Cache-Control: no-store`. Both envelopes carry the same valid `request_id` forwarded in `x-request-id`; the existing relay rejects a missing, malformed or mismatched correlation ID on either path. **Effective response ceiling for every verb in this contract: the entire serialized UTF-8 JSON response body, envelope included (`{ok, request_id, result}` and all), is at most 65,536 bytes (64 KiB); headers are excluded, and the limit is not result-only.** Count limits (rooms, ids, `limit`) never waive the byte limit. A complete snapshot never omits members to fit; if a complete `voice.snapshot` cannot fit, the bot answers with its existing closed refusal rather than truncating. `botlog.read` may return fewer entries than the requested `limit` so that only complete entries fit, and the cursor advances only past entries actually returned (§6). When even a minimal complete answer cannot fit, the existing closed refusal vocabulary applies; this contract adds no new error codes and no pagination to unpaginated verbs. Domain answers that the UI must distinguish are HTTP 200 `result.outcome` values, never refusals *(v1 §2)*.
@@ -62,17 +62,35 @@ Carried unchanged: request `{"action":"voice.snapshot"}`; result `{v, observed_a
 - `rooms[].occupied_since` — ISO-8601 UTC of when the room's current continuous occupancy began (bot derives from its `joined_at_ms` cache), or `null` when unknown (e.g. occupancy predates bot start). Powers the design's "how long" on room rows. Never fabricated: unknown is `null` and the site omits the duration.
 - `rooms[].event_key` — present only when the room is the mapped voice channel of a currently-windowed event (the bot already holds `event.upsert` mappings + `event_voice_channels`). Lets event surfaces and the Lifeline name "the Raid 1 room" without guessing. Absent ⇒ unlinked room.
 
-**Freshness & staleness *(v1 §1 bands, retained)*:** per-isolate in-memory cache only, ≤1 bot fetch / 10 s / isolate, 2.5 s budget, pages never block; ≤30 s "Updated Xs ago", 31 s–2 min honest age with Pull me in still offered (the move re-validates live bot-side), >2 min or failing fetches ⇒ freeze with "Last synced X min ago", **Pull me in withdrawn** for the Discord deep link; no snapshot ever ⇒ pre-contract surfaces, never a rendered "0 in voice" from absent data. Snapshot data is **never written to the site database** *(v1 hard rule)*. The design's "stale > 5 min: Last seen 18:40" line is copy for the same frozen state; the *bands* above govern behaviour (delta §13.3).
+### The live feed
+
+The bot posts the server's whole live state to `POST {site}/internal/discord-live/v1/ingest`: 100 ms after a change, and at least every 10 seconds. Each post replaces the one before it. A lost post, a bot restart or a site deploy is therefore repaired by the next post, and nothing is replayed.
+
+| Field | Meaning |
+|---|---|
+| `v` | `2` |
+| `guild_id` | The configured server. The site refuses any other |
+| `seq` | Unix milliseconds. The site ignores a post older than the one it holds |
+| `voice` | The `voice.snapshot` result above. A room that @everyone cannot see also has `viewer_ids`, the members who can. The site shows that room to nobody else |
+| `counts` | `members`, `online` and `ranks`, with the published counter rules. A number the bot cannot know now is `null` |
+| `scheduled_events` | Discord's scheduled events, reduced to the fields the site shows, or `null` when unknown |
+
+- **Signing:** the v1 HMAC scheme with the web-jobs key that signed actions already use (`X-Two-Key-Id`, timestamp, nonce, signature). The signed text names the path, so neither route accepts a signature made for the other.
+- **When the bot stays silent:** it posts only while the gateway is connected and the cache holds the whole server. Silence moves the site through the bands below. A partial state is never sent.
+- **On the site:** one Durable Object holds the latest post in memory and tells open pages that something they may see has changed. Each page then fetches itself again, so the audience rules in §4 apply on the server every time.
+- **Switches:** `TWO_LIVE_SITE_ORIGIN` on the bot and the `LIVE_HUB` binding on the site. With either one missing, pages show what they showed before the feed.
+
+**Freshness & staleness *(v1 §1 bands, retained)*:** in-memory only, pages wait at most 1 s for the live state; ≤30 s "Updated Xs ago", 31 s–2 min honest age with Pull me in still offered (the move re-validates live bot-side), >2 min or failing fetches ⇒ freeze with "Last synced X min ago", **Pull me in withdrawn** for the Discord deep link; after 10 min the last state is dropped and the page says the live state is unavailable; no snapshot ever ⇒ pre-contract surfaces, never a rendered "0 in voice" from absent data. Snapshot data is **never written to the site database** *(v1 hard rule)*. The design's "stale > 5 min: Last seen 18:40" line is copy for the same frozen state; the *bands* above govern behaviour (delta §13.3).
 
 **Live Sentence & Now Line inputs** — each rendered word traces to one input with its own fallback; no input borrows another's label *(v1 §1)*:
 
 | Input | Source | When missing/stale |
 |---|---|---|
-| In-voice total, room names/counts, "how long" | `voice.snapshot` (fresh bands above) | Sentence drops live claims; leads with next event |
-| Online-ish count where still shown | Discord widget `presenceCount`, labelled as itself | Omit the fragment (as `src/counts.ts` already does) |
+| In-voice total, room names/counts, "how long" | The live feed's `voice` (fresh bands above) | Sentence drops live claims; leads with next event |
+| Online-ish count where still shown | The live feed's `counts.online`, else Discord widget `presenceCount` | Omit the fragment (as `src/counts.ts` already does) |
 | Next / live event, RSVP counts, "yours" | Site DB (`events`, RSVPs) | Always available; this is the fallback spine |
-| Guild totals, rank counts | `web_v1.live_counts` / `rank_counts` (10-min freshness, null ≠ 0) | Numerals suppressed, copy intact (existing rule) |
-| Now Line shading | `web_v1.voice_heat` (§5) with its `source` label | Seeded estimate, labelled "estimate" |
+| Guild totals, rank counts | The live feed's `counts`, else `web_v1.live_counts` / `rank_counts` (10-min freshness, null ≠ 0) | Numerals suppressed, copy intact (existing rule) |
+| Now Line shading | `web_v1.voice_heat` (§5) with its `source` label | No shading |
 | Now marker, event placement | Site clock + site DB | — |
 
 ## 4. Member avatars in live rooms — consent and privacy
@@ -81,7 +99,7 @@ Carried unchanged: request `{"action":"voice.snapshot"}`; result `{v, observed_a
 - **The site resolves identity from its own data:** display name + avatar come from the site profile created through Discord OAuth (`identify` scope — the member already consented to the site holding these). Avatar rendering uses the existing CDN URL construction and `src/image-policy.ts` allowlist. An occupant with **no site profile is counted, never named or pictured** ("and K more") *(v1 §6)*.
 - **Audience projections are server-side at serialization** *(v1 §6)*: guests receive anonymous discs and aggregate counts only; signed-in members receive names/avatars for rooms they may see; restricted rooms additionally require the `src/roles.ts` moderator bit (blank allowlist ⇒ nobody). Client-side hiding of a full payload is forbidden.
 - **Consent toggles (site-owned profile settings; defaults binding):**
-  - `show_in_live_rooms` — default **on** (parity: voice occupancy is already visible to every guild member inside Discord). Off ⇒ the member is counted but rendered unnamed/anonymous on every site surface, including members directory "In voice now".
+  - `show_in_live_rooms` — default **on** (parity: voice occupancy is already visible to every guild member inside Discord). Off ⇒ the member is counted but rendered unnamed/anonymous on every site surface, including members directory "In voice now". Until the site ships this toggle, the existing leaderboard opt-out also hides the member's name in live rooms.
   - `show_in_bot_log` — default **on**; off ⇒ never named in the public bot log (§6).
   - `pull_in_with_me` — governs only whether a member's profile advertises "pull in with me" to others *(v1 §2)*; display consent, site-side.
   - `usual_hours` — opt-**in** (default off); derived from **Echo attendance only**, never from snapshots or raw sessions *(v1 §6)*.
@@ -105,10 +123,12 @@ Carried unchanged: request `{"action":"voice.snapshot"}`; result `{v, observed_a
 | `source` | **grid-wide**, identical on all 168 rows: `measured` when `sample_days ≥ 14` **and** every one of the 168 cells has `coverage ≥ 0.8` (≥ 39/48; 38/48 fails), else `insufficient`. A missing cell counts as insufficient |
 
 **The honest label, as a state machine the site must render verbatim:**
-- `source = insufficient`, view absent, or the aggregate read returns `insufficient_privilege` (including before the reader grant or after staging backout) ⇒ keep the seeded grid (`src/hotzones/aggregates.ts`) and label it **"estimate"**. Do not read the raw sample table or report a successful measured pull.
-- `source = measured` ⇒ the site stores the grid (site DB, overwritten daily by cron pull) and labels it **"measured · last 4 weeks"** with `measured_through` available on the freshness line.
-- The whole grid is either measured or estimate, decided once by the grid-wide `source`; **measured and estimated cells are never mixed in one grid**, and a measured grid that goes stale (>48 h without a successful pull) drops back to "estimate" labelling with the last measured values greyed, never silent freshness.
-- Joins data in hot zones is already real and stays separately labelled *(design §1)*; games stay seeded estimates until something measures them — nothing in v2 does, and the label must keep saying so.
+- The site reads the view when a page asks for it and caches the answer for up to a minute. It never reads the raw sample table.
+- `source = measured` ⇒ the site shows the averages with the date from `measured_through`.
+- `source = insufficient` ⇒ the site says "Not enough data yet" and shows no numbers.
+- View absent, read refused or read failed ⇒ the site says voice activity is unavailable and shows no numbers.
+- The whole grid has numbers or none of it does, decided once by the grid-wide `source`. The site never fills in a number.
+- Joins data in hot zones is recorded by the site and stays separately labelled *(design §1)*. Nothing records which hours people play games, so the games view shows no numbers.
 
 **Future sampler acceptance tests (required when B5 lands; not runtime here):** equal hourly count/sum from observations at 12:00 versus 12:55 preserve different `last_observed_at` values; an all-gap window yields `measured_through = NULL` on all 168 cells; a valid zero-occupancy observation counts and advances its watermark; observations outside the published window cannot advance its `measured_through`.
 
@@ -214,7 +234,7 @@ Additions in v2:
 | `in_progress` | 409 retryable | Bounded queue retries; then operator surface, not member error |
 | `needs_reconciliation` | 409 non-retryable | Stop; moderator/admin surface; reconcile by hand; never re-key (§7.4) |
 | Stale everywhere (>2 min) | §3 bands | "Last synced X min ago"; Live Sentence drops to next-event grammar; Now Line shows events on an unshaded axis with its label intact |
-| Heat stale/insufficient | §5 state machine | "estimate" label; never borrowed freshness |
+| Heat insufficient or unreadable | §5 state machine | "Not enough data yet" or "unavailable", and no numbers |
 | Bot log pull failing | cron failure | Feed shows its last entry's age ("Bot's log · updated 2 h ago"); nothing fabricated, nothing hidden |
 
 ## 12. Rollout, flags and collisions
@@ -234,7 +254,7 @@ Per verb, in order: merge behind default-off flag → staging verification → o
 ## 14. Follow-up work this contract produces (for the web and bot roadmaps to cut)
 
 **New bot work (two-bot-next, same flag-off pattern as the move-member branch):**
-- **B5** — voice heat aggregates (valid-slot sampling with atomically persisted `last_observed_at`, window-scoped grid-wide `measured_through`/`sample_days`/`source`, per-cell `coverage`, 168 cells always emitted and the future acceptance tests per §5): sampler + `voice_heat_hours` + 35 d prune + `web_v1.voice_heat` view + `contract_version` bump (§5). Size M. Unblocks Now Line calibration; site ships on "estimate" without it.
+- **B5** — voice heat aggregates (valid-slot sampling with atomically persisted `last_observed_at`, window-scoped grid-wide `measured_through`/`sample_days`/`source`, per-cell `coverage`, 168 cells always emitted and the future acceptance tests per §5): sampler + `voice_heat_hours` + 35 d prune + `web_v1.voice_heat` view + `contract_version` bump (§5). Size M. Unblocks Now Line calibration; the site shows no numbers without it.
 - **B6** — `botlog.read`: durable commit-safe publication outbox/log projected from `internal_action_log` (six bot-wire kinds only; applied membership effects only, identity-dedup, serialized sequence assignment, required nullable initial `after` and opaque continuation cursor per §6), the §1 64 KiB byte bound, `privacy_opt_outs` suppression, the §6 future acceptance tests, flag `TWO_INTERNAL_ALLOW_BOTLOG_READ` (§6). Size M. Unblocks the bot's log + Lifeline facts.
 
 **Amendments to the in-flight branches:**

@@ -190,6 +190,11 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `gateway_failed` | Durable gateway task failed; no SQL/task error or URL |
 | `live_generation_retired` | Dormant live-hub intake retires a pending or active generation; `reason` is `disconnect`, `session_changed`, `guild_baseline_changed`, `baseline_timeout`, `member_request_refused` or `dispatch_refused` |
 | `live_delivery_failed` | Dormant live-hub worker drops a delta; `reason` is `queue_full` (DEBUG), `expired`, `retry_exhausted` or `rejected` |
+| `live_feed_misconfigured` | `TWO_LIVE_SITE_ORIGIN` is set but is not an https origin, or the web-jobs key is missing; the feed stays off |
+| `live_feed_started` | The bot posts the server's live state to the site from now on |
+| `live_feed_down` | The first failed post after a good one; `reason` is `rejected`, `unavailable` or `timeout`. Retries go on without more lines |
+| `live_feed_restored` | A post was accepted again; `failures` |
+| `live_feed_too_large` | More rooms or people than the contract allows; nothing is posted |
 | `http_listening` | Listener bound; `addr` (bind address only) |
 | `startup_phase_finished` | Boot step finished; `startup_phase` and monotonic `duration_ms` |
 | `command_registry_published` | Discord stored the guild command set; `count`, and `/music`'s `music_subcommands` and `music_lyrics`, read from its receipt |

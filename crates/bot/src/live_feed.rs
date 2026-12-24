@@ -8,7 +8,7 @@
 //! The site hides its live numbers when posts stop, so the feed only posts
 //! while the gateway is connected and the cache holds the whole server.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -141,18 +141,12 @@ impl LiveFeed {
     }
 
     async fn post_changes(&self) {
-        let mut cache = self.cache.site_changes();
-        let mut lookups = self.lookups.subscribe();
+        let transport = &self.transport;
         drive(
-            async || {
-                tokio::select! {
-                    changed = cache.changed() => changed,
-                    changed = lookups.changed() => changed,
-                }
-                .expect("the feed holds both senders");
-            },
+            self.cache.site_changes(),
+            self.lookups.subscribe(),
             || self.observe(),
-            async |body| self.transport.attempt(body).await,
+            move |body| async move { transport.attempt(&body).await },
         )
         .await;
     }
@@ -402,10 +396,11 @@ fn counts(
 
 /// Post after each change and at least every [`HEARTBEAT`]. Every attempt reads
 /// the state again, so a retry never sends an old picture.
-async fn drive(
-    mut changed: impl AsyncFnMut(),
+async fn drive<Post: Future<Output = Delivery>>(
+    mut cache: watch::Receiver<u64>,
+    mut lookups: watch::Receiver<Lookups>,
     observe: impl Fn() -> Option<Vec<u8>>,
-    mut post: impl AsyncFnMut(&[u8]) -> Delivery,
+    post: impl Fn(Vec<u8>) -> Post,
 ) {
     let mut failures = 0u32;
     loop {
@@ -414,14 +409,15 @@ async fn drive(
             sleep(SETTLE).await;
             continue;
         };
-        match timeout(POST_TIMEOUT, post(&body)).await {
+        match timeout(POST_TIMEOUT, post(body)).await {
             Ok(Delivery::Accepted) => {
                 if failures > 0 {
                     tracing::info!(msg = "live_feed_restored", failures, "live feed restored");
                 }
                 failures = 0;
                 tokio::select! {
-                    () = changed() => sleep(SETTLE).await,
+                    _ = cache.changed() => sleep(SETTLE).await,
+                    _ = lookups.changed() => sleep(SETTLE).await,
                     () = sleep(HEARTBEAT) => {}
                 }
             }

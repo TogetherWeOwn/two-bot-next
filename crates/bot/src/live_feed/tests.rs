@@ -185,25 +185,27 @@ async fn only_shown_changes_wake_the_feed_and_scheduled_events_are_counted_apart
 
 #[tokio::test(start_paused = true)]
 async fn retries_with_the_newest_state_then_posts_changes_and_heartbeats() {
-    let (changes, mut receiver) = watch::channel(0);
+    let (changes, receiver) = watch::channel(0);
+    let lookups = watch::Sender::<Lookups>::default();
     let state = changes.subscribe();
     let sent = Mutex::new(Vec::new());
     let attempts = AtomicUsize::new(0);
     let started = Instant::now();
     let run = drive(
-        async || receiver.changed().await.unwrap(),
+        receiver,
+        lookups.subscribe(),
         || Some(state.borrow().to_string().into_bytes()),
-        async |body| {
+        |body| {
             sent.lock().unwrap().push((
                 started.elapsed().as_millis(),
-                String::from_utf8(body.to_vec()).unwrap(),
+                String::from_utf8(body).unwrap(),
             ));
-            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+            std::future::ready(if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
                 changes.send_replace(7);
                 Delivery::Retry
             } else {
                 Delivery::Accepted
-            }
+            })
         },
     );
     let edit = async {

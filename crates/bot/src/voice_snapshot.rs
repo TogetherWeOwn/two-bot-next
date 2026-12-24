@@ -386,7 +386,10 @@ pub(crate) fn new_shared_cache() -> Arc<two_bot_discord::SharedCache> {
 ///   missing set means "nobody in voice", not "not loaded yet";
 /// - any listed occupant's voice state failing lookup → `None` (an
 ///   incomplete roster; retryable, never a half-moved member).
-pub(crate) fn collect_rooms(cache: &DefaultInMemoryCache, guild_id: Snowflake) -> Option<Vec<RoomDraft>> {
+pub(crate) fn collect_rooms(
+    cache: &DefaultInMemoryCache,
+    guild_id: Snowflake,
+) -> Option<Vec<RoomDraft>> {
     let guild_key: Id<GuildMarker> = Id::new(guild_id);
     let guild = cache.guild(guild_key)?;
     if guild.unavailable() == Some(true) {
