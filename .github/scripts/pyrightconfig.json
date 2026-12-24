@@ -10,5 +10,7 @@
   "reportUnknownVariableType": "error",
   "reportUnknownArgumentType": "error",
   "reportUnknownMemberType": "error",
+  "reportUnnecessaryComparison": "error",
+  "reportUnreachable": "error",
   "baselineFile": "../../.basedpyright/github-scripts-baseline.json"
 }

@@ -1,23 +1,46 @@
+from __future__ import annotations
+
 from collections.abc import Callable, Mapping
 import json
 import math
 import re
-from typing import Any
+from typing import Any, TypeAlias, final
 import urllib.request
 
 METRICS_BODY_BYTES = 128 * 1024
 
 
+def _wrap_json_value(value: Any) -> JsonValue:
+    if isinstance(value, JsonObject):
+        return value
+    if isinstance(value, dict):
+        return JsonObject(value)
+    if isinstance(value, list):
+        return [_wrap_json_value(item) for item in value]
+    return value
+
+
+@final
 class JsonObject:
     """Opaque validated JSON object; fields must be read through typed accessors."""
 
     __slots__ = ("_data",)
 
-    def __init__(self, data: Mapping[str, object]) -> None:
-        self._data: dict[str, object] = dict(data)
+    def __init__(self, data: Mapping[str, Any]) -> None:
+        self._data: dict[str, JsonValue] = {
+            str(key): _wrap_json_value(value) for key, value in data.items()
+        }
 
     def __repr__(self) -> str:
         return f"JsonObject({self._data!r})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, JsonObject):
+            return self._data == other._data
+        return NotImplemented
+
+
+JsonValue: TypeAlias = None | bool | int | float | str | JsonObject | list["JsonValue"]
 
 
 _JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
@@ -66,7 +89,7 @@ def decode_legacy_json(
     *,
     max_depth: int | None = None,
     **options: Any,
-) -> object:
+) -> JsonValue:
     if max_depth is not None:
         # Match json.loads' byte encoding detection, including UTF-16/32 BOMs.
         if isinstance(raw, (bytes, bytearray)):
@@ -76,7 +99,7 @@ def decode_legacy_json(
     return json.loads(raw, **options)
 
 
-def decode_json(raw: str | bytes | bytearray, *, max_depth: int | None = 64) -> object:
+def decode_json(raw: str | bytes | bytearray, *, max_depth: int | None = 64) -> JsonValue:
     if max_depth is None:
         raise ValueError("missing JSON nesting limit")
     return decode_legacy_json(raw, max_depth=max_depth, object_pairs_hook=unique_object,
@@ -101,7 +124,7 @@ def expect_list(
     *,
     label: str = "JSON payload",
     error: type[Exception] = ValueError,
-) -> list[object]:
+) -> list[JsonValue]:
     if not isinstance(value, list):
         raise error(f"{label} must be a JSON array")
     return list(value)
@@ -111,12 +134,18 @@ def has_field(obj: JsonObject, key: str) -> bool:
     return key in obj._data
 
 
-def optional_value(obj: JsonObject, key: str) -> object:
+def optional_value(obj: JsonObject, key: str) -> JsonValue:
     return obj._data.get(key)
 
 
+def _json_default(value: object) -> object:
+    if isinstance(value, JsonObject):
+        return value._data
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def canonical_json(obj: JsonObject) -> str:
-    return json.dumps(obj._data, sort_keys=True)
+    return json.dumps(obj._data, sort_keys=True, default=_json_default)
 
 
 def require_field(
@@ -125,7 +154,7 @@ def require_field(
     *,
     label: str = "JSON object",
     error: type[Exception] = ValueError,
-) -> object:
+) -> JsonValue:
     if key not in obj._data:
         raise error(f"{label} missing required field {key!r}")
     return obj._data[key]
@@ -238,7 +267,7 @@ def require_list(
     *,
     label: str = "JSON object",
     error: type[Exception] = ValueError,
-) -> list[object]:
+) -> list[JsonValue]:
     return expect_list(require_field(obj, key, label=label, error=error), label=f"{label}.{key}", error=error)
 
 

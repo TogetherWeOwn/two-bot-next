@@ -41,6 +41,8 @@ const SYNTHETIC_PYRIGHT = JSON.stringify(
     reportUnknownVariableType: "error",
     reportUnknownArgumentType: "error",
     reportUnknownMemberType: "error",
+    reportUnnecessaryComparison: "error",
+    reportUnreachable: "error",
     executionEnvironments: [
       {
         root: "scripts/script_intake.py",
@@ -50,6 +52,23 @@ const SYNTHETIC_PYRIGHT = JSON.stringify(
         reportUnknownMemberType: "none",
       },
     ],
+  },
+  null,
+  2,
+);
+
+const SYNTHETIC_GH_PYRIGHT = JSON.stringify(
+  {
+    pythonVersion: "3.11",
+    pythonPlatform: "Linux",
+    typeCheckingMode: "basic",
+    extraPaths: [".", "../../scripts"],
+    reportAny: "error",
+    reportUnknownVariableType: "error",
+    reportUnknownArgumentType: "error",
+    reportUnknownMemberType: "error",
+    reportUnnecessaryComparison: "error",
+    reportUnreachable: "error",
   },
   null,
   2,
@@ -263,10 +282,16 @@ function makeSyntheticRepo(files, { includeBaseline = false, customPyright = nul
   git(dir, ["config", "user.name", "Test"]);
   git(dir, ["config", "commit.gpgsign", "false"]);
   mkdirSync(join(dir, "scripts"), { recursive: true });
+  mkdirSync(join(dir, ".github", "scripts"), { recursive: true });
   mkdirSync(join(dir, ".githooks"), { recursive: true });
   copyFileSync(SCRIPT, join(dir, "scripts", "lint-python.sh"));
   copyFileSync(RUFF_TOML, join(dir, "ruff.toml"));
   writeFileSync(join(dir, "pyrightconfig.json"), `${customPyright || SYNTHETIC_PYRIGHT}\n`, "utf8");
+  writeFileSync(
+    join(dir, ".github", "scripts", "pyrightconfig.json"),
+    `${SYNTHETIC_GH_PYRIGHT}\n`,
+    "utf8",
+  );
   copyFileSync(SCRIPT_INTAKE, join(dir, "scripts", "script_intake.py"));
   const hook = join(dir, ".githooks", "pre-commit");
   writeFileSync(
@@ -328,6 +353,102 @@ def parse_live_sequences(raw: str) -> list[LiveSequence]:
 
 def active_values(rows: Sequence[LiveSequence]) -> list[int]:
     return [row.last_value for row in rows if row.last_value is not None]
+
+
+def validated_dict_lookup(data: dict[str, int] | None, key: str) -> int:
+    if isinstance(data, dict) and key in data and isinstance(data[key], int):
+        return data[key]
+    return 0
+`;
+
+const UNSAFE_ISINSTANCE_BEFORE_KEY_LOOP = `from script_intake import decode_json, expect_list
+
+
+def last_values(raw: str) -> list[int]:
+    out: list[int] = []
+    for row in expect_list(decode_json(raw)):
+        if not isinstance(row, dict) or not isinstance(row["last_value"], int):
+            raise ValueError("bad row")
+        out.append(row["last_value"])
+    return out
+`;
+
+const UNSAFE_NULLABLE_LOOP_DICT = `from script_intake import decode_json, expect_list
+
+
+def last_values(raw: str) -> list[int | None]:
+    out: list[int | None] = []
+    for row in expect_list(decode_json(raw)):
+        if not isinstance(row, dict) or (row["last_value"] is not None and not isinstance(row["last_value"], int)):
+            raise ValueError("bad row")
+        out.append(row["last_value"])
+    return out
+`;
+
+const UNSAFE_IS_NONE_DICT = `from script_intake import decode_json, expect_list
+
+
+def has_null(raw: str) -> bool:
+    for row in expect_list(decode_json(raw)):
+        if isinstance(row, dict) and row["last_value"] is None:
+            return True
+    return False
+`;
+
+const UNSAFE_FSTRING_DICT = `from script_intake import decode_json, expect_list
+
+
+def labels(raw: str) -> list[str]:
+    out: list[str] = []
+    for row in expect_list(decode_json(raw)):
+        if isinstance(row, dict):
+            out.append(f"{row['last_value']}")
+    return out
+`;
+
+const UNSAFE_SINGLE_OBJECT_DICT = `from script_intake import decode_json
+
+
+def read_one(raw: str) -> int:
+    row = decode_json(raw)
+    if not isinstance(row, dict) or not isinstance(row["last_value"], int):
+        raise ValueError("bad row")
+    return row["last_value"]
+`;
+
+const UNSAFE_SINGLE_OBJECT_FSTRING = `from script_intake import decode_json
+
+
+def format_one(raw: str) -> str:
+    row = decode_json(raw)
+    if isinstance(row, dict):
+        return f"{row['account_id']}"
+    return ""
+`;
+
+const UNSAFE_TYPE_IS_DICT = `from script_intake import decode_json, expect_list
+
+
+def last_values(raw: str) -> list[int]:
+    out: list[int] = []
+    for row in expect_list(decode_json(raw)):
+        if type(row) is not dict or not isinstance(row["last_value"], int):
+            raise ValueError("bad row")
+        out.append(row["last_value"])
+    return out
+`;
+
+const UNSAFE_MATCH_DICT = `from script_intake import decode_json, expect_list
+
+
+def last_values(raw: str) -> list[int]:
+    out: list[int] = []
+    for row in expect_list(decode_json(raw)):
+        match row:
+            case dict():
+                if isinstance(row["last_value"], int):
+                    out.append(row["last_value"])
+    return out
 `;
 
 const UNSAFE_JSON_LOADS = `import json
@@ -406,16 +527,53 @@ test("repository passes pinned ruff, basedpyright, and rollback probe tests", ()
   assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
 });
 
+test("script_intake distinguishes missing last_value from valid null at runtime", () => {
+  const script = `
+import sys
+sys.path.insert(0, ${JSON.stringify(join(ROOT, "scripts"))})
+from script_intake import decode_json, expect_object, require_nullable_int
+
+ok_null = expect_object(decode_json('{"table":"t","last_value":null}'), label="sequence row")
+assert require_nullable_int(ok_null, "last_value", label="sequence row") is None
+ok_int = expect_object(decode_json('{"table":"t","last_value":42}'), label="sequence row")
+assert require_nullable_int(ok_int, "last_value", label="sequence row") == 42
+
+missing = expect_object(decode_json('{"table":"t"}'), label="sequence row")
+try:
+    require_nullable_int(missing, "last_value", label="sequence row")
+except ValueError as err:
+    assert "missing required field 'last_value'" in str(err), str(err)
+else:
+    raise AssertionError("expected ValueError on missing last_value")
+`;
+  const res = spawnSync("python3", ["-I", "-B", "-c", script], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+});
+
 test("real git commit and full lint refuse unsafe JSON lookups while valid controls pass under 3 seconds", () => {
-  const dir = makeSyntheticRepo({ "scripts/probe.py": VALID_PROBE });
+  const dir = makeSyntheticRepo({
+    "scripts/probe.py": VALID_PROBE,
+    ".github/scripts/zz_loop.py": VALID_PROBE,
+  });
   try {
     const cases = [
       ["json.loads subscript", UNSAFE_JSON_LOADS, /TID251|reportAny/],
       ["json.load nested subscript", UNSAFE_JSON_LOAD, /TID251|reportAny/],
       ["loop over decoded list subscript", UNSAFE_LOOP_DECODED_LIST, /reportIndexIssue/],
       ["loop over expect_object subscript", UNSAFE_LOOP_EXPECT_OBJECT, /reportIndexIssue/],
-      ["dict check then unchecked lookup", UNSAFE_DICT_CHECK_LOOKUP, /reportUnknownVariableType/],
-      ["loop with list+dict check then lookup", UNSAFE_LOOP_DICT_CHECK, /reportUnknown/],
+      ["dict check then unchecked lookup", UNSAFE_DICT_CHECK_LOOKUP, /reportArgumentType|reportUnknown/],
+      ["loop with list+dict check then lookup", UNSAFE_LOOP_DICT_CHECK, /reportArgumentType|reportUnknown/],
+      ["isinstance(row, dict) before isinstance(row[k], int)", UNSAFE_ISINSTANCE_BEFORE_KEY_LOOP, /reportArgumentType|reportCallIssue/],
+      ["nullable loop dict lookup", UNSAFE_NULLABLE_LOOP_DICT, /reportArgumentType|reportCallIssue/],
+      ["dict check with is None lookup", UNSAFE_IS_NONE_DICT, /reportArgumentType|reportCallIssue/],
+      ["dict check with f-string lookup", UNSAFE_FSTRING_DICT, /reportArgumentType|reportCallIssue/],
+      ["single decoded object dict lookup", UNSAFE_SINGLE_OBJECT_DICT, /reportArgumentType|reportCallIssue/],
+      ["single decoded object f-string other field", UNSAFE_SINGLE_OBJECT_FSTRING, /reportArgumentType|reportCallIssue/],
+      ["type(row) is not dict bypass", UNSAFE_TYPE_IS_DICT, /reportUnnecessaryComparison/],
+      ["match case dict() bypass", UNSAFE_MATCH_DICT, /reportUnnecessaryComparison|reportUnreachable/],
       ["unchecked subprocess.run", UNSAFE_SUBPROCESS, /PLW1510/],
     ];
     for (const [label, source, pattern] of cases) {
@@ -433,7 +591,7 @@ test("real git commit and full lint refuse unsafe JSON lookups while valid contr
     // Valid control with mixed index/worktree: staged valid edit commits cleanly even if worktree is broken.
     writeFileSync(join(dir, "scripts", "probe.py"), `${VALID_PROBE}\n`, "utf8");
     git(dir, ["add", "scripts/probe.py"]);
-    writeFileSync(join(dir, "scripts", "probe.py"), UNSAFE_LOOP_DICT_CHECK, "utf8");
+    writeFileSync(join(dir, "scripts", "probe.py"), UNSAFE_ISINSTANCE_BEFORE_KEY_LOOP, "utf8");
 
     const t0 = performance.now();
     const okCommit = gitCommit(dir, "valid control with broken worktree");
@@ -446,6 +604,18 @@ test("real git commit and full lint refuse unsafe JSON lookups while valid contr
     writeFileSync(join(dir, "scripts", "probe.py"), VALID_PROBE, "utf8");
     const badCommit = gitCommit(dir, "broken staged with clean worktree");
     assert.notEqual(badCommit.status, 0, "staged unsafe lookup must fail git commit even when worktree is clean");
+    git(dir, ["add", "scripts/probe.py"]);
+
+    // Hidden .github/scripts directory must also refuse the isinstance(row, dict) loop at commit and full lint.
+    writeFileSync(join(dir, ".github", "scripts", "zz_loop.py"), UNSAFE_ISINSTANCE_BEFORE_KEY_LOOP, "utf8");
+    git(dir, ["add", ".github/scripts/zz_loop.py"]);
+    const hiddenBadCommit = gitCommit(dir, "bad hidden script loop");
+    assert.notEqual(hiddenBadCommit.status, 0, "hidden .github/scripts unsafe lookup must fail git commit");
+    assert.match(hiddenBadCommit.stdout + hiddenBadCommit.stderr, /reportArgumentType|reportCallIssue/);
+
+    const hiddenBadFull = runLint(dir);
+    assert.notEqual(hiddenBadFull.status, 0, "hidden .github/scripts unsafe lookup must fail full lint");
+    assert.match(hiddenBadFull.stdout + hiddenBadFull.stderr, /reportArgumentType|reportCallIssue/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -608,7 +778,7 @@ test("overlapping good and bad indexes before lint and at snapshot cannot falsel
     writeFileSync(release1, "go\n", "utf8");
     const resA1 = await procA1.done;
     assert.notEqual(resA1.status, 0, "bad index must still fail when good index overlaps before lint");
-    assert.match(resA1.stdout + resA1.stderr, /reportUnknownVariableType/);
+    assert.match(resA1.stdout + resA1.stderr, /reportArgumentType|reportUnknownVariableType/);
     assertCleanScratchAndGitDir(testTmp, [gitDir]);
 
     // Case 2: Overlap at snapshot (after index copy, before git write-tree).
@@ -650,7 +820,7 @@ test("overlapping good and bad indexes before lint and at snapshot cannot falsel
       rmSync(badLock, { force: true });
     }
     assert.notEqual(resA2.status, 0, "bad index must still fail when good index overlaps at snapshot");
-    assert.match(resA2.stdout + resA2.stderr, /reportUnknownVariableType/);
+    assert.match(resA2.stdout + resA2.stderr, /reportArgumentType|reportUnknownVariableType/);
     assert.doesNotMatch(resA2.stdout + resA2.stderr, /Unable to create.*\.lock/);
 
     const loggedIndexes = readFileSync(writeTreeLog, "utf8").trim().split("\n");
@@ -729,7 +899,7 @@ test("same bad index overlapping twice fails both invocations cleanly without lo
       ]) {
         assert.notEqual(res.status, 0, `${phase} proc ${name} must refuse bad index`);
         const combined = res.stdout + res.stderr;
-        assert.match(combined, /reportUnknownVariableType/, `${phase} proc ${name} must report real type error`);
+        assert.match(combined, /reportArgumentType|reportUnknownVariableType/, `${phase} proc ${name} must report real type error`);
         assert.doesNotMatch(combined, /Unable to create.*\.lock/, `${phase} proc ${name} hit lock contention`);
       }
 
@@ -832,7 +1002,7 @@ test("real commits, concurrent make staged-python and staged-migrations, and cle
     assert.notEqual(badCommit.status, 0, "parallel make commit must refuse unsafe last_value lookup");
     assert.ok(existsSync(migLockedBad), "expected staged-migrations to hold index.lock during real commit");
     assert.ok(existsSync(pyWriteDoneBad), "expected staged-python write-tree to complete during real commit");
-    assert.match(badCommit.stdout + badCommit.stderr, /reportUnknownVariableType/);
+    assert.match(badCommit.stdout + badCommit.stderr, /reportArgumentType|reportUnknownVariableType/);
     assert.doesNotMatch(badCommit.stdout + badCommit.stderr, /Unable to create.*\.lock/);
     assertCleanScratchAndGitDir(testTmp, [gitDir]);
 
@@ -866,7 +1036,7 @@ test("real commits, concurrent make staged-python and staged-migrations, and cle
     writeFileSync(makeRelease, "go\n", "utf8");
     const makeBadRes = await makeBad.done;
     assert.notEqual(makeBadRes.status, 0, "concurrent make staged-python must still fail bad index");
-    assert.match(makeBadRes.stdout + makeBadRes.stderr, /reportUnknownVariableType/);
+    assert.match(makeBadRes.stdout + makeBadRes.stderr, /reportArgumentType|reportUnknownVariableType/);
     assertCleanScratchAndGitDir(testTmp, [gitDir]);
 
     // SIGTERM cleans up per-invocation scratch directory with no leftovers or stale locks.
@@ -934,7 +1104,7 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, and staged-o
       GIT_INDEX_FILE: relBad,
     });
     assert.notEqual(relBadRoot.status, 0, "relative GIT_INDEX_FILE bad must fail");
-    assert.match(relBadRoot.stdout + relBadRoot.stderr, /reportUnknownVariableType/);
+    assert.match(relBadRoot.stdout + relBadRoot.stderr, /reportArgumentType|reportUnknownVariableType/);
 
     const relBadSub = spawnSync("bash", ["../scripts/lint-python.sh", "--staged"], {
       cwd: join(dir, "scripts"),
@@ -942,7 +1112,7 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, and staged-o
       encoding: "utf8",
     });
     assert.notEqual(relBadSub.status, 0, "relative GIT_INDEX_FILE from subdir must fail");
-    assert.match(relBadSub.stdout + relBadSub.stderr, /reportUnknownVariableType/);
+    assert.match(relBadSub.stdout + relBadSub.stderr, /reportArgumentType|reportUnknownVariableType/);
 
     const relGoodRoot = runLint(dir, ["--staged"], {
       ...process.env,
@@ -960,14 +1130,14 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, and staged-o
         TMPDIR: testTmp,
       });
       assert.notEqual(stagedBadTree.status, 0, "--staged --tree bad must fail");
-      assert.match(stagedBadTree.stdout + stagedBadTree.stderr, /reportUnknownVariableType/);
+      assert.match(stagedBadTree.stdout + stagedBadTree.stderr, /reportArgumentType|reportUnknownVariableType/);
 
       const bareBadTree = runLint(dir, ["--tree", badTree], {
         ...process.env,
         TMPDIR: testTmp,
       });
       assert.notEqual(bareBadTree.status, 0, "--tree bad must fail");
-      assert.match(bareBadTree.stdout + bareBadTree.stderr, /reportUnknownVariableType/);
+      assert.match(bareBadTree.stdout + bareBadTree.stderr, /reportArgumentType|reportUnknownVariableType/);
 
       const stagedGoodTree = runLint(dir, ["--staged", "--tree", goodTree], {
         ...process.env,
@@ -1033,7 +1203,7 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, and staged-o
     writeFileSync(wtRelease, "go\n", "utf8");
     const mainBadRes = await mainBadCommit.done;
     assert.notEqual(mainBadRes.status, 0, "main bad commit must still fail after linked wt commit");
-    assert.match(mainBadRes.stdout + mainBadRes.stderr, /reportUnknownVariableType/);
+    assert.match(mainBadRes.stdout + mainBadRes.stderr, /reportArgumentType|reportUnknownVariableType/);
 
     // Linked worktree path-only bad commit must also fail.
     writeFileSync(join(wtDir, "scripts", "probe.py"), UNSAFE_DICT_CHECK_LOOKUP, "utf8");
@@ -1044,7 +1214,7 @@ test("preserves alternate GIT_INDEX_FILE, --tree, linked worktrees, and staged-o
       ["--only", "--", "scripts/probe.py"],
     );
     assert.notEqual(wtOnlyBad.status, 0, "linked wt path-only bad commit must fail");
-    assert.match(wtOnlyBad.stdout + wtOnlyBad.stderr, /reportUnknownVariableType/);
+    assert.match(wtOnlyBad.stdout + wtOnlyBad.stderr, /reportArgumentType|reportUnknownVariableType/);
 
     assertCleanScratchAndGitDir(testTmp, [mainGitDir, wtGitDir]);
   } finally {

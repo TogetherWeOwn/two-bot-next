@@ -25,6 +25,8 @@
   "reportUnknownVariableType": "error",
   "reportUnknownArgumentType": "error",
   "reportUnknownMemberType": "error",
+  "reportUnnecessaryComparison": "error",
+  "reportUnreachable": "error",
   "baselineFile": ".basedpyright/baseline.json",
   "executionEnvironments": [
     {

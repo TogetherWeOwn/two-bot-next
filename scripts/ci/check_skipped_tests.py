@@ -20,6 +20,7 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from script_intake import (
+    JsonValue,
     decode_json,
     expect_list,
     expect_object,
@@ -59,7 +60,7 @@ def parse_listed_test(raw: object) -> ListedTest:
     )
 
 
-def json_lines(path: str | Path) -> list[object]:
+def json_lines(path: str | Path) -> list[JsonValue]:
     try:
         lines = [decode_json(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
     except (OSError, ValueError, RecursionError) as error:

@@ -43,6 +43,7 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from script_intake import (
     JsonObject,
+    JsonValue,
     canonical_json,
     decode_json,
     expect_list,
@@ -142,10 +143,9 @@ class Cloudflare:
                 raise RuntimeError(f"GET {path}: Cloudflare returned success=false")
             raw_res = optional_value(body, "result")
             if raw_res is None:
-                res_list: list[object] = []
-            elif isinstance(raw_res, (dict, JsonObject)):  # R2 buckets
-                res_obj = expect_object(raw_res, label=f"GET {path} result", error=RuntimeError)
-                inner = optional_value(res_obj, key or "buckets")
+                res_list: list[JsonValue] = []
+            elif isinstance(raw_res, JsonObject):  # R2 buckets
+                inner = optional_value(raw_res, key or "buckets")
                 res_list = [] if inner is None else expect_list(inner, label=f"GET {path} result.{key or 'buckets'}", error=RuntimeError)
             else:
                 res_list = expect_list(raw_res, label=f"GET {path} result", error=RuntimeError)
