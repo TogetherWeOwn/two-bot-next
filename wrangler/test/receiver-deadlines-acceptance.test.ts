@@ -164,14 +164,19 @@ async function harness(t: TestContext) {
   return { bot, runtime, logs };
 }
 
+/** The signal gets what is left of the budget once the gate opens, a few milliseconds less than all of it. */
+function isBudget(ms: number, timeoutMs: number): boolean {
+  return ms > timeoutMs - 1_000 && ms <= timeoutMs;
+}
+
 function shrinkDeadline(t: TestContext, timeoutMs: number) {
   const realTimeout = AbortSignal.timeout;
-  return t.mock.method(AbortSignal, "timeout", (ms: number) => realTimeout(ms === timeoutMs ? 30 : ms));
+  return t.mock.method(AbortSignal, "timeout", (ms: number) => realTimeout(isBudget(ms, timeoutMs) ? 30 : ms));
 }
 
 function assertExistingBudget(timeout: ReturnType<typeof shrinkDeadline>, route: Route): void {
   const asked = timeout.mock.calls.map((call) => call.arguments[0] as number);
-  assert.ok(asked.includes(route.timeoutMs),
+  assert.ok(asked.some((ms) => isBudget(ms, route.timeoutMs)),
     `${route.label} must request the existing ${route.timeoutMs}ms receiver deadline (asked: ${asked.join(",")})`);
   assert.ok(asked.every((ms) => ms <= route.timeoutMs),
     `${route.label} must not create a larger budget (asked: ${asked.join(",")})`);
@@ -336,6 +341,21 @@ for (const route of ROUTES) {
     await setImmediate();
     assert.ok(cancelled >= 1, "late response body is released best-effort, never relayed");
     assert.equal(calls.length, 1, "exactly one container fetch: never retry a signed action");
+  });
+
+  test(`${route.label}: a request whose gate opens after its deadline is refused, never sent late`, async (t) => {
+    const h = await harness(t);
+    const calls = stubFetch(t, h.bot, async () => route.validUpstream());
+    const { ctx } = h.bot as unknown as { ctx: { blockConcurrencyWhile<T>(run: () => Promise<T>): Promise<T> } };
+    const open = ctx.blockConcurrencyWhile;
+    const now = Date.now;
+    t.mock.method(ctx, "blockConcurrencyWhile", (run: () => Promise<unknown>) => {
+      t.mock.method(Date, "now", () => now() + route.timeoutMs);
+      return open(run);
+    });
+    await assertFixedRefusal(await h.bot.fetch(route.request()), route.label);
+    assert.equal(calls.length, 0, "the caller already has its timeout");
+    assert.ok(h.logs.some((line) => line.includes("deadline_expired") && line.includes(SENT_ID)));
   });
 
   test(`${route.label}: after a stalled relay settles, the next direct request on the same DO relays normally`, async (t) => {

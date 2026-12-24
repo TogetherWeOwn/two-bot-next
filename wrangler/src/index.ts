@@ -474,6 +474,14 @@ function releaseBody(response: Response): void {
 }
 
 /**
+ * Aborts at `deadline`. Call it inside the ownership gate: a timer made before
+ * the gate opens cannot fire until the gate closes.
+ */
+function remainingTime(deadline: number): AbortSignal {
+  return AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+}
+
+/**
  * Settle a container fetch at `signal`'s deadline even when the SDK ignores
  * abort. A response that arrives after the deadline is released best-effort
  * and never delivered to the caller.
@@ -1609,15 +1617,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     const body = await readBody(request, requestId, this.lastRelease);
     if ("refusal" in body) return body.refusal;
     const forwardingDeadline = Date.now() + REQUEST_TIMEOUT_MS;
-    const forward = forwardRequest(
-      `http://c${ACTIONS_PATH}`,
-      checked.headers,
-      body.bytes,
-      AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    );
-    const signal = forward.signal;
     try {
       return await this.owned(async (use) => {
+        const signal = remainingTime(forwardingDeadline);
+        const forward = forwardRequest(`http://c${ACTIONS_PATH}`, checked.headers, body.bytes, signal);
         const owner = await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
         if (!this.ctx.container?.running) return envelope(503, "unavailable", true, {}, requestId);
         const identity = { deploymentId: this.id(), sha: this.env.CONTAINER_RELEASE ?? "", owner };
@@ -1643,7 +1646,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         }
         if (signal.aborted) return envelope(503, "unavailable", true, {}, requestId);
         return relayed;
-      });
+      }, () => Date.now() >= forwardingDeadline);
     } catch (error) {
       refused(error, requestId);
       return envelope(503, "unavailable", true, {}, requestId);
@@ -1657,12 +1660,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     if ("refusal" in checked) return checked.refusal;
     const body = await readEventsubBody(request, requestId, this.lastRelease);
     if ("refusal" in body) return body.refusal;
-    const forward = forwardRequest(
-      `http://c${EVENTSUB_PATH}`,
-      checked.headers,
-      body.bytes,
-      AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    );
+    const forwardingDeadline = Date.now() + REQUEST_TIMEOUT_MS;
     const reloadKey = this.env.TWO_EVENTSUB_RELOAD_KEY;
     if (reloadKey) {
       const secret = this.env.TWO_TWITCH_WEBHOOK_SECRET;
@@ -1673,11 +1671,12 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         refresh = null;
       }
       if (!refresh) return envelope(503, "unavailable", true, {}, requestId);
-      refresh.forEach((value, name) => forward.headers.set(name, value));
+      refresh.forEach((value, name) => checked.headers.set(name, value));
     }
-    const signal = forward.signal;
     try {
       return await this.owned(async () => {
+        const signal = remainingTime(forwardingDeadline);
+        const forward = forwardRequest(`http://c${EVENTSUB_PATH}`, checked.headers, body.bytes, signal);
         await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
         if (!this.ctx.container?.running) return envelope(503, "unavailable", true, {}, requestId);
         let upstream: Response;
@@ -1698,7 +1697,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         }
         if (signal.aborted) return envelope(503, "unavailable", true, {}, requestId);
         return relayed;
-      });
+      }, () => Date.now() >= forwardingDeadline);
     } catch (error) {
       refused(error, requestId);
       return envelope(503, "unavailable", true, {}, requestId);
