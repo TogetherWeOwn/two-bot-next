@@ -274,7 +274,9 @@ async fn a_burst_past_the_queue_runs_every_press_once_and_in_order() {
     discord.press(BURST + 1..=BURST + 1);
     presses.wait_for(BURST + 1).await;
     assert_eq!(presses.ran(), (1..=BURST + 1).collect::<Vec<_>>());
-    assert_eq!(*bot.state.read().await, GatewayState::Connected);
+    let last = discord.log.borrow().len() as u64;
+    wait_sequence(&db.store, last).await;
+    wait_connected(&bot.state).await;
     assert_eq!(discord.opened(), [(2, 0)], "the connection never dropped");
     finish(db, discord, bot).await;
 }
