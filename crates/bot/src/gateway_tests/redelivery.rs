@@ -8,6 +8,8 @@ use two_bot_testsupport::TestDatabase;
 use super::*;
 use crate::gateway::{DispatchCapture, ShardState};
 
+/// Of full length, because the retention of a server that goes away checks its ID.
+const GUILD: &str = "200000000000002222";
 const MEMBER: &str = "300000000000000001";
 /// Stands for a message that Discord sent and the bot never got.
 const MISSED: (&str, Value) = ("MISSED", Value::Null);
