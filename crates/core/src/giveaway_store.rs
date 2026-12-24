@@ -1013,28 +1013,35 @@ pub async fn list_active(
         .bind(guild_id).bind(MAX_OPEN_GIVEAWAYS).fetch_all(pool).await
 }
 
-/// Giveaways whose message id was never saved although the create, which was
-/// before `created_before`, is over. An ended one counts too, because its button
-/// can still look open, but only if it ended after `ended_after`. Open ones come
-/// first, then the newest.
-pub async fn list_lost_messages(
+/// The next giveaway whose lost message to look for. Its message id was never
+/// saved although the create, which was before `created_before`, is over. An
+/// ended one counts too, because its button can still look open, but only if it
+/// ended after `ended_after`. `searches` has the rounds so far by giveaway id, or
+/// `None` for a search that is over. The one with the fewest rounds comes first,
+/// then an open one, then the newest.
+pub async fn next_lost_message(
     pool: &Pool<Postgres>,
     guild_id: &str,
     created_before: OffsetDateTime,
     ended_after: OffsetDateTime,
-) -> Result<Vec<GiveawayRow>, sqlx::Error> {
-    const LIMIT: i64 = 100;
+    searches: (Vec<String>, Vec<Option<i32>>),
+) -> Result<Option<GiveawayRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT * FROM giveaways
-          WHERE guild_id = $1 AND message_id = 'pending' AND created_at < $2
-            AND (status IN ('open', 'paused') OR updated_at > $3)
-          ORDER BY status IN ('open', 'paused') DESC, created_at DESC, id LIMIT $4",
+        "SELECT g.* FROM giveaways g
+           LEFT JOIN unnest($4::text[], $5::int[]) AS search(id, rounds) ON search.id = g.id
+          WHERE g.guild_id = $1 AND g.message_id = 'pending' AND g.created_at < $2
+            AND (g.status IN ('open', 'paused') OR g.updated_at > $3)
+            AND (search.id IS NULL OR search.rounds IS NOT NULL)
+          ORDER BY coalesce(search.rounds, 0), g.status IN ('open', 'paused') DESC,
+                   g.created_at DESC, g.id
+          LIMIT 1",
     )
     .bind(guild_id)
     .bind(created_before)
     .bind(ended_after)
-    .bind(LIMIT)
-    .fetch_all(pool)
+    .bind(searches.0)
+    .bind(searches.1)
+    .fetch_optional(pool)
     .await
 }
 

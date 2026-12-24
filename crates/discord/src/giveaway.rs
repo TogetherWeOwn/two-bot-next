@@ -151,7 +151,7 @@ static EFFECTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[derive(Debug)]
 enum Search {
     /// Not found so far. The next round reads the messages after `after`.
-    Looking { rounds: u32, after: Option<u64> },
+    Looking { rounds: i32, after: Option<u64> },
     /// The message that was found. It stays here until it is attached, or
     /// closed because its giveaway has ended. A paused giveaway can wait.
     Found(Found),
@@ -687,24 +687,29 @@ impl GiveawayRuntime {
     ) -> Result<(), GiveawayJobError> {
         let now = OffsetDateTime::now_utc();
         let (created_before, ended_after) = (now - CREATE_SETTLES, now - LOST_FOR);
-        let lost =
-            store::list_lost_messages(&self.pool, guild, created_before, ended_after).await?;
-        let next = lost
-            .iter()
-            .filter_map(|row| match searches.of.get(&row.id) {
-                None => Some((0, None, row)),
-                Some(Search::Looking { rounds, after }) => Some((*rounds, *after, row)),
-                Some(Search::Found(_) | Search::Settled) => None,
-            })
-            .min_by_key(|(rounds, ..)| *rounds);
-        let Some((rounds, after, row)) = next else {
+        let so_far = searches.of.iter().map(|(id, search)| match search {
+            Search::Looking { rounds, .. } => (id.clone(), Some(*rounds)),
+            Search::Found(_) | Search::Settled => (id.clone(), None),
+        });
+        let next = store::next_lost_message(
+            &self.pool,
+            guild,
+            created_before,
+            ended_after,
+            so_far.unzip(),
+        );
+        let Some(row) = next.await? else {
             return Ok(());
+        };
+        let (rounds, after) = match searches.of.get(&row.id) {
+            Some(Search::Looking { rounds, after }) => (*rounds, *after),
+            _ => (0, None),
         };
         let rounds = rounds + 1;
         // Counted first, because the job's timeout can cut the read off.
         let looking = Search::Looking { rounds, after };
         searches.of.insert(row.id.clone(), looking);
-        let search = match self.read_page(row, after, &mut searches.bot).await {
+        let search = match self.read_page(&row, after, &mut searches.bot).await {
             Ok(Look::Found(message)) => Search::Found(message),
             Ok(Look::Newer(newest)) => Search::Looking {
                 rounds,
@@ -713,7 +718,7 @@ impl GiveawayRuntime {
             Ok(Look::Absent) | Err(DiscordError::Rejected(_)) => Search::Settled,
             Err(error) => {
                 log_failure(
-                    row,
+                    &row,
                     &error,
                     "giveaway message search failed; details withheld",
                 );

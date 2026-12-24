@@ -4590,13 +4590,15 @@ it is off, nothing looks for the message.
 
 The search reads only messages sent from one minute before the create until three
 minutes after it, up to 100 at a time. A tick that sends a countdown edit does not
-search. Every other tick reads once, for one giveaway, and open giveaways go
-first. There is no fixed time by which the message is found. Countdown edits can
-take up tick after tick, and other calls can keep the bot's send lane busy. If the
-lane is busy or Discord does not answer, the job fails, the log says `giveaway
-message search failed` with the giveaway's id, and a later tick tries again. If
-staff pause the giveaway during the search, the bot attaches the message after the
-resume.
+search. Every other tick reads once, for one giveaway: the one with the fewest
+reads so far. Among those an open giveaway goes first, then the newest. So every
+giveaway gets its turn, also when the channels of others cannot be read. With 100
+newer ones before it, that takes at least 25 minutes. There is no fixed time by
+which the message is found. Countdown edits can take up tick after tick, and other
+calls can keep the bot's send lane busy. If the lane is busy or Discord does not
+answer, the job fails, the log says `giveaway message search failed` with the
+giveaway's id, and a later tick tries again. If staff pause the giveaway during the
+search, the bot attaches the message after the resume.
 
 The bot remembers a search only while it runs. After a restart it looks again for
 every open or paused giveaway without a message, and for those that changed last in
