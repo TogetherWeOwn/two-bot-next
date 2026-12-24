@@ -32,12 +32,15 @@ use twilight_model::application::interaction::Interaction;
 use two_bot_core::{
     commands::PERM_MANAGE_GUILD,
     giveaway_store,
+    lfg::{self, LfgPost, LfgStatus},
+    lfg_store,
     send_admission::{PgSendAdmission, SendAdmission as _},
     ClassifierConfig, InteractionRouter, RouterGates,
 };
 use two_bot_discord::{
     giveaway::{GiveawayJobError, GiveawayRuntime},
     interactions::InteractionRuntime,
+    lfg_interactions::LfgInteractions,
     ActionExecutor,
 };
 use two_bot_testsupport::TestDatabase;
@@ -237,8 +240,27 @@ async fn pool() -> Option<Fixture> {
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("create guarded disposable test database; no credential fallback");
+    sqlx::raw_sql(ROUNDS_ARE_15_SECONDS_APART)
+        .execute(db.pool())
+        .await
+        .expect("age the searches of earlier rounds");
     Some(Fixture { db })
 }
+
+/// Most tests here run the rounds of the job right after each other. The bot runs them
+/// 15 seconds apart, so the search of an earlier round is that old.
+const ROUNDS_ARE_15_SECONDS_APART: &str = "
+    CREATE FUNCTION earlier_round() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      UPDATE automation_audit_log SET created_at = created_at - interval '15 seconds'
+       WHERE id = NEW.id;
+      RETURN NULL;
+    END $$;
+    CREATE TRIGGER earlier_round AFTER INSERT OR UPDATE ON automation_audit_log
+      FOR EACH ROW WHEN (NEW.action = 'history.search' AND pg_trigger_depth() = 0)
+      EXECUTE FUNCTION earlier_round()";
+const IN_REAL_TIME: &str = "DROP TRIGGER earlier_round ON automation_audit_log";
+const A_ROUND_LATER: &str =
+    "UPDATE automation_audit_log SET created_at = created_at - interval '15 seconds'";
 
 async fn handled(pool: &Pool<Postgres>, mock: &MockRest, interaction: &Interaction, what: &str) {
     let ok = runtime(pool, mock)
@@ -805,6 +827,8 @@ async fn a_lost_entry_message_is_attached_or_left_to_staff() {
 type Answers = Arc<Mutex<HashMap<String, ScriptedResponse>>>;
 
 const CLICK: &str = "click";
+/// What Discord answers to every history read after the next one.
+const LATER: &str = "later";
 
 /// Discord with the answers of the test. It accepts everything else. The first
 /// history waits for `gate`.
@@ -833,7 +857,13 @@ async fn start_answers(answers: &Answers, gate: Option<Arc<ResponseGate>>) -> Mo
             "PATCH" => (message.unwrap_or_default(), None),
             _ => ("", None),
         };
-        let answer = answers.lock().unwrap().get(key).cloned();
+        let mut answers = answers.lock().unwrap();
+        let answer = answers.get(key).cloned();
+        if request.method == "GET" {
+            if let Some(later) = answers.remove(LATER) {
+                answers.insert(key.to_owned(), later);
+            }
+        }
         let accepted = || ScriptedResponse::json(200, json!({"id": "99"}));
         (answer.unwrap_or_else(accepted), gate)
     })
@@ -2685,4 +2715,227 @@ async fn a_search_call_that_the_database_does_not_admit_is_not_sent() {
     assert!(production(pool, &mock).refresh(GUILD).await.is_err());
     assert_eq!(mock.requests().len(), sent, "nothing sent");
     fixture.close().await;
+}
+
+const WORKER_DATABASE: &str = "GIVEAWAY_PINS_WORKER_DATABASE";
+const WORKER_DISCORD: &str = "GIVEAWAY_PINS_WORKER_DISCORD";
+
+/// One round of the job in a process of its own. Only [`round_of_a_worker`] runs it.
+#[tokio::test]
+async fn a_worker() {
+    let (Ok(database), Ok(discord)) = (
+        std::env::var(WORKER_DATABASE),
+        std::env::var(WORKER_DISCORD),
+    ) else {
+        return;
+    };
+    let url = std::env::var("TWO_TEST_DATABASE_URL").unwrap();
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let pool = PgPoolOptions::new().connect_lazy_with(options.database(&database));
+    let lane = PgSendAdmission::new(pool.clone(), "mock-token").unwrap();
+    let token = "mock-token".to_owned();
+    let rest = ActionExecutor::with_admission(token, Some(discord), Arc::new(lane)).unwrap();
+    let _ = GiveawayRuntime::new(pool, rest).refresh(GUILD).await;
+}
+
+fn round_of_a_worker(pool: &Pool<Postgres>, mock: &MockRest) -> tokio::process::Child {
+    tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["a_worker", "--exact"])
+        .env(
+            WORKER_DATABASE,
+            pool.connect_options().get_database().unwrap(),
+        )
+        .env(WORKER_DISCORD, mock.origin())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start a worker")
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Second {
+    /// Both workers search at the same time.
+    AtOnce,
+    /// The second one starts when the round of the first one is over.
+    Next,
+    /// The first one gets SIGKILL while Discord has its read, then the second starts.
+    AfterAKill,
+}
+
+/// Discord allows one read of a channel in six seconds here, whoever sends it. Its
+/// refusal of another one keeps the clicks of every worker waiting. So a second worker
+/// does not read what the first has just read, and the next click counts. If the first
+/// one died, a later round turns the button off.
+async fn a_channel_is_read_once(id: u64, second: Second, refused: Option<ScriptedResponse>) {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    sqlx::raw_sql(IN_REAL_TIME).execute(pool).await.unwrap();
+    let mock = start_answers(&answers, None).await;
+    let [open, lost] = open_and_lost(&fixture, &mock, &answers, id).await;
+    let closes = refused.is_none();
+    if let Some(refused) = refused {
+        answer(&answers, LOST_CHANNEL, refused);
+    }
+    if let Second::AfterAKill = second {
+        let silent = ScriptedResponse::status(503).delayed(NEVER);
+        answer(&answers, LOST_CHANNEL, silent);
+    }
+    answer(&answers, LATER, ScriptedResponse::rate_limited(6.0, "6"));
+    let mut first = round_of_a_worker(pool, &mock);
+    match second {
+        Second::AtOnce => {}
+        Second::Next => assert!(first.wait().await.unwrap().success()),
+        Second::AfterAKill => {
+            sent(&mock, READ.1).await;
+            first.kill().await.expect("SIGKILL");
+        }
+    }
+    let mut next = round_of_a_worker(pool, &mock);
+    assert!(next.wait().await.unwrap().success());
+    first.wait().await.unwrap();
+    let member = 1_550_102_030_405_067_000 + id;
+    a_click_counts(pool, &mock, member, &open).await;
+    assert_eq!(pages_of(&mock).len(), 1, "{second:?}: one read");
+
+    if let Second::AfterAKill = second {
+        assert_eq!(edits_of(&mock, "700"), 0, "not found yet");
+        let history = history_with(LOST_CHANNEL, "700", &lost);
+        answer(&answers, LOST_CHANNEL, history);
+        sqlx::raw_sql(A_ROUND_LATER).execute(pool).await.unwrap();
+        let mut later = round_of_a_worker(pool, &mock);
+        assert!(later.wait().await.unwrap().success());
+    }
+    assert_eq!(
+        edits_of(&mock, "700"),
+        usize::from(closes),
+        "turned off once"
+    );
+    fixture.close().await;
+}
+
+fn no_access() -> Option<ScriptedResponse> {
+    let body = json!({"code": 50001, "message": "Missing Access"});
+    Some(ScriptedResponse::json(403, body))
+}
+
+#[tokio::test]
+async fn two_workers_that_search_at_once_cost_no_click() {
+    a_channel_is_read_once(4001, Second::AtOnce, None).await;
+    a_channel_is_read_once(4011, Second::AtOnce, no_access()).await;
+}
+
+#[tokio::test]
+async fn a_worker_that_searches_after_another_costs_no_click() {
+    a_channel_is_read_once(4021, Second::Next, None).await;
+    a_channel_is_read_once(4031, Second::Next, no_access()).await;
+}
+
+#[tokio::test]
+async fn a_worker_that_replaces_a_killed_one_costs_no_click() {
+    a_channel_is_read_once(4041, Second::AfterAKill, None).await;
+}
+
+/// The closing edit of one lost message failed, so the bot reads it again before the next
+/// try. Another lost message of the same channel is due in that round. The bot reads the
+/// channel once per round, for one of them.
+#[tokio::test]
+async fn one_round_reads_a_channel_once() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    sqlx::raw_sql(IN_REAL_TIME).execute(pool).await.unwrap();
+    let mock = start_answers(&answers, None).await;
+    let never_sent = create_giveaway(pool, &mock, 4071, "Never sent", 90, 1).await;
+    place(pool, &never_sent, LOST_CHANNEL, "pending", 90 * MINUTE).await;
+    open_and_lost(&fixture, &mock, &answers, 4072).await;
+    staff(pool, &mock, 4075, "cancel", &never_sent).await;
+    answer(&answers, "700", ScriptedResponse::status(503));
+    let job = production(pool, &mock);
+    let round = async |edits: usize| {
+        let before = pages_of(&mock).len();
+        let done = job.refresh(GUILD).await;
+        assert_eq!(pages_of(&mock).len(), before + 1, "{done:?}");
+        assert_eq!(edits_of(&mock, "700"), edits, "{done:?}");
+        sqlx::raw_sql(A_ROUND_LATER).execute(pool).await.unwrap();
+    };
+    round(1).await;
+    answers.lock().unwrap().remove("700");
+    round(1).await;
+    round(2).await;
+    fixture.close().await;
+}
+
+/// A lost LFG post is in the channel of the lost giveaway message. The two jobs of one
+/// bot read the channel one after the other, and not both within ten seconds.
+async fn two_jobs_read_a_channel_in_turn(id: u64, giveaway_first: bool) {
+    const BOT: u64 = 99;
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    sqlx::raw_sql(IN_REAL_TIME).execute(pool).await.unwrap();
+    let mock = start_answers(&answers, None).await;
+    let [open, lost] = open_and_lost(&fixture, &mock, &answers, id).await;
+    let post = LfgPost {
+        id: format!("lfg-{id}"),
+        guild_id: GUILD.into(),
+        channel_id: LOST_CHANNEL.into(),
+        message_id: None,
+        title: "Raid".into(),
+        starts_at: "2199-01-01T00:00:00.000Z".into(),
+        status: LfgStatus::Open,
+        created_by: MOD.into(),
+        created_at: "2026-01-01T00:00:00.000Z".into(),
+        closed_at: None,
+    };
+    let roles = lfg::spec_roles(&post.id, &lfg::parse_role_spec("tank:Tank:2").unwrap());
+    lfg_store::put_lfg(pool, &post, &roles, true).await.unwrap();
+    let card = |message: &str, kind: u8, custom_id: String| {
+        let control = json!({"type": kind, "custom_id": custom_id});
+        json!({"id": message, "channel_id": LOST_CHANNEL, "author": {"id": BOT.to_string()},
+            "components": [{"type": 1, "components": [control]}]})
+    };
+    let history = json!([
+        card("700", 2, format!("gw:{lost}")),
+        card("720", 3, lfg::lfg_custom_id(&post.id)),
+    ]);
+    let history = ScriptedResponse::json(200, history);
+    answer(&answers, LOST_CHANNEL, history.clone());
+    answer(&answers, LATER, ScriptedResponse::rate_limited(6.0, "6"));
+    let rest = production_executor(pool, &mock);
+    let (giveaways, posts) = (production(pool, &mock), LfgInteractions::new(pool.clone()));
+    let sweep = async || {
+        let now = time::OffsetDateTime::now_utc();
+        posts.sweep_lifecycle(&rest, GUILD, BOT, now, 20).await
+    };
+    if giveaway_first {
+        assert!(giveaways.refresh(GUILD).await.is_ok());
+        assert!(sweep().await.is_ok());
+    } else {
+        assert!(sweep().await.is_ok());
+        assert!(giveaways.refresh(GUILD).await.is_ok());
+    }
+    a_click_counts(pool, &mock, 1_550_102_030_405_067_000 + id, &open).await;
+    assert_eq!(pages_of(&mock).len(), 1, "one read");
+
+    answer(&answers, LOST_CHANNEL, history);
+    sqlx::raw_sql(A_ROUND_LATER).execute(pool).await.unwrap();
+    if giveaway_first {
+        assert!(sweep().await.is_ok());
+    } else {
+        assert!(giveaways.refresh(GUILD).await.is_ok());
+    }
+    let saved = lfg_store::get_lfg(pool, GUILD, &post.id).await.unwrap();
+    assert_eq!(saved.unwrap().message_id.as_deref(), Some("720"));
+    assert_eq!(edits_of(&mock, "700"), 1, "turned off once");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_lost_lfg_post_in_the_same_channel_costs_no_click() {
+    two_jobs_read_a_channel_in_turn(4051, true).await;
+    two_jobs_read_a_channel_in_turn(4061, false).await;
 }

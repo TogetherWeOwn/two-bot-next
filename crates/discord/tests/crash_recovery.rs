@@ -68,6 +68,7 @@ const GIVEAWAY_TIMES: &[(&str, &[&str])] = &[
         &["ends_at", "claimed_at", "created_at", "updated_at"],
     ),
     ("giveaway_draws", &["drawn_at"]),
+    ("automation_audit_log", &["created_at"]),
 ];
 const GIVEAWAY: &str = "1550102030405060900";
 
@@ -456,10 +457,13 @@ async fn giveaway_many_winners() {
     }
 }
 
-const LFG_TIMES: &[(&str, &[&str])] = &[(
-    "lfg_posts",
-    &["created_at", "closed_at", "close_refresh_next_at"],
-)];
+const LFG_TIMES: &[(&str, &[&str])] = &[
+    (
+        "lfg_posts",
+        &["created_at", "closed_at", "close_refresh_next_at"],
+    ),
+    ("automation_audit_log", &["created_at"]),
+];
 const LFG_ROLES: &str = "tank:Tank:2";
 const LFG_CREATE: u64 = 1550102030405060901;
 const LFG_POST: &str = "lfg-1550102030405060901";
