@@ -211,7 +211,7 @@ async fn opt_out(
             return Ok(OptOutOutcome::Cooldown);
         }
     }
-    let counts = purge(&mut tx, guild, member).await?;
+    let counts = purge(&mut tx, guild, member, &purge_predicates()?).await?;
     sqlx::query(
         "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
     )
@@ -251,8 +251,8 @@ async fn purge(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
     member: &str,
+    predicates: &[(&str, String)],
 ) -> Result<Vec<TableCount>, sqlx::Error> {
-    let predicates = purge_predicates()?;
     let mut locked: Vec<&str> = Vec::with_capacity(PURGE_TABLES.len() + 2);
     locked.extend(PURGE_TABLES.iter().copied());
     locked.push("privacy_opt_outs");
@@ -266,7 +266,7 @@ async fn purge(
         .execute(&mut **tx)
         .await?;
     let mut counts = Vec::with_capacity(predicates.len());
-    for (table, predicate) in &predicates {
+    for (table, predicate) in predicates {
         let sql = format!("SELECT count(*) FROM {table} WHERE {predicate}");
         let rows = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
             .bind(guild)

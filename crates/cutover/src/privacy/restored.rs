@@ -7,6 +7,10 @@
 //! it, also if the member opted in again since. A suppression row alone does not say
 //! so: an import brings one without the purge, and
 //! [`opt_out_member`](super::opt_out_member) deletes nothing if there is one.
+//!
+//! Older opt-outs purged only [`ALWAYS_PURGED`], and the rest stays until retention
+//! removes it. Whatever the previous database keeps of an opted-out member in the
+//! other tables is such a rest, so it stays here too.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -25,6 +29,16 @@ const LOCK: &str = "SELECT pg_try_advisory_lock(hashtextextended('privacy:restor
 
 /// Guild and member.
 type Pair = (String, String);
+
+const ALWAYS_PURGED: [&str; 7] = [
+    "events",
+    "members",
+    "invite_snapshots",
+    "community_facts",
+    "event_store",
+    "steam_member_games",
+    "steam_member_links",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum RepeatError {
@@ -57,6 +71,8 @@ struct Evidence {
     /// The latest receipt of each pair.
     purged: HashMap<Pair, OffsetDateTime>,
     opted_out: HashMap<Pair, OffsetDateTime>,
+    /// The tables that still have rows about an opted-out member.
+    kept: HashMap<Pair, Vec<&'static str>>,
     /// By request ID, and whether it is completed.
     deletions: HashMap<(String, bool), Pair>,
     erasures: Vec<(String, OffsetDateTime)>,
@@ -90,6 +106,10 @@ impl Evidence {
             .into_iter()
             .map(|(guild, member, at)| ((guild, member), at))
             .collect();
+        for pair in evidence.opted_out.keys() {
+            let kept = held(&mut tx, pair, |table| !ALWAYS_PURGED.contains(&table)).await?;
+            evidence.kept.insert(pair.clone(), kept);
+        }
         let deletions: Vec<(String, bool, String, String)> = sqlx::query_as(
             "SELECT request_id, status = 'completed', guild_id, user_id
              FROM retention_deletion_requests",
@@ -112,10 +132,16 @@ impl Evidence {
     }
 }
 
+struct OptOut {
+    pair: Pair,
+    /// Since when the member is opted out, unless they opted in again.
+    since: Option<OffsetDateTime>,
+    kept: Vec<&'static str>,
+}
+
 #[derive(Default)]
 struct Work {
-    /// Since when the member is opted out, unless they opted in again.
-    opt_outs: Vec<(Pair, Option<OffsetDateTime>)>,
+    opt_outs: Vec<OptOut>,
     opt_ins: Vec<Pair>,
     deletions: Vec<Pair>,
 }
@@ -144,11 +170,20 @@ impl Work {
             let opted_out = previous.opted_out.get(pair).copied();
             let here_since = here.opted_out.get(pair);
             let purged = previous.purged.get(pair);
+            let kept = previous.kept.get(pair).cloned().unwrap_or_default();
+            let not_kept = |table: &str| !kept.contains(&table);
             let purge = purged > here.purged.get(pair)
                 || opted_out.is_some()
-                    && (here_since.is_none() || holds_rows(restored, pair).await?);
+                    && (here_since.is_none()
+                        || !held(&mut *restored.pool().acquire().await?, pair, not_kept)
+                            .await?
+                            .is_empty());
             if purge {
-                work.opt_outs.push((pair.clone(), opted_out));
+                work.opt_outs.push(OptOut {
+                    pair: pair.clone(),
+                    since: opted_out,
+                    kept,
+                });
             } else if opted_out.is_none() && here_since.is_some_and(|since| purged >= Some(since)) {
                 // The previous database knows this opt-out and no longer has it.
                 work.opt_ins.push(pair.clone());
@@ -170,37 +205,45 @@ impl Work {
     }
 }
 
-/// Whether anything is left that an opt-out deletes.
-async fn holds_rows(db: &CutoverDb, (guild, member): &Pair) -> Result<bool, sqlx::Error> {
+/// Which of the `asked` purge tables have rows that an opt-out would delete.
+async fn held(
+    connection: &mut PgConnection,
+    (guild, member): &Pair,
+    asked: impl Fn(&str) -> bool,
+) -> Result<Vec<&'static str>, sqlx::Error> {
+    let mut held = Vec::new();
     for (table, predicate) in purge_predicates()? {
         let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {predicate})");
-        let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(guild)
-            .bind(member)
-            .fetch_one(db.pool())
-            .await?;
-        if found {
-            return Ok(true);
+        if asked(table)
+            && sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(guild)
+                .bind(member)
+                .fetch_one(&mut *connection)
+                .await?
+        {
+            held.push(table);
         }
     }
-    Ok(false)
+    Ok(held)
 }
 
 /// Purge whatever the restored choice is, and leave the latest choice.
 async fn repeat_opt_out(
     db: &CutoverDb,
-    (guild, member): &Pair,
+    OptOut { pair, since, kept }: &OptOut,
     actor: &str,
-    opted_out: Option<OffsetDateTime>,
 ) -> Result<(), sqlx::Error> {
+    let (guild, member) = pair;
+    let mut predicates = purge_predicates()?;
+    predicates.retain(|(table, _)| !kept.contains(table));
     let mut tx = begin_member_change(db, guild, member).await?;
-    purge(&mut tx, guild, member).await?;
+    purge(&mut tx, guild, member, &predicates).await?;
     sqlx::query("DELETE FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2")
         .bind(guild)
         .bind(member)
         .execute(&mut *tx)
         .await?;
-    if let Some(since) = opted_out {
+    if let Some(since) = since {
         sqlx::query(
             "INSERT INTO privacy_opt_outs (guild_id, member_id, opted_out_at) VALUES ($1, $2, $3)",
         )
@@ -276,8 +319,8 @@ async fn repeat(
             let mode = ErasureMode::Execute { actor: &actor };
             let _ = erase_member(restored.pool(), guild, member, mode).await;
         }
-        for (pair, opted_out) in &work.opt_outs {
-            let _ = repeat_opt_out(restored, pair, &actor, *opted_out).await;
+        for opt_out in &work.opt_outs {
+            let _ = repeat_opt_out(restored, opt_out, &actor).await;
         }
         for (guild, member) in &work.opt_ins {
             let _ = super::opt_back_in(restored, guild, member).await;
