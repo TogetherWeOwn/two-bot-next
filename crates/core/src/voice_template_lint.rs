@@ -16,6 +16,8 @@
 //! assert_eq!(preview("##", &PassthroughExtensions)[0].name, "#1");
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::fmt;
 
 use crate::voice_naming::{
@@ -426,8 +428,8 @@ fn is_too_deep(source: &str, template: &Template) -> bool {
 fn count_nesting_openers(source: &str) -> usize {
     let bytes = source.as_bytes();
     let (mut count, mut i) = (0, 0);
-    while i + 1 < bytes.len() {
-        if bytes[i] == bytes[i + 1] && matches!(bytes[i], b'<' | b'[' | b'_' | b'{') {
+    while let Some(&[first, second]) = bytes.get(i..i + 2) {
+        if first == second && matches!(first, b'<' | b'[' | b'_' | b'{') {
             count += 1;
             i += 2;
         } else {

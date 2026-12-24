@@ -15,6 +15,8 @@
 //! nothing here writes. Scheduled-message import is a typed extension point
 //! ([`PendingSchedule`]) until the schedules slice lands.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};

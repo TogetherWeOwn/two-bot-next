@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::Gain;
@@ -71,7 +73,8 @@ impl<R: RangeReader> RangeSource<R> {
                 prefix.extend([kind, header[1], header[2], header[3]]);
                 let start = prefix.len();
                 prefix.resize(start + bytes, 0);
-                source.read_exact(&mut prefix[start..])?;
+                let dest = prefix.get_mut(start..).ok_or(io::ErrorKind::InvalidData)?;
+                source.read_exact(dest)?;
             } else {
                 let next = source.offset + bytes as u64;
                 if kind == 4 {
@@ -89,7 +92,10 @@ impl<R: RangeReader> RangeSource<R> {
                 source.offset = next;
             }
             if header[0] & 0x80 != 0 {
-                prefix[last.ok_or(io::ErrorKind::InvalidData)?] |= 0x80;
+                let last_header = last
+                    .and_then(|idx| prefix.get_mut(idx))
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                *last_header |= 0x80;
                 source.audio_offset = source.offset;
                 source.length = length - source.offset + prefix.len() as u64;
                 source.offset = 0;
@@ -148,13 +154,18 @@ impl<R: RangeReader> Read for RangeSource<R> {
         }
         let prefix_len = self.prefix.len() as u64;
         if self.offset < prefix_len {
-            let mut bytes = &self.prefix[self.offset as usize..];
-            let count = bytes.read(&mut buffer[..limit])?;
+            let mut bytes = usize::try_from(self.offset)
+                .ok()
+                .and_then(|at| self.prefix.get(at..))
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let dest = buffer.get_mut(..limit).ok_or(io::ErrorKind::InvalidInput)?;
+            let count = bytes.read(dest)?;
             self.offset += count as u64;
             return Ok(count);
         }
         let offset = self.audio_offset + (self.offset - prefix_len);
-        let count = self.reader.read_at(offset, &mut buffer[..limit])?;
+        let dest = buffer.get_mut(..limit).ok_or(io::ErrorKind::InvalidInput)?;
+        let count = self.reader.read_at(offset, dest)?;
         if count == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -204,7 +215,7 @@ impl Track {
         let (source, replay_gain_db) = RangeSource::open(reader)?;
         let stream = MediaSourceStream::new(Box::new(source), Default::default());
         let reader = FlacReader::try_new(stream, Default::default()).map_err(flac_error)?;
-        let track = &reader.tracks()[0];
+        let track = reader.tracks().first().ok_or(io::ErrorKind::InvalidData)?;
         let params = track
             .codec_params
             .as_ref()
@@ -285,10 +296,19 @@ impl Track {
         }
         audio.copy_to_vec_interleaved(&mut self.samples);
         let previous = output.len();
-        for frame in self.samples[skip * channels..].chunks_exact(channels) {
+        let start_sample = skip
+            .checked_mul(channels)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let samples = self
+            .samples
+            .get(start_sample..)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        for frame in samples.chunks_exact(channels) {
             output.extend(stereo(frame));
         }
-        self.gain.apply(&mut output[previous..]);
+        if let Some(appended) = output.get_mut(previous..) {
+            self.gain.apply(appended);
+        }
         self.next = Some(start + frames as i64);
         Ok(true)
     }
@@ -328,4 +348,44 @@ fn stereo(frame: &[f32]) -> [f32; 2] {
         (left + MIX * left_extra) / (1.0 + weight),
         (right + MIX * right_extra) / (1.0 + weight),
     ]
+}
+
+#[cfg(test)]
+mod panic_regression_tests {
+    use super::*;
+
+    struct SliceReader(Vec<u8>);
+
+    impl RangeReader for SliceReader {
+        fn byte_len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(0);
+            };
+            let Some(tail) = self.0.get(start..) else {
+                return Ok(0);
+            };
+            let count = tail.len().min(buffer.len());
+            if let (Some(dst), Some(src)) = (buffer.get_mut(..count), tail.get(..count)) {
+                dst.copy_from_slice(src);
+            }
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn malformed_and_empty_flac_streams_return_io_error_without_panicking() {
+        let cases: &[&[u8]] = &[
+            b"",
+            b"fLaC",
+            b"fLaC\x80\x00\x00\x00",
+            b"fLaC\x80\x00\x00\x22\x00\x00\x00\x00",
+        ];
+        for bytes in cases {
+            assert!(Track::open(SliceReader(bytes.to_vec())).is_err());
+        }
+    }
 }

@@ -29,6 +29,8 @@
 //! The stored override is the trimmed raw text, never the render: the
 //! runtime re-renders it as the room changes and clears it on restore.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use crate::automod::{AutomodFilter, AutomodPolicy};
 use crate::voice_conditions::ConditionFacts;
 use crate::voice_name_filter::{

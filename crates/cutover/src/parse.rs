@@ -1,4 +1,5 @@
 //! Parsers for the log channels the TWO server already keeps.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //!
 //! Ports `src/backfill/parse.ts`. Discord exposes no voice history and no
 //! per-member invite record, but years of logging bots wrote joins, leaves
@@ -42,10 +43,10 @@ fn is_snowflake_token(tok: &str) -> bool {
 pub fn first_snowflake(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_digit() {
             let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
+            while bytes.get(j).is_some_and(u8::is_ascii_digit) {
                 j += 1;
             }
             if j - i >= 15 && j - i <= 25 {

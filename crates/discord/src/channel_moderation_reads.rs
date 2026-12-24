@@ -1,4 +1,5 @@
 //! Private read paths, deliberately outside moderation mutation admission.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use super::{integer_option, invoking_channel_id, ChannelModerationRuntime, ChannelReply};
 use twilight_model::application::interaction::{Interaction, InteractionData};
@@ -141,9 +142,12 @@ async fn inspect(runtime: &ChannelModerationRuntime, channel: &str, guild: &str)
     };
     let slowmode = match runtime.executor.fetch_channel_document(channel).await {
         Ok(doc) => {
-            if doc["id"].as_str() != Some(channel)
-                || doc["guild_id"].as_str() != Some(guild)
-                || !matches!(doc["type"].as_u64(), Some(0 | 5))
+            if doc.get("id").and_then(serde_json::Value::as_str) != Some(channel)
+                || doc.get("guild_id").and_then(serde_json::Value::as_str) != Some(guild)
+                || !matches!(
+                    doc.get("type").and_then(serde_json::Value::as_u64),
+                    Some(0 | 5)
+                )
             {
                 return ChannelReply::refused("Could not verify this guild channel; try again in a text channel. Nothing was changed.");
             }

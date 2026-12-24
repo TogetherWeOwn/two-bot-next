@@ -1,4 +1,5 @@
 //! MEE6 XP import: parse, plan, and reconcile.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //!
 //! Ports `src/leveling/importManifest.ts`. Merge semantics (per the schema
 //! comment at legacy `migrations/0010_leveling.sql:4-6`): `message_xp` /
@@ -513,7 +514,7 @@ fn tally(skipped: &[SkippedRow]) -> BTreeMap<String, usize> {
             SkipReason::ExceedsXpCeiling => "exceeds_xp_ceiling",
             SkipReason::OptedOut => "opted_out",
         };
-        *counts.get_mut(key).expect("keys fixed") += 1;
+        *counts.entry(key.to_owned()).or_insert(0) += 1;
     }
     counts
 }

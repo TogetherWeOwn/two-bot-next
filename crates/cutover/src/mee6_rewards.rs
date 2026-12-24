@@ -1,4 +1,5 @@
 //! Reward-role pre-flight for the MEE6 import.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //!
 //! Ports `src/leveling/rewardImport.ts`. The XP importer moves XP and
 //! nothing else; the export's `role_rewards` ladder needs its own
@@ -552,7 +553,7 @@ pub fn plan_reward_role_import(
             RewardSkipReason::DuplicateLevel => "duplicate_level",
             RewardSkipReason::DuplicateRole => "duplicate_role",
         };
-        *by_reason.get_mut(key).expect("keys fixed") += 1;
+        *by_reason.entry(key.to_owned()).or_insert(0) += 1;
     }
 
     RewardImportReport {

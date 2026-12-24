@@ -1,4 +1,5 @@
 //! MEE6 custom-command name cleaning + deterministic suffixed names.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //!
 //! Ports `src/automations/mee6.ts`. A cleaned name is the stable import key,
 //! so a changed export updates the same row instead of minting a suffix. The
@@ -39,7 +40,7 @@ pub fn translate_mee6_template(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'{' {
+        if bytes.get(i) == Some(&b'{') {
             if let Some(end) = raw[i + 1..].find('}') {
                 let key = &raw[i + 1..i + 1 + end];
                 if !key.contains('{') && !key.contains('}') {
@@ -57,10 +58,9 @@ pub fn translate_mee6_template(raw: &str) -> String {
                 }
             }
         }
-        let ch = raw[i..]
-            .chars()
-            .next()
-            .expect("byte index is a char boundary");
+        let Some(ch) = raw.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

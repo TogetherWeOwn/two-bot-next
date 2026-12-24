@@ -1,4 +1,5 @@
 //! Bounded chronological transcript capture from newest-first Discord history.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 //! Transcript-budget truncation keeps counting: every pushed message still
 //! needs validation and contributes to the count. The caller additionally
 //! caps fetching at 10 pages (100 messages each) plus one boundary probe,
@@ -59,9 +60,10 @@ impl HistoryCapture {
             .get("attachments")
             .and_then(Value::as_array)
             .ok_or(())?;
-        for attachment in attachments {
-            attachment.get("url").and_then(Value::as_str).ok_or(())?;
-        }
+        let attachment_urls: Vec<&str> = attachments
+            .iter()
+            .map(|attachment| attachment.get("url").and_then(Value::as_str).ok_or(()))
+            .collect::<Result<_, _>>()?;
 
         let mut line = BoundedLine::default();
         line.push("[");
@@ -74,19 +76,14 @@ impl HistoryCapture {
         }
         line.push(":");
 
-        let last_url = attachments.iter().rposition(|attachment| {
-            !attachment["url"]
-                .as_str()
-                .expect("validated URL")
-                .trim_end()
-                .is_empty()
-        });
+        let last_url = attachment_urls
+            .iter()
+            .rposition(|url| !url.trim_end().is_empty());
         if let Some(last_url) = last_url {
             line.push(" ");
             line.push(content);
-            for (index, attachment) in attachments.iter().take(last_url + 1).enumerate() {
+            for (index, url) in attachment_urls.iter().take(last_url + 1).enumerate() {
                 line.push(" ");
-                let url = attachment["url"].as_str().expect("validated URL");
                 line.push(if index == last_url {
                     url.trim_end()
                 } else {
@@ -120,8 +117,11 @@ impl HistoryCapture {
 
     fn trim_newest_to(&mut self, budget: usize) {
         while self.units > budget {
-            let tail = self.lines.pop_back().expect("nonempty retained prefix");
-            self.units -= tail.units;
+            let Some(tail) = self.lines.pop_back() else {
+                self.units = 0;
+                break;
+            };
+            self.units = self.units.saturating_sub(tail.units);
             self.truncated = true;
             if self.units < budget {
                 let (bytes, units) = prefix(&tail.text, budget - self.units);
