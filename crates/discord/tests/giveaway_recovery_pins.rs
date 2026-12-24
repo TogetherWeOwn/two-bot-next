@@ -2072,9 +2072,8 @@ async fn a_closing_edit_does_not_queue_before_a_click() {
     fixture.close().await;
 }
 
-/// While the closing edit waits for its answer, its reservation of the send lane
-/// runs out and another worker takes the lane. The end of the edit does not take it
-/// away from that worker.
+/// While the closing edit waits for its answer, another worker takes the send lane.
+/// The end of the edit does not take it away from that worker.
 #[tokio::test]
 async fn a_closing_edit_gives_back_no_reservation_of_another_worker() {
     let Some(fixture) = pool().await else {
@@ -2092,7 +2091,6 @@ async fn a_closing_edit_gives_back_no_reservation_of_another_worker() {
     let job = production(pool, &mock);
     let round = tokio::spawn(async move { job.refresh(GUILD).await });
     sent(&mock, "/messages/700").await;
-    a_minute_later(pool).await;
     let other = PgSendAdmission::new(pool.clone(), "mock-token").unwrap();
     let reservation = other.admit().await.expect("the lane");
     assert!(round.await.unwrap().is_err());
@@ -2181,11 +2179,244 @@ async fn lane_is_taken(pool: &Pool<Postgres>) -> bool {
         .expect("read the lane")
 }
 
-async fn a_minute_later(pool: &Pool<Postgres>) {
-    sqlx::query(
-        "UPDATE discord_send_admission SET in_flight_since_ms = in_flight_since_ms - 61000",
+/// The two calls that a search for a lost message makes in its channel. Each has the
+/// key of its answer and its path.
+type Call = (&'static str, &'static str);
+const READ: Call = (LOST_CHANNEL, "/messages?");
+const EDIT: Call = ("700", "/messages/700");
+
+/// Discord gives no answer to `call`. When it gets that call, `members` click at once,
+/// and Discord takes `ms` to accept each click. That is in time without the call, so it
+/// is in time with it. All get in with one callback each. The next click gets in too,
+/// and when Discord answers again, the button is turned off.
+async fn clicks_during_a_silent_call_count(id: u64, call: Call, members: u64, ms: u64) {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let [open, lost] = open_and_lost(&fixture, &mock, &answers, id).await;
+    answer(
+        &answers,
+        call.0,
+        ScriptedResponse::status(503).delayed(NEVER),
+    );
+    let slow = std::time::Duration::from_millis(ms);
+    answer(&answers, CLICK, ScriptedResponse::status(204).delayed(slow));
+    let job = production(pool, &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, call.1).await;
+    let before = mock.requests().len();
+    let mut all = tokio::task::JoinSet::new();
+    for member in (1_550_102_030_405_064_000 + 10 * id..).take(members as usize) {
+        let clicks = clicks(pool, production_executor(pool, &mock));
+        let click = button(member, &member.to_string(), &format!("gw:{open}"));
+        all.spawn(async move { clicks.handle(&click).await });
+    }
+    all.join_all().await;
+    assert_eq!(entries(pool, &open).await, members as i64, "every click");
+    let requests = mock.requests();
+    let callbacks = requests[before..]
+        .iter()
+        .filter(|request| request.path.ends_with("/callback"));
+    assert_eq!(callbacks.count(), members as usize, "one callback each");
+    assert!(round.await.unwrap().is_err(), "the job reports the call");
+    let later = 1_550_102_030_405_064_009 + 10 * id;
+    a_click_counts(pool, &mock, later, &open).await;
+
+    answers.lock().unwrap().remove("700");
+    let history = history_with(LOST_CHANNEL, "700", &lost);
+    answer(&answers, LOST_CHANNEL, history);
+    let (job, edits) = (production(pool, &mock), edits_of(&mock, "700"));
+    for _ in 0..5 {
+        assert!(job.refresh(GUILD).await.is_ok());
+    }
+    assert_eq!(edits_of(&mock, "700"), edits + 1, "turned off once");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_slow_click_during_a_silent_closing_edit_counts() {
+    clicks_during_a_silent_call_count(1401, EDIT, 1, 600).await;
+}
+
+#[tokio::test]
+async fn three_clicks_during_a_silent_closing_edit_count() {
+    clicks_during_a_silent_call_count(1411, EDIT, 3, 400).await;
+}
+
+#[tokio::test]
+async fn a_slow_click_during_a_silent_read_counts() {
+    clicks_during_a_silent_call_count(1421, READ, 1, 600).await;
+}
+
+#[tokio::test]
+async fn three_clicks_during_a_silent_read_count() {
+    clicks_during_a_silent_call_count(1431, READ, 3, 400).await;
+}
+
+/// The worker dies while `call` waits for its answer, so nothing of it runs any more.
+/// The next click still gets in, and a new worker turns the button off.
+async fn a_click_after_a_worker_died_counts(id: u64, call: Call) {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let [open, lost] = open_and_lost(&fixture, &mock, &answers, id).await;
+    answer(
+        &answers,
+        call.0,
+        ScriptedResponse::status(503).delayed(NEVER),
+    );
+    let worker = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("worker");
+    let job = {
+        let _inside = worker.enter();
+        let options = pool.connect_options().as_ref().clone();
+        production(&PgPoolOptions::new().connect_lazy_with(options), &mock)
+    };
+    worker.spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, call.1).await;
+    worker.shutdown_background();
+    let member = 1_550_102_030_405_065_000 + id;
+    a_click_counts(pool, &mock, member, &open).await;
+
+    answers.lock().unwrap().remove("700");
+    let history = history_with(LOST_CHANNEL, "700", &lost);
+    answer(&answers, LOST_CHANNEL, history);
+    let (job, edits) = (production(pool, &mock), edits_of(&mock, "700"));
+    for _ in 0..5 {
+        assert!(job.refresh(GUILD).await.is_ok());
+    }
+    assert_eq!(edits_of(&mock, "700"), edits + 1, "turned off once");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_worker_that_dies_during_a_closing_edit_costs_no_click() {
+    a_click_after_a_worker_died_counts(1441, EDIT).await;
+}
+
+#[tokio::test]
+async fn a_worker_that_dies_during_a_read_costs_no_click() {
+    a_click_after_a_worker_died_counts(1451, READ).await;
+}
+
+/// Another worker has the send lane when Discord answers `call` with 429. The limit
+/// does not take the lane away from that worker, and it holds every call back after it.
+async fn a_429_counts_while_another_worker_has_the_lane(id: u64, call: Call) {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let [_, lost] = open_and_lost(&fixture, &mock, &answers, id).await;
+    // The rate guard of the process remembers these routes' limits for all tests.
+    let (channel, message) = (format!("155010203040508{id}"), id.to_string());
+    place(pool, &lost, &channel, "pending", 90 * MINUTE).await;
+    answer(&answers, &channel, history_with(&channel, &message, &lost));
+    let (key, path) = match call {
+        READ => (&channel, format!("/{channel}/messages?")),
+        _ => (&message, format!("/messages/{message}")),
+    };
+    let limited = ScriptedResponse::rate_limited(30.0, "30").delayed(SLOW);
+    answer(&answers, key, limited);
+    let job = production(pool, &mock);
+    let round = tokio::spawn(async move { job.refresh(GUILD).await });
+    sent(&mock, &path).await;
+    let other = PgSendAdmission::new(pool.clone(), "mock-token").unwrap();
+    let reservation = other.admit().await.expect("the lane");
+    assert!(round.await.unwrap().is_err(), "the job reports the limit");
+    assert!(lane_is_taken(pool).await, "still the other worker's");
+    reservation.complete(None).await.expect("still its own");
+    assert!(!lane_is_taken(pool).await);
+    assert!(other.admit().await.is_err(), "the limit holds");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_closing_edit_that_gets_429_next_to_another_worker_holds_every_call_back() {
+    a_429_counts_while_another_worker_has_the_lane(1461, EDIT).await;
+}
+
+#[tokio::test]
+async fn a_read_that_gets_429_next_to_another_worker_holds_every_call_back() {
+    a_429_counts_while_another_worker_has_the_lane(1471, READ).await;
+}
+
+/// Another worker has the send lane, or a limit is in force. The search then sends
+/// nothing, neither its read nor its closing edit.
+#[tokio::test]
+async fn a_search_sends_nothing_while_the_lane_is_not_free() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let [_, lost] = open_and_lost(&fixture, &mock, &answers, 1481).await;
+    let job = production(pool, &mock);
+    let lane = PgSendAdmission::new(pool.clone(), "mock-token").unwrap();
+    let busy = async |what: &str| {
+        let sent = mock.requests().len();
+        let reservation = lane.admit().await.expect("the lane");
+        assert!(job.refresh(GUILD).await.is_err(), "{what}: lane taken");
+        let limit = two_bot_core::send_admission::SendCooldown::FiniteMs(1_500);
+        reservation.complete(Some(limit)).await.expect("its own");
+        assert!(job.refresh(GUILD).await.is_err(), "{what}: limit");
+        assert_eq!(mock.requests().len(), sent, "{what}: nothing sent");
+        tokio::time::sleep(SLOW).await;
+    };
+    busy("read").await;
+    // The next round reads. The lane is taken again before that round's edit.
+    let round = async {
+        sent(&mock, READ.1).await;
+        loop {
+            if let Ok(reservation) = lane.admit().await {
+                break reservation;
+            }
+        }
+    };
+    let (refused, reservation) = tokio::join!(job.refresh(GUILD), round);
+    assert!(refused.is_err(), "edit: lane taken");
+    assert_eq!(edits_of(&mock, "700"), 0, "edit: nothing sent");
+    reservation.complete(None).await.expect("its own");
+    busy("edit").await;
+    assert_eq!(edits_of(&mock, "700"), 0, "edit: nothing sent");
+    assert!(job.refresh(GUILD).await.is_ok());
+    assert_eq!(edits_of(&mock, "700"), 1, "{lost} is turned off");
+    fixture.close().await;
+}
+
+/// The database accepts the reservation of a search call but not its end. Then the lane
+/// stays taken, so the call is not sent.
+#[tokio::test]
+async fn a_search_call_that_cannot_give_the_lane_back_is_not_sent() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    open_and_lost(&fixture, &mock, &answers, 1491).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER refuse BEFORE UPDATE ON discord_send_admission
+           FOR EACH ROW WHEN (NOT NEW.in_flight) EXECUTE FUNCTION refuse()",
     )
     .execute(pool)
     .await
-    .expect("a minute later");
+    .expect("refuse to free the lane");
+    let sent = mock.requests().len();
+    assert!(production(pool, &mock).refresh(GUILD).await.is_err());
+    assert_eq!(mock.requests().len(), sent, "nothing sent");
+    fixture.close().await;
 }

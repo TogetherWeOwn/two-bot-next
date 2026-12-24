@@ -1,9 +1,10 @@
 //! Builder-owned pins for the durable close-refresh repair contract.
-//! Covers four behaviours the protected acceptance suite does not probe:
+//! Covers five behaviours the protected acceptance suite does not probe:
 //! a message first bound to an already-closed post re-arms repair, rows
 //! deferred past the sweep clock cannot crowd expiry work out of the shared
-//! 20-row batch, a lost message is found by its menu or never replaced, and a
-//! post whose message was never sent is not kept.
+//! 20-row batch, a lost message is found by its menu or never replaced, the search
+//! for it keeps no other call waiting, and a post whose message was never sent is
+//! not kept.
 //! Only Discord is doubled; close, repair, locks, migrations and restart use
 //! real stores, as in the protected acceptance target.
 #![cfg(feature = "db")]
@@ -349,4 +350,32 @@ async fn a_post_whose_message_was_never_sent_is_not_kept() {
         .iter()
         .filter(|r| r.method == "POST" && r.path.starts_with("/api/v10/channels/"));
     assert_eq!(posts.count(), 1);
+}
+
+/// Discord does not answer the search for a lost message. A call that a member waits
+/// for gets the send lane meanwhile, and the post is kept for the next sweep.
+#[tokio::test]
+async fn a_search_without_an_answer_keeps_no_other_call_waiting() {
+    let f = Fixture::with_history(200, json!([])).await;
+    let id = "lfg-97951";
+    f.seed(&post(id, None, "2199-01-01T00:00:00.000Z")).await;
+    let never = std::time::Duration::from_secs(60);
+    *f.history.lock().unwrap() = ScriptedResponse::status(503).delayed(never);
+    let lane = Arc::new(PgSendAdmission::new(f.db.pool().clone(), TOKEN).unwrap());
+    let origin = Some(f.rest.origin());
+    let executor = ActionExecutor::with_admission(TOKEN.into(), origin, lane.clone()).unwrap();
+    let service = LfgInteractions::new(f.db.pool().clone());
+    let member = async {
+        while f.rest.requests().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let reservation = lane.admit().await.expect("the lane");
+        reservation.complete(None).await.expect("still its own");
+    };
+    let sweep = service.sweep_lifecycle(&executor, GUILD, BOT, clock(), 20);
+    let (_, ()) = tokio::join!(sweep, member);
+    let saved = f.saved(id).await;
+    assert_eq!((saved.status, saved.message_id), (LfgStatus::Open, None));
+    let requests = f.finish().await;
+    assert!(requests.iter().all(|r| r.method == "GET"), "nothing posted");
 }
