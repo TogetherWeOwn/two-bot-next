@@ -496,13 +496,14 @@ pub fn checkin_recorded_text(member_id: &str, event_occurrence_id: &str) -> Stri
     format!("Recorded <@{member_id}> for event occurrence `{event_occurrence_id}`.")
 }
 
-/// Host check-in duplicate reply (legacy `` `Attendance for <@${id}> and
-/// event occurrence \`${occ}\` was already recorded.` ``).
+/// The one host check-in reply for a duplicate, an opted-out member, a full
+/// occurrence and a failed write. A difference between them can show an opt-out.
 #[must_use]
-pub fn checkin_duplicate_text(member_id: &str, event_occurrence_id: &str) -> String {
+pub fn checkin_not_recorded_text(member_id: &str, event_occurrence_id: &str) -> String {
     format!(
-        "Attendance for <@{member_id}> and event occurrence \
-         `{event_occurrence_id}` was already recorded."
+        "No new attendance was recorded for <@{member_id}> and event occurrence \
+         `{event_occurrence_id}`. It may already be recorded, the occurrence may have \
+         reached its limit of {MAX_CHECKINS_PER_OCCURRENCE} check-ins, or it could not be saved."
     )
 }
 
@@ -557,14 +558,6 @@ pub fn rsvp_event_full_text() -> String {
 #[must_use]
 pub fn rsvp_rate_limited_text() -> String {
     "You are responding too quickly. Wait a minute, then try again.".to_owned()
-}
-
-/// RA-03 refusal reply for a full occurrence.
-#[must_use]
-pub fn checkin_occurrence_full_text() -> String {
-    format!(
-        "This occurrence has reached its check-in limit ({MAX_CHECKINS_PER_OCCURRENCE} check-ins)."
-    )
 }
 
 /// One `announcements_audit_log` row (legacy `AnnouncementsAuditInput` plus

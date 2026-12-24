@@ -9,15 +9,17 @@ mod common;
 #[path = "support/invalid_saved_templates_acceptance.rs"]
 mod invalid_saved_templates_acceptance;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use common::{MockRest, ScriptedResponse};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use twilight_model::{application::interaction::Interaction, channel::Message, id::Id};
 use two_bot_core::{
-    custom_command_store as store, custom_commands::AutomationMessageAcceptance, InteractionRouter,
-    RouterGates,
+    custom_command_store as store,
+    custom_commands::AutomationMessageAcceptance,
+    send_admission::{PgSendAdmission, SendAdmission as _},
+    InteractionRouter, RouterGates,
 };
 use two_bot_discord::{
     custom_commands::{CustomCommandRuntime, TextCommandOutcome},
@@ -333,10 +335,11 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
     );
     expire_actor_window(&pool).await;
     assert!(
-        store::claim_text_attempt(&pool, "2222", "3333", "faq", 61, &two_bot_core::now_iso())
+        store::queue_text_attempt(&pool, "2222", "3333", "faq", 61, &two_bot_core::now_iso())
             .await
             .unwrap()
     );
+    assert!(store::start_text_attempt(&pool, 61).await.unwrap());
     assert_eq!(
         restarted
             .handle_message(&message(61, "!faq"), Unmatched, true, Some("Test guild"))
@@ -345,6 +348,24 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
         TextCommandOutcome::AlreadyAttempted
     );
     assert_eq!(mock.requests().len(), 1);
+
+    // A process that stopped while the member waited for a turn sent nothing.
+    expire_actor_window(&pool).await;
+    assert!(
+        store::queue_text_attempt(&pool, "2222", "3333", "faq", 62, &two_bot_core::now_iso())
+            .await
+            .unwrap()
+    );
+    let repeated = message(62, "!faq");
+    let another = runtime(pool.clone(), &mock, true);
+    let (a, b) = tokio::join!(
+        restarted.handle_message(&repeated, Unmatched, true, Some("Test guild")),
+        another.handle_message(&repeated, Unmatched, true, Some("Test guild")),
+    );
+    let outcomes = [a.unwrap(), b.unwrap()];
+    assert!(outcomes.contains(&TextCommandOutcome::Delivered));
+    assert!(outcomes.contains(&TextCommandOutcome::AlreadyAttempted));
+    assert_eq!(mock.requests().len(), 2);
     mock.shutdown().await;
     pool.close().await;
 }
@@ -444,6 +465,369 @@ async fn two_processes_answer_an_actor_once_per_cooldown() {
         TextCommandOutcome::Delivered
     );
 
+    mock.shutdown().await;
+    other_pool.close().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// `message` as a process left it that stopped `age` seconds ago while it waited.
+async fn left_queued(pool: &sqlx::PgPool, message: u64, age: i32) {
+    let now = two_bot_core::now_iso();
+    assert!(
+        store::queue_text_attempt(pool, "2222", "3333", "faq", message, &now)
+            .await
+            .unwrap()
+    );
+    sqlx::query(
+        "UPDATE automation_audit_log SET created_at = created_at - make_interval(secs => $2)
+         WHERE id = $1",
+    )
+    .bind(format!("custom:text:attempt:{message}"))
+    .bind(f64::from(age))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// When the window of a stored attempt started, and how far the attempt got.
+async fn stored_attempt(pool: &sqlx::PgPool, message: u64) -> (String, String) {
+    sqlx::query_as("SELECT created_at::text, reason FROM automation_audit_log WHERE id = $1")
+        .bind(format!("custom:text:attempt:{message}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A repeat that comes after a restart is a new use of the command, so it takes the
+/// member's window in every process.
+#[tokio::test]
+async fn a_repeat_of_a_queued_command_shares_the_cooldown_with_other_processes() {
+    use TextCommandOutcome::{AlreadyAttempted, CoolingDown, Delivered};
+    let db = lane_database().await;
+    let pool = db.pool();
+    let other_pool = db.independent_pool().await.expect("second process pool");
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    let mut wrong = Vec::new();
+    for (round, age) in [60, 4, 60, 4, 60, 4].into_iter().enumerate() {
+        let id = 7000 + round as u64 * 10;
+        let start = || {
+            (
+                runtime(pool.clone(), &mock, true),
+                runtime(other_pool.clone(), &mock, true),
+            )
+        };
+
+        // The repeat first, then another message to the other process. The old window
+        // of the 4 second old attempt would end before the new one does.
+        left_queued(pool, id, age).await;
+        let (a, b) = start();
+        let sent = mock.requests().len();
+        let first = say(&a, message(id, "!faq")).await;
+        if age == 4 {
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+        }
+        let second = say(&b, message(id + 1, "!faq")).await;
+        if (&first, &second) != (&Ok(Delivered), &Ok(CoolingDown))
+            || mock.requests().len() != sent + 1
+        {
+            wrong.push(format!("repeat first, {age} s: {first:?}, {second:?}"));
+        }
+
+        // The other way around. The refused repeat stays unsent and takes no window.
+        age_stored_attempts(pool).await;
+        left_queued(pool, id + 2, age + 5).await;
+        let before = stored_attempt(pool, id + 2).await;
+        let (a, b) = start();
+        let sent = mock.requests().len();
+        let first = say(&b, message(id + 3, "!faq")).await;
+        let second = say(&a, message(id + 2, "!faq")).await;
+        if (&first, &second) != (&Ok(Delivered), &Ok(CoolingDown))
+            || mock.requests().len() != sent + 1
+            || stored_attempt(pool, id + 2).await != before
+        {
+            wrong.push(format!("repeat second, {age} s: {first:?}, {second:?}"));
+        }
+
+        // Both at the same moment.
+        age_stored_attempts(pool).await;
+        left_queued(pool, id + 4, age + 5).await;
+        let (a, b) = start();
+        let sent = mock.requests().len();
+        let (first, second) = tokio::join!(
+            say(&a, message(id + 4, "!faq")),
+            say(&b, message(id + 5, "!faq")),
+        );
+        let outcomes = [first, second];
+        if !outcomes.contains(&Ok(Delivered))
+            || !outcomes.contains(&Ok(CoolingDown))
+            || mock.requests().len() != sent + 1
+        {
+            wrong.push(format!("same moment, {age} s: {outcomes:?}"));
+        }
+
+        // The same repeat to both processes: one answer, then one window.
+        age_stored_attempts(pool).await;
+        left_queued(pool, id + 6, age + 5).await;
+        let (a, b) = start();
+        let sent = mock.requests().len();
+        let (first, second) = tokio::join!(
+            say(&a, message(id + 6, "!faq")),
+            say(&b, message(id + 6, "!faq")),
+        );
+        let outcomes = [first, second];
+        let started = stored_attempt(pool, id + 6).await;
+        let third = say(&start().1, message(id + 7, "!faq")).await;
+        let again = say(&start().0, message(id + 6, "!faq")).await;
+        if !outcomes.contains(&Ok(Delivered))
+            || !outcomes.contains(&Ok(AlreadyAttempted))
+            || (&third, &again) != (&Ok(CoolingDown), &Ok(AlreadyAttempted))
+            || mock.requests().len() != sent + 1
+            || stored_attempt(pool, id + 6).await != started
+        {
+            wrong.push(format!(
+                "one repeat to both, {age} s: {outcomes:?}, {third:?}, {again:?}"
+            ));
+        }
+
+        // The window ends.
+        age_stored_attempts(pool).await;
+        let (_, b) = start();
+        assert_eq!(say(&b, message(id + 8, "!faq")).await, Ok(Delivered));
+        age_stored_attempts(pool).await;
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    mock.shutdown().await;
+    other_pool.close().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// The window moves only to a later repeat, and only until the send may start.
+#[tokio::test]
+async fn repeats_stop_moving_the_window_once_the_send_may_start() {
+    let db = lane_database().await;
+    let pool = db.pool();
+    let at = |second: u32| format!("2026-10-01T00:00:{second:02}Z");
+    let queue = |second| {
+        let at = at(second);
+        async move {
+            store::queue_text_attempt(pool, "2222", "3333", "faq", 90, &at)
+                .await
+                .unwrap()
+        }
+    };
+    let window = || async move { stored_attempt(pool, 90).await.0[17..19].to_owned() };
+    assert!(queue(10).await);
+    assert!(queue(20).await);
+    assert_eq!(window().await, "20");
+    assert!(queue(15).await, "a late writer may still wait");
+    assert_eq!(window().await, "20", "but moves nothing back");
+    assert!(store::start_text_attempt(pool, 90).await.unwrap());
+    assert!(!queue(30).await);
+    assert!(!store::start_text_attempt(pool, 90).await.unwrap());
+    assert_eq!(window().await, "20");
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// One process of the bot behind the real send lane, which all processes with
+/// this database share.
+fn runtime_behind_lane(pool: &sqlx::PgPool, mock: &MockRest) -> CustomCommandRuntime {
+    let mut router = InteractionRouter::new(gates(true));
+    CustomCommandRuntime::register(&mut router);
+    let executor = ActionExecutor::with_admission(
+        LANE_TOKEN.to_owned(),
+        Some(mock.origin()),
+        Arc::new(lane(pool)),
+    )
+    .unwrap();
+    CustomCommandRuntime::new(pool.clone(), Arc::new(router), executor, 1111)
+}
+
+const LANE_TOKEN: &str = "custom-command-fixture";
+
+fn lane(pool: &sqlx::PgPool) -> PgSendAdmission {
+    PgSendAdmission::new(pool.clone(), LANE_TOKEN).unwrap()
+}
+
+/// Another Discord call of the bot that has the lane for `time`.
+async fn hold_lane(pool: &sqlx::PgPool, time: Duration) -> tokio::task::JoinHandle<()> {
+    let permit = lane(pool).admit().await.expect("the lane is free");
+    tokio::spawn(async move {
+        tokio::time::sleep(time).await;
+        permit.complete(None).await.expect("the lane is given back");
+    })
+}
+
+async fn say(runtime: &CustomCommandRuntime, input: Message) -> Result<TextCommandOutcome, String> {
+    let acceptance = AutomationMessageAcceptance::Unmatched;
+    runtime
+        .handle_message(&input, acceptance, true, Some("Test guild"))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The stored result of a text command: outcome and reason.
+async fn text_result(pool: &sqlx::PgPool, message: u64) -> Option<(String, Option<String>)> {
+    store::load_audit(pool, &format!("custom:text:result:{message}"))
+        .await
+        .unwrap()
+}
+
+async fn lane_database() -> two_bot_testsupport::TestDatabase {
+    let url = std::env::var("TWO_TEST_DATABASE_URL")
+        .expect("TWO_TEST_DATABASE_URL must name the disposable test bootstrap; never skip");
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("isolated migrated disposable DB");
+    seed_text_command(db.pool(), "hello").await;
+    db
+}
+
+#[tokio::test]
+async fn a_text_command_waits_for_a_busy_lane_and_is_answered_once() {
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    let runtime = runtime_behind_lane(pool, &mock);
+
+    let other_call = hold_lane(pool, Duration::from_millis(500)).await;
+    assert_eq!(
+        say(&runtime, message(80, "!faq")).await,
+        Ok(TextCommandOutcome::Delivered)
+    );
+    other_call.await.unwrap();
+    assert_eq!(bodies(&mock).len(), 1);
+    assert_eq!(bodies(&mock)[0]["content"], "hello");
+    assert_eq!(text_result(pool, 80).await, Some(("ok".into(), None)));
+
+    assert_eq!(
+        say(&runtime, message(80, "!faq")).await,
+        Ok(TextCommandOutcome::AlreadyAttempted)
+    );
+    assert_eq!(mock.requests().len(), 1, "exactly one answer");
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+#[tokio::test]
+async fn a_text_command_gives_up_on_a_lane_that_stays_busy_and_says_not_sent() {
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    let runtime = runtime_behind_lane(pool, &mock);
+
+    let other_call = lane(pool).admit().await.expect("the lane is free");
+    let result = tokio::time::timeout(Duration::from_secs(5), say(&runtime, message(81, "!faq")))
+        .await
+        .expect("the wait has an end");
+    let error = result.expect_err("nothing was sent");
+    assert!(error.contains("not sent"), "{error}");
+    assert!(!error.contains("unknown"), "{error}");
+    assert_eq!(
+        text_result(pool, 81).await,
+        Some(("failed".into(), Some("not_sent".into())))
+    );
+
+    // A free lane does not bring the old message back.
+    other_call.complete(None).await.unwrap();
+    assert_eq!(
+        say(&runtime, message(81, "!faq")).await,
+        Ok(TextCommandOutcome::AlreadyAttempted)
+    );
+    assert!(mock.requests().is_empty());
+    age_stored_attempts(pool).await;
+    assert_eq!(
+        say(&runtime_behind_lane(pool, &mock), message(82, "!faq")).await,
+        Ok(TextCommandOutcome::Delivered)
+    );
+    assert_eq!(mock.requests().len(), 1);
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+#[tokio::test]
+async fn an_unknown_outcome_after_a_busy_lane_is_never_sent_again() {
+    let db = lane_database().await;
+    let pool = db.pool();
+    let answer = ScriptedResponse::json(200, json!({"id": "9000"}));
+    for (id, case, response) in [
+        (83, "server error", ScriptedResponse::status(500)),
+        (84, "broken connection", answer.clone().truncated_body()),
+        (85, "timeout", answer.delayed(Duration::from_secs(6))),
+    ] {
+        age_stored_attempts(pool).await;
+        sqlx::query("DELETE FROM public.discord_send_admission")
+            .execute(pool)
+            .await
+            .unwrap();
+        let mock = MockRest::start(vec![], response).await;
+        let runtime = runtime_behind_lane(pool, &mock);
+        let other_call = hold_lane(pool, Duration::from_millis(200)).await;
+        let error = say(&runtime, message(id, "!faq")).await.unwrap_err();
+        other_call.await.unwrap();
+        assert!(error.contains("unknown"), "{case}: {error}");
+        assert_eq!(text_result(pool, id).await, None, "{case}");
+        assert_eq!(
+            say(&runtime, message(id, "!faq")).await,
+            Ok(TextCommandOutcome::AlreadyAttempted),
+            "{case}"
+        );
+        assert_eq!(mock.requests().len(), 1, "{case}: sent again");
+        mock.shutdown().await;
+    }
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// The answer may start late in the wait. It still gets its own time on the wire.
+#[tokio::test]
+async fn a_slow_answer_after_a_busy_lane_is_not_cut_short() {
+    let db = lane_database().await;
+    let pool = db.pool();
+    let slow = ScriptedResponse::json(200, json!({"id": "9000"})).delayed(Duration::from_secs(2));
+    let mock = MockRest::start(vec![], slow).await;
+    let runtime = runtime_behind_lane(pool, &mock);
+    let other_call = hold_lane(pool, Duration::from_millis(1_500)).await;
+    assert_eq!(
+        say(&runtime, message(86, "!faq")).await,
+        Ok(TextCommandOutcome::Delivered)
+    );
+    other_call.await.unwrap();
+    assert_eq!(mock.requests().len(), 1);
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+#[tokio::test]
+async fn two_processes_behind_a_busy_lane_answer_an_actor_once_per_cooldown() {
+    let db = lane_database().await;
+    let pool = db.pool();
+    let other_pool = db.independent_pool().await.expect("second process pool");
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    for round in 0..5 {
+        let old = runtime_behind_lane(pool, &mock);
+        let new = runtime_behind_lane(&other_pool, &mock);
+        let id = 4000 + round * 10;
+        let sent = mock.requests().len();
+        let mut someone_else = message(id + 2, "!faq");
+        someone_else.author.id = Id::new(4444);
+        let other_call = hold_lane(pool, Duration::from_millis(300)).await;
+        let (a, b, c) = tokio::join!(
+            say(&old, message(id, "!faq")),
+            say(&new, message(id + 1, "!faq")),
+            say(&new, someone_else),
+        );
+        other_call.await.unwrap();
+        let outcomes = [a, b];
+        for expected in [
+            TextCommandOutcome::Delivered,
+            TextCommandOutcome::CoolingDown,
+        ] {
+            assert!(outcomes.contains(&Ok(expected)), "{outcomes:?}");
+        }
+        assert_eq!(c, Ok(TextCommandOutcome::Delivered), "another member");
+        assert_eq!(mock.requests().len(), sent + 2, "round {round}");
+        age_stored_attempts(pool).await;
+    }
     mock.shutdown().await;
     other_pool.close().await;
     db.close().await.expect("drop only the owned test database");

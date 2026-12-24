@@ -436,6 +436,28 @@ async fn the_per_command_role_gate_covers_limit_and_unlimit() {
     assert_eq!(limit_writes(&trace), ["limit:500:5"]);
 }
 
+/// Regression for #2211: a refused `/myroom` got plain text instead of the card.
+#[tokio::test]
+async fn every_room_command_refuses_a_missing_role_with_the_same_card() {
+    let access = open_access();
+    let names = ["limit", "unlimit", "reclaim", "myroom"];
+    access
+        .lock()
+        .unwrap()
+        .command_roles
+        .extend(names.map(|name| (name.to_owned(), vec![7])));
+    let runtime = limit_room_runtime(Trace::default(), access, Vec::new()).await;
+    for name in names {
+        let request = voice_interaction_as(Some(command_data(name, Vec::new())), None, MEMBER);
+        let (_, reply) = handle_capture(&runtime, &request).await;
+        assert_limit_embed(
+            &reply.expect(name),
+            two_bot_discord::brand::EmbedKind::Danger,
+            "You do not have a role that may use this command here.",
+        );
+    }
+}
+
 fn room_members() -> Vec<VoiceMember> {
     vec![
         VoiceMember {
@@ -588,4 +610,25 @@ async fn a_delete_overtaking_a_queued_limit_settles_its_waiter() {
         "That room is gone or has changed, so nothing was changed."
     );
     assert!(limit_writes(&trace).is_empty());
+}
+
+/// Regression for #3284: time spent on a slow machine moved the retry later, so tests with a
+/// paused clock failed at random. Members never saw it.
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_write_is_due_exactly_at_its_retry_time() {
+    let (live, store, mut http, trace) = owned_room();
+    http.before_limit = Some(Arc::new(|| std::thread::sleep(Duration::from_millis(20))));
+    http.limit_errors
+        .lock()
+        .unwrap()
+        .push_back(RoomHttpError::RateLimited {
+            retry_after_ms: 1_500,
+            global: false,
+        });
+    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+    worker.apply_limit(MEMBER, false, LimitCommand::Limit(LimitArg::Value(5)));
+    for (now_ms, writes) in [(0, 1), (1_499, 1), (1_500, 2)] {
+        worker.dispatch_one(now_ms).await;
+        assert_eq!(limit_writes(&trace).len(), writes, "at {now_ms} ms");
+    }
 }

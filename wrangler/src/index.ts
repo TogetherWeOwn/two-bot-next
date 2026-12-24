@@ -195,6 +195,7 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   TWO_TEXT_COMMANDS?: string;
   TWO_AUTOMOD?: string;
   V12_EFFECTIVE_AT?: string;
+  OPT_OUT_POLICY_EFFECTIVE_AT?: string;
   DISCORD_APPLICATION_ID?: string;
   DISCORD_SESSION_LOBBY_VOICE_CHANNEL_ID?: string;
   BOT_PORT?: string;
@@ -416,6 +417,15 @@ function backfillProgressRefusal(request: Request): Response | null {
   return null;
 }
 
+/** `path` is one of the fixed container routes, never the caller's URL. */
+function opsUnavailable(path: string, body: string, requestId: string, status: 502 | 504, reason: string, upstreamStatus?: number): Response {
+  console.error(JSON.stringify({ event: "ops_proxy_failed", path, status, reason, upstream_status: upstreamStatus, request_id: requestId }));
+  return new Response(body, {
+    status,
+    headers: withSecurityHeaders({ "content-type": "text/plain", "cache-control": "no-store" }),
+  });
+}
+
 function containerUnavailable(workerVersionId: unknown, requestId: string): Response {
   console.error(JSON.stringify({
     event: "container_probe_failed",
@@ -623,6 +633,9 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   }
   if (env.V12_EFFECTIVE_AT !== undefined) {
     vars["V12_EFFECTIVE_AT"] = env.V12_EFFECTIVE_AT;
+  }
+  if (env.OPT_OUT_POLICY_EFFECTIVE_AT !== undefined) {
+    vars["OPT_OUT_POLICY_EFFECTIVE_AT"] = env.OPT_OUT_POLICY_EFFECTIVE_AT;
   }
   if (env.TWO_BOT_STEAM_IMPORT_ENABLED === "true" && env.TWO_BOT_STEAM_SOURCE_DATABASE_URL) {
     vars["TWO_BOT_STEAM_SOURCE_DATABASE_URL"] = env.TWO_BOT_STEAM_SOURCE_DATABASE_URL;
@@ -1219,8 +1232,9 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === CONTROL_PATH) return this.control(request);
-    if (url.pathname === STAGING_USE_PATH) return this.stagingControl(request);
+    const requestId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
+    if (url.pathname === CONTROL_PATH) return this.control(request, requestId);
+    if (url.pathname === STAGING_USE_PATH) return this.stagingControl(request, requestId);
     if (url.pathname === STAGING_AUTOMOD_PATH) return this.stagingAutomodBridge(request);
     if (url.pathname === ACTIONS_PATH) return this.internalActions(request);
     if (url.pathname === EVENTSUB_PATH) return this.internalEventsub(request);
@@ -1229,7 +1243,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       && !url.search && request.method === "GET" && request.headers.get(MCP_AUDIT_READ_HEADER) === "1";
     if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH || url.pathname === OPS_DELETION_REVIEWS_PATH
       || (url.pathname === OPS_AUDIT_PATH && !mcpAuditRead)) {
-      return this.opsControl(request);
+      return this.opsControl(request, requestId);
     }
     if (!mcpAuditRead && url.pathname !== "/health" && url.pathname !== "/readyz" && url.pathname !== "/version"
       && url.pathname !== OPS_METRICS_PATH && !OPS_JSON_PATHS.includes(url.pathname)) {
@@ -1243,45 +1257,44 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       const response = await this.owned(async () => {
         await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
         if (mcpAuditRead) {
-          return this.proxyOpsBody("http://c/ops/audit", OPS_JSON_CONTENT_TYPE, "audit unavailable\n");
+          return this.proxyOpsBody("http://c/ops/audit", OPS_JSON_CONTENT_TYPE, "audit unavailable\n", requestId);
         }
         if (url.pathname === OPS_METRICS_PATH) {
           await this.armKeepalive();
           const metrics = url.search === "?view=event-store" ? "http://c/metrics?view=event-store" : "http://c/metrics";
-          return this.proxyOpsBody(metrics, OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n", undefined, MAX_METRICS_BODY_BYTES);
+          return this.proxyOpsBody(metrics, OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n", requestId, undefined, MAX_METRICS_BODY_BYTES);
         }
         if (url.pathname === OPS_SUMMARY_PATH) {
           await this.armKeepalive();
           const fetchSignal = AbortSignal.timeout(SUMMARY_FETCH_TIMEOUT_MS);
-          const summaryUnavailable = (status: number) =>
-            new Response("summary unavailable\n", {
-              status,
-              headers: withSecurityHeaders({ "content-type": "text/plain", "cache-control": "no-store" }),
-            });
+          const summaryUnavailable = (status: 502 | 504, reason: string, upstreamStatus?: number) =>
+            opsUnavailable(OPS_SUMMARY_PATH, "summary unavailable\n", requestId, status, reason, upstreamStatus);
           let upstream: Response;
           try {
             upstream = await deadlineFetch(this.containerFetch(`http://c${OPS_SUMMARY_PATH}`, {
-              headers: { [REQUEST_ID_HEADER]: ensureRequestId(request.headers.get(REQUEST_ID_HEADER)) },
+              headers: { [REQUEST_ID_HEADER]: requestId },
               signal: fetchSignal,
             }), fetchSignal);
           } catch {
-            return summaryUnavailable(504);
+            return summaryUnavailable(504, fetchSignal.aborted ? "timeout" : "fetch_failed");
           }
           if (fetchSignal.aborted || !isBotProbeResponse(upstream)) {
             releaseBody(upstream);
-            return summaryUnavailable(504);
+            return fetchSignal.aborted
+              ? summaryUnavailable(504, "timeout")
+              : summaryUnavailable(504, "upstream_status", upstream.status);
           }
           let body: string | null;
           try {
             body = await readBoundedText(upstream, MAX_SUMMARY_BODY_BYTES, fetchSignal);
           } catch {
-            return summaryUnavailable(504);
+            return summaryUnavailable(504, fetchSignal.aborted ? "timeout" : "body_failed");
           }
           if (fetchSignal.aborted) {
-            return summaryUnavailable(504);
+            return summaryUnavailable(504, "timeout");
           }
           if (body === null) {
-            return summaryUnavailable(502);
+            return summaryUnavailable(502, "body_too_large");
           }
           let status = upstream.status;
           if (status === 200) {
@@ -1301,7 +1314,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         }
         if (url.pathname === OPS_GATEWAY_PATH || url.pathname === OPS_BACKFILL_PATH) {
           await this.armKeepalive();
-          return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n");
+          return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n", requestId);
         }
         if (url.pathname === OPS_BACKFILL_PROGRESS_PATH) {
           await this.armKeepalive();
@@ -1315,32 +1328,31 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             const value = request.headers.get(name);
             if (value !== null) signed.set(name, value);
           }
-          return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n", signed);
+          return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n", requestId, signed);
         }
         // Bound the entire probe, including auto-start, below the 30s DO gate.
         // Read the entire bounded response before replying so a body deadline
         // can still produce the fixed refusal.
         const probeSignal = AbortSignal.timeout(6000);
         const probe = new Request(request, { signal: probeSignal, redirect: preview ? "manual" : request.redirect });
-        const probeRequestId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
         if (preview) admitted = await this.previewUse(request);
         for (const name of [PREVIEW_HEADER, "authorization"]) probe.headers.delete(name);
         try {
           const probeResponse = await deadlineFetch(this.fetchPublicProbe(probe), probeSignal);
           if (probeSignal.aborted || !isBotProbeResponse(probeResponse)) {
             releaseBody(probeResponse);
-            return containerUnavailable(this.env.CF_VERSION_METADATA?.id, probeRequestId);
+            return containerUnavailable(this.env.CF_VERSION_METADATA?.id, requestId);
           }
           const body = await readBoundedBytes(probeResponse, MAX_PROBE_BODY_BYTES, probeSignal);
-          if (body === null || probeSignal.aborted) return containerUnavailable(this.env.CF_VERSION_METADATA?.id, probeRequestId);
+          if (body === null || probeSignal.aborted) return containerUnavailable(this.env.CF_VERSION_METADATA?.id, requestId);
           await this.armKeepalive();
           return new Response(probeResponse.body ? body : null, probeResponse);
         } catch {
-          return containerUnavailable(this.env.CF_VERSION_METADATA?.id, probeRequestId);
+          return containerUnavailable(this.env.CF_VERSION_METADATA?.id, requestId);
         }
       });
       return admitted && response.status === 200 ? await this.stagingPreview(request, admitted, response) : response;
-    } catch (error) { return refused(error); }
+    } catch (error) { return refused(error, requestId); }
   }
 
   private async fetchPublicProbe(request: Request): Promise<Response> {
@@ -1467,13 +1479,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
    * a string URL builds a bare request and drops container-authenticated
    * headers (x-two-*), turning every signed call into a 504.
    */
-  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, headers?: Headers, maxBytes = MAX_OPS_BODY_BYTES): Promise<Response> {
+  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, requestId: string, headers?: Headers, maxBytes = MAX_OPS_BODY_BYTES): Promise<Response> {
     const fetchSignal = AbortSignal.timeout(METRICS_FETCH_TIMEOUT_MS);
-    const unavailable = (status: number) =>
-      new Response(unavailableBody, {
-        status,
-        headers: withSecurityHeaders({ "content-type": "text/plain", "cache-control": "no-store" }),
-      });
+    const unavailable = (status: 502 | 504, reason: string, upstreamStatus?: number) =>
+      opsUnavailable(new URL(containerUrl).pathname, unavailableBody, requestId, status, reason, upstreamStatus);
     let upstream: Response;
     try {
       upstream = headers
@@ -1482,11 +1491,11 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           signal: fetchSignal,
         }), fetchSignal);
     } catch {
-      return unavailable(504);
+      return unavailable(504, fetchSignal.aborted ? "timeout" : "fetch_failed");
     }
     if (fetchSignal.aborted) {
       releaseBody(upstream);
-      return unavailable(504);
+      return unavailable(504, "timeout");
     }
     if (headers && upstream.status === 401) {
       releaseBody(upstream);
@@ -1497,19 +1506,19 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     }
     if (!upstream.ok) {
       releaseBody(upstream);
-      return unavailable(504);
+      return unavailable(504, "upstream_status", upstream.status);
     }
     let body: string | null;
     try {
       body = await readBoundedText(upstream, maxBytes, fetchSignal);
     } catch {
-      return unavailable(504);
+      return unavailable(504, fetchSignal.aborted ? "timeout" : "body_failed");
     }
     if (fetchSignal.aborted) {
-      return unavailable(504);
+      return unavailable(504, "timeout");
     }
     if (body === null) {
-      return unavailable(502);
+      return unavailable(502, "body_too_large");
     }
     return new Response(body, {
       status: upstream.status,
@@ -1621,7 +1630,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         return relayed;
       });
     } catch (error) {
-      refused(error);
+      refused(error, requestId);
       return envelope(503, "unavailable", true, {}, requestId);
     }
   }
@@ -1676,7 +1685,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         return relayed;
       });
     } catch (error) {
-      refused(error);
+      refused(error, requestId);
       return envelope(503, "unavailable", true, {}, requestId);
     }
   }
@@ -1761,7 +1770,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     };
   }
 
-  private async stagingControl(request: Request): Promise<Response> {
+  private async stagingControl(request: Request, requestId: string): Promise<Response> {
     if (!this.boundedStaging()) return notFound();
     const checkAbsence = request.headers.has(PREVIEW_HEADER);
     if (checkAbsence) {
@@ -1817,10 +1826,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           headers: withSecurityHeaders({ "cache-control": "no-store" }),
         });
       });
-    } catch (error) { return refused(error); }
+    } catch (error) { return refused(error, requestId); }
   }
 
-  private async control(request: Request): Promise<Response> {
+  private async control(request: Request, requestId: string): Promise<Response> {
     if (!await authenticated(request, this.env.OWNERSHIP_CONTROL_TOKEN)) {
       return new Response("unauthorized", { status: 401, headers: withSecurityHeaders() });
     }
@@ -1866,10 +1875,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           headers: withSecurityHeaders({ "cache-control": "no-store" }),
         });
       });
-    } catch (error) { return refused(error); }
+    } catch (error) { return refused(error, requestId); }
   }
 
-  private async opsControl(request: Request): Promise<Response> {
+  private async opsControl(request: Request, requestId: string): Promise<Response> {
     if (!await authenticated(request, this.env.OPS_CONTROL_TOKEN)) {
       return new Response("unauthorized", { status: 401, headers: withSecurityHeaders() });
     }
@@ -1915,7 +1924,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             if (!this.deletionReviews.close(closing.id)) {
               return new Response("not found", { status: 404, headers: withSecurityHeaders() });
             }
-            console.log(JSON.stringify({ event: "deletion_review_closed", id: closing.id, actor: closing.actor }));
+            console.log(JSON.stringify({ event: "deletion_review_closed", id: closing.id, actor: closing.actor, request_id: requestId }));
           }
           return Response.json({ deploymentId: id, reviews: this.deletionReviews.all() }, {
             headers: withSecurityHeaders({ "cache-control": "no-store" }),
@@ -1934,7 +1943,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             return new Response("invalid ops change", { status: 400, headers: withSecurityHeaders() });
           }
           const record = await ops.putConfig(change);
-          console.log(JSON.stringify({ event: "ops_config_put", epoch: record.epoch, actor: record.actor }));
+          console.log(JSON.stringify({ event: "ops_config_put", epoch: record.epoch, actor: record.actor, request_id: requestId }));
           return Response.json({ deploymentId: id, record, enforcement: OPS_ENFORCEMENT_PENDING }, {
             headers: withSecurityHeaders({ "cache-control": "no-store" }),
           });
@@ -1951,7 +1960,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             return new Response("invalid ops change", { status: 400, headers: withSecurityHeaders() });
           }
           const record = await ops.postKillswitch(change);
-          console.log(JSON.stringify({ event: "ops_kill_switch", epoch: record.epoch, actor: record.actor }));
+          console.log(JSON.stringify({ event: "ops_kill_switch", epoch: record.epoch, actor: record.actor, request_id: requestId }));
           return Response.json({ deploymentId: id, record, enforcement: OPS_ENFORCEMENT_PENDING }, {
             headers: withSecurityHeaders({ "cache-control": "no-store" }),
           });
@@ -1962,8 +1971,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         });
       });
     } catch (error) {
-      if (error instanceof OwnershipRefused) return refused(error);
-      return opsRefused(error, request.method === "GET");
+      if (error instanceof OwnershipRefused) return refused(error, requestId);
+      return opsRefused(error, request.method === "GET", requestId);
     }
   }
 
@@ -2646,8 +2655,9 @@ const worker = {
       try {
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
     if (url.pathname === CONTROL_PATH || url.pathname === STAGING_USE_PATH) {
       if (!await authenticated(request, env.OWNERSHIP_CONTROL_TOKEN)) {
@@ -2656,6 +2666,7 @@ const worker = {
       try {
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         const response = env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
         if (url.pathname !== STAGING_USE_PATH || request.method !== "GET") return await response;
         // The DO can be unable to receive events during container startup. A
@@ -2671,7 +2682,7 @@ const worker = {
             }),
           ]);
         } finally { clearTimeout(timer); }
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
 
     if (url.pathname === ACTIONS_PATH && ingressEnabled(env)) {
@@ -2739,7 +2750,7 @@ const worker = {
       return handleMcp(request, env, {
         BOT_PORT: env.BOT_PORT,
         KEEPALIVE_SECONDS: env.KEEPALIVE_SECONDS,
-      });
+      }, requestId);
     }
 
     if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH || url.pathname === OPS_AUDIT_PATH
@@ -2750,8 +2761,9 @@ const worker = {
         const forwarded = new Request(request);
         forwarded.headers.delete(MCP_AUDIT_READ_HEADER);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
 
     if (url.pathname === "/health" || url.pathname === "/readyz" || url.pathname === "/version") {
@@ -2783,7 +2795,7 @@ const worker = {
       let deployment: string;
       try {
         deployment = deploymentId(env.CF_VERSION_METADATA?.id);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
       let response: Response;
       try {
         const sanitized = new Request(clean.toString(), {
@@ -2837,8 +2849,9 @@ const worker = {
       try {
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
 
     if (url.pathname === OPS_METRICS_PATH
@@ -2848,8 +2861,9 @@ const worker = {
       try {
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
 
     if (url.pathname === OPS_DASHBOARD_PATH) {
@@ -2868,7 +2882,7 @@ const worker = {
         forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         try {
           return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-        } catch (error) { return refused(error); }
+        } catch (error) { return refused(error, requestId); }
       };
       const scrapeConfigured = !!env.METRICS_SCRAPE_TOKEN
         && env.METRICS_SCRAPE_TOKEN.length >= MIN_SCRAPE_TOKEN_LENGTH;

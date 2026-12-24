@@ -29,6 +29,7 @@ const COMPONENT_LABELS: &[(&str, &str)] = &[
     ("two:beacon:", "two:beacon"),
     ("two:onboarding:", "two:onboarding"),
     ("two:tickets:", "two:tickets"),
+    ("two:privacy:", "two:privacy"),
     ("two-ticket:", "two-ticket"),
     ("lockdown-preview:", "lockdown-preview"),
     ("automod-preview:", "automod-preview"),

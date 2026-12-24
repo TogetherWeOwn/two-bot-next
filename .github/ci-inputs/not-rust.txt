@@ -42,6 +42,7 @@ scripts
 :(exclude)scripts/ci/side_by_side.py
 :(exclude)scripts/ci/test_generated_command_reference.py
 :(exclude)scripts/generate_command_reference.py
+:(exclude)scripts/rollback_readiness_probe.py
 :(exclude)scripts/script_intake.py
 :(exclude)scripts/staging_recovery_inventory.sql
 :(exclude)scripts/test-docker-deps.py

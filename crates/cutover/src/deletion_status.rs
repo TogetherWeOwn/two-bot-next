@@ -17,7 +17,7 @@ use std::sync::{atomic::AtomicUsize, Arc};
 
 /// The choice table's migration, by its ledger description.
 const CHOICES_MIGRATION: &str = "member level role choices";
-const MAX_CLOCK_SKEW_SECS: f64 = 60.0;
+pub(super) const MAX_CLOCK_SKEW_SECS: f64 = 60.0;
 
 /// Both queues and the migration ledger in one statement. It is the first query
 /// of the transaction, so it also fixes the snapshot, and `as_of` is read after

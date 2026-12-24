@@ -131,6 +131,10 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         }
     }
 
+    pub fn ledger(&self) -> &L {
+        &self.ledger
+    }
+
     /// Shared maintenance tick. Expires idle repeat history; no I/O.
     pub fn expire_repeat_history(&self, now_ms: u64) {
         self.runtime().expire_repeat_history(now_ms);
@@ -155,6 +159,16 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
     /// Process one delivery. Callers serialize deliveries in gateway order so
     /// repeat history observes creates in order. `at_iso` stamps the ledger.
     pub async fn process(&self, delivery: MessageDelivery, at_iso: &str) -> Activation {
+        self.process_with(&self.ledger, delivery, at_iso).await
+    }
+
+    /// [`Self::process`] with another ledger, for a delivery that must not be stored.
+    pub async fn process_with<T: AutomodClaimLedger>(
+        &self,
+        ledger: &T,
+        delivery: MessageDelivery,
+        at_iso: &str,
+    ) -> Activation {
         let kind = delivery.kind;
         let (admitted, dry_run) = {
             let runtime = self.runtime();
@@ -176,7 +190,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         let Some(key) = DeliveryKey::from_delivery(&delivery, dry_run) else {
             return unavailable;
         };
-        let claim = match self.ledger.ledger_claim(&key).await {
+        let claim = match ledger.ledger_claim(&key).await {
             Ok(claim) => claim,
             Err(error) => {
                 tracing::warn!(%error, "automod claim unavailable");
@@ -199,13 +213,13 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 match inspection {
                     Inspection::Accepted(funnel) => {
                         let receipt = receipt(false, false, CompletionKind::Accepted);
-                        return self.settle(&claim, funnel, receipt).await;
+                        return self.settle(ledger, &claim, funnel, receipt).await;
                     }
                     Inspection::Matched(matched) if dry_run => {
-                        return self.dry_run(&claim, &matched).await;
+                        return self.dry_run(ledger, &claim, &matched).await;
                     }
                     Inspection::Matched(matched) => {
-                        match self.ledger.ledger_preserve(&claim, &matched).await {
+                        match ledger.ledger_preserve(&claim, &matched).await {
                             Ok(true) => (claim, matched),
                             // Fail closed: never release an undecided match.
                             _ => return retain(&matched, RetainReason::PreserveRefused),
@@ -214,13 +228,13 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                     Inspection::Ignore
                     | Inspection::FetchMessage { .. }
                     | Inspection::Unavailable => {
-                        self.release(&claim).await;
+                        self.release(ledger, &claim).await;
                         return unavailable;
                     }
                 }
             }
         };
-        self.enforce(&claim, &matched, at_iso).await
+        self.enforce(ledger, &claim, &matched, at_iso).await
     }
 
     fn runtime(&self) -> MutexGuard<'_, AutomodRuntime> {
@@ -242,7 +256,12 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
     }
 
     /// Capture only: no preservation, target fetch, count or mutation.
-    async fn dry_run(&self, claim: &L::Claim, matched: &AutomodMatch) -> Activation {
+    async fn dry_run<T: AutomodClaimLedger>(
+        &self,
+        ledger: &T,
+        claim: &T::Claim,
+        matched: &AutomodMatch,
+    ) -> Activation {
         let plan = self.runtime().plan(
             matched,
             ViolationRecord {
@@ -252,23 +271,28 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             None,
         );
         if plan.outcome != PlanOutcome::DryRun || !plan.effects.is_empty() {
-            self.release(claim).await;
+            self.release(ledger, claim).await;
             return activation(matched.funnel, ActivationOutcome::Unavailable);
         }
         let receipt = receipt(true, false, CompletionKind::DryRun);
-        self.settle(claim, plan.funnel, receipt).await
+        self.settle(ledger, claim, plan.funnel, receipt).await
     }
 
     /// Protection before counting; count once; delete first, then the ladder.
-    async fn enforce(&self, claim: &L::Claim, matched: &AutomodMatch, at_iso: &str) -> Activation {
+    async fn enforce<T: AutomodClaimLedger>(
+        &self,
+        ledger: &T,
+        claim: &T::Claim,
+        matched: &AutomodMatch,
+        at_iso: &str,
+    ) -> Activation {
         let facts = self.facts.target_facts(&matched.subject).await;
         let gate = self.runtime().target_gate(matched, facts.as_ref());
         if !matches!(gate, TargetGate::Allowed | TargetGate::Protected(_)) {
-            self.release(claim).await;
+            self.release(ledger, claim).await;
             return activation(matched.funnel, ActivationOutcome::Unavailable);
         }
-        let violation = match self
-            .ledger
+        let violation = match ledger
             .ledger_record(claim, &matched.subject, matched.filter, at_iso)
             .await
         {
@@ -277,7 +301,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 tracing::warn!(%error, "automod violation ledger failed");
                 // Release refuses a counted claim, so an ambiguous commit
                 // stays as reconciliation evidence.
-                if self.release(claim).await {
+                if self.release(ledger, claim).await {
                     return activation(matched.funnel, ActivationOutcome::Unavailable);
                 }
                 return retain(matched, RetainReason::Ledger);
@@ -287,11 +311,11 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         let refused = match plan.outcome {
             PlanOutcome::AlreadyProcessed => {
                 let receipt = receipt(true, false, CompletionKind::AlreadyProcessed);
-                return self.settle(claim, plan.funnel, receipt).await;
+                return self.settle(ledger, claim, plan.funnel, receipt).await;
             }
             PlanOutcome::Protected(_) => {
                 let receipt = receipt(true, false, CompletionKind::Protected);
-                return self.settle(claim, plan.funnel, receipt).await;
+                return self.settle(ledger, claim, plan.funnel, receipt).await;
             }
             PlanOutcome::DryRun | PlanOutcome::Unavailable => {
                 return retain(matched, RetainReason::PlanUnavailable);
@@ -299,7 +323,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             PlanOutcome::Ready => false,
             PlanOutcome::SanctionRefused => true,
         };
-        if !matches!(self.ledger.ledger_mark_started(claim).await, Ok(true)) {
+        if !matches!(ledger.ledger_mark_started(claim).await, Ok(true)) {
             return retain(matched, RetainReason::FenceRefused);
         }
         let subject = &plan.subject;
@@ -312,7 +336,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             Ok(()) => {}
             Err(error) if error.is_safe_pre_mutation() => {
                 let receipt = receipt(true, false, CompletionKind::SanctionRefused);
-                return self.settle(claim, plan.funnel, receipt).await;
+                return self.settle(ledger, claim, plan.funnel, receipt).await;
             }
             Err(_) => return retain(matched, RetainReason::UncertainDelete),
         }
@@ -344,17 +368,18 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 Some(AutomodEffect::DeleteMessage) => CompletionKind::Deleted,
             }
         };
-        self.settle(claim, plan.funnel, receipt(true, true, outcome))
+        self.settle(ledger, claim, plan.funnel, receipt(true, true, outcome))
             .await
     }
 
-    async fn settle(
+    async fn settle<T: AutomodClaimLedger>(
         &self,
-        claim: &L::Claim,
+        ledger: &T,
+        claim: &T::Claim,
         funnel: FunnelDisposition,
         receipt: StoredOutcome,
     ) -> Activation {
-        match self.ledger.ledger_complete(claim, &receipt).await {
+        match ledger.ledger_complete(claim, &receipt).await {
             Ok(true) => {
                 two_bot_core::metrics::global().automod_decision(receipt.outcome.as_str());
                 activation(funnel, ActivationOutcome::Completed(receipt))
@@ -374,8 +399,8 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
     }
 
     /// True only when the store released the unmutated, uncounted claim.
-    async fn release(&self, claim: &L::Claim) -> bool {
-        match self.ledger.ledger_release(claim).await {
+    async fn release<T: AutomodClaimLedger>(&self, ledger: &T, claim: &T::Claim) -> bool {
+        match ledger.ledger_release(claim).await {
             Ok(released) => released,
             Err(error) => {
                 tracing::warn!(%error, "automod claim release failed");

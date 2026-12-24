@@ -466,6 +466,13 @@ test("the v12 publication instant comes only from deployment configuration", () 
   assert.equal(Object.hasOwn(forwardedFlagVars(configured), "V12_EFFECTIVE_AT"), false);
 });
 
+test("the opt-out policy starts only from deployment configuration", () => {
+  const key = "OPT_OUT_POLICY_EFFECTIVE_AT";
+  const instant = "2027-01-11T12:00:00Z";
+  assert.equal(containerEnv({})[key], undefined);
+  assert.equal(containerEnv({ [key]: instant })[key], instant);
+});
+
 test("the music signing key reaches the container only with the flag and the MUSIC_CONTROL binding", () => {
   const key = "ab".repeat(32);
   const binding = { fetch: async () => new Response() } as unknown as Fetcher;

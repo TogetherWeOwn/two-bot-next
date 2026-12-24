@@ -13,9 +13,6 @@ pub const UNKNOWN_COMMAND_REPLY: &str = "I don't recognize that command. It may 
 /// re-running the command for a fresh one is the fix.
 pub const EXPIRED_COMPONENT_REPLY: &str =
     "That button or menu has expired. Run the command again to get a fresh one.";
-/// Back-compat alias for the pre-split uniform text (now the expired-control
-/// wording). Prefer [`UNKNOWN_COMMAND_REPLY`] or [`EXPIRED_COMPONENT_REPLY`].
-pub const UNKNOWN_INTERACTION_REPLY: &str = EXPIRED_COMPONENT_REPLY;
 
 /// A handler's completed text reply. Visibility is fixed by the first ACK.
 #[derive(Debug, Clone, PartialEq, Eq)]

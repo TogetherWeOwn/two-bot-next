@@ -43,6 +43,10 @@ use crate::intake_cap::{read_bytes_capped, IntakeReadError, INTAKE_CAP_LABEL};
 mod absent_servers;
 pub use absent_servers::{layout_changes, run_absent_servers};
 
+#[path = "community_facts_census.rs"]
+mod community_facts_census;
+pub use community_facts_census::{community_facts_census, run_community_facts_census};
+
 #[path = "deletion_status.rs"]
 mod deletion_status;
 pub use deletion_status::run_deletion_status;
@@ -76,7 +80,7 @@ pub const MIGRATOR_ROLE: &str = "two_bot_migrator";
 /// `crates/core/tests/database_roles.rs`).
 pub const READ_ONLY_ROLE: &str = "two_bot_migrator_ro";
 /// SQLx library version this runner is pinned to (asserted against Cargo.lock).
-pub const SQLX_VERSION: &str = "0.9.0";
+pub const SQLX_VERSION: &str = "0.9.1";
 pub const RUNNER_VERSION: u32 = 1;
 /// Target pool shape: max 2 connections with a 10 s acquire timeout, so a dead
 /// host fails the run instead of hanging pool checkout. Unlike application

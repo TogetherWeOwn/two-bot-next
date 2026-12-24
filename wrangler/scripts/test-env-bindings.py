@@ -37,6 +37,8 @@ class ReleaseBindingTests(unittest.TestCase):
         self.assertEqual(production["TWO_RETENTION_MODE"], "execute")
         self.assertEqual(production["V12_EFFECTIVE_AT"], "2026-12-02T10:21:42Z")
         self.assertNotIn("V12_EFFECTIVE_AT", staging)
+        self.assertEqual(production["OPT_OUT_POLICY_EFFECTIVE_AT"], "2026-12-23T23:18:33Z")
+        self.assertNotIn("OPT_OUT_POLICY_EFFECTIVE_AT", staging)
         for flag in (
             "TWO_VOICE_LOBBY_BEACON_P0",
             "TWO_EVENT_STORE_CAPTURE",

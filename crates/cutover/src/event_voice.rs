@@ -273,22 +273,60 @@ pub async fn record_event_voice_join(
     channel_id: &str,
     user_id: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at)
-         SELECT c.event_id, c.instance_starts_at, $2, NOW()
-         FROM event_voice_channels c
-         WHERE c.voice_channel_id = $1
-           AND NOT EXISTS (
-             SELECT 1 FROM event_voice_presence p
-             WHERE p.event_id = c.event_id AND p.instance = c.instance_starts_at
-               AND p.user_id = $2 AND p.left_at IS NULL)
-         ON CONFLICT DO NOTHING",
+    let bound: Vec<(String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT event_id, instance_starts_at FROM event_voice_channels
+         WHERE voice_channel_id = $1",
     )
     .bind(channel_id)
-    .bind(user_id)
-    .execute(pool)
+    .fetch_all(pool)
     .await?;
+    let member = [user_id.to_owned()];
+    for (event_id, instance_starts_at) in bound {
+        open_event_voice_spans(pool, &event_id, instance_starts_at, &member).await?;
+    }
     Ok(())
+}
+
+/// Open one span per member who has none open in the instance, leaving out
+/// members opted out of analytics in the event's guild. An event with no
+/// known guild leaves out members opted out anywhere.
+async fn open_event_voice_spans(
+    pool: &sqlx::PgPool,
+    event_id: &str,
+    instance_starts_at: OffsetDateTime,
+    user_ids: &[String],
+) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // Wait for a running opt-out before the insert reads its suppression row.
+    sqlx::query("LOCK TABLE event_voice_presence IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let inserted = sqlx::query(
+        "WITH event_guilds AS (
+           SELECT guild_id FROM scheduled_events WHERE event_id = $1
+           UNION SELECT guild_id FROM event_instance_windows WHERE event_id = $1)
+         INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at)
+         SELECT $1, $2, occupant, NOW()
+         FROM UNNEST($3::TEXT[]) AS occupant
+         WHERE NOT EXISTS (
+           SELECT 1 FROM event_voice_presence p
+           WHERE p.event_id = $1 AND p.instance = $2
+             AND p.user_id = occupant AND p.left_at IS NULL)
+           AND NOT EXISTS (
+             SELECT 1 FROM privacy_opt_outs o
+             WHERE o.member_id = occupant
+               AND (o.guild_id IN (SELECT guild_id FROM event_guilds)
+                    OR NOT EXISTS (SELECT 1 FROM event_guilds)))
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(event_id)
+    .bind(instance_starts_at)
+    .bind(user_ids)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(inserted)
 }
 
 /// Stamp `left_at` on the member's open span in the channel's event. A
@@ -321,23 +359,7 @@ pub async fn flush_event_voice_presence(
     instance_starts_at: OffsetDateTime,
     occupant_user_ids: &[String],
 ) -> Result<u64, sqlx::Error> {
-    let inserted = sqlx::query(
-        "INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at)
-         SELECT $1, $2, occupant, NOW()
-         FROM UNNEST($3::TEXT[]) AS occupant
-         WHERE NOT EXISTS (
-           SELECT 1 FROM event_voice_presence p
-           WHERE p.event_id = $1 AND p.instance = $2
-             AND p.user_id = occupant AND p.left_at IS NULL)
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(event_id)
-    .bind(instance_starts_at)
-    .bind(occupant_user_ids)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(inserted)
+    open_event_voice_spans(pool, event_id, instance_starts_at, occupant_user_ids).await
 }
 
 /// Bound non-orphaned rows for one guild as `(event_id, instance, channel)`,

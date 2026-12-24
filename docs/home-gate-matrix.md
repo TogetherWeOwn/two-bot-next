@@ -27,7 +27,9 @@ A feature turns on only when every layer agrees. Each layer can only narrow.
    Member moderation has no capability check of its own; only its commands do.
 
 Live-cleared: `self_roles`, `mod_preflight`, `lfg_pilot`.
-Live-refused: `announcements`, `automations`, `automod`, `moderation`, `tickets`, `rank_heal`.
+Live-refused: `announcements`, `automations`, `automod`, `moderation`, `tickets`.
+
+Before `tickets` is cleared, finish [what waited for it](runbook.md#what-may-wait-until-tickets-goes-live).
 
 ## Jobs
 
@@ -37,7 +39,7 @@ two jobs are conditional and absent from `/readyz` until their gate is set.
 | Job | Env gate | Fence | Live state | Member value |
 | --- | --- | --- | --- | --- |
 | `counter` | gateway prerequisites (token, database, guild id) | none | running | Member counts on the website home. |
-| `rank` | gateway prerequisites (token, database, guild id) | none | running | Rank snapshot for the website leaderboard. Role self-heal stays off live (`rank_heal` refused). |
+| `rank` | gateway prerequisites (token, database, guild id) | none | running | Rank snapshot for the website leaderboard. Reads Discord only; it never changes a role. |
 | `scheduled_events` | gateway prerequisites (token, database, guild id) | none | running | Guild events mirrored to the website. |
 | `settings` | database only | none | running | Dashboard setting changes apply within 15 s, no restart. |
 | `presence_probe` | on unless `TWO_PRESENCE_PROBE=0` | none | running | Online-presence series behind community stats. |
@@ -55,6 +57,7 @@ two jobs are conditional and absent from `/readyz` until their gate is set.
 | `voice_heat` | `TWO_RETENTION_MODE` | none | running (needs `execute`) | Voice activity heat for room seeding. |
 | `event_social` | `TWO_EVENT_SOCIAL_WEBHOOK_URL`, `TWO_EVENT_SOCIAL_WEBHOOK_SECRET` | none | running | Event promotion webhook delivery. |
 | `retention_alerts` | `TWO_RETENTION_ALERT_WEBHOOK_URL`, `TWO_RETENTION_ALERT_WEBHOOK_SECRET` | none | not registered (gate unset) | Private delivery of retention alerts. No member-facing effect. |
+| `member_count` | `TWO_MEMBER_COUNT` | none | not registered (gate unset); home guild only | Private count of who would be a Member by shared voice time. Changes no role. |
 | `automod_expiry` | `TWO_AUTOMOD` | automod | not registered (gate unset); idle on live while `automod` is refused | Repeat-offence history expires. |
 | `steam_import` | `TWO_BOT_STEAM_IMPORT_ENABLED` | none | not registered (gate unset) | Steam game snapshot for the website. |
 

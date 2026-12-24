@@ -59,7 +59,6 @@ mod moderation;
 mod windows;
 
 pub use moderation::{sweep as run_moderation_retention, ModerationSweep};
-pub(crate) use windows::pg_cutoff;
 pub use windows::V12Cutover;
 use windows::{AUDIT, DETAIL, RAW};
 

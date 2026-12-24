@@ -108,8 +108,8 @@ export const HANDLER_SATURATED_SHARE = 0.01;
 export const HANDLER_SATURATED_SAMPLES = 3;
 export const VOICE_HEAT_JOB = "voice_heat";
 /** An older container does not report these, so a scrape without them is valid. */
-export const OPTIONAL_JOBS: readonly string[] = [VOICE_HEAT_JOB, "retention_alerts"];
-export const JOB_RUNS_JOBS: readonly string[] = ["invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events", "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages", "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", VOICE_HEAT_JOB, "retention", "event_social", "retention_alerts", "giveaway_countdown", "giveaway_draw", "other"];
+export const OPTIONAL_JOBS: readonly string[] = [VOICE_HEAT_JOB, "retention_alerts", "member_count"];
+export const JOB_RUNS_JOBS: readonly string[] = ["invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events", "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages", "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", VOICE_HEAT_JOB, "retention", "event_social", "retention_alerts", "member_count", "giveaway_countdown", "giveaway_draw", "other"];
 export const JOB_RUNS_OUTCOMES: readonly string[] = ["success", "failure"];
 export const JOB_FAILURE_SHARE_RATIO = 0.1;
 export const JOB_FAILURE_SHARE_MIN_RUNS = 10;

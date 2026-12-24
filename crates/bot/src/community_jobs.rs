@@ -42,7 +42,7 @@ use two_bot_core::inactivity_store::{GuildSweep, SweepBudget};
 use two_bot_core::presence_store::HourlyWrite;
 use two_bot_core::settings::{to_env_string, LiveSettings};
 use two_bot_core::{
-    bot_floor_due, decide_probe_cycle, decide_probe_lease, format_iso_millis, now_iso,
+    bot_floor_due, decide_probe_cycle, decide_probe_lease, format_iso_millis,
     parse_inactivity_days, parse_iso_millis, presence_store, previous_closed_week,
     release_probe_lease, sanitize_presence_count, scorecard_tick, ClassifierConfig, ProbeLease,
     ProbeLeaseDecision, ScorecardGates, BOT_FLOOR_MAX_AGE_MS, CAPTURED_STREAMS,
@@ -61,6 +61,10 @@ pub const NAMES: [&str; 3] = ["presence_probe", "community_scorecard", "inactivi
 const INACTIVITY_PASS_PAGES: usize = 1;
 const INACTIVITY_PASS_BUDGET: Duration = Duration::from_secs(24);
 const INACTIVITY_PASS_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[path = "community_capture_span.rs"]
+mod capture_span;
+pub(crate) use capture_span::CaptureSpan;
 
 #[path = "community_scorecard_retry.rs"]
 mod scorecard_retry;
@@ -93,10 +97,9 @@ fn cadence(kind: Kind) -> Duration {
 /// Process-fixed job state, resolved once at registration so a mid-run env
 /// edit cannot split a week's behavior.
 pub(crate) struct State {
-    /// Fact-capture start, stamped at registration (legacy `captureStartedAt`).
-    /// A process that booted mid-week honestly reports partial coverage, which
-    /// is what makes a mid-week start fail closed with `INGESTION_INCOMPLETE`.
-    capture_started_at: String,
+    /// The unbroken stretch this process has captured. One that starts mid-week
+    /// fails closed with `INGESTION_INCOMPLETE`.
+    capture: Arc<CaptureSpan>,
     classifier_version: String,
     /// Scorecard gates; unreachable when the scorecard job is parked.
     gates: ScorecardGates,
@@ -106,7 +109,8 @@ pub(crate) struct State {
     inactivity_sweep: Mutex<Option<GuildSweep>>,
     /// Held across a scorecard attempt; cancellation drops the guard. Durable
     /// budget/backoff/completion are stored in `community_scorecard_attempts`.
-    scorecard_lane: Mutex<()>,
+    /// Holds the end of the last closed week whose coverage this process saved.
+    scorecard_lane: Mutex<Option<String>>,
     /// Probe overlap lease (TOG-12142): `started_at_ms` of the in-flight
     /// cycle, cleared when the cycle finishes. A restart starts unleased, so a
     /// dead process can never block the next tick past one lease period.
@@ -301,7 +305,7 @@ pub(crate) fn register(context: Arc<Context>) -> Registration {
         parked_names.push(name);
     }
     let state = Arc::new(State {
-        capture_started_at: now_iso(),
+        capture: CaptureSpan::global(),
         classifier_version: ClassifierConfig::from_env().version,
         gates: gates.scorecard.unwrap_or(ScorecardGates {
             enabled: false,
@@ -310,7 +314,7 @@ pub(crate) fn register(context: Arc<Context>) -> Registration {
         }),
         inactivity_days: gates.inactivity_days.unwrap_or(0),
         inactivity_sweep: Mutex::new(None),
-        scorecard_lane: Mutex::new(()),
+        scorecard_lane: Mutex::new(None),
         probe_lease: Mutex::new(None),
     });
     let mut out = Vec::new();
@@ -542,6 +546,33 @@ async fn reserve_attempt(
     Ok(claimed)
 }
 
+/// Save what this process captured of the week that ended at `week_end`.
+/// Returns whether its unbroken stretch reaches past that end; if not, it
+/// proves nothing about the week and writes nothing.
+async fn save_coverage(
+    pool: &PgPool,
+    guild: &str,
+    capture: &CaptureSpan,
+    week_end: &str,
+    now_ms: i64,
+) -> Result<bool, CommunityStoreError> {
+    let Some(since) = parse_iso_millis(week_end).and_then(|end| capture.since_if_past(end)) else {
+        return Ok(false);
+    };
+    for stream in CAPTURED_STREAMS {
+        mark_stream_coverage(
+            pool,
+            guild,
+            stream,
+            &format_iso_millis(since),
+            week_end,
+            &format_iso_millis(now_ms),
+        )
+        .await?;
+    }
+    Ok(true)
+}
+
 /// One eligible tick: up to three attempts per Monday, spaced five minutes
 /// apart. Only successful scoring completes the week; failures keep the
 /// durable reservation for the next eligible tick (including after restart).
@@ -559,31 +590,33 @@ async fn scorecard_once(
         );
         return Ok(());
     }
-    let Ok(_lane) = state.scorecard_lane.try_lock() else {
+    let Ok(mut saved_week) = state.scorecard_lane.try_lock() else {
         return Ok(());
     };
+    let (week_start, week_end) = previous_closed_week(now_ms);
+    // Save coverage once the week closes, not only at the 06:15 attempt: a
+    // restart in between misses nothing of that week. The attempt below saves
+    // it again, so a failure here only loses that head start.
+    if saved_week.as_ref() != Some(&week_end) {
+        match save_coverage(pool, guild, &state.capture, &week_end, now_ms).await {
+            Ok(true) => *saved_week = Some(week_end.clone()),
+            Ok(false) => {}
+            Err(_) => tracing::warn!(
+                job = "community_scorecard",
+                "community_scorecard_coverage_save_failed"
+            ),
+        }
+    }
     let Some(week_key) = reserve_attempt(pool, guild, now_ms)
         .await
         .map_err(|_| ErrorClass::Database)?
     else {
         return Ok(());
     };
-    let (week_start, week_end) = previous_closed_week(now_ms);
     let generated_at = format_iso_millis(now_ms);
-    if state.capture_started_at <= week_end {
-        for stream in CAPTURED_STREAMS {
-            mark_stream_coverage(
-                pool,
-                guild,
-                stream,
-                &state.capture_started_at,
-                &week_end,
-                &generated_at,
-            )
-            .await
-            .map_err(|_| ErrorClass::Database)?;
-        }
-    }
+    save_coverage(pool, guild, &state.capture, &week_end, now_ms)
+        .await
+        .map_err(|_| ErrorClass::Database)?;
     let (_json, reused, alert_emitted) = run_closed_week(
         pool,
         ScorecardLoad {
