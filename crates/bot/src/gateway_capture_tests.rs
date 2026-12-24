@@ -335,9 +335,8 @@ async fn lifecycle_capture_persists_metadata_and_blanks_invites() {
     db.close().await.expect("close fixture");
 }
 
-/// One dispatch can reach the legacy capture, the raw projection and the
-/// lifecycle capture. No Discord dispatch reaches the first two today, so the
-/// overlap here is synthetic: it pins which row wins if one ever does.
+/// No Discord dispatch reaches both the legacy capture and the raw projection
+/// today. This synthetic overlap pins which row wins if one ever does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_capture_replaces_the_raw_projection_but_not_votes_or_lifecycle() {
     use two_bot::channel_activity::Kind;
@@ -455,7 +454,10 @@ async fn legacy_capture_replaces_the_raw_projection_but_not_votes_or_lifecycle()
         .expect("apply opt-out");
     deliver(6, false);
     deliver(8, true);
-    assert!(take().await.is_empty(), "an opt-out covers every capture");
+    assert!(
+        take().await.is_empty(),
+        "no member update, poll, vote or edit after the opt-out"
+    );
     let saved = store.load().await.expect("checkpoint read");
     assert_eq!(saved.expect("checkpoint").sequence, 8);
     fixture.close().await.expect("close fixture");

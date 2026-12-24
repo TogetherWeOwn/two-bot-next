@@ -28,26 +28,29 @@ fn vote(sequence: u64, answer: u64) -> Message {
     frame(sequence, "MESSAGE_POLL_VOTE_ADD", data)
 }
 
-/// The gateway with every collector on, against a peer that plays one script
-/// per connection after its handshake and then stays silent.
+/// The gateway with every collector on. Its peer plays `script` once `deliver`
+/// releases it, then accepts one more handshake and stays silent.
 struct Fixture {
     db: TestDatabase,
     store: GatewaySessionStore,
     auth: mpsc::Receiver<Value>,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
     peer: JoinHandle<()>,
     runner: JoinHandle<Result<(), sqlx::Error>>,
 }
 
 impl Fixture {
-    async fn start(scripts: Vec<Vec<Message>>) -> Self {
+    async fn start(script: Vec<Message>) -> Self {
         ensure_crypto_provider();
         let db = database().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
         let url = format!("ws://{}", listener.local_addr().expect("address"));
         let (sender, auth) = mpsc::channel(4);
+        let (release, released) = tokio::sync::oneshot::channel();
         let ready = Message::text(ready(&url, "sentinel-session").to_string());
         let peer = tokio::spawn(async move {
-            for (connection, script) in scripts.into_iter().enumerate() {
+            let mut script = Some((released, script));
+            for _ in 0..2 {
                 let (stream, _) = listener.accept().await.expect("accept");
                 let (_, mut ws) = ServerBuilder::new()
                     .accept(stream)
@@ -55,7 +58,6 @@ impl Fixture {
                     .expect("websocket");
                 let hello = json!({"op":10,"d":{"heartbeat_interval":45000}}).to_string();
                 ws.send(Message::text(hello)).await.expect("hello");
-                let mut script = Some(script);
                 while let Some(Ok(message)) = ws.next().await {
                     let Some(text) = message.as_text() else {
                         continue;
@@ -65,11 +67,12 @@ impl Fixture {
                         continue;
                     }
                     sender.send(packet).await.expect("auth capture");
-                    if connection == 0 {
+                    if let Some((released, script)) = script.take() {
                         ws.send(ready.clone()).await.expect("ready");
-                    }
-                    for frame in script.take().into_iter().flatten() {
-                        ws.send(frame).await.expect("scripted frame");
+                        released.await.expect("release");
+                        for frame in script {
+                            ws.send(frame).await.expect("scripted frame");
+                        }
                     }
                 }
             }
@@ -103,6 +106,7 @@ impl Fixture {
             db,
             store,
             auth,
+            release: Some(release),
             peer,
             runner,
         }
@@ -111,6 +115,11 @@ impl Fixture {
     async fn identified(&mut self) {
         let packet = tokio::time::timeout(DEADLINE, self.auth.recv()).await;
         assert_eq!(packet.expect("auth deadline").expect("auth")["op"], 2);
+    }
+
+    fn deliver(&mut self) {
+        let release = self.release.take().expect("one delivery");
+        release.send(()).expect("peer waits");
     }
 
     /// Every stored row without its nulls, by event type and then insertion.
@@ -167,14 +176,15 @@ async fn a_poll_message_keeps_one_row_in_each_capture() {
     });
     let create = frame(2, "MESSAGE_CREATE", message.clone());
     message["edited_timestamp"] = json!("2026-11-30T00:01:02+00:00");
-    let mut fixture = Fixture::start(vec![vec![
+    let mut fixture = Fixture::start(vec![
         create,
         vote(3, 2),
         frame(4, "MESSAGE_UPDATE", message),
         frame(5, "MESSAGE_DELETE", json!({"id":"17","channel_id":"4"})),
-    ]])
+    ])
     .await;
     fixture.identified().await;
+    fixture.deliver();
 
     let rows = fixture.rows_at_least(5).await;
     let kinds: Vec<_> = rows.iter().map(|row| row["event_type"].clone()).collect();
@@ -197,8 +207,6 @@ async fn a_poll_message_keeps_one_row_in_each_capture() {
         .iter()
         .map(|row| (row["event_type"].as_str().expect("kind"), row))
         .collect();
-    // Only the raw projection counts answers; only the message captures name
-    // the message in `message_id`.
     let poll = by_kind["MESSAGE_POLL_CREATE"];
     assert_eq!(poll["dispatch_ids"], json!([17]));
     assert_eq!(poll["dispatch_count"], 2);
@@ -213,32 +221,60 @@ async fn a_poll_message_keeps_one_row_in_each_capture() {
     fixture.close().await;
 }
 
-/// Discord ends the session while votes still wait for a checkpoint. They are
-/// stored before the session row goes, whichever way Discord ends it.
-#[tokio::test]
-async fn a_cleared_session_stores_its_pending_votes_first() {
-    let expired = tokio_websockets::CloseCode::try_from(4009).expect("close code");
-    for (label, end) in [
-        ("op 9", Message::text("{\"op\":9,\"d\":false}".to_owned())),
-        ("close 4009", Message::close(Some(expired), "expired")),
-    ] {
-        let mut fixture = Fixture::start(vec![vec![vote(2, 1), vote(3, 2), end], vec![]]).await;
-        fixture.identified().await;
-        // The second connection starts a fresh session and never confirms it,
-        // so nothing but the clear can store the votes or remove the row.
-        fixture.identified().await;
-        let rows = fixture.rows_at_least(2).await;
-        let answers: Vec<_> = rows.iter().map(|row| &row["dispatch_answer_id"]).collect();
-        assert_eq!(answers, [1, 2], "{label}");
-        let deadline = Instant::now() + DEADLINE;
-        while let Some(sequence) = fixture.sequence().await {
-            assert_eq!(sequence, 3, "{label}: the votes carried their cursor");
-            assert!(Instant::now() < deadline, "{label}: the session row stays");
-            tokio::time::sleep(Duration::from_millis(20)).await;
+/// Discord ends the session while votes still wait for a checkpoint. A trigger
+/// records what each deletion of the session row could see, because the
+/// reconnect can delete the row again and hide a wrong first order.
+async fn clear_stores_votes_first(end: Message) {
+    let mut fixture = Fixture::start(vec![vote(2, 1), vote(3, 2), end]).await;
+    sqlx::raw_sql(
+        "CREATE TABLE session_deletions (id bigserial, answers bigint[], seq bigint);
+         CREATE FUNCTION record_session_deletion() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO session_deletions (answers, seq)
+             SELECT coalesce(array_agg(dispatch_answer_id::bigint ORDER BY id), '{}'), OLD.seq
+             FROM event_store WHERE event_type = 'MESSAGE_POLL_VOTE_ADD';
+             RETURN OLD;
+         END $$;
+         CREATE TRIGGER record_session_deletion BEFORE DELETE ON gateway_sessions
+             FOR EACH ROW EXECUTE FUNCTION record_session_deletion();",
+    )
+    .execute(fixture.db.pool())
+    .await
+    .expect("deletion trigger");
+    fixture.identified().await;
+    fixture.deliver();
+    fixture.identified().await;
+
+    let deadline = Instant::now() + DEADLINE;
+    let first: (Vec<i64>, i64) = loop {
+        let seen = sqlx::query_as("SELECT answers, seq FROM session_deletions ORDER BY id LIMIT 1")
+            .fetch_optional(fixture.db.pool())
+            .await
+            .expect("deletions");
+        if let Some(seen) = seen {
+            break seen;
         }
-        assert!(!fixture.runner.is_finished(), "{label}");
-        fixture.close().await;
+        assert!(Instant::now() < deadline, "the session row was not deleted");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(first, (vec![1, 2], 3), "votes and cursor at first deletion");
+    while fixture.sequence().await.is_some() {
+        assert!(Instant::now() < deadline, "the session row stays");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(!fixture.runner.is_finished());
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn op_9_stores_pending_votes_before_it_clears_the_session() {
+    clear_stores_votes_first(Message::text("{\"op\":9,\"d\":false}".to_owned())).await;
+}
+
+#[tokio::test]
+async fn close_4009_stores_pending_votes_before_it_clears_the_session() {
+    let expired = tokio_websockets::CloseCode::try_from(4009).expect("close code");
+    clear_stores_votes_first(Message::close(Some(expired), "expired")).await;
 }
 
 /// A presence update commits nothing, so it neither stores nor drops a vote
@@ -247,17 +283,15 @@ async fn a_cleared_session_stores_its_pending_votes_first() {
 async fn a_vote_before_a_presence_update_waits_for_the_timer() {
     let presence = json!({"user":{"id":"42"},"status":"online","activities":[],
         "client_status":{"desktop":"online"}});
-    let started = Instant::now();
-    let mut fixture = Fixture::start(vec![vec![
-        vote(2, 1),
-        frame(3, "PRESENCE_UPDATE", presence),
-    ]])
-    .await;
+    let script = vec![vote(2, 1), frame(3, "PRESENCE_UPDATE", presence)];
+    let mut fixture = Fixture::start(script).await;
     fixture.identified().await;
+    let delivered = Instant::now();
+    fixture.deliver();
     let rows = fixture.rows_at_least(1).await;
     assert!(
-        started.elapsed() >= Duration::from_secs(5),
-        "the presence update must not flush the vote early"
+        delivered.elapsed() >= Duration::from_secs(5),
+        "the vote was stored before the timer"
     );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["event_type"], "MESSAGE_POLL_VOTE_ADD");
