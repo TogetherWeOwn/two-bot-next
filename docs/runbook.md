@@ -1994,9 +1994,9 @@ Escalate at once if there is no row.
 #### Alert: retention unqueued servers
 
 `two_bot_retention_unqueued_servers` is above 0. At least that many servers have data that
-a purge would delete, no queued purge, and no bot in them. Two checks found each of them,
-and the bot was not back in between. Most likely Discord never delivered the removal, so
-nothing deletes the data.
+a purge would delete, no queued purge, and no bot in them. Two checks found each of them.
+In between, neither the connection nor an answer of Discord's API showed the bot in it. Most
+likely Discord never delivered the removal, so nothing deletes the data.
 
 The Worker logs this as `metrics_alert` and sends it to nobody. Forwarding is off in every
 environment. See [who gets the retention alerts](#who-gets-the-retention-alerts).
@@ -2049,11 +2049,16 @@ number of servers that two checks confirmed, or unknown if there is none:
   someone builds it, an alert that fired stays active after the purge is queued. Read the
   log to see that the `count` is gone.
 - The check found a server for the first time. The removal can still be on its way.
-- Discord's API has not confirmed a removal yet. Discord can deliver a removal again after
-  the bot came back. If the API says that the bot is in the server, the server does not
-  count.
+- A removal that Discord did deliver is in doubt. Discord can deliver one again after the
+  bot came back, so the API has to confirm it. While the API lists the server, the server
+  does not count.
 - A return is not written yet.
 - A stored server ID is not a Discord ID.
+
+For a server without a removal in doubt, the connection decides, as for a purge. If READY
+lacks the server, two checks count it, even if Discord's API would still list it. The check
+never asks the API. When a retention run gets the API's list and the server is on it, the two
+checks start again.
 
 The first check runs about 8 minutes after a start and the next ones every 15 minutes. A
 restart forgets what was found, so a count takes about 23 minutes. No alert fires for a

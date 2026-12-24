@@ -77,7 +77,8 @@ struct Seen {
     /// has the removal that they ended, even if the bot is out again. A return whose
     /// write fails stays here: the process ends then, and Discord sends it again.
     unwritten: HashMap<u64, u32>,
-    /// Out of these on the last valid look of [`Membership::removals_missed`].
+    /// Out of these on the last valid look of [`Membership::removals_missed`], and nothing
+    /// has shown the bot in them since.
     suspected: HashSet<u64>,
 }
 
@@ -233,7 +234,11 @@ impl Membership {
         };
         let began = Instant::now();
         let listed = timeout(ANSWER, api.servers()).await.ok().flatten();
-        self.seen().listed = listed.clone().unwrap_or_default();
+        {
+            let seen = &mut *self.seen();
+            seen.listed = listed.clone().unwrap_or_default();
+            seen.suspected.retain(|guild| !seen.listed.contains(guild));
+        }
         let complete = listed
             .as_ref()
             .is_some_and(|listed| self.may_be_complete(listed, began));
