@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,13 +35,13 @@ class CoveragePartitionTests(unittest.TestCase):
         (cls.folder / "fixture.rs").write_text(SOURCE)
         subprocess.run(["rustc", "--test", "--edition", "2021", "fixture.rs"], cwd=cls.folder, check=True)
 
-    def run_binary(self, partition, *args, inner=""):
+    def run_binary(self, partition, *args, inner="", binary=None, **environment):
         inventory = self.folder / "inventory.tsv"
         inventory.unlink(missing_ok=True)
         # The stable toolchain accepts -Z only with RUSTC_BOOTSTRAP.
         env = os.environ | {"RUSTC_BOOTSTRAP": "1", "TWO_COV_PARTITION": partition,
-                            "TWO_COV_INVENTORY": str(inventory), "TWO_COV_INNER_RUNNER": inner}
-        result = subprocess.run([sys.executable, str(SCRIPT), str(self.folder / "fixture"), *args],
+                            "TWO_COV_INVENTORY": str(inventory), "TWO_COV_INNER_RUNNER": inner} | environment
+        result = subprocess.run([sys.executable, str(SCRIPT), str(binary or self.folder / "fixture"), *args],
                                 env=env, capture_output=True, text=True, timeout=60)
         ran = re.findall(r"^test (\S+) \.\.\. ok$", result.stdout, re.M)
         return result, ran, inventory.read_text() if inventory.exists() else ""
@@ -83,6 +84,34 @@ class CoveragePartitionTests(unittest.TestCase):
 
     def test_filters_after_a_separator(self):
         self.assert_partitions_run(TWOS, "--test-threads=1", "--", "a::two")
+
+    def test_a_filter_after_a_separator_is_never_a_mode(self):
+        self.assert_partitions_run(TWOS, "--", "--exact", "a::two")
+        self.assert_partitions_run(TWOS, "--", "--ignored", "a::two")
+        self.assert_partitions_run([], "--", "--ignored")
+        self.assert_partitions_run(["db::slow_not_ignored"], "--", "--ignored", "db::slow")
+        self.assert_partitions_run(["db::slow_not_ignored"], "--", "--include-ignored", "db::slow")
+        self.assert_partitions_run(TWOS, "--", "--skip", "a::two")
+        self.assert_partitions_run(["db::slow", "db::slower"], "--ignored", "--", "db::slow", "--exact")
+
+    def test_an_option_value_is_never_a_mode(self):
+        self.assert_partitions_run(TWOS, "--skip", "--exact", "a::two")
+        self.assert_partitions_run(["a::two"], "--exact", "--skip", "--exact", "a::two")
+        self.assert_partitions_run(["db::slow_not_ignored"], "--skip", "--ignored", "db::slow")
+        self.assert_partitions_run(["db::slow_not_ignored"], "--skip", "--include-ignored", "db::slow")
+        self.assert_partitions_run(TWOS, "--skip", "--", "a::two")
+
+    def test_only_a_real_ignored_flag_reserves_the_moderation_binary(self):
+        reserved = self.folder / "build/two-bot-core/0123456789abcdef/out/member_moderation_db-0123456789abcdef"
+        reserved.parent.mkdir(parents=True)
+        shutil.copy(self.folder / "fixture", reserved)
+        for partition in ("", "0/1"):
+            for args, expected in ((["--ignored"], []), (["--skip", "--ignored", "db::slow"], ["db::slow_not_ignored"]),
+                                   (["--", "--ignored", "db::slow"], ["db::slow_not_ignored"])):
+                with self.subTest(partition=partition, args=args):
+                    result, ran, _ = self.run_binary(partition, *args, binary=reserved,
+                                                     TWO_COV_SKIP_MEMBER_MODERATION_DB="1")
+                    self.assertEqual((result.returncode, ran), (0, expected), result.stderr)
 
     def test_ignored_tests(self):
         self.assert_partitions_run(["db::slow_not_ignored"], "db::slow")
