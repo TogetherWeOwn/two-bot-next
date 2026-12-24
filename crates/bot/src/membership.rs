@@ -799,6 +799,7 @@ mod tests {
         membership.disconnected();
         assert_eq!(missed(&membership, &[OTHER]), None, "disconnected");
         membership.observe(&Event::Resumed);
+        assert!(!membership.can_tell_now(), "a look asks for no purge run");
         assert_eq!(missed(&membership, &[OTHER]), Some(1), "seen before that");
         membership.lost_dispatches();
         assert_eq!(missed(&membership, &[OTHER]), None, "lost a dispatch");
@@ -814,13 +815,73 @@ mod tests {
         assert_eq!(missed(&membership, &[]), Some(0));
     }
 
-    #[test]
-    fn a_return_that_is_not_written_yet_is_no_missed_removal() {
-        let membership = Membership::default();
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_without_an_answer_is_no_look() {
+        let (membership, api) = asking();
+        membership.observe(&ready(&[HERE]));
+        membership.observe(&left(HERE, None));
+        for listed in [None, None, Some(HashSet::new())] {
+            for _ in 0..3 {
+                assert_eq!(missed(&membership, &[HERE]), None);
+            }
+            tokio::time::advance(SETTLED).await;
+            *api.0.servers.lock().unwrap() = listed;
+            membership.confirm_removals(false).await;
+        }
+        assert_eq!(missed(&membership, &[HERE]), None, "out on one look");
+        assert_eq!(missed(&membership, &[HERE]), Some(1));
+
+        membership.observe(&dispatch(
+            "GUILD_CREATE",
+            json!({"id":HERE,"unavailable":true}),
+        ));
+        membership.observe(&left(HERE, None));
+        assert_eq!(missed(&membership, &[HERE]), None, "in doubt again");
+        tokio::time::advance(SETTLED).await;
+        membership.confirm_removals(false).await;
+        assert_eq!(missed(&membership, &[HERE]), None, "it starts again");
+        assert_eq!(missed(&membership, &[HERE]), Some(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_that_discord_denies_is_not_missed() {
+        let (membership, api) = asking();
+        api.lists(&[HERE]);
+        membership.observe(&ready(&[HERE]));
+        membership.observe(&left(HERE, None));
+        membership.confirm_removals(false).await;
+        for _ in 0..3 {
+            assert_eq!(missed(&membership, &[HERE]), Some(0));
+        }
+        *api.0.servers.lock().unwrap() = None;
+        membership.confirm_removals(false).await;
+        for _ in 0..3 {
+            assert_eq!(missed(&membership, &[HERE]), None, "an old answer");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_in_doubt_hides_no_other_one() {
+        let (membership, api) = asking();
+        membership.observe(&ready(&[HERE]));
+        membership.observe(&left(HERE, None));
+        assert_eq!(missed(&membership, &[HERE, OTHER]), None);
+        assert_eq!(missed(&membership, &[HERE, OTHER]), Some(1), "at least");
+        api.lists(&[HERE]);
+        membership.confirm_removals(false).await;
+        assert_eq!(missed(&membership, &[HERE, OTHER]), Some(1));
+        assert_eq!(missed(&membership, &[HERE]), Some(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_return_that_is_not_written_yet_is_no_missed_removal() {
+        let (membership, _) = asking();
         let back = available(HERE);
         membership.observe(&ready(&[]));
         membership.observe(&back);
         membership.observe(&left(HERE, None));
+        tokio::time::advance(SETTLED).await;
+        membership.confirm_removals(false).await;
         for _ in 0..2 {
             assert_eq!(missed(&membership, &[HERE]), None);
         }

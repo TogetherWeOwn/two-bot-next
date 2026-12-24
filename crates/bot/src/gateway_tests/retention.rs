@@ -805,6 +805,8 @@ mod returns {
         a_replayed_removal_is_queued_and_not_counted
         a_missed_removal_that_only_raw_captures_show_is_counted_until_it_is_queued
         raw_captures_that_are_not_read_make_the_count_a_lower_bound
+        an_unqueued_removal_that_discord_denies_is_not_counted
+        an_unqueued_removal_is_not_counted_until_discord_confirms_it
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
@@ -2169,17 +2171,27 @@ mod returns {
     }
 
     async fn in_two_servers(pool: &PgPool, guild: &str) -> (Process, RunningGateway, Peer) {
+        let process = Process::new();
+        let (gateway, peer) = join_two_servers(&process, pool, guild).await;
+        (process, gateway, peer)
+    }
+
+    async fn join_two_servers(
+        process: &Process,
+        pool: &PgPool,
+        guild: &str,
+    ) -> (RunningGateway, Peer) {
         for joined in [guild, BYSTANDER] {
             seed(pool, joined).await;
         }
-        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let mut peer = Peer::new().await;
         let gateway = process.connect(pool, &peer).await;
         peer.authentication().await;
         peer.send(ready_in(&peer, "session", &[guild, BYSTANDER]))
             .await;
         peer.send(at(create(2, false), guild)).await;
         wait_sequence(&gateway.store, 2).await;
-        (process, gateway, peer)
+        (gateway, peer)
     }
 
     async fn stop_bot(gateway: RunningGateway, peer: Peer) {
@@ -2366,5 +2378,89 @@ mod returns {
             assert_eq!(process.count_missed(pool).await, Some(0));
         }
         stop(gateway, peer, db).await;
+    }
+
+    /// The bot is removed and comes back, and then gets one more removal while the queue
+    /// takes no row. So the data has no purge, and the removal can be the first one again.
+    async fn unqueued_removal(
+        guild: &str,
+        rest: &MockRest,
+    ) -> Option<(TestDatabase, Process, RunningGateway, Peer)> {
+        let db = database().await?;
+        let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
+        let process = Process::asking(rest);
+        let (gateway, peer) = join_two_servers(&process, pool, guild).await;
+        peer.send(at(delete(3, None), guild)).await;
+        peer.send(at(create(4, false), guild)).await;
+        wait_sequence(&gateway.store, 4).await;
+
+        let _skips = replay_needed_serial().lock().await;
+        let rename = async |sql| sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        rename("ALTER TABLE retention_guild_purge_queue RENAME TO missing").await;
+        peer.send(at(delete(5, None), guild)).await;
+        wait_sequence(&gateway.store, 5).await;
+        rename("ALTER TABLE missing RENAME TO retention_guild_purge_queue").await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        Some((db, process, gateway, peer))
+    }
+
+    async fn an_unqueued_removal_that_discord_denies_is_not_counted(guild: &str) {
+        let list = json!([{"id": guild}, {"id": BYSTANDER}]);
+        let rest = discord(move |_| (200, list.clone())).await;
+        let Some((db, process, gateway, peer)) = unqueued_removal(guild, &rest).await else {
+            return;
+        };
+        let pool = db.pool();
+        process.settle();
+        process.retention(pool).await;
+        for _ in 0..3 {
+            assert_eq!(process.count_missed(pool).await, Some(0));
+        }
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        stop(gateway, peer, db).await;
+        rest.shutdown().await;
+    }
+
+    async fn an_unqueued_removal_is_not_counted_until_discord_confirms_it(guild: &str) {
+        let up = Arc::new(AtomicBool::new(false));
+        let answers = Arc::clone(&up);
+        let rest = discord(
+            move |full_list| match (answers.load(Ordering::SeqCst), full_list) {
+                (false, _) => (503, json!({})),
+                (true, true) => (200, json!([{"id": BYSTANDER}])),
+                (true, false) => out(false),
+            },
+        )
+        .await;
+        let Some((db, process, gateway, peer)) = unqueued_removal(guild, &rest).await else {
+            return;
+        };
+        let pool = db.pool();
+        process.settle();
+        for _ in 0..2 {
+            for _ in 0..2 {
+                assert_eq!(process.count_missed(pool).await, None, "nobody can tell");
+            }
+            process.retention(pool).await;
+        }
+        seed(pool, FORMER).await;
+        assert_eq!(process.count_missed(pool).await, None);
+        assert_eq!(process.count_missed(pool).await, Some(1), "the other one");
+
+        up.store(true, Ordering::SeqCst);
+        process.retention(pool).await;
+        assert_eq!(process.count_missed(pool).await, Some(1), "one look");
+        assert_eq!(process.count_missed(pool).await, Some(2));
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+
+        peer.send(at(create(6, false), guild)).await;
+        wait_sequence(&gateway.store, 6).await;
+        assert_eq!(process.count_missed(pool).await, Some(1), "it is back");
+        handle_guild_delete(pool, FORMER, None).await.unwrap();
+        assert_eq!(process.count_missed(pool).await, Some(0), "it is queued");
+        assert_eq!((rows(pool, guild).await, rows(pool, FORMER).await), (3, 3));
+        stop(gateway, peer, db).await;
+        rest.shutdown().await;
     }
 }
