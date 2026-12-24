@@ -476,6 +476,10 @@ publishers refresh the card look when a setting changes and on each heartbeat.
   the current process. Without beats the 5 min
   inactivity timeout stops the container, and only the running process's exit
   ends its lease.
+- A slot needs its Discord application ID in `MUSIC_BOT_APP_<slot>` when the
+  NNTune account gets fixed grants. If the ID is missing or malformed, the first
+  song ends the session and the container logs `music_app_id_unusable` with the
+  slot. Accounts with renewable grants, and qualification runs, play without it.
 - Remaining staging proof: a long session, missed heartbeats, cooldown and
   verified exit, plus the DO billable-duration measurement, once the staging
   worker image and Container config land.
