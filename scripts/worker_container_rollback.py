@@ -72,7 +72,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import staging_rollout as base
 
 from script_intake import (
-    decode_legacy_json,
     read_with_overflow,
     unique_object as _unique_json_object,
 )
@@ -426,7 +425,7 @@ def control_client(variant, token, worker_url, staging_url, actor, root=None):
             env["OWNERSHIP_EXPECTED_DEPLOYMENT"] = expected_deployment
         try:
             result = subprocess.run(
-                command, env=env, capture_output=True, timeout=CONTROL_TIMEOUT_SECONDS, text=True
+                command, env=env, capture_output=True, timeout=CONTROL_TIMEOUT_SECONDS, text=True, check=False
             )
         except (OSError, subprocess.SubprocessError):
             raise GateError("ownership_control_unavailable") from None

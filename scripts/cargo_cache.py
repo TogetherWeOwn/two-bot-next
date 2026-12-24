@@ -1243,7 +1243,7 @@ def retention_audit(worktrees, inventory, proc_root='/proc', now=None, max_age=6
         try:
             ignored = subprocess.run(['git', '-C', str(workspace), 'check-ignore', '-q', 'target'],
                                      capture_output=True, env=git_env,
-                                     timeout=live_git_timeout())
+                                     timeout=live_git_timeout(), check=False)
         except subprocess.TimeoutExpired:
             result['reason'] = ('cannot verify ignore status (git-timeout); '
                                 'next: capture a new inventory and re-run '

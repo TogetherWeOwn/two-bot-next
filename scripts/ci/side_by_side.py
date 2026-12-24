@@ -35,7 +35,8 @@ def state_folder():
 
 
 def lock(path, mode=fcntl.LOCK_EX):
-    handle = open(path, "a")
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o666)
+    handle = os.fdopen(fd, "a")
     try:
         fcntl.flock(handle, mode)
     except BlockingIOError:
@@ -60,7 +61,7 @@ def run(command, log):
         try:
             code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output,
                                   stderr=subprocess.STDOUT, env=environment,
-                                  timeout=TIMEOUT_SECONDS).returncode
+                                  timeout=TIMEOUT_SECONDS, check=False).returncode
         except subprocess.TimeoutExpired:
             code = f"timed out after {TIMEOUT_SECONDS}s"
         except OSError as error:

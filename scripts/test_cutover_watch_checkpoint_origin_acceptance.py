@@ -1,15 +1,12 @@
 import contextlib
 import io
 import json
-import re
 import sys
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cutover_watch_checkpoint as checkpoint
-import prod_passive_probe as prod_probe
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 BUILD_ID = "700-1"

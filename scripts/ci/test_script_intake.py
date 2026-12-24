@@ -6,13 +6,13 @@ import sys
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import HTTPHandler, HTTPSHandler, Request
+from urllib.request import HTTPHandler, Request
 from urllib.response import addinfourl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import slow_burn_tracker as tracker
 import staging_voice_synthetic as voice
-from script_intake import decode_json, decode_legacy_json, no_redirect_opener, read_with_overflow
+from script_intake import decode_json, decode_legacy_json, no_redirect_opener
 sys.path.pop(0)
 
 class ScriptIntakeTests(unittest.TestCase):

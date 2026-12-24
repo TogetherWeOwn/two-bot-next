@@ -1,11 +1,7 @@
 import importlib.util
-import os
 from pathlib import Path
-import subprocess
 import tempfile
-import tomllib
 import unittest
-from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
     "check_docker_manifests",
@@ -89,6 +85,8 @@ class ReplayTests(unittest.TestCase):
 
 
 from test_docker_replay_intake_acceptance import DockerReplayConfinementAcceptanceTests
+
+__all__ = ["DockerReplayConfinementAcceptanceTests"]
 
 if __name__ == "__main__":
     unittest.main()

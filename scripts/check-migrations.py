@@ -81,7 +81,7 @@ def git(root, *args):
     try:
         result = subprocess.run(
             ["git", "-C", str(root), *args],
-            capture_output=True, timeout=GIT_TIMEOUT_SECONDS)
+            capture_output=True, timeout=GIT_TIMEOUT_SECONDS, check=False)
     except subprocess.TimeoutExpired as error:
         raise MigrationError(
             f"cannot read Git baseline: git {' '.join(args)} timeout after "

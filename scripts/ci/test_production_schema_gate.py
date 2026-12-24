@@ -1,5 +1,4 @@
 import json
-import os
 import tempfile
 import types
 import unittest

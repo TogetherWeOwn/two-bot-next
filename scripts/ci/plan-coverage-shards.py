@@ -528,6 +528,7 @@ def _changed_from_diff(base_ref, head_ref):
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git diff exited {proc.returncode}")
@@ -542,6 +543,7 @@ def _metadata_from_cargo():
             capture_output=True,
             text=True,
             timeout=180,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

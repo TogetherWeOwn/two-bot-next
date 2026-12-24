@@ -3,16 +3,11 @@ from datetime import datetime, timezone
 import http.server
 import io
 import json
-import os
 from pathlib import Path
 import re
-import subprocess
 import sys
-import socket
 import threading
-import time
 import unittest
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import container_stdout_read as reader  # noqa: E402

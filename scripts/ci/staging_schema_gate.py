@@ -5,7 +5,7 @@ import sys
 from urllib.parse import urlparse
 
 from schema_gate_common import (
-    GateArgumentParser, I64_MAX, Refused, cli, pending_versions, require,
+    GateArgumentParser, I64_MAX, Refused, cli, require,
     result, run_plan, validate_manifest, validate_source_sha, verified_pins,
     write_manifest,
 )

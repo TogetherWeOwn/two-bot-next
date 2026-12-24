@@ -8,7 +8,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tarfile
-import tempfile
 import threading
 import unittest
 from unittest.mock import patch

@@ -23,7 +23,6 @@ fail this lane. Malformed arguments exit non-zero.
 import argparse
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -164,6 +163,7 @@ def added_lines(base_ref, head_ref):
             capture_output=True,
             text=True,
             timeout=120,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"git diff did not run: {exc}"

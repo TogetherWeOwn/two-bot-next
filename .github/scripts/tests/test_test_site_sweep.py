@@ -1,4 +1,4 @@
-import datetime as dt, io, contextlib, json, unittest
+import datetime as dt, io, contextlib, unittest
 from unittest.mock import patch
 import staging_row_db as DB
 import test_site_sweep as S
@@ -33,16 +33,18 @@ class T(unittest.TestCase):
         cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr42-api", "created_on": iso(1), "modified_on": iso(1)}],
                     d1=[{"name": "ts-two-bot-next-pr42-db", "uuid": "u1", "created_at": iso(1)}],
                     r2=[{"name": "ts-two-bot-next-pr42-files", "creation_date": iso(1)}])
-        rc, out = run(cf, "--apply", prs={42: "merged"})
+        rc, _out = run(cf, "--apply", prs={42: "merged"})
         self.assertEqual(rc, 0)
         self.assertEqual(cf.deleted, ["workers/scripts/ts-two-bot-next-pr42-api?force=true", "d1/database/u1", "r2/buckets/ts-two-bot-next-pr42-files"])
     def test_open_recent_pr_kept(self):
         cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr7-api", "created_on": iso(2), "modified_on": iso(1)}])
         rc, out = run(cf, "--apply")
+        self.assertEqual(rc, 0)
         self.assertEqual(cf.deleted, []); self.assertIn("keep", out)
     def test_dry_run_deletes_nothing(self):
         cf = FakeCF(scripts=[{"id": "ts-two-bot-next-pr1-api", "created_on": iso(1), "modified_on": iso(1)}])
         rc, out = run(cf, prs={1: "closed"})
+        self.assertEqual(rc, 0)
         self.assertEqual(cf.deleted, []); self.assertIn("would delete worker ts-two-bot-next-pr1-api", out)
     def test_other_projects_and_real_staging_untouched(self):
         cf = FakeCF(scripts=[{"id": "two-bot-next-staging", "created_on": iso(500), "modified_on": iso(500)},
@@ -62,7 +64,8 @@ class T(unittest.TestCase):
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
         cf = FakeCF(kv=[{"title": "ts-two-bot-next-cache-kv", "id": "k1"}])
-        rc, out = run(cf, "--apply")  # first sight: marker written, kept
+        rc, _out = run(cf, "--apply")  # first sight: marker written, kept
+        self.assertEqual(rc, 0)
         self.assertEqual(cf.deleted, []); self.assertIn("k1", cf.kv_marks)
         cf.kv_marks["k1"] = NOW - dt.timedelta(hours=73)
         run(cf, "--apply")

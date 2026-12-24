@@ -8,7 +8,6 @@ from pathlib import Path
 
 from build_identity import (
     DIGITS,
-    SHA,
     UNSTAMPED,
     is_build_id_shape,
     is_build_revision_shape,

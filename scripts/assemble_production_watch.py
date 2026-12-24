@@ -20,7 +20,7 @@ HEADER = "utc\tsignal\tobservation\tdisposition"
 
 
 class WatchParser(argparse.ArgumentParser):
-    def error(self, _message):
+    def error(self, message):
         self.exit(2, "production watch refused: invalid command arguments (see --help)\n")
 
 

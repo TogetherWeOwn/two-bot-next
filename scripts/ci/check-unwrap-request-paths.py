@@ -27,7 +27,6 @@ import argparse
 import json
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,6 +65,7 @@ def run_scan(ast_grep, all_rules=False):
             capture_output=True,
             text=True,
             timeout=300,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"ast-grep scan did not run: {exc}"
@@ -129,6 +129,7 @@ def added_lines(base_ref, head_ref):
             capture_output=True,
             text=True,
             timeout=120,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"git diff did not run: {exc}"

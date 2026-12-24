@@ -97,9 +97,11 @@ def used_in_base(base, name):
     out = subprocess.run(
         ["git", "grep", "-l", "-i", "-w", "-F", "-e", name, base, "--", *SOURCE_PATHS,
          *(f":(exclude){d}" for d in MIGRATION_DIRS)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, check=False,
     )
-    return bool(out.stdout.strip())
+    if out.returncode not in (0, 1):
+        raise RuntimeError(f"git grep failed ({out.returncode}): {out.stderr.strip()}")
+    return out.returncode == 0
 
 
 def added_migrations(base):
