@@ -58,6 +58,7 @@ def get(path, headers=None):
     try:
         with no_redirect_opener(use_proxy=False).open(request, timeout=TIMEOUT_SECONDS) as response:
             status, body = response.status, read_with_overflow(response, METRICS_BODY_BYTES)
+            missing = response.length  # None without a declared length. A bounded read does not raise on an early close.
     except urllib.error.HTTPError as error:
         error.close()
         raise Refused("redirect_refused" if 300 <= error.code < 400 else f"http_{error.code}") from None
@@ -65,6 +66,7 @@ def get(path, headers=None):
         raise Refused("read_failed") from None
     require(status == 200, f"http_{status}")
     require(len(body) <= METRICS_BODY_BYTES, "body_over_cap")
+    require(not missing, "incomplete_body")
     return body
 
 

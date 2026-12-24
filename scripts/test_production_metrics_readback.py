@@ -47,11 +47,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.received.append((self.path, self.headers.get("Authorization")))
         answers = self.server.routes.get(self.path, [(404, b"not found")])
-        status, body = answers.pop(0) if len(answers) > 1 else answers[0]
+        status, body, *declared = answers.pop(0) if len(answers) > 1 else answers[0]
+        length = declared[0] if declared else len(body)
         self.send_response(status)
         if status == 302:
             self.send_header("Location", "/elsewhere")
-        self.send_header("Content-Length", str(len(body)))
+        if length is not None:
+            self.send_header("Content-Length", str(length))
         self.end_headers()
         self.wfile.write(body)
 
@@ -105,6 +107,16 @@ class ReadbackTests(unittest.TestCase):
             with self.subTest(word, page=page[:40]):
                 self.assertEqual(self.verdicts({EVENT_STORE_PATH: [(200, page)]}),
                                  (1, ["default PASS", f"event-store FAIL ({word})"]))
+
+    def test_a_page_cut_after_the_required_samples_fails_when_its_length_was_declared(self):
+        for path, page, expected in (
+                (DEFAULT_PATH, DEFAULT, ["default FAIL (incomplete_body)", "event-store PASS"]),
+                (EVENT_STORE_PATH, EVENT_STORE, ["default PASS", "event-store FAIL (incomplete_body)"])):
+            whole = page + b"two_bot_event_store_index_bytes 4096\n"
+            with self.subTest(path):
+                self.assertEqual(self.verdicts({path: [(200, page, len(whole))]}), (1, expected))
+                self.assertEqual(self.verdicts({path: [(200, whole)]}), (0, ["default PASS", "event-store PASS"]))
+                self.assertEqual(self.verdicts({path: [(200, page, None)]}), (0, ["default PASS", "event-store PASS"]))
 
     def test_a_view_that_serves_the_other_page_fails(self):
         self.assertEqual(self.verdicts({EVENT_STORE_PATH: [(200, DEFAULT)]}),
