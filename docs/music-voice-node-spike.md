@@ -518,7 +518,10 @@ where no last word is sent. A lease reaped without an exit is not restored.
   passes begun an hour after its latest `cardBegin`), or when Discord answers
   Unknown Channel (10003). Records of one identity and channel that are due in
   the same alarm share a history page and its permission checks when the page
-  covers each record's own position. Each record still counts its own passes.
+  covers each record's own position. A last page is shared only after its
+  closing permission check passes, and an empty last page is never shared:
+  Discord also answers with one when history is unreadable. Each record still
+  counts its own passes.
   Any other 404, and any page entry that is not a
   whole message in the channel, is retried.
 - Caller contract: report a create's message ID with `cardSettled` only once

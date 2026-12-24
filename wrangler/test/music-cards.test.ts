@@ -862,15 +862,10 @@ test("a shared last page retires no record when history is unreadable after it",
   assert.deepEqual(run.cards().map((row) => row.failures), [3, 3, 3, 3, 3]);
 });
 
-test("a record starting its pass never rests on a page read before its own permission check", async (t) => {
-  const messages: { id: string }[] = chatter(100, 1);
-  let hidden = false;
-  const run = setup(t, discord((call) => {
-    if (!history(call)) return undefined;
-    // One unreadable moment: Discord answers an empty page, and access is back by the next request.
-    if (hidden) return hidden = false, Response.json([]);
-    return paged(messages)(call);
-  }));
+test("a record starting its pass makes its own permission check before it counts a page another record read", async (t) => {
+  const messages = chatter(100, 1);
+  const overwrites: unknown[] = [];
+  const run = setup(t, discord((call) => (history(call) ? paged(messages)(call) : undefined), overwrites));
   const { music, time, fire, calls, cards, ended } = run;
   await ended(null);
   time.now += 10 * MINUTE;
@@ -880,11 +875,13 @@ test("a record starting its pass never rests on a page read before its own permi
   await music.cardBegin(1, 2, NEWER);
   await music.cardSettled(1, 2, NEWER, null);
   await music.release(1, 2);
-  const copy = String(((BigInt(time.now) - 1_420_070_400_000n) << 22n) + 1n);
-  messages.push(card(copy, BOT, NEWER));
-  hidden = true;
+  // The first record's next page is full and also covers the newcomer's start, but access is denied by then.
+  const recent = Number((BigInt(time.now - MINUTE / 2) - 1_800_000_000_000n) << 22n);
+  messages.push(...chatter(150, recent));
+  overwrites.push({ id: GUILD, type: 0, allow: "0", deny: READABLE });
   await fire();
-  assert.deepEqual(deletes(calls), [copy]);
+  assert.equal(calls.filter(history).length, 2);
+  assert.deepEqual(cards().map((row) => [row.marker, row.failures]), [[MARKER, 0], [NEWER, 1]]);
 });
 
 test("an ambiguous create sharing pages with settled records still waits out its settle window", async (t) => {
@@ -1025,3 +1022,20 @@ for (const count of [0, 230]) {
     assert.deepEqual(run.cards(), []);
   });
 }
+
+test("an empty last page is read by each record, never more often than without sharing", async (t) => {
+  for (const [count, reads] of [
+    [0, [10, 60]], // quiet: five records, two passes, one page each
+    [200, [14, 36]], // two shared full pages, then an empty one each
+    [201, [6, 12]], // one message more, and the last page is shared too
+  ] as const) {
+    const messages = chatter(count);
+    const run = setup(t, discord((call) => (history(call) ? paged(messages)(call) : undefined)));
+    await endFive(run);
+    await run.drain(40);
+    const actual = [run.calls.filter(history).length, permissionReads(run.calls).length];
+    t.diagnostic(`${count} messages: history and permission reads ${actual}`);
+    assert.deepEqual(actual, reads);
+    assert.deepEqual(run.cards(), []);
+  }
+});

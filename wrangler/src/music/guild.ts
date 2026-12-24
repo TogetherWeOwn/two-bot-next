@@ -1087,7 +1087,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         shared.page = undefined;
         if (!await proven()) return this.#retire(card.marker);
         page.closed = true;
-        shared.page = page;
+        // An empty page is also Discord's answer when history was unreadable for just that read, so it serves one record only.
+        if (page.messages.length) shared.page = page;
       }
       const begun = card.begun ?? card.started;
       const settled = card.state !== "unresolved" || scan >= begun + SETTLED_MS;
