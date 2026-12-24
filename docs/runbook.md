@@ -2049,6 +2049,9 @@ number of servers that two checks confirmed, or unknown if there is none:
   someone builds it, an alert that fired stays active after the purge is queued. Read the
   log to see that the `count` is gone.
 - The check found a server for the first time. The removal can still be on its way.
+- Discord's API has not confirmed a removal yet. Discord can deliver a removal again after
+  the bot came back. If the API says that the bot is in the server, the server does not
+  count.
 - A return is not written yet.
 - A stored server ID is not a Discord ID.
 

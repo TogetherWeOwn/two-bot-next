@@ -99,6 +99,17 @@ impl Seen {
     fn told(&self) -> Option<&HashMap<u64, Instant>> {
         self.servers.as_ref().filter(|_| self.current)
     }
+
+    /// Whether the bot is in this server. `None` is unknown: the connection cannot tell now,
+    /// the removal is in doubt, or a return is not written yet.
+    fn bot_is_in(&self, guild: u64) -> Option<bool> {
+        let servers = self.told()?;
+        let doubt = self.doubts.get(&guild);
+        if servers.contains_key(&guild) || doubt.is_some_and(|doubt| doubt.inside) {
+            return Some(true);
+        }
+        (doubt.is_none() && !self.unwritten.contains_key(&guild)).then_some(false)
+    }
 }
 
 impl Membership {
@@ -294,20 +305,18 @@ impl Membership {
     pub(crate) fn whereabouts(&self, guild_ids: &[String]) -> Whereabouts {
         let mut seen = self.seen();
         let mut bot = Whereabouts::default();
-        let Some(servers) = seen.told() else {
+        if seen.told().is_none() {
             seen.unanswered |= !guild_ids.is_empty();
             let listed = |id: &&String| id.parse().is_ok_and(|id| seen.listed.contains(&id));
             bot.inside = guild_ids.iter().filter(listed).cloned().collect();
             return bot;
-        };
+        }
         for id in guild_ids {
-            let Ok(guild) = id.parse() else { continue };
-            let doubt = seen.doubts.get(&guild);
-            if servers.contains_key(&guild) || doubt.is_some_and(|doubt| doubt.inside) {
-                bot.inside.insert(id.clone());
-            } else if doubt.is_none() && !seen.unwritten.contains_key(&guild) {
-                bot.out.insert(id.clone());
-            }
+            match id.parse().ok().and_then(|guild| seen.bot_is_in(guild)) {
+                Some(true) => bot.inside.insert(id.clone()),
+                Some(false) => bot.out.insert(id.clone()),
+                None => false,
+            };
         }
         bot
     }
@@ -337,18 +346,20 @@ impl Membership {
     /// `None` is unknown.
     pub(crate) fn removals_missed(&self, unqueued: &Unqueued) -> Option<u64> {
         let mut seen = self.seen();
-        let (true, Some(servers)) = (seen.current, &seen.servers) else {
-            return None;
-        };
+        seen.told()?;
         let mut absent = HashSet::new();
         let mut unclear = !unqueued.complete;
-        for guild in &unqueued.servers {
-            match guild.parse() {
-                Ok(guild) if servers.contains_key(&guild) => {}
-                Ok(guild) if !seen.unwritten.contains_key(&guild) => {
+        for id in &unqueued.servers {
+            let Ok(guild) = id.parse() else {
+                unclear = true;
+                continue;
+            };
+            match seen.bot_is_in(guild) {
+                Some(true) => {}
+                Some(false) => {
                     absent.insert(guild);
                 }
-                _ => unclear = true,
+                None => unclear = true,
             }
         }
         let missed = absent.intersection(&seen.suspected).count();
