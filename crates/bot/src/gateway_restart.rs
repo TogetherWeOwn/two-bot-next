@@ -18,6 +18,8 @@ pub(crate) struct RestartObserver {
     replay: Option<RestartReplay>,
     active_cursor: Option<(String, u64)>,
     membership: Option<Arc<Membership>>,
+    /// When the bot left a resumed session for a new one.
+    refresh_began: Option<std::time::Instant>,
 }
 
 pub(crate) struct RestartReplay {
@@ -78,6 +80,7 @@ impl RestartObserver {
             replay,
             active_cursor: None,
             membership,
+            refresh_began: None,
         }
     }
 
@@ -86,6 +89,25 @@ impl RestartObserver {
         if let Some(membership) = &self.membership {
             membership.disconnected();
         }
+    }
+
+    /// The bot leaves the resumed session for a new one. Nothing sent to the old
+    /// session from here on arrives, and nobody can say how much that is.
+    pub(crate) fn refreshes(&mut self, skipped: u64, unread: bool, unfinished_rsvps: usize) {
+        self.refresh_began = Some(std::time::Instant::now());
+        if skipped > 0 || unread {
+            tracing::warn!(
+                msg = "gateway_refresh_lost_events",
+                skipped,
+                unread,
+                "the bot could not keep up before its new gateway session; events were lost"
+            );
+        }
+        tracing::info!(
+            msg = "gateway_refresh_started",
+            unfinished_rsvps,
+            "cold resume committed; requesting voice snapshot via identify"
+        );
     }
 
     pub(crate) fn dispatch(
@@ -103,6 +125,13 @@ impl RestartObserver {
                 }
                 _ => self.active_cursor = Some((cursor.session_id.clone(), cursor.sequence)),
             }
+        }
+        if let Some(began) = self.refresh_began.take_if(|_| !same_session) {
+            tracing::info!(
+                msg = "gateway_refresh_finished",
+                unobserved_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "new gateway session open; events sent since the old one closed are not known"
+            );
         }
         if kind == Some("READY") || !same_session {
             self.replay = None;

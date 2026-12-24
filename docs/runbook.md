@@ -3640,11 +3640,18 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   action ran but before its sequence was saved, that action can run twice.
 - **Session replaced:** events the bot had not read can be lost. After a restart,
   so can events it had read but not saved. This happens when Discord refuses
-  RESUME. The bot can also ask for a new session after an accepted RESUME
-  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)).
+  RESUME.
+- **New session after an accepted RESUME:** a restart does this to rebuild its
+  caches ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)). It
+  first processes what has arrived. After two seconds it answers only presses and
+  skips the rest: `gateway_refresh_lost_events` gives the number, and
+  `two_bot_gateway_missed_events_total` counts it. What members do between the two
+  sessions never arrives. `gateway_refresh_finished` says how long that was
+  (`unobserved_ms`). An RSVP that was acknowledged but not finished
+  (`unfinished_rsvps` in `gateway_refresh_started`) is lost if the bot dies then.
 
-No counter reports that last loss. `two_bot_gateway_missed_events_total` finds
-gaps only inside one session, so it stays flat when the session is replaced.
+Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
+only gaps inside one session and those skipped events.
 `two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
 `two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
 loss possible but does not prove it. A restart resets all three. Report possible
