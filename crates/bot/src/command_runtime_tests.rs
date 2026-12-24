@@ -7067,6 +7067,43 @@ async fn moderation_recent_unavailable_shows_its_reference_and_a_refusal_does_no
     assert_eq!(completed["outcome"], "ok");
 }
 
+/// Verified staff whose `/moderation-recent` ledger read fails see the flow's
+/// exact `Ref:` and the flow completes `failed`. A live permission refusal over
+/// the same broken ledger stays plain.
+#[tokio::test]
+async fn moderation_recent_ledger_failure_shows_its_reference_and_a_refusal_does_not() {
+    let run = |actor_roles: serde_json::Value| async move {
+        let mut script = vec![RestResponse::status(200)];
+        script.extend(authority_reads(false));
+        script.pop();
+        script.push(scripted_json(
+            serde_json::json!({"user": {"id": "88", "bot": false}, "roles": actor_roles}),
+        ));
+        let (mock, origin) = MockRest::start_script(script).await;
+        let pool = lazy_pool();
+        pool.close().await;
+        let runtime = runtime_with_member(member_gates(), origin, pool);
+        let mut interaction = slash("moderation-recent", Some(CHANNEL), Vec::new());
+        interaction.member.as_mut().unwrap().permissions = Some(Permissions::MODERATE_MEMBERS);
+        let result = flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+        mock.shutdown().await;
+        (interaction.id.get(), result)
+    };
+
+    let (id, (reply, completed)) = run(serde_json::json!(["101"])).await;
+    let reference = two_bot_core::reference::Reference::from_snowflake(id);
+    assert_eq!(
+        reply,
+        format!("Recent moderation actions are not available right now. Please try again shortly.\n-# Ref: {reference}")
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["ref"], reference.to_string());
+
+    let (_, (reply, completed)) = run(serde_json::json!([])).await;
+    assert_eq!(reply, RouterRefusal::ModerationRecentPermission.message());
+    assert_eq!(completed["outcome"], "ok");
+}
+
 /// `/game-price` over the shared TWO examples (test/fixtures/two, consumed unchanged).
 mod game_price_two_examples {
     use super::*;
