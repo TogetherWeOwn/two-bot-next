@@ -847,7 +847,9 @@ impl ReceivedDispatch {
 
 /// How long reception may read the resumed connection as usual once RESUMED is
 /// saved. Discord takes no reply to a press after three seconds.
-const COLD_RESUME_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(2);
+const COLD_RESUME_CATCH_UP: std::time::Duration = std::time::Duration::from_millis(1500);
+/// An answer to a heartbeat that takes longer means that reception is behind.
+const COLD_RESUME_BEHIND: std::time::Duration = std::time::Duration::from_millis(250);
 /// How much longer it may look for presses in what it did not get to.
 const COLD_RESUME_SKIP: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -858,12 +860,17 @@ const COLD_RESUME_SKIP: std::time::Duration = std::time::Duration::from_secs(1);
 enum ColdResume {
     /// RESUMED is on its way through the ordered writer.
     Saving(tokio::sync::oneshot::Receiver<()>),
-    /// RESUMED is saved. Read what already arrived. After `until`, the writer is
-    /// too slow for that: only presses are still processed, and the rest is
-    /// `skipped`, because the new session loses it anyway.
+    /// RESUMED is saved. Read what Discord sent up to now. After `until`, the
+    /// writer is too slow for that: only presses are still processed, and the rest
+    /// is `skipped`, because the new session loses it anyway.
     CatchingUp {
         until: tokio::time::Instant,
         skipped: u64,
+        /// Heartbeat answers still to read. Discord answers in order, so ours
+        /// comes after everything it sent before. An empty socket says nothing:
+        /// after a full queue paused reading, more is on its way. `None`: not asked.
+        answers: Option<u8>,
+        asked: tokio::time::Instant,
     },
 }
 
@@ -875,18 +882,79 @@ impl ColdResume {
             if committed.await.is_err() {
                 return false;
             }
+            let now = tokio::time::Instant::now();
             *self = Self::CatchingUp {
-                until: tokio::time::Instant::now() + COLD_RESUME_CATCH_UP,
+                until: now + COLD_RESUME_CATCH_UP,
                 skipped: 0,
+                answers: None,
+                asked: now,
             };
         }
         true
     }
 
+    /// Wait for the save or, after it, for the time limit: Discord may not answer,
+    /// and nothing else may arrive. `false` as in [`Self::saved`].
+    async fn next_step(&mut self) -> bool {
+        if let Self::CatchingUp { until, .. } = self {
+            tokio::time::sleep_until(*until + COLD_RESUME_SKIP).await;
+            return true;
+        }
+        self.saved().await
+    }
+
+    /// Ask Discord, by heartbeat, to mark the end of what it has sent.
+    fn ask(&mut self, shard: &Shard) {
+        if let Self::CatchingUp {
+            answers: answers @ None,
+            asked,
+            ..
+        } = self
+        {
+            let sequence = shard.session().map(twilight_gateway::Session::sequence);
+            let heartbeat = serde_json::json!({ "op": 1, "d": sequence });
+            // A closed channel means a closed shard, which ends the loop.
+            let _ = shard.sender().send(heartbeat.to_string());
+            let latency = shard.latency();
+            let twilights = latency.sent().is_some() && latency.received().is_none();
+            *answers = Some(1 + u8::from(twilights));
+            *asked = tokio::time::Instant::now();
+        }
+    }
+
+    /// An answer that took long to reach has as much behind it, so ask again.
+    /// Past `until` nothing holds reception up any more, and one answer is enough.
+    fn heartbeat_answered(&mut self) {
+        if let Self::CatchingUp {
+            until,
+            answers,
+            asked,
+            ..
+        } = self
+        {
+            *answers = match *answers {
+                Some(1) if asked.elapsed() > COLD_RESUME_BEHIND && *asked < *until => None,
+                answers => answers.map(|left| left.saturating_sub(1)),
+            };
+        }
+    }
+
+    /// When Discord was asked, if everything it had sent by then was read.
+    fn read_until(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::CatchingUp {
+                answers: Some(0),
+                asked,
+                ..
+            } => Some(*asked),
+            _ => None,
+        }
+    }
+
     /// Whether to skip a dispatch that is not a press.
     fn skips(&mut self) -> bool {
         match self {
-            Self::CatchingUp { until, skipped } if tokio::time::Instant::now() >= *until => {
+            Self::CatchingUp { until, skipped, .. } if tokio::time::Instant::now() >= *until => {
                 *skipped += 1;
                 true
             }
@@ -2289,9 +2357,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if resume.saved().now_or_never() == Some(false) {
                                 return Ok(None);
                             }
+                            resume.ask(&shard);
                         }
                         let overdue = bootstrap.as_ref().is_some_and(ColdResume::overdue);
-                        let mut identify = overdue;
+                        let identify = overdue || bootstrap.as_ref().is_some_and(|resume| resume.read_until().is_some());
                         let next = tokio::select! {
                             biased;
                             () = std::future::ready(()), if identify => None,
@@ -2303,17 +2372,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 continue;
                             }
                             next = shard.next() => next,
-                            // Nothing more has arrived on the resumed connection.
-                            saved = async {
-                                // Unless the shard is only pending because this task has to yield.
-                                tokio::task::coop::consume_budget().await;
-                                bootstrap.as_mut().expect("cold resume").saved().await
-                            }, if bootstrap.is_some() => {
-                                if !saved {
+                            running = async { bootstrap.as_mut().expect("cold resume").next_step().await },
+                                if bootstrap.is_some() =>
+                            {
+                                if !running {
                                     return Ok(None);
                                 }
-                                identify = true;
-                                None
+                                continue;
                             }
                             _ = seeding_tick.tick(), if voice.is_some() => {
                                 return Ok(Some(ReceivedWork::VoiceSeedingCheckpoint(
@@ -2322,11 +2387,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                         };
                         if identify {
+                            let read_until = bootstrap.as_ref().and_then(ColdResume::read_until);
                             // IDENTIFY only now that RESUMED has committed; READY +
                             // GuildCreate then rebuild the cache and server list.
                             restart.refreshes(
                                 bootstrap.take().map_or(0, |resume| resume.skipped()),
-                                overdue,
+                                read_until,
                                 in_flight_rsvp.load(Ordering::Acquire),
                             );
                             disconnect_live(live.as_deref()).await;
@@ -2425,6 +2491,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 bootstrap = None;
                                 return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity))));
                             }
+                        }
+                        if header.op == 11 {
+                            if let Some(resume) = bootstrap.as_mut() { resume.heartbeat_answered(); }
                         }
                         if header.op == 11 && liveness.confirmed.load(Ordering::Acquire) {
                             let now_ms = two_bot_core::funnel::now_millis_for_test();

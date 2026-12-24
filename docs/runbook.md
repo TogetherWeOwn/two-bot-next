@@ -3643,11 +3643,12 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   RESUME.
 - **New session after an accepted RESUME:** a restart does this to rebuild its
   caches ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)). It
-  first processes what has arrived. After two seconds it answers only presses and
+  first processes everything Discord sent before the resume was saved; the answer to
+  an extra heartbeat marks the end. After 1.5 seconds it answers only presses and
   skips the rest: `gateway_refresh_lost_events` gives the number, and
   `two_bot_gateway_missed_events_total` counts it. What members do between the two
-  sessions never arrives. `gateway_refresh_finished` says how long that was
-  (`unobserved_ms`). An RSVP that was acknowledged but not finished
+  sessions never arrives. `gateway_refresh_finished` gives the time in which that can
+  have happened (`unobserved_ms`). An RSVP that was acknowledged but not finished
   (`unfinished_rsvps` in `gateway_refresh_started`) is lost if the bot dies then.
 
 Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds

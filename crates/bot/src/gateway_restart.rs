@@ -18,8 +18,8 @@ pub(crate) struct RestartObserver {
     replay: Option<RestartReplay>,
     active_cursor: Option<(String, u64)>,
     membership: Option<Arc<Membership>>,
-    /// When the bot left a resumed session for a new one.
-    refresh_began: Option<std::time::Instant>,
+    /// Since when the bot may have missed events on its way to a new session.
+    refresh_began: Option<tokio::time::Instant>,
 }
 
 pub(crate) struct RestartReplay {
@@ -91,10 +91,17 @@ impl RestartObserver {
         }
     }
 
-    /// The bot leaves the resumed session for a new one. Nothing sent to the old
-    /// session from here on arrives, and nobody can say how much that is.
-    pub(crate) fn refreshes(&mut self, skipped: u64, unread: bool, unfinished_rsvps: usize) {
-        self.refresh_began = Some(std::time::Instant::now());
+    /// The bot leaves the resumed session for a new one. It read everything Discord
+    /// sent up to `read_until`; `None` if Discord did not confirm that in time. Nobody
+    /// can say how much was sent after that and before the new session opens.
+    pub(crate) fn refreshes(
+        &mut self,
+        skipped: u64,
+        read_until: Option<tokio::time::Instant>,
+        unfinished_rsvps: usize,
+    ) {
+        self.refresh_began = Some(read_until.unwrap_or_else(tokio::time::Instant::now));
+        let unread = read_until.is_none();
         if skipped > 0 || unread {
             tracing::warn!(
                 msg = "gateway_refresh_lost_events",
@@ -130,7 +137,7 @@ impl RestartObserver {
             tracing::info!(
                 msg = "gateway_refresh_finished",
                 unobserved_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "new gateway session open; events sent since the old one closed are not known"
+                "new gateway session open; events sent in between may be lost"
             );
         }
         if kind == Some("READY") || !same_session {
