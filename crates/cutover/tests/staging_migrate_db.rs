@@ -2572,6 +2572,141 @@ async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResul
     result
 }
 
+/// The first `community_facts` expiry deletes for good, so this count must follow
+/// each class's own limit, name nobody, and never read a failure as zero.
+#[tokio::test]
+async fn community_facts_census_counts_what_the_first_expiry_deletes() -> TestResult {
+    use two_bot_cutover::staging_migrate::{community_facts_census, RunError, Target};
+
+    const FACTS: &str = "
+        INSERT INTO community_facts (guild_id, event_type, source_event_id, actor_id, occurred_at,
+            source, classifier_version, classification, matched_rule, idempotency_key)
+        SELECT '777001', event_type, 'pending-' || n, '7770001', CASE WHEN at IS NULL THEN 'pending-date'
+            ELSE to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') END,
+            'fixture', 'v1', 'eligible_human', 'fixture', 'pending-' || n
+        FROM (SELECT row_number() OVER () AS n, event_type, at FROM (VALUES ";
+    const V12: &str = "timestamptz '2026-12-02T10:21:42Z'";
+    let ago =
+        |age: &str| format!("(now() AT TIME ZONE 'UTC' - interval '{age}') AT TIME ZONE 'UTC'");
+    let seed = |rows: Vec<(&str, String)>| {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(class, at)| format!("('{class}', {at})"))
+            .collect();
+        sqlx::AssertSqlSafe(format!(
+            "DELETE FROM community_facts; {FACTS}{}) v(event_type, at)) facts",
+            rows.join(", ")
+        ))
+    };
+    let counts = |total: u64, eligible: u64, unreadable: u64| json!({"total": total, "eligible": eligible, "unreadable": unreadable});
+
+    let fx = Fixture::new().await?;
+    let result = async {
+        let pool = fx.migrator_pool().await?;
+        Migrator::with_migrations(two_bot_cutover::staging_migrate::MIGRATOR.iter().cloned().collect())
+            .run(&pool)
+            .await?;
+        pool.close().await;
+        let mut admin = fx.scratch().await?;
+        let census = |user: &str| {
+            let url = fx.url(user, &fx.database);
+            let fx = &fx;
+            async move {
+                let (code, out, err) = fx
+                    .run("--community-facts", Some(url), &fx.host, &fx.database, RunExpect::default())
+                    .await;
+                let seen = format!("{out}{err}");
+                assert!(!seen.contains("77700") && !seen.contains("pending-"), "{seen}");
+                (code, out, err)
+            }
+        };
+
+        // Staging has no v12 date: 30 days for raw events, 90 for check-ins.
+        sqlx::raw_sql(seed(vec![
+            ("member_joined", ago("31 days")),
+            ("member_joined", ago("29 days")),
+            ("member_joined", "NULL".to_owned()),
+            ("event_attended", ago("91 days")),
+            ("event_attended", ago("89 days")),
+        ]))
+        .execute(&mut admin)
+        .await?;
+        let (code, out, err) = census(&fx.rologin).await;
+        assert_eq!((code, out.trim()), (1, "null"), "{err}");
+        assert!(err.contains("[cause=42501]"), "{err}");
+        admin
+            .execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO two_bot_migrator_ro")
+            .await?;
+        let (code, out, err) = census(&fx.rologin).await;
+        assert_eq!(code, 0, "{err}");
+        let report = manifest(&out);
+        assert_eq!((&report["target"], &report["v12_effective_at"]), (&json!("staging"), &Value::Null));
+        assert_eq!(report["provisional"], json!(["event_attended"]));
+        assert_eq!(report["classes"], json!({
+            "message_created": counts(0, 0, 0), "voice_session_started": counts(0, 0, 0),
+            "voice_session_ended": counts(0, 0, 0), "rules_accepted": counts(0, 0, 0),
+            "member_joined": counts(3, 1, 1), "event_attended": counts(2, 1, 0),
+        }));
+
+        // Production: rows from before v12 keep those limits, later ones get 13 and 25 months.
+        sqlx::raw_sql(seed(vec![
+            ("message_created", format!("LEAST({V12} - interval '1 second', {})", ago("31 days"))),
+            ("message_created", ago("13 months 1 hour")),
+            ("message_created", format!("GREATEST({V12}, {} + interval '1 hour')", ago("13 months"))),
+            ("event_attended", format!("LEAST({V12} - interval '1 second', {})", ago("91 days"))),
+            ("event_attended", ago("25 months 1 hour")),
+            ("event_attended", format!("GREATEST({V12}, {} + interval '1 hour')", ago("25 months"))),
+            ("event_attended", ago("89 days")),
+        ]))
+        .execute(&mut admin)
+        .await?;
+        let login = |user: &str| {
+            PgPoolOptions::new().connect_with(
+                admin_options(&fx.host, &fx.database).username(user).password(""),
+            )
+        };
+        let reader = login(&fx.rologin).await?;
+        let mut report = community_facts_census(&reader, Target::Production, SHA).await?;
+        assert_eq!(report["v12_effective_at"], "2026-12-02T10:21:42Z");
+        assert_eq!(report["classes"]["message_created"], counts(3, 2, 0));
+        assert_eq!(report["classes"]["event_attended"], counts(4, 2, 0));
+        // deletion-status.yml pads to 1024 bytes. A longer report would show in the public size.
+        for class in report["classes"].as_object_mut().expect("classes").values_mut() {
+            *class = counts(i64::MAX as u64, i64::MAX as u64, i64::MAX as u64);
+        }
+        assert!(report.to_string().len() <= 1024, "{report}");
+
+        // A class it does not know is a refusal, not a silent omission.
+        admin
+            .execute("ALTER TABLE community_facts DROP CONSTRAINT community_facts_event_type_check;
+                      UPDATE community_facts SET event_type = 'unlisted' WHERE event_type = 'message_created'")
+            .await?;
+        assert!(matches!(
+            community_facts_census(&reader, Target::Production, SHA).await,
+            Err(RunError::Refused(_))
+        ));
+        reader.close().await;
+
+        // Only a login that cannot write may read.
+        for login in [&fx.outsider, &fx.bothlogin] {
+            assert_eq!(census(login).await.0, 2);
+        }
+        admin
+            .execute(sqlx::AssertSqlSafe(format!("GRANT DELETE ON community_facts TO {}", fx.rologin)))
+            .await?;
+        let (code, _, err) = census(&fx.rologin).await;
+        assert_eq!(code, 2);
+        assert!(err.contains("can write"), "{err}");
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM community_facts").fetch_one(&mut admin).await?;
+        assert_eq!(kept, 7);
+        admin.close().await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .await;
+    fx.finish().await?;
+    result
+}
+
 const BOT: &str = "800000000000000001";
 const ACTIVE: u64 = 900_000_000_000_000_500;
 const GONE: u64 = 900_000_000_000_000_007;

@@ -100,7 +100,7 @@ const LOOKUP_OUTAGE_REPLY: &str =
     "Custom commands are temporarily unavailable. Please try again shortly.";
 
 /// Bounded class for a failed definition lookup; `None` is the deadline.
-fn lookup_error_class(error: Option<&sqlx::Error>) -> &'static str {
+pub(crate) fn lookup_error_class(error: Option<&sqlx::Error>) -> &'static str {
     match error {
         None => "timeout",
         Some(sqlx::Error::PoolTimedOut) => "pool_timeout",

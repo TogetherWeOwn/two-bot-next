@@ -2259,6 +2259,20 @@ output private.
 | `unknown` | The table is empty. Erasure deletes choices, so this does not show that nobody chose. Treat it as ruling out rollback unless the release record shows that no build that lets members choose ever served. |
 | `unavailable` | The table exists but the plan login cannot read it. Treat it as ruling out rollback. |
 
+##### Community activity records before their first expiry
+
+`community_facts` has no age limit until the release that adds one, and the first run after that deploy deletes old rows
+for good. This counts them first, through the same private path:
+
+```sh
+python3 scripts/deletion_status.py production --report community-facts
+```
+
+Each class shows `total`, `eligible` (what a run at `as_of` would delete) and `unreadable` (dates that cannot be read, which
+are kept). `eligible` changes daily, so read it close to the deploy. `provisional` names the class whose retention
+period Privacy is still reviewing. The v12 date is fixed in the code, and a difference from `wrangler/wrangler.toml`
+shows `unavailable`. Staging has no v12 date, so a Staging reading uses the earlier limits only.
+
 #### Staging check for servers the bot left
 
 A queue count misses a server that removed the bot while it was down. `staging-absence-check.yml` runs

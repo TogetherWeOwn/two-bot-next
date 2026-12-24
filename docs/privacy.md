@@ -241,6 +241,8 @@ When your opt-out runs, the bot:
    XP awards, Voice Seeding credit, badges, lobby cards, event voice
    presence, seasonal decay and the MEE6 import also skip the pair, and
    `/rank` and the leaderboards leave you out.
+   Staff who use `/attendance` for you get the same reply as for a repeat, a full
+   event or a failed save. It does not say which one applied.
 3. Writes exactly one audit receipt: the guild/member scope plus the
    actor label and the database timestamp.
 
