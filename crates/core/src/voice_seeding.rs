@@ -2,20 +2,17 @@
 
 use std::ops::Range;
 
-use crate::{leveling::season_id_for_ms, self_roles::DISCORD_EPOCH_MS, voice_config::ChannelKind};
+use crate::{self_roles::DISCORD_EPOCH_MS, voice_config::ChannelKind};
 
 pub const SOLO_VOICE_XP_PER_MINUTE: u64 = 2;
 pub const SOLO_VOICE_MIN_BLOCK_SECONDS: u64 = 300;
 pub const SOLO_VOICE_DAILY_CAP_MINUTES: u64 = 60;
-pub const SOLO_VOICE_DAILY_CAP_XP: u64 = SOLO_VOICE_DAILY_CAP_MINUTES * SOLO_VOICE_XP_PER_MINUTE;
 pub const SOLO_STREAK_MIN_MINUTES: u64 = 15;
 pub const SPARK_MIN_SOLO_LEAD_SECONDS: u64 = 120;
 pub const SPARK_MIN_OVERLAP_SECONDS: u64 = 300;
 pub const SPARK_ROOM_REARM_SECONDS: u64 = 900;
 pub const SPARK_STARTER_XP: u64 = 75;
 pub const SPARK_JOINER_XP: u64 = 50;
-pub const SPARK_SESSION_BOOST_SECONDS: u64 = 1800;
-pub const SPARK_BOOST_DAILY_CAP_XP: u64 = 60;
 pub const SPARK_PAIR_COOLDOWN_SECONDS: u64 = 14_400;
 pub const SPARK_MEMBER_DAILY_CAP: u64 = 3;
 pub const SPARK_MIN_ACCOUNT_AGE_DAYS: u64 = 7;
@@ -261,50 +258,10 @@ pub fn qualified_starter_day(eligible_solo_seconds: u64, sparks_started: u64) ->
     eligible_solo_seconds >= SOLO_STREAK_MIN_MINUTES * 60 || sparks_started > 0
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct StarterProgress {
-    pub current_streak_days: u64,
-    pub best_streak_days: u64,
-    pub solo_seed_days_season: u64,
-}
-
-/// Count distinct days by leveling season, with a streak live through yesterday.
-pub fn starter_progress(mut qualified_days: Vec<u64>, now_ms: u64) -> StarterProgress {
-    qualified_days.sort_unstable();
-    qualified_days.dedup();
-    let today = now_ms / DAY_MS;
-    let season = |ms| season_id_for_ms(i64::try_from(ms).unwrap_or(i64::MAX));
-    let current_season = season(now_ms);
-    let mut progress = StarterProgress::default();
-    let mut previous = None;
-    for day in qualified_days.into_iter().take_while(|&day| day <= today) {
-        if previous.and_then(|last: u64| last.checked_add(1)) != Some(day) {
-            progress.current_streak_days = 0;
-        }
-        progress.current_streak_days += 1;
-        progress.best_streak_days = progress.best_streak_days.max(progress.current_streak_days);
-        progress.solo_seed_days_season += u64::from(season(day * DAY_MS) == current_season);
-        previous = Some(day);
-    }
-    if previous.is_some_and(|day| today - day > 1) {
-        progress.current_streak_days = 0;
-    }
-    progress
-}
-
 /// Counts are scoped to the configured founding window, including its early
 /// closure when the weekly voice membership threshold is met.
 pub fn founding_regular(is_bot: bool, starter_days: u64, rooms_sparked: u64) -> bool {
     !is_bot && (starter_days >= 5 || rooms_sparked >= 3)
-}
-
-pub fn lobby_starter_tier(starter_days: u64, rooms_sparked: u64) -> &'static str {
-    match (starter_days, rooms_sparked) {
-        (_, 25..) => "beacon",
-        (_, 10..) => "igniter",
-        (5.., _) | (_, 3..) => "spark",
-        _ => "none",
-    }
 }
 
 #[cfg(test)]

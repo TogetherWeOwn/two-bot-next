@@ -62,6 +62,7 @@ mod gateway_backoff;
 mod gateway_commands;
 mod gateway_failure;
 mod gateway_metrics;
+mod gateway_replay;
 mod gateway_restart;
 #[cfg(test)]
 mod gateway_tests;
@@ -93,6 +94,7 @@ mod lfg_lifecycle_jobs_acceptance;
 mod lifecycle_tests;
 mod logging;
 mod member_cli;
+mod member_count;
 mod member_runtime;
 mod membership;
 mod metrics_http;
@@ -124,6 +126,7 @@ mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
+mod repeat_privacy_cli;
 mod restore_drill;
 mod retention_alerts;
 #[cfg(test)]
@@ -158,6 +161,7 @@ mod tracing_capture;
 
 #[cfg(test)]
 mod tuning_test_support;
+mod voice_receipts;
 mod voice_snapshot;
 mod website_jobs;
 #[cfg(test)]

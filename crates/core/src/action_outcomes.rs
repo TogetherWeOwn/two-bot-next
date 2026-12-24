@@ -85,13 +85,6 @@ impl ActionOutcome {
             Self::Unlocked { .. } => ModerationAction::Unlock,
         }
     }
-
-    /// Whether this outcome needs no Discord call at all (legacy: warn is
-    /// store-only; everything else is a REST verb).
-    #[must_use]
-    pub fn is_store_only(&self) -> bool {
-        matches!(self, Self::Warned { .. })
-    }
 }
 
 /// One adjudicated moderation execution: the policy-checked request plus the

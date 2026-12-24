@@ -80,29 +80,6 @@ pub async fn due_event_reminders_before(
     .await
 }
 
-/// Whether an unfenced event can still receive its first RSVP before the next
-/// ordinary tick. This does not require or read attendee rosters.
-pub async fn has_pending_event_reminders_before(
-    pool: &PgPool,
-    guild: &str,
-    now: u64,
-    latest_start: u64,
-) -> Result<bool, sqlx::Error> {
-    let lead_ms = reminder_lead_ms(pool, guild).await?;
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM scheduled_events e
-          WHERE e.guild_id = $1 AND e.status = 'scheduled'
-            AND e.channel_id IS NOT NULL AND e.starts_at > $2 AND e.starts_at <= $3
-            AND NOT EXISTS (SELECT 1 FROM automation_audit_log d
-                             WHERE d.id = 'event:reminder:' || e.guild_id || ':' || e.event_id))",
-    )
-    .bind(guild)
-    .bind(format_iso_ms(now))
-    .bind(format_iso_ms(latest_start.min(now.saturating_add(lead_ms))))
-    .fetch_one(pool)
-    .await
-}
-
 pub async fn configured_lead_minutes<'e>(
     executor: impl PgExecutor<'e>,
     guild: &str,

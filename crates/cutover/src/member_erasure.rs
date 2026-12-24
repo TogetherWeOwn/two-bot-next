@@ -452,6 +452,12 @@ pub async fn erase_member(
                 ));
             }
         }
+        // Discord sends a resumed session what the bot missed, also events about
+        // this member from before now. So the checkpoint is no longer trusted.
+        sqlx::query("UPDATE gateway_sessions SET verified_checkpoint = NULL WHERE guild_id = $1")
+            .bind(guild)
+            .execute(&mut *tx)
+            .await?;
         crate::privacy::steam_import::fence_erased_link(&mut tx, guild, member).await?;
         crate::music_member::fence_erased_member(&mut tx, guild, member).await?;
         sqlx::query(
@@ -462,5 +468,17 @@ pub async fn erase_member(
         .await?;
     }
     tx.commit().await?;
+    if matches!(mode, ErasureMode::Execute { .. }) {
+        // PostgreSQL keeps the number of the writing transaction in each row, so the
+        // checkpoint would show which server the receipt belongs to. Another write
+        // replaces it. The erasure stands without this, and the next start writes too.
+        let _ = sqlx::query(
+            "UPDATE gateway_sessions SET verified_checkpoint = NULL
+             WHERE guild_id = $1 AND verified_checkpoint IS NULL",
+        )
+        .bind(guild)
+        .execute(pool)
+        .await;
+    }
     Ok(counts)
 }

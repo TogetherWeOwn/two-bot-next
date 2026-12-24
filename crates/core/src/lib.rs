@@ -116,6 +116,7 @@ pub mod lobby_beacon_store;
 pub mod lockdown_preview;
 pub mod mac;
 pub mod mee6;
+pub mod member_evidence;
 pub mod member_leave_gap;
 pub mod member_moderation;
 #[cfg(feature = "db")]

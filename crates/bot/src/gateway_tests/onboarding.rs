@@ -21,7 +21,9 @@ use super::*;
 use crate::gateway::GatewayPipeline;
 use crate::onboarding::{OnboardingJob, OnboardingRuntime};
 
+mod failure_cause;
 mod ingress;
+mod queue_recovery;
 mod recipient_acceptance;
 
 const SESSION: &str = "onboarding-session";
@@ -216,9 +218,11 @@ async fn discord(paused: Arc<AtomicBool>, pause_at: PauseAt) -> MockRest {
                 };
                 ScriptedResponse::json(200, json!({"user":{"id":"999"},"roles":roles}))
             }
-            ("GET", "/guilds/2222/members/77") => {
-                ScriptedResponse::json(200, json!({"user":{"id":"77","bot":false},"roles":[GAME_PICKS[0].role_id],"pending":false}))
-            }
+            ("GET", "/guilds/2222/members/77") => ScriptedResponse::json(
+                200,
+                json!({"user":{"id":"77","bot":false},"roles":[GAME_PICKS[0].role_id],
+                        "pending":false,"joined_at":joined_at_wire(RECEIPT_AT)}),
+            ),
             ("GET", "/channels/10" | "/channels/11" | "/channels/12" | "/channels/13") => {
                 let id = path.strip_prefix("/channels/").unwrap();
                 let mut channel = json!({
@@ -464,8 +468,12 @@ async fn repoint_resume(db: &TestDb, mock: &MockGateway) {
 }
 
 async fn bounded(future: impl Future<Output = ()>) -> std::thread::Result<()> {
+    bounded_by(DEADLINE, future).await
+}
+
+async fn bounded_by(limit: Duration, future: impl Future<Output = ()>) -> std::thread::Result<()> {
     AssertUnwindSafe(async {
-        tokio::time::timeout(DEADLINE, future)
+        tokio::time::timeout(limit, future)
             .await
             .expect("bounded onboarding gateway test");
     })

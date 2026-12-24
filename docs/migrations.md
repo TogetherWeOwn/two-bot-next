@@ -31,6 +31,7 @@ by repository-relative filename. Every migration has exactly one entry:
    bytes, e.g. `sha256sum crates/cutover/migrations/NNNN_name.sql`.
 3. Write a nonempty, one-line `justification` explaining why the migration exists.
 4. Run both checks below and include the SQL/lock changes in the same PR.
+   `make staged-migrations` checks the lock against the staged files, without the baseline.
 
 An unlisted new migration fails, as does a stale lock entry, invalid/duplicate
 JSON key, malformed filename, duplicate number or checksum mismatch. Byte changes

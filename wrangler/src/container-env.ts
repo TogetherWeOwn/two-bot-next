@@ -89,6 +89,7 @@ export const FORWARDED_FLAGS = [
   "TWO_BOT_STEAM_SOURCE_GUILD_ID",
   "TWO_DISCORD_INTENT_PREFLIGHT",
   "TWO_HOME_RANK_ROLE_IDS",
+  "TWO_MEMBER_COUNT",
   "TWO_GAME_ACTIVITY_AGGREGATE_RETENTION_DAYS",
   "TWO_DEPLOY_ENV",
 ] as const;
@@ -215,6 +216,7 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_EVENT_PERMISSION_READBACK_BOT_ID: "dormant permission readback scope that the Worker never forwards",
   TWO_EVENT_PERMISSION_READBACK_KEY: SECRET,
   TWO_DATABASE_URL: "cutover/operator CLI secret; the Container reads DATABASE_URL",
+  TWO_PREVIOUS_DATABASE_URL: "repeat-privacy operator CLI secret, the database before a restore; not read by the Container runtime",
   TWO_BOT_STEAM_SOURCE_DATABASE_URL: "Steam reader credential forwarded explicitly while the importer is enabled",
   TWO_STAGING_DATABASE_URL: SECRET,
   TWO_BOT_STAGING_MIGRATOR_DATABASE_URL: SECRET,

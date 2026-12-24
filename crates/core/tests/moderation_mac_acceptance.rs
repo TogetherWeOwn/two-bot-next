@@ -151,3 +151,26 @@ fn minted_marker_verifies_and_tampering_fails() {
         None
     );
 }
+
+/// Regression for #170: the marker pushed a long reason past Discord's 512 UTF-16 unit limit.
+#[test]
+fn a_signed_reason_fits_discords_limit_and_is_shortened_only_when_it_must_be() {
+    let secret = fixture_secret();
+    let sign = |reason: &str| {
+        moderation_audit_reason(Some(&secret), GUILD, KEY, "moderation.ban", ACTOR, reason)
+    };
+    let units = |text: &str| text.encode_utf16().count();
+    let marker = sign("");
+    let room = 512 - units(&marker);
+    for letter in ['a', 'é', '漢', '😀'] {
+        let reason = |units: usize| letter.to_string().repeat(units / letter.len_utf16());
+        let fits = reason(room);
+        assert_eq!(sign(&fits), format!("{marker}{fits}"));
+        for long in [reason(room + 2), reason(512)] {
+            let signed = sign(&long);
+            assert!(units(&signed) <= 512, "too long with {letter}");
+            assert!(signed.ends_with('…'), "{signed}");
+            assert!(parse_moderation_audit_reason(Some(&secret), GUILD, Some(&signed)).is_some());
+        }
+    }
+}

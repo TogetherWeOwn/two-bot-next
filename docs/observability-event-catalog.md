@@ -51,6 +51,8 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `member dispatch outside the checkpoint guild` | `crates/bot/src/gateway.rs` (`run_shard`) | A member add, update or remove from another guild skips member effects and proceeds to checkpoint commit. The warning has fixed `msg` value `gateway_member_dispatch_skipped` and includes `dispatch_kind`, `source_guild_id`, `shard` and `sequence` |
 | `gateway onboarding job invalid` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Dispatch-worker durable onboarding payload failed to serialize; recorded as a typed error, checkpoint unchanged |
 | `onboarding interaction interrupted; member must reselect` | `crates/bot/src/gateway.rs` (`onboarding_queue`) | Durable onboarding job recovered without callback credentials; kept as interruption receipt |
+| `onboarding message outcome unknown; not sent again` | `crates/cutover/src/gateway_session.rs` (`recover_onboarding_jobs`) | A start found a welcome or goodbye whose send had begun; the job (`job_id`) is closed as `interrupted`, because the message may have arrived |
+| `queued onboarding message not sent` | `crates/bot/src/onboarding.rs` (`QueueRow::withheld`) | A queued welcome or goodbye was completed without its message; `reason` says what could not be proven about the job (`job_id`). See the [onboarding guide](onboarding-operator-guide.md#failure-signals-and-triage) |
 | `invite counter read unavailable; retaining snapshot` | `crates/bot/src/gateway.rs` (`HttpInvites::current`) | REST invite read failed; persisted baseline kept instead of an empty listing |
 | `interaction acknowledgement blocked; advancing past lost callback` | `crates/bot/src/gateway.rs` (`complete_acknowledgement`) | Ordered RSVP acknowledgement hit send-admission Blocked; checkpoint advances past the lost callback without replaying uncertain effects |
 | `interaction response failed; not replaying command` | `crates/bot/src/gateway.rs` (`complete_acknowledgement`, three sites) | Ordered RSVP preparation or completion failed without admission blockage; command advances without replaying uncertain effects |
@@ -389,6 +391,7 @@ entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 | `retention` | `retention_jobs.rs` (`job`) | Retention pass every 15 min (`dry_run` or `execute` mode); a database failure aborts the pass and retries next cadence; formerly counted under `other` |
 | `event_social` | `event_social.rs` (`publisher_job`) | Event-social discovery and webhook delivery every 60 s; formerly counted under `other` |
 | `retention_alerts` | `retention_alerts.rs` (`delivery_job`) | Delivery of queued retention alerts every 60 s, registered only when the webhook is configured; fails while an alert is undelivered |
+| `member_count` | `member_count.rs` (`count_job`) | Private read-only Member count every 10 min, registered only with `TWO_MEMBER_COUNT=1` in the home guild; see [member-count.md](member-count.md) |
 | `giveaway_countdown` | `giveaway_runtime.rs` (`register`) | Giveaway countdown refresh every 15 s under the automations gate; formerly counted under `other` |
 | `giveaway_draw` | `giveaway_runtime.rs` (`register_draw`) | Giveaway due-scan draw every 15 s under the automations gate; formerly counted under `other` |
 

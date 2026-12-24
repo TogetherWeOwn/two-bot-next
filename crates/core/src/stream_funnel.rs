@@ -28,10 +28,6 @@ use thiserror::Error;
 pub const STREAM_ONLINE_TYPE: &str = "stream.online";
 /// EventSub subscription version accepted here.
 pub const STREAM_ONLINE_VERSION: &str = "1";
-/// YouTube `videos.insert` default daily call limit. The method has its own
-/// quota bucket (default 100 calls/day, cost 1 per call), separate from the
-/// general 10,000 units/day project quota.
-pub const YOUTUBE_INSERT_DAILY_CALL_LIMIT: u32 = 100;
 /// Discord message content ceiling in UTF-16 units.
 const MESSAGE_LIMIT_UNITS: usize = 2000;
 

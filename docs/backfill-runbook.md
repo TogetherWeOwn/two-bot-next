@@ -406,6 +406,11 @@ After Privacy Policy v10 is live and raw retention is in execute mode, run
 `TWO_DATABASE_URL`, and `DISCORD_TOKEN` (or `DISCORD_BOT_TOKEN`). The live guild also needs
 `--allow-live-guild`. Choose a text or announcement channel that stayed public for 365 days.
 
+First run `backfill-metadata --check-statbot-capture` with `PRODUCTION_WORKER_URL` set to the
+exact production Worker origin, without a trailing slash. It only reads `/readyz`. It exits
+nonzero if the variable is missing or different, or if live capture is not active. The `--apply`
+command does not run this check for you.
+
 Each invocation defaults to five pages of up to 100 messages, with `--max-pages` capped at
 20. The command checks current channel and parent permissions around each paced read. It
 excludes staff, ticket, log, age-restricted and role-restricted channels and disabled guilds.

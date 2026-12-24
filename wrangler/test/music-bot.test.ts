@@ -405,6 +405,25 @@ test("a launch hands its container the complete NNTune configuration", async () 
   assert.match(String(session), /^[a-f0-9]{32}$/);
 });
 
+test("a slot with a missing or malformed app ID starts without a playback session", async () => {
+  const nntune = { NNTUNE_API_BASE: "https://nntune.com", NNTUNE_API_KEY: "ntk_fixture_only", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com" };
+  const launched = async (app: string | undefined, qualification?: true) => {
+    const fresh = bot(undefined, false, 3);
+    Object.assign(fresh.instance.env, nntune, { MUSIC_BOT_APP_1: app, MUSIC_BOT_APP_2: OTHER_APP });
+    await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4, qualification });
+    const vars: Record<string, string> = JSON.parse(fresh.calls[0]!).startOptions.envVars;
+    return { vars, nntune: Object.fromEntries(Object.entries(vars).filter(([name]) => name.startsWith("NNTUNE_"))) };
+  };
+  for (const app of [undefined, "", "malformed-app", `0${APP}`, `${APP}x`, ` ${APP}`, `${APP}\n`, "4".repeat(21)]) {
+    const { vars, nntune: passed } = await launched(app);
+    assert.deepEqual(passed, nntune, JSON.stringify(app));
+    assert.equal(vars.MUSIC_IDENTITY, "1");
+    if (app) assert.ok(!Object.values(vars).includes(app), JSON.stringify(app));
+    assert.deepEqual((await launched(app, true)).nntune, {});
+  }
+  assert.match((await launched(APP)).nntune.NNTUNE_PLAYBACK_SESSION_ID!, /^[a-f0-9]{32}$/);
+});
+
 test("only the chosen application inventory reaches a normal launch, with its guild accent", async () => {
   const [app, other] = Object.keys(emojis) as [keyof typeof emojis, keyof typeof emojis];
   const assets = emojis[app];

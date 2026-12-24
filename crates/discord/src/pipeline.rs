@@ -72,6 +72,10 @@ pub struct JoinObservation {
 /// block or await: hand the join to a queue and return.
 pub trait JoinObserver: Send + Sync {
     fn observe_join(&self, join: JoinObservation);
+
+    /// Somebody joined whom the bot must not record. An observer that needs to know
+    /// who it is, or that stores something about them, ignores it.
+    fn observe_unrecorded_join(&self, _guild_id: u64, _joined_at_ms: i64) {}
 }
 
 /// A destructive-potential audit-log entry, handed to a runtime observer. No
@@ -86,10 +90,32 @@ pub struct AuditLogObservation {
     pub target_id: Option<u64>,
 }
 
+impl AuditLogObservation {
+    #[must_use]
+    pub fn new(entry: &twilight_model::guild::audit_log::AuditLogEntry) -> Option<Self> {
+        Some(Self {
+            guild_id: entry.guild_id?.get(),
+            entry_id: entry.id.get(),
+            action: entry.action_type,
+            executor_id: entry.user_id.map(|id| id.get()),
+            target_id: entry.target_id.map(|id| id.get()),
+        })
+    }
+}
+
 /// Receives audit-log entries from the serial gateway writer. Implementations
 /// must not block or await: hand the entry to a queue and return.
 pub trait AuditEntryObserver: Send + Sync {
     fn observe_audit_entry(&self, entry: AuditLogObservation);
+
+    /// The entry names somebody whom the bot must not record. Nothing of it may be
+    /// stored, and no store, log or message may name them.
+    fn observe_unrecorded_audit_entry(
+        &self,
+        _entry: AuditLogObservation,
+        _executor_on_record: bool,
+    ) {
+    }
 }
 
 /// One voice session boundary, handed to a runtime observer after the cache
@@ -702,6 +728,9 @@ pub struct Pipeline<
     expected_joins: Mutex<ExpectedJoins>,
     classifier: C,
     voice_chains: VoiceChains,
+    /// Rooms saved before this process started, by guild and member. They stand in for
+    /// the cache until the first full guild snapshot.
+    saved_voice_rooms: Mutex<HashMap<(Snowflake, Snowflake), Snowflake>>,
     /// Voice/member effects hold a read guard; lifecycle gaps take the write
     /// guard through invalidation and cache update. A gap cannot overtake an
     /// in-flight start/end, and retiring chains cannot fork a member's lock.
@@ -805,6 +834,7 @@ impl<
             expected_joins: Mutex::new(ExpectedJoins::new()),
             classifier,
             voice_chains: VoiceChains::default(),
+            saved_voice_rooms: Mutex::default(),
             voice_continuity: RwLock::new(()),
             vanity_guilds: Mutex::new(HashSet::new()),
             join_observer: OnceLock::new(),
@@ -812,6 +842,16 @@ impl<
             voice_transition_observer: OnceLock::new(),
             message_content_delivered: AtomicBool::new(true),
         }
+    }
+
+    /// Give the rooms members were in at the last checkpoint, before the shard runs.
+    pub fn restore_voice_rooms(
+        &self,
+        guild_id: Snowflake,
+        rooms: impl IntoIterator<Item = (Snowflake, Snowflake)>,
+    ) {
+        let rooms = rooms.into_iter().map(|(m, room)| ((guild_id, m), room));
+        *self.saved_voice_rooms.lock().expect("saved voice rooms") = rooms.collect();
     }
 
     /// Declare whether the shard feeding this pipeline subscribed
@@ -831,6 +871,24 @@ impl<
     /// ignored so a late caller can never swap the observer under the writer.
     pub fn set_join_observer(&self, observer: Arc<dyn JoinObserver>) {
         let _ = self.join_observer.set(observer);
+    }
+
+    /// See [`JoinObserver::observe_unrecorded_join`].
+    pub fn observe_unrecorded_join(&self, guild_id: u64, joined_at_ms: i64) {
+        if let Some(observer) = self.join_observer.get() {
+            observer.observe_unrecorded_join(guild_id, joined_at_ms);
+        }
+    }
+
+    /// See [`AuditEntryObserver::observe_unrecorded_audit_entry`].
+    pub fn observe_unrecorded_audit_entry(
+        &self,
+        entry: AuditLogObservation,
+        executor_on_record: bool,
+    ) {
+        if let Some(observer) = self.audit_entry_observer.get() {
+            observer.observe_unrecorded_audit_entry(entry, executor_on_record);
+        }
     }
 
     /// Register the audit-entry observer. First registration wins, like joins.
@@ -878,15 +936,6 @@ impl<
         } else {
             set.remove(&guild_id);
         }
-    }
-
-    /// Stage a one-click expectation BEFORE the add call (see
-    /// [`ExpectedJoins::expect`]).
-    pub fn expect_join(&self, guild_id: Snowflake, member_id: Snowflake, source: String) {
-        self.expected_joins
-            .lock()
-            .expect("expected lock")
-            .expect(guild_id, member_id, source);
     }
 
     /// Take the connect-time invite snapshot (mirrors the legacy `ClientReady`
@@ -1057,12 +1106,24 @@ impl<
         match event {
             Event::Ready(_) | Event::Resumed => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
+                // A resumed session delivered everything since the checkpoint; a new one did not.
+                if matches!(event, Event::Ready(_)) {
+                    self.saved_voice_rooms
+                        .lock()
+                        .expect("saved voice rooms")
+                        .clear();
+                }
                 self.drop_sessions_on_reconnect();
                 self.reset_voice_occupancy(None, None);
                 self.cache.update(event);
             }
             Event::GuildCreate(gc) => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
+                // The snapshot says who is in a room of this guild now.
+                self.saved_voice_rooms
+                    .lock()
+                    .expect("saved voice rooms")
+                    .retain(|(guild, _), _| *guild != gc.id().get());
                 match gc.as_ref() {
                     twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
                         let gid = guild.id.get();
@@ -1272,6 +1333,12 @@ impl<
                     .voice_state(user_id_key(member_id), guild_id_key(guild_id))
                     .map(|v| v.channel_id().get())
                     .filter(|_| new_channel.is_none() || in_roster != Some(false));
+                let saved_channel = self
+                    .saved_voice_rooms
+                    .lock()
+                    .expect("saved voice rooms")
+                    .remove(&(guild_id, member_id));
+                let old_channel = old_channel.or(saved_channel);
                 if old_channel == new_channel {
                     self.cache.update(event);
                     return;
@@ -1360,16 +1427,11 @@ impl<
             }
             Event::GuildAuditLogEntryCreate(created) => {
                 self.cache.update(event);
-                if let (Some(observer), Some(guild_id)) =
-                    (self.audit_entry_observer.get(), created.guild_id)
-                {
-                    observer.observe_audit_entry(AuditLogObservation {
-                        guild_id: guild_id.get(),
-                        entry_id: created.id.get(),
-                        action: created.action_type,
-                        executor_id: created.user_id.map(|id| id.get()),
-                        target_id: created.target_id.map(|id| id.get()),
-                    });
+                if let (Some(observer), Some(entry)) = (
+                    self.audit_entry_observer.get(),
+                    AuditLogObservation::new(created),
+                ) {
+                    observer.observe_audit_entry(entry);
                 }
             }
             _ => {

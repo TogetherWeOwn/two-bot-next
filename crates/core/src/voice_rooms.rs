@@ -1005,7 +1005,7 @@ struct QueueInner {
     suspended: HashSet<(Snowflake, Snowflake)>,
     failed: Vec<FailedAction>,
     /// Dead letters evicted by the [`MAX_FAILED_ACTIONS`] cap (oldest first).
-    /// Monotonic; `clear_failed` leaves it set.
+    /// Monotonic.
     failed_dropped: u64,
     /// Refused [`ActionQueue::try_enqueue`] calls. Monotonic; coalescing
     /// overwrites are not refusals and never touch this.
@@ -1438,18 +1438,6 @@ impl ActionQueue {
             .is_some_and(|t| now_ms < *t)
     }
 
-    /// Whether the guild's reorder route is waiting out a Discord 429.
-    /// Every pending reorder honours it; other routes are unaffected.
-    #[must_use]
-    pub fn respace_backed_off(&self, guild_id: Snowflake, now_ms: u64) -> bool {
-        self.inner
-            .lock()
-            .expect("queue lock")
-            .respace_not_before_ms
-            .get(&guild_id)
-            .is_some_and(|t| now_ms < *t)
-    }
-
     /// Pending (urgent, deferred) counts for the guild. Diagnostics/tests.
     #[must_use]
     pub fn pending_counts(&self, guild_id: Snowflake) -> (usize, usize) {
@@ -1494,16 +1482,10 @@ impl ActionQueue {
         self.inner.lock().expect("queue lock").failed.clone()
     }
 
-    /// Dead letters evicted by the cap so far; `clear_failed` does not reset it.
+    /// Dead letters evicted by the cap so far.
     #[must_use]
     pub fn failed_dropped(&self) -> u64 {
         self.inner.lock().expect("queue lock").failed_dropped
-    }
-
-    /// Clear dead letters (after `/setup` shows them, V10). Keeps
-    /// [`Self::failed_dropped`] so the eviction total survives the clear.
-    pub fn clear_failed(&self) {
-        self.inner.lock().expect("queue lock").failed.clear();
     }
 }
 

@@ -920,13 +920,6 @@ pub fn request_hash(
     hex::encode(hasher.finalize())
 }
 
-fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
-}
-
 /// Member moderation service (legacy `ModerationService`, member verbs).
 /// `D` carries Discord mutations, `S` the durable rows, `F` the clock
 /// (injectable for tests). Warnings never touch Discord; everything else
@@ -1613,17 +1606,6 @@ where
                 "moderation_unban_audit_failed"
             );
         }
-    }
-}
-
-impl<D, S> MemberModerationService<D, S, fn() -> i64>
-where
-    D: MemberDiscord,
-    S: MemberModerationStore,
-{
-    /// Build with the wall clock (production constructor).
-    pub fn with_system_clock(discord: D, store: S, policy: ModerationPolicy) -> Self {
-        Self::new(discord, store, policy, now_millis as fn() -> i64)
     }
 }
 
