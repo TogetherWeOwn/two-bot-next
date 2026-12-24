@@ -22,7 +22,7 @@ mod backup_stable_error_codes_acceptance_tests;
 mod command_analytics;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3650, #3607, #3500, #3486, and #3451 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3451, #3607, #3638, and #3650 edit this module; audited 0 outside-data panics"
 )]
 mod command_runtime;
 #[cfg(test)]
@@ -55,13 +55,13 @@ mod eventsub_http;
 mod eventsub_reconcile;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PR #3486 edits this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3501 and #3650 edit this module; audited 0 outside-data panics"
 )]
 mod feed_jobs;
 mod game_night;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3650, #3640, #3500, and #3486 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3486, #3607, and #3633 edit this module; audited 0 outside-data panics"
 )]
 mod gateway;
 mod gateway_capture;
@@ -83,14 +83,14 @@ mod home_stats_command;
 mod hotpath_settings_test_support;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
+    reason = "deferred while open PR #3623 edits this module; audited 0 outside-data panics"
 )]
 mod interaction_admission;
 #[cfg(test)]
 mod interaction_composition_tests;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3650, #3619, #3486, and #3451 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3451 and #3650 edit this module; audited 0 outside-data panics"
 )]
 mod internal_action_http;
 pub use internal_action_http::live_snapshot::LiveSnapshotEndpoint;
@@ -155,7 +155,7 @@ mod retention_runtime_tests;
 mod roster_watch;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PR #3486 edits this module; audited 0 outside-data panics"
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
 )]
 mod schedule_runtime;
 mod scheduled_jobs;
@@ -178,7 +178,7 @@ mod steam_jobs;
 mod ticket_component_admission_acceptance_tests;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3650 and #3500 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
 )]
 mod ticket_runtime;
 #[cfg(test)]
@@ -701,25 +701,24 @@ async fn run(cli_args: &[String], row_staging: bool) {
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let automod_slot: automod_gateway::Slot = Arc::default();
-    let gateway_task = match gateway_prerequisites(&config) {
-        Ok((token, _, guild_id)) => {
-            let token = token.to_owned();
-            let failure_slot = state.failure.clone();
-            let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
-            let statbot_capture_writers = Arc::clone(&state.statbot_capture_writers);
-            let music_callback = state.music_callback();
-            let state = Arc::clone(&gateway);
-            let slot = Arc::clone(&automod_slot);
-            let voice_cache = Arc::clone(&voice_cache);
-            let gateway_membership = Arc::clone(&membership);
-            let self_roles = self_roles.clone();
-            let member = member.clone();
-            let linger_stop = stopping.clone();
-            let worker_shutdown = shutdown.clone();
-            let worker_supervisors_task = Arc::clone(&worker_supervisors);
-            let gateway_span = logging::gateway_span(guild_id);
-            let task = async move {
-                let outcome: Result<Result<(), gateway_failure::StepFailure>, _> =
+    let gateway_task = if let Ok((token, _, guild_id)) = gateway_prerequisites(&config) {
+        let token = token.to_owned();
+        let failure_slot = state.failure.clone();
+        let privileged_intent_grants = Arc::clone(&state.privileged_intent_grants);
+        let statbot_capture_writers = Arc::clone(&state.statbot_capture_writers);
+        let music_callback = state.music_callback();
+        let state = Arc::clone(&gateway);
+        let slot = Arc::clone(&automod_slot);
+        let voice_cache = Arc::clone(&voice_cache);
+        let gateway_membership = Arc::clone(&membership);
+        let self_roles = self_roles.clone();
+        let member = member.clone();
+        let linger_stop = stopping.clone();
+        let worker_shutdown = shutdown.clone();
+        let worker_supervisors_task = Arc::clone(&worker_supervisors);
+        let gateway_span = logging::gateway_span(guild_id);
+        let task = async move {
+            let outcome: Result<Result<(), gateway_failure::StepFailure>, _> =
                 std::panic::AssertUnwindSafe(async {
                     let db = store.ok_or_else(|| {
                         step_failure(
@@ -1122,43 +1121,37 @@ async fn run(cli_args: &[String], row_staging: bool) {
                 })
                 .catch_unwind()
                 .await;
-                let failed = match outcome {
-                    Ok(Ok(())) => None,
-                    Ok(Err(failed)) => Some(failed),
-                    Err(_) => Some(step_failure(
-                        FailureClass::GatewayTaskPanicked,
-                        "gateway_panic",
-                        sqlx::Error::InvalidArgument("gateway task panicked".into()),
-                    )),
-                };
-                match failed {
-                    None => Ok(()),
-                    Some(failed) => {
-                        let linger = shutdown::failure_linger(failed.class);
-                        publish_gateway_failure(
-                            &state,
-                            &failure_slot,
-                            &failed,
-                            linger_stop,
-                            linger,
-                        )
-                        .await;
-                        Err(failed.error)
-                    }
-                }
+            let failed = match outcome {
+                Ok(Ok(())) => None,
+                Ok(Err(failed)) => Some(failed),
+                Err(_) => Some(step_failure(
+                    FailureClass::GatewayTaskPanicked,
+                    "gateway_panic",
+                    sqlx::Error::InvalidArgument("gateway task panicked".into()),
+                )),
             };
-            Some(tokio::spawn(task.instrument(gateway_span)))
-        }
-        Err(missing) => {
-            *gateway.write().await = GatewayState::Unconfigured;
+            match failed {
+                None => Ok(()),
+                Some(failed) => {
+                    let linger = shutdown::failure_linger(failed.class);
+                    publish_gateway_failure(&state, &failure_slot, &failed, linger_stop, linger)
+                        .await;
+                    Err(failed.error)
+                }
+            }
+        };
+        Some(tokio::spawn(task.instrument(gateway_span)))
+    } else {
+        *gateway.write().await = GatewayState::Unconfigured;
+        if let Err(missing) = gateway_prerequisites(&config) {
             info!(
                 msg = "gateway_parked",
                 missing,
                 status = ?ComponentStatus::Down,
                 "gateway prerequisites missing; gateway parked, /readyz reports down"
             );
-            None
         }
+        None
     };
 
     let http = serve(

@@ -37,20 +37,6 @@ impl ChannelOperation {
             Self::Unlock => ModerationAction::Unlock,
         }
     }
-
-    fn count(self) -> Option<i64> {
-        match self {
-            Self::Purge { count } => i64::try_from(count).ok(),
-            _ => None,
-        }
-    }
-
-    fn seconds(self) -> Option<i64> {
-        match self {
-            Self::Slowmode { seconds } => i64::try_from(seconds).ok(),
-            _ => None,
-        }
-    }
 }
 
 /// Parsed website fields; construct only after request authorization. The actor
@@ -62,6 +48,8 @@ pub struct InternalChannelRequest {
     channel_id: String,
     reason: String,
     duration_seconds: Option<i64>,
+    count: Option<i64>,
+    seconds: Option<i64>,
 }
 
 impl InternalChannelRequest {
@@ -131,6 +119,8 @@ impl InternalChannelRequest {
             channel_id,
             reason,
             duration_seconds: integer("duration_seconds")?,
+            count,
+            seconds,
         })
     }
 
@@ -140,7 +130,7 @@ impl InternalChannelRequest {
         body_hash(json!({
             "action": self.action().action_name(), "guildId": guild_id,
             "targetId": null, "channelId": self.channel_id, "reason": self.reason,
-            "durationSeconds": self.duration_seconds, "count": self.operation.count(), "seconds": self.operation.seconds(),
+            "durationSeconds": self.duration_seconds, "count": self.count, "seconds": self.seconds,
         }).to_string().as_bytes())
     }
 
@@ -276,8 +266,8 @@ impl InternalChannelExecutor {
             bot_highest_role_position: 0,
             reason: request.reason.clone(),
             duration_seconds: None,
-            count: request.operation.count().and_then(|n| n.try_into().ok()),
-            seconds: request.operation.seconds().and_then(|n| n.try_into().ok()),
+            count: request.count.and_then(|n| n.try_into().ok()),
+            seconds: request.seconds.and_then(|n| n.try_into().ok()),
         };
         assert_moderation_allowed(&policy_request, &self.config.policy)
             .map_err(|e| error(ErrorCode::ActionNotAllowed, e.to_string()))?;
@@ -365,8 +355,8 @@ impl InternalChannelExecutor {
             idempotency_key: idempotency_key.to_owned(),
             metadata_json: json!({
                 "duration_seconds": request.duration_seconds,
-                "count": request.operation.count(),
-                "seconds": request.operation.seconds(),
+                "count": request.count,
+                "seconds": request.seconds,
                 "affected": null,
             })
             .to_string(),
@@ -576,8 +566,8 @@ impl InternalChannelExecutor {
         audit.outcome = outcome.name().to_owned();
         let mut metadata = json!({
             "duration_seconds": request.duration_seconds,
-            "count": request.operation.count(),
-            "seconds": request.operation.seconds(),
+            "count": request.count,
+            "seconds": request.seconds,
             "affected": affected,
         });
         let mut stored = json!({"outcome": audit.outcome, "affected": affected});
