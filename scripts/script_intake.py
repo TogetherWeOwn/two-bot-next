@@ -1,14 +1,18 @@
+from collections.abc import Callable, Mapping
 import json
 import math
 import re
+from typing import Any
 import urllib.request
 
 METRICS_BODY_BYTES = 128 * 1024
 
+JsonObject = dict[str, object]
+
 _JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
 
 
-def json_depth_exceeds(text, limit):
+def json_depth_exceeds(text: str, limit: int) -> bool:
     depth = 0
     for match in _JSON_TOKEN.finditer(text):
         token = match.group()
@@ -21,8 +25,13 @@ def json_depth_exceeds(text, limit):
     return False
 
 
-def unique_object(pairs, *, error=ValueError, message="duplicate JSON object key"):
-    result = {}
+def unique_object(
+    pairs: list[tuple[str, object]],
+    *,
+    error: type[Exception] = ValueError,
+    message: str | Callable[[str], str] = "duplicate JSON object key",
+) -> JsonObject:
+    result: JsonObject = {}
     for key, value in pairs:
         if key in result:
             raise error(message(key) if callable(message) else message)
@@ -30,18 +39,23 @@ def unique_object(pairs, *, error=ValueError, message="duplicate JSON object key
     return result
 
 
-def _reject_constant(_value):
+def _reject_constant(_value: str) -> float:
     raise ValueError("non-finite JSON number")
 
 
-def _finite_float(text):
+def _finite_float(text: str) -> float:
     value = float(text)
     if not math.isfinite(value):
         raise ValueError("non-finite JSON number")
     return value
 
 
-def decode_legacy_json(raw, *, max_depth=None, **options):
+def decode_legacy_json(
+    raw: str | bytes | bytearray,
+    *,
+    max_depth: int | None = None,
+    **options: Any,
+) -> object:
     if max_depth is not None:
         # Match json.loads' byte encoding detection, including UTF-16/32 BOMs.
         if isinstance(raw, (bytes, bytearray)):
@@ -51,37 +65,175 @@ def decode_legacy_json(raw, *, max_depth=None, **options):
     return json.loads(raw, **options)
 
 
-def decode_json(raw, *, max_depth=64):
+def decode_json(raw: str | bytes | bytearray, *, max_depth: int | None = 64) -> object:
     if max_depth is None:
         raise ValueError("missing JSON nesting limit")
     return decode_legacy_json(raw, max_depth=max_depth, object_pairs_hook=unique_object,
                               parse_constant=_reject_constant, parse_float=_finite_float)
 
 
-def read_with_overflow(stream, byte_limit):
+def expect_object(
+    value: object,
+    *,
+    label: str = "JSON payload",
+    error: type[Exception] = ValueError,
+) -> JsonObject:
+    if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
+        raise error(f"{label} must be a JSON object")
+    return value
+
+
+def expect_list(
+    value: object,
+    *,
+    label: str = "JSON payload",
+    error: type[Exception] = ValueError,
+) -> list[object]:
+    if not isinstance(value, list):
+        raise error(f"{label} must be a JSON array")
+    return value
+
+
+def require_field(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    label: str = "JSON object",
+    error: type[Exception] = ValueError,
+) -> object:
+    if key not in obj:
+        raise error(f"{label} missing required field {key!r}")
+    return obj[key]
+
+
+def require_str(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    label: str = "JSON object",
+    non_empty: bool = False,
+    error: type[Exception] = ValueError,
+) -> str:
+    value = require_field(obj, key, label=label, error=error)
+    if not isinstance(value, str) or (non_empty and not value):
+        kind = "non-empty string" if non_empty else "string"
+        raise error(f"{label}.{key} must be a {kind}")
+    return value
+
+
+def require_bool(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    label: str = "JSON object",
+    error: type[Exception] = ValueError,
+) -> bool:
+    value = require_field(obj, key, label=label, error=error)
+    if not isinstance(value, bool):
+        raise error(f"{label}.{key} must be a boolean")
+    return value
+
+
+def require_int(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    label: str = "JSON object",
+    low: int | None = None,
+    high: int | None = None,
+    error: type[Exception] = ValueError,
+) -> int:
+    value = require_field(obj, key, label=label, error=error)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise error(f"{label}.{key} must be an integer")
+    if (low is not None and value < low) or (high is not None and value > high):
+        raise error(f"{label}.{key} is out of bounds")
+    return value
+
+
+def require_nullable_int(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    label: str = "JSON object",
+    low: int | None = None,
+    high: int | None = None,
+    error: type[Exception] = ValueError,
+) -> int | None:
+    value = require_field(obj, key, label=label, error=error)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise error(f"{label}.{key} must be an integer or null")
+    if (low is not None and value < low) or (high is not None and value > high):
+        raise error(f"{label}.{key} is out of bounds")
+    return value
+
+
+def require_object(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    label: str = "JSON object",
+    error: type[Exception] = ValueError,
+) -> JsonObject:
+    return expect_object(require_field(obj, key, label=label, error=error), label=f"{label}.{key}", error=error)
+
+
+def require_list(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    label: str = "JSON object",
+    error: type[Exception] = ValueError,
+) -> list[object]:
+    return expect_list(require_field(obj, key, label=label, error=error), label=f"{label}.{key}", error=error)
+
+
+def optional_str(
+    obj: Mapping[str, object],
+    key: str,
+    *,
+    label: str = "JSON object",
+    error: type[Exception] = ValueError,
+) -> str | None:
+    if key not in obj or obj[key] is None:
+        return None
+    value = obj[key]
+    if not isinstance(value, str):
+        raise error(f"{label}.{key} must be a string or null")
+    return value
+
+
+def read_with_overflow(stream: Any, byte_limit: int) -> Any:
     if byte_limit < 0:
         raise ValueError("negative input byte limit")
     return stream.read(byte_limit + 1)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, response, code, message, headers, new_url):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
 class _EarlyRefusal(_NoRedirect):
-    def __init__(self, error):
+    def __init__(self, error: Callable[[], Exception]):
         self._error = error
 
-    def http_error_302(self, request, response, code, message, headers):
-        response.close()
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
         raise self._error()
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-def no_redirect_opener(*, https_handler=None, use_proxy=True, redirect_error=None):
-    handlers = [] if https_handler is None else [https_handler]
+def no_redirect_opener(
+    *,
+    https_handler: Any = None,
+    use_proxy: bool = True,
+    redirect_error: Callable[[], Exception] | None = None,
+) -> urllib.request.OpenerDirector:
+    handlers: list[Any] = [] if https_handler is None else [https_handler]
     if not use_proxy:
         handlers.append(urllib.request.ProxyHandler({}))
     handlers.append(_NoRedirect() if redirect_error is None else _EarlyRefusal(redirect_error))

@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
@@ -12,7 +13,17 @@ from urllib.response import addinfourl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import slow_burn_tracker as tracker
 import staging_voice_synthetic as voice
-from script_intake import decode_json, decode_legacy_json, no_redirect_opener
+from script_intake import (
+    decode_json,
+    decode_legacy_json,
+    expect_list,
+    expect_object,
+    no_redirect_opener,
+    require_bool,
+    require_int,
+    require_nullable_int,
+    require_str,
+)
 sys.path.pop(0)
 
 class ScriptIntakeTests(unittest.TestCase):
@@ -73,3 +84,46 @@ class ScriptIntakeTests(unittest.TestCase):
         response = addinfourl(BytesIO(b"synthetic body"), headers, url, code)
         response.msg = "redirect"
         return response
+
+    def test_typed_json_boundary_rejects_missing_nullable_field_like_3580(self):
+        @dataclass(frozen=True)
+        class LiveSequence:
+            table: str
+            column: str
+            sequence: str
+            readable: bool
+            last_value: int | None
+
+        def parse_row(raw: object) -> LiveSequence:
+            obj = expect_object(raw, label="sequence row")
+            return LiveSequence(
+                table=require_str(obj, "table", label="sequence row", non_empty=True),
+                column=require_str(obj, "column", label="sequence row", non_empty=True),
+                sequence=require_str(obj, "sequence", label="sequence row", non_empty=True),
+                readable=require_bool(obj, "readable", label="sequence row"),
+                last_value=require_nullable_int(obj, "last_value", label="sequence row"),
+            )
+
+        rows = expect_list(
+            decode_json(
+                '[{"table":"music_favorites","column":"id","sequence":"s","readable":true,"last_value":null},'
+                '{"table":"music_playlists","column":"id","sequence":"p","readable":true,"last_value":7}]'
+            ),
+            label="sequences",
+        )
+        parsed = [parse_row(row) for row in rows]
+        self.assertEqual(parsed[0].last_value, None)
+        self.assertEqual(parsed[1].last_value, 7)
+
+        missing = decode_json('{"table":"music_favorites","column":"id","sequence":"s","readable":true}')
+        with self.assertRaisesRegex(ValueError, "sequence row missing required field 'last_value'"):
+            parse_row(missing)
+
+        bool_val = decode_json(
+            '{"table":"music_favorites","column":"id","sequence":"s","readable":true,"last_value":true}'
+        )
+        with self.assertRaisesRegex(ValueError, r"sequence row\.last_value must be an integer or null"):
+            parse_row(bool_val)
+
+        with self.assertRaisesRegex(ValueError, r"item\.count must be an integer"):
+            require_int({"count": True}, "count", label="item")

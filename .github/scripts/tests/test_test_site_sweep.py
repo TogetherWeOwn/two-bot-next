@@ -61,6 +61,11 @@ class T(unittest.TestCase):
         run(cf, "--apply", "--only", "ts-two-bot-next-pr1", prs={1: "closed", 2: "closed"})
         self.assertEqual(cf.deleted, ["workers/scripts/ts-two-bot-next-pr1-api?force=true"])
 
+    def test_missing_cloudflare_field_gives_clear_runtime_error(self):
+        cf = FakeCF(d1=[{"name": "ts-two-bot-next-pr42-db"}])
+        with self.assertRaisesRegex(RuntimeError, "d1 database missing required field 'uuid'"):
+            run(cf, "--apply", prs={42: "merged"})
+
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
         cf = FakeCF(kv=[{"title": "ts-two-bot-next-cache-kv", "id": "k1"}])
