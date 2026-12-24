@@ -3,13 +3,47 @@ set -euo pipefail
 
 root="$(git rev-parse --show-toplevel)"
 git_dir="$(git rev-parse --absolute-git-dir)"
+common_dir="$(cd "$root" && cd "$(git -C "$root" rev-parse --git-common-dir)" && pwd)"
 chained="$git_dir/two-bot-chained-hooks"
 upstream_marker="$chained/.upstream-hooks-path"
+
+enable_worktree_config() {
+  local common_cfg="$common_dir/config"
+  local main_wt_cfg="$common_dir/config.worktree"
+
+  if [ "$(git config --file "$common_cfg" --bool --get extensions.worktreeConfig 2>/dev/null || true)" = "true" ]; then
+    return 0
+  fi
+
+  local bare_val=""
+  bare_val="$(git config --file "$common_cfg" --bool --get core.bare 2>/dev/null || true)"
+  if [ "$bare_val" = "true" ]; then
+    git config --file "$main_wt_cfg" core.bare true
+  fi
+
+  local worktree_val=""
+  worktree_val="$(git config --file "$common_cfg" --get core.worktree 2>/dev/null || true)"
+  if [ -n "$worktree_val" ]; then
+    git config --file "$main_wt_cfg" core.worktree "$worktree_val"
+  fi
+
+  git config --file "$common_cfg" extensions.worktreeConfig true
+
+  if [ "$bare_val" = "true" ]; then
+    git config --file "$common_cfg" --unset-all core.bare
+  fi
+  if [ -n "$worktree_val" ]; then
+    git config --file "$common_cfg" --unset-all core.worktree
+  fi
+}
 
 current="$(git config --type=path --get core.hooksPath 2>/dev/null || true)"
 
 if [ -z "$current" ]; then
-  if [ "$(git config --bool --get extensions.worktreeConfig 2>/dev/null || true)" = "true" ]; then
+  if [ "$git_dir" != "$common_dir" ]; then
+    enable_worktree_config
+    git config --worktree core.hooksPath .githooks
+  elif [ "$(git config --bool --get extensions.worktreeConfig 2>/dev/null || true)" = "true" ]; then
     git config --worktree core.hooksPath .githooks
   else
     git config core.hooksPath .githooks
@@ -43,6 +77,11 @@ if [ "$current" = "$chained" ]; then
 fi
 
 mkdir -p "$chained"
+for existing in "$chained"/*; do
+  [ -f "$existing" ] || [ -L "$existing" ] || continue
+  rm -f -- "$existing"
+done
+rm -f -- "$upstream_marker"
 printf '%s\n' "$current" > "$upstream_marker"
 
 if [ -d "$current" ]; then
@@ -53,7 +92,13 @@ if [ -d "$current" ]; then
       pre-commit|pre-push|*.conf|*.previous|tmp*) continue ;;
     esac
     if [ -x "$entry" ] && [ ! -d "$entry" ]; then
-      ln -sfn "$entry" "$chained/$name"
+      target_q="$(printf '%q' "$entry")"
+      cat > "$chained/$name" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec $target_q "\$@"
+EOF
+      chmod 0755 "$chained/$name"
     fi
   done
 fi
@@ -98,7 +143,5 @@ exec make --no-print-directory staged-migrations
 EOF
 chmod 0755 "$chained/pre-commit"
 
-if [ "$(git config --bool --get extensions.worktreeConfig 2>/dev/null || true)" != "true" ]; then
-  git config extensions.worktreeConfig true
-fi
+enable_worktree_config
 git config --worktree core.hooksPath "$chained"

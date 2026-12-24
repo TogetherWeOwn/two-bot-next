@@ -22,7 +22,17 @@ Subcommands:
 EOF
 }
 
+ensure_rust_toolchain() {
+  if [ "${TWO_BOT_TOOLCHAIN_READY:-}" = "$PWD" ]; then
+    return 0
+  fi
+  cargo --version >/dev/null
+  TWO_BOT_TOOLCHAIN_READY="$PWD"
+  export TWO_BOT_TOOLCHAIN_READY
+}
+
 run_fmt() {
+  ensure_rust_toolchain
   local packages
   if ! packages="$(
     cargo metadata --no-deps --format-version 1 2>/dev/null \
@@ -95,11 +105,50 @@ run_rustdoc() {
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 }
 
+run_lane_step() {
+  local target_dir="$1"
+  local subcmd="$2"
+  local jobs="$3"
+  if [ -n "$jobs" ]; then
+    env CARGO_BUILD_JOBS="$jobs" CARGO_TARGET_DIR="$target_dir" CARGO_BUILD_BUILD_DIR="$target_dir/build" \
+      bash "$SELF_PATH" "$subcmd"
+  else
+    env CARGO_TARGET_DIR="$target_dir" CARGO_BUILD_BUILD_DIR="$target_dir/build" \
+      bash "$SELF_PATH" "$subcmd"
+  fi
+}
+
 run_parallel_lanes() {
   local include_fmt="$1"
   local target_root="${CARGO_TARGET_DIR:-$PWD/target}"
   local clippy_dir="$target_root/clippy"
   local check_dir="$target_root/check"
+
+  ensure_rust_toolchain
+
+  local low_mem=0
+  local lane_jobs="${CARGO_BUILD_JOBS:-}"
+  if [ -r /proc/meminfo ]; then
+    local mem_kb=""
+    mem_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    if [ -n "$mem_kb" ] && [ "$mem_kb" -le 12582912 ]; then
+      low_mem=1
+      if [ -z "$lane_jobs" ]; then
+        local cpus
+        cpus="$(nproc 2>/dev/null || echo 4)"
+        if [ "$cpus" -gt 1 ]; then
+          lane_jobs=$(( cpus / 2 ))
+        else
+          lane_jobs=1
+        fi
+      fi
+    fi
+  fi
+
+  local stagger_cold=0
+  if [ "$low_mem" -eq 1 ] && { [ ! -d "$clippy_dir/build" ] || [ ! -d "$check_dir/build" ]; }; then
+    stagger_cold=1
+  fi
 
   export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-none}"
   export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-none}"
@@ -117,26 +166,59 @@ run_parallel_lanes() {
       pid_fmt=$!
     fi
 
-    (
-      env CARGO_TARGET_DIR="$clippy_dir" CARGO_BUILD_BUILD_DIR="$clippy_dir/build" \
-        bash "$SELF_PATH" clippy-workspace
-      env CARGO_TARGET_DIR="$clippy_dir" CARGO_BUILD_BUILD_DIR="$clippy_dir/build" \
-        bash "$SELF_PATH" clippy-core-db
-    ) >"$tmpdir/clippy.log" 2>&1 &
-    local pid_clippy=$!
-
-    (
-      env CARGO_TARGET_DIR="$check_dir" CARGO_BUILD_BUILD_DIR="$check_dir/build" \
-        bash "$SELF_PATH" check-bot-test
-      env CARGO_TARGET_DIR="$check_dir" CARGO_BUILD_BUILD_DIR="$check_dir/build" \
-        bash "$SELF_PATH" rustdoc
-    ) >"$tmpdir/check.log" 2>&1 &
-    local pid_check=$!
-
     local failed=0
     local rc_fmt=0
     local rc_clippy=0
     local rc_check=0
+
+    if [ "$stagger_cold" -eq 1 ]; then
+      (
+        run_lane_step "$clippy_dir" clippy-workspace "" && \
+        run_lane_step "$clippy_dir" clippy-core-db ""
+      ) >"$tmpdir/clippy.log" 2>&1 || rc_clippy=$?
+
+      if [ -n "$pid_fmt" ]; then
+        wait "$pid_fmt" || rc_fmt=$?
+        if [ "$rc_fmt" -ne 0 ]; then
+          failed=1
+          printf '=== Check formatting failed (exit %s) ===\n' "$rc_fmt" >&2
+          cat "$tmpdir/fmt.log" >&2
+        fi
+      fi
+
+      if [ "$rc_clippy" -ne 0 ]; then
+        failed="$rc_clippy"
+        printf '=== Check lints failed (exit %s) ===\n' "$rc_clippy" >&2
+        cat "$tmpdir/clippy.log" >&2
+        exit "$failed"
+      fi
+
+      (
+        run_lane_step "$check_dir" check-bot-test "" && \
+        run_lane_step "$check_dir" rustdoc ""
+      ) >"$tmpdir/check.log" 2>&1 || rc_check=$?
+
+      if [ "$rc_check" -ne 0 ]; then
+        if [ "$failed" -eq 0 ] || [ "$rc_check" -eq 75 ]; then
+          failed="$rc_check"
+        fi
+        printf '=== Check two-bot tests / rustdoc failed (exit %s) ===\n' "$rc_check" >&2
+        cat "$tmpdir/check.log" >&2
+      fi
+      exit "$failed"
+    fi
+
+    (
+      run_lane_step "$clippy_dir" clippy-workspace "$lane_jobs"
+      run_lane_step "$clippy_dir" clippy-core-db "$lane_jobs"
+    ) >"$tmpdir/clippy.log" 2>&1 &
+    local pid_clippy=$!
+
+    (
+      run_lane_step "$check_dir" check-bot-test "$lane_jobs"
+      run_lane_step "$check_dir" rustdoc "$lane_jobs"
+    ) >"$tmpdir/check.log" 2>&1 &
+    local pid_check=$!
 
     if [ -n "$pid_fmt" ]; then
       wait "$pid_fmt" || rc_fmt=$?
@@ -153,18 +235,14 @@ run_parallel_lanes() {
     if [ "$rc_clippy" -eq 75 ] && [ "$rc_check" -ne 75 ]; then
       rc_clippy=0
       (
-        env CARGO_TARGET_DIR="$clippy_dir" CARGO_BUILD_BUILD_DIR="$clippy_dir/build" \
-          bash "$SELF_PATH" clippy-workspace && \
-        env CARGO_TARGET_DIR="$clippy_dir" CARGO_BUILD_BUILD_DIR="$clippy_dir/build" \
-          bash "$SELF_PATH" clippy-core-db
+        run_lane_step "$clippy_dir" clippy-workspace "" && \
+        run_lane_step "$clippy_dir" clippy-core-db ""
       ) >"$tmpdir/clippy.log" 2>&1 || rc_clippy=$?
     elif [ "$rc_check" -eq 75 ] && [ "$rc_clippy" -ne 75 ]; then
       rc_check=0
       (
-        env CARGO_TARGET_DIR="$check_dir" CARGO_BUILD_BUILD_DIR="$check_dir/build" \
-          bash "$SELF_PATH" check-bot-test && \
-        env CARGO_TARGET_DIR="$check_dir" CARGO_BUILD_BUILD_DIR="$check_dir/build" \
-          bash "$SELF_PATH" rustdoc
+        run_lane_step "$check_dir" check-bot-test "" && \
+        run_lane_step "$check_dir" rustdoc ""
       ) >"$tmpdir/check.log" 2>&1 || rc_check=$?
     fi
 
@@ -197,7 +275,10 @@ resolve_base_oid() {
     if [ "$explicit_base" = "none" ]; then
       return 0
     fi
-    git -C "$root" rev-parse --verify "${explicit_base}^{commit}"
+    if ! git -C "$root" rev-parse --verify "${explicit_base}^{commit}"; then
+      printf 'Push refused: invalid --base revision: %s\n' "$explicit_base" >&2
+      return 1
+    fi
     return 0
   fi
 
@@ -205,7 +286,10 @@ resolve_base_oid() {
     if [ "$TWO_BOT_BASE_REF" = "none" ]; then
       return 0
     fi
-    git -C "$root" rev-parse --verify "${TWO_BOT_BASE_REF}^{commit}"
+    if ! git -C "$root" rev-parse --verify "${TWO_BOT_BASE_REF}^{commit}"; then
+      printf 'Push refused: invalid TWO_BOT_BASE_REF revision: %s\n' "$TWO_BOT_BASE_REF" >&2
+      return 1
+    fi
     return 0
   fi
 
@@ -220,7 +304,7 @@ resolve_base_oid() {
     if [ -n "$configured" ] && git -C "$root" rev-parse --verify -q "${configured}^{commit}" >/dev/null; then
       if [ "$configured" != "refs/remotes/origin/main" ] || [ -z "$remote_name" ]; then
         git -C "$root" rev-parse --verify "${configured}^{commit}"
-        return 0
+        return $?
       fi
     fi
     configured="$(git -C "$root" config --get "branch.$branch.gh-merge-base" 2>/dev/null || true)"
@@ -229,7 +313,7 @@ resolve_base_oid() {
       for candidate in "refs/remotes/${remote_name:-origin}/$configured" "refs/remotes/origin/$configured" "$configured"; do
         if git -C "$root" rev-parse --verify -q "${candidate}^{commit}" >/dev/null; then
           git -C "$root" rev-parse --verify "${candidate}^{commit}"
-          return 0
+          return $?
         fi
       done
     fi
@@ -239,7 +323,7 @@ resolve_base_oid() {
     if timeout 15 git -C "$root" fetch --no-tags --quiet "$remote_name" main >/dev/null 2>&1; then
       if git -C "$root" rev-parse --verify -q "FETCH_HEAD^{commit}" >/dev/null; then
         git -C "$root" rev-parse --verify "FETCH_HEAD^{commit}"
-        return 0
+        return $?
       fi
     fi
   fi
@@ -248,7 +332,7 @@ resolve_base_oid() {
   for fallback in "refs/remotes/${remote_name:-origin}/main" "refs/remotes/origin/main" "refs/heads/main"; do
     if git -C "$root" rev-parse --verify -q "${fallback}^{commit}" >/dev/null; then
       git -C "$root" rev-parse --verify "${fallback}^{commit}"
-      return 0
+      return $?
     fi
   done
   return 0
@@ -541,8 +625,63 @@ PY
     "python3 -c 'import base64, sys; exec(compile(base64.b64decode(sys.argv[1]), \"sync\", \"exec\"))' '$extractor_b64' '$remote_root'" || return $?
 
   local remote_runner="$remote_root/tree/$runner_rel"
-  boat exec "$boat_id" --timeout 0 --cwd "$remote_root/tree" \
-    "CARGO_TARGET_DIR='$remote_root/target' bash '$remote_runner' all" || return $?
+  python3 - "$boat_id" "$remote_root/tree" "CARGO_TARGET_DIR='$remote_root/target' bash '$remote_runner' all" <<'PY' || return $?
+import json
+import subprocess
+import sys
+
+boat_id, cwd, remote_cmd = sys.argv[1:4]
+proc = subprocess.Popen(
+    ["boat", "exec", boat_id, "--timeout", "0", "--cwd", cwd, remote_cmd],
+    stdout=subprocess.PIPE,
+    text=True,
+    bufsize=1,
+)
+assert proc.stdout is not None
+for raw_line in proc.stdout:
+    stripped = raw_line.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            frame = json.loads(stripped)
+        except ValueError:
+            frame = None
+        if isinstance(frame, dict):
+            ftype = frame.get("type")
+            if ftype == "stdout" and isinstance(frame.get("data"), str):
+                sys.stdout.write(frame["data"])
+                sys.stdout.flush()
+                continue
+            if ftype == "stderr" and isinstance(frame.get("data"), str):
+                sys.stderr.write(frame["data"])
+                sys.stderr.flush()
+                continue
+            if ftype == "attached":
+                continue
+            if ftype == "exit":
+                if frame.get("oomKilled"):
+                    sys.stderr.write("boat exec: remote command killed by OOM\n")
+                    sys.stderr.flush()
+                elif frame.get("signal"):
+                    sys.stderr.write(f"boat exec: remote command terminated by signal {frame['signal']}\n")
+                    sys.stderr.flush()
+                continue
+            if frame.get("event") == "error" and isinstance(frame.get("error"), str):
+                sys.stderr.write(f"boat exec: {frame['error']}\n")
+                sys.stderr.flush()
+                continue
+            if "stdout" in frame or "stderr" in frame:
+                if isinstance(frame.get("stdout"), str) and frame["stdout"]:
+                    sys.stdout.write(frame["stdout"])
+                    sys.stdout.flush()
+                if isinstance(frame.get("stderr"), str) and frame["stderr"]:
+                    sys.stderr.write(frame["stderr"])
+                    sys.stderr.flush()
+                continue
+    sys.stdout.write(raw_line)
+    sys.stdout.flush()
+
+sys.exit(proc.wait())
+PY
 }
 
 check_one_commit() {
@@ -556,7 +695,9 @@ check_one_commit() {
   local explicit_base="$8"
 
   local base_oid=""
-  base_oid="$(resolve_base_oid "$root" "$remote_name" "$local_ref" "$remote_ref" "$explicit_base")"
+  if ! base_oid="$(resolve_base_oid "$root" "$remote_name" "$local_ref" "$remote_ref" "$explicit_base")"; then
+    return 1
+  fi
 
   local tree_oid=""
   if [ -n "$base_oid" ] && ! git -C "$root" merge-base --is-ancestor "$base_oid" "$local_oid"; then
