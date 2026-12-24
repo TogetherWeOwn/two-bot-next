@@ -3,18 +3,23 @@
 //! The runtime owns event/panel claims, renewal, intent, compensation and audit.
 //! A role step reserves the shared paced lane, checks ownership immediately
 //! before sending, and checks it again after the single bounded exchange. No
-//! retry can escape those fences. An accepted exchange with lost ownership is
-//! still an observed effect, not success of the enclosing self-role operation.
+//! retry can escape those fences: an attempt that the lane refused was never
+//! sent, and ownership is checked again before the next one. An accepted
+//! exchange with lost ownership is still an observed effect, not success of the
+//! enclosing self-role operation.
 
-use super::{ActionExecutor, RawResponse, MODERATION_TIMEOUT_MS};
+use super::{ActionExecutor, RawResponse, BLOCKED_RETRY_SLEEP_MS, MODERATION_TIMEOUT_MS};
 use crate::ratelimit_guard::GuardError;
 use serde::{de::DeserializeOwned, Deserialize};
 use std::{collections::HashSet, future::Future, time::Duration};
 use twilight_http::request::{Request, TryIntoRequest};
 use twilight_model::id::{marker::GenericMarker, Id};
-use two_bot_core::self_roles::{
-    is_snowflake, validate_self_role_dispatch, ChannelOverwrite, ChannelSnapshot, DispatchCheck,
-    DispatchFailure, DispatchRole, SelfRolePanel,
+use two_bot_core::{
+    self_roles::{
+        is_snowflake, validate_self_role_dispatch, ChannelOverwrite, ChannelSnapshot,
+        DispatchCheck, DispatchFailure, DispatchRole, SelfRolePanel,
+    },
+    send_admission::AdmissionError,
 };
 
 /// Scalar errors only: neither provider bodies nor transport detail reach logs.
@@ -193,12 +198,28 @@ impl ActionExecutor {
         // permit taken and orphan the lane. It still collects the bounded
         // body, so a truncated member document stays `Ambiguous`, never a
         // parsed partial snapshot.
-        let (response, _) = self
-            .send_admitted_within(request, Duration::from_millis(MODERATION_TIMEOUT_MS))
-            .await
-            .map_err(|_| SelfRoleRestError::Ambiguous)?;
+        let (response, _) = loop {
+            let sent = self
+                .send_admitted_within(request, Duration::from_millis(MODERATION_TIMEOUT_MS))
+                .await;
+            match sent {
+                Err(error) if error.is_admission_blocked() && self.wait_for_lane().await => {}
+                sent => break sent.map_err(|_| SelfRoleRestError::Ambiguous)?,
+            }
+        };
         status(&response)?;
         Ok((lane, response))
+    }
+
+    /// Pause before another attempt for a lane refusal. `false`: do not try again.
+    async fn wait_for_lane(&self) -> bool {
+        let waits = self
+            .self_roles_wait_until
+            .is_some_and(|end| tokio::time::Instant::now() < end);
+        if waits {
+            tokio::time::sleep(Duration::from_millis(BLOCKED_RETRY_SLEEP_MS)).await;
+        }
+        waits
     }
 
     /// Reaction removes carry no member, and adds may carry stale member data.
@@ -395,17 +416,31 @@ impl ActionExecutor {
             return Err(guard_error(error));
         }
         self.stamp_paced_lane(&mut lane, false);
-        let (result, response_status) =
-            match tokio::time::timeout(self.inner.moderation_timeout, self.send_status(&request))
-                .await
-            {
-                Ok(Ok(204)) => (Ok(()), Some(204)),
-                Ok(Ok(code)) => (
-                    status_code(code).and(Err(SelfRoleRestError::Ambiguous)),
-                    Some(code),
-                ),
-                _ => (Err(SelfRoleRestError::Ambiguous), None),
-            };
+        let sent = loop {
+            let sent =
+                tokio::time::timeout(self.inner.moderation_timeout, self.send_status(&request))
+                    .await;
+            let refused = matches!(&sent, Ok(Err(detail))
+                if *detail == AdmissionError::Blocked.to_string());
+            if !refused || !self.wait_for_lane().await {
+                break sent;
+            }
+            // Ownership may have changed during the wait.
+            if !owns().await? {
+                return Err(SelfRoleRestError::StaleClaim);
+            }
+            if let Err(error) = self.inner.transport.guard.check_now(false) {
+                return Err(guard_error(error));
+            }
+        };
+        let (result, response_status) = match sent {
+            Ok(Ok(204)) => (Ok(()), Some(204)),
+            Ok(Ok(code)) => (
+                status_code(code).and(Err(SelfRoleRestError::Ambiguous)),
+                Some(code),
+            ),
+            _ => (Err(SelfRoleRestError::Ambiguous), None),
+        };
         let owned_after = owns().await.unwrap_or(false);
         Ok(RoleExchange {
             result,

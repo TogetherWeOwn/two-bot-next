@@ -92,7 +92,9 @@ until the durable hold allows it.
   the call again for up to six seconds. An attempt that gets the lane after that gives it
   back unused. Interaction callbacks, interaction edits and answers to text commands such
   as `!faq` try again for up to 2.5 seconds. If the lane stays busy, a text command writes
-  a `failed` audit row with the reason `not_sent`.
+  a `failed` audit row with the reason `not_sent`. A callback that gets the lane in that
+  time keeps its full five seconds for the answer: one cut off on the wire would hold the
+  lane until its lease ends. A lobby card's role change tries again for up to five seconds.
 
   Some calls never wait for a lookup:
 

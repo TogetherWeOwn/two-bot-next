@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 use two_bot_core::{
     lobby_beacon::Quiet,
     self_roles::{PanelMode, SelfRoleOption, SelfRolePanel},
@@ -6,6 +7,32 @@ use two_bot_core::{
 use two_bot_discord::lobby_beacon::{decode, modal, Action};
 
 const UNAVAILABLE: &str = "That lobby control is no longer available.";
+/// How long an acknowledged role press waits for a busy send lane.
+const ROLE_LANE_WAIT: Duration = Duration::from_secs(5);
+const ROLE_BUSY: &str = "A role change is in progress. Try again shortly.";
+
+/// A member's one role press at a time. A repeat press that ran after the
+/// first would undo it.
+struct RolePress {
+    service: Arc<LobbyBeacons>,
+    member: u64,
+}
+
+impl RolePress {
+    fn begin(service: &Arc<LobbyBeacons>, member: u64) -> Option<Self> {
+        let started = service.state().role_presses.insert(member);
+        started.then(|| Self {
+            service: Arc::clone(service),
+            member,
+        })
+    }
+}
+
+impl Drop for RolePress {
+    fn drop(&mut self) {
+        self.service.state().role_presses.remove(&self.member);
+    }
+}
 
 impl LobbyBeacons {
     pub(in crate::voice_rooms) fn dispatch(
@@ -13,6 +40,7 @@ impl LobbyBeacons {
         interaction: &Interaction,
         identities: &two_bot_discord::command_identity::CommandIdentities,
         admission: &ResponderAdmission,
+        received: tokio::time::Instant,
     ) -> bool {
         if interaction.guild_id.map(Id::get) != Some(self.guild) {
             return false;
@@ -32,16 +60,24 @@ impl LobbyBeacons {
         if bot.is_some_and(|bot| bot != interaction.application_id.get()) {
             return true;
         }
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
         let Ok(permit) = Arc::clone(&admission.permits).try_acquire_owned() else {
             admission.record_drop(interaction.id.get());
+            // Ready on its first poll, so the record needs no task.
+            let dropped = async { record_failure("lobby_dropped") };
+            let _ = two_bot_discord::flow::in_flow(flow, dropped).now_or_never();
             return true;
         };
         let member = member.id.get();
+        // Claimed here, in arrival order, so a burst never runs twice.
+        let is_role = matches!(action, Action::Role);
+        let role_press = is_role.then(|| RolePress::begin(self, member)).flatten();
+        let repeated = is_role && role_press.is_none();
         let interaction = interaction.clone();
         let service = Arc::clone(self);
-        let flow = two_bot_discord::flow::interaction_meta(&interaction);
         tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
             let _permit = permit;
+            let _role_press = role_press;
             let Some(bot) = bot else {
                 record_failure("lobby_state");
                 return;
@@ -49,38 +85,42 @@ impl LobbyBeacons {
             let source = |starter| {
                 id.is_none_or(|id| service.authorized(&interaction, id, member, bot, starter))
             };
-            let authorized = source(!matches!(action, Action::Role));
-            if let (Some(id), Action::Modal { quiet }) = (id, &action) {
-                let response = authorized
-                    .then(|| modal(id, *quiet))
-                    .flatten()
-                    .unwrap_or_else(|| ephemeral_no_mentions_response(UNAVAILABLE));
-                let sent = service
-                    .executor
-                    .answer_interaction(interaction.id.get(), &interaction.token, &response)
-                    .await;
-                if sent.is_err() {
-                    record_failure("lobby_delivery");
-                }
-                return;
-            }
-            let response = InteractionResponse {
+            let authorized = source(!is_role);
+            let immediate = match (id, &action) {
+                (Some(id), Action::Modal { quiet }) => Some(
+                    authorized
+                        .then(|| modal(id, *quiet))
+                        .flatten()
+                        .unwrap_or_else(|| ephemeral_no_mentions_response(UNAVAILABLE)),
+                ),
+                _ if repeated => Some(ephemeral_no_mentions_response(ROLE_BUSY)),
+                _ => None,
+            };
+            let answered = immediate.is_some();
+            let response = immediate.unwrap_or_else(|| InteractionResponse {
                 kind: InteractionResponseType::DeferredChannelMessageWithSource,
                 data: Some(InteractionResponseData {
                     flags: Some(MessageFlags::EPHEMERAL),
                     ..InteractionResponseData::default()
                 }),
-            };
-            if service
+            });
+            let sent = service
                 .executor
-                .answer_interaction(interaction.id.get(), &interaction.token, &response)
-                .await
-                .is_err()
-            {
+                .answer_interaction_since_receipt(
+                    interaction.id.get(),
+                    &interaction.token,
+                    &response,
+                    received,
+                )
+                .await;
+            if sent.is_err() {
                 record_failure("lobby_delivery");
                 return;
             }
-            let reply = if authorized && source(!matches!(action, Action::Role)) {
+            if answered {
+                return;
+            }
+            let reply = if authorized && source(!is_role) {
                 match action {
                     Action::Quiet(mode) => service.quiet(member, mode).await,
                     Action::Note(note) => service.note(member, id, note),
@@ -203,13 +243,15 @@ impl LobbyBeacons {
         };
         let Ok(_slot) = self.role_writes.try_lock() else {
             record_failure("lobby_busy");
-            return "A role change is in progress. Try again shortly.";
+            return ROLE_BUSY;
         };
         let guild = self.guild.to_string();
         let user = member.to_string();
         let role = self.settings.role.to_string();
-        let Ok(snapshot) = self
+        let executor = self
             .executor
+            .self_roles_waiting_until(tokio::time::Instant::now() + ROLE_LANE_WAIT);
+        let Ok(snapshot) = executor
             .fetch_self_role_snapshot(&guild, &user, &bot.to_string())
             .await
         else {
@@ -246,8 +288,7 @@ impl LobbyBeacons {
         }
         let add = !snapshot.member_role_ids.contains(&role);
         let still_open = || async { Ok(self.authorized(interaction, id, member, bot, false)) };
-        match self
-            .executor
+        match executor
             .self_role_step(&guild, &user, &role, add, still_open)
             .await
         {
@@ -286,6 +327,17 @@ mod tests {
     const MEMBER: u64 = 100_000_000_000_000_030;
     const BOT: u64 = 100_000_000_000_000_999;
 
+    /// Waits until every dispatched control has finished.
+    async fn settled(admission: &ResponderAdmission) {
+        let every_permit = VOICE_RESPONDER_MAX_IN_FLIGHT as u32;
+        let _permits = tokio::time::timeout(
+            Duration::from_secs(5),
+            admission.permits.acquire_many(every_permit),
+        )
+        .await
+        .expect("every control finished");
+    }
+
     fn control(action: &str, kind: u8, member: u64, source: u64, data: Value) -> Interaction {
         let message = json!({
             "id": source.to_string(), "channel_id": CHANNEL.to_string(), "type": 0,
@@ -323,13 +375,26 @@ mod tests {
         discord_with(|| {}, |_, _| false).await
     }
 
+    /// [`discord`], taking `delay` to answer each interaction callback.
+    async fn discord_slow(delay: Duration) -> Discord {
+        discord_delayed(|| {}, |_, _| false, delay).await
+    }
+
     /// [`discord`], running `on_read` during each member lookup and answering
     /// 403 to every write `refuses` picks.
     async fn discord_with(
         on_read: impl Fn() + Clone + Send + Sync + 'static,
         refuses: fn(&Method, &str) -> bool,
     ) -> Discord {
-        let (request_tx, requests) = tokio::sync::mpsc::channel(8);
+        discord_delayed(on_read, refuses, Duration::ZERO).await
+    }
+
+    async fn discord_delayed(
+        on_read: impl Fn() + Clone + Send + Sync + 'static,
+        refuses: fn(&Method, &str) -> bool,
+        delay: Duration,
+    ) -> Discord {
+        let (request_tx, requests) = tokio::sync::mpsc::channel(64);
         let member_has_role = Arc::new(AtomicBool::new(false));
         let read_roles = Arc::clone(&member_has_role);
         let app = Router::new()
@@ -370,7 +435,11 @@ mod tests {
                     let bytes = axum::body::to_bytes(body, 4096).await.expect("fixture body");
                     let value = serde_json::from_slice::<Value>(&bytes).ok();
                     let answers_message = parts.method == Method::PATCH || path.ends_with("/messages");
+                    let callback = path.ends_with("/callback");
                     request_tx.try_send((parts.method, path, value)).expect("record request");
+                    if callback {
+                        tokio::time::sleep(delay).await;
+                    }
                     if refused {
                         let body = json!({"code": 50013, "message": "synthetic"});
                         (StatusCode::FORBIDDEN, Json(body)).into_response()
@@ -435,6 +504,183 @@ mod tests {
         service
     }
 
+    /// JSON log lines. Unlike the shared capture, they name the interaction.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Everything Discord received for one press, and how the press finished.
+    #[derive(Debug, Default)]
+    struct PressRecord {
+        callbacks: Vec<Value>,
+        edits: Vec<Value>,
+        finished: Vec<(String, String)>,
+    }
+
+    /// Presses `controls` at once through the shared PostgreSQL send lane, each
+    /// with its own ID, counted from 1. Discord takes `delay` per callback.
+    /// Returns what happened to each press and the role writes.
+    async fn press_at_once(
+        controls: Vec<Interaction>,
+        delay: Duration,
+    ) -> (std::collections::BTreeMap<u64, PressRecord>, Vec<Method>) {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
+        let db = two_bot_testsupport::TestDatabase::create(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+        )
+        .await
+        .expect("disposable test database");
+        let (origin, mut requests, server) = discord_slow(delay).await;
+        let lane = two_bot_core::send_admission::PgSendAdmission::new(db.pool().clone(), "fixture")
+            .expect("shared send lane");
+        let executor = two_bot_discord::ActionExecutor::with_admission(
+            "fixture".to_owned(),
+            Some(origin),
+            Arc::new(lane),
+        )
+        .expect("loopback executor");
+        let service = lobby(db.pool().clone(), executor);
+        crate::voice_rooms::tests::tracing_capture::global();
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let admission = ResponderAdmission::new();
+        let identities = two_bot_discord::command_identity::CommandIdentities::default();
+        let received = tokio::time::Instant::now();
+        let count = controls.len() as u64;
+        for (id, mut control) in (1..).zip(controls) {
+            control.id = Id::new(id);
+            control.token = format!("press-{id}");
+            assert!(service.dispatch(&control, &identities, &admission, received));
+        }
+        settled(&admission).await;
+        drop(guard);
+
+        let mut presses: std::collections::BTreeMap<u64, PressRecord> =
+            (1..=count).map(|id| (id, PressRecord::default())).collect();
+        let mut role_writes = Vec::new();
+        while let Ok((method, path, body)) = requests.try_recv() {
+            let Some(id) = path
+                .split('/')
+                .find_map(|part| part.strip_prefix("press-")?.parse().ok())
+            else {
+                role_writes.push(method);
+                continue;
+            };
+            let press = presses.get_mut(&id).expect("a sent press");
+            let body = body.expect("JSON body");
+            if method == Method::POST {
+                press.callbacks.push(body);
+            } else {
+                press.edits.push(body);
+            }
+        }
+        for line in String::from_utf8(lines.0.lock().unwrap().clone())
+            .expect("UTF-8 log")
+            .lines()
+        {
+            let line: Value = serde_json::from_str(line).expect("JSON log line");
+            if line["fields"]["msg"] == "interaction_completed" {
+                let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+                let id = text(&line["span"]["interaction_id"]);
+                let press = presses.get_mut(&id.parse().expect("press ID"));
+                press.expect("a sent press").finished.push((
+                    text(&line["fields"]["outcome"]),
+                    text(&line["fields"]["error_class"]),
+                ));
+            }
+        }
+        server.abort();
+        drop(service);
+        db.close().await.expect("clean up fixture");
+        (presses, role_writes)
+    }
+
+    fn ok() -> Vec<(String, String)> {
+        vec![("ok".to_owned(), String::new())]
+    }
+
+    #[tokio::test]
+    async fn every_press_in_a_burst_is_answered_once_and_logged_once() {
+        let note = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
+        let quiet = control(
+            "quiet",
+            2,
+            MEMBER,
+            70,
+            json!([{"name": "mode", "type": 3, "value": "session"}]),
+        );
+        let (modals, _) = press_at_once(vec![note; 8], Duration::from_millis(100)).await;
+        for (id, press) in &modals {
+            let [callback] = press.callbacks.as_slice() else {
+                panic!("press {id}: {press:?}");
+            };
+            assert_eq!(callback["type"], 9, "press {id}");
+            assert_eq!(press.finished, ok(), "press {id}");
+        }
+        let (replies, _) = press_at_once(vec![quiet; 8], Duration::from_millis(100)).await;
+        for (id, press) in &replies {
+            assert_eq!(press.callbacks.len(), 1, "press {id}: {press:?}");
+            assert_eq!(press.edits.len(), 1, "press {id}: {press:?}");
+            assert_eq!(press.finished, ok(), "press {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_role_presses_by_one_member_changes_the_role_once() {
+        let role = control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
+        let (presses, role_writes) = press_at_once(vec![role; 8], Duration::from_millis(100)).await;
+        assert_eq!(role_writes, [Method::PUT]);
+        for (id, press) in &presses {
+            let [callback] = press.callbacks.as_slice() else {
+                panic!("press {id}: {press:?}");
+            };
+            assert_eq!(press.finished, ok(), "press {id}: {press:?}");
+            if *id == 1 {
+                let [edit] = press.edits.as_slice() else {
+                    panic!("the press that runs: {press:?}");
+                };
+                assert_eq!(edit["content"], "You’ll receive Voice Open pings.");
+            } else {
+                assert_eq!(callback["type"], 4, "press {id}");
+                assert_eq!(callback["data"]["content"], ROLE_BUSY, "press {id}");
+                assert!(press.edits.is_empty(), "press {id}: {press:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_press_above_the_limit_never_runs_and_is_logged_as_failed() {
+        let note = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
+        let limit = VOICE_RESPONDER_MAX_IN_FLIGHT;
+        let (presses, _) = press_at_once(vec![note; limit + 2], Duration::ZERO).await;
+        for (id, press) in &presses {
+            let (callbacks, finished) = if *id <= limit as u64 {
+                (1, ok())
+            } else {
+                (0, vec![("failed".to_owned(), "lobby_dropped".to_owned())])
+            };
+            assert_eq!(press.callbacks.len(), callbacks, "press {id}");
+            assert_eq!(press.finished, finished, "press {id}");
+        }
+    }
+
     #[tokio::test]
     async fn an_answered_button_lets_another_process_call_discord() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
@@ -463,6 +709,7 @@ mod tests {
             &button,
             &two_bot_discord::command_identity::CommandIdentities::default(),
             &admission,
+            tokio::time::Instant::now(),
         ));
         let every_permit = VOICE_RESPONDER_MAX_IN_FLIGHT as u32;
         let _answered = tokio::time::timeout(
@@ -517,7 +764,7 @@ mod tests {
             (Method::PUT, "You’ll receive Voice Open pings."),
             (Method::DELETE, "You’ve dropped Voice Open pings."),
         ] {
-            assert!(service.dispatch(&role, &identities, &admission));
+            assert!(service.dispatch(&role, &identities, &admission, tokio::time::Instant::now()));
             tokio::time::timeout(Duration::from_secs(3), async {
                 let (method, _, _) = requests.recv().await.expect("acknowledgment");
                 assert_eq!(method, Method::POST);
@@ -533,6 +780,7 @@ mod tests {
             })
             .await
             .expect("role response deadline");
+            settled(&admission).await;
         }
 
         assert_eq!(
@@ -540,7 +788,12 @@ mod tests {
             UNAVAILABLE
         );
         let note_button = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
-        assert!(service.dispatch(&note_button, &identities, &admission));
+        assert!(service.dispatch(
+            &note_button,
+            &identities,
+            &admission,
+            tokio::time::Instant::now()
+        ));
         let (method, _, modal) = tokio::time::timeout(Duration::from_secs(3), requests.recv())
             .await
             .expect("modal deadline")
@@ -557,7 +810,7 @@ mod tests {
             70,
             json!([{"name": "text", "type": 3, "value": "Looking for company"}]),
         );
-        assert!(service.dispatch(&note, &identities, &admission));
+        assert!(service.dispatch(&note, &identities, &admission, tokio::time::Instant::now()));
         let reply = async {
             let (method, path, _) = requests.recv().await.expect("acknowledgment");
             assert_eq!(method, Method::POST);
@@ -640,6 +893,7 @@ mod tests {
                 control,
                 &two_bot_discord::command_identity::CommandIdentities::default(),
                 &admission,
+                tokio::time::Instant::now(),
             ));
             let every_permit = VOICE_RESPONDER_MAX_IN_FLIGHT as u32;
             let _answered = tokio::time::timeout(
@@ -722,7 +976,12 @@ mod tests {
         let (capture, _guard) = capture_flows();
         let admission = ResponderAdmission::new();
         let identities = two_bot_discord::command_identity::CommandIdentities::default();
-        assert!(service.dispatch(control, &identities, &admission));
+        assert!(service.dispatch(
+            control,
+            &identities,
+            &admission,
+            tokio::time::Instant::now()
+        ));
         let every_permit = VOICE_RESPONDER_MAX_IN_FLIGHT as u32;
         let _finished = tokio::time::timeout(
             Duration::from_secs(5),
