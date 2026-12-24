@@ -57,6 +57,7 @@ use twilight_model::{
 use two_bot_core::voice_presence::MemberPresence;
 use two_bot_core::{
     evaluate_permissions as evaluate_health,
+    interaction_scope::{decorate_failure, record_failure},
     message_safety::{text_len, CONTENT_LIMIT},
     metrics, now_iso,
     voice_access::{
@@ -1064,6 +1065,7 @@ fn admin_store_error_token(error: StoreError) -> &'static str {
 /// A single callsite, not one per arm: each `tracing` callsite costs
 /// release-binary bytes against the container size budget.
 fn log_admin_store_failure(op: &'static str, guild_id: Snowflake, error: StoreError) {
+    record_failure("voice_store");
     warn!(
         voice_event = "voice_admin_store",
         op,
@@ -2235,21 +2237,25 @@ impl LiveGuild {
         interaction: &Interaction,
         action: &LoggingAction,
     ) -> Result<(), &'static str> {
+        let unknown = |reason| {
+            record_failure("voice_state");
+            reason
+        };
         let live = self.read_state();
         if !live.ready {
-            return Err("Voice state is syncing right now. Try again shortly.");
+            return Err(unknown(SYNCING_REPLY));
         }
         let bot = live
             .bot
             .as_ref()
-            .ok_or("Guild roles are not available yet.")?;
+            .ok_or_else(|| unknown("Guild roles are not available yet."))?;
         let member = interaction
             .member
             .as_ref()
-            .ok_or("Could not verify your guild roles.")?;
+            .ok_or_else(|| unknown("Could not verify your guild roles."))?;
         let actor = interaction
             .author_id()
-            .ok_or("Could not identify the member.")?;
+            .ok_or_else(|| unknown("Could not identify the member."))?;
         match action {
             LoggingAction::Mention(Some(id)) => {
                 let role = bot
@@ -2265,14 +2271,14 @@ impl LiveGuild {
                         .roles
                         .iter()
                         .find(|role| role.id.get() == self.guild_id)
-                        .ok_or("Guild roles are not available yet.")?;
+                        .ok_or_else(|| unknown("Guild roles are not available yet."))?;
                     let mut highest = everyone;
                     for id in &member.roles {
                         let held = bot
                             .roles
                             .iter()
                             .find(|role| role.id == *id)
-                            .ok_or("Could not verify your guild roles.")?;
+                            .ok_or_else(|| unknown("Could not verify your guild roles."))?;
                         highest = highest.max(held);
                     }
                     // Twilight's Role ordering includes Discord's snowflake tie-break.
@@ -2298,7 +2304,7 @@ impl LiveGuild {
                     &bot.roles,
                     channel.permission_overwrites.as_deref().unwrap_or_default(),
                 )
-                .ok_or("Could not verify your channel permissions.")?;
+                .ok_or_else(|| unknown("Could not verify your channel permissions."))?;
                 if !permissions.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES) {
                     return Err("Choose a text channel where you can view and send messages.");
                 }
@@ -3280,6 +3286,78 @@ const OWNERSHIP_COMMIT_WAIT: Duration = Duration::from_millis(1_500);
 /// dropped or closed inbox): a transient failure with a next action, never a
 /// cold-cache claim and never success.
 const WORKER_LOST_REPLY: &str = "The voice worker stopped answering — try again in a moment.";
+
+/// Reply while the guild worker has no live state to answer from.
+const NOT_WARM_REPLY: &str = "The voice worker isn't warmed up yet — try again in a moment.";
+
+/// Reply once Discord refused the bot credential.
+const PAUSED_REPLY: &str = "Voice rooms are paused: Discord refused the bot credential. \
+                            Fix the token, then restart the bot.";
+
+/// Reply while the live guild state is missing or incomplete.
+const SYNCING_REPLY: &str = "Voice state is syncing right now. Try again shortly.";
+
+/// Reply when `/import` or `/export` has no live guild inventory.
+const CONFIG_UNAVAILABLE_REPLY: &str =
+    "Voice configuration is unavailable right now. Try again shortly.";
+
+/// Reply when a room's stored privacy record does not validate.
+const PRIVACY_CORRUPT_REPLY: &str =
+    "This room's privacy settings look corrupt. Ask an admin to check /setup.";
+
+/// Reply when a room's ownership facts contradict each other.
+const MEMBERSHIP_REPLY: &str =
+    "Something's off with this room's membership data — leave and rejoin, then try again.";
+
+/// Reply when a vote target's authority facts are missing.
+const AUTHORITY_UNKNOWN_REPLY: &str =
+    "Could not verify that member's permissions. Try again shortly.";
+
+/// Whether a fixed reply means the bot could not serve the command, rather
+/// than refused it. The guild worker answers in text from its own task, so
+/// these failures are recognized where the reply is sent; store and Discord
+/// errors are recorded where they are handled.
+fn is_failure_reply(text: &str) -> bool {
+    matches!(
+        text,
+        WORKER_LOST_REPLY
+            | NOT_WARM_REPLY
+            | PAUSED_REPLY
+            | SYNCING_REPLY
+            | CONFIG_UNAVAILABLE_REPLY
+            | PRIVACY_CORRUPT_REPLY
+            | MEMBERSHIP_REPLY
+            | AUTHORITY_UNKNOWN_REPLY
+            | WARMING_UP_REPLY
+            | name_panel::CHANNEL_UNSEEN
+    )
+}
+
+/// Add the flow's `Ref:` to a failed command's one reply. Embed replies carry
+/// it inside the embed. Modals and updates of a public message stay as built.
+fn with_failure_reference(mut response: InteractionResponse) -> InteractionResponse {
+    if response.kind != InteractionResponseType::ChannelMessageWithSource {
+        return response;
+    }
+    let Some(data) = response.data.as_mut() else {
+        return response;
+    };
+    let text = match (&mut data.content, data.embeds.as_deref_mut()) {
+        (Some(content), _) => content,
+        (None, Some([embed])) => match &mut embed.description {
+            Some(description) => description,
+            None => return response,
+        },
+        _ => return response,
+    };
+    if is_failure_reply(text) {
+        record_failure("voice_worker");
+    }
+    if let Some(decorated) = decorate_failure(text) {
+        *text = decorated;
+    }
+    response
+}
 
 /// Reply when an ownership handoff is queued but its durable commit did not
 /// confirm inside `OWNERSHIP_COMMIT_WAIT`. The handoff stays queued and keeps
@@ -4331,12 +4409,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         command: OwnershipCommand,
     ) -> (String, EmbedKind) {
         if self.halted {
-            return (
-                "Voice rooms are paused: Discord refused the bot credential. \
-                    Fix the token, then restart the bot."
-                    .to_owned(),
-                EmbedKind::Danger,
-            );
+            return (PAUSED_REPLY.to_owned(), EmbedKind::Danger);
         }
         let request = match command {
             OwnershipCommand::Reclaim => OwnershipRequest::Reclaim {
@@ -4353,10 +4426,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let (channel, room, occupants, actor_in_room) = {
             let live = self.live.read_state();
             if !live.ready {
-                return (
-                    "The voice worker isn't warmed up yet — try again in a moment.".to_owned(),
-                    EmbedKind::Warn,
-                );
+                return (NOT_WARM_REPLY.to_owned(), EmbedKind::Warn);
             }
             let own = live
                 .members
@@ -10947,7 +11017,7 @@ pub fn inherit_source_refusal(
         );
     }
     let Some(permissions) = actor_permissions else {
-        return Some("Could not check the source channel yet. Try again in a moment.".to_owned());
+        return Some(source_unchecked());
     };
     if !permissions.contains(Permissions::VIEW_CHANNEL) {
         return Some(
@@ -10955,6 +11025,11 @@ pub fn inherit_source_refusal(
         );
     }
     None
+}
+
+fn source_unchecked() -> String {
+    record_failure("voice_state");
+    "Could not check the source channel yet. Try again in a moment.".to_owned()
 }
 
 /// The live-cache half of `/inheritpermissions` validation: the source id must
@@ -10972,13 +11047,12 @@ where
     S: RoomPersistence + Send + 'static,
     H: RoomWrites + Send + 'static,
 {
-    let not_ready = || "Could not check the source channel yet. Try again in a moment.".to_owned();
     let Some(actor) = runtime.live_actor(guild_id) else {
-        return Some(not_ready());
+        return Some(source_unchecked());
     };
     let live = actor.live.read_state();
     if !live.ready {
-        return Some(not_ready());
+        return Some(source_unchecked());
     }
     let source = live.channels.get(&source_id);
     if let Some(source) = source {
@@ -10990,14 +11064,14 @@ where
         }
     }
     let Some(member) = interaction.member.as_ref() else {
-        return Some(not_ready());
+        return Some(source_unchecked());
     };
     let Some(user) = member.user.as_ref() else {
-        return Some(not_ready());
+        return Some(source_unchecked());
     };
     let member_id = user.id.get();
     let Some(bot) = live.bot.as_ref() else {
-        return Some(not_ready());
+        return Some(source_unchecked());
     };
     let actor_permissions = match source {
         None => None,
@@ -11292,11 +11366,7 @@ fn setup_sorted_rows(summary: &SetupSummary) -> Vec<String> {
 fn setup_prefix_lines(summary: &SetupSummary, row_total: usize) -> Vec<String> {
     let mut lines = Vec::new();
     if summary.halted {
-        lines.push(
-            "Voice rooms are paused: Discord refused the bot credential. \
-             Fix the token, then restart the bot."
-                .to_owned(),
-        );
+        lines.push(PAUSED_REPLY.to_owned());
     } else {
         lines.push("Voice rooms are running.".to_owned());
     }
@@ -11628,6 +11698,7 @@ fn plan_reviewable_import(
             };
         }
         Err(FullReviewError::Serialization) => {
+            record_failure("voice_config");
             return ImportDecision::Refuse {
                 message: "Could not build the complete review diff. Nothing was changed; try uploading the file again.".to_owned(),
             };
@@ -11880,10 +11951,15 @@ async fn command_gate_classified<S: RoomPersistence + Send + 'static>(
                 EmbedKind::Danger,
             )),
         },
-        Err(_) if !member.is_admin => Some((
-            ephemeral_response("Voice-room settings are unavailable right now. Try again shortly."),
-            EmbedKind::Warn,
-        )),
+        Err(_) if !member.is_admin => {
+            record_failure("voice_store");
+            Some((
+                ephemeral_response(
+                    "Voice-room settings are unavailable right now. Try again shortly.",
+                ),
+                EmbedKind::Warn,
+            ))
+        }
         Err(_) => None,
     }
 }
@@ -13128,7 +13204,7 @@ fn ballot_response(
 /// One-line refusal for a rejected vote-kick start or ballot.
 fn kick_refusal_text(refusal: &KickRefusal) -> &'static str {
     match refusal {
-        KickRefusal::Unavailable => "Voice state is syncing right now. Try again shortly.",
+        KickRefusal::Unavailable => SYNCING_REPLY,
         KickRefusal::NotARoom => "That member is not in a temporary voice room.",
         KickRefusal::Vote(VoteKickError::InitiatorNotOccupant) => {
             "Only room occupants can start a vote."
@@ -13139,9 +13215,7 @@ fn kick_refusal_text(refusal: &KickRefusal) -> &'static str {
             "The room owner and original creator cannot be voted out."
         }
         KickRefusal::Vote(VoteKickError::PrivilegedTarget) => "That member cannot be voted out.",
-        KickRefusal::Vote(VoteKickError::AuthorityUnavailable) => {
-            "Could not verify that member's permissions. Try again shortly."
-        }
+        KickRefusal::Vote(VoteKickError::AuthorityUnavailable) => AUTHORITY_UNKNOWN_REPLY,
         KickRefusal::Vote(VoteKickError::ActiveVoteExists) => {
             "A vote is already active for that member."
         }
@@ -13351,6 +13425,7 @@ async fn execute_create<S: RoomPersistence, H: RoomWrites>(
             format!("Created <#{channel_id}>: join it to spin up temporary voice rooms.")
         }
         Err(error) => {
+            record_failure("voice_store");
             let compensation = http.delete(channel_id, always).await;
             let removed = compensation.is_ok();
             if !removed {
@@ -13754,7 +13829,23 @@ async fn execute_logging<S: RoomPersistence>(
     }
 }
 
+fn creator_read_failed(error: StoreError) -> String {
+    record_failure("voice_store");
+    format!("Could not read the creator channel ({error}). Try again.")
+}
+
+fn creator_save_failed(settings: &str, error: StoreError) -> String {
+    record_failure("voice_store");
+    match error {
+        StoreError::CredentialRefused => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
+        _ => format!("Could not save the {settings} settings ({error}). Try again."),
+    }
+}
+
 fn create_error_text(error: RoomHttpError) -> String {
+    if error != RoomHttpError::AccessDenied {
+        record_failure("voice_discord");
+    }
     match error {
         RoomHttpError::Unauthorized => "Voice rooms are paused: Discord refused the bot credential. Tell an admin to fix the token, then restart the bot.".to_owned(),
         RoomHttpError::AccessDenied => {
@@ -13789,10 +13880,7 @@ fn ownership_refusal(error: OwnershipError) -> String {
         OwnershipError::InvalidMemberId
         | OwnershipError::DuplicateMember(_)
         | OwnershipError::BotOwnership
-        | OwnershipError::EmptyRoom => {
-            "Something's off with this room's membership data — leave and rejoin, then try again."
-                .to_owned()
-        }
+        | OwnershipError::EmptyRoom => MEMBERSHIP_REPLY.to_owned(),
     }
 }
 
@@ -13855,7 +13943,8 @@ where
     H: RoomWrites + Send + 'static,
     F: Future<Output = ()> + Send,
 {
-    let reply: VoiceReply<'_> = Box::new(move |response| Box::pin(reply(response)));
+    let reply: VoiceReply<'_> =
+        Box::new(move |response| Box::pin(reply(with_failure_reference(response))));
     handle_voice_interaction_shared(runtime, interaction, invite_code, inventory, names, reply)
         .await
 }
@@ -13988,7 +14077,7 @@ where
                     let text = if runtime.has_actor(guild_id) {
                         WORKER_LOST_REPLY
                     } else {
-                        "The voice worker isn't warmed up yet — try again in a moment."
+                        NOT_WARM_REPLY
                     };
                     (text.to_owned(), two_bot_discord::brand::EmbedKind::Warn)
                 }
@@ -14028,7 +14117,10 @@ where
             ) {
                 let validation = runtime
                     .live_actor(guild_id)
-                    .ok_or("Voice state is syncing right now. Try again shortly.")
+                    .ok_or_else(|| {
+                        record_failure("voice_state");
+                        SYNCING_REPLY
+                    })
                     .and_then(|actor| actor.live.validate_logging(interaction, &action));
                 if let Err(reason) = validation {
                     reply(ephemeral_response(&format!(
@@ -14098,10 +14190,7 @@ where
                     reply(ephemeral_response(WORKER_LOST_REPLY)).await;
                 }
                 None => {
-                    reply(ephemeral_response(
-                        "Voice state is syncing right now. Try again shortly.",
-                    ))
-                    .await;
+                    reply(ephemeral_response(SYNCING_REPLY)).await;
                 }
                 Some(Ok(response)) => {
                     reply(response).await;
@@ -14139,7 +14228,10 @@ where
             let (store, _) = runtime.make_pair();
             let (creators, store_error) = match store.creators(guild_id).await {
                 Ok(creators) => (creators, None),
-                Err(error) => (Vec::new(), Some(error.to_string())),
+                Err(error) => {
+                    record_failure("voice_store");
+                    (Vec::new(), Some(error.to_string()))
+                }
             };
             let summary = SetupSummary {
                 guild_id,
@@ -14224,7 +14316,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(Some(creator))
                     if request.enabled.is_none()
                         && request.name.is_none()
@@ -14233,22 +14325,25 @@ where
                 {
                     text_channels_summary(&creator)
                 }
-                Ok(creator) => match decide_text_channels_with_resets(creator.clone(), &request, resets) {
-                    TextChannelsPlan::Refuse { message } => message,
-                    TextChannelsPlan::Update(updated) => match store.add_creator(&updated).await {
-                        Ok(()) => {
-                            runtime.creator_updated(&updated);
-                            match creator.as_ref().filter(|_| resets.any()) {
-                                Some(before) => text_channels_reset_summary(before, &updated, resets),
-                                None => text_channels_summary(&updated),
+                Ok(creator) => {
+                    match decide_text_channels_with_resets(creator.clone(), &request, resets) {
+                        TextChannelsPlan::Refuse { message } => message,
+                        TextChannelsPlan::Update(updated) => {
+                            match store.add_creator(&updated).await {
+                                Ok(()) => {
+                                    runtime.creator_updated(&updated);
+                                    match creator.as_ref().filter(|_| resets.any()) {
+                                        Some(before) => {
+                                            text_channels_reset_summary(before, &updated, resets)
+                                        }
+                                        None => text_channels_summary(&updated),
+                                    }
+                                }
+                                Err(error) => creator_save_failed("companion", error),
                             }
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the companion settings ({error}). Try again.")
-                        }
-                    },
-                },
+                    }
+                }
             };
             reply(ephemeral_no_mentions_response(&text)).await;
             true
@@ -14267,7 +14362,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(Some(creator))
                     if request.position.is_none() && request.first_number.is_none() =>
                 {
@@ -14280,10 +14375,7 @@ where
                             runtime.creator_updated(&creator);
                             position_summary(&creator)
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the position settings ({error}). Try again.")
-                        }
+                        Err(error) => creator_save_failed("position", error),
                     },
                 },
             };
@@ -14304,7 +14396,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(Some(creator)) if request.enabled.is_none() => group_summary(&creator),
                 Ok(creator) => match decide_group(creator, &request) {
                     GroupPlan::Refuse { message } => message,
@@ -14313,10 +14405,7 @@ where
                             runtime.creator_updated(&creator);
                             group_summary(&creator)
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the grouping settings ({error}). Try again.")
-                        }
+                        Err(error) => creator_save_failed("grouping", error),
                     },
                 },
             };
@@ -14351,19 +14440,18 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(creator) => match decide_inherit_permissions(creator, &request) {
                     InheritPermissionsPlan::Refuse { message } => message,
-                    InheritPermissionsPlan::Update(creator) => match store.add_creator(&creator).await {
-                        Ok(()) => {
-                            runtime.creator_updated(&creator);
-                            inherit_permissions_summary(&creator)
+                    InheritPermissionsPlan::Update(creator) => {
+                        match store.add_creator(&creator).await {
+                            Ok(()) => {
+                                runtime.creator_updated(&creator);
+                                inherit_permissions_summary(&creator)
+                            }
+                            Err(error) => creator_save_failed("permission", error),
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the permission settings ({error}). Try again.")
-                        }
-                    },
+                    }
                 },
             };
             reply(ephemeral_response(&text)).await;
@@ -14383,7 +14471,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(creator) => match decide_default_limit(creator, &request) {
                     DefaultLimitPlan::Refuse { message } => message,
                     DefaultLimitPlan::Update(creator) => match store.add_creator(&creator).await {
@@ -14391,10 +14479,7 @@ where
                             runtime.creator_updated(&creator);
                             default_limit_summary(&creator)
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the limit settings ({error}). Try again.")
-                        }
+                        Err(error) => creator_save_failed("limit", error),
                     },
                 },
             };
@@ -14415,7 +14500,7 @@ where
             }
             let (store, _) = runtime.make_pair();
             let text = match store.creator_for(guild_id, channel_id).await {
-                Err(error) => format!("Could not read the creator channel ({error}). Try again."),
+                Err(error) => creator_read_failed(error),
                 Ok(creator) => match decide_always_private(creator, &request) {
                     AlwaysPrivatePlan::Refuse { message } => message,
                     AlwaysPrivatePlan::Update(creator) => match store.add_creator(&creator).await {
@@ -14423,10 +14508,7 @@ where
                             runtime.creator_updated(&creator);
                             always_private_summary(&creator)
                         }
-                        Err(StoreError::CredentialRefused) => "Voice rooms are paused: the database refused the bot credential. Tell an admin to fix it, then restart the bot.".to_owned(),
-                        Err(error) => {
-                            format!("Could not save the privacy settings ({error}). Try again.")
-                        }
+                        Err(error) => creator_save_failed("privacy", error),
                     },
                 },
             };
@@ -14470,8 +14552,7 @@ where
                         )
                     } else {
                         (
-                            "The voice worker isn't warmed up yet — try again in a moment."
-                                .to_owned(),
+                            NOT_WARM_REPLY.to_owned(),
                             two_bot_discord::brand::EmbedKind::Warn,
                         )
                     }
@@ -14512,8 +14593,7 @@ where
                         )
                     } else {
                         (
-                            "The voice worker isn't warmed up yet — try again in a moment."
-                                .to_owned(),
+                            NOT_WARM_REPLY.to_owned(),
                             two_bot_discord::brand::EmbedKind::Warn,
                         )
                     }
@@ -14582,7 +14662,7 @@ where
                     let text = if runtime.has_actor(guild_id) {
                         WORKER_LOST_REPLY.to_owned()
                     } else {
-                        "The voice worker isn't warmed up yet — try again in a moment.".to_owned()
+                        NOT_WARM_REPLY.to_owned()
                     };
                     (text, EmbedKind::Warn)
                 });
@@ -14605,7 +14685,7 @@ where
                     let text = if runtime.has_actor(guild_id) {
                         WORKER_LOST_REPLY.to_owned()
                     } else {
-                        "The voice worker isn't warmed up yet — try again in a moment.".to_owned()
+                        NOT_WARM_REPLY.to_owned()
                     };
                     (text, EmbedKind::Warn)
                 });
@@ -14614,10 +14694,7 @@ where
         }
         VoiceCommand::Export => {
             let Some(inventory) = inventory else {
-                reply(ephemeral_response(
-                    "Voice configuration is unavailable right now. Try again shortly.",
-                ))
-                .await;
+                reply(ephemeral_response(CONFIG_UNAVAILABLE_REPLY)).await;
                 return true;
             };
             let permissions = runtime.guild_permissions(interaction);
@@ -14659,6 +14736,7 @@ where
                     .await;
                 }
                 Err(error) => {
+                    record_failure("voice_config");
                     reply(ephemeral_response(&format!(
                         "Could not export the voice configuration: {error} Nothing was sent."
                     )))
@@ -14691,10 +14769,7 @@ where
     F: Future<Output = ()> + Send,
 {
     let Some(inventory) = inventory else {
-        reply(ephemeral_response(
-            "Voice configuration is unavailable right now. Try again shortly.",
-        ))
-        .await;
+        reply(ephemeral_response(CONFIG_UNAVAILABLE_REPLY)).await;
         return true;
     };
     let permissions = runtime.guild_permissions(interaction);
@@ -14725,6 +14800,7 @@ where
         _ => None,
     };
     let Some(attachment) = attachment else {
+        record_failure("voice_discord");
         reply(ephemeral_response(
             "Could not read that attachment. Nothing was changed; attach the file again.",
         ))
@@ -14757,6 +14833,7 @@ where
     {
         Ok(bytes) => bytes,
         Err(_) => {
+            record_failure("voice_discord");
             reply(ephemeral_response(
                 "Could not download that file. Nothing was changed; attach it again.",
             ))
@@ -14792,6 +14869,7 @@ where
                 guild_id = guild_id.to_string(),
                 "import preview planned an apply; refusing without writing"
             );
+            record_failure("voice_config");
             reply(ephemeral_response(
                 "Could not plan that import. Nothing was changed; try again.",
             ))
@@ -14858,10 +14936,7 @@ where
         return true;
     }
     let Some(inventory) = inventory else {
-        reply(ephemeral_response(
-            "Voice configuration is unavailable right now. Try again shortly.",
-        ))
-        .await;
+        reply(ephemeral_response(CONFIG_UNAVAILABLE_REPLY)).await;
         return true;
     };
     let Some(candidate) = runtime.take_pending_import(guild_id, member_id, &hash) else {
@@ -14875,6 +14950,7 @@ where
     let current = match store.config_snapshot(guild_id).await {
         Ok(config) => config,
         Err(_) => {
+            record_failure("voice_store");
             runtime.remember_pending_import(guild_id, member_id, &hash, candidate);
             reply(ephemeral_response(
                 "Could not read the current configuration. Nothing was changed; try confirming again.",
@@ -14958,7 +15034,10 @@ where
                                             runtime.access_imported(guild_id, &retry);
                                             reply(ephemeral_response(&fresh_message)).await;
                                         }
-                                        Err(_) => {
+                                        Err(error) => {
+                                            if error != StoreError::Conflict {
+                                                record_failure("voice_store");
+                                            }
                                             runtime.remember_pending_import(
                                                 guild_id, member_id, &hash, retry,
                                             );
@@ -14972,6 +15051,7 @@ where
                             }
                         }
                         Err(_) => {
+                            record_failure("voice_store");
                             runtime.remember_pending_import(guild_id, member_id, &hash, candidate);
                             reply(ephemeral_response(
                                 "That preview is stale: the configuration changed underneath. Nothing was changed; try confirming again.",
@@ -14981,6 +15061,7 @@ where
                     }
                 }
                 Err(_) => {
+                    record_failure("voice_store");
                     runtime.remember_pending_import(guild_id, member_id, &hash, candidate);
                     reply(ephemeral_response(
                         "Could not save the import. Nothing was changed; try confirming again.",
@@ -15305,6 +15386,7 @@ where
             if let Some(response) = response {
                 let updated = response.kind == InteractionResponseType::UpdateMessage;
                 if let Err(error) = replies.respond(interaction, response).await {
+                    record_failure("voice_delivery");
                     warn!(interaction_id = interaction.id.get().to_string(), %error,
                         "voice ballot response failed; not retried");
                 }
@@ -15353,6 +15435,7 @@ where
             let response = answered.lock().unwrap().take();
             if let Some(response) = response {
                 if let Err(error) = replies.respond(interaction, response).await {
+                    record_failure("voice_delivery");
                     warn!(interaction_id = interaction.id.get().to_string(), %error,
                         "voice name modal response failed; not retried");
                 }
@@ -15368,6 +15451,7 @@ where
         };
         let interaction = resolved.as_ref();
         if let Err(error) = replies.defer(interaction).await {
+            record_failure("voice_delivery");
             warn!(interaction_id = interaction.id.get().to_string(), %error,
                 "voice acknowledgement failed; command not executed");
             return;
@@ -15380,6 +15464,7 @@ where
             &names,
             |response| async move {
                 if let Err(error) = replies.complete(interaction, response).await {
+                    record_failure("voice_delivery");
                     warn!(interaction_id = interaction.id.get().to_string(), %error,
                         "voice response completion failed; not retried");
                 }
@@ -15428,6 +15513,7 @@ where
                 .as_ref()
                 .is_some_and(|data| data.components.is_some());
         if let Err(error) = replies.respond(interaction, response).await {
+            record_failure("voice_delivery");
             warn!(interaction_id = interaction.id.get().to_string(), %error,
                 "voice vote response failed; not retried");
         }
@@ -15584,7 +15670,8 @@ where
             let names = name_directory_from_cache(cache, &interaction);
             let runtime = Arc::clone(&self.runtime);
             let replies = Arc::clone(&self.replies);
-            tokio::spawn(async move {
+            let flow = two_bot_discord::flow::interaction_meta(&interaction);
+            tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
                 let _permit = permit;
                 Self::respond_named(
                     &runtime,
@@ -15595,7 +15682,7 @@ where
                     names,
                 )
                 .await;
-            });
+            }));
         }
     }
 
