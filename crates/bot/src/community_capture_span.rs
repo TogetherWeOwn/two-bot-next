@@ -8,6 +8,8 @@
 
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+use two_bot_cutover::guild_dispatch_capture::event_identity::Gaps;
+
 #[derive(Default)]
 pub(crate) struct CaptureSpan(Mutex<Span>);
 
@@ -21,6 +23,7 @@ struct Span {
     replayed_ms: Option<i64>,
     /// Receipt time of the newest event stored together with all before it.
     stored_ms: Option<i64>,
+    gaps: Gaps,
 }
 
 static GLOBAL: LazyLock<Arc<CaptureSpan>> = LazyLock::new(Arc::default);
@@ -40,12 +43,20 @@ impl CaptureSpan {
     /// still catching up.
     pub(crate) fn received(&self, at_ms: i64, broken: bool, replayed: bool) {
         let mut span = self.span();
+        if broken {
+            span.gaps.add();
+        }
         if broken || span.since_ms.is_none() {
             span.since_ms = Some(at_ms);
         }
         if replayed {
             span.replayed_ms = Some(at_ms);
         }
+    }
+
+    /// Counts the breaks, for the event log's writers.
+    pub(crate) fn gaps(&self) -> Gaps {
+        self.span().gaps.clone()
     }
 
     /// Facts from events received up to `at_ms` were thrown away.

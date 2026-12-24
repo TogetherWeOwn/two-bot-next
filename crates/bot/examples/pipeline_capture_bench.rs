@@ -266,11 +266,16 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         .await?;
     queries.take(None);
 
-    let (channel, channel_worker) =
-        channel_activity::Capture::start(pool.clone(), GUILD, channel_flag.as_deref()).unzip();
+    let (channel, channel_worker) = channel_activity::Capture::start(
+        pool.clone(),
+        GUILD,
+        channel_flag.as_deref(),
+        Default::default(),
+    )
+    .unzip();
     let (drained, drain) = watch::channel(false);
     let (voice, voice_worker) = voice_on
-        .then(|| event_capture::Capture::start(GUILD, pool.clone(), drain))
+        .then(|| event_capture::Capture::start(GUILD, pool.clone(), drain, Default::default()))
         .unzip();
 
     let (mut messages, mut voice_presence, mut members) =

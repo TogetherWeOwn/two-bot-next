@@ -153,6 +153,7 @@ impl GuildDispatchCapture {
         tx: &mut PgConnection,
         guild: &str,
         session: &GatewaySession,
+        since: u64,
     ) -> Result<(), sqlx::Error> {
         if self.guild.to_string() != guild {
             return Ok(());
@@ -163,6 +164,9 @@ impl GuildDispatchCapture {
             event_type: &self.kind,
             identity: self.identity.as_ref(),
             at_us: session.updated_at_ms * 1_000,
+            session: &session_hash,
+            sequence: session.sequence,
+            since,
         };
         if event_identity::repeats(tx, guild, &[incoming]).await? == [true] {
             return Ok(());
@@ -270,6 +274,7 @@ pub(crate) async fn insert_activity(
     guild: &str,
     mut rows: Vec<ActivityRow>,
     saved: Option<(&str, u64)>,
+    since: u64,
 ) -> Result<(), sqlx::Error> {
     let saved = saved.map(|(session_id, sequence)| (session_hash(session_id), sequence));
     let guild_number = guild.parse().ok();
@@ -287,6 +292,9 @@ pub(crate) async fn insert_activity(
             event_type: &row.kind,
             identity: row.identity.as_ref(),
             at_us: row.at * 1_000,
+            session: &row.session,
+            sequence: row.seq,
+            since,
         })
         .collect();
     let mut repeated = event_identity::repeats(connection, guild, &incoming)

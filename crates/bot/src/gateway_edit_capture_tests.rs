@@ -57,7 +57,8 @@ impl Bot {
             }
             Path::ChannelActivity => {
                 let (capture, writer) =
-                    Capture::start(self.pool.clone(), GUILD, Some("1")).unwrap();
+                    Capture::start(self.pool.clone(), GUILD, Some("1"), Default::default())
+                        .unwrap();
                 let (id, at) = (&session.session_id, session.updated_at_ms);
                 assert!(capture.observe(Kind::MessageUpdate, &text, id, session.sequence, at));
                 drop(capture);

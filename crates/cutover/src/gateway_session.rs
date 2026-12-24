@@ -74,8 +74,8 @@ struct Held {
 /// The commits of this process since it last missed an event. Not told by time, because
 /// two events can come in the same millisecond, and a clock can go back.
 struct Stretch {
-    /// Session and sequence of the first one.
-    name: String,
+    /// Sequence of the first one.
+    since: u64,
     /// The last row in `events` before it.
     after_event: i64,
 }
@@ -298,10 +298,11 @@ impl GatewayCapture {
         tx: &mut PgConnection,
         guild: &str,
         session: &GatewaySession,
+        since: u64,
         suppressed: &HashSet<String>,
     ) -> Result<(), sqlx::Error> {
         if let Some(extra) = self.extra.take() {
-            return extra.insert(tx, guild, session).await;
+            return extra.insert(tx, guild, session, since).await;
         }
         if self
             .inviter_id
@@ -311,18 +312,19 @@ impl GatewayCapture {
             self.inviter_id = None;
             self.invite_code_hash = None;
         }
+        let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
         let key = match &self.audit_log_entry_id {
             Some(id) => format!("gateway:audit:{guild}:{id}"),
-            None => {
-                let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
-                format!("gateway:{guild}:{session_hash}:{}", session.sequence)
-            }
+            None => format!("gateway:{guild}:{session_hash}:{}", session.sequence),
         };
         let at_ms = self.event_time_ms.unwrap_or(session.updated_at_ms);
         let incoming = Incoming {
             event_type: self.event_type,
             identity: self.identity.as_ref(),
             at_us: at_ms * 1_000,
+            session: &session_hash,
+            sequence: session.sequence,
+            since,
         };
         if event_identity::repeats(tx, guild, &[incoming]).await? == [true] {
             return Ok(());
@@ -381,7 +383,7 @@ pub struct LifecycleCapture {
 
 impl LifecycleCapture {
     /// One delivery can carry several thread members, so those keys name the member too.
-    fn dedup_key(&self, delivery: &str, identity: Option<&EventIdentity>) -> String {
+    fn dedup_key(&self, delivery: &str) -> String {
         let key = match self.event_type {
             "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "THREAD_MEMBER_UPDATE" => {
                 format!("activity:dispatch:{delivery}")
@@ -391,7 +393,7 @@ impl LifecycleCapture {
                 _ => format!("lifecycle:{delivery}"),
             },
         };
-        event_identity::dedup_key(key, identity)
+        event_identity::dedup_key(key, self.identity.as_deref())
     }
 }
 
@@ -407,38 +409,29 @@ async fn insert_lifecycle(
     guild: &str,
     session: &GatewaySession,
     rows: &[LifecycleCapture],
-    stretch: &str,
+    since: u64,
 ) -> Result<(), sqlx::Error> {
     let hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
     let delivery = format!("{guild}:{hash}:{}", session.sequence);
-    let identities: Vec<_> = rows
-        .iter()
-        .map(|row| {
-            let identity = row.identity.as_deref().cloned()?;
-            Some(match row.event_type {
-                "GUILD_MEMBER_REMOVE" => identity.in_stretch(stretch),
-                _ => identity,
-            })
-        })
-        .collect();
     let incoming: Vec<_> = rows
         .iter()
-        .zip(&identities)
-        .map(|(row, identity)| Incoming {
+        .map(|row| Incoming {
             event_type: row.event_type,
-            identity: identity.as_ref(),
+            identity: row.identity.as_deref(),
             at_us: session.updated_at_ms * 1_000,
+            session: &hash,
+            sequence: session.sequence,
+            since,
         })
         .collect();
     let repeated = event_identity::repeats(tx, guild, &incoming).await?;
     let rows: Vec<_> = rows
         .iter()
-        .zip(&identities)
         .zip(repeated)
         .filter(|(_, repeated)| !repeated)
-        .map(|((capture, identity), _)| LifecycleRow {
+        .map(|(capture, _)| LifecycleRow {
             capture,
-            dedup_key: capture.dedup_key(&delivery, identity.as_ref()),
+            dedup_key: capture.dedup_key(&delivery),
         })
         .collect();
     sqlx::query(
@@ -561,7 +554,7 @@ pub struct GatewaySessionStore {
     /// Allows one write at a time. If the row is not as this process left it, see
     /// [`record_changed`].
     writer: Arc<tokio::sync::Mutex<Option<Held>>>,
-    /// None before the first full commit.
+    /// None before the first full commit, and after one that failed.
     stretch: Arc<tokio::sync::Mutex<Option<Stretch>>>,
     /// Pool for [`Self::touch`]; never the writer's single connection.
     refresh_pool: Option<PgPool>,
@@ -1163,18 +1156,15 @@ impl GatewaySessionStore {
             .execute(&mut *tx)
             .await?;
         }
-        let mut stretch = self.stretch.lock().await;
-        if trust != Trust::Whole {
-            *stretch = None;
-        }
-        let stretch = match &mut *stretch {
+        let mut kept = self.stretch.lock().await;
+        let stretch = match kept.take().filter(|_| trust == Trust::Whole) {
             Some(stretch) => stretch,
-            none => none.insert(Stretch {
-                name: format!("{}:{sequence}", session.session_id),
+            None => Stretch {
+                since: session.sequence,
                 after_event: sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM events")
                     .fetch_one(&mut *tx)
                     .await?,
-            }),
+            },
         };
         let ended = match leave {
             Some(leave) => Some(end_stay(&mut tx, &self.guild_id, leave).await?),
@@ -1221,6 +1211,7 @@ impl GatewaySessionStore {
                 &self.guild_id,
                 std::mem::take(&mut row.activity),
                 state.session_id.as_deref().zip(saved_sequence),
+                stretch.since,
             )
             .await?;
         }
@@ -1239,11 +1230,11 @@ impl GatewaySessionStore {
                         .is_none_or(|id| !suppressed.contains(id)))
         }) {
             capture
-                .insert(&mut tx, &self.guild_id, session, &suppressed)
+                .insert(&mut tx, &self.guild_id, session, stretch.since, &suppressed)
                 .await?;
         }
         if activity_on && !lifecycle.is_empty() {
-            insert_lifecycle(&mut tx, &self.guild_id, session, lifecycle, &stretch.name).await?;
+            insert_lifecycle(&mut tx, &self.guild_id, session, lifecycle, stretch.since).await?;
         }
         for (guild_id, member_id) in batch.bots {
             if guild_id.to_string() != self.guild_id {
@@ -1531,6 +1522,7 @@ impl GatewaySessionStore {
         }
         tx.commit().await?;
         *held = Some(next);
+        *kept = Some(stretch);
         Ok((DispatchAction::Apply, job_id))
     }
 

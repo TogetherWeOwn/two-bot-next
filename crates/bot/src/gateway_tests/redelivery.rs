@@ -9,7 +9,7 @@ use super::*;
 use crate::gateway::{DispatchCapture, ShardState};
 
 const MEMBER: &str = "300000000000000001";
-/// Stands for an event that Discord sent and the bot never got.
+/// Stands for a message that Discord sent and the bot never got.
 const MISSED: (&str, Value) = ("MISSED", Value::Null);
 
 /// Everything happens, is undone and happens again, so each first and third payload is identical.
@@ -99,11 +99,13 @@ impl Connection {
             two_bot_core::gateway_session::ResumePolicy::for_bootstrap(Some("ws://127.0.0.1:1")),
         );
         let (drained, closed) = tokio::sync::watch::channel(false);
-        let (capture, presence_writer) =
-            two_bot::event_capture::Capture::start(guild, pool.clone(), closed);
-        let (activity, activity_writer) =
-            two_bot::channel_activity::Capture::start(pool.clone(), guild, Some("1")).unwrap();
         let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
+        let gaps = || state.fact_capture.gaps();
+        let (capture, presence_writer) =
+            two_bot::event_capture::Capture::start(guild, pool.clone(), closed, gaps());
+        let (activity, activity_writer) =
+            two_bot::channel_activity::Capture::start(pool.clone(), guild, Some("1"), gaps())
+                .unwrap();
         state.capture = Some(capture);
         state.channel_activity = Some(activity);
         state.capture_guild = GUILD.parse().ok();
@@ -198,14 +200,16 @@ async fn real_repeats_in_one_burst_all_count() {
     assert_eq!(stored_after(events.clone()).await, each_once(&events));
 }
 
-/// The bot may have missed that a member came back, or that a reaction or a ban was taken back.
+/// The bot may have missed that a member came back, or that a reaction or a ban was taken back. Discord sends
+/// nothing during an outage of the server, and then the sequence has no hole.
 #[tokio::test]
 async fn an_event_repeats_the_one_before_only_if_nothing_was_missed() {
     let user = json!({"id":MEMBER,"username":"mock-member","discriminator":"0"});
     // Past the two edits, `history` has threes of an event, what undoes it, and the event again.
     let mut events: Vec<_> = history()[2..].iter().step_by(3).cloned().collect();
     events.push(("GUILD_MEMBER_REMOVE", json!({"guild_id":GUILD,"user":user})));
-    for (between, times) in [(vec![], 1), (vec![MISSED], 2)] {
+    let outage = ("GUILD_DELETE", json!({"id":GUILD,"unavailable":true}));
+    for (between, times) in [(vec![], 1), (vec![MISSED], 2), (vec![outage], 2)] {
         let delivered = events
             .iter()
             .flat_map(|event| [vec![event.clone()], between.clone(), vec![event.clone()]].concat())
@@ -254,12 +258,16 @@ async fn a_reaction_after_a_clear_counts_whichever_is_saved_first() {
         ] {
             let db = database().await;
             let held = hold(db.pool(), &behind).await;
-            // The last one is a copy.
+            let mut elsewhere = reaction.clone();
+            elsewhere.1["message_id"] = json!("48");
+            // The last two are copies.
             let events = vec![
+                elsewhere.clone(),
                 reaction.clone(),
                 (clear, cleared.clone()),
                 reaction.clone(),
                 reaction.clone(),
+                elsewhere,
             ];
             let connection = Connection::open(db.pool(), events).await;
             wait_until(saved_first, async || {
@@ -271,33 +279,31 @@ async fn a_reaction_after_a_clear_counts_whichever_is_saved_first() {
             connection.finish().await;
             let stored = counts(db.pool()).await;
             db.close().await.unwrap();
-            let expected = BTreeMap::from([(reaction.0.to_owned(), 2), (clear.to_owned(), 1)]);
+            let expected = BTreeMap::from([(reaction.0.to_owned(), 3), (clear.to_owned(), 1)]);
             assert_eq!(stored, expected, "{saved_first} was saved first");
         }
     }
+}
+
+fn start_activity(pool: &PgPool) -> (two_bot::channel_activity::Capture, JoinHandle<()>) {
+    let guild = GUILD.parse().unwrap();
+    two_bot::channel_activity::Capture::start(pool.clone(), guild, Some("1"), Default::default())
+        .unwrap()
+}
+
+fn react(capture: &two_bot::channel_activity::Capture, kind: &str, sequence: u64) {
+    let kind = two_bot::channel_activity::Kind::from_dispatch(kind);
+    let text = json!({"d": reactions_with_clears()[0].1}).to_string();
+    let now = two_bot_core::funnel::now_millis_for_test();
+    capture.observe(kind, &text, "one", sequence, now);
 }
 
 /// What the bot could not save is missing from the history too.
 #[tokio::test]
 async fn a_reaction_after_a_lost_batch_counts() {
     let db = database().await;
-    let (capture, writer) = two_bot::channel_activity::Capture::start(
-        db.pool().clone(),
-        GUILD.parse().unwrap(),
-        Some("1"),
-    )
-    .unwrap();
-    let text = json!({"d": reactions_with_clears()[0].1}).to_string();
-    let deliver = |kind: &str, sequence| {
-        let kind = two_bot::channel_activity::Kind::from_dispatch(kind);
-        capture.observe(
-            kind,
-            &text,
-            "one",
-            sequence,
-            two_bot_core::funnel::now_millis_for_test(),
-        );
-    };
+    let (capture, writer) = start_activity(db.pool());
+    let deliver = |kind, sequence| react(&capture, kind, sequence);
     deliver("MESSAGE_REACTION_ADD", 1);
     wait_until("the reaction is saved", async || {
         !counts(db.pool()).await.is_empty()
@@ -311,6 +317,27 @@ async fn a_reaction_after_a_lost_batch_counts() {
     deliver("MESSAGE_REACTION_ADD", 4);
     drop(capture);
     writer.await.unwrap();
+    let stored = counts(db.pool()).await;
+    db.close().await.unwrap();
+    assert_eq!(
+        stored,
+        BTreeMap::from([("MESSAGE_REACTION_ADD".to_owned(), 2)])
+    );
+}
+
+/// A new process cannot know what the last one failed to save.
+#[tokio::test]
+async fn a_reaction_after_a_restart_counts() {
+    let db = database().await;
+    // The third process gets what the second one got, under the same sequences.
+    for sequences in [1..2, 2..4, 2..4] {
+        let (capture, writer) = start_activity(db.pool());
+        for sequence in sequences {
+            react(&capture, "MESSAGE_REACTION_ADD", sequence);
+        }
+        drop(capture);
+        writer.await.unwrap();
+    }
     let stored = counts(db.pool()).await;
     db.close().await.unwrap();
     assert_eq!(

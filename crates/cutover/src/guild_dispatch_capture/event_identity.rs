@@ -5,6 +5,15 @@
 //! by its place: everything that happens to one member, role or reaction is a history, and the same event
 //! twice in a row there happened once. A real second time has something different in between: a member
 //! who leaves again joined first.
+//!
+//! That holds only where the history is complete. So what can happen twice is compared only within one
+//! [`Stretch`]. What has an ID or a time of its own, as a new channel or an edit, happens once, and is
+//! also known after a gap or from another connection.
+
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -14,37 +23,31 @@ use twilight_model::{gateway::event::Event, util::Timestamp};
 /// Two equal events further apart than this both count, in case the one between them was missed.
 pub const REDELIVERY_WINDOW_SECONDS: f64 = 300.0;
 
-/// Second half of the subject of a clear, which ends the history of every reaction on its message.
-const CLEARED: &str = "00000000";
-
 const AUTOMOD_ACTION: &str = "AUTO_MODERATION_ACTION_EXECUTION";
 
 /// Short hashes of what an event is about and of what it says. They end the row's `dedup_key`.
-/// Half of `subject` is the first field that names it, the other half is the rest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventIdentity {
     subject: String,
     content: String,
 }
 
-fn short_hash(text: &str, bytes: usize) -> String {
-    hex::encode(&Sha256::digest(text.as_bytes())[..bytes])
+fn short_hash(text: &str) -> String {
+    hex::encode(&Sha256::digest(text.as_bytes())[..8])
 }
 
 /// Changes that follow each other in one history, as `GUILD_BAN_ADD` and `GUILD_BAN_REMOVE` do.
 const CHANGES: [&str; 3] = ["ADD", "REMOVE", "UPDATE"];
-const CLEARS: [&str; 2] = [
-    "MESSAGE_REACTION_REMOVE_ALL",
-    "MESSAGE_REACTION_REMOVE_EMOJI",
-];
 
 fn history_of(kind: &str) -> Option<&str> {
-    if CLEARS.contains(&kind) {
-        return Some("MESSAGE_REACTION");
-    }
     CHANGES
         .iter()
         .find_map(|change| kind.strip_suffix(*change)?.strip_suffix('_'))
+}
+
+/// Whether two real events can be equal, as two bans are. An edit has its time.
+fn can_happen_twice(kind: &str) -> bool {
+    history_of(kind).is_some() && kind != "MESSAGE_UPDATE"
 }
 
 /// Where a payload names the thing it is about. `a|b` takes the first that is present.
@@ -73,7 +76,6 @@ fn subject_fields(kind: &str) -> Option<&'static [&'static str]> {
         "THREAD_MEMBER_ADD" | "THREAD_MEMBER_REMOVE" | "THREAD_MEMBER_UPDATE" => {
             &["/id", "/user_id"]
         }
-        kind if CLEARS.contains(&kind) => &["/message_id"],
         "MESSAGE_CREATE"
         | "MESSAGE_UPDATE"
         | "MESSAGE_DELETE"
@@ -128,23 +130,14 @@ fn edit_metadata(message: &Value) -> Option<Value> {
 
 impl EventIdentity {
     pub fn of(kind: &str, payload: &Value) -> Option<Self> {
-        let mut names = subject_fields(kind)?.iter().map(|choices| {
+        let names = subject_fields(kind)?.iter().map(|choices| {
             choices
                 .split('|')
                 .filter_map(|pointer| payload.pointer(pointer))
                 .find(|value| !value.is_null())
                 .map(ToString::to_string)
         });
-        let outer = format!(
-            "{}/{}",
-            history_of(kind).unwrap_or(kind),
-            names.next().unwrap_or_else(|| Some(String::new()))?
-        );
-        let inner = if CLEARS.contains(&kind) {
-            CLEARED.to_owned()
-        } else {
-            short_hash(&names.collect::<Option<Vec<_>>>()?.join("/"), 4)
-        };
+        let names = names.collect::<Option<Vec<_>>>()?.join("/");
         // The hash is stored, so nothing a member wrote in a message may be in it.
         let mut said = match kind {
             "MESSAGE_UPDATE" => edit_metadata(payload)?,
@@ -164,8 +157,8 @@ impl EventIdentity {
         // The same event can arrive with its fields in another order.
         said.sort_all_objects();
         Some(Self {
-            subject: short_hash(&outer, 4) + &inner,
-            content: short_hash(&format!("{kind}{said}"), 8),
+            subject: short_hash(&format!("{}/{names}", history_of(kind).unwrap_or(kind))),
+            content: short_hash(&format!("{kind}{said}")),
         })
     }
 
@@ -211,30 +204,82 @@ impl EventIdentity {
         let dispatch: Dispatch = serde_json::from_str(text).ok()?;
         Self::of(kind, &dispatch.d)
     }
+}
 
-    /// Voice time is added up along one connection, so each connection keeps its own voice history.
-    pub fn on_connection(self, session: &str) -> Self {
-        Self {
-            subject: short_hash(&format!("{session}{}", self.subject), 8),
-            ..self
-        }
+/// Counts the gaps in what the gateway delivered. The gateway and the batch writers share it.
+#[derive(Clone, Default)]
+pub struct Gaps(Arc<AtomicU64>);
+
+impl Gaps {
+    pub fn add(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A member who leaves twice came back in between, and the bot may have missed that. So leaves are
-    /// equal only within one stretch of events without a gap.
-    pub fn in_stretch(self, stretch: &str) -> Self {
-        Self {
-            content: short_hash(&format!("{stretch}{}", self.content), 8),
-            ..self
-        }
+    pub fn known(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
-/// A row about to be stored: its event type, identity and event time in Unix microseconds.
+/// Where a batch writer got a row from. The session is hashed, as in `dedup_key`.
+pub struct Place {
+    pub session: String,
+    pub sequence: u64,
+    /// [`Gaps::known`] when it came.
+    pub gaps: u64,
+    /// The last sequence that cleared the reactions of its message, or 0.
+    pub cleared: u64,
+}
+
+/// The deliveries of one session that a batch writer got and saved with no gap between them.
+#[derive(Default)]
+pub struct Stretch {
+    session: String,
+    gaps: u64,
+    since: u64,
+}
+
+impl Stretch {
+    /// The first sequence that this delivery can repeat. Deliveries come in order.
+    fn since(&mut self, place: &Place) -> u64 {
+        if self.session != place.session || self.gaps != place.gaps {
+            *self = Self {
+                session: place.session.clone(),
+                gaps: place.gaps,
+                since: place.sequence,
+            };
+        }
+        self.since.max(place.cleared)
+    }
+}
+
+/// A row about to be stored. `at_us` is its event time in Unix microseconds, and `since` the first
+/// sequence of its stretch.
 pub struct Incoming<'a> {
     pub event_type: &'a str,
     pub identity: Option<&'a EventIdentity>,
     pub at_us: i64,
+    pub session: &'a str,
+    pub sequence: u64,
+    pub since: u64,
+}
+
+impl<'a> Incoming<'a> {
+    /// A row that a batch writer holds.
+    pub fn held(
+        event_type: &'a str,
+        at_us: i64,
+        known: Option<&'a (EventIdentity, Place)>,
+        stretch: &mut Stretch,
+    ) -> Self {
+        Self {
+            event_type,
+            identity: known.map(|(identity, _)| identity),
+            at_us,
+            session: known.map_or("", |(_, place)| &place.session),
+            sequence: known.map_or(0, |(_, place)| place.sequence),
+            since: known.map_or(0, |(_, place)| stretch.since(place)),
+        }
+    }
 }
 
 /// The key a row is stored under. Later repeats read the identity back from its end.
@@ -245,8 +290,8 @@ pub fn dedup_key(delivery: String, identity: Option<&EventIdentity>) -> String {
     }
 }
 
-/// Makes the batch writers of two connections take turns, so neither misses what the other just stored.
-/// The gateway commit does not need this: it already holds its checkpoint lock.
+/// Makes the channel activity writers of two connections take turns, so neither misses an edit or a deletion
+/// that the other just stored. The gateway commit does not need this: it already holds its checkpoint lock.
 pub async fn take_turns(tx: &mut PgConnection, guild: &str) -> Result<(), sqlx::Error> {
     sqlx::query("LOCK TABLE event_store IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
@@ -261,8 +306,10 @@ pub async fn take_turns(tx: &mut PgConnection, guild: &str) -> Result<(), sqlx::
 /// For each row, whether it repeats the event next to it in its history. Stored rows and `rows` form one
 /// timeline; a run of equal events is one occurrence, kept once.
 ///
-/// Clears are always kept, and so is every reaction on a message cleared within the window: another writer
-/// stores them, so what lies between two of them may not be stored yet.
+/// What can happen twice has a timeline for each session, in the order of its sequence. There a row repeats
+/// only an equal one before it, and not one from before `since`. Every delivery key holds the server, session
+/// and sequence next to each other. Nothing is compared with rows from before the last change of the analytics
+/// settings, because they may have been off.
 pub async fn repeats(
     tx: &mut PgConnection,
     guild: &str,
@@ -272,18 +319,18 @@ pub async fn repeats(
     let mut types = Vec::new();
     let mut known = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        let Some(identity) = row.identity.filter(|id| !id.subject.ends_with(CLEARED)) else {
+        let Some(identity) = row.identity else {
             continue;
         };
         match history_of(row.event_type) {
             Some(history) => types.extend(CHANGES.map(|change| format!("{history}_{change}"))),
             None => types.push(row.event_type.to_owned()),
         }
-        if row.event_type.starts_with("MESSAGE_REACTION_") {
-            types.extend(CLEARS.map(str::to_owned));
-        }
-        known.push(serde_json::json!({
+        let stretch = can_happen_twice(row.event_type).then_some(row);
+        known.push(json!({
             "position": index, "subject": identity.subject, "content": identity.content, "at_us": row.at_us,
+            "session": stretch.map(|row| row.session), "sequence": stretch.map(|row| row.sequence),
+            "since": stretch.map(|row| row.since),
         }));
     }
     if known.is_empty() {
@@ -293,40 +340,45 @@ pub async fn repeats(
     types.dedup();
     let positions: Vec<i64> = sqlx::query_scalar(
         "WITH incoming AS (
-             SELECT position, subject, content, to_timestamp(at_us / 1000000.0) AS at
-             FROM jsonb_to_recordset($1) AS r(position bigint, subject text, content text, at_us bigint)
+             SELECT position, subject, content, to_timestamp(at_us / 1000000.0) AS at, session, sequence, since
+             FROM jsonb_to_recordset($1) AS r(position bigint, subject text, content text, at_us bigint,
+                                              session text, sequence bigint, since bigint)
          ), stored AS (
              SELECT id, split_part(dedup_key, ':', -2) AS subject, split_part(dedup_key, ':', -1) AS content,
-                    event_time AS at
+                    event_time AS at, dedup_key
              FROM event_store
              WHERE event_type = ANY($2) AND guild_id = $3
                AND event_time >= (SELECT min(at) FROM incoming) - $4 * interval '1 second'
                AND event_time <= (SELECT max(at) FROM incoming) + $4 * interval '1 second'
+               AND event_time > COALESCE((SELECT updated_at FROM guild_analytics_settings WHERE guild_id = $3),
+                                         '-infinity')
          ), timeline AS (
              SELECT NULL::bigint AS id, * FROM incoming
              UNION ALL
-             SELECT id, -1, subject, content, at FROM stored
-             WHERE subject IN (SELECT subject FROM incoming)
+             SELECT id, -1, subject, content, at, session,
+                    split_part(split_part(dedup_key, place, 2), ':', 1)::bigint, NULL
+             FROM stored JOIN (SELECT DISTINCT subject, session, ':' || $3 || ':' || session || ':' AS place
+                               FROM incoming) AS histories USING (subject)
+             WHERE session IS NULL OR strpos(dedup_key, place) > 0
          ), changes AS (
              SELECT *, (content = lag(content) OVER history
-                        AND at <= lag(at) OVER history + $4 * interval '1 second') IS NOT TRUE AS changed
-             FROM timeline WINDOW history AS (PARTITION BY subject ORDER BY at, id NULLS LAST, position)
+                        AND at <= lag(at) OVER history + $4 * interval '1 second'
+                        AND (session IS NULL OR since <= lag(sequence) OVER history)) IS NOT TRUE AS changed
+             FROM timeline
+             WINDOW history AS (PARTITION BY subject, session ORDER BY sequence, at, id NULLS LAST, position)
          ), occurrences AS (
-             SELECT *, count(*) FILTER (WHERE changed)
-                           OVER (PARTITION BY subject ORDER BY at, id NULLS LAST, position) AS occurrence
+             SELECT *, count(*) FILTER (WHERE changed) OVER (
+                           PARTITION BY subject, session ORDER BY sequence, at, id NULLS LAST, position) AS occurrence
              FROM changes
          ), kept AS (
-             SELECT *, min(position) OVER (PARTITION BY subject, occurrence) AS first FROM occurrences
+             SELECT *, min(position) OVER (PARTITION BY subject, session, occurrence) AS first FROM occurrences
          )
-         SELECT position FROM kept
-         WHERE position <> first
-           AND NOT EXISTS (SELECT FROM stored WHERE stored.subject = left(kept.subject, 8) || $5)",
+         SELECT position FROM kept WHERE position <> first",
     )
     .bind(sqlx::types::Json(known))
     .bind(types)
     .bind(guild)
     .bind(REDELIVERY_WINDOW_SECONDS)
-    .bind(CLEARED)
     .fetch_all(tx)
     .await?;
     for position in positions {

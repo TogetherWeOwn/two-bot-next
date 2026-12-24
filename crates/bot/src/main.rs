@@ -631,7 +631,9 @@ async fn run(cli_args: &[String], row_staging: bool) {
             )
         })
         .map(|(guild, db)| {
-            two_bot::event_capture::Capture::start(guild, db.pool().clone(), activity_drain.clone())
+            let gaps = community_jobs::CaptureSpan::global().gaps();
+            let drained = activity_drain.clone();
+            two_bot::event_capture::Capture::start(guild, db.pool().clone(), drained, gaps)
         })
         .unzip();
     let (voice, flush_task) = match build_voice_runtime(voice_boot, activity_drain).await {
@@ -994,6 +996,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             db.pool().clone(),
                             guild_id,
                             capture_flag.as_deref(),
+                            community_jobs::CaptureSpan::global().gaps(),
                         )
                         .unzip();
                     let shard_state = ShardState {
