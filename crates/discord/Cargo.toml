@@ -19,6 +19,7 @@ test = [
     { name = "command_registry_sync", path = "tests/command_registry_sync.rs" },
     { name = "community_exclusion_pipeline_acceptance", path = "tests/community_exclusion_pipeline_acceptance.rs" },
     { name = "community_message_length_acceptance", path = "tests/community_message_length_acceptance.rs" },
+    { name = "crash_recovery", path = "tests/crash_recovery.rs" },
     { name = "custom_command_lookup_outage_acceptance", path = "tests/custom_command_lookup_outage_acceptance.rs" },
     { name = "custom_command_resync_acceptance", path = "tests/custom_command_resync_acceptance.rs" },
     { name = "custom_command_runtime", path = "tests/custom_command_runtime.rs" },
