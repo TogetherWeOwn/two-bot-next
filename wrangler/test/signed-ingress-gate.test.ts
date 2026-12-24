@@ -31,7 +31,6 @@ for (const level of ["log", "warn", "error"]) {
   const write = console[level].bind(console);
   console[level] = (...args) => { lines.push(args.map(String).join(" ")); write(...args); };
 }
-// A request marked fixture-late-worker runs its Worker timers ${LATE_MS} ms late, so the object always answers first.
 let lateSignal = false, lateTimer = false;
 const { setTimeout: later } = globalThis, timeout = AbortSignal.timeout.bind(AbortSignal);
 AbortSignal.timeout = (ms) => {
@@ -44,8 +43,7 @@ globalThis.setTimeout = (run, ms, ...args) => {
   lateTimer = false;
   return later(run, ms + ${LATE_MS}, ...args);
 };
-// A request marked fixture-slow-ownership has its deadline pass during its own ownership check: the clock is
-// past it before the timer fires.
+// For fixture-slow-ownership the clock passes the deadline before the timer fires.
 let slowOwnership = false, ahead = 0;
 const now = Date.now.bind(Date);
 Date.now = () => now() + ahead;
@@ -93,7 +91,6 @@ const bundled = build({
     // Only the redirect lookup reads a database, and no request here reaches it.
     setup.onResolve({ filter: /^pg$/ }, () => ({ path: "pg", namespace: "empty" }));
     setup.onLoad({ filter: /.*/, namespace: "empty" }, () => ({ contents: "export class Client {} export class Pool {} export default {};" }));
-    // Shorten the forwarding deadline at its source, so each hop still derives its own time from it.
     setup.onLoad({ filter: /\/src\/(internal-actions|eventsub)\.ts$/ }, async ({ path }) => {
       const source = await readFile(path, "utf8");
       const contents = source.replace("REQUEST_TIMEOUT_MS = 20_000;", `REQUEST_TIMEOUT_MS = ${DEADLINE_MS};`);
@@ -136,7 +133,6 @@ const ROUTES: Route[] = [{
   }),
   verified: (headers, body) => headers.get("twitch-eventsub-message-signature") === mac(SECRET,
     `${headers.get("twitch-eventsub-message-id")}${headers.get("twitch-eventsub-message-timestamp")}${body}`) &&
-    // The object also sends the current webhook secret and signs its digest with the reload key.
     headers.get("x-two-eventsub-secret") === SECRET && headers.get("x-two-eventsub-signature") === mac(RELOAD,
     `POST\n${EVENTSUB_PATH}\n${headers.get("x-two-eventsub-timestamp")}\n${headers.get("x-two-eventsub-nonce")}\n${headers.get("x-request-id")}\n${sha256(SECRET)}`),
   reply: {},
@@ -198,8 +194,12 @@ async function harness(t: TestContext) {
   const takeover = (expectedEpoch: number) => call("/internal/ownership", { authorization: `Bearer ${CONTROL}` },
     JSON.stringify({ action: "takeover", expectedEpoch, actor: "fixture" }));
   const state = async () => await (await mf.dispatchFetch("http://worker/fixture")).json() as { lines: string[]; built: number };
-  const reached = async (path: string, count: number) => {
-    while (seen.filter((one) => one.path === path).length < count) await sleep(5);
+  const received = (path: string) => seen.filter((one) => one.path === path).length;
+  const reached = async (path: string, count: number, sent: ReturnType<typeof send>) => {
+    let outcome = "";
+    void sent.then(({ status, text }) => { outcome = `was answered ${status} ${text}`; }, (error) => { outcome = `failed: ${error}`; });
+    while (received(path) < count && !outcome) await sleep(5);
+    assert.ok(received(path) >= count, `the receiver got ${received(path)} of ${count} calls to ${path} before the request ${outcome}`);
   };
   return { stalls, seen, call, send, takeover, state, reached };
 }
@@ -229,7 +229,7 @@ for (const route of ROUTES) {
 
       h.stalls.set(route.path, stall);
       const stalled = h.send(route);
-      await h.reached(route.path, 2);
+      await h.reached(route.path, 2, stalled);
       const queued = h.call("/ops/gateway");
       assertTimedOut(await stalled);
       const read = await queued;
@@ -262,11 +262,11 @@ for (const route of ROUTES) {
       const logged = (await h.state()).lines.filter((line) => line.includes(sent.id) && line.includes("upstream_timeout"));
       assert.equal(logged.length, 1, "one timeout in the log");
     }
-    // A receiver's own 503 is not a timeout.
     h.stalls.set(route.path, "refuse");
     const busy = await h.send(route);
     assert.equal(busy.status, 503);
-    assert.deepEqual(JSON.parse(busy.text).error, { code: "busy", message: "request refused", retryable: true });
+    assert.deepEqual(JSON.parse(busy.text).error, { code: "busy", message: "request refused", retryable: true },
+      "a receiver's own 503 is not a timeout");
     assert.equal((await h.state()).built, 1);
   });
 
@@ -276,7 +276,7 @@ for (const route of ROUTES) {
     assert.equal((await h.call("/health")).status, 200);
     h.stalls.set(route.path, "fetch");
     const first = h.send(route);
-    await h.reached(route.path, 1);
+    await h.reached(route.path, 1, first);
     await sleep(DEADLINE_MS / 2);
     const second = h.send(route);
     assertTimedOut(await first);
@@ -317,7 +317,7 @@ for (const route of ROUTES) {
     assert.equal((await h.call("/health")).status, 200);
     h.stalls.set(route.path, "fetch");
     const stalled = h.send(route);
-    await h.reached(route.path, 1);
+    await h.reached(route.path, 1, stalled);
     const change = await h.takeover(7);
     assert.equal(change.status, 409, "a stale epoch is still refused");
     assert.ok(change.ms > DEADLINE_MS / 2, "the change waited for the call in flight");
