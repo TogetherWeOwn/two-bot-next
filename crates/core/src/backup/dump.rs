@@ -31,7 +31,7 @@ use thiserror::Error;
 use super::dump_file::{
     cell_input, inspect, is_destination_owned, is_dump_table, DumpContents, DumpError,
     DumpManifest, DumpTableInfo, DumpWriter, SequenceMark, DUMP_TABLES, DUMP_VERSION,
-    OPTIONAL_LEGACY_TABLES,
+    OPTIONAL_LEGACY_TABLES, ROWLESS_ALLOCATORS,
 };
 use super::guild_config::unix_now_iso;
 
@@ -363,11 +363,15 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
     };
 
     let mut sequence_marks = Vec::new();
-    for table in &tables {
-        for (column, sequence) in table_sequences(&mut tx, &table.name).await? {
+    let marked = tables.iter().map(|table| table.name.as_str());
+    for table in marked.chain(ROWLESS_ALLOCATORS.iter().map(|(table, _)| *table)) {
+        for (column, sequence) in table_sequences(&mut tx, table).await? {
+            if !is_dump_table(table) && !ROWLESS_ALLOCATORS.contains(&(table, &column)) {
+                continue;
+            }
             let state = sequence_state(&mut tx, &sequence).await?;
             sequence_marks.push(SequenceMark {
-                table: table.name.clone(),
+                table: table.to_owned(),
                 column,
                 last_value: state.last_value,
                 is_called: state.is_called,
@@ -636,6 +640,32 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     }
     if manifest.sequence_marks.is_empty() {
         tracing::warn!(version = manifest.version, "archive carries no sequence marks; allocators resume past the restored rows and the target's own position only");
+    }
+    for (table, column) in ROWLESS_ALLOCATORS {
+        let mark = manifest.sequence_mark(table, column);
+        let sequences = table_sequences(&mut tx, table).await?;
+        match sequences.iter().find(|(name, _)| name == column) {
+            Some((_, sequence)) => {
+                restart_sequence(&mut tx, &[(table, column)], sequence, mark).await?;
+                // pg_sequences shows a restarted sequence as never used, which
+                // would hide the issued ids from the readiness probe. RESTART gave
+                // it new storage in this transaction, so this setval rolls back.
+                let state = sequence_state(&mut tx, sequence).await?;
+                if state.last_value != state.start {
+                    sqlx::query("SELECT setval($1::regclass, $2)")
+                        .bind(sequence)
+                        .bind(state.last_value - state.increment)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            None if mark.is_none() => {}
+            None => {
+                return Err(DbDumpError::Refused(format!(
+                    "{table}.{column} is absent from target; refusing to lose its archived position — provision the matching schema first"
+                )))
+            }
+        }
     }
     for &table in &target_tables {
         for (column, sequence) in table_sequences(&mut tx, table).await? {

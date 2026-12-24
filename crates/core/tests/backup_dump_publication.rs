@@ -132,7 +132,8 @@ async fn cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dum
         .execute(&pool)
         .await
         .unwrap();
-    for table in dump_file::DUMP_TABLES {
+    let rowless = dump_file::ROWLESS_ALLOCATORS.iter().map(|(table, _)| table);
+    for table in dump_file::DUMP_TABLES.iter().chain(rowless) {
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
             .execute(&pool)
             .await

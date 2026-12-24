@@ -580,7 +580,7 @@ async fn cmd_restore(args: &[String]) -> i32 {
     match dump::restore(&pool, Path::new(&file)).await {
         Ok(report) => {
             println!("restore: dump taken {}", report.manifest.created_at);
-            warn_missing_dump_tables(&report.manifest);
+            warn_missing_dump_data(&report.manifest);
             println!(
                 "restore: migrations in dump: {}",
                 if report.manifest.schema_migrations.is_empty() {
@@ -698,13 +698,21 @@ fn voice_replay_warnings(manifest: &dump_file::DumpManifest) -> Vec<&'static str
     warnings
 }
 
-fn warn_missing_dump_tables(manifest: &dump_file::DumpManifest) {
+fn warn_missing_dump_data(manifest: &dump_file::DumpManifest) {
     let missing = manifest.missing_tables();
     if !missing.is_empty() {
         eprintln!(
             "restore: WARNING: v{} dump lacks tables that will be cleared (settings revision singleton resets to zero): {}",
             manifest.version,
             missing.join(", ")
+        );
+    }
+    let unmarked = manifest.missing_rowless_allocators();
+    if !unmarked.is_empty() {
+        eprintln!(
+            "restore: WARNING: v{} dump has no position for {}: a fresh target issues ids that old music tokens and playlist ids can match",
+            manifest.version,
+            unmarked.join(", ")
         );
     }
 }
@@ -721,7 +729,7 @@ async fn cmd_restore_dry_run(file: &str, url: Option<&str>) -> i32 {
 
     println!("restore: --dry-run of {file}");
     println!("restore: dump taken {}", contents.manifest.created_at);
-    warn_missing_dump_tables(&contents.manifest);
+    warn_missing_dump_data(&contents.manifest);
     eprintln!("restore: apply refuses a destination with moderation history; preserve it and use a fresh migrated target");
     eprintln!("restore: apply quarantines all executable imported expiries, even accepted snapshots; keep moderation off pending authoritative reconciliation of both histories");
     if !contents

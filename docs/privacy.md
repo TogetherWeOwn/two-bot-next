@@ -620,7 +620,8 @@ restored data to users. The erasure receipt deliberately does not retain a subje
 list. Backup destruction/rotation or a new retention policy is not authorized by
 this CLI.
 
-Logical bot archives exclude favorites, naming preferences, play history and private playlists. A logical
+Logical bot archives exclude favorites, naming preferences, play history and private playlists. From v22 they
+store the last id issued for a favorite and for a playlist, which names no member or song. A logical
 restore clears those tables and merges the music fences, keeping the latest
 cutoff for each guild/member digest. Before reopening a restored database to
 music, verify its cutoffs include erasures after the recovery point and retire
