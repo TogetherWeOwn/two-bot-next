@@ -1,10 +1,11 @@
 //! Builder-owned pins for the durable close-refresh repair contract.
-//! Covers six behaviours the protected acceptance suite does not probe:
-//! a message first bound to an already-closed post re-arms repair, rows
-//! deferred past the sweep clock cannot crowd expiry work out of the shared
-//! 20-row batch, a lost message is found by its menu or never replaced, the search
-//! for it keeps no other call waiting, however it ends, and itself waits for a lookup,
-//! and a post whose message was never sent is not kept.
+//! Covers behaviours the protected acceptance suite does not probe:
+//! a message first bound to an already-closed post re-arms repair, a post that is over
+//! is closed whatever Discord answers, a lost message is found by its menu or never
+//! replaced, one read of a channel serves all its lost posts and is not repeated too
+//! soon, posts whose search fails hold back no others, the search keeps no other call
+//! waiting, however it ends, and itself waits for a lookup, and a post whose message was
+//! never sent is not kept.
 //! Only Discord is doubled; close, repair, locks, migrations and restart use
 //! real stores, as in the protected acceptance target.
 #![cfg(feature = "db")]
@@ -39,7 +40,10 @@ const CHANNEL: &str = "4444";
 const BOT: u64 = 1111;
 const OWNER: &str = "3333";
 const OLD: &str = "2000-01-01T00:00:00.000Z";
+const FAR: &str = "2199-01-01T00:00:00.000Z";
 const TOKEN: &str = "offline-lfg-close-repair-pins";
+/// Discord answers every read of this channel with 503.
+const DOWN: &str = "4466";
 
 fn clock() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(4_102_444_800).expect("2100 UTC")
@@ -102,6 +106,9 @@ struct Fixture {
     executor: ActionExecutor,
     status: Arc<AtomicU16>,
     history: Arc<Mutex<ScriptedResponse>>,
+    /// All messages of the channel, oldest first. If there are any, Discord gives them in
+    /// pages instead of `history`.
+    messages: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Fixture {
@@ -115,12 +122,19 @@ impl Fixture {
         let mode = status.clone();
         let history = Arc::new(Mutex::new(ScriptedResponse::json(200, history)));
         let answer = Arc::clone(&history);
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let all = Arc::clone(&messages);
         let rest = MockRest::with_responder(move |r| {
             if is_edit(r) {
                 let code = mode.load(Ordering::SeqCst);
                 ScriptedResponse::json(code, json!({"id": "5001"}))
+            } else if r.method == "GET" && r.path.contains(DOWN) {
+                ScriptedResponse::status(503)
             } else if r.method == "GET" {
-                answer.lock().unwrap().clone()
+                match &all.lock().unwrap()[..] {
+                    [] => answer.lock().unwrap().clone(),
+                    all => page_of(all, &r.path),
+                }
             } else if r.path.starts_with("/api/v10/interactions/") {
                 ScriptedResponse::status(204)
             } else {
@@ -136,7 +150,23 @@ impl Fixture {
             executor,
             status,
             history,
+            messages,
         }
+    }
+
+    /// Long enough after the last search of a channel for the next one.
+    async fn pause(&self) {
+        let earlier =
+            "UPDATE automation_audit_log SET created_at = created_at - interval '15 seconds'";
+        sqlx::raw_sql(earlier)
+            .execute(self.db.pool())
+            .await
+            .unwrap();
+    }
+
+    fn reads(&self) -> usize {
+        let requests = self.rest.requests();
+        requests.iter().filter(|r| r.method == "GET").count()
     }
 
     /// An executor with the real send lane, and that lane.
@@ -275,11 +305,45 @@ async fn recovery_bound_message_rearms_repair_after_a_failed_closed_edit() {
 }
 
 fn menu(id: &str, author: u64) -> ScriptedResponse {
+    ScriptedResponse::json(200, json!([card("5001", CHANNEL, id, author)]))
+}
+
+/// The message of the post `id`.
+fn card(message: &str, channel: &str, id: &str, author: u64) -> Value {
     let menu = json!({"type": 3, "custom_id": lfg::lfg_custom_id(id)});
     let row = json!({"type": 1, "components": [menu]});
-    let message = json!({"id": "5001", "channel_id": CHANNEL,
-        "author": {"id": author.to_string(), "bot": true}, "components": [row]});
-    ScriptedResponse::json(200, json!([message]))
+    json!({"id": message, "channel_id": channel,
+        "author": {"id": author.to_string(), "bot": true}, "components": [row]})
+}
+
+/// The page that Discord gives for this path, newest message first.
+/// <https://docs.discord.com/developers/resources/message#get-channel-messages>
+fn page_of(messages: &[Value], path: &str) -> ScriptedResponse {
+    let bound = |name: &str| {
+        let value = path
+            .split(['?', '&'])
+            .find_map(|part| part.strip_prefix(name))?;
+        value.parse::<u64>().ok()
+    };
+    let id = |message: &Value| message["id"].as_str().unwrap().parse::<u64>().unwrap();
+    let limit = usize::try_from(bound("limit=").unwrap()).unwrap();
+    let mut page: Vec<&Value> = match (bound("after="), bound("before=")) {
+        (Some(after), _) => messages
+            .iter()
+            .filter(|m| id(m) > after)
+            .take(limit)
+            .collect(),
+        (None, before) => {
+            let older = messages
+                .iter()
+                .filter(|m| before.is_none_or(|end| id(m) < end));
+            let mut newest: Vec<&Value> = older.rev().take(limit).collect();
+            newest.reverse();
+            newest
+        }
+    };
+    page.reverse();
+    ScriptedResponse::json(200, json!(page))
 }
 
 /// The bot stopped between Discord accepting the message and the save of its
@@ -313,13 +377,14 @@ async fn a_lost_message_is_found_by_its_menu_and_never_posted_again() {
     ];
     for (case, answer, status, message) in cases {
         let f = Fixture::with_history(200, json!([])).await;
-        f.seed(&post(id, None, "2199-01-01T00:00:00.000Z")).await;
+        f.seed(&post(id, None, FAR)).await;
         *f.history.lock().unwrap() = answer;
         f.tick(clock(), 20).await;
         let saved = f.saved(id).await;
         assert_eq!(saved.status, status, "{case}");
         assert_eq!(saved.message_id.as_deref(), message, "{case}");
         if case == "outage" {
+            f.pause().await;
             *f.history.lock().unwrap() = menu(id, BOT);
             f.tick(clock(), 20).await;
             let saved = f.saved(id).await;
@@ -347,7 +412,7 @@ async fn a_post_whose_message_was_never_sent_is_not_kept() {
     let create = |interaction: u64| {
         let request = LfgRequest::Create {
             title: "Offline raid".into(),
-            starts_at: "2199-01-01T00:00:00.000Z".into(),
+            starts_at: FAR.into(),
             roles: "tank:Tank:2".into(),
             channel_id: CHANNEL.into(),
         };
@@ -382,7 +447,7 @@ async fn a_post_whose_message_was_never_sent_is_not_kept() {
 async fn a_search_without_an_answer_keeps_no_other_call_waiting() {
     let f = Fixture::with_history(200, json!([])).await;
     let id = "lfg-97951";
-    f.seed(&post(id, None, "2199-01-01T00:00:00.000Z")).await;
+    f.seed(&post(id, None, FAR)).await;
     let never = std::time::Duration::from_secs(60);
     *f.history.lock().unwrap() = ScriptedResponse::status(503).delayed(never);
     let (executor, lane) = f.production();
@@ -454,7 +519,7 @@ async fn a_worker_that_dies_before_its_search_goes_out_keeps_no_call_waiting() {
     for nth in 1.. {
         let f = Fixture::with_history(200, json!([])).await;
         let id = "lfg-97971";
-        f.seed(&post(id, None, "2199-01-01T00:00:00.000Z")).await;
+        f.seed(&post(id, None, FAR)).await;
         *f.history.lock().unwrap() = menu(id, BOT);
         let relay = LaneRelay::start(&f.db.pool().connect_options(), nth).await;
         let worker = tokio::runtime::Builder::new_multi_thread()
@@ -498,7 +563,7 @@ async fn a_limit_of_a_search_counts_after_the_database_refused_it_once() {
     let f = Fixture::with_history(200, json!([])).await;
     let id = "lfg-97981";
     // The rate guard of the process remembers this channel's limit for all tests.
-    let mut lost = post(id, None, "2199-01-01T00:00:00.000Z");
+    let mut lost = post(id, None, FAR);
     lost.channel_id = "4498".into();
     f.seed(&lost).await;
     *f.history.lock().unwrap() = ScriptedResponse::rate_limited(4.0, "4");
@@ -540,35 +605,343 @@ async fn a_limit_of_a_search_counts_after_the_database_refused_it_once() {
     f.finish().await;
 }
 
-/// Another worker has just read the channel. A post that is still open waits for the
-/// next sweep. One that is over is closed now, as when its channel cannot be read.
+/// The search for a lost message does not run, or gets no answer. A post that is over is
+/// closed all the same, and a later sweep turns its menu off. An open post stays open, and
+/// a later sweep finds its message.
 #[tokio::test]
-async fn only_an_open_post_waits_for_another_search() {
-    let open = ("lfg-97901", "2199-01-01T00:00:00.000Z", LfgStatus::Open, 0);
-    let over = ("lfg-97902", OLD, LfgStatus::Closed, 1);
-    for (id, starts_at, status, reads) in [open, over] {
-        let f = Fixture::with_history(200, json!([])).await;
-        f.seed(&post(id, None, starts_at)).await;
-        let other = store::claim_history(f.db.pool(), GUILD, CHANNEL, Some("other worker"));
-        assert!(other.await.unwrap());
-        f.tick(clock(), 20).await;
-        assert_eq!(f.saved(id).await.status, status, "{starts_at}");
-        assert_eq!(f.finish().await.len(), reads, "{starts_at}: reads");
+async fn a_search_without_a_result_is_made_again() {
+    const OWN_CHANNEL: &str = "4497";
+    let id = "lfg-97901";
+    let cases = [
+        ("another job has just read the channel", None),
+        ("a limit", Some(ScriptedResponse::rate_limited(0.2, "0.2"))),
+        ("an outage", Some(ScriptedResponse::status(503))),
+    ];
+    for (case, answer) in cases {
+        for (starts_at, status) in [(FAR, LfgStatus::Open), (OLD, LfgStatus::Closed)] {
+            let case = format!("{case}, {status:?}");
+            let f = Fixture::with_history(200, json!([])).await;
+            let mut lost = post(id, None, starts_at);
+            lost.channel_id = OWN_CHANNEL.into();
+            f.seed(&lost).await;
+            let reads = usize::from(answer.is_some());
+            if let Some(answer) = answer.clone() {
+                *f.history.lock().unwrap() = answer;
+            } else {
+                let other = store::claim_history(f.db.pool(), GUILD, OWN_CHANNEL, None);
+                assert!(other.await.unwrap());
+            }
+            f.tick(clock(), 20).await;
+            let saved = f.saved(id).await;
+            assert_eq!((saved.status, saved.message_id), (status, None), "{case}");
+            assert_eq!(f.reads(), reads, "{case}");
+
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            f.pause().await;
+            let found = json!([card("5001", OWN_CHANNEL, id, BOT)]);
+            *f.history.lock().unwrap() = ScriptedResponse::json(200, found);
+            f.tick(clock() + Duration::minutes(1), 20).await;
+            let saved = f.saved(id).await;
+            assert_eq!(saved.message_id.as_deref(), Some("5001"), "{case}");
+            assert_eq!(saved.status, status, "{case}");
+            let requests = f.finish().await;
+            let edits = edits(&requests);
+            assert_eq!(edits.len(), 1, "{case}");
+            let edit: Value = serde_json::from_slice(&edits[0].body).unwrap();
+            let menu_is_off = edit["components"] == json!([]);
+            assert_eq!(menu_is_off, status == LfgStatus::Closed, "{case}");
+        }
     }
 }
 
-/// A worker does not wait for its own search, or a post whose search keeps failing would
-/// keep every later post of the channel waiting too.
+/// The message of a post that is over was never sent. The bot stops looking when Discord
+/// says so.
 #[tokio::test]
-async fn one_sweep_looks_for_every_lost_post_of_a_channel() {
-    let ids = ["lfg-97911", "lfg-97912"];
+async fn a_message_that_is_not_there_is_not_looked_for_again() {
+    let f = Fixture::with_history(200, json!([])).await;
+    f.seed(&post("lfg-97911", None, OLD)).await;
+    *f.history.lock().unwrap() = ScriptedResponse::status(503);
+    let mut reads = Vec::new();
+    for minute in 0..4 {
+        f.tick(clock() + Duration::minutes(minute), 20).await;
+        reads.push(f.reads());
+        *f.history.lock().unwrap() = ScriptedResponse::json(200, json!([]));
+        f.pause().await;
+    }
+    assert_eq!(reads, [1, 2, 2, 2]);
+    assert_eq!(f.saved("lfg-97911").await.status, LfgStatus::Closed);
+    assert_eq!(f.finish().await.len(), 2, "nothing but the reads");
+}
+
+/// Discord can refuse a second read of a channel for some seconds, and then every click
+/// waits. So no sweep reads a channel that was read less than ten seconds ago, whoever did
+/// it.
+#[tokio::test]
+async fn two_sweeps_of_one_worker_do_not_read_a_channel_twice_in_ten_seconds() {
+    let f = Fixture::with_history(200, json!([])).await;
+    f.seed(&post("lfg-97921", None, FAR)).await;
+    *f.history.lock().unwrap() = ScriptedResponse::status(503);
+    f.tick(clock(), 20).await;
+    f.tick(clock() + Duration::seconds(3), 20).await;
+    assert_eq!(f.reads(), 1);
+    f.pause().await;
+    f.tick(clock() + Duration::seconds(15), 20).await;
+    assert_eq!(f.reads(), 2);
+    f.finish().await;
+}
+
+/// One read shows the messages of all lost posts of a channel.
+#[tokio::test]
+async fn one_sweep_reads_a_channel_once_for_all_its_lost_posts() {
+    let ids = ["lfg-97931", "lfg-97932", "lfg-97933"];
     let f = Fixture::with_history(200, json!([])).await;
     for id in ids {
-        f.seed(&post(id, None, "2199-01-01T00:00:00.000Z")).await;
+        f.seed(&post(id, None, FAR)).await;
     }
+    let history = json!([
+        card("5002", CHANNEL, ids[1], BOT),
+        card("5001", CHANNEL, ids[0], BOT)
+    ]);
+    *f.history.lock().unwrap() = ScriptedResponse::json(200, history);
     f.tick(clock(), 20).await;
+    let mut saved = Vec::new();
+    for id in ids {
+        let post = f.saved(id).await;
+        saved.push((post.status, post.message_id));
+    }
+    let open = |message: &str| (LfgStatus::Open, Some(message.to_owned()));
+    let never_sent = (LfgStatus::Closed, None);
+    assert_eq!(saved, [open("5001"), open("5002"), never_sent]);
+    assert_eq!(f.reads(), 1);
+    f.finish().await;
+}
+
+/// Much is written before the message of one lost post, and between two of them. A page
+/// says nothing about messages that it does not reach.
+#[tokio::test]
+async fn a_page_of_a_busy_channel_closes_no_post_that_it_does_not_reach() {
+    let start = OffsetDateTime::from_unix_timestamp(1_767_225_600).unwrap();
+    let id_at = |ms: i64| {
+        let ms = start.unix_timestamp() * 1_000 + ms - 1_420_070_400_000;
+        (u64::try_from(ms).unwrap() << 22).to_string()
+    };
+    let chat = |ms: i64| json!({"id": id_at(ms), "channel_id": CHANNEL, "author": {"id": "3334"}});
+    let f = Fixture::with_history(200, json!([])).await;
+    let (first, second, never_sent) = ("lfg-97941", "lfg-97942", "lfg-97943");
+    for (id, minute) in [(first, 0), (second, 15), (never_sent, 16)] {
+        let mut lost = post(id, None, FAR);
+        let created = start + Duration::minutes(minute);
+        lost.created_at = lfg::iso_millis_utc(created);
+        f.seed(&lost).await;
+    }
+    let (of_first, of_second) = (id_at(20_000), id_at(15 * 60_000 + 2_000));
+    let mut messages: Vec<Value> = (1..=130).map(|n| chat(n * 100)).collect();
+    messages.push(card(&of_first, CHANNEL, first, BOT));
+    messages.extend((1..=130).map(|n| chat(20_000 + n * 4_000)));
+    messages.push(card(&of_second, CHANNEL, second, BOT));
+    *f.messages.lock().unwrap() = messages;
+    let service = LfgInteractions::new(f.db.pool().clone());
+    for minute in 0..4 {
+        let at = clock() + Duration::minutes(minute);
+        let sweep = service.sweep_lifecycle(&f.executor, GUILD, BOT, at, 20);
+        sweep.await.expect("sweep");
+        f.pause().await;
+    }
+    for (id, message) in [(first, of_first), (second, of_second)] {
+        let saved = f.saved(id).await;
+        assert_eq!(saved.message_id, Some(message), "{id}");
+        assert_eq!(saved.status, LfgStatus::Open, "{id}");
+    }
+    assert_eq!(f.saved(never_sent).await.status, LfgStatus::Closed);
+    f.finish().await;
+}
+
+async fn set_status(f: &Fixture, status: &str) {
+    sqlx::query("UPDATE lfg_posts SET status = $1")
+        .bind(status)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+}
+
+/// Discord cannot read the channel of many older posts. They stay open, and they take
+/// turns with the later posts. A post that is over is closed by the next sweep.
+#[tokio::test]
+async fn posts_that_cannot_be_read_do_not_hold_back_later_ones() {
+    let (over, known, valid) = ("lfg-97951", "lfg-97952", "lfg-97953");
+    for older in [19_usize, 20, 45] {
+        let f = Fixture::with_history(200, json!([])).await;
+        let unreadable: Vec<String> = (0..older).map(|n| format!("lfg-{}", 90_000 + n)).collect();
+        for id in &unreadable {
+            let mut lost = post(id, None, FAR);
+            lost.channel_id = DOWN.into();
+            f.seed(&lost).await;
+            // The quota allows 20 open posts. More of them fill more than one sweep.
+            set_status(&f, "closed").await;
+        }
+        for (id, message, starts_at) in [
+            (over, None, OLD),
+            (known, Some("5002"), OLD),
+            (valid, None, FAR),
+        ] {
+            let mut later = post(id, message, starts_at);
+            later.created_at = "1995-01-01T00:00:00.000Z".into();
+            f.seed(&later).await;
+        }
+        set_status(&f, "open").await;
+        let history = json!([
+            card("5003", CHANNEL, valid, BOT),
+            card("5001", CHANNEL, over, BOT)
+        ]);
+        *f.history.lock().unwrap() = ScriptedResponse::json(200, history);
+        f.tick(clock(), 20).await;
+        for (id, message) in [(over, "5001"), (known, "5002")] {
+            let saved = f.saved(id).await;
+            assert_eq!(saved.status, LfgStatus::Closed, "{older}: {id}");
+            assert_eq!(saved.message_id.as_deref(), Some(message), "{older}: {id}");
+        }
+        assert_only_closed_edits(&f.rest.requests(), &["5001", "5002"]);
+        assert_eq!(edits(&f.rest.requests()).len(), 2, "{older}: both menus");
+
+        for minute in 1..(older + 3).div_ceil(20) {
+            f.pause().await;
+            let at = clock() + Duration::minutes(i64::try_from(minute).unwrap());
+            f.tick(at, 20).await;
+        }
+        let saved = f.saved(valid).await;
+        assert_eq!(saved.message_id.as_deref(), Some("5003"), "{older}");
+        assert_eq!(saved.status, LfgStatus::Open, "{older}");
+        for id in &unreadable {
+            assert_eq!(f.saved(id).await.status, LfgStatus::Open, "{older}: {id}");
+        }
+        f.finish().await;
+    }
+}
+
+/// Two workers sweep at once. One of them may read the channel. The other one has no
+/// answer, and that takes nothing away from what the first one finds.
+#[tokio::test]
+async fn a_worker_without_an_answer_does_not_undo_what_another_one_finds() {
+    let f = Fixture::with_history(200, json!([])).await;
+    let (over, valid) = ("lfg-97971", "lfg-97972");
+    f.seed(&post(over, None, OLD)).await;
+    f.seed(&post(valid, None, FAR)).await;
+    let history = json!([
+        card("5002", CHANNEL, valid, BOT),
+        card("5001", CHANNEL, over, BOT)
+    ]);
+    let slow = std::time::Duration::from_millis(500);
+    *f.history.lock().unwrap() = ScriptedResponse::json(200, history).delayed(slow);
+    let [one, two] = [0, 1].map(|_| LfgInteractions::new(f.db.pool().clone()));
+    let reading = one.sweep_lifecycle(&f.executor, GUILD, BOT, clock(), 20);
+    let other = async {
+        f.first_request().await;
+        let later = clock() + Duration::seconds(1);
+        let sweep = two.sweep_lifecycle(&f.executor, GUILD, BOT, later, 20);
+        sweep.await.expect("sweep");
+    };
+    let (read, ()) = tokio::join!(reading, other);
+    read.expect("sweep");
+    let saved = f.saved(over).await;
+    assert_eq!(saved.message_id.as_deref(), Some("5001"));
+    assert_eq!(saved.status, LfgStatus::Closed);
+    assert_eq!(f.saved(valid).await.message_id.as_deref(), Some("5002"));
+    assert_eq!(f.reads(), 1);
+    let requests = f.finish().await;
+    let edits = edits(&requests).into_iter();
+    let edits: Vec<&str> = edits.map(|r| r.path.rsplit('/').next().unwrap()).collect();
+    assert_eq!(edits, ["5001", "5002"], "the menu is off at once");
+}
+
+/// Another worker has the lock of the post when its message is found. The bot does not
+/// have to look for it again.
+#[tokio::test]
+async fn a_found_message_is_known_even_if_its_post_is_locked() {
+    let f = Fixture::with_history(200, json!([])).await;
+    let (over, valid) = ("lfg-97981", "lfg-97982");
+    f.seed(&post(over, None, OLD)).await;
+    f.seed(&post(valid, None, FAR)).await;
+    let history = json!([
+        card("5002", CHANNEL, valid, BOT),
+        card("5001", CHANNEL, over, BOT)
+    ]);
+    let slow = std::time::Duration::from_millis(500);
+    *f.history.lock().unwrap() = ScriptedResponse::json(200, history).delayed(slow);
+    let service = LfgInteractions::new(f.db.pool().clone());
+    let sweep = service.sweep_lifecycle(&f.executor, GUILD, BOT, clock(), 20);
+    let lock = async {
+        f.first_request().await;
+        let mut holder = f.db.pool().begin().await.unwrap();
+        for id in [over, valid] {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("lfg-runtime:{GUILD}:{id}"))
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+        }
+        holder
+    };
+    let (swept, holder) = tokio::join!(sweep, lock);
+    swept.expect("sweep");
+    assert_eq!(f.saved(over).await.message_id.as_deref(), Some("5001"));
+    assert_eq!(f.saved(valid).await.message_id.as_deref(), Some("5002"));
+    assert!(edits(&f.rest.requests()).is_empty(), "locked");
+    holder.rollback().await.unwrap();
+    f.tick(clock() + Duration::minutes(1), 20).await;
+    assert_eq!(f.reads(), 1);
+    let requests = f.finish().await;
+    assert_eq!(edits(&requests).len(), 1);
+    assert_only_closed_edits(&requests, &["5001"]);
+}
+
+/// Two workers find the same post that is over. While one of them waits for the search in
+/// another channel, the other one turns the menu off. Nobody does that again.
+#[tokio::test]
+async fn two_workers_turn_a_menu_off_once() {
+    let f = Fixture::with_history(200, json!([])).await;
+    let mut lost = post("lfg-97991", None, OLD);
+    lost.channel_id = "4445".into();
+    f.seed(&lost).await;
+    f.seed(&post("lfg-97992", Some("5001"), OLD)).await;
+    let slow = std::time::Duration::from_secs(1);
+    *f.history.lock().unwrap() = ScriptedResponse::json(200, json!([])).delayed(slow);
+    let [one, two] = [0, 1].map(|_| LfgInteractions::new(f.db.pool().clone()));
+    let waiting = one.sweep_lifecycle(&f.executor, GUILD, BOT, clock(), 20);
+    let other = async {
+        f.first_request().await;
+        let sweep = two.sweep_lifecycle(&f.executor, GUILD, BOT, clock(), 20);
+        sweep.await.expect("sweep");
+        edits(&f.rest.requests()).len()
+    };
+    let (waited, meanwhile) = tokio::join!(waiting, other);
+    waited.expect("sweep");
+    assert_eq!(meanwhile, 1, "the first search was still waiting");
+    let requests = f.finish().await;
+    assert_eq!(edits(&requests).len(), 1);
+    assert_only_closed_edits(&requests, &["5001"]);
+}
+
+/// Discord does not answer the search for one post. Every post that is over is closed
+/// before that search starts.
+#[tokio::test]
+async fn no_search_delays_the_end_of_a_post() {
+    let f = Fixture::with_history(200, json!([])).await;
+    let ids = ["lfg-97961", "lfg-97962"];
+    for (id, channel) in ids.into_iter().zip([CHANNEL, "4445"]) {
+        let mut lost = post(id, None, OLD);
+        lost.channel_id = channel.into();
+        f.seed(&lost).await;
+    }
+    let never = std::time::Duration::from_secs(60);
+    *f.history.lock().unwrap() = ScriptedResponse::status(503).delayed(never);
+    let service = LfgInteractions::new(f.db.pool().clone());
+    let sweep = service.sweep_lifecycle(&f.executor, GUILD, BOT, clock(), 20);
+    tokio::select! {
+        swept = sweep => panic!("no search: {swept:?}"),
+        () = f.first_request() => {}
+    }
     for id in ids {
         assert_eq!(f.saved(id).await.status, LfgStatus::Closed, "{id}");
     }
-    assert_eq!(f.finish().await.len(), ids.len(), "one read for each");
+    f.finish().await;
 }

@@ -421,8 +421,11 @@ impl Discord {
 
     /// Put a message in a channel as if it had been there before the job.
     pub fn post(&self, channel: &str, content: &str) -> u64 {
-        let mut state = self.state.lock().unwrap();
-        state.add(channel, &json!({ "content": content }))
+        self.post_body(channel, &json!({ "content": content }))
+    }
+
+    pub fn post_body(&self, channel: &str, body: &Value) -> u64 {
+        self.state.lock().unwrap().add(channel, body)
     }
 
     fn age(&self, by: Duration) {

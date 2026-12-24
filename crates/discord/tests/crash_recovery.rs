@@ -650,6 +650,66 @@ async fn lfg_close() {
     }
 }
 
+/// The time of a post is over, and the bot never saved the id of its message.
+static LFG_END: Lane = Lane {
+    name: "lfg_end",
+    aged: LFG_TIMES,
+    seed: |pool, discord| {
+        Box::pin(async move {
+            let minutes_ago = |minutes: i64| {
+                let at = OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+                lfg::iso_millis_utc(at)
+            };
+            let post = LfgPost {
+                id: LFG_POST.into(),
+                guild_id: GUILD.into(),
+                channel_id: CHANNEL.into(),
+                message_id: None,
+                title: "Test raid".into(),
+                starts_at: minutes_ago(16),
+                status: LfgStatus::Open,
+                created_by: STAFF.into(),
+                created_at: minutes_ago(17),
+                closed_at: None,
+            };
+            lfg_store::put_lfg(pool, &post, &lfg_roles(), true)
+                .await
+                .unwrap();
+            let menu = json!({"type": 3, "custom_id": lfg::lfg_custom_id(LFG_POST)});
+            let row = json!({"type": 1, "components": [menu]});
+            discord.post_body(CHANNEL, &json!({"content": "LFG", "components": [row]}));
+        })
+    },
+    act: lfg_recover,
+    recover: lfg_recover,
+    settle: None,
+    judge: |pool, discord| {
+        Box::pin(async move {
+            let saved = lfg_store::get_lfg(pool, GUILD, LFG_POST).await.unwrap();
+            match (saved.unwrap().status, discord.visible(CHANNEL).as_slice()) {
+                (LfgStatus::Open, [_]) => Outcome::Unsaved,
+                (LfgStatus::Closed, [card]) if card.components == json!([]) => Outcome::Once,
+                (LfgStatus::Closed, [_]) => Outcome::Stray,
+                _ => Outcome::Repeated,
+            }
+        })
+    },
+    twice: true,
+};
+
+#[tokio::test]
+async fn lfg_end() {
+    if let Some(sweep) = sweep(&LFG_END, "lfg_end", &MIGRATIONS).await {
+        let mut allowed = vec![Outcome::Once];
+        if history_hidden() {
+            // Nobody can say where the message is.
+            allowed.push(Outcome::Stray);
+        }
+        sweep.assert_only(&allowed);
+        assert!(!sweep.blocks_lane);
+    }
+}
+
 const LEVEL_ROLE: &str = "1550102030405060831";
 
 /// The gateway replays the message after a restart, because the kill came

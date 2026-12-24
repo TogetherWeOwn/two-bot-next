@@ -2869,9 +2869,15 @@ async fn one_round_reads_a_channel_once() {
 }
 
 /// A lost LFG post is in the channel of the lost giveaway message. The two jobs of one
-/// bot read the channel one after the other, and not both within ten seconds.
-async fn two_jobs_read_a_channel_in_turn(id: u64, giveaway_first: bool) {
+/// bot read the channel one after the other, and not both within ten seconds. If the post
+/// is over, it is closed at once, and its menu is turned off when its job may read.
+async fn two_jobs_read_a_channel_in_turn(id: u64, giveaway_first: bool, over: bool) {
     const BOT: u64 = 99;
+    let (starts_at, status) = if over {
+        ("2026-01-02T00:00:00.000Z", LfgStatus::Closed)
+    } else {
+        ("2199-01-01T00:00:00.000Z", LfgStatus::Open)
+    };
     let Some(fixture) = pool().await else {
         return;
     };
@@ -2885,7 +2891,7 @@ async fn two_jobs_read_a_channel_in_turn(id: u64, giveaway_first: bool) {
         channel_id: LOST_CHANNEL.into(),
         message_id: None,
         title: "Raid".into(),
-        starts_at: "2199-01-01T00:00:00.000Z".into(),
+        starts_at: starts_at.into(),
         status: LfgStatus::Open,
         created_by: MOD.into(),
         created_at: "2026-01-01T00:00:00.000Z".into(),
@@ -2920,6 +2926,8 @@ async fn two_jobs_read_a_channel_in_turn(id: u64, giveaway_first: bool) {
     }
     a_click_counts(pool, &mock, 1_550_102_030_405_067_000 + id, &open).await;
     assert_eq!(pages_of(&mock).len(), 1, "one read");
+    let saved = lfg_store::get_lfg(pool, GUILD, &post.id).await.unwrap();
+    assert_eq!(saved.unwrap().status, status);
 
     answer(&answers, LOST_CHANNEL, history);
     sqlx::raw_sql(A_ROUND_LATER).execute(pool).await.unwrap();
@@ -2929,13 +2937,26 @@ async fn two_jobs_read_a_channel_in_turn(id: u64, giveaway_first: bool) {
         assert!(giveaways.refresh(GUILD).await.is_ok());
     }
     let saved = lfg_store::get_lfg(pool, GUILD, &post.id).await.unwrap();
-    assert_eq!(saved.unwrap().message_id.as_deref(), Some("720"));
+    let saved = saved.unwrap();
+    assert_eq!(saved.message_id.as_deref(), Some("720"));
+    assert_eq!(saved.status, status);
+    let requests = mock.requests();
+    let menu = requests.iter().rfind(|r| r.path.ends_with("/messages/720"));
+    let menu: Value = serde_json::from_slice(&menu.expect("an edit").body).unwrap();
+    assert_eq!(menu["components"] == json!([]), over, "the menu is off");
+    assert_eq!(edits_of(&mock, "720"), 1, "one edit of the post");
     assert_eq!(edits_of(&mock, "700"), 1, "turned off once");
     fixture.close().await;
 }
 
 #[tokio::test]
 async fn a_lost_lfg_post_in_the_same_channel_costs_no_click() {
-    two_jobs_read_a_channel_in_turn(4051, true).await;
-    two_jobs_read_a_channel_in_turn(4061, false).await;
+    two_jobs_read_a_channel_in_turn(4051, true, false).await;
+    two_jobs_read_a_channel_in_turn(4061, false, false).await;
+}
+
+#[tokio::test]
+async fn a_lost_lfg_post_that_is_over_costs_no_click_and_loses_its_menu() {
+    two_jobs_read_a_channel_in_turn(4081, true, true).await;
+    two_jobs_read_a_channel_in_turn(4091, false, true).await;
 }
