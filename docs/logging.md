@@ -143,6 +143,10 @@ It adds no `.await` or I/O to the dispatch path.
   `outcome`, `error_class` (when failed) and `duration_ms`. Successful message
   flows stay silent, so volume tracks commands rather than chat. A dropped
   flow (timeout, abort, shutdown) reports `cancelled`.
+- `/help` and its page buttons follow the delivery rule too. A reply that Discord does
+  not confirm is `help_delivery`. This includes each use that finds the send lane
+  held by an earlier unconfirmed call. A use above the limits, or already too late
+  to answer, is `help_dropped`: nothing is sent.
 - `set_completion_hook` lets one in-process observer count completions. Its
   `command_static` is a bounded label for metric dimensions: a built-in slash
   name or a fixed component label, never a custom command name.

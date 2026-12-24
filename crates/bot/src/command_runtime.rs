@@ -1064,8 +1064,12 @@ impl CommandRuntime {
             LANE_BUSY,
             two_bot_discord::flow::in_flow(flow.clone(), InteractionAck::track(ack, work)),
         ) {
-            if let (Some(ack), Some(flow)) = (ack, flow) {
-                ack.record_unanswered(&flow);
+            match (ack, flow) {
+                (ack, Some(flow)) if flow.command_static == Some("help") => {
+                    help_ingress::finish_dropped(ack, Some(flow));
+                }
+                (Some(ack), Some(flow)) => ack.record_unanswered(&flow),
+                _ => {}
             }
         }
     }
@@ -1940,7 +1944,9 @@ impl CommandRuntime {
                     ephemeral("The command list is still refreshing. Try /help again shortly.")
                 }
             };
-            self.answer(interaction, response, None).await;
+            if let Err(error) = self.send_callback(interaction, &response, None).await {
+                help_ingress::record_undelivered(interaction.id.get(), &error);
+            }
             return;
         }
         if owner != Some(handler) {
