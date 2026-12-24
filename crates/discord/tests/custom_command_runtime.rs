@@ -733,6 +733,57 @@ async fn messages_behind_a_stuck_lookup_count_from_when_they_were_sent() {
     db.close().await.expect("drop only the owned test database");
 }
 
+/// An unknown `!word` takes the member's window in memory only. The message that waits
+/// behind its slow lookup was sent inside that window, also if another member's message
+/// comes after the window ended and before the wait does.
+#[tokio::test]
+async fn another_member_does_not_end_the_window_of_a_waiting_message() {
+    use TextCommandOutcome::{CoolingDown, Delivered, Ignored};
+    let db = lane_database().await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    left_queued(db.pool(), 8400, 60).await;
+    let bot_pool = patient_pool(&db).await;
+    let bot = runtime(bot_pool.clone(), &mock, true);
+    let mut slow = db.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE automation_commands IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *slow)
+        .await
+        .unwrap();
+    let send = |id: u64, member: u64, content: &str, after: u64| {
+        let (bot, mut input) = (bot.clone(), message(id, content));
+        input.author.id = Id::new(member);
+        async move {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            say(&bot, input).await
+        }
+    };
+    let (unknown, waiting, other, ()) = tokio::join!(
+        send(8401, 3333, "!nothing", 0),
+        send(8402, 3333, "!faq", 500),
+        send(8403, 4444, "!faq", 5_100),
+        async {
+            tokio::time::sleep(Duration::from_millis(5_300)).await;
+            slow.commit().await.unwrap();
+        },
+    );
+    assert_eq!(
+        (unknown, waiting, other),
+        (Ok(Ignored), Ok(CoolingDown), Ok(Delivered))
+    );
+    bot_pool.close().await;
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// A pool whose statements may take as long as the bot's own.
+async fn patient_pool(db: &two_bot_testsupport::TestDatabase) -> sqlx::PgPool {
+    let options = db.pool().connect_options().as_ref().clone();
+    PgPoolOptions::new()
+        .connect_with(options.options([("statement_timeout", "15000ms")]))
+        .await
+        .unwrap()
+}
+
 /// Messages of one member at once, after 2 s and after 6.5 s. The first lookup is stuck
 /// for 6.8 s.
 async fn behind_a_stuck_lookup(
@@ -741,12 +792,7 @@ async fn behind_a_stuck_lookup(
     member: u64,
     first: u64,
 ) -> [Result<TextCommandOutcome, String>; 3] {
-    // As long as the bot's own limit for a statement.
-    let options = db.pool().connect_options().as_ref().clone();
-    let bot_pool = PgPoolOptions::new()
-        .connect_with(options.options([("statement_timeout", "15000ms")]))
-        .await
-        .unwrap();
+    let bot_pool = patient_pool(db).await;
     let bot = runtime(bot_pool.clone(), mock, true);
     let mut stuck = db.pool().begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
