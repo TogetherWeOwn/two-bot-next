@@ -798,9 +798,9 @@ impl LfgInteractions {
     /// Retry one durable message edit under the runtime lock already held by
     /// [`Self::sweep_lifecycle_row`]. Repairs only the exact saved message of a
     /// still-pending post, with the status and roster saved now: a confirmed
-    /// edit or a definitive Unknown Message outcome settles the intent, while
-    /// any other failure defers it with durable backoff. Never recreates a
-    /// message, sends, deletes or reopens. Returns `true` when an attempt ran.
+    /// edit or a definitive Unknown Message outcome settles the intent, and
+    /// after any other outcome it stays pending. Never recreates a message,
+    /// sends, deletes or reopens. Returns `true` when an attempt ran.
     async fn repair_message(
         &self,
         executor: &ActionExecutor,
