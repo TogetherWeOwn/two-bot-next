@@ -10,6 +10,10 @@ use two_bot_cutover::{
     RestClient,
 };
 
+/// The only origin a capture check may trust, as in
+/// `scripts/ci/production_statbot_backfill.py`.
+const PRODUCTION_ORIGIN: &str = "https://two-bot-next-production.5150.workers.dev";
+
 enum Scope {
     History(HistoryChannel),
     Snapshot(Snapshot),
@@ -27,7 +31,8 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<(), String> {
     let args = Args::parse(&std::env::args().skip(1).collect::<Vec<_>>());
     if args.has("check-statbot-capture") {
-        return require_capture().map_err(|e| e.to_string());
+        let origin = std::env::var("PRODUCTION_WORKER_URL").ok();
+        return require_capture(origin.as_deref(), fetch_readiness).map_err(|e| e.to_string());
     }
     if let Some(mode) = args.get("protected-history") {
         return protected_history(&args, mode).await;
@@ -269,7 +274,18 @@ async fn apply_history_page(
     ))
 }
 
-fn require_capture() -> Result<(), HistoryError> {
+fn require_capture(
+    _origin: Option<&str>,
+    fetch: impl FnOnce(&str) -> Option<Vec<u8>>,
+) -> Result<(), HistoryError> {
+    fetch(&format!("{PRODUCTION_ORIGIN}/readyz"))
+        .filter(|reply| capture_ready(reply))
+        .map(drop)
+        .ok_or(HistoryError::CaptureUnavailable)
+}
+
+/// The reply body, then a newline and the HTTP status code.
+fn fetch_readiness(url: &str) -> Option<Vec<u8>> {
     let response = Command::new("/usr/bin/curl")
         .env_clear()
         .args([
@@ -283,15 +299,11 @@ fn require_capture() -> Result<(), HistoryError> {
             "65536",
             "--write-out",
             "\n%{http_code}",
-            "https://two-bot-next-production.5150.workers.dev/readyz",
+            url,
         ])
         .output()
-        .map_err(|_| HistoryError::CaptureUnavailable)?;
-    if response.status.success() && capture_ready(&response.stdout) {
-        Ok(())
-    } else {
-        Err(HistoryError::CaptureUnavailable)
-    }
+        .ok()?;
+    response.status.success().then_some(response.stdout)
 }
 
 fn capture_ready(output: &[u8]) -> bool {
@@ -588,6 +600,39 @@ mod tests {
             assert!(!capture_ready(reply));
         }
         assert!(capture_ready(b"{\"statbot_capture_active\":true}\n200"));
+    }
+
+    #[test]
+    fn capture_check_refuses_a_missing_or_foreign_origin_without_a_request() {
+        for origin in [
+            None,
+            Some(""),
+            Some("https://two-bot-next-production.example.workers.dev"),
+            Some("http://two-bot-next-production.5150.workers.dev"),
+            Some("https://two-bot-next-production.5150.workers.dev/"),
+        ] {
+            let mut requests = 0;
+            let result = require_capture(origin, |_| {
+                requests += 1;
+                Some(b"{\"statbot_capture_active\":true}\n200".to_vec())
+            });
+            assert!(result.is_err(), "{origin:?} passed");
+            assert_eq!(requests, 0, "{origin:?} sent a request");
+        }
+    }
+
+    #[test]
+    fn capture_check_reads_readiness_from_the_configured_production_origin() {
+        let check = |reply: Option<&[u8]>| {
+            let origin = "https://two-bot-next-production.5150.workers.dev";
+            require_capture(Some(origin), |url| {
+                assert_eq!(url, format!("{origin}/readyz"));
+                reply.map(<[u8]>::to_vec)
+            })
+        };
+        assert!(check(Some(b"{\"statbot_capture_active\":true}\n200")).is_ok());
+        assert!(check(Some(b"{\"statbot_capture_active\":false}\n200")).is_err());
+        assert!(check(None).is_err());
     }
 
     #[test]
