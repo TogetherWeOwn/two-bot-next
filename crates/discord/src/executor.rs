@@ -360,17 +360,17 @@ enum CallbackAdmission {
     StopAtCutoff,
     /// See [`ActionExecutor::starting_by`].
     StartBy(Instant),
-    /// Give the lane back and then send. See [`ActionExecutor::send_for_search`].
-    GiveBackFirst {
+    /// Ask the lane and do not take it. See [`ActionExecutor::send_for_search`].
+    CheckOnly {
         in_turn: bool,
     },
 }
 
 /// Whether nothing is lost if the outcome of a call stays unknown, because the same
-/// call can be sent again. Such a call gives its own admission back however it ends,
+/// call can be sent again. Such a call settles its own admission however it ends,
 /// also after its caller is gone.
 fn settles_as_read(request: &Request, admission: CallbackAdmission) -> bool {
-    request.method() == Method::Get || matches!(admission, CallbackAdmission::GiveBackFirst { .. })
+    request.method() == Method::Get || matches!(admission, CallbackAdmission::CheckOnly { .. })
 }
 
 enum SendBudget {
@@ -934,9 +934,9 @@ impl HyperTransport {
             .map_err(|e| format!("build request: {e}"))?;
         let callback = !strict && is_interaction_callback(request);
         let read = settles_as_read(request, callback_admission);
-        // Kept only until the lane is given back, so no call waits for the answer.
+        // Kept only until the lane has answered, so no call waits for Discord's answer.
         let turn = match (callback_admission, deadline) {
-            (CallbackAdmission::GiveBackFirst { in_turn: true }, Some(at)) => {
+            (CallbackAdmission::CheckOnly { in_turn: true }, Some(at)) => {
                 let wait = at.saturating_duration_since(Instant::now());
                 self.turns.take(wait).await
             }
@@ -949,14 +949,16 @@ impl HyperTransport {
             (None, _) => None,
             (Some(admission), Some(at)) if read && !strict => {
                 use two_bot_core::send_admission::AdmissionError;
-                Some(
-                    match attribute_blocked(request, admission.admit_until(at).await) {
-                        Err(AdmissionError::Deadline) => {
-                            return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
-                        }
-                        result => result?,
-                    },
-                )
+                let admitted = match callback_admission {
+                    CallbackAdmission::CheckOnly { .. } => admission.check_until(at),
+                    _ => admission.admit_until(at),
+                };
+                Some(match attribute_blocked(request, admitted.await) {
+                    Err(AdmissionError::Deadline) => {
+                        return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
+                    }
+                    result => result?,
+                })
             }
             (Some(admission), _) => {
                 let take = if strict {
@@ -989,11 +991,6 @@ impl HyperTransport {
                 complete_early_release(permit, "start_by").await;
             }
             return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
-        }
-        if matches!(callback_admission, CallbackAdmission::GiveBackFirst { .. }) {
-            if let (Some(held), Some(admission)) = (permit.take(), &self.admission) {
-                permit = Some(held.give_back(Arc::clone(admission)).await?);
-            }
         }
         drop(turn);
         let mut unsent = UnsentStrict(if strict {
@@ -1110,6 +1107,13 @@ impl HyperTransport {
         } else {
             retry_after_header
         };
+        if let (429, Some(permit)) = (status, &mut permit) {
+            let header = retry_after_header.as_deref();
+            permit.limited(two_bot_core::send_admission::cooldown_from_delays(
+                header.and_then(|seconds| seconds.parse().ok()),
+                None,
+            ));
+        }
         let complete_on_receipt = read || status == 429 || is_definitive_rejection(status);
         Ok(PendingHeaders {
             response: Some(response),
@@ -1165,7 +1169,11 @@ impl HyperTransport {
                 {
                     Ok(result) => result,
                     Err(_) => {
-                        tracing::warn!("Discord read settlement timed out; lane held");
+                        if matches!(callback_admission, CallbackAdmission::CheckOnly { .. }) {
+                            tracing::warn!("Discord search settlement timed out; lane not taken");
+                        } else {
+                            tracing::warn!("Discord read settlement timed out; lane held");
+                        }
                         Err("Discord read settlement timed out".to_owned())
                     }
                 }
@@ -2112,19 +2120,19 @@ impl ActionExecutor {
     }
 
     /// One call of a search for a lost message. Discord may never answer it, and no
-    /// member waits for it, so it keeps no other call waiting. It takes its turn on the
-    /// send lane, gives the lane back and only then goes out. So it does not go out
-    /// while another call has the lane or a limit is in force. A 429 still holds every
-    /// call back. Use it only for a call that can be sent twice without harm. With
-    /// `in_turn` it waits for a lookup that has the lane, for a caller that gives up
-    /// after one refusal.
+    /// member waits for it, so it keeps no other call waiting. It goes out only if the
+    /// send lane is free and no limit is in force, but it does not take the lane. So
+    /// nothing is left to clear up wherever the bot stops. A 429 still holds every call
+    /// back. Use it only for a call that can be sent twice without harm. With `in_turn`
+    /// it waits for a lookup that has the lane, for a caller that gives up after one
+    /// refusal.
     async fn send_for_search(
         &self,
         request: &Request,
         in_turn: bool,
     ) -> Result<RawResponse, DiscordError> {
         let deadline = Instant::now() + Duration::from_millis(SEARCH_CALL_MS);
-        let admission = CallbackAdmission::GiveBackFirst { in_turn };
+        let admission = CallbackAdmission::CheckOnly { in_turn };
         let (res, _) = self
             .send_with_deadline(request, Some(false), deadline, admission)
             .await?;

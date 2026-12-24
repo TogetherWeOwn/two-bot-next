@@ -10,7 +10,7 @@
 //! mutation effect. A permit is NOT an idempotency/execution lease.
 
 use sha2::{Digest, Sha256};
-use std::{fmt, future::Future, pin::Pin, sync::Arc};
+use std::{fmt, future::Future, pin::Pin};
 
 pub type AdmissionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type ClaimFuture<'a> = AdmissionFuture<'a, Result<AdmissionPermit, AdmissionError>>;
@@ -88,9 +88,10 @@ pub trait SendAdmission: Send + Sync + fmt::Debug {
         Box::pin(async move { before_claim_cutoff(at, self.admit()).await? })
     }
 
-    /// Hold every call back, also while one is in flight. Never clears or shortens
-    /// a hold, and never releases the lane.
-    fn extend(&self, _cooldown: SendCooldown) -> AdmissionFuture<'_, Result<(), AdmissionError>> {
+    /// Admit a call whenever a claim would, and take nothing. So other calls can go out
+    /// next to it, and nothing stays behind if its process dies. The permit can only
+    /// install the hold of a 429. Use it for a call that can be sent twice without harm.
+    fn check_until(&self, _at: tokio::time::Instant) -> ClaimFuture<'_> {
         Box::pin(async { Err(AdmissionError::Configuration) })
     }
 
@@ -117,6 +118,9 @@ async fn before_claim_cutoff<F: Future>(
 }
 
 pub trait SendCompletion: Send {
+    /// Only for a call without the lane. Otherwise the lane holds other calls back.
+    fn limited(&mut self, _header: SendCooldown) {}
+
     fn complete(
         self: Box<Self>,
         cooldown: Option<SendCooldown>,
@@ -136,30 +140,10 @@ impl AdmissionPermit {
         self.0.complete(cooldown).await
     }
 
-    /// Release the lane of `admission` before the call is sent. What is left can only
-    /// extend a hold. It is for a call that may overlap with others and may be repeated.
-    pub async fn give_back(
-        self,
-        admission: Arc<dyn SendAdmission>,
-    ) -> Result<Self, AdmissionError> {
-        self.complete(None).await?;
-        Ok(Self::new(Box::new(ExtendOnly(admission))))
-    }
-}
-
-struct ExtendOnly(Arc<dyn SendAdmission>);
-
-impl SendCompletion for ExtendOnly {
-    fn complete(
-        self: Box<Self>,
-        cooldown: Option<SendCooldown>,
-    ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
-        Box::pin(async move {
-            match cooldown {
-                Some(cooldown) => self.0.extend(cooldown).await,
-                None => Ok(()),
-            }
-        })
+    /// The headers of a 429 are here. Its body, and with it [`Self::complete`], can take
+    /// seconds more.
+    pub fn limited(&mut self, header: SendCooldown) {
+        self.0.limited(header);
     }
 }
 

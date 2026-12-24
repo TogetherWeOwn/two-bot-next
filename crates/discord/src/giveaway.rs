@@ -70,8 +70,8 @@ const CREATE_SETTLES: time::Duration = time::Duration::minutes(2);
 /// How long after its end a giveaway's lost entry message is looked for. Each
 /// start of the bot does that again, so it cannot go on for every old giveaway.
 const LOST_FOR: time::Duration = time::Duration::days(7);
-/// A call that waits for the send lane tries it again every 20 ms. This pause
-/// between two calls of one search round lets a click go first.
+/// Between two calls of one search round. No member waits for them, so they are
+/// spread out.
 const SEARCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
 /// Rounds without a closing edit after one failed. The first failure adds none and
 /// each further one adds one, up to this many, about five minutes.
