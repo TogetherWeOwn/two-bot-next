@@ -1649,8 +1649,9 @@ impl ActionExecutor {
         }
     }
 
-    /// For self-role calls that may wait for a busy send lane. Until `end`, they repeat an
-    /// attempt that the lane refused, which was never sent. Every other failure ends the call.
+    /// For self-role calls that may wait for a busy send lane. Until `end`, a read repeats an
+    /// attempt that the lane refused, which was never sent. A refused role change ends with
+    /// [`self_roles::SelfRoleRestError::LaneBusy`], so that the caller can plan it again.
     #[must_use]
     pub fn self_roles_waiting_until(&self, end: Instant) -> Self {
         Self {

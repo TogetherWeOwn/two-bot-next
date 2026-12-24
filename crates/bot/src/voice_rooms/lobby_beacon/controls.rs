@@ -4,7 +4,10 @@ use two_bot_core::{
     lobby_beacon::Quiet,
     self_roles::{PanelMode, SelfRoleOption, SelfRolePanel},
 };
-use two_bot_discord::lobby_beacon::{decode, modal, Action};
+use two_bot_discord::{
+    executor::self_roles::SelfRoleRestError,
+    lobby_beacon::{decode, modal, Action},
+};
 
 const UNAVAILABLE: &str = "That lobby control is no longer available.";
 /// How long an acknowledged role press waits for a busy send lane.
@@ -248,16 +251,8 @@ impl LobbyBeacons {
         let guild = self.guild.to_string();
         let user = member.to_string();
         let role = self.settings.role.to_string();
-        let executor = self
-            .executor
-            .self_roles_waiting_until(tokio::time::Instant::now() + ROLE_LANE_WAIT);
-        let Ok(snapshot) = executor
-            .fetch_self_role_snapshot(&guild, &user, &bot.to_string())
-            .await
-        else {
-            record_failure("lobby_role");
-            return UNAVAILABLE;
-        };
+        let end = tokio::time::Instant::now() + ROLE_LANE_WAIT;
+        let executor = self.executor.self_roles_waiting_until(end);
         let panel = SelfRolePanel {
             id: "lobby-beacon".to_owned(),
             channel_id: self.settings.channel.to_string(),
@@ -274,33 +269,54 @@ impl LobbyBeacons {
                 description: None,
             }],
         };
-        if snapshot.member_is_bot
-            || snapshot.channels.iter().any(|channel| {
-                channel.overwrites.iter().any(|overwrite| {
-                    overwrite.kind == 0 && overwrite.id == role && overwrite.allow != 0
-                })
-            })
-            || snapshot
-                .validate(&guild, &panel, std::slice::from_ref(&role))
-                .is_some()
-        {
-            return UNAVAILABLE;
-        }
-        let add = !snapshot.member_role_ids.contains(&role);
-        let still_open = || async { Ok(self.authorized(interaction, id, member, bot, false)) };
-        match executor
-            .self_role_step(&guild, &user, &role, add, still_open)
-            .await
-        {
-            Ok(exchange) if exchange.result.is_ok() && add => "You’ll receive Voice Open pings.",
-            Ok(exchange) if exchange.result.is_ok() => "You’ve dropped Voice Open pings.",
-            // The card closed while the request waited, so no role was sent.
-            Err(two_bot_discord::executor::self_roles::SelfRoleRestError::StaleClaim) => {
-                UNAVAILABLE
-            }
-            _ => {
+        // What the first press asked for. A second attempt must not turn it around.
+        let mut wanted = None;
+        // Role policy may change while a refused change waits, so each attempt reads it again.
+        loop {
+            let Ok(snapshot) = executor
+                .fetch_self_role_snapshot(&guild, &user, &bot.to_string())
+                .await
+            else {
                 record_failure("lobby_role");
-                "I couldn’t confirm the role change."
+                return UNAVAILABLE;
+            };
+            if snapshot.member_is_bot
+                || snapshot.channels.iter().any(|channel| {
+                    channel.overwrites.iter().any(|overwrite| {
+                        overwrite.kind == 0 && overwrite.id == role && overwrite.allow != 0
+                    })
+                })
+                || snapshot
+                    .validate(&guild, &panel, std::slice::from_ref(&role))
+                    .is_some()
+            {
+                return UNAVAILABLE;
+            }
+            let again = wanted.is_some();
+            let add = *wanted.get_or_insert(!snapshot.member_role_ids.contains(&role));
+            let may_send = || async {
+                if again && tokio::time::Instant::now() >= end {
+                    return Err(SelfRoleRestError::Ambiguous);
+                }
+                Ok(self.authorized(interaction, id, member, bot, false))
+            };
+            match executor
+                .self_role_step(&guild, &user, &role, add, may_send)
+                .await
+            {
+                Err(SelfRoleRestError::LaneBusy) => {}
+                Ok(exchange) if exchange.result.is_ok() && add => {
+                    return "You’ll receive Voice Open pings.";
+                }
+                Ok(exchange) if exchange.result.is_ok() => {
+                    return "You’ve dropped Voice Open pings.";
+                }
+                // The card closed while the request waited, so no role was sent.
+                Err(SelfRoleRestError::StaleClaim) => return UNAVAILABLE,
+                _ => {
+                    record_failure("lobby_role");
+                    return "I couldn’t confirm the role change.";
+                }
             }
         }
     }
@@ -377,7 +393,7 @@ mod tests {
 
     /// [`discord`], taking `delay` to answer each interaction callback.
     async fn discord_slow(delay: Duration) -> Discord {
-        discord_delayed(|| {}, |_, _| false, delay).await
+        discord_delayed(|| {}, |_, _| false, delay, Arc::default()).await
     }
 
     /// [`discord`], running `on_read` during each member lookup and answering
@@ -386,13 +402,14 @@ mod tests {
         on_read: impl Fn() + Clone + Send + Sync + 'static,
         refuses: fn(&Method, &str) -> bool,
     ) -> Discord {
-        discord_delayed(on_read, refuses, Duration::ZERO).await
+        discord_delayed(on_read, refuses, Duration::ZERO, Arc::default()).await
     }
 
     async fn discord_delayed(
         on_read: impl Fn() + Clone + Send + Sync + 'static,
         refuses: fn(&Method, &str) -> bool,
         delay: Duration,
+        role_is_admin: Arc<AtomicBool>,
     ) -> Discord {
         let (request_tx, requests) = tokio::sync::mpsc::channel(64);
         let member_has_role = Arc::new(AtomicBool::new(false));
@@ -412,10 +429,11 @@ mod tests {
                     Json(json!({"user": {"id": id.to_string(), "bot": id == BOT}, "roles": roles}))
                 }
             }))
-            .route(&format!("/api/v10/guilds/{GUILD}/roles"), get(|| async {
+            .route(&format!("/api/v10/guilds/{GUILD}/roles"), get(move || async move {
+                let permissions = if role_is_admin.load(Ordering::Relaxed) { "8" } else { "0" };
                 Json(json!([
                     {"id":GUILD.to_string(),"permissions":"1024","position":0,"managed":false,"color":0},
-                    {"id":ROLE.to_string(),"permissions":"0","position":2,"managed":false,"color":0},
+                    {"id":ROLE.to_string(),"permissions":permissions,"position":2,"managed":false,"color":0},
                     {"id":MANAGER_ROLE.to_string(),"permissions":"268435456","position":10,"managed":true,"color":0}
                 ]))
             }))
@@ -663,6 +681,102 @@ mod tests {
                 assert!(press.edits.is_empty(), "press {id}: {press:?}");
             }
         }
+    }
+
+    /// The shared lane, taken once: when the first role change asks for it. At
+    /// that moment staff may also give the role more permissions.
+    #[derive(Debug)]
+    struct TakenForRoleChange {
+        lane: two_bot_core::send_admission::PgSendAdmission,
+        asked: std::sync::atomic::AtomicUsize,
+        staff_edit: bool,
+        role_is_admin: Arc<AtomicBool>,
+    }
+
+    impl two_bot_core::send_admission::SendAdmission for TakenForRoleChange {
+        fn token_key(&self) -> &two_bot_core::send_admission::TokenKey {
+            self.lane.token_key()
+        }
+
+        fn admit(
+            &self,
+        ) -> two_bot_core::send_admission::AdmissionFuture<
+            '_,
+            Result<
+                two_bot_core::send_admission::AdmissionPermit,
+                two_bot_core::send_admission::AdmissionError,
+            >,
+        > {
+            // The acknowledgement and four reads come first.
+            if self.asked.fetch_add(1, Ordering::Relaxed) == 5 {
+                self.role_is_admin.store(self.staff_edit, Ordering::Relaxed);
+                return Box::pin(async {
+                    Err(two_bot_core::send_admission::AdmissionError::Blocked)
+                });
+            }
+            self.lane.admit()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_role_change_reads_the_role_policy_again() {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
+        let db = two_bot_testsupport::TestDatabase::create(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+        )
+        .await
+        .expect("disposable test database");
+        for (staff_edit, writes, reply) in [
+            (false, 1, "You’ll receive Voice Open pings."),
+            (true, 0, UNAVAILABLE),
+        ] {
+            let role_is_admin = Arc::new(AtomicBool::new(false));
+            let (origin, mut requests, server) = discord_delayed(
+                || {},
+                |_, _| false,
+                Duration::ZERO,
+                Arc::clone(&role_is_admin),
+            )
+            .await;
+            let lane = TakenForRoleChange {
+                lane: two_bot_core::send_admission::PgSendAdmission::new(
+                    db.pool().clone(),
+                    "fixture",
+                )
+                .expect("shared send lane"),
+                asked: Default::default(),
+                staff_edit,
+                role_is_admin,
+            };
+            let executor = two_bot_discord::ActionExecutor::with_admission(
+                "fixture".to_owned(),
+                Some(origin),
+                Arc::new(lane),
+            )
+            .expect("loopback executor");
+            let service = lobby(db.pool().clone(), executor);
+            let admission = ResponderAdmission::new();
+            assert!(service.dispatch(
+                &control("two:beacon:role:4", 3, MEMBER, 70, Value::Null),
+                &two_bot_discord::command_identity::CommandIdentities::default(),
+                &admission,
+                tokio::time::Instant::now(),
+            ));
+            settled(&admission).await;
+            let (mut role_writes, mut replies) = (0, Vec::new());
+            while let Ok((method, _, body)) = requests.try_recv() {
+                if method == Method::PUT || method == Method::DELETE {
+                    role_writes += 1;
+                } else if method == Method::PATCH {
+                    replies.push(body.expect("reply body")["content"].clone());
+                }
+            }
+            assert_eq!(role_writes, writes, "staff edit: {staff_edit}");
+            assert_eq!(replies, [reply], "staff edit: {staff_edit}");
+            server.abort();
+        }
+        db.close().await.expect("clean up fixture");
     }
 
     #[tokio::test]

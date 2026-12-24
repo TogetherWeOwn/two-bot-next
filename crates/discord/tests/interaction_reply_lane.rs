@@ -310,8 +310,8 @@ async fn a_late_callback_is_confirmed_and_frees_the_lane() {
     db.close().await.unwrap();
 }
 
-/// A lobby role press waits for a busy lane, sends once, and checks again that
-/// it may send. A self-role panel still gives up at once.
+/// A lobby role press hears that the lane was busy, so it can try again, and
+/// sends once. A self-role panel still gives up at once.
 #[tokio::test]
 async fn a_role_change_waits_for_the_lane_only_when_asked() {
     let db = database().await;
@@ -341,7 +341,12 @@ async fn a_role_change_waits_for_the_lane_only_when_asked() {
         let owns =
             || async move { Ok(still_open || started.elapsed() < Duration::from_millis(150)) };
         let guild = GUILD.to_string();
-        let step = rest.self_role_step(&guild, MEMBER, ROLE, true, owns).await;
+        let step = loop {
+            match rest.self_role_step(&guild, MEMBER, ROLE, true, owns).await {
+                Err(SelfRoleRestError::LaneBusy) => assert!(waits, "{case}"),
+                step => break step,
+            }
+        };
         match case {
             "panel" => assert_eq!(step.unwrap().result, Err(SelfRoleRestError::Ambiguous)),
             "lobby" => assert_eq!(step.unwrap().result, Ok(())),
