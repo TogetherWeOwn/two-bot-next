@@ -182,9 +182,12 @@ where
             return Ok(built);
         }
     }
+    let Some(refusal) = refusal else {
+        return Err(BuildError::BadReply(ReplyError::NoSuggestions));
+    };
     Err(BuildError::NoUsableSuggestion {
         attempts: MAX_BUILD_ATTEMPTS,
-        refusal: refusal.expect("parse_reply_each only returns non-empty suggestion lists"),
+        refusal,
     })
 }
 

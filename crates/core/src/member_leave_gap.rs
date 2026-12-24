@@ -261,7 +261,9 @@ pub fn classify_leave_gaps(
         }
         let mut times = at;
         times.sort_by_key(|t| parse_iso_millis(t).unwrap_or(i64::MIN));
-        let last_join = times.last().expect("member has a join").clone();
+        let Some(last_join) = times.last().cloned() else {
+            continue;
+        };
         let (kind, detail) = if times.len() > 1 {
             (
                 GapKind::RejoinGap,
@@ -279,9 +281,11 @@ pub fn classify_leave_gaps(
                     last_join,
                 ),
             )
-        } else if matches!(log_floor.and_then(parse_iso_millis), Some(floor) if parse_iso_millis(&last_join).is_some_and(|t| t < floor))
-        {
-            let floor = log_floor.expect("floor parsed");
+        } else if let Some(floor) = log_floor.filter(|floor| {
+            parse_iso_millis(floor).is_some_and(|floor_ms| {
+                parse_iso_millis(&last_join).is_some_and(|join_ms| join_ms < floor_ms)
+            })
+        }) {
             (
                 GapKind::PreCoverage,
                 format!(

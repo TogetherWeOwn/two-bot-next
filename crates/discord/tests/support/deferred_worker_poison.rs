@@ -1,6 +1,7 @@
 //! Fault fixtures for the actual dispatch worker, never a runtime injection API.
 //! Register as a child of leveling_runtime under the existing test-support feature.
 #![cfg(feature = "test-support")]
+#![allow(clippy::expect_used)]
 
 use super::*;
 

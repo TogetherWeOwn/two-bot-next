@@ -113,9 +113,13 @@ impl ModerationAction {
     /// Discord permission gate (legacy `permissionFor` + builder flags).
     #[must_use]
     pub fn required_permission(self) -> u64 {
-        crate::command_permissions::command_permission(self.command_name())
-            .expect("moderation command has a permission row")
-            .required_permissions
+        match self {
+            Self::Ban | Self::TempBan => crate::commands::PERM_BAN_MEMBERS,
+            Self::Kick => crate::commands::PERM_KICK_MEMBERS,
+            Self::Timeout | Self::Warn => crate::commands::PERM_MODERATE_MEMBERS,
+            Self::Purge => crate::commands::PERM_MANAGE_MESSAGES,
+            Self::Slowmode | Self::Lockdown | Self::Unlock => crate::commands::PERM_MANAGE_CHANNELS,
+        }
     }
 
     /// Member-targeted verbs (legacy `TARGET_ACTIONS`). Channel verbs skip the

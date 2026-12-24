@@ -91,8 +91,8 @@ pub fn attribute_joins(
             false,
         );
     }
-    if growth.len() == 1 {
-        let code = growth.keys().next().expect("len checked");
+    let mut growth_keys = growth.keys();
+    if let (Some(code), None) = (growth_keys.next(), growth_keys.next()) {
         return fill(&format!("invite:{code}"), closes);
     }
     if !closes {

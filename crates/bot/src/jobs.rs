@@ -220,7 +220,12 @@ async fn run_job(
         tokio::select! {
             biased;
             _ = stopped(&mut shutdown) => break,
-            result = async { active.as_mut().expect("guarded active task").await }, if active.is_some() => {
+            result = async {
+                match active.as_mut() {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            }, if active.is_some() => {
                 active = None;
                 completed_at = Some(Instant::now());
                 if pending_live_run {
