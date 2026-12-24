@@ -546,12 +546,15 @@ impl RestClient {
                 .try_into_request()?;
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let (res, _) = transport
+            let (mut res, _) = transport
                 .send_request(&request, Some(deadline))
                 .await
                 .map_err(RestError::Wire)?;
             match res.status {
-                200..=299 => return Ok(DeleteOutcome::Deleted),
+                200..=299 => {
+                    res.complete().await;
+                    return Ok(DeleteOutcome::Deleted);
+                }
                 404 => return Ok(DeleteOutcome::AlreadyGone),
                 403 => return Err(RestError::Wire("HTTP 403".to_owned())),
                 429 if attempt < 4 => {
