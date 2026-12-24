@@ -139,11 +139,7 @@ until the durable hold allows it.
   Twilight retries. The explicit validated loopback-only fixture can run without
   a database; if an authority is supplied but unavailable, it is never bypassed.
 
-Admission database bootstraps parse only through
-`database_url::connect_options` before `connect_with`/`connect_lazy_with`. This
-rejects unsupported URL query keys before SQLx can log their values and suppresses
-malformed passfile diagnostics during parsing without disabling valid passfile
-credential lookup. Website admission remains lazy; no bootstrap migrates or
+Website admission remains lazy; no bootstrap migrates or
 grants privileges. Loopback fixture validation uses typed IPv4/IPv6 hosts;
 IPv6 `http://[::1]:port` is allowed, but nonloopback, userinfo, path/query/fragment
 and HTTPS ungoverned origins remain refused.

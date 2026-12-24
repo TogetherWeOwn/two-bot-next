@@ -94,11 +94,13 @@ pub(crate) fn admission_connect_options(
     url: &str,
     tls: TlsPolicy,
 ) -> Result<PgConnectOptions, &'static str> {
-    two_bot_core::database_url::validate(url)?;
-    database_tls::enforce(url, tls)?;
-    let options = two_bot_core::database_url::connect_options(url)
-        .map_err(|_| "admission authority unavailable")?;
-    let options = database_tls::apply(options, tls);
+    let options = database_tls::connect_options(url, tls).map_err(|message| {
+        if message.starts_with("PGHOSTADDR") {
+            "admission authority unavailable"
+        } else {
+            message
+        }
+    })?;
     Ok(options.options([(
         "statement_timeout",
         format!("{ADMISSION_STATEMENT_TIMEOUT_MS}ms"),

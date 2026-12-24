@@ -1288,9 +1288,9 @@ fn row_staging_url(config: &Config) -> Option<&str> {
         return None;
     }
     let url = config.database_url.as_ref()?.expose();
-    let options = two_bot_core::database_url::connect_options(url).ok()?;
+    let target = two_bot_core::database_url::inspect_target(url).ok()?;
     matches!(
-        options.get_database(),
+        target.database.as_deref(),
         Some("ts-two-bot-next-s1-db" | "ts-two-bot-next-s2-db" | "ts-two-bot-next-s3-db")
     )
     .then_some(url.as_str())

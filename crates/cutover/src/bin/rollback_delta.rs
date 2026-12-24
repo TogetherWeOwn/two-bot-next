@@ -172,7 +172,19 @@ async fn run_import(args: Args) -> i32 {
         eprintln!("rollback-delta import: TWO_DATABASE_URL is required.");
         return 2;
     }
-    if let Err(error) = guarded_target(&url, true) {
+    let tls = {
+        let value = std::env::var_os(two_bot_core::database_tls::POLICY_SETTING);
+        match two_bot_core::database_tls::TlsPolicy::from_setting(
+            value.as_ref().map(|v| v.to_str().unwrap_or("")),
+        ) {
+            Ok(tls) => tls,
+            Err(error) => {
+                eprintln!("rollback-delta import: {error}");
+                return 2;
+            }
+        }
+    };
+    if let Err(error) = guarded_target(&url, true, tls) {
         eprintln!("rollback-delta import: {error}");
         return 2;
     }

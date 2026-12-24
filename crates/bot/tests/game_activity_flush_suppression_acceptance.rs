@@ -43,9 +43,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
 use two_bot::voice_rooms::game_activity::{persist_guild, GameActivityCollector, PersistOutcome};
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_core::game_activity::{ActivitySnapshot, ActivityType, PresenceDelta};
 use two_bot_core::game_activity_store::read_guild_aggregates;
 use two_bot_cutover::db::CutoverDb;
@@ -82,7 +83,8 @@ async fn database() -> Option<(TestDatabase, PgPool)> {
     let fixture = TestDatabase::create(&base_url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("disposable migrated database");
-    let options: PgConnectOptions = base_url.parse().expect("test database URL parses");
+    let options =
+        connect_options(&base_url, TlsPolicy::LocalOnly).expect("test database URL parses");
     let host = options.get_host();
     assert!(
         host == "agent-testdb"

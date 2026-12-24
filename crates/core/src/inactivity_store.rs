@@ -346,7 +346,8 @@ async fn run_sweep_inner(
 
 #[cfg(test)]
 mod tests {
-    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use crate::database_tls::{connect_options, TlsPolicy};
+    use sqlx::postgres::PgPoolOptions;
 
     use super::*;
 
@@ -364,7 +365,8 @@ mod tests {
         prefix: &str,
         url: &str,
     ) -> Result<(Pool<Postgres>, String), sqlx::Error> {
-        let options: PgConnectOptions = url.parse()?;
+        let options = connect_options(url, TlsPolicy::LocalOnly)
+            .map_err(|msg| sqlx::Error::InvalidArgument(msg.to_owned()))?;
         let host = options.get_host();
         assert!(
             host == "agent-testdb"

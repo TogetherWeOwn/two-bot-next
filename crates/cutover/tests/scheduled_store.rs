@@ -72,8 +72,11 @@ const NOW: u64 = T0 + 600_000;
 const LEASE: u64 = NOW + 60_000;
 
 fn validate_test_db_url(url: &str, ci: bool) -> Result<(), &'static str> {
-    let options: sqlx::postgres::PgConnectOptions =
-        url.parse().map_err(|_| "invalid TWO_TEST_DATABASE_URL")?;
+    let options = two_bot_core::database_tls::connect_options(
+        url,
+        two_bot_core::database_tls::TlsPolicy::LocalOnly,
+    )
+    .map_err(|_| "invalid TWO_TEST_DATABASE_URL")?;
     let test_host = options.get_host() == "agent-testdb"
         || (ci && matches!(options.get_host(), "localhost" | "127.0.0.1"));
     if !test_host
@@ -115,7 +118,11 @@ async fn setup() -> Option<TestDb> {
         Err(_) => panic!("TWO_TEST_DATABASE_URL must be configured for CI"),
     };
     validate_test_db_url(&url, ci).expect("unsafe or invalid test database configuration");
-    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let options = two_bot_core::database_tls::connect_options(
+        &url,
+        two_bot_core::database_tls::TlsPolicy::LocalOnly,
+    )
+    .unwrap();
     let admin = PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(Duration::from_secs(5))

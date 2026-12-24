@@ -1,8 +1,8 @@
 # Startup diagnostics and Neon URL compatibility
 
 The runtime accepts Neon's libpq `channel_binding` query option, including
-URL-decoded and repeated keys. The shared `database_url::connect_options` boundary
-validates every key, then removes **all** `channel_binding` pairs before SQLx 0.9
+URL-decoded and repeated keys. The shared `database_tls::connect_options` boundary
+validates every key, enforces the caller's TLS policy, then removes **all** `channel_binding` pairs before SQLx 0.9
 parses the URL. Neither keys' values nor raw driver errors are logged. Unknown
 options still fail closed; SSL-mode validation and TLS configuration are unchanged.
 

@@ -21,7 +21,11 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     if url.contains('?') || url.contains('#') {
         return Err("invalid test URL");
     }
-    let options: PgConnectOptions = url.parse().map_err(|_| "invalid test URL")?;
+    let options = two_bot_core::database_tls::connect_options(
+        url,
+        two_bot_core::database_tls::TlsPolicy::LocalOnly,
+    )
+    .map_err(|_| "invalid test URL")?;
     if options.get_host() != "agent-testdb" || options.get_socket().is_some() {
         return Err("refusing non-test host");
     }

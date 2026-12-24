@@ -3,7 +3,7 @@
 use super::{mapping, Table};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
-use two_bot_core::{database_tls, database_url};
+use two_bot_core::database_tls;
 
 #[derive(Default)]
 pub struct Options {
@@ -105,12 +105,8 @@ impl Options {
             .or_else(|| std::env::var("LEGACY_COPY_TARGET_URL").ok())
             .ok_or("target URL required (--target-url or LEGACY_COPY_TARGET_URL)")?;
         let tls = tls_policy_from_env()?;
-        for url in [&source_url, &target_url] {
-            database_url::validate(url)?;
-            database_tls::enforce(url, tls)?;
-        }
-        let source = database_tls::apply(explicit_connection(&source_url)?, tls);
-        let target = database_tls::apply(guarded_target(&target_url, self.allow_live_target)?, tls);
+        let source = explicit_connection(&source_url, tls)?;
+        let target = guarded_target(&target_url, self.allow_live_target, tls)?;
         if source.get_host() == target.get_host()
             && source.get_port() == target.get_port()
             && source.get_database() == target.get_database()
@@ -127,7 +123,10 @@ fn tls_policy_from_env() -> Result<database_tls::TlsPolicy, &'static str> {
     database_tls::TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
 }
 
-fn explicit_connection(url: &str) -> Result<PgConnectOptions, &'static str> {
+fn explicit_connection(
+    url: &str,
+    tls: database_tls::TlsPolicy,
+) -> Result<PgConnectOptions, &'static str> {
     let rest = url
         .strip_prefix("postgres://")
         .or_else(|| url.strip_prefix("postgresql://"))
@@ -141,7 +140,7 @@ fn explicit_connection(url: &str) -> Result<PgConnectOptions, &'static str> {
     if user.is_empty() || endpoint.split('/').next().is_none_or(str::is_empty) {
         return Err("explicit host and user required");
     }
-    let options = database_url::connect_options(url).map_err(|_| "invalid Postgres URL")?;
+    let options = database_tls::connect_options(url, tls)?;
     if options.get_database().is_none_or(str::is_empty)
         || options.get_socket().is_some()
         || options.get_options().is_some()
@@ -161,12 +160,12 @@ fn explicit_connection(url: &str) -> Result<PgConnectOptions, &'static str> {
 /// Everything not proven disposable is treated as live, including staging and
 /// loopback. Matching a 'test' substring or Neon hostname is never sufficient.
 /// This flag is an operator fence, NOT authorization to execute on live data.
-///
-/// This guard does not enforce the TLS policy itself: `Options::connections`
-/// runs `database_url::validate` plus `database_tls::enforce`/`apply` around
-/// it. New connection-building callers must fence the TLS policy the same way.
-pub fn guarded_target(url: &str, allow_live: bool) -> Result<PgConnectOptions, &'static str> {
-    let options = explicit_connection(url)?;
+pub fn guarded_target(
+    url: &str,
+    allow_live: bool,
+    tls: database_tls::TlsPolicy,
+) -> Result<PgConnectOptions, &'static str> {
+    let options = explicit_connection(url, tls)?;
     if !allow_live {
         let database = options.get_database().unwrap_or_default();
         if url.contains(['?', '#'])
@@ -220,7 +219,7 @@ mod tests {
     #[test]
     fn target_guard_refuses_overrides_and_unknown_endpoints_before_connecting() {
         let safe = "postgres://agent_test:@agent-testdb:5432/two_bot_test_copy_target";
-        assert!(guarded_target(safe, false).is_ok());
+        assert!(guarded_target(safe, false, database_tls::TlsPolicy::LocalOnly).is_ok());
         for url in [
             "postgres://agent_test:@production:5432/two_bot_test_copy_target",
             "postgres://agent_test:@agent-testdb:5432/production",
@@ -229,7 +228,7 @@ mod tests {
             "postgres://agent_test:secret@agent-testdb:5432/two_bot_test_copy_target",
             "postgres://other:@agent-testdb:5432/two_bot_test_copy_target",
         ] {
-            assert!(guarded_target(url, false).is_err());
+            assert!(guarded_target(url, false, database_tls::TlsPolicy::LocalOnly).is_err());
         }
         for suffix in [
             "?host=production",
@@ -239,9 +238,19 @@ mod tests {
             "?options=-csearch_path=other",
             "#fragment",
         ] {
-            assert!(guarded_target(&format!("{safe}{suffix}"), false).is_err());
+            assert!(guarded_target(
+                &format!("{safe}{suffix}"),
+                false,
+                database_tls::TlsPolicy::LocalOnly
+            )
+            .is_err());
         }
-        assert!(guarded_target("postgres://operator:explicit@live.invalid:5432/bot", true).is_ok());
+        assert!(guarded_target(
+            "postgres://operator:explicit@live.invalid:5432/bot?sslmode=require",
+            true,
+            database_tls::TlsPolicy::Required,
+        )
+        .is_ok());
     }
 
     /// Serializes the env-mutating TLS-fence assertions below: `connections`
@@ -442,8 +451,8 @@ mod tests {
             ] {
                 let url = format!("postgres://operator:explicit@live.invalid:5432/bot?{query}");
                 for result in [
-                    explicit_connection(&url).map(|_| ()),
-                    guarded_target(&url, true).map(|_| ()),
+                    explicit_connection(&url, database_tls::TlsPolicy::Required).map(|_| ()),
+                    guarded_target(&url, true, database_tls::TlsPolicy::Required).map(|_| ()),
                 ] {
                     let error = result.unwrap_err();
                     assert!(
@@ -468,9 +477,18 @@ mod tests {
     #[test]
     fn valid_operator_query_behavior_preserved() {
         let live = "postgres://operator:explicit@live.invalid:5432/bot";
-        assert!(explicit_connection(live).is_ok());
-        assert!(guarded_target(live, true).is_ok());
-        assert!(explicit_connection(&format!("{live}?sslmode=require")).is_ok());
-        assert!(guarded_target(&format!("{live}?sslmode=require"), true).is_ok());
+        assert!(explicit_connection(live, database_tls::TlsPolicy::Required).is_err());
+        assert!(guarded_target(live, true, database_tls::TlsPolicy::Required).is_err());
+        assert!(explicit_connection(
+            &format!("{live}?sslmode=require"),
+            database_tls::TlsPolicy::Required,
+        )
+        .is_ok());
+        assert!(guarded_target(
+            &format!("{live}?sslmode=require"),
+            true,
+            database_tls::TlsPolicy::Required,
+        )
+        .is_ok());
     }
 }

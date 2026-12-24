@@ -99,11 +99,8 @@ async fn connect_with_pool_options(
                 .to_owned(),
         ));
     }
-    two_bot_core::database_url::validate(url)
+    let mut options = database_tls::connect_options(url, tls)
         .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
-    database_tls::enforce(url, tls)
-        .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
-    let mut options = database_tls::apply(two_bot_core::database_url::connect_options(url)?, tls);
     options = options.options([("statement_timeout", format!("{}ms", STATEMENT_TIMEOUT_MS))]);
     let pool = pool_options
         .connect_with(options)

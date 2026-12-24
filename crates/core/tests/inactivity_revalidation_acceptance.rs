@@ -36,8 +36,9 @@
 
 use std::time::Duration;
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres};
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_core::inactivity_store::run_sweep;
 
 const GUILD: &str = "100000000000000090";
@@ -56,7 +57,8 @@ async fn test_pool(prefix: &str) -> Result<Option<(Pool<Postgres>, String)>, sql
         Err(std::env::VarError::NotPresent) => return Ok(None),
         Err(_) => panic!("TWO_TEST_DATABASE_URL must be Unicode"),
     };
-    let options: PgConnectOptions = url.parse()?;
+    let options = connect_options(&url, TlsPolicy::LocalOnly)
+        .map_err(|msg| sqlx::Error::InvalidArgument(msg.to_owned()))?;
     let host = options.get_host();
     assert!(
         host == "agent-testdb"

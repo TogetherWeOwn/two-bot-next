@@ -3,8 +3,8 @@
 //! later fails. An error sanitizer cannot retract that dependency diagnostic.
 //!
 //! The same holds for the driver's passfile lookup: parse through
-//! [`connect_options`], which keeps the credential-source semantics while
-//! dropping the passfile target's diagnostics for the synchronous parse.
+//! `crate::database_tls::connect_options`, which enforces URL parameter
+//! validation, TLS policy, and passfile diagnostic silencing in one step.
 
 #[cfg(feature = "db")]
 use sqlx::postgres::PgConnectOptions;
@@ -21,7 +21,7 @@ use tracing::{Event, Metadata, Subscriber};
 /// Supported keys mirror the pinned sqlx-postgres 0.9 URL parser; re-audit this
 /// allowlist when upgrading SQLx. Known parameter values remain SQLx's concern.
 /// `channel_binding` is a libpq compatibility option: accepted here, but removed
-/// by [`connect_options`] because SQLx does not implement channel binding.
+/// by `database_tls::connect_options` because SQLx does not implement channel binding.
 pub fn validate(raw: &str) -> Result<(), &'static str> {
     let url = url::Url::parse(raw).map_err(|_| "invalid database URL")?;
     for (key, _) in url.query_pairs() {
@@ -364,29 +364,42 @@ fn refuse_ambient_address(pghostaddr: Option<&std::ffi::OsStr>) -> Result<(), &'
     }
 }
 
-/// Parse a validated database URL into SQLx options.
-/// All decoded occurrences of libpq's `channel_binding` are dropped before the
-/// driver sees them. This does not enforce channel binding or change SSL mode.
-///
-/// `hostaddr` replaces the host. SQLx 0.9.1 would connect to it and still report the
-/// other host from `get_host`, which the checks on the target rely on.
-///
-/// Unsupported query keys are refused before the driver can WARN-log them.
-/// The parse itself runs under a thread-scoped
-/// subscriber that drops the driver's passfile target: a malformed passfile
-/// line (which can contain a credential) must not reach logs, while a
-/// well-formed entry still supplies the password exactly as `FromStr` would.
-/// The scope is thread-local and synchronous, so other threads keep the
-/// ambient subscriber and no await point can interleave on this thread.
+/// Parsed target metadata for pre-connect inspection without exposing a
+/// connectable [`PgConnectOptions`].
 #[cfg(feature = "db")]
-pub fn connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseTarget {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub database: Option<String>,
+}
+
+/// Inspect a validated database URL's effective target fields without returning
+/// connectable options. Runs parameter validation, `PGHOSTADDR` refusal, and
+/// silenced passfile parsing so callers that only check host/port/user/database
+/// before connecting cannot accidentally open an unfenced connection.
+#[cfg(feature = "db")]
+pub fn inspect_target(url: &str) -> Result<DatabaseTarget, &'static str> {
+    let options = connect_options(url)?;
+    Ok(DatabaseTarget {
+        host: options.get_host().to_owned(),
+        port: options.get_port(),
+        username: options.get_username().to_owned(),
+        database: options.get_database().map(str::to_owned),
+    })
+}
+
+/// Crate-private SQLx URL parser behind [`crate::database_tls::connect_options`]
+/// and [`inspect_target`]. Drops libpq's `channel_binding`, rewrites `hostaddr`
+/// to `host`, refuses ambient `PGHOSTADDR`, and silences passfile diagnostics.
+#[cfg(feature = "db")]
+pub(crate) fn connect_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     let url = refuse_ambient_address(std::env::var_os("PGHOSTADDR").as_deref())
-        .and_then(|()| url_for_sqlx(url))
-        .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
+        .and_then(|()| url_for_sqlx(url))?;
     let current = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
     tracing::subscriber::with_default(PassfileSilencer(current), || {
-        PgConnectOptions::from_str(&url)
-            .map_err(|_| sqlx::Error::InvalidArgument("invalid database URL".to_owned()))
+        PgConnectOptions::from_str(&url).map_err(|_| "invalid database URL")
     })
 }
 

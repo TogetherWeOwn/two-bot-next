@@ -1,9 +1,8 @@
 //! Shared opt-in guard for runner and real-binary gateway tests.
 //! Never read the deployed runtime DATABASE_URL.
 
-use std::str::FromStr;
-
 use sqlx::postgres::PgConnectOptions;
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 
 pub fn test_options() -> PgConnectOptions {
     let url = std::env::var("TWO_GATEWAY_TEST_DATABASE_URL")
@@ -12,7 +11,7 @@ pub fn test_options() -> PgConnectOptions {
 }
 
 fn guarded_options(url: &str) -> PgConnectOptions {
-    let options = PgConnectOptions::from_str(url).expect("test URL");
+    let options = connect_options(url, TlsPolicy::LocalOnly).expect("test URL");
     assert!(options.get_socket().is_none(), "test URL must use TCP");
     assert!(matches!(
         options.get_host(),

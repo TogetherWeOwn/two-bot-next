@@ -12,7 +12,6 @@
 //! counting and planning with its rotated claim.
 
 use std::collections::{HashMap, HashSet};
-use std::str::FromStr;
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use two_bot_core::automod_runtime::*;
@@ -20,6 +19,7 @@ use two_bot_core::automod_store::{
     AutomodStore, ClaimResult, CompletionKind, DeliveryClaim, StoredOutcome,
 };
 use two_bot_core::commands::PERM_MODERATE_MEMBERS;
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_core::{
     AutomodConfig, AutomodFilter, AutomodMessage, ModerationPolicy, ModerationTarget,
 };
@@ -31,7 +31,11 @@ fn test_options() -> PgConnectOptions {
     } else {
         ("agent-testdb", "agent_test")
     };
-    PgConnectOptions::from_str(&format!("postgres://agent_test@{host}:5432/{database}")).unwrap()
+    connect_options(
+        &format!("postgres://agent_test@{host}:5432/{database}"),
+        TlsPolicy::LocalOnly,
+    )
+    .unwrap()
 }
 
 fn runtime() -> AutomodRuntime {

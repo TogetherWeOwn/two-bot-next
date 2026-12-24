@@ -109,6 +109,25 @@ pub fn enforce(raw: &str, policy: TlsPolicy) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validate, enforce `policy`, parse with silenced passfile diagnostics, and
+/// apply the effective SQLx SSL mode (`verify-full` under `Required`).
+///
+/// Every caller that constructs [`PgConnectOptions`] from a URL must pass
+/// through this boundary and choose a [`TlsPolicy`]. Calling
+/// `database_url::connect_options` from outside `two_bot_core` does not
+/// compile:
+///
+/// ```compile_fail,E0603
+/// let _ = two_bot_core::database_url::connect_options("postgres://agent_test@agent-testdb/db");
+/// ```
+#[cfg(feature = "db")]
+pub fn connect_options(url: &str, policy: TlsPolicy) -> Result<PgConnectOptions, &'static str> {
+    crate::database_url::validate(url)?;
+    enforce(url, policy)?;
+    let options = crate::database_url::connect_options(url)?;
+    Ok(apply(options, policy))
+}
+
 /// Set the effective SQLx mode for a URL that passed [`enforce`]: `verify-full`
 /// under `Required`, whatever the URL spelled; unchanged under `LocalOnly`.
 #[cfg(feature = "db")]
@@ -421,13 +440,10 @@ mod tests {
     #[cfg(feature = "db")]
     #[test]
     fn planetscale_required_connects_as_verify_full() {
-        use crate::database_url::{connect_options, validate};
         for prefix in PLANETSCALE {
             for mode in ["require", "verify-ca", "verify-full", "REQUIRE"] {
                 let raw = format!("{prefix}?sslmode={mode}");
-                assert!(validate(&raw).is_ok(), "{raw}");
-                assert_eq!(enforce(&raw, REQUIRED), Ok(()), "{raw}");
-                let options = apply(connect_options(&raw).unwrap(), REQUIRED);
+                let options = connect_options(&raw, REQUIRED).unwrap();
                 assert!(
                     matches!(options.get_ssl_mode(), PgSslMode::VerifyFull),
                     "{raw}"

@@ -1,7 +1,6 @@
 #![cfg(feature = "db")]
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::str::FromStr;
 use two_bot_core::automod_runtime::{
     AutomodMatch, DeliveryKey, FunnelDisposition, MessageDeliveryKind, MessageSubject,
     STAGING_GUILD_ID,
@@ -9,6 +8,7 @@ use two_bot_core::automod_runtime::{
 use two_bot_core::automod_store::{
     AutomodStore, ClaimResult, CompletionKind, DeliveryClaim, StoredOutcome,
 };
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_core::AutomodFilter;
 
 fn test_options() -> PgConnectOptions {
@@ -18,7 +18,11 @@ fn test_options() -> PgConnectOptions {
     } else {
         ("agent-testdb", "agent_test")
     };
-    PgConnectOptions::from_str(&format!("postgres://agent_test@{host}:5432/{database}")).unwrap()
+    connect_options(
+        &format!("postgres://agent_test@{host}:5432/{database}"),
+        TlsPolicy::LocalOnly,
+    )
+    .unwrap()
 }
 
 fn key(id: &str, revision: &str, dry_run: bool) -> DeliveryKey {
