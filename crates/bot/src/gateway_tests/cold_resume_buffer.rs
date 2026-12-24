@@ -29,6 +29,7 @@ use crate::voice_snapshot::{new_shared_cache, read_voice_total};
 
 const HOME: &str = "444444444444444444";
 const HOME_ID: u64 = 444_444_444_444_444_444;
+const EVENT: &str = "1546451670500642999";
 
 /// Pressed while the bot is down, so RESUME replays them.
 const DOWN: RangeInclusive<u64> = 101..=102;
@@ -305,7 +306,7 @@ async fn rest() -> MockRest {
             ),
             "GET" if path.contains("scheduled-events") => ScriptedResponse::json(
                 200,
-                json!({"id":"1546451670500642999","guild_id":HOME,"status":1}),
+                json!({"id":EVENT,"guild_id":HOME,"status":1}),
             ),
             "GET" => ScriptedResponse::json(200, json!({"id":"1111"})),
             "PUT" => ScriptedResponse::status(200),
@@ -706,6 +707,23 @@ impl Down {
         hold
     }
 
+    /// The RSVP from press `id` cannot finish, nor any after it, for as long as
+    /// this transaction is open.
+    async fn hold_rsvp(&self, id: u64) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut hold = self.db.pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO event_rsvps (guild_id, event_id, user_id, status, responded_at)
+             VALUES ($1, $2, $3, 'going', now())",
+        )
+        .bind(HOME)
+        .bind(EVENT)
+        .bind(member(id))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+        hold
+    }
+
     /// The buffered presses are answered although nothing is saved yet, and
     /// the bot keeps the resumed session for as long as that lasts.
     async fn answered_before_the_save(&self) {
@@ -1065,6 +1083,39 @@ async fn a_press_behind_more_events_than_the_queue_holds_is_answered() {
     hold.rollback().await.unwrap();
     until("the new session", || down.discord.identifies() == 2).await;
     down.finish(bot, &memory, 0..=0, Choice::Routed, "full queue")
+        .await;
+}
+
+/// The buffered presses finish one after another. Neither the server snapshot nor
+/// a press on the new session waits for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_new_session_does_not_wait_for_the_buffered_presses() {
+    let down = Down::new().await;
+    let memory = Memory::cold(&down.db);
+    let first = *BUFFERED.start();
+    let hold = down.hold_rsvp(first).await;
+    let bot = down.start(&memory).await;
+    until("the new session", || down.discord.identifies() == 2).await;
+    memory.recovered().await;
+    let late = *LATE.start()..=LATE.start() + 1;
+    down.discord.change(|world| {
+        let session = world.sessions.len() - 1;
+        for id in late.clone() {
+            world.press(session, id..=id);
+            world.noise(session, 2 * crate::dispatch::DISPATCH_BACKLOG);
+        }
+    });
+    until("the late presses are acknowledged", || {
+        let answers = answers(&down.rest);
+        late.clone().all(|id| answers.contains_key(&id))
+    })
+    .await;
+    assert!(
+        answers(&down.rest)[&first].1.is_empty(),
+        "the buffered presses are unfinished"
+    );
+    hold.rollback().await.unwrap();
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "unfinished presses")
         .await;
 }
 
