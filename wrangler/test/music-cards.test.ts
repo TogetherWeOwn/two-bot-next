@@ -1001,3 +1001,27 @@ for (const { closing, answer, retiredByAnswer } of [
     assert.deepEqual(run.cards(), []);
   });
 }
+
+for (const count of [0, 230]) {
+  test(`access lost only while the last page is read, in both passes, costs no neighbour its card (${count} other messages)`, async (t) => {
+    const messages = [...chatter(count), ...MARKERS.map((marker, index) => card(sf(5000 + index), BOT, marker))];
+    const lost = new Set<number>();
+    const run = setup(t, discord((call) => {
+      if (call.method === "DELETE") messages.splice(messages.findIndex(({ id }) => call.path.endsWith(id)), 1);
+      else if (history(call)) {
+        const after = BigInt(new URLSearchParams(call.path.split("?")[1]).get("after")!);
+        const tail = messages.filter(({ id }) => BigInt(id) > after).length < 100;
+        // Discord answers an unreadable history with an empty page. Both permission checks around it pass.
+        if (tail && lost.size < 2 && !lost.has(run.time.now)) return lost.add(run.time.now), Response.json([]);
+        return paged(messages)(call);
+      }
+    }));
+    await endFive(run);
+    await run.drain(40);
+    const left = messages.filter(({ id }) => BigInt(id) >= BigInt(sf(5000))).length;
+    t.diagnostic(`cards left: ${left}`);
+    assert.equal(lost.size, 2);
+    assert.ok(left <= 1, `${left} cards left in the channel with no record`);
+    assert.deepEqual(run.cards(), []);
+  });
+}
