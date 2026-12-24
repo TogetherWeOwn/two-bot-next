@@ -3,8 +3,8 @@
 //! a message first bound to an already-closed post re-arms repair, rows
 //! deferred past the sweep clock cannot crowd expiry work out of the shared
 //! 20-row batch, a lost message is found by its menu or never replaced, the search
-//! for it keeps no other call waiting and itself waits for a lookup, and a post whose
-//! message was never sent is not kept.
+//! for it keeps no other call waiting, however it ends, and itself waits for a lookup,
+//! and a post whose message was never sent is not kept.
 //! Only Discord is doubled; close, repair, locks, migrations and restart use
 //! real stores, as in the protected acceptance target.
 #![cfg(feature = "db")]
@@ -28,7 +28,11 @@ use two_bot_testsupport::TestDatabase;
 
 #[allow(dead_code)]
 mod common;
+#[allow(dead_code)]
+#[path = "support/lane_relay.rs"]
+mod lane_relay;
 use common::{MockRest, RestRequest, ScriptedResponse};
+use lane_relay::LaneRelay;
 
 const GUILD: &str = "2222";
 const CHANNEL: &str = "4444";
@@ -137,7 +141,11 @@ impl Fixture {
 
     /// An executor with the real send lane, and that lane.
     fn production(&self) -> (ActionExecutor, Arc<PgSendAdmission>) {
-        let lane = Arc::new(PgSendAdmission::new(self.db.pool().clone(), TOKEN).unwrap());
+        self.production_with(self.db.pool().clone())
+    }
+
+    fn production_with(&self, pool: sqlx::PgPool) -> (ActionExecutor, Arc<PgSendAdmission>) {
+        let lane = Arc::new(PgSendAdmission::new(pool, TOKEN).unwrap());
         let origin = Some(self.rest.origin());
         let executor = ActionExecutor::with_admission(TOKEN.into(), origin, lane.clone());
         (executor.expect("loopback executor"), lane)
@@ -429,4 +437,105 @@ async fn a_search_waits_for_a_lookup_that_has_the_lane() {
     let requests = f.finish().await;
     assert_eq!(edits(&requests).len(), 1);
     assert_only_closed_edits(&requests, &["5001"]);
+}
+
+async fn a_click_goes_out(executor: &ActionExecutor, interaction: u64) -> bool {
+    let defer = two_bot_discord::interactions::deferred_response(true);
+    let click = executor.answer_interaction_with_blocked_retry(interaction, "click", &defer);
+    click.await.is_ok()
+}
+
+/// The worker dies right after the database has done one of the statements that admit the
+/// search, so the search is not sent yet. It does not matter which statement that is, the
+/// next click goes out.
+#[tokio::test]
+async fn a_worker_that_dies_before_its_search_goes_out_keeps_no_call_waiting() {
+    let mut deaths = 0;
+    for nth in 1.. {
+        let f = Fixture::with_history(200, json!([])).await;
+        let id = "lfg-97971";
+        f.seed(&post(id, None, "2199-01-01T00:00:00.000Z")).await;
+        *f.history.lock().unwrap() = menu(id, BOT);
+        let relay = LaneRelay::start(&f.db.pool().connect_options(), nth).await;
+        let worker = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("worker");
+        let sweep = {
+            let _inside = worker.enter();
+            let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(relay.options());
+            let (executor, _) = f.production_with(pool.clone());
+            worker.spawn(async move {
+                let service = LfgInteractions::new(pool);
+                let sweep = service.sweep_lifecycle(&executor, GUILD, BOT, clock(), 20);
+                sweep.await.is_ok()
+            })
+        };
+        tokio::select! {
+            () = relay.reached() => {}
+            swept = sweep => panic!("statement {nth} never came: {swept:?}"),
+        }
+        let searched = !f.rest.requests().is_empty();
+        worker.shutdown_background();
+        if !searched {
+            deaths += 1;
+            let (executor, _) = f.production();
+            assert!(a_click_goes_out(&executor, 97_971).await, "statement {nth}");
+        }
+        f.finish().await;
+        if searched {
+            break;
+        }
+    }
+    assert!(deaths > 0, "no statement admitted the search");
+}
+
+/// Discord answers the search with a limit of four seconds, and the database refuses to
+/// save it once. No click goes out before the limit ends, and other workers see it too.
+#[tokio::test]
+async fn a_limit_of_a_search_counts_after_the_database_refused_it_once() {
+    let f = Fixture::with_history(200, json!([])).await;
+    let id = "lfg-97981";
+    // The rate guard of the process remembers this channel's limit for all tests.
+    let mut lost = post(id, None, "2199-01-01T00:00:00.000Z");
+    lost.channel_id = "4498".into();
+    f.seed(&lost).await;
+    *f.history.lock().unwrap() = ScriptedResponse::rate_limited(4.0, "4");
+    sqlx::raw_sql(
+        "CREATE SEQUENCE limits;
+         CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           IF nextval('limits') = 1 THEN RAISE EXCEPTION 'refused'; END IF;
+           RETURN NEW; END $$;
+         CREATE TRIGGER refuse BEFORE INSERT OR UPDATE ON discord_send_admission
+           FOR EACH ROW WHEN (NEW.hold_until_ms > extract(epoch FROM clock_timestamp()) * 1000)
+           EXECUTE FUNCTION refuse()",
+    )
+    .execute(f.db.pool())
+    .await
+    .expect("refuse the first limit");
+    let (executor, _) = f.production();
+    let (sweeper, pool) = (executor.clone(), f.db.pool().clone());
+    let sweep = tokio::spawn(async move {
+        let service = LfgInteractions::new(pool);
+        let sweep = service.sweep_lifecycle(&sweeper, GUILD, BOT, clock(), 20);
+        sweep.await.is_ok()
+    });
+    f.first_request().await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!a_click_goes_out(&f.production().0, 97_981).await);
+    assert_eq!(f.rest.requests().len(), 1, "only the search");
+    let (tries, saved): (i64, bool) = sqlx::query_as(
+        "SELECT last_value, EXISTS (SELECT FROM discord_send_admission
+           WHERE hold_until_ms > extract(epoch FROM clock_timestamp()) * 1000) FROM limits",
+    )
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    assert!(tries > 1 && saved, "refused once and then saved");
+    *f.history.lock().unwrap() = menu(id, BOT);
+    sweep.await.expect("the sweep ends");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(a_click_goes_out(&executor, 97_982).await, "after the limit");
+    f.finish().await;
 }
