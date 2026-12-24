@@ -51,13 +51,18 @@ installed by this change.
    400/401/403/404/405/429, not arbitrary 4xx responses.
    One edit is an exception. `ActionExecutor::close_lost_message` turns off the
    button of an ended giveaway whose message id was never saved. It is admitted,
-   paced and counted like any other mutation, and a 429 installs its hold. But
-   every other complete answer releases admission, also a 5xx. The fence keeps an
-   uncertain effect from being repeated, and this edit has none to repeat: nothing
-   else edits that message, and the same edit twice leaves the same message. The
-   job also reads the message again before another try, and does not edit it if the
-   button is off. Without a complete answer the edit retains occupancy as usual.
-   Do not use it for another mutation.
+   paced and counted like any other mutation, and a 429 installs its hold, also
+   without a body. Everything else is settled as for a read. The edit ends two
+   seconds after it started, like a read of the same search. A click has 2.5 seconds
+   for admission and its own answer. The edit releases its own generation however
+   it ends: after any answer, after half an answer or none, and when its caller was
+   cancelled. The fence keeps an uncertain effect from being repeated, and this edit
+   has none to repeat: nothing else edits that message, and the same edit twice
+   leaves the same message. The job also reads the message again before another try,
+   and does not edit it if the button is off. As after a read that was cut off,
+   Discord can still be working on the edit when the next call is sent. A process
+   that dies during the edit leaves occupancy to the lease as usual. Do not use it
+   for another mutation.
 
 Finite deadlines use the database clock. All Discord channel/bucket cooldowns
 are conservatively promoted to the whole token. Both header and body timing are

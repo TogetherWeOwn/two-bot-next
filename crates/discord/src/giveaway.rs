@@ -73,12 +73,9 @@ const LOST_FOR: time::Duration = time::Duration::days(7);
 /// A call that waits for the send lane tries it again every 20 ms. This pause
 /// between two calls of one search round lets a click go first.
 const SEARCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
-/// Rounds without a closing edit after Discord refused one. The first refusal
-/// adds none and each further one adds one, up to this many, about five minutes.
+/// Rounds without a closing edit after one failed. The first failure adds none and
+/// each further one adds one, up to this many, about five minutes.
 const LONGEST_REST: u32 = 20;
-/// The same after a closing edit that got no answer, about an hour. That one keeps
-/// the send lane from everyone else for up to a minute.
-const REST_AFTER_SILENCE: u32 = 240;
 
 /// One tick's work: fresh draws committed plus announcements delivered (fresh
 /// draws, re-announces and skip-to-announce recoveries all count).
@@ -831,9 +828,9 @@ impl GiveawayRuntime {
             failed,
             rest,
         };
+        let later = || again(failed + 1, failed.min(LONGEST_REST));
         // Set first, because the job's timeout can cut the edit off.
-        let silent = again(failed + 1, REST_AFTER_SILENCE);
-        searches.of.insert(row.id.clone(), silent);
+        searches.of.insert(row.id.clone(), later());
         let closed = match self
             .still_open(&row, &message, failed, &mut searches.bot)
             .await
@@ -845,8 +842,8 @@ impl GiveawayRuntime {
                     .close_lost_message(&row.channel_id, &row.message_id, &content, &components)
                     .await
             }
-            Ok(false) => Ok(Ok(())),
-            Err(error) => Ok(Err(error)),
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
         };
         let not_sent = |error: &DiscordError| {
             error.is_safe_pre_mutation()
@@ -854,15 +851,11 @@ impl GiveawayRuntime {
                 || error.is_admission_storage()
         };
         let search = match &closed {
-            Ok(Ok(()) | Err(DiscordError::Rejected(_))) | Err(DiscordError::Rejected(_)) => {
-                Search::Settled
-            }
-            Ok(Err(error)) | Err(error) if not_sent(error) => again(failed, 0),
-            Ok(Err(_)) => again(failed + 1, failed.min(LONGEST_REST)),
-            Err(_) => again(failed + 1, REST_AFTER_SILENCE),
+            Ok(()) | Err(DiscordError::Rejected(_)) => Search::Settled,
+            Err(error) if not_sent(error) => again(failed, 0),
+            Err(_) => later(),
         };
         searches.of.insert(row.id.clone(), search);
-        let closed = closed.and_then(|answer| answer);
         if let Err(error) = &closed {
             log_failure(&row, error, "giveaway message not closed; details withheld");
         }
