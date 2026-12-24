@@ -798,7 +798,7 @@ class ClientSanitizationTests(OfflineTestCase):
             client.stop_staging(URL, VERSION, REVISION)
         script = Path(__file__).resolve().parents[1] / "wrangler/scripts/staging-use.mjs"
         self.assertTrue(script.is_file())
-        run.assert_called_once_with(["node", str(script), "stop"], timeout=28,
+        run.assert_called_once_with(["node", str(script), "stop"], timeout=28, check=False,
                                     env={**parent_env, "STAGING_WORKER_URL": URL,
                                          "STAGING_USE_DEPLOYMENT": VERSION, "STAGING_USE_SHA": REVISION,
                                          "STAGING_STOP_TIMEOUT_MS": "28000"})

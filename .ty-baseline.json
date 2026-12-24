@@ -485,14 +485,6 @@
         "lineCount": 1
       }
     ],
-    "scripts/ci/test_production_schema_gate.py": [
-      {
-        "rule": "missing-module-member",
-        "startColumn": 4,
-        "endColumn": 20,
-        "lineCount": 1
-      }
-    ],
     "scripts/ci/test_provision_music_emojis.py": [
       {
         "rule": "invalid-argument-type",
@@ -710,14 +702,6 @@
         "rule": "missing-union-attribute",
         "startColumn": 20,
         "endColumn": 57,
-        "lineCount": 1
-      }
-    ],
-    "scripts/ci/test_staging_schema_gate.py": [
-      {
-        "rule": "missing-module-member",
-        "startColumn": 4,
-        "endColumn": 20,
         "lineCount": 1
       }
     ],
@@ -942,14 +926,6 @@
         "rule": "missing-attribute",
         "startColumn": 4,
         "endColumn": 14,
-        "lineCount": 1
-      }
-    ],
-    "scripts/cutover_watch_checkpoint.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 6,
-        "endColumn": 21,
         "lineCount": 1
       }
     ],
