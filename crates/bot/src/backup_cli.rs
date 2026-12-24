@@ -608,7 +608,7 @@ async fn cmd_restore(args: &[String]) -> i32 {
             }
             if report.queued_guild_purges > 0 {
                 eprintln!(
-                    "restore: {} server purge(s) queued again: the archive is older than their purge. Keep the website stopped until they finish (runbook: Restore a backup)",
+                    "restore: {} server purge(s) queued: the target had purged or queued these servers, and the archive may be older. The bot deletes them only once Discord confirms it is out. Keep the website stopped until the queue is empty (runbook: Restore a backup)",
                     report.queued_guild_purges
                 );
             }

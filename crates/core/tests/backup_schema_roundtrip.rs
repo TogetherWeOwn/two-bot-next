@@ -1760,12 +1760,22 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         .await
         .unwrap();
         assert_eq!(populated, 1);
+        // The target purged 08 again after the archive was made, though the archive
+        // lists it from an earlier purge, purged 09, and is waiting to purge 10.
         sqlx::query(
             "UPDATE web_contract_meta SET contract_version = $1, guild_id = 'destination',
                  web_hides_synced_at = now(), support_hides_confirmed_at = now(),
-                 purged_guild_ids = '{100000000000000009}'",
+                 purged_guild_ids = '{100000000000000008,100000000000000009}'",
         )
         .bind(installed)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+             VALUES ('100000000000000010', '2026-01-01T00:00:00Z')
+             ON CONFLICT (guild_id) DO UPDATE SET enqueued_at = EXCLUDED.enqueued_at",
+        )
         .execute(pool)
         .await
         .unwrap();
@@ -1813,15 +1823,25 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
             ["100000000000000008", "100000000000000009"],
             "rows from before a guild purge do not undo it"
         );
-        let queued: Vec<String> =
-            sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue")
-                .fetch_all(pool)
-                .await
-                .unwrap();
+        let queued: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT guild_id, enqueued_at = '2026-01-01T00:00:00Z'
+             FROM retention_guild_purge_queue ORDER BY guild_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
         assert_eq!(
-            (queued.as_slice(), report.queued_guild_purges),
-            (["100000000000000009".to_owned()].as_slice(), 1),
-            "the archive predates that purge, so its rows are queued for deletion again"
+            (queued, report.queued_guild_purges),
+            (
+                vec![
+                    ("100000000000000008".to_owned(), false),
+                    ("100000000000000009".to_owned(), false),
+                    ("100000000000000010".to_owned(), true),
+                ],
+                3
+            ),
+            "every purge the target knows is queued again, listed in the archive or not, \
+             and a waiting purge keeps its time"
         );
         let hides: Vec<(String, String)> =
             sqlx::query_as("SELECT member_id, source FROM leaderboard_hides")

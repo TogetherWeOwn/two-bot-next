@@ -3414,9 +3414,11 @@ What closes the boards depends on the kind of backup:
 - **The bot's own archive**, restored with `two-bot restore`. The restore clears the
   website's list time and the support coverage, so both services withhold their boards.
   It keeps every purged server the target already lists, beside those in the archive.
-  The archive is older than the purge of any server only the target lists, so that
-  server's rows are back. The restore queues its purge again and prints how many it
-  queued. Go to [Reconcile and reopen](#reconcile-and-reopen).
+  The archive may be older than any purge or removal the target knows, even for a
+  server the archive lists too: a server can return, be backed up, then leave and be
+  purged again. So the restore queues a purge for every server the target listed or
+  had queued, keeping the target's queue time, and prints how many. Go to
+  [Reconcile and reopen](#reconcile-and-reopen).
 - **A copy of the whole database**, such as a provider backup, a point-in-time recovery, a
   restored branch or a `pg_dump`. It keeps the list time and the old confirmation. The
   website opens its boards as soon as it reads the copy. The boards here open too, at once
@@ -3450,28 +3452,37 @@ What closes the boards depends on the kind of backup:
 2. Replace the restored `leaderboard_hides` and `privacy_opt_outs` rows with the current
    rows from the old database. Compare both sides before the bot or the website uses the
    restored one. They must be the same, so a choice that a member cleared is gone too.
-   Then close every server the old database purged. Read its list, then run both
-   statements in one transaction on the restored database with that list. The restored
-   rows of a server it lacks are from before the purge, so its purge is queued again:
+   Then queue a purge on the restored database for every server the old database
+   purged or had queued, even one the restored database already lists: the restored rows
+   may predate a later purge. Read the old database's value, then run the transaction on
+   the restored database with it. A queue time from the old database wins, and a server
+   already queued keeps its place:
 
    ```sql
    -- On the old database.
-   SELECT purged_guild_ids FROM web_contract_meta;
-   -- On the restored database, with that list.
+   SELECT jsonb_build_object(
+            'purged', COALESCE(to_jsonb(meta) -> 'purged_guild_ids', '[]'),
+            'queued', (SELECT COALESCE(jsonb_object_agg(guild_id, enqueued_at), '{}')
+                         FROM retention_guild_purge_queue WHERE guild_id ~ '^[0-9]{17,20}$'))
+     FROM web_contract_meta meta WHERE singleton;
+   -- On the restored database, with that value.
    BEGIN;
+   INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+   SELECT key, value::timestamptz FROM jsonb_each_text('<old>'::jsonb -> 'queued')
+   ON CONFLICT (guild_id) DO UPDATE SET enqueued_at = EXCLUDED.enqueued_at;
    INSERT INTO retention_guild_purge_queue (guild_id)
-   SELECT listed.guild FROM unnest('<list>'::text[]) AS listed(guild), web_contract_meta meta
-    WHERE meta.singleton AND listed.guild <> ALL (meta.purged_guild_ids)
+   SELECT jsonb_array_elements_text('<old>'::jsonb -> 'purged')
    ON CONFLICT (guild_id) DO NOTHING;
    UPDATE web_contract_meta
-      SET purged_guild_ids = ARRAY(SELECT DISTINCT unnest(purged_guild_ids || '<list>'::text[]) ORDER BY 1)
+      SET purged_guild_ids = ARRAY(SELECT DISTINCT unnest(purged_guild_ids || ARRAY(
+            SELECT jsonb_array_elements_text('<old>'::jsonb -> 'purged'))) ORDER BY 1)
     WHERE singleton;
    COMMIT;
    ```
 3. Start the bot on the restored database and keep the website's Jobs Worker stopped.
    `/leaderboard` and `/rank` must answer "unavailable". Wait for the retention run after
-   READY. Every server the restore or step 2 queued must have left
-   `retention_guild_purge_queue`. The run purges a server once Discord confirms that the
+   READY. `retention_guild_purge_queue` must hold no server ID, only rows that start with
+   `returned:`, which the next run removes. The run purges a server once Discord confirms that the
    bot is out of it. A server the bot is in again is cancelled when Discord lists it after
    the start. Its rows stay, as after any return, but its boards stay closed. The list
    alone never purges a server. A server still queued is [a held
