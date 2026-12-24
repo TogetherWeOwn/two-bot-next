@@ -157,3 +157,35 @@ async fn missing_global_timing_fails_closed_but_is_capped_at_sixty_seconds() {
         assert_eq!(guard.snapshot().global_pauses_total, 1);
     }
 }
+
+/// Regression for #1419: requests that all woke up late were sent in one burst.
+#[tokio::test(start_paused = true)]
+async fn requests_that_wake_late_stay_within_discords_fifty_per_second() {
+    for late in [0, 50, 1_000, 60_000] {
+        let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).unwrap());
+        let requests: Vec<_> = (0..6)
+            .map(|request| {
+                let guard = guard.clone();
+                tokio::spawn(async move {
+                    let route = format!("GET /{request}");
+                    guard.admit_route(&route, false).await.unwrap();
+                    Instant::now()
+                })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(late)).await;
+        let mut sent = Vec::new();
+        for request in requests {
+            sent.push(request.await.unwrap());
+        }
+        sent.sort();
+        for pair in sent.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap >= Duration::from_millis(20),
+                "{gap:?} apart after waking {late} ms late"
+            );
+        }
+    }
+}

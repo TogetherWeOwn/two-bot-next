@@ -21,6 +21,7 @@ use super::*;
 use crate::gateway::GatewayPipeline;
 use crate::onboarding::{OnboardingJob, OnboardingRuntime};
 
+mod failure_cause;
 mod ingress;
 mod queue_recovery;
 mod recipient_acceptance;
