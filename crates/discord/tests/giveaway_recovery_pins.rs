@@ -1663,3 +1663,94 @@ async fn an_open_giveaway_is_searched_before_ended_ones() {
     assert_eq!(entries(fixture.pool(), &open).await, 1, "the button works");
     fixture.close().await;
 }
+
+/// Cancelled giveaways without a message id, each in its own channel. The first
+/// is newer than the giveaway that they are copied from, and each is newer than
+/// the one before.
+async fn newer_lost_messages(pool: &Pool<Postgres>, lost: &str, count: i32) {
+    sqlx::query(
+        "INSERT INTO giveaways
+         SELECT (jsonb_populate_record(g, jsonb_build_object(
+                    'id', g.id || '-' || n, 'channel_id', (1660102030405000000 + n)::text,
+                    'created_at', g.created_at + n * interval '1 millisecond'))).*
+           FROM giveaways g, generate_series(1, $3) n WHERE guild_id = $1 AND id = $2",
+    )
+    .bind(GUILD)
+    .bind(lost)
+    .bind(count)
+    .execute(pool)
+    .await
+    .expect("copy giveaway");
+}
+
+/// Every lost message gets its turn, however many newer ones there are and
+/// whatever Discord says about those. Each round reads one page. An open giveaway
+/// goes first, and one that is lost later does not wait for the old ones.
+async fn an_old_lost_message_gets_its_turn(id: u64, newer: i32, history: ScriptedResponse) {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let case = format!("{newer} newer, {}", history.status);
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let lost = create_giveaway(pool, &mock, id, "Lost", 90, 1).await;
+    place(pool, &lost, CHANNEL, "pending", 70 * MINUTE).await;
+    staff(pool, &mock, id + 1, "cancel", &lost).await;
+    newer_lost_messages(pool, &lost, newer).await;
+    for n in 1..=newer {
+        let channel = (1_660_102_030_405_000_000 + i64::from(n)).to_string();
+        answer(&answers, &channel, history.clone());
+    }
+    answer(&answers, CHANNEL, history_with(CHANNEL, "700", &lost));
+    let job = production(pool, &mock);
+    let open = |id: u64, channel: &'static str, message: &'static str| {
+        let (mock, answers) = (&mock, &answers);
+        async move {
+            let open = create_giveaway(pool, mock, id, message, 90, 1).await;
+            place(pool, &open, channel, "pending", 80 * MINUTE).await;
+            answer(answers, channel, history_with(channel, message, &open));
+            open
+        }
+    };
+
+    let first = open(id + 2, "1550102030405060807", "710").await;
+    job.refresh(GUILD).await.expect("the open giveaway's page");
+    assert_eq!(status_and_message(pool, &first).await.1, "710", "{case}");
+    let mut rounds = 0;
+    while edits_of(&mock, "700") == 0 && rounds < newer + 50 {
+        if rounds == 40 {
+            let later = open(id + 3, "1550102030405060808", "720").await;
+            job.refresh(GUILD).await.expect("the later giveaway's page");
+            assert_eq!(status_and_message(pool, &later).await.1, "720", "{case}");
+        }
+        let pages = pages_of(&mock).len();
+        let _ = job.refresh(GUILD).await;
+        rounds += 1;
+        assert_eq!(pages_of(&mock).len(), pages + 1, "{case}: one page a round");
+    }
+    assert_eq!(edits_of(&mock, "700"), 1, "{case}: after {rounds} rounds");
+    assert_eq!(rounds, newer + 1, "{case}: each once before any twice");
+
+    let pages = pages_of(&mock).len();
+    for _ in 0..3 {
+        let _ = job.refresh(GUILD).await;
+    }
+    let again = if history.status == 200 { 0 } else { 3 };
+    assert_eq!(pages_of(&mock).len(), pages + again, "{case}: read again");
+    assert_eq!(edits_of(&mock, "700"), 1, "{case}: turned off once");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn an_old_lost_message_gets_its_turn_after_empty_channels() {
+    let empty = ScriptedResponse::json(200, json!([]));
+    let case = |id, newer| an_old_lost_message_gets_its_turn(id, newer, empty.clone());
+    tokio::join!(case(1110, 99), case(1120, 100), case(1130, 101));
+}
+
+#[tokio::test]
+async fn an_old_lost_message_gets_its_turn_after_failing_channels() {
+    let failure = ScriptedResponse::status(503);
+    let case = |id, newer| an_old_lost_message_gets_its_turn(id, newer, failure.clone());
+    tokio::join!(case(1140, 99), case(1150, 100), case(1160, 101));
+}
