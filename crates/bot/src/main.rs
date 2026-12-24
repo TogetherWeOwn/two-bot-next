@@ -62,6 +62,7 @@ mod gateway_backoff;
 mod gateway_commands;
 mod gateway_failure;
 mod gateway_metrics;
+mod gateway_replay;
 mod gateway_restart;
 #[cfg(test)]
 mod gateway_tests;
@@ -125,6 +126,7 @@ mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
+mod repeat_privacy_cli;
 mod restore_drill;
 mod retention_alerts;
 #[cfg(test)]
