@@ -574,7 +574,8 @@ impl CustomCommandRuntime {
         let Some(mut lookup) = self.text_lookup_turn(message.author.id.get()).await else {
             return Ok(TextCommandOutcome::CoolingDown);
         };
-        // If a stored attempt refused it, only the message of that attempt is looked up too.
+        // If a stored attempt refused it, that answers for this message too, unless this is
+        // the message of that attempt or it arrived after the decision or the cooldown.
         if lookup.is_some_and(|last| {
             last.holder != message.id.get()
                 && arrived <= last.decided

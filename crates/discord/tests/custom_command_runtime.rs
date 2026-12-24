@@ -665,8 +665,8 @@ async fn a_repeat_of_a_started_command_leaves_the_waiting_one_its_turn() {
     db.close().await.expect("drop only the owned test database");
 }
 
-/// However many messages a member sends during a lookup that the cooldown refuses, that
-/// lookup answers for all of them.
+/// Messages that wait for a lookup of their member are refused with it, without lookups of
+/// their own.
 #[tokio::test]
 async fn a_refused_lookup_answers_for_the_messages_that_waited_for_it() {
     use TextCommandOutcome::CoolingDown;

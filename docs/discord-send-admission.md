@@ -125,8 +125,15 @@ until the durable hold allows it.
     The message that holds this cooldown and messages that arrived after its end get a
     lookup of their own.
   - At most 8 messages of one member and 32 in total wait, each for at most 5 seconds. More
-    are refused without a record, like any message inside a cooldown. A command that waits
-    as `queued` can be among them if Discord repeats it while the database is stuck.
+    are refused without a record, like any message inside a cooldown. A `queued` command
+    that Discord repeats can be among them and then stays `queued`. With a healthy database
+    that happens when Discord repeats it together with many other `!word` messages. It
+    also happens when an earlier lookup of the member keeps it waiting for 5 seconds.
+  - A refused message still keeps its slot until it has read the channel's sticky. Each
+    member whose lookup is stuck also holds one of the bot's 5 database connections. If a
+    few stuck members send hundreds of messages a second, or if 5 are stuck, the 64 slots
+    can run out. Further `!word` messages are then dropped and counted in
+    `two_bot_dispatch_drops_total{lane="messages"}`.
   - A `!word` that is no command takes the member's cooldown in the memory of the bot too.
     If Discord repeats one after a restart, it can refuse a `queued` command of the same
     member that is repeated within 5 seconds.
