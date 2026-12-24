@@ -92,6 +92,11 @@ struct World {
     /// Discord got a RESUME, and does not answer it for as long as it hesitates.
     asked: bool,
     hesitates: bool,
+    /// Heartbeats that Discord answered.
+    heartbeats: usize,
+    /// What Discord sends on the first session does not reach the bot for as long
+    /// as this lasts.
+    in_transit: bool,
     /// People go on while the bot has neither session open.
     between_sessions: bool,
     /// No session before this one can be resumed.
@@ -222,10 +227,25 @@ impl Discord {
             if let Some((session, next)) = stream {
                 // Everything on offer goes out in one write.
                 let packets = self.see(|world| world.sessions[session][next..].to_vec());
+                let mut heartbeats = 0;
+                while session == 0 && !packets.is_empty() && self.see(|world| world.in_transit) {
+                    tokio::select! {
+                        _ = news.changed() => {}
+                        // The answer to a heartbeat follows what was sent before it.
+                        message = ws.next() => match message {
+                            Some(Ok(_)) => heartbeats += 1,
+                            _ => return,
+                        }
+                    }
+                }
                 for packet in &packets {
                     if ws.feed(Message::text(packet.to_string())).await.is_err() {
                         return;
                     }
+                }
+                for _ in 0..heartbeats {
+                    let ack = Message::text("{\"op\":11,\"d\":null}".to_owned());
+                    let _ = ws.feed(ack).await;
                 }
                 if ws.flush().await.is_err() {
                     return;
@@ -241,6 +261,7 @@ impl Discord {
                     let Some(text) = message.as_text() else { continue };
                     let packet: Value = serde_json::from_str(text).unwrap();
                     if packet["op"] == 1 {
+                        self.world.lock().unwrap().heartbeats += 1;
                         let ack = Message::text("{\"op\":11,\"d\":null}".to_owned());
                         let _ = ws.send(ack).await;
                         continue;
@@ -1241,7 +1262,7 @@ async fn a_full_queue_loses_nothing() {
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
     down.discord.change(|world| {
-        for id in 0..2 * crate::dispatch::DISPATCH_BACKLOG as u64 {
+        for id in 0..crate::dispatch::DISPATCH_BACKLOG as u64 + 8 {
             world.say(0, 700 + id);
         }
         world.press(0, 301..=301);
@@ -1253,6 +1274,96 @@ async fn a_full_queue_loses_nothing() {
     memory.recovered().await;
     assert_eq!(down.lost().await, [""; 0]);
     down.finish(bot, &memory, 0..=0, Choice::Routed, "full queue")
+        .await;
+}
+
+/// Discord has sent more, but none of it has reached the bot when RESUMED is
+/// saved. A socket with nothing to read does not mean that all of it was read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_on_their_way_during_the_save_are_not_lost() {
+    let down = Down::alone().await;
+    down.log_checkpoints().await;
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.answered(BUFFERED).await;
+    down.discord.change(|world| {
+        world.in_transit = true;
+        world.say(0, 616);
+        world.press(0, 301..=301);
+        world.join(0, 626);
+    });
+    hold.rollback().await.unwrap();
+    while down.saved_sequence().await < 11 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Long enough for a bot that trusts the empty socket to leave.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    down.discord.change(|world| world.in_transit = false);
+    down.answered(301..=301).await;
+    memory.recovered().await;
+    assert_eq!(down.lost().await, [""; 0]);
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "in transit")
+        .await;
+}
+
+/// The bot is behind when it asks Discord for the end of the old session. More
+/// is sent before it gets to the answer, and that is not lost either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_behind_a_late_answer_are_not_lost() {
+    let down = Down::alone().await;
+    down.log_checkpoints().await;
+    let slow = "CREATE FUNCTION slow_save() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            IF NEW.session_id = 'session-0' AND NEW.seq > 11 THEN PERFORM pg_sleep(0.02); END IF;
+            RETURN NEW; END $$;
+        CREATE TRIGGER slow_save BEFORE UPDATE ON gateway_sessions
+            FOR EACH ROW EXECUTE FUNCTION slow_save();";
+    sqlx::raw_sql(slow).execute(&down.db.pool).await.unwrap();
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.answered(BUFFERED).await;
+    down.discord.change(|world| {
+        for id in 0..crate::dispatch::DISPATCH_BACKLOG as u64 + 8 {
+            world.say(0, 1_000 + id);
+        }
+    });
+    hold.rollback().await.unwrap();
+    until("the heartbeat", || {
+        down.discord.see(|world| world.heartbeats > 0)
+    })
+    .await;
+    down.discord.change(|world| {
+        world.say(0, 616);
+        world.press(0, 301..=301);
+        world.join(0, 626);
+    });
+    down.answered(301..=301).await;
+    memory.recovered().await;
+    assert_eq!(down.lost().await, [""; 0]);
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "late answer")
+        .await;
+}
+
+/// The connection has gone silent, so nothing says whether all was read. The bot
+/// opens the new session all the same, and reports what it cannot know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_connection_does_not_postpone_the_new_session() {
+    let down = Down::alone().await;
+    let logs = crate::tracing_capture::global();
+    down.log_checkpoints().await;
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.answered(BUFFERED).await;
+    down.discord.change(|world| {
+        world.in_transit = true;
+        world.say(0, 616);
+    });
+    hold.rollback().await.unwrap();
+    let saved = tokio::time::Instant::now();
+    memory.recovered().await;
+    assert!(saved.elapsed() < Duration::from_secs(5), "{saved:?}");
+    assert_eq!(down.lost().await, [member(616)]);
+    assert!(logs.text().contains("skipped=0 unread=true"));
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "silent connection")
         .await;
 }
 
