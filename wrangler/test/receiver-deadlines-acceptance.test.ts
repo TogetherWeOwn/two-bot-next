@@ -8,6 +8,8 @@ import { OWNER_KEY, DEPLOYMENT_HEADER } from "../src/ownership.ts";
 import { isRequestId } from "../src/request-id.ts";
 import {
   ACTIONS_PATH,
+  FORWARDING_DEADLINE_HEADER,
+  FORWARDING_TIMEOUT_HEADER,
   MAX_RESPONSE_BYTES as ACTIONS_MAX_RESPONSE_BYTES,
   RECEIVER_PORT,
   REQUEST_TIMEOUT_MS as ACTIONS_REQUEST_TIMEOUT_MS,
@@ -353,9 +355,39 @@ for (const route of ROUTES) {
       t.mock.method(Date, "now", () => now() + route.timeoutMs);
       return open(run);
     });
-    await assertFixedRefusal(await h.bot.fetch(route.request()), route.label);
+    const late = await h.bot.fetch(route.request());
+    assert.ok(late.headers.has(FORWARDING_TIMEOUT_HEADER), "the Worker is told this is the deadline");
+    await assertFixedRefusal(late, route.label);
     assert.equal(calls.length, 0, "the caller already has its timeout");
     assert.ok(h.logs.some((line) => line.includes("deadline_expired") && line.includes(SENT_ID)));
+  });
+
+  test(`${route.label}: the caller's deadline bounds the budget and an expired one is never sent`, async (t) => {
+    const h = await harness(t);
+    const asked = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+    const calls = stubFetch(t, h.bot, async () => route.validUpstream());
+    const send = (left: number) => {
+      const request = route.request();
+      request.headers.set(FORWARDING_DEADLINE_HEADER, String(Date.now() + left));
+      return h.bot.fetch(request);
+    };
+    const expired = await send(-1);
+    assert.ok(expired.headers.has(FORWARDING_TIMEOUT_HEADER));
+    await assertFixedRefusal(expired, route.label);
+    assert.equal(calls.length, 0);
+    assert.equal((await send(6_000)).status, 200);
+    assert.equal((await send(route.timeoutMs * 2)).status, 200);
+    const [partial, capped] = asked.mock.calls.map((call) => (call.arguments as unknown[])[0] as number);
+    assert.ok(isBudget(partial!, 6_000), `six seconds were left, not ${partial}`);
+    assert.ok(isBudget(capped!, route.timeoutMs), `never more than the budget: ${capped}`);
+  });
+
+  test(`${route.label}: a receiver that fails before the deadline is not reported as a timeout`, async (t) => {
+    const h = await harness(t);
+    stubFetch(t, h.bot, async () => { throw new Error("synthetic connection failure"); });
+    const failed = await h.bot.fetch(route.request());
+    assert.equal(failed.headers.has(FORWARDING_TIMEOUT_HEADER), false);
+    await assertFixedRefusal(failed, route.label);
   });
 
   test(`${route.label}: after a stalled relay settles, the next direct request on the same DO relays normally`, async (t) => {

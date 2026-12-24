@@ -15,6 +15,7 @@ const { Miniflare, Response: Answer, convertV4MiniflareOptions } =
 // Real workerd input gates: a mocked gate is a plain call, so it cannot see the
 // gate hold back a timer that was made before it opened.
 const DEADLINE_MS = 1_500;
+const LATE_MS = 400;
 const SETTLE_MS = 9_000;
 const SCRAPE = "synthetic-scrape-token-not-a-secret-00001";
 const CONTROL = "synthetic-control-token-not-a-secret-0001";
@@ -30,6 +31,19 @@ for (const level of ["log", "warn", "error"]) {
   const write = console[level].bind(console);
   console[level] = (...args) => { lines.push(args.map(String).join(" ")); write(...args); };
 }
+// A request marked fixture-late-worker runs its Worker timers ${LATE_MS} ms late, so the object always answers first.
+let lateSignal = false, lateTimer = false;
+const { setTimeout: later } = globalThis, timeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = (ms) => {
+  if (!lateSignal || ms !== ${DEADLINE_MS}) return timeout(ms);
+  lateSignal = false;
+  return timeout(ms + ${LATE_MS});
+};
+globalThis.setTimeout = (run, ms, ...args) => {
+  if (!lateTimer || ms !== ${DEADLINE_MS}) return later(run, ms, ...args);
+  lateTimer = false;
+  return later(run, ms + ${LATE_MS}, ...args);
+};
 export class TwoBotContainer extends Bot {
   constructor(ctx, env) {
     built++;
@@ -53,6 +67,7 @@ export default {
   ...worker,
   fetch(request, env, ctx) {
     if (new URL(request.url).pathname === "/fixture") return Response.json({ lines, built });
+    if (request.headers.has("fixture-late-worker")) lateSignal = lateTimer = true;
     return worker.fetch(request, env, ctx);
   },
 };`;
@@ -114,7 +129,7 @@ const ROUTES: Route[] = [{
   reply: {},
 }];
 
-type Stall = "fetch" | "body";
+type Stall = "fetch" | "body" | "refuse";
 
 async function harness(t: TestContext) {
   const stalls = new Map<string, Stall>();
@@ -149,6 +164,7 @@ async function harness(t: TestContext) {
           start(controller) { controller.enqueue(new TextEncoder().encode(REPLY)); },
         }), { headers: { "content-type": "application/json" } });
       }
+      if (stall === "refuse") return json({ ok: false, request_id: id, error: { code: "busy", retryable: true } }, 503);
       return json(route ? { ok: true, request_id: id, ...route.reply } : { ready: true });
     },
   }));
@@ -164,8 +180,8 @@ async function harness(t: TestContext) {
     const text = await response.text();
     return { id, status: response.status, text, ms: performance.now() - started };
   };
-  const send = (route: Route, body = route.body) =>
-    call(route.path, { "content-type": "application/json", ...route.sign(route.body) }, body);
+  const send = (route: Route, body = route.body, headers: Record<string, string> = {}) =>
+    call(route.path, { "content-type": "application/json", ...route.sign(route.body), ...headers }, body);
   const takeover = (expectedEpoch: number) => call("/internal/ownership", { authorization: `Bearer ${CONTROL}` },
     JSON.stringify({ action: "takeover", expectedEpoch, actor: "fixture" }));
   const state = async () => await (await mf.dispatchFetch("http://worker/fixture")).json() as { lines: string[]; built: number };
@@ -220,6 +236,47 @@ for (const route of ROUTES) {
       assert.equal((await h.state()).built, 1, "the object was never reset");
     });
   }
+
+  test(`workerd: ${route.name} is one 504 even when the object reaches the deadline first`, async (t) => {
+    const h = await harness(t);
+    await h.takeover(0);
+    assert.equal((await h.call("/health")).status, 200);
+    for (const stall of ["fetch", "body"] as const) {
+      h.stalls.set(route.path, stall);
+      const sent = await h.send(route, route.body, { "fixture-late-worker": "1" });
+      assertTimedOut(sent);
+      assert.ok(sent.ms < DEADLINE_MS + LATE_MS, `the object answered first, not ${sent.ms} ms`);
+      const logged = (await h.state()).lines.filter((line) => line.includes(sent.id) && line.includes("upstream_timeout"));
+      assert.equal(logged.length, 1, "one timeout in the log");
+    }
+    // A receiver's own 503 is not a timeout.
+    h.stalls.set(route.path, "refuse");
+    const busy = await h.send(route);
+    assert.equal(busy.status, 503);
+    assert.deepEqual(JSON.parse(busy.text).error, { code: "busy", message: "request refused", retryable: true });
+    assert.equal((await h.state()).built, 1);
+  });
+
+  test(`workerd: ${route.name} that waits for the object keeps its caller's deadline`, async (t) => {
+    const h = await harness(t);
+    await h.takeover(0);
+    assert.equal((await h.call("/health")).status, 200);
+    h.stalls.set(route.path, "fetch");
+    const first = h.send(route);
+    await h.reached(route.path, 1);
+    await sleep(DEADLINE_MS / 2);
+    const second = h.send(route);
+    assertTimedOut(await first);
+    assertTimedOut(await second);
+    assert.equal(h.seen.filter((one) => one.path === route.path).length, 2, "the second was sent with the time it had left");
+    // Its caller times out either way, so what shows the time left is when the object is free.
+    const read = await h.call("/ops/gateway");
+    assert.equal(read.status, 200);
+    assert.ok(read.ms < DEADLINE_MS / 4, `the object was held ${read.ms} ms past the caller's deadline`);
+    h.stalls.clear();
+    assertAnswered(route, await h.send(route));
+    assert.equal((await h.state()).built, 1);
+  });
 
   test(`workerd: ownership still fences ${route.name}`, async (t) => {
     const h = await harness(t);
