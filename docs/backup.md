@@ -488,6 +488,18 @@ existed) carries no deleted-top high-water. Restore logs a warning and
 resumes past the restored rows and the target's own position only, so it does
 **not** meet the allocator gate on a fresh target. A mark covers allocations up
 to the dump: take a cutover or recovery dump with writers stopped.
+`scripts/rollback_readiness_probe.py` checks the serial, identity and both
+standalone sequences against those marks. It fails when a live position is past
+its mark or has none, which a new dump fixes.
+
+Sequences of excluded tables have no mark, and restore never moves them. An
+in-place restore keeps their positions. A fresh target counts from the start
+again. `scripts/rollback_readiness_probe.py` accepts that for
+`gateway_onboarding_jobs.id`, because the id is not used outside the bot. It
+accepts `music_favorites.id` and `music_playlists.id` only while the live
+sequence has never been used. The music Worker holds tokens made from favorite
+ids, and members type playlist ids into `/music playlist`, so a reused id could
+validate an old token or select a different playlist.
 
 PostgreSQL behavior references:
 - [Serial/identity ownership discovery](https://www.postgresql.org/docs/16/functions-info.html)

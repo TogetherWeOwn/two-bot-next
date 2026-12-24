@@ -120,6 +120,7 @@ mod ops_backfill;
 mod ops_http;
 mod preflight;
 mod privacy_command;
+mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
@@ -1010,6 +1011,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         channel_activity,
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                         membership: Some(gateway_membership),
+                        fact_capture: community_jobs::CaptureSpan::global(),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {

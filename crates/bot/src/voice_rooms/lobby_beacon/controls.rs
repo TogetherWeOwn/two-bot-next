@@ -251,6 +251,7 @@ mod tests {
     use axum::{
         extract::{Path, Request},
         http::{Method, StatusCode},
+        response::IntoResponse,
         routing::get,
         Json, Router,
     };
@@ -289,20 +290,15 @@ mod tests {
         .expect("wire control")
     }
 
-    #[tokio::test]
-    async fn controls_scope_notes_quiet_and_role_changes_to_the_active_card() {
-        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
-        let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
-            .await
-            .expect("disposable test database");
-        sqlx::raw_sql(include_str!(
-            "../../../../core/tests/fixtures/lobby_beacon_reservation.sql"
-        ))
-        .execute(db.pool())
-        .await
-        .expect("fixture schema");
+    type Recorded = (Method, String, Option<Value>);
 
-        let (request_tx, mut requests) = tokio::sync::mpsc::channel(8);
+    /// Confirms every write the way Discord does, and records it.
+    async fn discord() -> (
+        String,
+        tokio::sync::mpsc::Receiver<Recorded>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let (request_tx, requests) = tokio::sync::mpsc::channel(8);
         let member_has_role = Arc::new(AtomicBool::new(false));
         let read_roles = Arc::clone(&member_has_role);
         let app = Router::new()
@@ -340,8 +336,13 @@ mod tests {
                     let path = parts.uri.path().to_owned();
                     let bytes = axum::body::to_bytes(body, 4096).await.expect("fixture body");
                     let value = serde_json::from_slice::<Value>(&bytes).ok();
+                    let answers_message = parts.method == Method::PATCH || path.ends_with("/messages");
                     request_tx.try_send((parts.method, path, value)).expect("record request");
-                    StatusCode::NO_CONTENT
+                    if answers_message {
+                        Json(json!({"id": "80"})).into_response()
+                    } else {
+                        StatusCode::NO_CONTENT.into_response()
+                    }
                 }
             });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -349,6 +350,11 @@ mod tests {
             .expect("listen");
         let port = listener.local_addr().expect("loopback").port();
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://127.0.0.1:{port}"), requests, server)
+    }
+
+    /// The lobby with one active card, 4, shown as message 70.
+    fn lobby(pool: PgPool, executor: two_bot_discord::ActionExecutor) -> Arc<LobbyBeacons> {
         let live = LiveGuild::new(GUILD);
         live.write_state().bot = Some(BotAccess {
             member_id: BOT,
@@ -365,18 +371,14 @@ mod tests {
                 timing: two_bot_core::lobby_beacon::Timing::default(),
                 excluded: HashSet::new(),
             },
-            pool: db.pool().clone(),
+            pool,
             clock: tokio::time::Instant::now(),
             state: Mutex::new(BeaconState {
                 live: Some(live),
                 locations: HashMap::from([(STARTER, 200)]),
                 ..BeaconState::default()
             }),
-            executor: two_bot_discord::ActionExecutor::with_proxy(
-                "fixture".to_owned(),
-                Some(format!("http://127.0.0.1:{port}")),
-            )
-            .expect("loopback control executor"),
+            executor,
             aliases: AliasTable::from_entries([] as [(&str, &str); 0]).expect("empty aliases"),
             role_writes: tokio::sync::Mutex::new(()),
             wake: Arc::default(),
@@ -393,6 +395,80 @@ mod tests {
                 card: Beacon::new(200, STARTER, "Starter".into(), service.now(), 1),
                 reconcile_after: service.now(),
             },
+        );
+        service
+    }
+
+    #[tokio::test]
+    async fn an_answered_button_lets_another_process_call_discord() {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
+        let db = two_bot_testsupport::TestDatabase::create(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+        )
+        .await
+        .expect("disposable test database");
+        let (origin, mut requests, server) = discord().await;
+        let process = || {
+            let lane =
+                two_bot_core::send_admission::PgSendAdmission::new(db.pool().clone(), "fixture")
+                    .expect("shared send lane");
+            two_bot_discord::ActionExecutor::with_admission(
+                "fixture".to_owned(),
+                Some(origin.clone()),
+                Arc::new(lane),
+            )
+            .expect("loopback executor")
+        };
+        let service = lobby(db.pool().clone(), process());
+        let admission = ResponderAdmission::new();
+        let button = control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
+        assert!(service.dispatch(
+            &button,
+            &two_bot_discord::command_identity::CommandIdentities::default(),
+            &admission,
+        ));
+        let every_permit = VOICE_RESPONDER_MAX_IN_FLIGHT as u32;
+        let _answered = tokio::time::timeout(
+            Duration::from_secs(5),
+            admission.permits.acquire_many(every_permit),
+        )
+        .await
+        .expect("the button was answered");
+
+        let next = process().post_message("900", "next", None).await;
+        assert_eq!(next.expect("next call from another process"), "80");
+        let mut methods = Vec::new();
+        while let Ok((method, _, _)) = requests.try_recv() {
+            methods.push(method);
+        }
+        assert_eq!(
+            methods,
+            [Method::POST, Method::PUT, Method::PATCH, Method::POST]
+        );
+        server.abort();
+        drop(service);
+        db.close().await.expect("clean up fixture");
+    }
+
+    #[tokio::test]
+    async fn controls_scope_notes_quiet_and_role_changes_to_the_active_card() {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
+        let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
+            .await
+            .expect("disposable test database");
+        sqlx::raw_sql(include_str!(
+            "../../../../core/tests/fixtures/lobby_beacon_reservation.sql"
+        ))
+        .execute(db.pool())
+        .await
+        .expect("fixture schema");
+
+        let (origin, mut requests, server) = discord().await;
+        let service = lobby(
+            db.pool().clone(),
+            two_bot_discord::ActionExecutor::with_proxy("fixture".to_owned(), Some(origin))
+                .expect("loopback control executor"),
         );
         let role = control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
         let wrong_source = control("two:beacon:role:4", 3, MEMBER, 71, Value::Null);

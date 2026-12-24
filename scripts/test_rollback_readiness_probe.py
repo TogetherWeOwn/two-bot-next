@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -385,6 +386,60 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             with self.assertRaisesRegex(probe.ProbeError, "voice_spark_events.id .*would rewind"):
                 probe.check_sequences(head, [dict(session, last_value=live)])
 
+    def test_excluded_sequences_pass_only_while_a_fresh_target_cannot_reissue_a_visible_id(self):
+        def live(table, last_value, **overrides):
+            return {"table": table, "column": "id", "sequence": f"public.{table}_id_seq",
+                    "last_value": last_value, "readable": True, **overrides}
+
+        jobs, favorites, playlists = "gateway_onboarding_jobs", "music_favorites", "music_playlists"
+        self.fx.write_live([*LIVE, live(jobs, 9), live(favorites, None), live(playlists, None)])
+        code, results, _ = self.probe()
+        self.assertEqual(code, 0, results)
+        self.assertIn("covers all 2 live sequences", results["PASS sequences"])
+        for table in (jobs, favorites, playlists):
+            self.assertIn(f"{table}.id", results["PASS sequences"])
+
+        cases = {
+            "used favorites": (live(favorites, 1), "music_favorites.id (live 1, not in the backup"),
+            "used playlists": (live(playlists, 5), "music_playlists.id (live 5, not in the backup"),
+            "unknown column": (live(jobs, None, column="other"),
+                               "gateway_onboarding_jobs.other (table not in the backup)"),
+            "unknown unused table": (live("new_table", None), "new_table.id (table not in the backup)"),
+            **{f"unreadable {table}": (live(table, None, readable=False),
+                                       f"no SELECT/USAGE on public.{table}_id_seq")
+               for table in (jobs, favorites, playlists)},
+        }
+        for label, (row, reason) in cases.items():
+            with self.subTest(label):
+                self.fx.write_live([*LIVE, row])
+                code, results, _ = self.probe()
+                self.assert_only_failure("sequences", reason, code, results)
+
+        with self.subTest("excluded table that a later format backs up"):
+            head = manifest(tables=[*manifest()["tables"], {"name": jobs, "columns": ["id"], "count": 0}])
+            self.fx.write_archive("two-funnel-20261002T041700Z.ndjson.gz", archive_lines(head))
+            self.fx.write_live([*LIVE, live(jobs, 9)])
+            code, results, _ = self.probe()
+            self.assert_only_failure("sequences", "gateway_onboarding_jobs.id (no manifest high-water)", code, results)
+
+    def test_cli_refuses_a_missing_last_value_but_accepts_null_for_excluded_sequences(self):
+        argv = [sys.executable, probe.__file__, "--backup-dir", str(self.fx.backups),
+                "--sequences", str(self.fx.sequences), "--config", str(self.fx.config)]
+        for table in ("gateway_onboarding_jobs", "music_favorites", "music_playlists"):
+            row = {"table": table, "column": "id", "sequence": f"public.{table}_id_seq", "readable": True}
+            for label, live, verdict, passed in (("missing", row, "FAIL", 2),
+                                                 ("null", {**row, "last_value": None}, "PASS", 3)):
+                with self.subTest(table=table, last_value=label):
+                    self.fx.write_live([*LIVE, live])
+                    done = subprocess.run(argv, capture_output=True, text=True, env={}, timeout=30)
+                    self.assertEqual((done.returncode, done.stderr), (1, ""))
+                    lines = done.stdout.splitlines()
+                    self.assertEqual([line.split(":", 1)[0] for line in lines[:-1]],
+                                     ["PASS manifest", f"{verdict} sequences", "FAIL readyz", "PASS deploy-config"])
+                    if label == "missing":
+                        self.assertIn("does not match the SEQUENCES_QUERY shape", lines[1])
+                    self.assertEqual(lines[-1], f"rollback readiness: {passed}/4 checks passed")
+
     def assert_invalid_created_at(self, value):
         self.fx.write_archive("two-funnel-20261002T041700Z.ndjson.gz",
                               archive_lines(manifest(createdAt=value)))
@@ -455,7 +510,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         cases = {
             "live allocator past manifest": (
                 lambda: self.fx.write_live([{**LIVE[0], "last_value": 43}, LIVE[1]]),
-                {}, "sequences", "events.id (live 43 > manifest 42, would rewind)"),
+                {}, "sequences", "events.id (live 43 > manifest 42, would rewind, take a new backup)"),
             "sequence with no manifest high-water": (
                 lambda: self.fx.write_live([*LIVE, {"table": "events", "column": "seq2",
                                                     "sequence": "public.events_seq2_seq",
@@ -533,6 +588,47 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         code, results, _ = self.probe()
         self.assert_only_failure("sequences", "guild_settings.version (no manifest high-water)",
                                  code, results)
+
+    def test_settings_cas_sequence_counts_down_and_needs_its_own_mark(self):
+        def live(last_value, readable=True):
+            return {"table": "guild_settings", "column": "cas_version",
+                    "sequence": "public.guild_settings_cas_seq",
+                    "last_value": last_value, "readable": readable}
+
+        def mark(last_value, called=True):
+            return dict(table="guild_settings", column="cas_version", lastValue=last_value,
+                        isCalled=called, increment=-1)
+
+        owned = [dict(table=row["table"], column="id", lastValue=value, isCalled=True, increment=1)
+                 for row, value in zip(LIVE, [42, 7])]
+        settings = {"name": "guild_settings", "columns": ["version"], "count": 0}
+        where = "1 of 3 live sequences not covered: guild_settings.cas_version "
+        cases = {
+            "matching mark": ([mark(-5)], live(-5), None),
+            "backup ahead": ([mark(-6)], live(-5), None),
+            "never used": ([mark(-1, called=False)], live(None), None),
+            "advanced": ([mark(-5)], live(-6), "(live -6 < manifest -5, would rewind, take a new backup)"),
+            "first use after the backup": ([mark(-1, called=False)], live(-1),
+                                           "(live -1 = manifest -1, would rewind, take a new backup)"),
+            "unreadable": ([mark(-5)], live(None, readable=False),
+                           "(no SELECT/USAGE on public.guild_settings_cas_seq)"),
+            "missing mark": ([], live(-5), "(no manifest high-water)"),
+            "legacy table mark": (None, live(-5), "(no manifest high-water)"),
+        }
+        for label, (marks, row, reason) in cases.items():
+            with self.subTest(label):
+                self.fresh()
+                head = manifest(sequences={"rsvp_events": 7, "guild_settings": 500})
+                head["tables"].append(settings)
+                if marks is not None:
+                    head["sequenceMarks"] = owned + marks
+                self.fx.write_archive("two-funnel-20261002T041700Z.ndjson.gz", archive_lines(head))
+                self.fx.write_live([*LIVE, row])
+                code, results, _ = self.probe()
+                if reason is None:
+                    self.assertEqual(code, 0, results)
+                else:
+                    self.assert_only_failure("sequences", where + reason, code, results)
 
     def test_malformed_staging_url_fails_check_without_crashing(self):
         code, results, _ = self.probe("--staging-url", "https://[::1")

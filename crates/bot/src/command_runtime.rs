@@ -339,6 +339,8 @@ pub struct CommandRuntime {
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
     voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
     game_price: OnceLock<two_bot::game_price::PriceLookup>,
+    /// When the opt-out policy starts; read from the environment on first use.
+    pub(crate) opt_out_policy: OnceLock<crate::privacy_opt_out_question::OptOutPolicy>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -442,6 +444,7 @@ impl CommandRuntime {
             voice_kick_vote: Mutex::new(None),
             voice_beacons: Mutex::new(None),
             game_price: OnceLock::new(),
+            opt_out_policy: OnceLock::new(),
             live_override: Mutex::new(None),
             music_yielded: Mutex::new(VecDeque::new()),
         })
@@ -491,6 +494,24 @@ impl CommandRuntime {
             .expect("command live override")
             .clone()
             .or_else(crate::settings_jobs::live)
+    }
+
+    fn opt_out_policy(&self) -> crate::privacy_opt_out_question::OptOutPolicy {
+        *self
+            .opt_out_policy
+            .get_or_init(crate::privacy_opt_out_question::OptOutPolicy::from_env)
+    }
+
+    /// The staff alert channel: a stored setting wins over the deployment's.
+    fn staff_alert_channel(&self, live: Option<&LiveSettings>) -> Option<String> {
+        use crate::raid_runtime::{is_snowflake, CHANNEL_KEY};
+        live.and_then(|live| {
+            live.env_snapshot(Some(&self.guild_id.to_string()))
+                .remove(CHANNEL_KEY)
+        })
+        .or_else(|| std::env::var(CHANNEL_KEY).ok())
+        .map(|channel| channel.trim().to_owned())
+        .filter(|channel| is_snowflake(channel))
     }
 
     pub(crate) fn published_commands(&self) -> Option<Arc<[two_bot_core::CommandDefinition]>> {
@@ -1740,6 +1761,16 @@ impl CommandRuntime {
                             .await;
                     }
                 }
+                ComponentHandler::PrivacyOptOut => {
+                    crate::privacy_opt_out_question::answer(
+                        &self.pool,
+                        &self.executor,
+                        interaction,
+                        self.opt_out_policy(),
+                        self.staff_alert_channel(live).as_deref(),
+                    )
+                    .await;
+                }
                 _ => {}
             }
             return;
@@ -1912,6 +1943,9 @@ impl CommandRuntime {
                 let reply =
                     crate::next_event_command::reply(&self.pool, &self.executor, interaction).await;
                 self.finish(interaction, reply).await;
+            }
+            "privacy" if self.opt_out_policy().asks(interaction) => {
+                crate::privacy_opt_out_question::ask(&self.pool, &self.executor, interaction).await;
             }
             "privacy" => {
                 let voice = self

@@ -30,6 +30,8 @@ use sqlx::{
 };
 use two_bot_cutover::staging_migrate::{Chain, LedgerRow};
 
+#[path = "support/two_rank_web_views.rs"]
+mod two_rank_web_views;
 #[path = "support/warning_history_recovery.rs"]
 mod warning_history_recovery;
 
@@ -452,6 +454,16 @@ async fn warning_history_recovers_on_current_schema() -> TestResult {
 #[tokio::test]
 async fn warning_history_recovers_on_retained_schema() -> TestResult {
     warning_history_recovery::exercise(true).await
+}
+
+#[tokio::test]
+async fn five_rank_website_views_become_two_through_the_runner() -> TestResult {
+    two_rank_web_views::upgrade().await
+}
+
+#[tokio::test]
+async fn a_new_database_without_website_views_still_gets_two_ranks() -> TestResult {
+    two_rank_web_views::fresh().await
 }
 
 async fn release_apply_observations(

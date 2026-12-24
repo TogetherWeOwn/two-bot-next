@@ -186,7 +186,10 @@ can remove them on request.
 `/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
 clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
 boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboard preference.
-`/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
+A completed [analytics opt-out](#member-opt-out-per-user-per-guild) deletes your solo totals, streaks, badges,
+closed card records and every Spark that names you in either role, then stops new ones. A request under review
+deletes nothing. The other member keeps their own totals. Your open card closes on Discord and its record is
+deleted when it closes. While opted out you start no new cards.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
 analytics opt-out also hides your Sparks leaderboard entries.
 Use `/quiet` to control lobby cards.
@@ -200,8 +203,9 @@ Individual data stays in TWO's bot and member-only surfaces, outside ad platform
 
 ## Member opt-out (per-user, per-guild)
 
-**For members:** you can opt out of analytics persistence for one server
-(guild) at a time. Opting out in guild A changes nothing in guild B.
+**For members:** in production, `/privacy opt-out` asks for a review and changes
+nothing by itself. See [Asking for a review](#privacy-opt-out-asks-for-a-review).
+An approved opt-out covers one server (guild). It changes nothing in another one.
 When your opt-out runs, the bot:
 
 1. Deletes analytics records that identify you in that guild: your `events` rows
@@ -211,7 +215,15 @@ When your opt-out runs, the bot:
    your `community_facts` rows (message, voice and join facts, matched by
    actor plus metadata/source-event/idempotency-key like member erasure).
    It also deletes raw `event_store` analytics captures that name you as
-   the user, actor, target or inviter.
+   the user, actor, target or inviter, and your Steam links and games.
+   Your activity totals go too: XP and levels (`member_levels`), seasons
+   (`member_season_xp`), awards and cooldowns (`xp_awards`, `xp_cooldowns`),
+   Voice Seeding totals and streaks (`voice_seeding_daily`,
+   `member_voice_seeding_stats`), Sparks in either role
+   (`voice_spark_events`), badges (`member_badges`), member-list catch-up
+   rows (`member_catchup_members`), event voice presence (`event_voice_presence`,
+   `event_voice_sessions`) and closed lobby cards you started
+   (`lobby_beacons`). The age of a row makes no difference.
 2. Installs a suppression entry for your (guild, member) pair. From then
    on, every gated write seam drops future per-user persistence for that
    pair: event writes, activity/bot-flag upserts, onboarding prompt and
@@ -226,25 +238,37 @@ When your opt-out runs, the bot:
    See [Audit entries](#audit-entries-live-capture-and-snapshots). A join
    attributed to your invite keeps the joiner's row but with your inviter field blanked.
    Anonymous aggregate counters keep counting throughout.
+   XP awards, Voice Seeding credit, badges, lobby cards, event voice
+   presence, seasonal decay and the MEE6 import also skip the pair, and
+   `/rank` and the leaderboards leave you out.
    Staff who use `/attendance` for you get the same reply as for a repeat, a full
    event or a failed save. It does not say which one applied.
 3. Writes exactly one audit receipt: the guild/member scope plus the
    actor label and the database timestamp.
 
-Moderation, audit, XP/level, ticket, voice-room and settings rows are not
+Moderation, audit, ticket, voice-room and settings rows are not
 part of an opt-out: they serve safety, delivery and accountability, not
-analytics. A member who needs full removal should request erasure (see
-Procedure below), which is a separate reviewed operation.
+analytics. Your Discord roles stay, including a Member role that staff
+granted, and so does their `member_ranks` copy. Raid exclusions, RSVPs,
+music data and your saved preferences also stay. A member who needs full
+removal should request erasure (see Procedure below), which is a separate
+reviewed operation.
 
 Opting back in removes the suppression entry only; it does not restore
-already-purged rows. Afterwards new activity persists exactly as before, but
-`backfill-metadata` still leaves the member out. The re-enable itself writes no
+already-purged rows. XP, streaks and badges start again from zero. New
+activity persists, but XP and Voice Seeding refuse activity that began before
+the latest opt-out receipt, so a late or replayed write cannot bring deleted
+data back. An operator's `rollback-delta import` is an exception: it does not
+check opt-outs and can bring XP and other deleted rows back. The event
+attendance writer, which nothing calls yet, still accepts a join seen up to one
+minute earlier. The MEE6 import and `backfill-metadata` still leave the member out. The re-enable itself writes no
 purge receipt (the receipt table records purges, one row per purge).
 
-Members run this themselves with `/privacy opt-out` (`opt-in` to resume,
-`status` to check). The command acts only on the invoker in the invoking
-guild and writes the receipt with the fixed `member:self-serve` actor label.
-A server operator can still execute an assisted opt-out through the reviewed
+Members resume with `/privacy opt-in` and check with `/privacy status`. Where the
+opt-out policy is off, `/privacy opt-out` runs this at once. The command acts only
+on the invoker in the invoking guild and writes the receipt with the fixed
+`member:self-serve` actor label.
+A server operator can execute an approved opt-out through the reviewed
 `opt_out_member` service with an explicit operator actor label, against a
 disposable/staging binding first per the rollout gates. Either actor label
 carries attribution only: never put a member ID, content, count or secret
@@ -265,6 +289,38 @@ on an unsuppressed pair gets the cooldown reply without reinstalling
 suppression or writing a receipt. Replies use the service's explicit
 outcome, not a preflight read or a zero-row purge count. Assisted operator
 calls remain exempt from the member cooldown.
+
+An opt-out made before XP, streaks, badges, Sparks and lobby cards joined the
+purge stays in force and keeps its rows until normal retention or
+`/privacy delete` removes them. They are hidden from `/rank` and the
+leaderboards while the member stays opted out.
+
+### `/privacy opt-out` asks for a review
+
+`OPT_OUT_POLICY_EFFECTIVE_AT` holds the one instant from which `/privacy opt-out` asks for
+a review, as Privacy Policy version 16 says. Production sets it to `2026-12-23T23:18:33Z`.
+Staging does not set it. Missing, invalid or not in UTC means off, and `/privacy opt-out`
+then opts the member out at once. What counts is when the member sent the
+command. The instant does not divide stored data into old and new, and nothing is deleted
+because of it. No other `/privacy` command changes, and `/privacy delete` stays the same
+for everyone.
+
+From that instant a member who is not opted out yet gets two choices, privately:
+
+| Choice | What the bot does | The member's data |
+| --- | --- | --- |
+| Keep counting | Says that nothing changed and names `/privacy delete` | Unchanged. Counting goes on |
+| Ask for a review | Asks the server owner to decide, through `DISCORD_STAFF_ALERT_CHANNEL_ID` | Unchanged while the request is open and if it is declined. Counting goes on |
+| Ask for a review, but the message to the owner fails | Tells the member that nobody has the request yet | Unchanged. Counting goes on |
+
+- **No automatic decision.** Neither choice writes to the database, changes a role or
+  affects membership. Only a person can opt the member out, with the steps in
+  [Opt-out requests](runbook.md#opt-out-requests).
+- **Location.** The bot does not ask where the member lives or which right they mean. The
+  message to the owner says only who asked.
+- **Existing opt-outs.** A member who is opted out does not get the choices, and an old
+  message with them changes nothing. `privacy_opt_outs` stays the only source of who is
+  opted out.
 
 **Policy note (verified 2026-10-12):** the live Discord Developer Policy
 now lives on Discord's developer support help center (the old
@@ -531,10 +587,12 @@ share one writer), the onboarding writers (including the prompt guard, which
 re-gates before the insert for opt-outs that land while the welcome is in
 flight), `touch_activity` / `mark_bot`, and the inactivity sweep (suppression-only:
 a suppressed pair is skipped inside the per-member transaction, so the sweep
-never recreates the purged `member_inactive` row). Every gated writer serializes
-with concurrent opt-outs (a shared table lock, so a write that passes the
-gate can never land after the purge), and `member_join` rows strip a
-suppressed inviter's `inviterId` from metadata while keeping the joiner's
+never recreates the purged `member_inactive` row), XP awards and seasonal
+decay, Voice Seeding credit and badges, lobby card reservations, event voice
+presence and attendance, and the MEE6 XP import. Every gated writer serializes
+with concurrent opt-outs (a shared table lock or the pair's advisory lock, so
+a write that passes the gate can never land after the purge), and
+`member_join` rows strip a suppressed inviter's `inviterId` from metadata while keeping the joiner's
 own row. Gateway activity timestamps carry their originating family
 (message/activity versus voice) through the timestamp buffer, and the
 batch commit applies the matching guild toggle inside the same

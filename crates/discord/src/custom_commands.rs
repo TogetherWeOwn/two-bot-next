@@ -56,6 +56,8 @@ pub enum CustomCommandError {
     Delivery,
     #[error("Custom-command Discord delivery outcome is unknown.")]
     DeliveryUnknown,
+    #[error("Custom-command answer was not sent: the Discord send lane stayed busy.")]
+    NotSent,
     #[error("Custom-command registry publication failed; the saved definition is unchanged.")]
     Publication,
     #[error("Custom-command context is unavailable.")]
@@ -593,21 +595,24 @@ impl CustomCommandRuntime {
         });
         let (result, reason) = match rendered {
             Ok(content) => {
-                let result = match self
+                match self
                     .executor
-                    .post_message(
+                    .post_message_with_blocked_retry(
                         &message.channel_id.to_string(),
                         &content,
                         Some(message.id.get()),
                     )
                     .await
                 {
-                    Ok(_) => Ok(()),
-                    Err(error) if error.is_safe_pre_mutation() => Err(CustomCommandError::Delivery),
+                    Ok(_) => (Ok(()), None),
+                    Err(error) if error.is_admission_blocked() => {
+                        (Err(CustomCommandError::NotSent), Some("not_sent"))
+                    }
+                    Err(error) if error.is_safe_pre_mutation() => {
+                        (Err(CustomCommandError::Delivery), Some("delivery_failed"))
+                    }
                     Err(_) => return Err(CustomCommandError::DeliveryUnknown),
-                };
-                let reason = result.as_ref().err().map(|_| "delivery_failed");
-                (result, reason)
+                }
             }
             Err(CustomCommandError::Context) => (
                 Err(CustomCommandError::Context),

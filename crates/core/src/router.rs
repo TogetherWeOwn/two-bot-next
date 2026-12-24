@@ -95,6 +95,9 @@ pub const TICKET_OPEN_ID: &str = "two:tickets:open";
 pub const TICKET_CLAIM_ID: &str = "two:tickets:claim";
 /// Ticket close button.
 pub const TICKET_CLOSE_ID: &str = "two:tickets:close";
+/// The two choices that `/privacy opt-out` offers under the opt-out policy.
+pub const PRIVACY_OPT_OUT_KEEP_ID: &str = "two:privacy:opt-out:keep";
+pub const PRIVACY_OPT_OUT_REVIEW_ID: &str = "two:privacy:opt-out:review";
 /// LFG signup select prefix (`src/announcements/discord.ts`).
 pub const LFG_PREFIX: &str = "two:lfg:";
 /// Self-role button/select prefix (`src/selfRoles/plan.ts`).
@@ -200,6 +203,7 @@ pub enum ComponentHandler {
     /// the moderator gate runs in the channel slice, which re-runs the slash
     /// adjudication on the pressing member before any read.
     LockdownPreview,
+    PrivacyOptOut,
     HelpPage,
 }
 
@@ -1175,6 +1179,11 @@ impl InteractionRouter {
                 return ComponentOutcome::Ignore;
             }
             ComponentHandler::Tickets
+        } else if [PRIVACY_OPT_OUT_KEEP_ID, PRIVACY_OPT_OUT_REVIEW_ID].contains(&custom_id) {
+            if !self.guild_ok(guild_id) {
+                return ComponentOutcome::Ignore;
+            }
+            ComponentHandler::PrivacyOptOut
         } else if let Some(_suffix) = custom_id.strip_prefix(LFG_PREFIX) {
             if !(self.gates.announcements || self.lfg_pilot.is_some()) || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
