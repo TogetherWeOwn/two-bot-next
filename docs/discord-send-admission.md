@@ -129,7 +129,8 @@ until the durable hold allows it.
     that Discord repeats can be among them and then stays `queued`. With a healthy database
     that happens when Discord repeats it together with many other `!word` messages. It
     also happens when an earlier lookup of the member keeps it waiting for 5 seconds.
-  - A refused message still keeps its slot until it has read the channel's sticky. Each
+  - A message can move the channel's sticky only after its wait. A refused message still
+    keeps its slot until it has read that sticky. Each
     member whose lookup is stuck also holds one of the bot's 5 database connections. If a
     few stuck members send hundreds of messages a second, or if 5 are stuck, the 64 slots
     can run out. Further `!word` messages are then dropped and counted in
