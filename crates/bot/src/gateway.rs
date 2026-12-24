@@ -26,7 +26,10 @@ use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
-use twilight_model::id::{marker::GuildMarker, Id};
+use twilight_model::{
+    gateway::payload::outgoing::RequestGuildMembers,
+    id::{marker::GuildMarker, Id},
+};
 use two_bot::live_gateway::LiveGateway;
 use two_bot::voice_rooms::{build_production_runtime, VoiceEventSink};
 use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
@@ -1934,6 +1937,8 @@ impl DispatchCapture {
 pub struct ShardState {
     pub readiness: Arc<RwLock<GatewayState>>,
     pub snapshot_owner: Option<Arc<RwLock<LiveGateway>>>,
+    /// The website feed is on: list every member and follow scheduled events.
+    pub feeds_site: bool,
     pub capture: Option<two_bot::event_capture::Capture>,
     pub(crate) capture_guild:
         Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
@@ -1946,7 +1951,7 @@ pub struct ShardState {
 
 impl ShardState {
     pub fn intents(&self, mut base: Intents) -> Intents {
-        if self.snapshot_owner.is_some() || self.capture_guild.is_some() {
+        if self.snapshot_owner.is_some() || self.feeds_site || self.capture_guild.is_some() {
             base.insert(Intents::GUILD_SCHEDULED_EVENTS);
         }
         if self.guild_dispatch_capture.metadata {
@@ -1970,6 +1975,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
         Self {
             readiness,
             snapshot_owner: None,
+            feeds_site: false,
             capture: None,
             capture_guild: None,
             lifecycle_guild: None,
@@ -2015,6 +2021,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let ShardState {
         readiness: state,
         snapshot_owner: live,
+        feeds_site,
         capture,
         capture_guild,
         lifecycle_guild,
@@ -2514,6 +2521,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             false
                         });
+                        if let (true, Some(Event::GuildCreate(created))) = (feeds_site, &event) {
+                            // This frame lists only the bot and the members in voice.
+                            let everyone = RequestGuildMembers::builder(created.id()).query("", None);
+                            if shard.sender().command(&everyone).is_err() {
+                                warn!(msg = "member_list_request_failed", "member list request failed");
+                            }
+                        }
                         let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());

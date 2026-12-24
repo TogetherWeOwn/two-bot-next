@@ -92,6 +92,7 @@ export const FORWARDED_FLAGS = [
   "TWO_MEMBER_COUNT",
   "TWO_GAME_ACTIVITY_AGGREGATE_RETENTION_DAYS",
   "TWO_DEPLOY_ENV",
+  "TWO_LIVE_SITE_ORIGIN",
 ] as const;
 
 export type ForwardedFlag = (typeof FORWARDED_FLAGS)[number];
