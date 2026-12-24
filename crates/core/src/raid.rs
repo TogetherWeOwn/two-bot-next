@@ -120,7 +120,8 @@ impl RaidAlert {
                     String::new(),
                     "Some accounts were not recorded, so this alert names nobody.".into(),
                     String::new(),
-                    "This is an alert only - the bot has kicked, banned and messaged nobody.".into(),
+                    "This is an alert only - the bot has kicked, banned and messaged nobody."
+                        .into(),
                     "Next: 1. Sort the member list by join date to see who joined.".into(),
                     "2. If it is a raid, Server Settings -> Safety Setup -> pause invites.".into(),
                 ]
