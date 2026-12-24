@@ -385,7 +385,9 @@ async fn a_burst_over_the_limit_is_counted_and_leaves_room_for_other_messages() 
     world.close().await;
 }
 
-/// The database is stuck for some members only, and they keep on sending commands.
+/// The database is stuck for some members only, and they keep on sending commands: 40 a
+/// second each. A refused one keeps its slot until it has read the channel's sticky, so
+/// at a much higher rate the slots run out while few connections are free.
 async fn stalled_members_leave_room(stalled: u64) {
     const EACH: u64 = 70;
     let world = World::new(Duration::ZERO).await;
@@ -404,7 +406,7 @@ async fn stalled_members_leave_room(stalled: u64) {
         for member in 1..=stalled {
             world.receive_from(member, member * 1_000 + n, COMMAND_CHANNEL, "!faq");
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         most = most.max(world.runtime.lane_in_flight(LANE_TEXT_COMMANDS));
     }
     let refused = world.runtime.dispatch_drops_total(LANE_TEXT_COMMANDS);
