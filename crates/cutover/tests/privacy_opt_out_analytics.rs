@@ -18,6 +18,7 @@ use two_bot_cutover::db::CutoverDb;
 use two_bot_cutover::event_voice::{flush_event_voice_presence, record_event_voice_join};
 use two_bot_cutover::mee6_xp::{apply_mee6_import, plan_mee6_import, Mee6ImportRow};
 use two_bot_cutover::privacy::{opt_back_in, opt_out_member};
+use two_bot_cutover::rollback_import::{apply_import, ImportRow};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
@@ -196,6 +197,48 @@ async fn opt_out_deletes_all_member_analytics_and_no_other_row() {
         "opt-out kept the member's rows in {kept:?}"
     );
     fixture.close().await.expect("drop database");
+}
+
+async fn snapshot(pool: &PgPool, tables: &[&str]) -> Vec<ImportRow> {
+    let mut rows = Vec::new();
+    for table in tables {
+        for row in table_rows(pool, table).await {
+            rows.push(ImportRow {
+                table: (*table).to_owned(),
+                row: serde_json::from_str(&row).unwrap(),
+            });
+        }
+    }
+    rows
+}
+
+#[tokio::test]
+async fn rollback_import_keeps_deleted_xp_deleted() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    seed(pool).await;
+    let tables = ["member_levels", "xp_awards"];
+    let rows = snapshot(pool, &tables).await;
+    let counts = opt_out_member(&db, GUILD, MEMBER, ACTOR).await.unwrap();
+    for table in tables {
+        assert!(counts.iter().any(|c| c.table == table && c.rows > 0));
+    }
+
+    apply_import(pool, &rows).await.unwrap();
+    let mut restored = Vec::new();
+    for table in tables {
+        if table_rows(pool, table)
+            .await
+            .iter()
+            .any(|row| names_member(row))
+        {
+            restored.push(table);
+        }
+    }
+    fixture.close().await.unwrap();
+    assert!(restored.is_empty(), "rollback restored {restored:?}");
 }
 
 /// Send one of each analytics write for the pair. Times end at `at_ms`.
