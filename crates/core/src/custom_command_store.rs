@@ -130,7 +130,8 @@ pub async fn start_text_attempt<'c>(
     Ok(result.rows_affected() == 1)
 }
 
-/// The message of this actor's latest other text attempt less than `cooldown` away.
+/// The message of this actor's latest other text attempt less than `cooldown` away, and
+/// how long after `at_iso` its cooldown ends.
 ///
 /// Each process keeps its own cooldown in memory. A restart clears it, and two
 /// connected processes do not share it. The lock makes processes take turns until
@@ -142,13 +143,15 @@ pub async fn text_attempt_holding_cooldown(
     message_id: u64,
     at_iso: &str,
     cooldown: Duration,
-) -> Result<Option<u64>, sqlx::Error> {
+) -> Result<Option<(u64, Duration)>, sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("custom:text:attempt:{guild_id}:{actor_id}"))
         .execute(&mut *tx)
         .await?;
-    let message: Option<i64> = sqlx::query_scalar(
-        "SELECT split_part(id, ':', 4)::bigint FROM automation_audit_log
+    let holder: Option<(i64, f64)> = sqlx::query_as(
+        "SELECT split_part(id, ':', 4)::bigint,
+                extract(epoch FROM created_at - $4::text::timestamptz)::float8 + $5
+         FROM automation_audit_log
          WHERE guild_id = $1 AND actor_id = $2 AND action = 'command.text_attempt' AND id <> $3
            AND created_at > $4::text::timestamptz - make_interval(secs => $5)
            AND created_at < $4::text::timestamptz + make_interval(secs => $5)
@@ -161,7 +164,10 @@ pub async fn text_attempt_holding_cooldown(
     .bind(cooldown.as_secs_f64())
     .fetch_optional(tx)
     .await?;
-    Ok(message.map(i64::cast_unsigned))
+    Ok(holder.map(|(message, left)| {
+        let left = Duration::try_from_secs_f64(left).unwrap_or_default();
+        (message.cast_unsigned(), left)
+    }))
 }
 
 fn map_command(row: &sqlx::postgres::PgRow) -> StoredCommand {

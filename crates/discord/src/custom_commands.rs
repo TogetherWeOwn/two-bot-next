@@ -92,8 +92,17 @@ impl InteractionHandler for Registration {
     }
 }
 
-/// The message whose stored attempt refused the last lookup of a member, and when.
-type LastRefusal = Option<(u64, tokio::time::Instant)>;
+/// The last lookup of a member that a stored attempt refused. The refusal also counts
+/// for messages that arrived before it was decided and before the cooldown ended.
+#[derive(Clone, Copy)]
+struct Refusal {
+    /// The message of the stored attempt.
+    holder: u64,
+    decided: tokio::time::Instant,
+    cooldown_ends: tokio::time::Instant,
+}
+
+type LastRefusal = Option<Refusal>;
 
 /// How many text commands may wait for an earlier lookup of their member, in total and
 /// for one member. Each keeps one of the 64 slots for text commands, so half of the
@@ -557,26 +566,30 @@ impl CustomCommandRuntime {
             return Ok(TextCommandOutcome::Ignored);
         };
         let guild_id = message.guild_id.expect("fenced guild").get();
-        // The lookup of an earlier message may still give the window back, so wait for it.
+        // Both windows start when the message arrives, however long the wait and the
+        // lookup below take.
         let arrived = tokio::time::Instant::now();
+        let arrived_at = two_bot_core::now_iso();
+        // The lookup of an earlier message may still give the window back, so wait for it.
         let Some(mut lookup) = self.text_lookup_turn(message.author.id.get()).await else {
             return Ok(TextCommandOutcome::CoolingDown);
         };
         // If a stored attempt refused it, only the message of that attempt is looked up too.
-        if lookup.is_some_and(|(holder, at)| arrived <= at && holder != message.id.get()) {
+        if lookup.is_some_and(|last| {
+            last.holder != message.id.get()
+                && arrived <= last.decided
+                && arrived < last.cooldown_ends
+        }) {
             return Ok(TextCommandOutcome::CoolingDown);
         }
         if !self.text_cooldowns.lock().await.admit(
             guild_id,
             message.author.id.get(),
             message.id.get(),
-            tokio::time::Instant::now(),
+            arrived,
         ) {
             return Ok(TextCommandOutcome::CoolingDown);
         }
-        // Read the clock here, so the stored window starts with the local one
-        // and a slow lookup below cannot make it end later.
-        let admitted_at = two_bot_core::now_iso();
         let guild = guild_id.to_string();
         let Some(row) = store::find_text_trigger(&self.pool, &guild, &trigger)
             .await
@@ -594,7 +607,7 @@ impl CustomCommandRuntime {
                 &actor,
                 &row.name,
                 message.id.get(),
-                &admitted_at,
+                (arrived, &arrived_at),
                 &mut lookup,
             )
             .await
@@ -718,15 +731,19 @@ impl CustomCommandRuntime {
         actor: &str,
         name: &str,
         message: u64,
-        at: &str,
+        (arrived, at): (tokio::time::Instant, &str),
         last_refusal: &mut LastRefusal,
     ) -> Result<Option<TextCommandOutcome>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        let refusal = if let Some(holder) =
+        let refusal = if let Some((holder, left)) =
             store::text_attempt_holding_cooldown(&mut tx, guild, actor, message, at, COOLDOWN)
                 .await?
         {
-            *last_refusal = Some((holder, tokio::time::Instant::now()));
+            *last_refusal = Some(Refusal {
+                holder,
+                decided: tokio::time::Instant::now(),
+                cooldown_ends: arrived + left,
+            });
             Some(TextCommandOutcome::CoolingDown)
         } else if store::queue_text_attempt(&mut *tx, guild, actor, name, message, at).await? {
             None
