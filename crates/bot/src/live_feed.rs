@@ -6,7 +6,8 @@
 //! the next one and nothing has to be replayed.
 //!
 //! The site hides its live numbers when posts stop, so the feed only posts
-//! while the gateway is connected and the cache holds the whole server.
+//! while the gateway is connected and the cache holds the whole server with no
+//! gateway event missed since Discord sent it.
 
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
@@ -14,12 +15,12 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use tokio::{
     sync::{watch, RwLock},
-    time::{sleep, timeout, Instant},
+    time::{sleep, sleep_until, timeout, Instant},
 };
 use tracing::Instrument as _;
 use twilight_cache_inmemory::DefaultInMemoryCache;
 use twilight_model::{
-    guild::Role,
+    guild::{Permissions, Role},
     id::{marker::GuildMarker, Id},
 };
 use two_bot::{live_delivery::Delivery, live_transport::LiveTransport};
@@ -213,8 +214,9 @@ impl LiveFeed {
         if *self.gateway.try_read().ok()? != GatewayState::Connected {
             return None;
         }
-        let (mut rooms, private, roster, named_roles) =
-            self.cache.with_guild_snapshot(self.guild, |cache| {
+        let (mut rooms, private, roster, named_roles) = self
+            .cache
+            .with_continuous_voice_snapshot(self.guild, |cache| {
                 let rooms = collect_rooms(cache, self.guild)?;
                 let roles = roles(cache, self.guild)?;
                 let private = private_rooms(cache, self.guild, &rooms, &roles)?;
@@ -242,7 +244,7 @@ impl LiveFeed {
         let counts = counts(
             roster.as_deref(),
             current(lookups.online.as_ref()).copied(),
-            current(lookups.raid_windows.as_ref()).map_or(&[], Vec::as_slice),
+            current(lookups.raid_windows.as_ref()).map(Vec::as_slice),
             &rank_ladder(self.guild, &named_roles).unwrap_or_default(),
         );
         let events = current(lookups.scheduled_events.as_ref());
@@ -294,8 +296,9 @@ fn roles(cache: &DefaultInMemoryCache, guild: Snowflake) -> Option<Vec<Role>> {
         .collect()
 }
 
-/// The rooms that @everyone cannot see, each with the members who can. The
-/// site shows these to nobody else, so an unread permission hides the room.
+/// The rooms that are not open to every member, each with the members who can
+/// see them. The site shows these to nobody else, so an unread permission hides
+/// the room.
 fn private_rooms(
     cache: &DefaultInMemoryCache,
     guild: Snowflake,
@@ -311,8 +314,11 @@ fn private_rooms(
         let overwrites = channel.permission_overwrites.as_deref().unwrap_or_default();
         let sees =
             |user, held: &[_]| resolve_channel_access(guild, user, held, roles, overwrites).view;
+        let closed_to_some = overwrites
+            .iter()
+            .any(|overwrite| overwrite.deny.contains(Permissions::VIEW_CHANNEL));
         // No member has the server's own ID, so this asks for @everyone alone.
-        if channel.permission_overwrites.is_some() && sees(guild, &[]) {
+        if channel.permission_overwrites.is_some() && sees(guild, &[]) && !closed_to_some {
             continue;
         }
         let mut viewers: Vec<_> = members
@@ -367,11 +373,12 @@ fn rank_ladder(guild: Snowflake, named_roles: &[(String, String)]) -> Option<Vec
 }
 
 /// Counts with the same rules as the published counters. A number that cannot
-/// be known right now is `null`, never a guess.
+/// be known right now is `null`, never a guess. Without the raid history, nobody
+/// can say which accounts the member and rank counts must leave out.
 fn counts(
     roster: Option<&[RosterMember]>,
     online: Option<i64>,
-    raid_windows: &[RaidWindow],
+    raid_windows: Option<&[RaidWindow]>,
     ladder: &[RankRole],
 ) -> Value {
     let Some(roster) = roster else {
@@ -380,7 +387,8 @@ fn counts(
     // Discord counts online bots too, and offers no count without them.
     let bots = roster.iter().filter(|member| member.is_bot).count();
     let online = online.map(|online| (online - i64::try_from(bots).unwrap_or(i64::MAX)).max(0));
-    let ranks = build_community_snapshot(roster, ladder, raid_windows).map(|snapshot| {
+    let ranks = raid_windows.and_then(|windows| build_community_snapshot(roster, ladder, windows));
+    let ranks = ranks.map(|snapshot| {
         snapshot
             .rank_rows
             .iter()
@@ -388,14 +396,16 @@ fn counts(
             .collect::<serde_json::Map<_, _>>()
     });
     json!({
-        "members": build_counter_reading(roster, raid_windows).map(|reading| reading.human_member_count),
+        "members": raid_windows
+            .and_then(|windows| build_counter_reading(roster, windows))
+            .map(|reading| reading.human_member_count),
         "online": online,
         "ranks": ranks,
     })
 }
 
-/// Post after each change and at least every [`HEARTBEAT`]. Every attempt reads
-/// the state again, so a retry never sends an old picture.
+/// Post after each change, and start a post at least every [`HEARTBEAT`]. Every
+/// attempt reads the state again, so a retry never sends an old picture.
 async fn drive<Post: Future<Output = Delivery>>(
     mut cache: watch::Receiver<u64>,
     mut lookups: watch::Receiver<Lookups>,
@@ -412,6 +422,7 @@ async fn drive<Post: Future<Output = Delivery>>(
             sleep(SETTLE).await;
             continue;
         };
+        let next = Instant::now() + HEARTBEAT;
         match timeout(POST_TIMEOUT, post(body)).await {
             Ok(Delivery::Accepted) => {
                 if failures > 0 {
@@ -421,7 +432,7 @@ async fn drive<Post: Future<Output = Delivery>>(
                 tokio::select! {
                     _ = cache.changed() => sleep(SETTLE).await,
                     _ = lookups.changed() => sleep(SETTLE).await,
-                    () = sleep(HEARTBEAT) => {}
+                    () = sleep_until(next) => {}
                 }
             }
             outcome => {

@@ -15,7 +15,7 @@ const VIEW: &str = "1024";
 
 /// Two rooms. Everyone sees one; role 300 and the owner see the other. Discord
 /// says the server has five members but this first frame lists only two.
-fn guild() -> Event {
+fn guild() -> Value {
     let mut guild: Value =
         serde_json::from_str(include_str!("../../tests/fixtures/voice_guild.json")).unwrap();
     guild["member_count"] = json!(5);
@@ -44,6 +44,10 @@ fn guild() -> Event {
     guild["channels"].as_array_mut().unwrap().push(staff);
     guild["members"] = json!([member(999, true, &[]), member(2, false, &["300", "302"])]);
     guild["voice_states"] = json!([voice(2, STAFF_ROOM), voice(999, OPEN_ROOM)]);
+    guild
+}
+
+fn create(guild: Value) -> Event {
     Event::GuildCreate(Box::new(GuildCreate::Available(
         serde_json::from_value(guild).unwrap(),
     )))
@@ -104,6 +108,12 @@ fn state(feed: &LiveFeed) -> Option<Value> {
     Some(serde_json::from_slice(&feed.observe()?).unwrap())
 }
 
+/// The raid history was read, and it leaves nobody out.
+fn no_raids(feed: &LiveFeed) {
+    feed.lookups
+        .send_modify(|lookups| lookups.raid_windows = Some(Dated(Instant::now(), Vec::new())));
+}
+
 fn room<'a>(state: &'a Value, id: &str) -> &'a Value {
     let rooms = state["voice"]["rooms"].as_array().unwrap();
     rooms.iter().find(|room| room["channel_id"] == id).unwrap()
@@ -115,7 +125,7 @@ async fn posts_rooms_with_their_viewers_and_counts_only_once_every_member_is_lis
     let feed = feed(Arc::clone(&cache), GatewayState::Connected);
     assert!(state(&feed).is_none());
 
-    cache.update(&guild());
+    cache.update(&create(guild()));
     feed.lookups
         .send_modify(|lookups| lookups.online = Some(Dated(Instant::now(), 3)));
     let first = state(&feed).unwrap();
@@ -136,18 +146,64 @@ async fn posts_rooms_with_their_viewers_and_counts_only_once_every_member_is_lis
     let full = state(&feed).unwrap();
     // The owner sees every room.
     assert_eq!(room(&full, STAFF_ROOM)["viewer_ids"], json!(["1", "2"]));
+    // Unread raid history could still leave accounts out of these counts.
     assert_eq!(
         full["counts"],
+        json!({ "members": null, "online": 2, "ranks": null })
+    );
+    no_raids(&feed);
+    assert_eq!(
+        state(&feed).unwrap()["counts"],
         json!({ "members": 4, "online": 2, "ranks": { "prospect": 1, "member": 2 } })
     );
+}
+
+#[tokio::test]
+async fn a_room_that_shuts_out_one_member_or_role_lists_who_can_see_it() {
+    let cache = new_shared_cache();
+    let feed = feed(Arc::clone(&cache), GatewayState::Connected);
+    let mut guild = guild();
+    guild["channels"][0]["permission_overwrites"] = json!([
+        { "id": "3", "type": 1, "allow": "0", "deny": VIEW },
+        { "id": "300", "type": 0, "allow": "0", "deny": VIEW },
+    ]);
+    cache.update(&create(guild));
+    // Members that Discord has not listed yet are not taken for viewers.
+    let first = state(&feed).unwrap();
+    assert_eq!(room(&first, OPEN_ROOM)["viewer_ids"], json!(["999"]));
+
+    cache.update(&everyone());
+    let full = state(&feed).unwrap();
+    assert_eq!(
+        room(&full, OPEN_ROOM)["viewer_ids"],
+        json!(["1", "4", "999"])
+    );
+}
+
+#[tokio::test]
+async fn says_nothing_after_a_missed_event_until_discord_sends_the_server_again() {
+    let cache = new_shared_cache();
+    let feed = feed(Arc::clone(&cache), GatewayState::Connected);
+    cache.update(&create(guild()));
+    assert!(state(&feed).is_some());
+
+    cache.break_voice_continuity();
+    cache.update(&everyone());
+    assert!(state(&feed).is_none());
+
+    let generation = cache.voice_generation();
+    cache.update(&create(guild()));
+    cache.confirm_voice_snapshot(GUILD, generation);
+    assert!(state(&feed).is_some());
 }
 
 #[tokio::test]
 async fn says_nothing_while_disconnected_and_drops_a_lookup_that_is_too_old() {
     let cache = new_shared_cache();
     let feed = feed(Arc::clone(&cache), GatewayState::Armed);
-    cache.update(&guild());
+    cache.update(&create(guild()));
     cache.update(&everyone());
+    no_raids(&feed);
     assert!(state(&feed).is_none());
 
     *feed.gateway.write().await = GatewayState::Connected;
@@ -163,7 +219,7 @@ async fn says_nothing_while_disconnected_and_drops_a_lookup_that_is_too_old() {
 async fn only_shown_changes_wake_the_feed_and_scheduled_events_are_counted_apart() {
     let cache = new_shared_cache();
     let mut changes = cache.site_changes();
-    cache.update(&guild());
+    cache.update(&create(guild()));
     assert!(changes.has_changed().unwrap());
     assert_eq!(*changes.borrow_and_update(), 0);
 
@@ -221,4 +277,26 @@ async fn retries_with_the_newest_state_then_posts_changes_and_heartbeats() {
         sent,
         expected.map(|(at, body)| (at, body.to_owned())).to_vec()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_posts_still_start_every_ten_seconds() {
+    let changes = watch::Sender::new(0);
+    let lookups = watch::Sender::<Lookups>::default();
+    let starts = Mutex::new(Vec::new());
+    let began = Instant::now();
+    let run = drive(
+        changes.subscribe(),
+        lookups.subscribe(),
+        || Some(Vec::new()),
+        |_| {
+            starts.lock().unwrap().push(began.elapsed().as_secs());
+            async {
+                sleep(Duration::from_secs(4)).await;
+                Delivery::Accepted
+            }
+        },
+    );
+    assert!(timeout(Duration::from_secs(25), run).await.is_err());
+    assert_eq!(starts.into_inner().unwrap(), [0, 10, 20]);
 }

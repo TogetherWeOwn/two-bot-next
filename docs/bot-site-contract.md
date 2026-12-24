@@ -15,7 +15,7 @@
 - `internal_action_log` (bot DB) already records every signed action: `audit_id, intent_id, phase, caller_hash, action, guild_id, actor_id, target_id, response_code, http_status, evidence_code, created_at` (+ `resource_id`, `affected`, `outcome`, `stop_reason`). It is never pruned. Two different things are called "log" in §6 and must not be conflated: (a) the **bot-side facts publication log**, a durable outbox the bot derives as a whitelisted projection of this table (bot-wire kinds only, read through `botlog.read`), never the table itself; and (b) the **site feed**, the public bot log the site composes in its own database from those pulled facts plus its own site-origin lines (such as `echo.frozen`). Only (a) is on the wire.
 - Both in-flight bot branches add a migration numbered `0471`. Whichever merges second renumbers (§12).
 
-**Transport rule:** Live who-is-where travels on the live feed (§3), with `voice.snapshot` as the same facts on request. Attendance and the bot log travel on signed actions. `web_v1` carries guild aggregates, directory facts and the Voice Seeding v1.2 projections. The site never queries bot tables outside `web_v1`, and the bot never gets site DB credentials *(v1 §4)*.
+**Transport rule:** Live who-is-where travels on the live feed (§3). `voice.snapshot` answers on request with less: it reads the staging guild and has no `viewer_ids`, so it cannot replace the feed or decide who may see a room. Attendance and the bot log travel on signed actions. `web_v1` carries guild aggregates, directory facts and the Voice Seeding v1.2 projections. The site never queries bot tables outside `web_v1`, and the bot never gets site DB credentials *(v1 §4)*.
 
 Voice Seeding v1.2 adds `member_voice_seeding` for member profiles and
 `voice_seeding_leaderboard` for the members-only board. Both omit bots, excluded
@@ -71,12 +71,12 @@ The bot posts the server's whole live state to `POST {site}/internal/discord-liv
 | `v` | `2` |
 | `guild_id` | The configured server. The site refuses any other |
 | `seq` | Unix milliseconds. The site ignores a post older than the one it holds |
-| `voice` | The `voice.snapshot` result above. A room that @everyone cannot see also has `viewer_ids`, the members who can. The site shows that room to nobody else |
+| `voice` | The `voice.snapshot` result above. A room that is not open to every member also has `viewer_ids`, the members who can see it: @everyone cannot see it, or it is closed to a role or a member. The site shows that room to nobody else |
 | `counts` | `members`, `online` and `ranks`, with the published counter rules. A number the bot cannot know now is `null` |
 | `scheduled_events` | Discord's scheduled events, reduced to the fields the site shows, or `null` when unknown |
 
 - **Signing:** the v1 HMAC scheme with the web-jobs key that signed actions already use (`X-Two-Key-Id`, timestamp, nonce, signature). The signed text names the path, so neither route accepts a signature made for the other.
-- **When the bot stays silent:** it posts only while the gateway is connected and the cache holds the whole server. Silence moves the site through the bands below. A partial state is never sent.
+- **When the bot stays silent:** it posts only while the gateway is connected and the cache holds the whole server. If a gateway event was missed, it stays silent until Discord sends the whole server again, which every new session and bot restart does. Silence moves the site through the bands below. A partial state is never sent.
 - **On the site:** one Durable Object holds the latest post in memory and tells open pages that something they may see has changed. Each page then fetches itself again, so the audience rules in §4 apply on the server every time.
 - **Switches:** `TWO_LIVE_SITE_ORIGIN` on the bot and the `LIVE_HUB` binding on the site. With either one missing, pages show what they showed before the feed.
 
