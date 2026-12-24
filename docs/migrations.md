@@ -64,9 +64,22 @@ rules:
 - **Unapplied SQL file (`unapplied-sql-file`):** editing or deleting DDL or
   `web_contract_meta.contract_version` updates in `sql/web_v1.sql`,
   `crates/store/sql/web_v1.sql`, or any non-exempt file under `sql/` or
-  `crates/*/sql/` without a new or changed migration that actually applies each
-  changed object or contract version fails the check. Unrelated table alters or
-  grants alone do not satisfy a view or index change.
+  `crates/*/sql/` fails unless the change's migrations produce the exact final
+  definition of every changed view (including `0515`-style dynamic `DO` view
+  loops), function body, table column/constraint, index signature, and
+  `contract_version` update, preserving whitespace inside SQL literals and
+  quoted identifiers. Stale view or function bodies, unrelated table alters,
+  grants alone, wrong column types or defaults, unchanged `CHECK` constraints,
+  no-op `IF NOT EXISTS` statements on pre-existing relations, and later edits
+  that make an earlier migration stale all fail.
+- **Supported commit workflows:** stage the watched SQL edit and its applying
+  migration in the same commit (works on every branch, including a standalone
+  local `main`). On a feature branch ahead of `origin/main` or `main`,
+  migration-first split commits (migration in an earlier commit, matching
+  watched SQL in a later commit) and `git commit --amend` also align with CI
+  because the hook folds unmerged branch migrations against the branch base.
+  SQL-first split commits (editing watched SQL without an applying migration)
+  are always refused at commit.
 - **Large-table index (`large-table-index-not-concurrent`):** `CREATE [UNIQUE]
   INDEX` without `CONCURRENTLY` on an existing table listed in `LARGE_TABLES` in
   `scripts/lint_migrations.py` fails. Indexes on brand-new tables created for
@@ -77,10 +90,10 @@ rules:
   refused because `sqlx` sends the file in one PostgreSQL simple-protocol query,
   which executes inside an implicit transaction block.
 - **Large-table volatile default (`large-table-volatile-default`):** adding a
-  column with a volatile `DEFAULT` (such as `gen_random_uuid()`, `random()`, or
-  `nextval(...)`) or `GENERATED ... STORED` to an existing table in
-  `LARGE_TABLES` fails because PostgreSQL rewrites the table under an
-  `ACCESS EXCLUSIVE` lock.
+  column with a volatile `DEFAULT` (including nested calls after commas such as
+  `DEFAULT concat('evt_', gen_random_uuid())`), `SERIAL`/`IDENTITY`, or
+  `GENERATED ... STORED` to an existing table in `LARGE_TABLES` fails because
+  PostgreSQL rewrites the table under an `ACCESS EXCLUSIVE` lock.
 - **Production-read compatibility (`production-read-incompatible`):** runs
   `scripts/check_migration_rollback_safe.py` on new and changed migrations
   against `HEAD` at commit and against the PR base in CI.
