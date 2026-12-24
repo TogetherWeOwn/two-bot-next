@@ -45,7 +45,6 @@ from script_intake import (
     JsonObject,
     JsonValue,
     canonical_json,
-    decode_json,
     expect_list,
     expect_object,
     has_field,
@@ -53,8 +52,9 @@ from script_intake import (
     optional_bool,
     optional_object,
     optional_str,
-    optional_value,
+    parse_json,
     read_with_overflow,
+    require_field,
     require_nullable_int,
     require_str,
 )
@@ -103,13 +103,13 @@ def http(method: str, url: str, token: str, body: object = None, ctype: str = "a
             if len(raw) > MAX_HTTP_BODY:
                 raise RuntimeError(f"{method} {url} exceeded response byte cap")
             try:
-                return r.status, (decode_json(raw) if raw else {})
+                return r.status, (parse_json(raw) if raw else {})
             except (ValueError, RecursionError):
                 return r.status, {"raw": raw[:300].decode(errors="replace")}
     except urllib.error.HTTPError as e:
         raw = read_with_overflow(e, MAX_HTTP_BODY)
         try:
-            return e.code, decode_json(raw)
+            return e.code, parse_json(raw)
         except Exception:
             return e.code, {"raw": raw[:300].decode(errors="replace")}
 
@@ -141,12 +141,13 @@ class Cloudflare:
             body = expect_object(raw_body, label=f"GET {path} response", error=RuntimeError)
             if optional_bool(body, "success", label=f"GET {path} response", error=RuntimeError) is False:
                 raise RuntimeError(f"GET {path}: Cloudflare returned success=false")
-            raw_res = optional_value(body, "result")
+            raw_res = require_field(body, "result", label=f"GET {path} response", error=RuntimeError)
             if raw_res is None:
                 res_list: list[JsonValue] = []
             elif isinstance(raw_res, JsonObject):  # R2 buckets
-                inner = optional_value(raw_res, key or "buckets")
-                res_list = [] if inner is None else expect_list(inner, label=f"GET {path} result.{key or 'buckets'}", error=RuntimeError)
+                nested_key = key or "buckets"
+                inner = require_field(raw_res, nested_key, label=f"GET {path} result", error=RuntimeError)
+                res_list = [] if inner is None else expect_list(inner, label=f"GET {path} result.{nested_key}", error=RuntimeError)
             else:
                 res_list = expect_list(raw_res, label=f"GET {path} result", error=RuntimeError)
             rows = [expect_object(row, label=f"GET {path} item", error=RuntimeError) for row in res_list]

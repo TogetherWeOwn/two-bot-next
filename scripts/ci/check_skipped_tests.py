@@ -21,10 +21,10 @@ from typing import NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from script_intake import (
     JsonValue,
-    decode_json,
     expect_list,
     expect_object,
     optional_str,
+    parse_json,
     require_bool,
     require_int,
     require_list,
@@ -62,7 +62,7 @@ def parse_listed_test(raw: object) -> ListedTest:
 
 def json_lines(path: str | Path) -> list[JsonValue]:
     try:
-        lines = [decode_json(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
+        lines = [parse_json(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
     except (OSError, ValueError, RecursionError) as error:
         sys.exit(f"{path} has unreadable JSON: {error}")
     return lines or sys.exit(f"{path} is empty")
@@ -115,7 +115,7 @@ def listed(program: str, arguments: Sequence[str] = ()) -> list[ListedTest]:
         env=os.environ | {"RUSTC_BOOTSTRAP": "1"},
     )
     try:
-        decoded = [decode_json(line) for line in done.stdout.splitlines()]
+        decoded = [parse_json(line) for line in done.stdout.splitlines()]
         if len(decoded) < 2:
             raise ValueError("expected discovery header and completion footer")
         start = expect_object(decoded[0], label="discovery header")

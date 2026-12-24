@@ -83,9 +83,13 @@ select = [
 ]
 
 [lint.flake8-tidy-imports.banned-api]
-"json.load".msg = "Parse outside JSON through scripts/script_intake.py instead of raw json.load."
-"json.loads".msg = "Parse outside JSON through scripts/script_intake.py instead of raw json.loads."
-"json.JSONDecoder".msg = "Parse outside JSON through scripts/script_intake.py instead of raw json.JSONDecoder."
+"json.load".msg = "Parse outside JSON through scripts/script_intake.py parse_json instead of raw json.load."
+"json.loads".msg = "Parse outside JSON through scripts/script_intake.py parse_json instead of raw json.loads."
+"json.JSONDecoder".msg = "Parse outside JSON through scripts/script_intake.py parse_json instead of raw json.JSONDecoder."
+"script_intake.decode_json".msg = "Use script_intake.parse_json (returns closed JsonValue/JsonObject) instead of legacy dict-returning decode_json."
+"scripts.script_intake.decode_json".msg = "Use script_intake.parse_json (returns closed JsonValue/JsonObject) instead of legacy dict-returning decode_json."
+"script_intake.decode_legacy_json".msg = "Use script_intake.parse_json (returns closed JsonValue/JsonObject) instead of decode_legacy_json."
+"scripts.script_intake.decode_legacy_json".msg = "Use script_intake.parse_json (returns closed JsonValue/JsonObject) instead of decode_legacy_json."
 
 [lint.per-file-ignores]
 "scripts/script_intake.py" = ["TID251"]
@@ -96,21 +100,58 @@ select = [
 "**/*_acceptance.py" = ["S101", "PLW1510", "TID251"]
 "**/*_selftest.py" = ["S101", "PLW1510", "TID251"]
 "**/*_smoke.py" = ["S101", "PLW1510", "TID251"]
-# Untouched legacy scripts that still call json.load/json.loads directly.
+# Untouched legacy scripts that still call raw json or dict-returning decode_json/decode_legacy_json.
 "scripts/cargo_cache.py" = ["TID251"]
 "scripts/check-secret-debug.py" = ["TID251"]
+"scripts/check_run_record.py" = ["TID251"]
 "scripts/ci/check-unwrap-request-paths.py" = ["TID251"]
+"scripts/ci/merge-coverage-shards.py" = ["TID251"]
+"scripts/ci/music_candidate.py" = ["TID251"]
+"scripts/ci/music_gate.py" = ["TID251"]
+"scripts/ci/music_room_audit.py" = ["TID251"]
 "scripts/ci/plan-coverage-shards.py" = ["TID251"]
+"scripts/ci/production_statbot_backfill.py" = ["TID251"]
+"scripts/ci/schema_gate_common.py" = ["TID251"]
+"scripts/ci/staging_absence_check.py" = ["TID251"]
+"scripts/ci/staging_migrate_claim.py" = ["TID251"]
+"scripts/container-smoke.py" = ["TID251"]
+"scripts/container_stdout_read.py" = ["TID251"]
+"scripts/cutover_freeze_drill.py" = ["TID251"]
+"scripts/cutover_watch_checkpoint.py" = ["TID251"]
+"scripts/deletion_status.py" = ["TID251"]
 "scripts/deploy_id.py" = ["TID251"]
 "scripts/digest_resolve.py" = ["TID251"]
 "scripts/generate_command_reference.py" = ["TID251"]
+"scripts/incident_issue.py" = ["TID251"]
+"scripts/music_launch_receipt.py" = ["TID251"]
+"scripts/passive_gateway_evidence.py" = ["TID251"]
+"scripts/prod_passive_probe.py" = ["TID251"]
+"scripts/production_deploy.py" = ["TID251"]
+"scripts/provision_music_emojis.py" = ["TID251"]
+"scripts/qa_cutover_probes.py" = ["TID251"]
+"scripts/release-sbom-target.py" = ["TID251"]
+"scripts/rollback_proof.py" = ["TID251"]
+"scripts/rollback_readiness_probe.py" = ["TID251"]
 "scripts/runtime-image-evidence.py" = ["TID251"]
+"scripts/runtime_database_access.py" = ["TID251"]
+"scripts/slow_burn_tracker.py" = ["TID251"]
 "scripts/staging_edge_cases.py" = ["TID251"]
+"scripts/staging_guild_e2e_prep.py" = ["TID251"]
+"scripts/staging_health_contract_probe.py" = ["TID251"]
+"scripts/staging_migrate_approval.py" = ["TID251"]
+"scripts/staging_probe.py" = ["TID251"]
+"scripts/staging_rollout.py" = ["TID251"]
 "scripts/staging_smoke_run.py" = ["TID251"]
+"scripts/staging_token_boundary.py" = ["TID251"]
+"scripts/staging_voice_synthetic.py" = ["TID251"]
+"scripts/synthetic_alert_history.py" = ["TID251"]
+"scripts/t0_acceptance_report.py" = ["TID251"]
+"scripts/validate-sbom.py" = ["TID251"]
 "scripts/voice_denied_copy.py" = ["TID251"]
+"scripts/vulnerability-preflight.py" = ["TID251"]
 "wrangler/scripts/music-deploy.py" = ["TID251"]
 # Files changed by open pull requests at adoption time.
-"scripts/check-migrations.py" = ["PLW1510"]
+"scripts/check-migrations.py" = ["PLW1510", "TID251"]
 "scripts/check_migration_rollback_safe.py" = ["PLW1510"]
 "scripts/ci/coverage_partition.py" = ["PLW1510"]
 "scripts/ci/test_workflows.py" = ["F402"]

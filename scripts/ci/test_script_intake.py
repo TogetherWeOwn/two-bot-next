@@ -14,13 +14,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import slow_burn_tracker as tracker
 import staging_voice_synthetic as voice
 from script_intake import (
+    JsonObject,
     decode_json,
     decode_legacy_json,
     expect_list,
     expect_object,
     no_redirect_opener,
+    parse_json,
     require_bool,
+    require_field,
     require_int,
+    require_list,
     require_nullable_int,
     require_str,
 )
@@ -105,21 +109,25 @@ class ScriptIntakeTests(unittest.TestCase):
             )
 
         rows = expect_list(
-            decode_json(
+            parse_json(
                 '[{"table":"music_favorites","column":"id","sequence":"s","readable":true,"last_value":null},'
                 '{"table":"music_playlists","column":"id","sequence":"p","readable":true,"last_value":7}]'
             ),
             label="sequences",
         )
+        self.assertIsInstance(rows[0], JsonObject)
+        self.assertNotIsInstance(rows[0], dict)
         parsed = [parse_row(row) for row in rows]
         self.assertEqual(parsed[0].last_value, None)
         self.assertEqual(parsed[1].last_value, 7)
 
-        missing = decode_json('{"table":"music_favorites","column":"id","sequence":"s","readable":true}')
+        missing = parse_json('{"table":"music_favorites","column":"id","sequence":"s","readable":true}')
+        self.assertIsInstance(missing, JsonObject)
+        self.assertNotIsInstance(missing, dict)
         with self.assertRaisesRegex(ValueError, "sequence row missing required field 'last_value'"):
             parse_row(missing)
 
-        bool_val = decode_json(
+        bool_val = parse_json(
             '{"table":"music_favorites","column":"id","sequence":"s","readable":true,"last_value":true}'
         )
         with self.assertRaisesRegex(ValueError, r"sequence row\.last_value must be an integer or null"):
@@ -127,3 +135,57 @@ class ScriptIntakeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, r"item\.count must be an integer"):
             require_int(expect_object({"count": True}), "count", label="item")
+
+    def test_parse_json_is_runtime_honest_for_nested_rows_widened_helpers_and_legacy_callers(self):
+        nested = parse_json('{"outer": {"last_value": null}, "items": [{"id": 1}]}')
+        self.assertIsInstance(nested, JsonObject)
+        self.assertNotIsInstance(nested, dict)
+        outer = require_field(expect_object(nested), "outer")
+        self.assertIsInstance(outer, JsonObject)
+        self.assertNotIsInstance(outer, dict)
+        items = require_list(expect_object(nested), "items")
+        self.assertIsInstance(items[0], JsonObject)
+        self.assertNotIsInstance(items[0], dict)
+
+        for raw in (r'{"d": [{"k": 1, "\u006b": 2}]}', '[NaN]', '[Infinity]', '[-Infinity]', '[1e999]', '{"k":'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                parse_json(raw)
+        with self.assertRaises(RecursionError):
+            parse_json('{"k": [[0]]}'.encode("utf-16-be"), max_depth=2)
+
+        def widened_helper(row: object) -> int:
+            if not isinstance(row, dict) or not isinstance(row["last_value"], int):
+                raise ValueError("bad row")
+            return row["last_value"]
+
+        with self.assertRaisesRegex(ValueError, "bad row"):
+            widened_helper(parse_json("{}"))
+        for row in expect_list(parse_json("[{}]")):
+            with self.assertRaisesRegex(ValueError, "bad row"):
+                widened_helper(row)
+        for row in expect_list(decode_json("[{}]")):
+            self.assertIsInstance(row, JsonObject)
+            with self.assertRaisesRegex(ValueError, "bad row"):
+                widened_helper(row)
+
+        legacy = decode_json('{"k": 1}')
+        self.assertIsInstance(legacy, dict)
+        self.assertEqual(legacy, {"k": 1})
+        import subprocess
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                (
+                    f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); "
+                    "import music_gate; "
+                    'assert music_gate.strict(\'{"receipt": "ok"}\') == {"receipt": "ok"}'
+                ),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)

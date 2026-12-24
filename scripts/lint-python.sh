@@ -237,12 +237,28 @@ run_checks() {
   fi
 
   if [[ "$full_mode" -eq 1 ]]; then
+    local has_any_py=0 has_gh_py=0
+    if find "$workdir" \
+        \( -name .git -o -name .venv -o -name .t3 -o -name .wrangler -o -name .idea \
+           -o -name node_modules -o -name target -o -name __pycache__ \
+           -o -name .pytest_cache -o -name .ruff_cache -o -name build -o -name dist \) -prune \
+        -o -type f -name '*.py' -print -quit | grep -q .; then
+      has_any_py=1
+    fi
+    if [[ -d "$workdir/.github/scripts" ]] && find "$workdir/.github/scripts" -name __pycache__ -prune -o -type f -name '*.py' -print -quit | grep -q .; then
+      has_gh_py=1
+    fi
+    if [[ "$has_any_py" -eq 1 ]]; then
+      [[ -f "$workdir/ruff.toml" ]] || { echo "lint-python: missing ruff.toml" >&2; return 1; }
+      [[ -f "$workdir/pyrightconfig.json" ]] || { echo "lint-python: missing pyrightconfig.json" >&2; return 1; }
+    fi
     (
       cd "$workdir"
       "$ruff_bin" check --no-cache -- .
       env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
     )
-    if [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
+    if [[ "$has_gh_py" -eq 1 ]]; then
+      [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]] || { echo "lint-python: missing .github/scripts/pyrightconfig.json" >&2; return 1; }
       (
         cd "$workdir/.github/scripts"
         env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
@@ -322,28 +338,36 @@ fi
 
 changed_py=()
 config_changed=0
-
-collect_changed() {
-  if GIT_DIR="$git_dir" git rev-parse --verify -q HEAD >/dev/null 2>&1; then
-    GIT_DIR="$git_dir" git diff-tree -r --no-commit-id --name-only --diff-filter=ACMR -z HEAD "$tree"
-  else
-    GIT_DIR="$git_dir" git ls-tree -r --name-only -z "$tree"
-  fi
-}
-
 changed_list="$scratch/changed.nul"
-collect_changed > "$changed_list"
 
-while IFS= read -r -d '' path; do
-  case "$path" in
-    ruff.toml|pyrightconfig.json|.github/scripts/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
-      config_changed=1
-      ;;
-    *.py)
-      changed_py+=("$path")
-      ;;
-  esac
-done < "$changed_list"
+if GIT_DIR="$git_dir" git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  GIT_DIR="$git_dir" git diff-tree -r --no-renames --no-commit-id --name-status -z HEAD "$tree" > "$changed_list"
+  while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+    case "$path" in
+      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
+        config_changed=1
+        ;;
+      *.py)
+        case "$status" in
+          D*) config_changed=1 ;;
+          *) changed_py+=("$path") ;;
+        esac
+        ;;
+    esac
+  done < "$changed_list"
+else
+  GIT_DIR="$git_dir" git ls-tree -r --name-only -z "$tree" > "$changed_list"
+  while IFS= read -r -d '' path; do
+    case "$path" in
+      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
+        config_changed=1
+        ;;
+      *.py)
+        changed_py+=("$path")
+        ;;
+    esac
+  done < "$changed_list"
+fi
 
 if [[ "$config_changed" -eq 0 && "${#changed_py[@]}" -eq 0 ]]; then
   exit 0

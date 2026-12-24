@@ -66,6 +66,21 @@ class T(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "d1 database missing required field 'uuid'"):
             run(cf, "--apply", prs={42: "merged"})
 
+        def make_http(payload: object):
+            def _http(*_args: object, **_kwargs: object) -> tuple[int, object]:
+                return 200, payload
+            return _http
+
+        empty_bodies: tuple[object, ...] = ({"result": []}, {"result": None}, {"result": {"buckets": []}}, {"result": {"buckets": None}})
+        for empty_body in empty_bodies:
+            cf_empty = S.Cloudflare("t", "a", http=make_http(empty_body))
+            self.assertEqual(cf_empty.get_all("r2/buckets"), [])
+        bad_bodies: tuple[object, ...] = ({"raw": "<html>bad"}, {}, {"success": True}, {"result": {"wrong": []}})
+        for bad_body in bad_bodies:
+            cf_bad = S.Cloudflare("t", "a", http=make_http(bad_body))
+            with self.assertRaisesRegex(RuntimeError, "missing required field"):
+                cf_bad.get_all("r2/buckets")
+
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
         cf = FakeCF(kv=[{"title": "ts-two-bot-next-cache-kv", "id": "k1"}])

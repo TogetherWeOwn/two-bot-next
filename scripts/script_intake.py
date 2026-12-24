@@ -73,6 +73,15 @@ def unique_object(
     return result
 
 
+def _unique_json_object(
+    pairs: list[tuple[str, object]],
+    *,
+    error: type[Exception] = ValueError,
+    message: str | Callable[[str], str] = "duplicate JSON object key",
+) -> JsonObject:
+    return JsonObject(unique_object(pairs, error=error, message=message))
+
+
 def _reject_constant(_value: str) -> float:
     raise ValueError("non-finite JSON number")
 
@@ -89,7 +98,7 @@ def decode_legacy_json(
     *,
     max_depth: int | None = None,
     **options: Any,
-) -> JsonValue:
+) -> object:
     if max_depth is not None:
         # Match json.loads' byte encoding detection, including UTF-16/32 BOMs.
         if isinstance(raw, (bytes, bytearray)):
@@ -99,11 +108,27 @@ def decode_legacy_json(
     return json.loads(raw, **options)
 
 
-def decode_json(raw: str | bytes | bytearray, *, max_depth: int | None = 64) -> JsonValue:
+def decode_json(raw: str | bytes | bytearray, *, max_depth: int | None = 64) -> object:
     if max_depth is None:
         raise ValueError("missing JSON nesting limit")
     return decode_legacy_json(raw, max_depth=max_depth, object_pairs_hook=unique_object,
                               parse_constant=_reject_constant, parse_float=_finite_float)
+
+
+def parse_json(raw: str | bytes | bytearray, *, max_depth: int | None = 64) -> JsonValue:
+    if max_depth is None:
+        raise ValueError("missing JSON nesting limit")
+    text: str | bytes | bytearray = raw
+    if isinstance(text, (bytes, bytearray)):
+        text = text.decode(json.detect_encoding(text), "surrogatepass")
+    if isinstance(text, str) and json_depth_exceeds(text, max_depth):
+        raise RecursionError("JSON nesting exceeds the decoder bound")
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_constant,
+        parse_float=_finite_float,
+    )
 
 
 def expect_object(
@@ -127,7 +152,7 @@ def expect_list(
 ) -> list[JsonValue]:
     if not isinstance(value, list):
         raise error(f"{label} must be a JSON array")
-    return list(value)
+    return [_wrap_json_value(item) for item in value]
 
 
 def has_field(obj: JsonObject, key: str) -> bool:
