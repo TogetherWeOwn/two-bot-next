@@ -1823,8 +1823,6 @@ impl ActionExecutor {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// One admitted GET bounded by `timeout` (callers have already passed local
-    /// admission). Used by paced read loops and `self_roles_rest` reads.
     async fn send_admitted_within(
         &self,
         request: &Request,

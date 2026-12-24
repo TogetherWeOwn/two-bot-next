@@ -390,9 +390,6 @@ pub fn inspect_target(url: &str) -> Result<DatabaseTarget, &'static str> {
     })
 }
 
-/// Crate-private SQLx URL parser behind [`crate::database_tls::connect_options`]
-/// and [`inspect_target`]. Drops libpq's `channel_binding`, rewrites `hostaddr`
-/// to `host`, refuses ambient `PGHOSTADDR`, and silences passfile diagnostics.
 #[cfg(feature = "db")]
 pub(crate) fn connect_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     let url = refuse_ambient_address(std::env::var_os("PGHOSTADDR").as_deref())

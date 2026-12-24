@@ -30,7 +30,7 @@ pub const TICKET_OPEN_LANE_WAIT: Duration = Duration::from_secs(6);
 /// How long a ticket open rollback waits for a busy or abandoned lane (lease + 5 s).
 pub const TICKET_UNDO_LANE_WAIT: Duration =
     Duration::from_millis(IN_FLIGHT_LEASE_MS as u64 + 5_000);
-/// Backoff between ticket-policy `Blocked` retries, ms.
+/// Backoff between ticket-policy `Blocked` retries.
 pub const TICKET_LANE_POLL: Duration = Duration::from_millis(100);
 
 /// Caller's classification of a received Discord HTTP response. The transport
@@ -125,17 +125,13 @@ pub(crate) enum CallbackAdmission {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AttemptBudget {
-    /// Attempt keeps the executor's full moderation timeout on the wire; if
-    /// `start_by` is set, acquiring the lane at or after that instant releases
-    /// it unused without sending.
-    FullAttempt { start_by: Option<Instant> },
-    /// Waiting, admission, and wire I/O share one absolute deadline.
+    FullAttempt {
+        start_by: Option<Instant>,
+    },
     SharedDeadline {
         deadline: Instant,
         callback_admission: CallbackAdmission,
     },
-    /// Boot-window attempt carrying both the whole boot budget deadline (for
-    /// lookup turns) and the per-attempt timeout cap.
     Boot {
         budget_deadline: Instant,
         attempt_timeout: Duration,
@@ -143,8 +139,6 @@ pub(crate) enum AttemptBudget {
 }
 
 impl LanePolicy {
-    /// Run `attempt` under this wait policy. Only `DiscordError::is_admission_blocked`
-    /// is ever retried, and no new attempt starts at or after the policy deadline.
     pub(crate) async fn execute<T, F, Fut>(
         self,
         boot_until: Instant,

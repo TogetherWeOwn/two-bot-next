@@ -124,11 +124,12 @@ fn strip_comments_and_strings(source: &str) -> String {
             out.push(' ');
             continue;
         }
-        if (bytes[i] == b'r' || (bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r'))
+        if (bytes[i] == b'r'
+            || (matches!(bytes[i], b'b' | b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r'))
             && i.checked_sub(1)
                 .is_none_or(|prev| !(bytes[prev].is_ascii_alphanumeric() || bytes[prev] == b'_'))
         {
-            let mut j = if bytes[i] == b'b' { i + 2 } else { i + 1 };
+            let mut j = if bytes[i] == b'r' { i + 1 } else { i + 2 };
             let mut hashes = 0usize;
             while j < bytes.len() && bytes[j] == b'#' {
                 hashes += 1;
@@ -155,13 +156,9 @@ fn strip_comments_and_strings(source: &str) -> String {
             }
         }
         if bytes[i] == b'\'' {
-            if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
-                let mut j = i + 2;
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut j = i + 3;
                 while j < bytes.len() && bytes[j] != b'\n' {
-                    if bytes[j] == b'\\' {
-                        j += 2;
-                        continue;
-                    }
                     if bytes[j] == b'\'' {
                         j += 1;
                         break;
@@ -188,6 +185,9 @@ fn strip_comments_and_strings(source: &str) -> String {
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
                     i += 2;
                     continue;
                 }
@@ -230,7 +230,7 @@ fn find_raw_pg_url_parses(source: &str) -> Vec<usize> {
             || ((compact.contains(":PgConnectOptions=")
                 || compact.contains(":sqlx::postgres::PgConnectOptions=")
                 || compact.contains(":sqlx_postgres::PgConnectOptions="))
-                && compact.contains(".parse("));
+                && (compact.contains(".parse(") || compact.contains("from_str(")));
         if has_from_str {
             hits.push(start_line);
         }
@@ -279,7 +279,11 @@ fn raw_pg_url_parse_detector_catches_bypasses_and_ignores_safe_code() {
         "fn f(u: &str) { let _ = u.parse::<sqlx::postgres::PgConnectOptions>(); }",
         "fn f(u: &str) { let opts: PgConnectOptions = u.parse().unwrap(); }",
         "fn f(u: &str) { let opts: sqlx::postgres::PgConnectOptions =\n    u.parse()?; }",
+        "fn f(u: &str) { let opts: PgConnectOptions = FromStr::from_str(u).unwrap(); }",
         "fn f(u: &str) { let _ = '\"'; let _ = PgConnectOptions::from_str(u); }",
+        "fn f(u: &str) { let _ = ('\\\\', '\"'); let _ = PgConnectOptions::from_str(u); }",
+        "fn f(u: &str) { let _ = ('\\'', '\"'); let _ = PgConnectOptions::from_str(u); }",
+        "fn f(u: &str) { let _ = cr#\"\\\"PgConnectOptions\"#; let _ = PgConnectOptions::from_str(u); }",
         "fn f(u: &url::Url) { let _ = PgConnectOptions::from_url(u); }",
     ] {
         assert!(

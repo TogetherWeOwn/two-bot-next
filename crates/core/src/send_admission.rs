@@ -206,9 +206,7 @@ where
     Fut: Future<Output = (T, LaneOutcome)>,
 {
     let permit = match deadline {
-        Some(at) => tokio::time::timeout_at(at, admission.admit())
-            .await
-            .map_err(|_| AdmissionError::Deadline)??,
+        Some(at) => admission.admit_until(at).await?,
         None => admission.admit().await?,
     };
     let (value, outcome) = work().await;
