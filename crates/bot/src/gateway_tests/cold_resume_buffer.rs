@@ -30,6 +30,8 @@ use crate::voice_snapshot::{new_shared_cache, read_voice_total};
 const HOME: &str = "444444444444444444";
 const HOME_ID: u64 = 444_444_444_444_444_444;
 const EVENT: &str = "1546451670500642999";
+const EVENT_ID: u64 = 1_546_451_670_500_642_999;
+const JOINED: &str = "2026-01-01T00:00:00.000000+00:00";
 
 /// Pressed while the bot is down, so RESUME replays them.
 const DOWN: RangeInclusive<u64> = 101..=102;
@@ -87,6 +89,11 @@ struct World {
     /// Offer the buffered presses with the next RESUMED.
     press_with_resumed: bool,
     end: Option<End>,
+    /// Discord got a RESUME, and does not answer it for as long as it hesitates.
+    asked: bool,
+    hesitates: bool,
+    /// People go on while the bot has neither session open.
+    between_sessions: bool,
     /// No session before this one can be resumed.
     oldest: usize,
 }
@@ -116,6 +123,28 @@ impl World {
         }
     }
 
+    /// The first message of a member of their own.
+    fn say(&mut self, session: usize, id: u64) {
+        let message = json!({
+            "id":(EVENT_ID + id).to_string(),"channel_id":"12","guild_id":HOME,"type":0,
+            "author":{"id":member(id),"username":"mock-member","discriminator":"0","bot":false},
+            "member":{"roles":[],"deaf":false,"mute":false,"flags":0,"joined_at":JOINED},
+            "timestamp":wire_now(),"edited_timestamp":null,"content":id.to_string(),
+            "tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],
+            "attachments":[],"embeds":[],"pinned":false,"flags":0
+        });
+        self.push(session, "MESSAGE_CREATE", message);
+    }
+
+    fn join(&mut self, session: usize, id: u64) {
+        let join = json!({
+            "guild_id":HOME,"roles":[],"deaf":false,"mute":false,"flags":0,"pending":false,
+            "user":{"id":member(id),"username":"mock-member","discriminator":"0","bot":false},
+            "joined_at":wire_now()
+        });
+        self.push(session, "GUILD_MEMBER_ADD", join);
+    }
+
     fn choose(&mut self, session: usize, id: u64) {
         let mut choice = rsvp::interaction(id, "going");
         let packet = &mut choice["d"];
@@ -128,6 +157,11 @@ impl World {
         self.offered_at.insert(id, tokio::time::Instant::now());
         self.push(session, "INTERACTION_CREATE", packet.take());
     }
+}
+
+/// Now, as Discord writes it.
+fn wire_now() -> String {
+    two_bot_core::now_iso().replace('Z', "000+00:00")
 }
 
 fn member(id: u64) -> String {
@@ -153,6 +187,8 @@ impl Discord {
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
+                // What is written counts as sent, so the kernel must not hold it back.
+                stream.set_nodelay(true).unwrap();
                 if let Ok((_, ws)) = ServerBuilder::new().accept(stream).await {
                     server.connection(ws).await;
                 }
@@ -207,7 +243,15 @@ impl Discord {
                     if packet["op"] == 1 {
                         let ack = Message::text("{\"op\":11,\"d\":null}".to_owned());
                         let _ = ws.send(ack).await;
-                    } else if let Some(from) = self.open(&packet) {
+                        continue;
+                    }
+                    if packet["op"] == 6 {
+                        self.world.lock().unwrap().asked = true;
+                        while self.see(|world| world.hesitates) {
+                            news.changed().await.unwrap();
+                        }
+                    }
+                    if let Some(from) = self.open(&packet) {
                         stream = Some(from);
                     } else if packet["op"] == 6 {
                         let invalid = Message::text("{\"op\":9,\"d\":false}".to_owned());
@@ -226,6 +270,11 @@ impl Discord {
         match packet["op"].as_u64() {
             Some(2) => {
                 let session = world.sessions.len();
+                if std::mem::take(&mut world.between_sessions) {
+                    world.say(0, 615);
+                    world.press(0, 301..=301);
+                    world.join(0, 625);
+                }
                 world.opened.push((2, session, 0));
                 world.sessions.push(Vec::new());
                 world.written.push(0);
@@ -300,10 +349,13 @@ async fn rest() -> MockRest {
             "GET" if path.ends_with("/roles") => {
                 ScriptedResponse::json(200, json!([{"id":HOME,"permissions":"1024"}]))
             }
-            "GET" if path.ends_with("/channels/10") => ScriptedResponse::json(
-                200,
-                json!({"id":"10","guild_id":HOME,"type":0,"permission_overwrites":[]}),
-            ),
+            "GET" if path.contains("/channels/") => {
+                let channel = path.rsplit('/').next().unwrap();
+                ScriptedResponse::json(
+                    200,
+                    json!({"id":channel,"guild_id":HOME,"type":0,"permission_overwrites":[]}),
+                )
+            }
             "GET" if path.contains("scheduled-events") => ScriptedResponse::json(
                 200,
                 json!({"id":EVENT,"guild_id":HOME,"status":1}),
@@ -697,14 +749,26 @@ impl Down {
         .expect("the choices finish");
     }
 
-    /// Every save waits for as long as this transaction is open.
-    async fn hold_saves(&self) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    /// The start reads its checkpoint, and then every save waits for as long as
+    /// the transaction is open.
+    async fn start_with_saves_held(
+        &self,
+        memory: &Memory,
+    ) -> (Bot, sqlx::Transaction<'static, sqlx::Postgres>) {
+        self.discord.change(|world| world.hesitates = true);
+        let bot = self.start(memory).await;
+        until("RESUME", || self.discord.see(|world| world.asked)).await;
         let mut hold = self.db.pool.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM gateway_sessions FOR UPDATE")
             .execute(&mut *hold)
             .await
             .unwrap();
-        hold
+        self.discord.change(|world| world.hesitates = false);
+        until("RESUMED", || {
+            self.discord.see(|world| world.opened.len() == 2)
+        })
+        .await;
+        (bot, hold)
     }
 
     /// The RSVP from press `id` cannot finish, nor any after it, for as long as
@@ -724,6 +788,77 @@ impl Down {
         hold
     }
 
+    /// Keep every checkpoint that is saved from now on.
+    async fn log_checkpoints(&self) {
+        let log =
+            "CREATE TABLE checkpoint_log (id serial, session_id text, seq bigint, trust text);
+            CREATE FUNCTION log_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                INSERT INTO checkpoint_log (session_id, seq, trust)
+                VALUES (NEW.session_id, NEW.seq, NEW.verified_checkpoint);
+                RETURN NEW; END $$;
+            CREATE TRIGGER log_checkpoint AFTER INSERT OR UPDATE ON gateway_sessions
+                FOR EACH ROW EXECUTE FUNCTION log_checkpoint();";
+        sqlx::raw_sql(log).execute(&self.db.pool).await.unwrap();
+    }
+
+    /// Compare the messages and joins on offer with the database. What is there is
+    /// there once and in order, and no checkpoint from past a lost event claims
+    /// that nothing is missing. Returns the members whose event is lost.
+    async fn lost(&self) -> Vec<String> {
+        let offered: Vec<(String, u64, String)> = self.discord.see(|world| {
+            let sessions = world.sessions.iter().enumerate();
+            sessions
+                .flat_map(|(session, log)| {
+                    log.iter().filter_map(move |packet| {
+                        let user = match packet["t"].as_str().unwrap() {
+                            "MESSAGE_CREATE" => &packet["d"]["author"]["id"],
+                            "GUILD_MEMBER_ADD" => &packet["d"]["user"]["id"],
+                            _ => return None,
+                        };
+                        let sequence = packet["s"].as_u64().unwrap();
+                        let user = user.as_str().unwrap().to_owned();
+                        Some((format!("session-{session}"), sequence, user))
+                    })
+                })
+                .collect()
+        });
+        let recorded: Vec<String> = sqlx::query_scalar(
+            "SELECT member_id FROM events WHERE event_type IN ('first_message', 'member_join')
+             ORDER BY id",
+        )
+        .fetch_all(&self.db.pool)
+        .await
+        .unwrap();
+        let checkpoints: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT session_id, seq, COALESCE(trust, '') FROM checkpoint_log ORDER BY id",
+        )
+        .fetch_all(&self.db.pool)
+        .await
+        .unwrap();
+        let (kept, lost): (Vec<_>, Vec<_>) = offered
+            .into_iter()
+            .partition(|(_, _, user)| recorded.contains(user));
+        let kept: Vec<_> = kept.into_iter().map(|(_, _, user)| user).collect();
+        assert_eq!(recorded, kept, "once each, in the order sent");
+        for (session, sequence, user) in &lost {
+            for (saved, at, trust) in &checkpoints {
+                let passed = saved == session && *at as u64 >= *sequence;
+                assert!(
+                    !passed || trust.ends_with(" gap"),
+                    "{trust:?} hides that {user} at {sequence} is lost"
+                );
+            }
+        }
+        lost.into_iter().map(|(_, _, user)| user).collect()
+    }
+
+    async fn saved_sequence(&self) -> i64 {
+        sqlx::query_scalar("SELECT seq FROM gateway_sessions")
+            .fetch_one(&self.db.pool)
+            .await
+            .unwrap()
+    }
+
     /// The buffered presses are answered although nothing is saved yet, and
     /// the bot keeps the resumed session for as long as that lasts.
     async fn answered_before_the_save(&self) {
@@ -738,8 +873,7 @@ impl Down {
             1,
             "no new session before the save"
         );
-        let saved = self.db.store.load().await.unwrap().unwrap();
-        assert_eq!(saved.sequence, 2, "nothing is saved yet");
+        assert_eq!(self.saved_sequence().await, 2, "nothing is saved yet");
     }
 
     /// The bot recovers and answers fresh presses, and [`CHOICE`] ended as given.
@@ -930,10 +1064,9 @@ async fn a_connection_lost_after_a_warm_resume_cancels_waiting_choices() {
 async fn a_slow_save_delays_neither_the_answers_nor_changes_the_order() {
     let down = Down::alone().await;
     let memory = Memory::cold(&down.db);
-    let hold = down.hold_saves().await;
-    let bot = down.start(&memory).await;
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
     down.answered_before_the_save().await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(down.discord.identifies(), 1, "the save is still pending");
     hold.rollback().await.unwrap();
     until("the new session", || down.discord.identifies() == 2).await;
@@ -958,8 +1091,7 @@ async fn a_failed_save_keeps_the_cursor_and_repeats_no_effect() {
     .execute(&down.db.pool)
     .await
     .unwrap();
-    let hold = down.hold_saves().await;
-    let bot = down.start(&Memory::cold(&down.db)).await;
+    let (bot, hold) = down.start_with_saves_held(&Memory::cold(&down.db)).await;
     down.answered_before_the_save().await;
     hold.rollback().await.unwrap();
     let error = bot.runner.await.unwrap().unwrap_err();
@@ -985,8 +1117,7 @@ async fn a_failed_save_keeps_the_cursor_and_repeats_no_effect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_during_the_save_saves_the_presses_it_answered() {
     let down = Down::alone().await;
-    let hold = down.hold_saves().await;
-    let bot = down.start(&Memory::cold(&down.db)).await;
+    let (bot, hold) = down.start_with_saves_held(&Memory::cold(&down.db)).await;
     down.answered_before_the_save().await;
     bot.stop.send_replace(true);
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1003,8 +1134,7 @@ async fn a_stop_during_the_save_saves_the_presses_it_answered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_during_the_save_repeats_no_effect() {
     let down = Down::alone().await;
-    let mut hold = down.hold_saves().await;
-    let bot = down.start(&Memory::cold(&down.db)).await;
+    let (bot, mut hold) = down.start_with_saves_held(&Memory::cold(&down.db)).await;
     down.answered_before_the_save().await;
     bot.runner.abort();
     let _ = bot.runner.await;
@@ -1058,31 +1188,135 @@ async fn steady_input_does_not_postpone_the_new_session() {
         .await;
 }
 
-/// The dispatch queue has no room for the events in front of the press, and
-/// nothing leaves it while the save waits.
+/// Messages and joins, each of a member of its own, mixed with presses and menu
+/// choices: before RESUMED, while the save waits, and on the new session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_press_behind_more_events_than_the_queue_holds_is_answered() {
+async fn every_event_is_recorded_across_the_switch() {
     let down = Down::alone().await;
+    down.log_checkpoints().await;
+    down.discord.change(|world| {
+        world.say(0, 611);
+        world.join(0, 621);
+    });
     let memory = Memory::cold(&down.db);
-    let hold = down.hold_saves().await;
-    let bot = down.start(&memory).await;
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
     until("the buffered presses are read", || {
         answers(&down.rest).contains_key(&CHOICE)
     })
     .await;
-    let late = *LATE.start();
     down.discord.change(|world| {
-        world.noise(0, 2 * crate::dispatch::DISPATCH_BACKLOG);
-        world.press(0, late..=late);
+        world.say(0, 612);
+        world.press(0, 301..=301);
+        world.join(0, 622);
+        world.choose(0, 303);
+        world.join(0, 623);
+        world.say(0, 613);
+        world.press(0, 302..=302);
     });
-    until("the late press is acknowledged before the save", || {
-        answers(&down.rest).contains_key(&late)
+    until("the late presses are acknowledged", || {
+        let answers = answers(&down.rest);
+        (301..=303).all(|id| answers.contains_key(&id))
     })
     .await;
-    assert_eq!(down.discord.identifies(), 1, "the save is still pending");
     hold.rollback().await.unwrap();
-    until("the new session", || down.discord.identifies() == 2).await;
+    memory.recovered().await;
+    down.discord.change(|world| {
+        world.say(1, 614);
+        world.join(1, 624);
+        world.press(1, 304..=304);
+    });
+    down.answered(LATE.start() + 3..=*LATE.end()).await;
+    assert_eq!(down.lost().await, [""; 0]);
+    let choices = [(CHOICE, Choice::Routed), (303, Choice::Routed)];
+    down.finish_with(bot, &memory, 0..=0, &choices, "mixed")
+        .await;
+}
+
+/// The dispatch queue has no room for the events in front of the press, and
+/// nothing leaves it while the save waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_queue_loses_nothing() {
+    let down = Down::alone().await;
+    down.log_checkpoints().await;
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.discord.change(|world| {
+        for id in 0..2 * crate::dispatch::DISPATCH_BACKLOG as u64 {
+            world.say(0, 700 + id);
+        }
+        world.press(0, 301..=301);
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(down.saved_sequence().await, 2, "nothing is saved yet");
+    hold.rollback().await.unwrap();
+    down.answered(301..=301).await;
+    memory.recovered().await;
+    assert_eq!(down.lost().await, [""; 0]);
     down.finish(bot, &memory, 0..=0, Choice::Routed, "full queue")
+        .await;
+}
+
+/// The bot saves far too slowly for what arrives. The new session opens anyway,
+/// and what it costs is counted. Presses are still answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_that_do_not_fit_before_the_switch_are_counted() {
+    let down = Down::alone().await;
+    let logs = crate::tracing_capture::global();
+    down.log_checkpoints().await;
+    let slow = "CREATE FUNCTION slow_save() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            IF NEW.session_id = 'session-0' THEN PERFORM pg_sleep(0.02); END IF;
+            RETURN NEW; END $$;
+        CREATE TRIGGER slow_save BEFORE UPDATE ON gateway_sessions
+            FOR EACH ROW EXECUTE FUNCTION slow_save();";
+    sqlx::raw_sql(slow).execute(&down.db.pool).await.unwrap();
+    let memory = Memory::cold(&down.db);
+    let bot = down.start(&memory).await;
+    until("RESUME", || {
+        down.discord.see(|world| world.opened.len() == 2)
+    })
+    .await;
+    down.discord.change(|world| {
+        for id in 0..600 {
+            world.say(0, 1_000 + id);
+            if id % 200 == 199 {
+                world.press(0, 301 + id / 200..=301 + id / 200);
+            }
+        }
+    });
+    down.answered(301..=303).await;
+    memory.recovered().await;
+    let lost = down.lost().await;
+    let counted = format!("skipped={} unread=false", lost.len());
+    assert!(!lost.is_empty() && lost.len() < 600, "{}", lost.len());
+    assert!(logs.text().contains(&counted), "{counted}");
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "slow saves")
+        .await;
+}
+
+/// Discord drops what it has for the old session once that is closed, so nothing
+/// sent between the two sessions ever arrives. The bot says how long that was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_between_the_two_sessions_never_arrive() {
+    let down = Down::new().await;
+    let logs = crate::tracing_capture::global();
+    down.log_checkpoints().await;
+    down.discord.change(|world| world.between_sessions = true);
+    let memory = Memory::cold(&down.db);
+    let bot = down.start(&memory).await;
+    memory.recovered().await;
+    down.discord.see(|world| {
+        let late = &world.sessions[0][world.written[0]..];
+        let late: Vec<_> = late.iter().map(|packet| packet["t"].as_str()).collect();
+        let kinds = ["MESSAGE_CREATE", "INTERACTION_CREATE", "GUILD_MEMBER_ADD"];
+        assert_eq!(late, kinds.map(Some), "offered, and never sent to the bot");
+    });
+    assert_eq!(down.lost().await, [member(615), member(625)]);
+    assert!(!answers(&down.rest).contains_key(&301));
+    assert!(logs.text().contains("gateway_refresh_finished"));
+    down.discord.change(|world| {
+        world.offered_at.remove(&301);
+    });
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "between sessions")
         .await;
 }
 
@@ -1090,9 +1324,17 @@ async fn a_press_behind_more_events_than_the_queue_holds_is_answered() {
 /// a press on the new session waits for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_new_session_does_not_wait_for_the_buffered_presses() {
+    the_new_session_does_not_wait_for(*BUFFERED.start()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_new_session_does_not_wait_for_the_replayed_presses() {
+    the_new_session_does_not_wait_for(*DOWN.start()).await;
+}
+
+async fn the_new_session_does_not_wait_for(first: u64) {
     let down = Down::new().await;
     let memory = Memory::cold(&down.db);
-    let first = *BUFFERED.start();
     let hold = down.hold_rsvp(first).await;
     let bot = down.start(&memory).await;
     until("the new session", || down.discord.identifies() == 2).await;
@@ -1154,8 +1396,7 @@ async fn presses_among_ordinary_traffic_are_answered_across_the_switch() {
 async fn connection_ends_during_the_save(end: End, choice: Choice, name: &str) {
     let down = Down::alone().await;
     let memory = Memory::cold(&down.db);
-    let hold = down.hold_saves().await;
-    let bot = down.start(&memory).await;
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
     down.answered_before_the_save().await;
     down.discord.change(|world| {
         world.end = Some(end);
