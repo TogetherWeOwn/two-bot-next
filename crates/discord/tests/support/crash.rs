@@ -8,7 +8,17 @@
 //! outside state as one right before the second, so cutting on both sides of
 //! every change covers every instruction of a serial job.
 //!
+//! That holds for the job, the recovery and the restarts that a lane has, and
+//! for nothing else. Another order of the recovery jobs, or a giveaway that ends
+//! before its message is found, needs a lane of its own. Each restart runs the
+//! recovery once in a new process. Jobs that run at the same time, a busy channel
+//! and what a running bot keeps in memory between two rounds are not covered.
+//!
 //! Restarts do not wait. The parent moves saved times into the past instead.
+//! Message ids keep the time at which the message was really sent.
+
+#[path = "wire.rs"]
+mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -30,6 +40,7 @@ use tokio::task::JoinHandle;
 
 use two_bot_core::send_admission::{PgSendAdmission, SendAdmission};
 use two_bot_testsupport::TestDatabase;
+use wire::{read_frame, read_until_ready};
 
 /// The bot identity the fake Discord reports and signs messages with.
 pub const BOT: &str = "1550102030405060899";
@@ -275,43 +286,6 @@ fn sql_change(sql: &str) -> Option<String> {
     None
 }
 
-struct Frame {
-    tag: u8,
-    raw: Vec<u8>,
-}
-
-impl Frame {
-    fn text(&self, skip: usize) -> String {
-        self.raw[5..]
-            .split(|byte| *byte == 0)
-            .nth(skip)
-            .map(|text| String::from_utf8_lossy(text).into_owned())
-            .unwrap_or_default()
-    }
-}
-
-async fn read_frame(stream: &mut (impl AsyncReadExt + Unpin)) -> std::io::Result<Frame> {
-    let mut head = [0; 5];
-    stream.read_exact(&mut head).await?;
-    let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-    let mut raw = head.to_vec();
-    raw.resize(length + 1, 0);
-    stream.read_exact(&mut raw[5..]).await?;
-    Ok(Frame { tag: head[0], raw })
-}
-
-/// Everything the server says up to its next `ReadyForQuery`.
-async fn read_until_ready(stream: &mut (impl AsyncReadExt + Unpin)) -> std::io::Result<Vec<u8>> {
-    let mut reply = Vec::new();
-    loop {
-        let frame = read_frame(stream).await?;
-        reply.extend_from_slice(&frame.raw);
-        if frame.tag == b'Z' {
-            return Ok(reply);
-        }
-    }
-}
-
 /// Relay one PostgreSQL connection, one round trip at a time.
 async fn relay_sql(client: TcpStream, server: TcpStream, gate: Arc<Gate>) -> std::io::Result<()> {
     client.set_nodelay(true)?;
@@ -447,8 +421,11 @@ impl Discord {
 
     /// Put a message in a channel as if it had been there before the job.
     pub fn post(&self, channel: &str, content: &str) -> u64 {
-        let mut state = self.state.lock().unwrap();
-        state.add(channel, &json!({ "content": content }))
+        self.post_body(channel, &json!({ "content": content }))
+    }
+
+    pub fn post_body(&self, channel: &str, body: &Value) -> u64 {
+        self.state.lock().unwrap().add(channel, body)
     }
 
     fn age(&self, by: Duration) {
@@ -851,8 +828,8 @@ impl World {
     }
 }
 
-/// How long after the kill each restart looks at the job again: while the
-/// send lane is still blocked, after it frees, and after every lease here.
+/// How long each restart comes after the one before it: while the send lane is
+/// still blocked, after it frees, and after every lease here.
 const RESTARTS: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(60),

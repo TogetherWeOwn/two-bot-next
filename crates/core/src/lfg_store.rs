@@ -20,6 +20,7 @@ use crate::automation_quota::{lock_quota, AutomationQuota, QuotaWriteError};
 use super::lfg::{
     adjudicate_signup, iso_millis_utc, LfgPost, LfgRole, LfgSignup, LfgStatus, SignupOutcome,
 };
+pub use crate::giveaway_store::claim_history;
 
 /// Map an integer column the DDL CHECK-constrains (slots 1–99, position ≥ 0).
 fn decode_range(column: &'static str, value: i32) -> Result<u8, sqlx::Error> {
@@ -695,6 +696,27 @@ pub async fn defer_lfg_close_refresh(
     .bind(id)
     .bind(attempts)
     .bind(next_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Put a post whose message was not found yet behind the others that the sweep
+/// has work for. Without effect once somebody has saved the message.
+pub async fn defer_lfg_search(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    id: &str,
+    now: time::OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE lfg_posts SET close_refresh_next_at = $3
+         WHERE guild_id = $1 AND id = $2 AND message_id IS NULL
+           AND (status = 'open' OR close_refresh_pending)",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .bind(now)
     .execute(pool)
     .await?;
     Ok(())

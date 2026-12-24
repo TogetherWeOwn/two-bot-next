@@ -173,3 +173,137 @@ async fn lease_backfill_fences_legacy_held_lane() {
     drop(hazard_permit);
     db.close().await.unwrap();
 }
+
+/// A call that only checks the lane goes out in the same states of the lane in which a
+/// claim gets it, and it changes none of them.
+#[tokio::test]
+async fn a_check_admits_what_a_claim_would_and_writes_nothing() {
+    const NOW: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+    let db = database().await;
+    let gate = PgSendAdmission::new(db.pool().clone(), "fixture-token").unwrap();
+    let at = || tokio::time::Instant::now() + Duration::from_secs(5);
+    assert!(gate.check_until(at()).await.is_ok(), "never used");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM discord_send_admission")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    gate.admit().await.unwrap().complete(None).await.unwrap();
+
+    let taken = |ms: i64| format!("in_flight = TRUE, in_flight_since_ms = {NOW} - {ms}");
+    let (fresh, dead) = (taken(IN_FLIGHT_LEASE_MS - 5_000), taken(IN_FLIGHT_LEASE_MS));
+    let states = [
+        ("free", String::new(), true),
+        ("taken", fresh, false),
+        ("its holder is dead", dead.clone(), true),
+        (
+            "strict, not settled",
+            format!("{dead}, pending_settlement_generation = generation"),
+            false,
+        ),
+        ("a limit", format!("hold_until_ms = {NOW} + 5000"), false),
+        (
+            "the limit is over",
+            format!("hold_until_ms = {NOW} - 1"),
+            true,
+        ),
+        ("no end known", "indefinite = TRUE".into(), false),
+        (
+            "dead and a limit",
+            format!("{dead}, hold_until_ms = {NOW} + 5000"),
+            false,
+        ),
+    ];
+    let state = "SELECT to_jsonb(lane)::text || xmin FROM discord_send_admission lane";
+    let compare = async |what: &str, change: &str, free: bool| {
+        if !change.is_empty() {
+            let change = format!("UPDATE discord_send_admission SET {change}");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(change))
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+        let read = async || -> String {
+            sqlx::query_scalar(state)
+                .fetch_one(db.pool())
+                .await
+                .unwrap()
+        };
+        let before = read().await;
+        let checked = gate.check_until(at()).await;
+        match checked {
+            Ok(permit) => {
+                assert!(free, "{what}");
+                permit.complete(None).await.unwrap();
+            }
+            Err(error) => assert_eq!((free, error), (false, AdmissionError::Blocked), "{what}"),
+        }
+        assert_eq!(read().await, before, "{what}: nothing written");
+        assert_eq!(gate.admit().await.is_ok(), free, "{what}: a claim");
+    };
+    let reset = "UPDATE discord_send_admission SET in_flight = FALSE, indefinite = FALSE,
+        hold_until_ms = 0, pending_settlement_generation = NULL";
+    for (what, change, free) in states {
+        sqlx::raw_sql(reset).execute(db.pool()).await.unwrap();
+        compare(what, &change, free).await;
+    }
+    // Before migrations 0419 and 0473 a taken lane had no lease.
+    sqlx::raw_sql(
+        "UPDATE discord_send_admission SET in_flight = FALSE, indefinite = FALSE,
+           hold_until_ms = 0, pending_settlement_generation = NULL;
+         ALTER TABLE discord_send_admission DROP COLUMN pending_settlement_generation CASCADE,
+           DROP COLUMN in_flight_since_ms CASCADE",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    compare("old table, free", "", true).await;
+    compare("old table, taken", "in_flight = TRUE", false).await;
+    db.close().await.unwrap();
+}
+
+/// The database cannot save the limit of a call that did not take the lane. No gate of
+/// this process for the lane admits a call until the limit ends. Another lane is free.
+#[tokio::test]
+async fn a_limit_that_is_not_saved_holds_this_process_until_it_ends() {
+    let (db, other_db) = tokio::join!(database(), database());
+    let failing = db.independent_pool().await.unwrap();
+    let gate = PgSendAdmission::new(failing.clone(), "fixture-token").unwrap();
+    let at = || tokio::time::Instant::now() + Duration::from_secs(5);
+    let permit = gate.check_until(at()).await.unwrap();
+    failing.close().await;
+    let limited = tokio::time::Instant::now();
+    let limit = Duration::from_millis(1_500);
+    let cooldown = SendCooldown::FiniteMs(limit.as_millis() as u64);
+    permit.complete(Some(cooldown)).await.unwrap();
+
+    let same = PgSendAdmission::new(db.pool().clone(), "Bot fixture-token").unwrap();
+    assert!(matches!(same.admit().await, Err(AdmissionError::Blocked)));
+    assert!(matches!(
+        same.admit_until(at()).await,
+        Err(AdmissionError::Blocked)
+    ));
+    assert!(matches!(
+        same.admit_strict().await,
+        Err(AdmissionError::Blocked)
+    ));
+    assert!(matches!(
+        same.check_until(at()).await,
+        Err(AdmissionError::Blocked)
+    ));
+    for (pool, token) in [
+        (db.pool(), "another-token"),
+        (other_db.pool(), "fixture-token"),
+    ] {
+        let other = PgSendAdmission::new(pool.clone(), token).unwrap();
+        assert!(other.admit().await.is_ok());
+    }
+    assert!(
+        limited.elapsed() < limit,
+        "all of that was during the limit"
+    );
+    tokio::time::sleep_until(limited + limit).await;
+    assert!(same.admit().await.is_ok(), "the limit is over");
+    db.close().await.unwrap();
+    other_db.close().await.unwrap();
+}

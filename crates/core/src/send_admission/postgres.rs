@@ -1,10 +1,15 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use super::*;
 use crate::metrics;
 use sqlx::{postgres::PgRow, Acquire, Execute, Executor, PgPool, Postgres, Row};
 use tokio::time::Instant;
 
+#[path = "check.rs"]
+mod check;
 #[path = "strict.rs"]
 mod strict;
 
@@ -113,6 +118,10 @@ impl SendAdmission for PgSendAdmission {
     fn admit_until(&self, at: Instant) -> ClaimFuture<'_> {
         self.claim(Some(at))
     }
+
+    fn check_until(&self, at: Instant) -> ClaimFuture<'_> {
+        self.check(at)
+    }
 }
 
 // The transaction future must drop its borrow before we can consume the
@@ -155,6 +164,7 @@ impl PgSendAdmission {
 
     fn claim(&self, at: Option<Instant>) -> ClaimFuture<'_> {
         Box::pin(async move {
+            self.unless_limited()?;
             let query = sqlx::query(
                 "INSERT INTO public.discord_send_admission \
                    (token_key, in_flight, generation, in_flight_since_ms) \

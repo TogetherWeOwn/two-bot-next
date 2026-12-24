@@ -84,29 +84,12 @@ pub const MODERATION_TIMEOUT_MS: u64 = 5_000;
 /// three-second acknowledgement window. Only provably pre-wire admission-Blocked failures
 /// may consume it; every other error returns immediately with no retry.
 pub const RECEIPT_ADMISSION_BUDGET_MS: u64 = 2_500;
+/// Budget for one call of a search for a lost message, ms. A round of the giveaway job
+/// makes up to four of them. Without any answer they still end before the next round,
+/// so they delay no countdown edit.
+const SEARCH_CALL_MS: u64 = 2_000;
 /// Backoff between admission-Blocked retries, ms.
 pub const BLOCKED_RETRY_SLEEP_MS: u64 = 20;
-
-/// Calls of this process that try again while the send lane is taken, such as
-/// the receipt of a click. The lane has no queue, so a job that sends one call
-/// after the other would keep them out until they give up.
-static LANE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-struct LaneWaiter;
-
-impl LaneWaiter {
-    fn new() -> Self {
-        LANE_WAITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self
-    }
-}
-
-impl Drop for LaneWaiter {
-    fn drop(&mut self) {
-        LANE_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// Boot window, ms after the executor is built, in which the registry reads
 /// and publish that gate gateway startup wait out a held send lane instead of
 /// failing the gateway on the first refusal.
@@ -376,6 +359,17 @@ enum CallbackAdmission {
     RecoverReady,
     /// See [`ActionExecutor::starting_by`]. Retried callbacks use it too.
     StartBy(Instant),
+    /// Ask the lane and do not take it. See [`ActionExecutor::send_for_search`].
+    CheckOnly {
+        in_turn: bool,
+    },
+}
+
+/// Whether nothing is lost if the outcome of a call stays unknown, because the same
+/// call can be sent again. Such a call settles its own admission however it ends,
+/// also after its caller is gone.
+fn settles_as_read(request: &Request, admission: CallbackAdmission) -> bool {
+    request.method() == Method::Get || matches!(admission, CallbackAdmission::CheckOnly { .. })
 }
 
 enum SendBudget {
@@ -938,7 +932,15 @@ impl HyperTransport {
             .body(http_body_util::Full::new(body_bytes))
             .map_err(|e| format!("build request: {e}"))?;
         let callback = !strict && is_interaction_callback(request);
-        let read = request.method() == Method::Get;
+        let read = settles_as_read(request, callback_admission);
+        // Kept only until the lane has answered, so no call waits for Discord's answer.
+        let turn = match (callback_admission, deadline) {
+            (CallbackAdmission::CheckOnly { in_turn: true }, Some(at)) => {
+                let wait = at.saturating_duration_since(Instant::now());
+                self.turns.take(wait).await
+            }
+            _ => None,
+        };
         let mut permit = match (&self.admission, deadline) {
             (None, _) if strict => {
                 return Err(two_bot_core::send_admission::AdmissionError::Configuration.into())
@@ -946,14 +948,16 @@ impl HyperTransport {
             (None, _) => None,
             (Some(admission), Some(at)) if read && !strict => {
                 use two_bot_core::send_admission::AdmissionError;
-                Some(
-                    match attribute_blocked(request, admission.admit_until(at).await) {
-                        Err(AdmissionError::Deadline) => {
-                            return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
-                        }
-                        result => result?,
-                    },
-                )
+                let admitted = match callback_admission {
+                    CallbackAdmission::CheckOnly { .. } => admission.check_until(at),
+                    _ => admission.admit_until(at),
+                };
+                Some(match attribute_blocked(request, admitted.await) {
+                    Err(AdmissionError::Deadline) => {
+                        return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
+                    }
+                    result => result?,
+                })
             }
             (Some(admission), _) => {
                 let take = if strict {
@@ -979,6 +983,7 @@ impl HyperTransport {
             }
             return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
         }
+        drop(turn);
         let mut unsent = UnsentStrict(if strict {
             permit
                 .take()
@@ -1093,8 +1098,14 @@ impl HyperTransport {
         } else {
             retry_after_header
         };
-        let complete_on_receipt =
-            request.method() == Method::Get || status == 429 || is_definitive_rejection(status);
+        if let (429, Some(permit)) = (status, &mut permit) {
+            let header = retry_after_header.as_deref();
+            permit.limited(two_bot_core::send_admission::cooldown_from_delays(
+                header.and_then(|seconds| seconds.parse().ok()),
+                None,
+            ));
+        }
+        let complete_on_receipt = read || status == 429 || is_definitive_rejection(status);
         Ok(PendingHeaders {
             response: Some(response),
             accounting: Some(accounting),
@@ -1133,7 +1144,7 @@ impl HyperTransport {
         deadline: Option<Instant>,
         callback_admission: CallbackAdmission,
     ) -> Result<(RawResponse, bool), String> {
-        if self.admission.is_some() && request.method() == Method::Get {
+        if self.admission.is_some() && settles_as_read(request, callback_admission) {
             let transport = self.clone();
             let request = request.clone();
             let deadline = deadline.unwrap_or_else(|| {
@@ -1149,7 +1160,11 @@ impl HyperTransport {
                 {
                     Ok(result) => result,
                     Err(_) => {
-                        tracing::warn!("Discord read settlement timed out; lane held");
+                        if matches!(callback_admission, CallbackAdmission::CheckOnly { .. }) {
+                            tracing::warn!("Discord search settlement timed out; lane not taken");
+                        } else {
+                            tracing::warn!("Discord read settlement timed out; lane held");
+                        }
                         Err("Discord read settlement timed out".to_owned())
                     }
                 }
@@ -2107,6 +2122,38 @@ impl ActionExecutor {
                 self.call_once_raw_lane_for(request, accepted, Some(false), timeout)
             })
             .await
+    }
+
+    /// One call of a search for a lost message. Discord may never answer it, and no
+    /// member waits for it, so it keeps no other call waiting. It goes out only if the
+    /// send lane is free and no limit is in force, but it does not take the lane. So
+    /// nothing is left to clear up wherever the bot stops. From the headers of a 429 on,
+    /// this process sends nothing that is not admitted yet. Other processes still send
+    /// until the database has the limit, and so do all if this one stops before that. Use
+    /// it only for a call that can be sent twice without harm. With `in_turn` it waits for
+    /// a lookup that has the lane, for a caller that gives up after one refusal.
+    async fn send_for_search(
+        &self,
+        request: &Request,
+        in_turn: bool,
+    ) -> Result<RawResponse, DiscordError> {
+        let deadline = Instant::now() + Duration::from_millis(SEARCH_CALL_MS);
+        let admission = CallbackAdmission::CheckOnly { in_turn };
+        let (res, _) = self
+            .send_with_deadline(request, Some(false), deadline, admission)
+            .await?;
+        accept(res, &[200])
+    }
+
+    pub(crate) async fn read_for_search(
+        &self,
+        path: &str,
+        in_turn: bool,
+    ) -> Result<serde_json::Value, DiscordError> {
+        let request = Request::from_route(&raw_get_route(path).map_err(DiscordError::Rejected)?);
+        let res = self.send_for_search(&request, in_turn).await?;
+        serde_json::from_slice(&res.body)
+            .map_err(|_| DiscordError::Unavailable("invalid JSON response".into()))
     }
 
     async fn role_read<T: serde::de::DeserializeOwned>(
@@ -3552,6 +3599,20 @@ impl ActionExecutor {
         Ok(())
     }
 
+    /// Turn off the button of a message whose id was never saved, as a call of the search
+    /// that found it. Nothing else edits this message, and a second edit changes nothing
+    /// more. So an edit without an answer has no effect to protect with the send lane.
+    pub(crate) async fn close_lost_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        content: &str,
+        components: &[serde_json::Value],
+    ) -> Result<(), DiscordError> {
+        let req = Self::update_message_request(channel_id, message_id, content, components)?;
+        mutation_receipt_id(&self.send_for_search(&req, false).await?.body).map(drop)
+    }
+
     /// Shared PATCH builder for message edits: the same ceiling, snowflake,
     /// body and route validation for refreshes and close-repair retries.
     fn update_message_request(
@@ -3612,16 +3673,6 @@ impl ActionExecutor {
             }
             Err(error) => CloseRefreshEdit::Retryable(error),
         }
-    }
-
-    /// Whether a rate limit that this process knows of would delay
-    /// [`Self::edit_message_for_close_refresh`]. Sends nothing.
-    pub(crate) fn edit_would_wait(&self, channel_id: &str, message_id: &str) -> bool {
-        let Ok(edit) = Self::update_message_request(channel_id, message_id, "", &[]) else {
-            return false;
-        };
-        let guard = &self.inner.transport.guard;
-        guard.check_route_now(&bucket_route_key(&edit), false) == Err(GuardError::GlobalPaused)
     }
 
     /// Bounded nonce reconciliation. An unreadable/denied history is NOT an empty history.
@@ -4324,21 +4375,22 @@ impl ActionExecutor {
             interaction_token,
             response,
             Instant::now() + self.inner.moderation_timeout,
-            CallbackAdmission::RecoverReady,
+            None,
             None,
         )
         .await
     }
 
     /// Admission and wire I/O share the deadline; settlement of a definite
-    /// response must not be cancelled when that deadline elapses.
+    /// response must not be cancelled when that deadline elapses. With `start_by`
+    /// the callback does not start after it.
     async fn answer_interaction_before(
         &self,
         interaction_id: u64,
         interaction_token: &str,
         response: &twilight_model::http::interaction::InteractionResponse,
         deadline: Instant,
-        callback_admission: CallbackAdmission,
+        start_by: Option<Instant>,
         discovery: Option<(DiscoveryCallbackKind, Instant)>,
     ) -> Result<(), DiscordError> {
         let interaction_id =
@@ -4355,15 +4407,14 @@ impl ActionExecutor {
         )?;
         InteractionAck::callback_started(interaction_id.get());
         let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
-        let start_by = match callback_admission {
-            CallbackAdmission::StartBy(end) => end.min(deadline),
-            CallbackAdmission::RecoverReady => deadline,
-        };
+        let admission =
+            start_by.map_or(CallbackAdmission::RecoverReady, CallbackAdmission::StartBy);
+        let start_by = start_by.map_or(deadline, |end| end.min(deadline));
         let turns = &self.inner.transport.turns;
         let (mut res, _) = turns
             .call(
                 budget.min(start_by.saturating_duration_since(Instant::now())),
-                || self.send_with_deadline(&req, None, deadline, callback_admission),
+                || self.send_with_deadline(&req, None, deadline, admission),
             )
             .await?;
         match res.status {
@@ -4416,7 +4467,6 @@ impl ActionExecutor {
         F: FnMut(Duration) -> Fut,
         Fut: std::future::Future<Output = Result<T, DiscordError>>,
     {
-        let _waiter = LaneWaiter::new();
         let mut blocked: Option<DiscordError> = None;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -4431,16 +4481,6 @@ impl ActionExecutor {
                 }
                 Err(error) => return Err(error),
             }
-        }
-    }
-
-    /// For a job between two of its calls. Wait until no other call is trying
-    /// for the send lane any more, for at most as long as a receipt waits.
-    pub(crate) async fn let_waiting_calls_go_first(&self) {
-        let until = Instant::now() + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
-        while LANE_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0 && Instant::now() < until
-        {
-            tokio::time::sleep(Duration::from_millis(BLOCKED_RETRY_SLEEP_MS)).await;
         }
     }
 
@@ -4589,7 +4629,7 @@ impl ActionExecutor {
                     interaction_token,
                     response,
                     Instant::now() + self.inner.moderation_timeout,
-                    CallbackAdmission::StartBy(deadline),
+                    Some(deadline),
                     discovery,
                 )
             },

@@ -1013,6 +1013,38 @@ pub async fn list_active(
         .bind(guild_id).bind(MAX_OPEN_GIVEAWAYS).fetch_all(pool).await
 }
 
+/// The next giveaway whose lost message to look for. Its message id was never
+/// saved although the create, which was before `created_before`, is over. An
+/// ended one counts too, because its button can still look open, but only if it
+/// ended after `ended_after`. `searches` has the rounds so far by giveaway id, or
+/// `None` for a search that is over. The one with the fewest rounds comes first,
+/// then an open one, then the newest.
+pub async fn next_lost_message(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    created_before: OffsetDateTime,
+    ended_after: OffsetDateTime,
+    searches: (Vec<String>, Vec<Option<i32>>),
+) -> Result<Option<GiveawayRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.* FROM giveaways g
+           LEFT JOIN unnest($4::text[], $5::int[]) AS search(id, rounds) ON search.id = g.id
+          WHERE g.guild_id = $1 AND g.message_id = 'pending' AND g.created_at < $2
+            AND (g.status IN ('open', 'paused') OR g.updated_at > $3)
+            AND (search.id IS NULL OR search.rounds IS NOT NULL)
+          ORDER BY coalesce(search.rounds, 0), g.status IN ('open', 'paused') DESC,
+                   g.created_at DESC, g.id
+          LIMIT 1",
+    )
+    .bind(guild_id)
+    .bind(created_before)
+    .bind(ended_after)
+    .bind(searches.0)
+    .bind(searches.1)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Admission result; duplicate clicks are not writes and never refresh counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryAdmission {
@@ -1295,36 +1327,44 @@ pub async fn extend_audited(
     Ok(Some(ends_at))
 }
 
-fn refresh_marker(row: &GiveawayRow, threshold: i64) -> String {
-    format!("giveaway.refresh:{}:{}:{threshold}", row.guild_id, row.id)
-}
-
 /// One durable marker per countdown bucket. Claim before REST: a crash or
 /// rejected edit may miss a cosmetic refresh, but never causes an edit storm.
-/// An edit that was never sent gives its marker back ([`release_refresh`]).
 pub async fn claim_refresh(
     pool: &Pool<Postgres>,
     row: &GiveawayRow,
     threshold: i64,
 ) -> Result<bool, sqlx::Error> {
-    let id = refresh_marker(row, threshold);
+    let id = format!("giveaway.refresh:{}:{}:{threshold}", row.guild_id, row.id);
     Ok(sqlx::query("INSERT INTO automation_audit_log (id, guild_id, action, target_key, outcome, created_at) VALUES ($1, $2, 'giveaway.refresh', $3, 'claimed', $4) ON CONFLICT (id) DO NOTHING")
         .bind(id).bind(&row.guild_id).bind(&row.id).bind(OffsetDateTime::now_utc())
         .execute(pool).await?.rows_affected() == 1)
 }
 
-/// Give back the marker of a countdown edit that never reached Discord, so the
-/// next tick tries the bucket again.
-pub async fn release_refresh(
+/// Whether this worker may now read the history of `channel_id` to look for a lost
+/// message. After a yes, nobody gets another one for this channel in the next ten
+/// seconds, also if this worker crashes. Discord counts the reads of all workers
+/// together, and if it refuses one, clicks have to wait.
+///
+/// Ten seconds are less than the 15 between two rounds of the giveaway search, so a
+/// lone worker can read in each round.
+pub async fn claim_history(
     pool: &Pool<Postgres>,
-    row: &GiveawayRow,
-    threshold: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM automation_audit_log WHERE id = $1")
-        .bind(refresh_marker(row, threshold))
-        .execute(pool)
-        .await?;
-    Ok(())
+    guild_id: &str,
+    channel_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let claimed = sqlx::query(
+        "INSERT INTO automation_audit_log AS last
+                (id, guild_id, action, target_key, outcome, created_at)
+         VALUES ($1, $2, 'history.search', $3, 'claimed', clock_timestamp())
+         ON CONFLICT (id) DO UPDATE SET created_at = EXCLUDED.created_at
+          WHERE last.created_at <= EXCLUDED.created_at - interval '10 seconds'",
+    )
+    .bind(format!("history.search:{guild_id}:{channel_id}"))
+    .bind(guild_id)
+    .bind(channel_id)
+    .execute(pool)
+    .await?;
+    Ok(claimed.rows_affected() == 1)
 }
 
 async fn surface_audit(
