@@ -6555,6 +6555,94 @@ async fn voice_ballot_and_beacon_buttons_stay_silent() {
     mock.shutdown().await;
 }
 
+/// The voice sink answers these, so a burst must not take this member's
+/// command slots or draw a second, busy reply.
+#[tokio::test]
+async fn voice_button_bursts_never_enter_the_command_lane() {
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let mut voice_gates = gates(true, true);
+    voice_gates.voice = true;
+    let runtime = runtime_without_db(voice_gates, true, origin);
+    runtime.enable_lobby_beacon();
+    for custom_id in ["votekick:7000000111222333444:yes", "two:beacon:role:4"] {
+        let button = stale_unknown_component(custom_id, ComponentType::Button, Vec::new());
+        let event = Event::InteractionCreate(Box::new(InteractionCreate(button)));
+        for press in 0..=crate::interaction_admission::PER_USER_IN_FLIGHT {
+            assert!(runtime.dispatch(&event), "{custom_id} press {press}");
+        }
+    }
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+}
+
+/// The lobby service runs its own flow for these, so a second flow here would
+/// count one use twice.
+#[tokio::test]
+async fn only_lobby_controls_the_lobby_service_owns_skip_the_command_lane() {
+    let press = || stale_unknown_component("two:beacon:role:4", ComponentType::Button, Vec::new());
+    let lobby = || {
+        [
+            slash("quiet", Some(CHANNEL), Vec::new()),
+            slash("lobby-note", Some(CHANNEL), Vec::new()),
+            press(),
+        ]
+    };
+    let foreign_app = lobby().map(|mut interaction| {
+        interaction.application_id = Id::new(9999);
+        interaction
+    });
+    let foreign_guild = lobby().map(|mut interaction| {
+        interaction.guild_id = Some(Id::new(3333));
+        if let Some(InteractionData::ApplicationCommand(command)) = &mut interaction.data {
+            command.guild_id = Some(Id::new(3333));
+        }
+        interaction
+    });
+    for (case, enabled, interactions, expected) in [
+        ("owned", true, lobby(), 0),
+        ("lobby controls off", false, lobby(), 3),
+        ("another application", true, foreign_app, 3),
+        ("another server", true, foreign_guild, 3),
+    ] {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let mut voice_gates = gates(true, true);
+        voice_gates.voice = true;
+        let pool_wait = Duration::from_millis(50);
+        let runtime = runtime_with_refused_pool(voice_gates, true, origin, pool_wait);
+        runtime.set_identity(1111, 1111);
+        if enabled {
+            runtime.enable_lobby_beacon();
+        }
+        let capture = crate::logging::Capture::default();
+        let _default =
+            tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+        let completed = || {
+            let lines = capture.lines();
+            let done = lines
+                .iter()
+                .filter(|line| line["msg"] == "interaction_completed");
+            done.count()
+        };
+        // Another member's command, admitted last, so its completion ends the wait.
+        let mut last = slash("no-such-command", Some(CHANNEL), Vec::new());
+        last.member.as_mut().expect("guild member").user = Some(user(89, false));
+        for interaction in interactions.into_iter().chain([last]) {
+            let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+            assert!(runtime.dispatch(&event), "{case}");
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while completed() <= expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: {} completions", completed()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(completed(), expected + 1, "{case}");
+        mock.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn bot_only_on_member_user_stays_silent() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
@@ -7069,6 +7157,43 @@ async fn moderation_recent_unavailable_shows_its_reference_and_a_refusal_does_no
     let page = option("page", CommandOptionValue::Integer(0));
     let (reply, completed) = run(slash("moderation-recent", Some(CHANNEL), vec![page])).await;
     assert!(!reply.is_empty() && !reply.contains("Ref:"), "{reply}");
+    assert_eq!(completed["outcome"], "ok");
+}
+
+/// Verified staff whose `/moderation-recent` ledger read fails see the flow's
+/// exact `Ref:` and the flow completes `failed`. A live permission refusal over
+/// the same broken ledger stays plain.
+#[tokio::test]
+async fn moderation_recent_ledger_failure_shows_its_reference_and_a_refusal_does_not() {
+    let run = |actor_roles: serde_json::Value| async move {
+        let mut script = vec![RestResponse::status(200)];
+        script.extend(authority_reads(false));
+        script.pop();
+        script.push(scripted_json(
+            serde_json::json!({"user": {"id": "88", "bot": false}, "roles": actor_roles}),
+        ));
+        let (mock, origin) = MockRest::start_script(script).await;
+        let pool = lazy_pool();
+        pool.close().await;
+        let runtime = runtime_with_member(member_gates(), origin, pool);
+        let mut interaction = slash("moderation-recent", Some(CHANNEL), Vec::new());
+        interaction.member.as_mut().unwrap().permissions = Some(Permissions::MODERATE_MEMBERS);
+        let result = flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+        mock.shutdown().await;
+        (interaction.id.get(), result)
+    };
+
+    let (id, (reply, completed)) = run(serde_json::json!(["101"])).await;
+    let reference = two_bot_core::reference::Reference::from_snowflake(id);
+    assert_eq!(
+        reply,
+        format!("Recent moderation actions are not available right now. Please try again shortly.\n-# Ref: {reference}")
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["ref"], reference.to_string());
+
+    let (_, (reply, completed)) = run(serde_json::json!([])).await;
+    assert_eq!(reply, RouterRefusal::ModerationRecentPermission.message());
     assert_eq!(completed["outcome"], "ok");
 }
 

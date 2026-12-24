@@ -1191,6 +1191,15 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         }
     }
 
+    /// See [`Pipeline::restore_voice_rooms`].
+    pub fn restore_voice_rooms(
+        &self,
+        guild_id: Snowflake,
+        rooms: impl IntoIterator<Item = (Snowflake, Snowflake)>,
+    ) {
+        self.pipeline.restore_voice_rooms(guild_id, rooms);
+    }
+
     /// Declare whether the shard feeding this pipeline subscribed
     /// `MESSAGE_CONTENT`; message lengths are measured only when it did.
     pub fn set_message_content_delivered(&self, delivered: bool) {

@@ -95,6 +95,11 @@ are outside this implementation's scope.
   nullable `message_id` for S1 message-row coexistence, timestamps and enum
   mute/deaf/video/stream flags, no audio, transcripts, tokens or endpoints);
   erasure already removes every row for the member.
+- The Member count ([member-count.md](member-count.md)), off by default, reads saved
+  voice sessions and stores nothing. While it is on, the bot keeps the member ID and time
+  of each voice join and leave in memory for a day. Older ones are removed at the next
+  voice event or count, which runs every 10 minutes. Its result has no IDs and no number
+  about fewer than five people.
 - Thread lifecycle and membership history (`event_store`: one row per
   THREAD_CREATE / UPDATE / DELETE, one row per listed thread per
   THREAD_LIST_SYNC fan-out, one row per THREAD_MEMBER_UPDATE / REMOVE delta).

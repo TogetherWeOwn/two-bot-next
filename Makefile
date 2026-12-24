@@ -4,11 +4,11 @@ TEST_ARGS ?=
 
 export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 
-.PHONY: setup fmt fmt-check lint typecheck test deny build check check-changed staged
+.PHONY: setup fmt fmt-check lint typecheck test deny build check check-changed staged staged-migrations
 
 setup:
 	cargo fetch --locked
-	git config core.hooksPath .githooks
+	git config --get core.hooksPath >/dev/null || git config core.hooksPath .githooks
 
 fmt:
 	cargo fmt --all
@@ -36,4 +36,14 @@ check: fmt-check lint typecheck test deny
 check-changed:
 	bash scripts/check-changed.sh
 
-staged: fmt-check lint
+staged: staged-migrations fmt-check lint
+
+# Checks a copy of the tree Git is about to commit, not the working files. `write-tree`
+# follows `git commit <path>` and leaves out files marked with `git add -N`.
+staged-migrations:
+	@mkdir -p target/staged
+	@tree=$$(git write-tree) && \
+	GIT_DIR="$$(git rev-parse --absolute-git-dir)" GIT_INDEX_FILE="$(CURDIR)/target/staged.index" \
+		GIT_WORK_TREE="$(CURDIR)/target/staged" git read-tree --reset -u "$$tree"
+	@PYTHONDONTWRITEBYTECODE=1 python3 target/staged/scripts/check-migrations.py || \
+		{ echo "Fix the SQL or migrations.lock (see docs/migrations.md), then git add both." >&2; exit 1; }

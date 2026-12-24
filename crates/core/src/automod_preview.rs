@@ -105,7 +105,6 @@ pub fn exemption_knobs(exemption: PreviewExemption) -> &'static [&'static str] {
 pub const AUTOMOD_PREVIEW_TEXT_MAX_UTF16: u32 = 2000;
 pub const AUTOMOD_PREVIEW_MENTIONS_MAX: i64 = 100;
 pub const AUTOMOD_PREVIEW_ATTACHMENTS_MAX_UTF16: u32 = 1000;
-pub const AUTOMOD_PREVIEW_ATTACHMENTS_MAX_FILES: usize = 10;
 
 /// Slash definition for `/automod-preview` (spec slices 2–4).
 ///

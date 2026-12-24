@@ -495,7 +495,7 @@ async fn poll_wire_with_commit<F: Future>(
 impl RawResponse {
     /// Call only for a definite effect/no-effect, after validating any required
     /// mutation receipt. A storage fault must not authorize effect replay.
-    pub(crate) async fn complete(&mut self) {
+    pub async fn complete(&mut self) {
         if let Err(error) = self.complete_confirmed().await {
             tracing::warn!(%error, "Discord send admission completion failed; lane held");
         }

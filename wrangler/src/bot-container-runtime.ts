@@ -198,7 +198,11 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
     }
     const url = new URL(request.url);
     url.protocol = "http:";
-    return this.runtime.getTcpPort(port).fetch(url.href, request);
+    if (url.pathname !== "/metrics") return this.runtime.getTcpPort(port).fetch(url.href, request);
+    // The runtime decodes a compressed reply, but never asks for one by itself.
+    const scrape = new Request(url.href, request);
+    scrape.headers.set("accept-encoding", "gzip");
+    return this.runtime.getTcpPort(port).fetch(url.href, scrape);
   }
 
   async stop(signal: Stop[0] = "SIGTERM"): Promise<void> {

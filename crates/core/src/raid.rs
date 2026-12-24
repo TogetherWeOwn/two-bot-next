@@ -221,11 +221,6 @@ impl RaidWatch {
             repeat: last.is_some(),
         })
     }
-
-    #[must_use]
-    pub fn window_size(&self, guild_id: &str) -> usize {
-        self.recent.get(guild_id).map_or(0, Vec::len)
-    }
 }
 
 /// One recorded join for [`scan_joins_for_bursts`]. `occurred_at` is the
