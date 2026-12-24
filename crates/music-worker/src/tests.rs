@@ -441,6 +441,57 @@ async fn listener_gives_media_read_before_the_players_announcement_no_credit() {
 }
 
 #[tokio::test]
+async fn discovery_and_ingress_count_the_same_datagrams() {
+    use std::time::Duration;
+    use tokio::{net::UdpSocket, time::timeout};
+    use two_bot_voice_probe::discovery::encode_response;
+
+    let shaped = |header: [u8; 4], size: usize| {
+        let mut datagram = vec![0; size];
+        datagram[..4].copy_from_slice(&header);
+        datagram
+    };
+    for (name, datagram, counted) in [
+        ("keepalive echo", 29_u32.to_be_bytes().to_vec(), 0),
+        ("empty receiver report", shaped([0x80, 201, 0, 1], 28), 0),
+        ("one-block report", shaped([0x81, 201, 0, 7], 52), 0),
+        ("two-block report", shaped([0x82, 201, 0, 13], 76), 0),
+        ("largest judged report", shaped([0x81, 201, 0, 7], 255), 0),
+        ("NACK", shaped([0x81, 205, 0, 3], 36), 0),
+        ("report that may be cut", shaped([0x81, 201, 0, 7], 256), 1),
+        ("cut report", shaped([0x81, 201, 0, 7], 51), 1),
+        ("padded report", shaped([0xa1, 201, 0, 7], 52), 1),
+        ("wrong version", shaped([0x41, 201, 0, 7], 52), 1),
+        ("type past RTCP", shaped([0x81, 208, 0, 7], 52), 1),
+        ("Opus RTP", shaped([0x80, 120, 0, 1], 52), 1),
+        ("long RTP", shaped([0x80, 120, 0, 1], 1600), 1),
+    ] {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let server = async {
+            let (_, worker) = peer.recv_from(&mut [0; 128]).await.unwrap();
+            let reply = encode_response(29, worker);
+            for datagram in [&datagram[..], &reply, &datagram] {
+                peer.send_to(datagram, worker).await.unwrap();
+            }
+        };
+        let worker = async {
+            let mut early = 0;
+            let (udp, _) = udp::VoiceUdp::discover(address, 29, &mut early)
+                .await
+                .unwrap();
+            (early, u64::from(udp.ingress().await.unwrap().is_some()))
+        };
+        let ((), counts) = timeout(Duration::from_secs(5), async {
+            tokio::join!(server, worker)
+        })
+        .await
+        .unwrap();
+        assert_eq!(counts, (counted, counted), "{name}: (discovery, ingress)");
+    }
+}
+
+#[tokio::test]
 async fn discovery_datagrams_count_for_the_player_but_not_the_listener() {
     use voice_server::{keyed_after, Step::*};
     let player = |ready| keyed_after(ready, NoisyDiscover, [Frames(6), Until]);
