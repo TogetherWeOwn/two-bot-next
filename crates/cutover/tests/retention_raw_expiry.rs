@@ -432,3 +432,49 @@ async fn a_dry_run_counts_each_capture_once_when_a_return_is_recorded_during_it(
     })
     .await;
 }
+
+/// Regression for #3275: voice audit rows were kept for 45 days, but the privacy policy promised 30.
+#[tokio::test]
+async fn voice_audit_rows_expire_after_30_days_and_other_audit_rows_after_45() {
+    with_database(|pool| async move {
+        sqlx::query(
+            "INSERT INTO operational_audit_log
+             (entry_id, event_kind, guild_id, occurred_at, metadata_json, created_at)
+             SELECT kind || '-' || age, kind, $1, at, '{}', at
+             FROM unnest(ARRAY['voice_join', 'voice_leave', 'voice_move', 'message_edit']) AS kind,
+                  generate_series(0, 59) AS age,
+                  LATERAL (SELECT now() - make_interval(days => age) AS at) AS stored",
+        )
+        .bind(GUILD_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let no_guild_left = |_: &[String]| HashSet::new();
+        run_retention_with_cutover(
+            &pool,
+            RetentionMode::Execute,
+            V12Cutover::default(),
+            no_guild_left,
+        )
+        .await
+        .unwrap();
+        let kept: Vec<(String, i64, i32)> = sqlx::query_as(
+            "SELECT event_kind, count(*), max(split_part(entry_id, '-', 2)::int)
+             FROM operational_audit_log GROUP BY event_kind ORDER BY event_kind",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let expected = [
+            ("message_edit", 45, 44),
+            ("voice_join", 30, 29),
+            ("voice_leave", 30, 29),
+            ("voice_move", 30, 29),
+        ];
+        assert_eq!(
+            kept,
+            expected.map(|(kind, rows, oldest)| (kind.to_owned(), rows, oldest))
+        );
+    })
+    .await;
+}
