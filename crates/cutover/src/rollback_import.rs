@@ -17,7 +17,9 @@
 //!
 //! Rows are written with `jsonb_populate_record`, which maps the exported
 //! `to_jsonb` object back onto the table's columns by name (unknown keys are
-//! ignored, missing keys become NULL). Rows replay in backup
+//! ignored, missing keys become NULL). Privacy controls apply first. Rows
+//! covered by suppression or an opt-out receipt are counted separately
+//! before conflict checks. Remaining rows replay in backup
 //! [`two_bot_core::backup::DUMP_TABLES`] restore order (parents before
 //! children), stably, so a file listing a child before its parent still
 //! applies. Keyed inserts use bare `ON CONFLICT DO NOTHING`, so re-running an
@@ -39,6 +41,8 @@
 //! join: the exporter emits the roles of every exported `lfg_posts` row, so a
 //! post-freeze post imports with its roles and signups instead of aborting on
 //! the missing parent.
+
+mod privacy;
 
 use std::collections::BTreeMap;
 
@@ -96,6 +100,8 @@ pub enum ImportError {
 /// values, so the operator can bisect the NDJSON without a blind retry.
 #[derive(Debug, Error)]
 pub enum ImportApplyError {
+    #[error("conflicting privacy receipt would lose an opt-out cutoff")]
+    ConflictingReceipt,
     #[error("database error (details omitted)")]
     Database(#[from] sqlx::Error),
     #[error("import into '{table}' violates {constraint} (parent row missing or already changed)")]
@@ -224,12 +230,13 @@ pub struct TableOutcome {
     pub table: String,
     pub inserted: u64,
     pub skipped: u64,
+    pub privacy_skipped: u64,
     pub divergent: u64,
 }
 
 /// Outcome of [`apply_import`]: rows actually inserted vs rows skipped as
 /// already present (keyed `ON CONFLICT DO NOTHING`, keyless `WHERE NOT EXISTS`
-/// on the identical row). `inserted + skipped` is always
+/// on the identical row). `inserted + skipped + privacy_skipped` is always
 /// the number of import rows processed. `divergent` is the subset of skipped
 /// rows with no identical match in the target (`target @> incoming` fails,
 /// destination-owned columns excluded):
@@ -240,6 +247,7 @@ pub struct TableOutcome {
 pub struct ApplyOutcome {
     pub inserted: u64,
     pub skipped: u64,
+    pub privacy_skipped: u64,
     pub divergent: u64,
     pub per_table: Vec<TableOutcome>,
     pub divergent_keys: Vec<String>,
@@ -253,7 +261,7 @@ impl ApplyOutcome {
     /// Total rows processed.
     #[must_use]
     pub fn total(&self) -> u64 {
-        self.inserted + self.skipped
+        self.inserted + self.skipped + self.privacy_skipped
     }
 }
 
@@ -308,12 +316,18 @@ pub fn import_table_order(table: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Rows in FK-safe apply order: a stable sort by [`import_table_order`], so
-/// file order is preserved among rows for the same table.
+/// Apply privacy controls first and preserve file order within each table.
+/// Use [`import_table_order`] for FK parents and resolve voice presence last.
 #[must_use]
 pub fn ordered_rows(rows: &[ImportRow]) -> Vec<&ImportRow> {
     let mut ordered: Vec<&ImportRow> = rows.iter().collect();
-    ordered.sort_by_key(|row| import_table_order(&row.table));
+    // Controls precede all analytics. Voice presence needs both kinds of
+    // event parent, including instance windows later in backup order.
+    ordered.sort_by_key(|row| match row.table.as_str() {
+        "privacy_opt_outs" | "privacy_opt_out_audit" => (0, 0),
+        "event_voice_presence" => (2, 0),
+        _ => (1, import_table_order(&row.table)),
+    });
     ordered
 }
 
@@ -517,7 +531,7 @@ async fn advance_owned_sequences(
 /// identical re-run changes nothing either way. Rows apply in [`DUMP_TABLES`]
 /// parent-first order. The transaction pins `TIME ZONE 'UTC'` (like the
 /// exporter) so timestamptz comparison is session-independent.
-/// Returns inserted vs skipped counts plus the divergent subset: skipped rows
+/// Returns privacy skips separately from inserts and conflicts. Conflicting rows
 /// with no identical match (primary-keyed `target @> incoming` fails,
 /// destination-owned columns excluded) keep
 /// the target values and must be reconciled by hand. A failed insert names
@@ -535,26 +549,17 @@ pub async fn apply_import(
     }
     let ordered = ordered_rows(rows);
     let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
     sqlx::query("SET LOCAL DateStyle TO 'ISO, YMD'")
         .execute(&mut *tx)
         .await?;
-    // Serial writers behind this import read `events_id_seq`; hold the table
-    // while its rows land so the post-insert reconciliation sees a stable
-    // maximum. Only when the file carries events rows and the target has the
-    // table (partially migrated targets may not).
-    if rows.iter().any(|row| row.table == "events") {
-        let events_exists: bool = sqlx::query_scalar("SELECT to_regclass('events') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
-        if events_exists {
-            sqlx::query("LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE")
-                .execute(&mut *tx)
-                .await?;
-        }
-    }
+    let privacy = privacy::ImportPrivacy::lock(&mut tx, rows).await?;
+    let mut privacy_skipped = 0;
     let mut inserted: u64 = 0;
     let mut skipped: u64 = 0;
     let mut divergent: u64 = 0;
@@ -563,6 +568,24 @@ pub async fn apply_import(
     let mut divergence_sql_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut insert_sql_cache: BTreeMap<String, String> = BTreeMap::new();
     for row in &ordered {
+        let entry = match per_table.iter_mut().find(|e| e.table == row.table) {
+            Some(entry) => entry,
+            None => {
+                per_table.push(TableOutcome {
+                    table: row.table.clone(),
+                    inserted: 0,
+                    skipped: 0,
+                    privacy_skipped: 0,
+                    divergent: 0,
+                });
+                per_table.last_mut().expect("just pushed")
+            }
+        };
+        if privacy.suppressed(&mut tx, row).await? {
+            privacy_skipped += 1;
+            entry.privacy_skipped += 1;
+            continue;
+        }
         if !divergence_sql_cache.contains_key(row.table.as_str()) {
             let pk_cols = primary_key_columns(&mut *tx, row.table.as_str()).await?;
             let divergence_sql = divergence_check_sql(row.table.as_str(), &pk_cols)?;
@@ -594,18 +617,6 @@ pub async fn apply_import(
             }
             Err(other) => return Err(ImportApplyError::Database(other)),
         };
-        let entry = match per_table.iter_mut().find(|e| e.table == row.table) {
-            Some(entry) => entry,
-            None => {
-                per_table.push(TableOutcome {
-                    table: row.table.clone(),
-                    inserted: 0,
-                    skipped: 0,
-                    divergent: 0,
-                });
-                per_table.last_mut().expect("just pushed")
-            }
-        };
         if affected > 0 {
             inserted += affected;
             entry.inserted += affected;
@@ -620,10 +631,18 @@ pub async fn apply_import(
                 .fetch_one(&mut *tx)
                 .await?;
             if !identical {
+                if row.table == "privacy_opt_out_audit" {
+                    privacy::require_receipt(&mut tx, row).await?;
+                }
                 divergent += 1;
                 entry.divergent += 1;
                 if divergent_keys.len() < MAX_DIVERGENT_KEYS {
-                    divergent_keys.push(format!("{}:{}", row.table, row_key_hint(&row.row)));
+                    let hint = if row.table == "privacy_opt_outs" {
+                        "redacted".to_owned()
+                    } else {
+                        row_key_hint(&row.row)
+                    };
+                    divergent_keys.push(format!("{}:{hint}", row.table));
                 }
             }
         }
@@ -635,10 +654,12 @@ pub async fn apply_import(
         }
     }
     advance_owned_sequences(&mut tx, &seen).await?;
+    privacy.purge(&mut tx).await?;
     tx.commit().await?;
     Ok(ApplyOutcome {
         inserted,
         skipped,
+        privacy_skipped,
         divergent,
         per_table,
         divergent_keys,

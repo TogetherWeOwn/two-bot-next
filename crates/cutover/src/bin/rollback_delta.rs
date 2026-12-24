@@ -22,10 +22,11 @@ re-running an identical import changes nothing. `--apply` requires
 unknown tables and per-table row-cap overruns refuse with exit 2 before
 any write. Rows replay parent-first; `lfg_roles` rows travel as a parent
 join with their exported post, so a post-freeze post imports with its
-roles and signups. The apply reports inserted vs already-present rows per
-table (pre-existing rows keep their values) and advances owned sequences
-past the imported maxima. Skipped rows with no identical match are
-divergent: the first run that drops updates is reported with its table:key
+roles and signups. Imported opt-outs purge matching target analytics.
+Apply counts privacy skips separately from inserts and conflicts per table
+and advances owned sequences past the imported maxima. Conflicts with
+no identical match are divergent. The first run that drops updates is
+reported with its table:key
 entries and exits 3 unless `--acknowledge-divergent` is passed. The check is
 primary-keyed inside a UTC-pinned transaction. A failed insert names its
 table and constraint for integrity violations; other server errors stay
@@ -187,16 +188,17 @@ async fn run_import(args: Args) -> i32 {
     let outcome = match apply_import(db.pool(), &rows).await {
         Ok(outcome) => {
             eprintln!(
-                "rollback-delta import: applied {} of {} rows ({} already present, {} divergent)",
+                "rollback-delta import: applied {} of {} rows ({} already present, {} divergent, {} skipped for privacy)",
                 outcome.inserted,
                 outcome.total(),
                 outcome.skipped,
-                outcome.divergent
+                outcome.divergent,
+                outcome.privacy_skipped
             );
             for table in &outcome.per_table {
                 eprintln!(
-                    "rollback-delta import: table {}: inserted {} already present {} divergent {}",
-                    table.table, table.inserted, table.skipped, table.divergent
+                    "rollback-delta import: table {}: inserted {} already present {} divergent {} skipped for privacy {}",
+                    table.table, table.inserted, table.skipped, table.divergent, table.privacy_skipped
                 );
             }
             if outcome.divergent > 0 {
@@ -218,6 +220,10 @@ async fn run_import(args: Args) -> i32 {
             } else {
                 0
             }
+        }
+        Err(error @ two_bot_cutover::rollback_import::ImportApplyError::ConflictingReceipt) => {
+            eprintln!("rollback-delta import: {error}");
+            1
         }
         Err(two_bot_cutover::rollback_import::ImportApplyError::ConstraintViolation {
             table,

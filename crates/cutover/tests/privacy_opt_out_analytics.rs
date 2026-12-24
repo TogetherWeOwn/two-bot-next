@@ -18,7 +18,9 @@ use two_bot_cutover::db::CutoverDb;
 use two_bot_cutover::event_voice::{flush_event_voice_presence, record_event_voice_join};
 use two_bot_cutover::mee6_xp::{apply_mee6_import, plan_mee6_import, Mee6ImportRow};
 use two_bot_cutover::privacy::{opt_back_in, opt_out_member};
-use two_bot_cutover::rollback_import::{apply_import, ImportRow};
+use two_bot_cutover::rollback_import::{
+    apply_import, is_exportable_table, ImportApplyError, ImportRow,
+};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
@@ -239,6 +241,299 @@ async fn rollback_import_keeps_deleted_xp_deleted() {
     }
     fixture.close().await.unwrap();
     assert!(restored.is_empty(), "rollback restored {restored:?}");
+}
+
+#[tokio::test]
+async fn rollback_replays_only_rows_the_real_purge_would_keep() {
+    let Some((source, db)) = database().await else {
+        return;
+    };
+    let pool = source.pool();
+    seed(pool).await;
+    sqlx::raw_sql(
+        "INSERT INTO guild_analytics_settings (guild_id) VALUES ('1545644954272137297');
+         INSERT INTO event_instance_windows
+           (guild_id, event_id, instance_starts_at, starts_at, status, observed_at)
+           VALUES ('1545644954272137297', 'window-only', now(), now(), 'scheduled', '2026-10-01T00:00:00.000Z');
+         INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at)
+           VALUES ('window-only', now(), '123456789012345678', now());
+         INSERT INTO event_store (guild_id, event_type, actor_id, event_time, dedup_key)
+           VALUES ('1545644954272137297', 'GUILD_AUDIT_LOG_ENTRY_CREATE', '123456789012345678', now(), 'live-audit');
+         INSERT INTO events (guild_id, event_type, occurred_at, source, metadata, idempotency_key)
+           VALUES ('1545644954272137297', 'member_join', now(), 'fixture', 'id=123456789012345678', 'metadata'),
+                  ('1545644954272137297', 'member_join', now(), 'fixture', 'id=1234567890123456780', 'longer');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut tables: Vec<_> = ANALYTICS
+        .into_iter()
+        .filter(|table| is_exportable_table(table))
+        .collect();
+    assert_eq!(tables.len(), 17, "Steam snapshots are not exportable");
+    tables.extend([
+        "scheduled_events",
+        "event_instance_windows",
+        "tickets",
+        "moderation_audit",
+        "automod_violations",
+        "guild_analytics_settings",
+    ]);
+    let rows = snapshot(pool, &tables).await;
+    let counts = opt_out_member(&db, GUILD, MEMBER, ACTOR).await.unwrap();
+    let (target, target_db) = database().await.unwrap();
+    opt_out_member(&target_db, GUILD, MEMBER, ACTOR)
+        .await
+        .unwrap();
+
+    for retry in [false, true] {
+        if retry {
+            assert!(opt_back_in(&target_db, GUILD, MEMBER).await.unwrap());
+        }
+        let outcome = apply_import(target.pool(), &rows).await.unwrap();
+        assert_eq!(outcome.total(), rows.len() as u64);
+        assert_eq!(outcome.divergent, 0);
+        assert!(outcome.divergent_keys.is_empty());
+        assert_eq!(outcome.per_table.len(), tables.len());
+        let mut skipped = 0;
+        for result in outcome.per_table {
+            let table = result.table.as_str();
+            let expected = table_rows(pool, table).await;
+            assert_eq!(table_rows(target.pool(), table).await, expected, "{table}");
+            let purged = counts
+                .iter()
+                .find(|c| c.table == table)
+                .map_or(0, |c| c.rows as u64);
+            assert_eq!(result.privacy_skipped, purged, "{table}");
+            skipped += purged;
+            let kept = expected.len() as u64;
+            assert_eq!(result.inserted, if retry { 0 } else { kept }, "{table}");
+            assert_eq!(result.skipped, if retry { kept } else { 0 }, "{table}");
+        }
+        assert_eq!(outcome.privacy_skipped, skipped);
+    }
+    source.close().await.unwrap();
+    target.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_uses_the_latest_receipt_even_if_it_comes_last_in_the_file() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    opt_out_member(&db, GUILD, MEMBER, ACTOR).await.unwrap();
+    opt_back_in(&db, GUILD, MEMBER).await.unwrap();
+    let mut rows = Vec::new();
+    for (id, at) in [(1, "2099-01-01"), (2, "2099-01-02"), (3, "2099-01-03")] {
+        rows.push(ImportRow {
+            table: "xp_awards".into(),
+            row: serde_json::json!({"guild_id": GUILD, "member_id": MEMBER,
+                "id": id, "source": "message", "xp": 15, "occurred_at": at}),
+        });
+    }
+    rows.push(ImportRow {
+        table: "member_levels".into(),
+        row: serde_json::json!({"guild_id": GUILD, "member_id": MEMBER, "xp": 45,
+            "message_xp": 45, "voice_xp": 0, "imported_xp": 0, "updated_at": "2099-01-03"}),
+    });
+    rows.push(ImportRow {
+        table: "privacy_opt_out_audit".into(),
+        row: serde_json::json!({"guild_id": GUILD, "member_id": MEMBER, "id": 42,
+            "actor": ACTOR, "opted_out_at": "2099-01-02T00:00:00Z"}),
+    });
+    let outcome = apply_import(pool, &rows).await.unwrap();
+    assert_eq!((outcome.inserted, outcome.privacy_skipped), (2, 3));
+    assert_eq!(table_rows(pool, "privacy_opt_out_audit").await.len(), 2);
+    assert!(table_rows(pool, "member_levels").await.is_empty());
+    let awards: Vec<i64> = sqlx::query_scalar("SELECT id FROM xp_awards")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(awards, [3]);
+    fixture.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn imported_opt_out_purges_existing_activity_and_survives_opt_in() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    seed(pool).await;
+    let before = all_rows(pool).await;
+    let mut rows = snapshot(pool, &["events", "member_levels", "xp_awards"]).await;
+    let at: serde_json::Value = sqlx::query_scalar("SELECT to_jsonb(clock_timestamp())")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    rows.push(ImportRow {
+        table: "privacy_opt_outs".into(),
+        row: serde_json::json!({"guild_id": GUILD, "member_id": MEMBER, "opted_out_at": at}),
+    });
+    for retry in [false, true] {
+        let outcome = apply_import(pool, &rows).await.unwrap();
+        assert_eq!(outcome.inserted, u64::from(!retry));
+        assert_eq!(outcome.privacy_skipped, 7);
+        assert_eq!(outcome.divergent, 0);
+        let after = all_rows(pool).await;
+        for table in ANALYTICS {
+            let mut expected = before[table].clone();
+            expected.retain(|row| !names_member(row));
+            assert_eq!(after[table], expected, "{table}");
+        }
+        assert_eq!(after["privacy_opt_out_audit"].len(), 1);
+    }
+    assert!(opt_back_in(&db, GUILD, MEMBER).await.unwrap());
+    rows.pop();
+    let outcome = apply_import(pool, &rows).await.unwrap();
+    assert_eq!(outcome.privacy_skipped, 7);
+    assert_eq!(outcome.inserted, 0);
+    fixture.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_rejects_a_receipt_collision_that_would_drop_the_cutoff() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    opt_out_member(&db, GUILD, OTHER, ACTOR).await.unwrap();
+    let mut rows = snapshot(pool, &["privacy_opt_outs", "privacy_opt_out_audit"]).await;
+    for row in &mut rows {
+        row.row["member_id"] = MEMBER.into();
+    }
+    let before = all_rows(pool).await;
+    assert!(matches!(
+        apply_import(pool, &rows).await,
+        Err(ImportApplyError::ConflictingReceipt)
+    ));
+    assert_eq!(all_rows(pool).await, before);
+    fixture.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_cli_counts_privacy_skips_without_printing_members() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    seed(pool).await;
+    let mut rows = snapshot(pool, &["events", "member_levels", "lobby_beacons"]).await;
+    for row in &mut rows {
+        if row.table == "lobby_beacons"
+            && row.row["starter_id"] == MEMBER
+            && row.row["guild_id"] == GUILD
+        {
+            row.row["status"] = "open".into();
+            row.row["closed_at"] = serde_json::Value::Null;
+        }
+    }
+    opt_out_member(&db, GUILD, MEMBER, ACTOR).await.unwrap();
+    rows.extend(snapshot(pool, &["privacy_opt_outs", "privacy_opt_out_audit"]).await);
+    let path = std::env::temp_dir().join(format!("{}.ndjson", fixture.name()));
+    let file = rows
+        .iter()
+        .map(|r| serde_json::json!({"table":r.table,"row":r.row}).to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, file).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rollback-delta"))
+        .env_clear()
+        .env(
+            "TWO_DATABASE_URL",
+            format!(
+                "postgres://agent_test:@agent-testdb:5432/{}",
+                fixture.name()
+            ),
+        )
+        .env("TWO_DATABASE_TLS", "local-only")
+        .args(["import", "--apply", "--allow-live-target", "--file"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let report = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{report}");
+    assert!(
+        report.contains(
+            "applied 0 of 14 rows (11 already present, 0 divergent, 3 skipped for privacy)"
+        ),
+        "{report}"
+    );
+    assert!(report.contains(
+        "table member_levels: inserted 0 already present 3 divergent 0 skipped for privacy 1"
+    ));
+    assert!(!report.contains(MEMBER));
+    assert!(!String::from_utf8(output.stdout).unwrap().contains(MEMBER));
+    assert_eq!(table_rows(pool, "privacy_opt_out_audit").await.len(), 1);
+    fixture.close().await.unwrap();
+}
+
+async fn wait_for_purge_lock(pool: &PgPool, expected: i64) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted
+                 AND relation = 'privacy_opt_out_audit'::regclass
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting == expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writers queued at purge lock");
+}
+
+#[tokio::test]
+async fn rollback_racing_opt_out_leaves_no_award_in_either_order() {
+    for opt_out_first in [true, false] {
+        let Some((fixture, db)) = database().await else {
+            return;
+        };
+        let pool = fixture.pool();
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE privacy_opt_out_audit IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let opt_out = async move { opt_out_member(&db, GUILD, MEMBER, ACTOR).await.unwrap() };
+        let target = pool.clone();
+        let import = async move {
+            let row = ImportRow {
+                table: "xp_awards".into(),
+                row: serde_json::json!({"guild_id": GUILD, "member_id": MEMBER,
+                    "id": 1, "source": "message", "xp": 15, "occurred_at": "2025-01-01"}),
+            };
+            apply_import(&target, &[row]).await.unwrap()
+        };
+        let (purge, replay);
+        if opt_out_first {
+            purge = tokio::spawn(opt_out);
+            wait_for_purge_lock(pool, 1).await;
+            replay = tokio::spawn(import);
+        } else {
+            replay = tokio::spawn(import);
+            wait_for_purge_lock(pool, 1).await;
+            purge = tokio::spawn(opt_out);
+        }
+        wait_for_purge_lock(pool, 2).await;
+        gate.commit().await.unwrap();
+        let outcome = replay.await.unwrap();
+        let counts = purge.await.unwrap();
+        assert_eq!(outcome.privacy_skipped, u64::from(opt_out_first));
+        assert_eq!(outcome.inserted, u64::from(!opt_out_first));
+        let awards = counts.iter().find(|c| c.table == "xp_awards").unwrap();
+        assert_eq!(awards.rows, i64::from(!opt_out_first));
+        assert!(table_rows(pool, "xp_awards").await.is_empty());
+        fixture.close().await.unwrap();
+    }
 }
 
 /// Send one of each analytics write for the pair. Times end at `at_ms`.

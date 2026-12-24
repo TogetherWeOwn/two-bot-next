@@ -158,6 +158,40 @@ Read access does **not** authorize execution against real databases for
 tests. Acceptance uses only the disposable test service below. Operational
 rollback execution requires its own authorized endpoint/credential context.
 
+## Privacy during import
+
+`rollback-delta import --apply` reads opt-outs and receipts from the target
+and applies those in the file before replaying activity. File order does
+not matter. The offline dry run counts input rows only.
+
+- An active opt-out blocks analytics for that member in that server at any
+  age. The import uses the [opt-out rules](privacy.md#member-opt-out-per-user-per-guild),
+  including IDs in metadata and keys, either participant in a Spark and
+  the starter of a lobby card. It keeps existing open cards for the bot to
+  close but skips replaying them. Live audit entries, moderation, safety,
+  tickets, settings and other members' activity keep their usual import rules.
+- After opt-in, a dated activity must start strictly after the latest
+  receipt. Voice sessions use join time. Sparks use the start of the
+  starter's solo wait or the joiner's overlap. Any receipt excludes
+  snapshots and totals such as `member_levels`, seasonal XP, daily voice
+  credit and streaks. An update time cannot separate old activity from new.
+- A `privacy_opt_outs` row also purges matching analytics already on the
+  target, including Steam snapshots. If there is no receipt at or after
+  the suppression, the import records one with actor `rollback-delta`.
+  Replaying the file does not duplicate it. A receipt ID conflict that
+  would lose a cutoff aborts the transaction. Reconcile the receipts
+  before retrying.
+
+The import takes the same table locks as opt-out before checking activity
+and holds them through commit. Importing suppressions also takes the member
+locks first. A concurrent opt-out either blocks the replay or purges the
+rows that just landed.
+
+The apply report counts rows skipped for privacy per table and in total,
+without listing their keys or member IDs. Inserts, already-present rows
+and privacy skips add up to the input count. Only already-present rows
+can be divergent. `--acknowledge-divergent` never overrides privacy.
+
 ## Acceptance
 
 Unit coverage (no database): `--since` validation, matrix/allowlist

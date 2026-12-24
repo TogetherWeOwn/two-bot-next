@@ -256,8 +256,10 @@ Opting back in removes the suppression entry only; it does not restore
 already-purged rows. XP, streaks and badges start again from zero. New
 activity persists, but XP and Voice Seeding refuse activity that began before
 the latest opt-out receipt, so a late or replayed write cannot bring deleted
-data back. An operator's `rollback-delta import` is an exception: it does not
-check opt-outs and can bring XP and other deleted rows back. The event
+data back. [Rollback imports](rollback-delta.md#privacy-during-import) also
+skip deleted activity. They leave out XP totals and other snapshots that
+could include activity from before your opt-out, even if the snapshot was
+updated later. The event
 attendance writer, which nothing calls yet, still accepts a join seen up to one
 minute earlier. The MEE6 import and `backfill-metadata` still leave the member out. The re-enable itself writes no
 purge receipt (the receipt table records purges, one row per purge).

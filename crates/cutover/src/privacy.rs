@@ -46,10 +46,10 @@ use crate::member_erasure::{plan, TableCount};
 use crate::retention::CAPTURE_AUDIT;
 
 /// The tables an opt-out purges, in count/delete order. Predicates are the
-/// reviewed erasure-plan entries, narrowed in `opt_out` where an opt-out
+/// reviewed erasure-plan entries, narrowed where an opt-out
 /// keeps rows that an erasure deletes. `member_ranks` is not here: it mirrors
 /// Discord roles, including Member roles that staff granted.
-const PURGE_TABLES: [&str; 19] = [
+pub(crate) const PURGE_TABLES: [&str; 19] = [
     "events",
     "members",
     "invite_snapshots",
@@ -71,7 +71,7 @@ const PURGE_TABLES: [&str; 19] = [
     "xp_cooldowns",
 ];
 
-fn valid_identity(guild: &str, member: &str) -> bool {
+pub(crate) fn valid_identity(guild: &str, member: &str) -> bool {
     crate::is_snowflake(guild)
         && crate::is_snowflake(member)
         && guild.parse::<u64>().is_ok_and(|id| id != 0)
@@ -173,6 +173,55 @@ pub async fn lock_analytics_settings(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnalyticsAction {
+    Purge,
+    Import,
+}
+
+pub(crate) fn analytics_predicates(
+    action: AnalyticsAction,
+) -> Result<Vec<(&'static str, String)>, sqlx::Error> {
+    let reviewed = plan();
+    let mut predicates = Vec::with_capacity(PURGE_TABLES.len());
+    for table in PURGE_TABLES {
+        let entry = reviewed.tables.iter().find(|entry| entry.table == table);
+        let Some(entry) = entry else {
+            return Err(sqlx::Error::InvalidArgument(
+                "opt-out purge table missing from erasure plan".into(),
+            ));
+        };
+        let predicate = match table {
+            "event_store" => format!("({}) AND event_type <> '{CAPTURE_AUDIT}'", entry.predicate),
+            // Keep an existing open row until the bot closes the card.
+            // Replaying an old export must never reopen one.
+            "lobby_beacons" if action == AnalyticsAction::Purge => {
+                format!("({}) AND status = 'closed'", entry.predicate)
+            }
+            _ => entry.predicate.clone(),
+        };
+        predicates.push((table, predicate));
+    }
+    Ok(predicates)
+}
+
+/// Take the same locks in the same order for live opt-outs and rollback imports.
+pub(crate) async fn lock_purge_tables(
+    connection: &mut PgConnection,
+    mut tables: Vec<&'static str>,
+) -> Result<(), sqlx::Error> {
+    tables.extend(["privacy_opt_outs", "privacy_opt_out_audit"]);
+    tables.sort_unstable();
+    let lock = format!(
+        "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
+        tables.join(", ")
+    );
+    sqlx::query(sqlx::AssertSqlSafe(lock))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
 async fn opt_out(
     db: &CutoverDb,
     guild: &str,
@@ -188,23 +237,7 @@ async fn opt_out(
     if !valid_actor(actor) {
         return Err(sqlx::Error::InvalidArgument("invalid opt-out actor".into()));
     }
-    let reviewed = plan();
-    let mut predicates = Vec::with_capacity(PURGE_TABLES.len());
-    for table in PURGE_TABLES {
-        let entry = reviewed.tables.iter().find(|entry| entry.table == table);
-        let Some(entry) = entry else {
-            return Err(sqlx::Error::InvalidArgument(
-                "opt-out purge table missing from erasure plan".into(),
-            ));
-        };
-        let predicate = match table {
-            "event_store" => format!("({}) AND event_type <> '{CAPTURE_AUDIT}'", entry.predicate),
-            // The bot needs an open row to close its Discord card, then deletes it.
-            "lobby_beacons" => format!("({}) AND status = 'closed'", entry.predicate),
-            _ => entry.predicate.clone(),
-        };
-        predicates.push((table, predicate));
-    }
+    let predicates = analytics_predicates(AnalyticsAction::Purge)?;
     let mut tx = begin_member_change(db, guild, member).await?;
     let suppressed: bool = sqlx::query_scalar(SUPPRESSED_SQL)
         .bind(guild)
@@ -227,18 +260,7 @@ async fn opt_out(
             return Ok(OptOutOutcome::Cooldown);
         }
     }
-    let mut locked: Vec<&str> = Vec::with_capacity(PURGE_TABLES.len() + 2);
-    locked.extend(PURGE_TABLES.iter().copied());
-    locked.push("privacy_opt_outs");
-    locked.push("privacy_opt_out_audit");
-    locked.sort_unstable();
-    let lock = format!(
-        "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
-        locked.join(", ")
-    );
-    sqlx::query(sqlx::AssertSqlSafe(lock))
-        .execute(&mut *tx)
-        .await?;
+    lock_purge_tables(&mut tx, PURGE_TABLES.to_vec()).await?;
     let mut counts = Vec::with_capacity(predicates.len());
     for (table, predicate) in &predicates {
         let sql = format!("SELECT count(*) FROM {table} WHERE {predicate}");
