@@ -141,6 +141,9 @@ It adds no `.await` or I/O to the dispatch path.
 - A voice or lobby reply that Discord does not confirm is also a failure
   (`voice_delivery`, `lobby_delivery`), unless an earlier one is recorded. It is
   never retried, so the member may see no reference.
+- A voice-room interaction above the responder's limit never runs and finishes
+  as `failed`: `voice_busy` when a busy reply was attempted, `voice_dropped` when
+  that lane was full too and the member got no reply.
 - Each flow ends with one `interaction_completed` INFO line carrying `kind`,
   `outcome`, `error_class` (when failed) and `duration_ms`. Successful message
   flows stay silent, so volume tracks commands rather than chat. A dropped
