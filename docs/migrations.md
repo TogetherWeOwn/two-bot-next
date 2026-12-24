@@ -61,16 +61,26 @@ rules:
   Style, timeout, Postgres 19-only, and blanket drop/rename rules are excluded
   in `.squawk.toml` because they produced no historical fixes or conflicted with
   expand/contract steps.
-- **Unapplied SQL file (`unapplied-sql-file`):** editing DDL in `sql/web_v1.sql`,
+- **Unapplied SQL file (`unapplied-sql-file`):** editing or deleting DDL or
+  `web_contract_meta.contract_version` updates in `sql/web_v1.sql`,
   `crates/store/sql/web_v1.sql`, or any non-exempt file under `sql/` or
-  `crates/*/sql/` without a new or changed migration that applies each changed
-  object fails the check.
+  `crates/*/sql/` without a new or changed migration that actually applies each
+  changed object or contract version fails the check. Unrelated table alters or
+  grants alone do not satisfy a view or index change.
 - **Large-table index (`large-table-index-not-concurrent`):** `CREATE [UNIQUE]
   INDEX` without `CONCURRENTLY` on an existing table listed in `LARGE_TABLES` in
   `scripts/lint_migrations.py` fails. Indexes on brand-new tables created for
   the first time in the same migration pass. For existing large tables, start
-  a standalone migration at byte 0 with `-- no-transaction` (exact lowercase
-  prefix required by `sqlx`) and use `CREATE INDEX CONCURRENTLY`.
+  a standalone **single-statement** migration at byte 0 with
+  `-- no-transaction` (exact lowercase prefix required by `sqlx`) and use
+  `CREATE INDEX CONCURRENTLY`. Multi-statement `-- no-transaction` files are
+  refused because `sqlx` sends the file in one PostgreSQL simple-protocol query,
+  which executes inside an implicit transaction block.
+- **Large-table volatile default (`large-table-volatile-default`):** adding a
+  column with a volatile `DEFAULT` (such as `gen_random_uuid()`, `random()`, or
+  `nextval(...)`) or `GENERATED ... STORED` to an existing table in
+  `LARGE_TABLES` fails because PostgreSQL rewrites the table under an
+  `ACCESS EXCLUSIVE` lock.
 - **Production-read compatibility (`production-read-incompatible`):** runs
   `scripts/check_migration_rollback_safe.py` on new and changed migrations
   against `HEAD` at commit and against the PR base in CI.
@@ -79,11 +89,16 @@ Write migrations that stay silent:
 
 - New required column: `ADD COLUMN x bigint DEFAULT 0`, backfill existing
   rows, then add `CHECK (x IS NOT NULL) NOT VALID` and validate in a later
-  migration.
-- New index on an existing large table: `-- no-transaction` with
-  `CREATE INDEX CONCURRENTLY` in its own migration file. If an interrupted build
-  leaves an invalid index, drop it with `DROP INDEX CONCURRENTLY IF EXISTS`
-  before retrying.
+  migration. For volatile values on a large table, add the column nullable,
+  backfill in batches, then set the default.
+- New index on an existing large table: `-- no-transaction` at byte 0 with a
+  single `CREATE INDEX CONCURRENTLY` statement (configure `lock_timeout` at the
+  role or connection level, not as a second statement in the file). If an
+  interrupted build fails before it is recorded, it may leave an invalid index,
+  and a completed build may be unrecorded. Inspect both the named qualified
+  index and the migration ledger before retrying: only if the migration is
+  unapplied and the index exists, drop it with a standalone
+  `DROP INDEX CONCURRENTLY IF EXISTS <schema>.<index>` command before retrying.
 - New check or foreign key: `ADD CONSTRAINT ... NOT VALID`, then
   `VALIDATE CONSTRAINT` in a separate migration.
 - Type change or drop: ship an additive expand migration and code change first,

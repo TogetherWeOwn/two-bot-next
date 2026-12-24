@@ -82,9 +82,10 @@ class PlantedRulesTests(unittest.TestCase):
                         f"expected [{rule}] in {problems}",
                     )
 
-    def test_large_table_index_without_concurrently_is_refused(self):
+    def test_large_table_index_and_sqlx_no_tx_and_volatile_default_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            shutil.copy2(ROOT / ".squawk.toml", root / ".squawk.toml")
             mig_dir = root / "crates/cutover/migrations"
             mig_dir.mkdir(parents=True)
             (mig_dir / "0427_event_store.sql").write_text(
@@ -110,27 +111,32 @@ class PlantedRulesTests(unittest.TestCase):
             )
             self.assertEqual(len(linter.check_large_table_indexes([sneaky], root)), 1)
 
+            # Single-statement `-- no-transaction` CONCURRENTLY passes.
             good_concurrent = "crates/cutover/migrations/0902_good_concurrent.sql"
             (root / good_concurrent).write_text(
                 "-- no-transaction\n"
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_es_ok ON event_store (event_type);\n",
                 encoding="utf-8",
             )
-            shutil.copy2(ROOT / ".squawk.toml", root / ".squawk.toml")
             self.assertEqual(linter.check_large_table_indexes([good_concurrent], root), [])
             self.assertEqual(linter.run_squawk([good_concurrent], root), [])
 
-            missing_no_tx = "crates/cutover/migrations/0904_missing_no_tx.sql"
-            (root / missing_no_tx).write_text(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_es_notx ON event_store (event_type);\n",
+            # Multi-statement `-- no-transaction` CONCURRENTLY must be refused (sqlx simple query implicit tx).
+            bad_multi = "crates/cutover/migrations/0906_multi_notx.sql"
+            (root / bad_multi).write_text(
+                "-- no-transaction\n"
+                "SET lock_timeout = '5s';\n"
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_es_multi ON event_store (event_type);\n",
                 encoding="utf-8",
             )
-            no_tx_problems = linter.check_large_table_indexes([missing_no_tx], root)
-            self.assertEqual(len(no_tx_problems), 1, no_tx_problems)
-            self.assertIn("[ban-concurrent-index-creation-in-transaction]", no_tx_problems[0])
+            multi_problems = linter.check_large_table_indexes([bad_multi], root)
+            self.assertEqual(len(multi_problems), 1, multi_problems)
+            self.assertIn("[ban-concurrent-index-creation-in-transaction]", multi_problems[0])
+            self.assertIn("single SQL statement", multi_problems[0])
 
             # sqlx only accepts exact byte-0 lowercase `-- no-transaction`.
             for variant in (
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_es_notx ON event_store (event_type);\n",
                 "-- header\n-- no-transaction\nCREATE INDEX CONCURRENTLY idx_a ON event_store (event_type);\n",
                 "  -- no-transaction\nCREATE INDEX CONCURRENTLY idx_a ON event_store (event_type);\n",
                 "-- NO-TRANSACTION\nCREATE INDEX CONCURRENTLY idx_a ON event_store (event_type);\n",
@@ -139,17 +145,6 @@ class PlantedRulesTests(unittest.TestCase):
                 bad_dir = "crates/cutover/migrations/0905_bad_directive.sql"
                 (root / bad_dir).write_text(variant, encoding="utf-8")
                 self.assertEqual(len(linter.check_large_table_indexes([bad_dir], root)), 1, variant)
-
-            # Multi-statement `-- no-transaction` with lock_timeout + CONCURRENTLY must pass squawk.
-            good_multi = "crates/cutover/migrations/0906_multi_notx.sql"
-            (root / good_multi).write_text(
-                "-- no-transaction\n"
-                "SET lock_timeout = '5s';\n"
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_es_multi ON event_store (event_type);\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(linter.check_large_table_indexes([good_multi], root), [])
-            self.assertEqual(linter.run_squawk([good_multi], root), [])
 
             # Double-quoted table identifiers must not bypass large-table detection.
             for quoted in (
@@ -162,15 +157,42 @@ class PlantedRulesTests(unittest.TestCase):
                 self.assertEqual(len(q_problems), 1, quoted)
                 self.assertIn("[large-table-index-not-concurrent]", q_problems[0])
 
-            # Unnamed index and UNIQUE/UNLOGGED DDL extraction in contract SQL.
-            extracted = linter.extract_ddl_objects(
-                "CREATE UNLOGGED TABLE scratch_box (id BIGINT);\n"
-                "CREATE UNIQUE INDEX idx_scratch ON scratch_box (id);\n"
-                "CREATE INDEX ON scratch_box (id);\n"
+            # Volatile default / GENERATED STORED on existing large table is refused; small table & constant default pass.
+            bad_vol = "crates/cutover/migrations/0908_volatile_large.sql"
+            (root / bad_vol).write_text(
+                "ALTER TABLE event_store ADD COLUMN trace_id UUID NOT NULL DEFAULT gen_random_uuid();\n",
+                encoding="utf-8",
             )
-            self.assertIn(("table", "scratch_box"), extracted)
-            self.assertIn(("index", "idx_scratch"), extracted)
-            self.assertNotIn(("index", "on"), extracted)
+            vol_problems = linter.check_large_table_indexes([bad_vol], root)
+            self.assertEqual(len(vol_problems), 1, vol_problems)
+            self.assertIn("[large-table-volatile-default]", vol_problems[0])
+
+            bad_gen = "crates/cutover/migrations/0909_stored_gen.sql"
+            (root / bad_gen).write_text(
+                "ALTER TABLE event_store ADD COLUMN type_len INT GENERATED ALWAYS AS (length(event_type)) STORED;\n",
+                encoding="utf-8",
+            )
+            gen_problems = linter.check_large_table_indexes([bad_gen], root)
+            self.assertEqual(len(gen_problems), 1, gen_problems)
+            self.assertIn("[large-table-volatile-default]", gen_problems[0])
+
+            bad_v7 = "crates/cutover/migrations/0911_uuidv7_identity.sql"
+            (root / bad_v7).write_text(
+                "ALTER TABLE event_store ADD COLUMN id_v7 UUID NOT NULL DEFAULT uuidv7();\n"
+                "ALTER TABLE event_store ADD COLUMN seq_id BIGINT GENERATED ALWAYS AS IDENTITY;\n",
+                encoding="utf-8",
+            )
+            v7_problems = linter.check_large_table_indexes([bad_v7], root)
+            self.assertEqual(len(v7_problems), 2, v7_problems)
+            self.assertTrue(all("[large-table-volatile-default]" in p for p in v7_problems))
+
+            good_const = "crates/cutover/migrations/0910_const_default.sql"
+            (root / good_const).write_text(
+                "ALTER TABLE event_store ADD COLUMN flag BOOLEAN NOT NULL DEFAULT FALSE;\n"
+                "ALTER TABLE retention_guild_purge_queue ADD COLUMN rid UUID NOT NULL DEFAULT gen_random_uuid();\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(linter.check_large_table_indexes([good_const], root), [])
 
             good_new_table = "crates/cutover/migrations/0903_new_table_idx.sql"
             (root / good_new_table).write_text(
@@ -180,6 +202,25 @@ class PlantedRulesTests(unittest.TestCase):
             )
             self.assertEqual(linter.check_large_table_indexes([good_new_table], root), [])
             self.assertEqual(linter.run_squawk([good_new_table], root), [])
+
+            # Quote-preserving normalization keeps literal whitespace distinct.
+            self.assertNotEqual(
+                linter.normalize_sql("SELECT 'a  b' AS label"),
+                linter.normalize_sql("SELECT 'a b' AS label"),
+            )
+            self.assertEqual(
+                linter.normalize_sql("SELECT   'a  b'   AS   label"),
+                linter.normalize_sql("SELECT 'a  b' AS label"),
+            )
+
+            extracted = linter.extract_ddl_objects(
+                "CREATE UNLOGGED TABLE scratch_box (id BIGINT);\n"
+                "CREATE UNIQUE INDEX idx_scratch ON scratch_box (id);\n"
+                "CREATE INDEX ON scratch_box (id);\n"
+            )
+            self.assertIn(("table", "scratch_box"), extracted)
+            self.assertIn(("index", "idx_scratch"), extracted)
+            self.assertNotIn(("index", "on"), extracted)
 
     def test_last_20_good_migrations_pass_all_rules(self):
         lock = json.loads((ROOT / "migrations.lock").read_text(encoding="utf-8"))
@@ -249,17 +290,18 @@ class StagedCommitTests(unittest.TestCase):
         )
         web_sql = (
             "-- web_v1 views\n"
-            "CREATE OR REPLACE VIEW web_v1.rank_counts AS SELECT 1 AS rank_key;\n"
+            "CREATE OR REPLACE VIEW web_v1.rank_counts AS SELECT 1 AS rank_key, 'a  b' AS label;\n"
             "CREATE OR REPLACE VIEW web_v1.rank_ladder AS SELECT 1 AS rank_key;\n"
             "CREATE OR REPLACE VIEW web_v1.members AS SELECT 1 AS member_id;\n"
+            "UPDATE web_contract_meta SET contract_version = '1.3' WHERE singleton AND contract_version = '1.2';\n"
         )
         (self.root / "sql/web_v1.sql").write_text(web_sql, encoding="utf-8")
         (self.root / "crates/store/sql/web_v1.sql").write_text(web_sql, encoding="utf-8")
 
         run("git", "add", "-A", cwd=self.root)
         run("git", "commit", "-q", "--no-verify", "-m", "baseline", cwd=self.root)
+        self.base_sha = run("git", "rev-parse", "HEAD", cwd=self.root).stdout.strip()
 
-        # Install a pre-commit hook matching the host/Makefile staged-migrations gate.
         hooks = self.root / ".githooks"
         hooks.mkdir()
         hook = hooks / "pre-commit"
@@ -291,46 +333,150 @@ class StagedCommitTests(unittest.TestCase):
         res = run("git", "commit", "-m", msg, cwd=self.root, check=False)
         return res, time.monotonic() - start
 
-    def test_3581_web_v1_change_without_migration_refused_and_with_migration_accepted(self):
+    def _ci_check(self, base_ref):
+        return run(
+            sys.executable,
+            "scripts/check-migrations.py",
+            "--base-ref",
+            base_ref,
+            cwd=self.root,
+            check=False,
+        )
+
+    def test_3581_view_change_rejects_unrelated_table_alter_and_grant_and_accepts_view_replacement(self):
         edited = (
             "-- web_v1 views\n"
-            "CREATE OR REPLACE VIEW web_v1.rank_counts AS SELECT 2 AS rank_key;\n"
-            "CREATE OR REPLACE VIEW web_v1.rank_ladder AS SELECT 2 AS rank_key;\n"
+            "CREATE OR REPLACE VIEW web_v1.rank_counts AS SELECT 1 AS rank_key, 'a  b' AS label;\n"
+            "CREATE OR REPLACE VIEW web_v1.rank_ladder AS SELECT 1 AS rank_key;\n"
             "CREATE OR REPLACE VIEW web_v1.members AS SELECT 2 AS member_id;\n"
+            "UPDATE web_contract_meta SET contract_version = '1.3' WHERE singleton AND contract_version = '1.2';\n"
         )
         (self.root / "sql/web_v1.sql").write_text(edited, encoding="utf-8")
         (self.root / "crates/store/sql/web_v1.sql").write_text(edited, encoding="utf-8")
         run("git", "add", "sql/web_v1.sql", "crates/store/sql/web_v1.sql", cwd=self.root)
 
+        # Negative control 1: no migration.
         res, elapsed = self._commit("3581 mistake")
-        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotEqual(res.returncode, 0)
         self.assertLess(elapsed, 5.0)
         self.assertIn("[unapplied-sql-file]", res.stderr)
-        for view in ("members", "rank_counts", "rank_ladder"):
-            self.assertIn(view, res.stderr)
+        self.assertIn("view web_v1.members", res.stderr)
+        self.assertNotEqual(self._ci_check(self.base_sha).returncode, 0)
 
-        # Partial migration missing `members` must still fail.
+        # Negative control 2: migration only alters the underlying `members` table.
         self._add_migration(
-            "crates/cutover/migrations/0002_partial_views.sql",
-            "DO $$ BEGIN EXECUTE 'CREATE OR REPLACE VIEW web_v1.rank_counts AS SELECT 2'; "
-            "EXECUTE 'CREATE OR REPLACE VIEW web_v1.rank_ladder AS SELECT 2'; END $$;\n",
+            "crates/cutover/migrations/0002_unrelated_alter.sql",
+            "ALTER TABLE members ADD COLUMN audit_label TEXT;\n",
         )
-        res_partial, _ = self._commit("partial 3581 fix")
-        self.assertNotEqual(res_partial.returncode, 0, res_partial.stdout + res_partial.stderr)
-        self.assertIn("members", res_partial.stderr)
+        res_alter, _ = self._commit("unrelated alter")
+        self.assertNotEqual(res_alter.returncode, 0, res_alter.stdout + res_alter.stderr)
+        self.assertIn("view web_v1.members", res_alter.stderr)
+        self.assertNotEqual(self._ci_check(self.base_sha).returncode, 0)
 
-        # Full 0515-style migration applying all three views passes.
+        # Negative control 3: migration only grants on `web_v1.members`.
         self._add_migration(
-            "crates/cutover/migrations/0002_partial_views.sql",
-            "DO $$ BEGIN "
-            "EXECUTE 'CREATE OR REPLACE VIEW web_v1.rank_counts AS SELECT 2'; "
-            "EXECUTE 'CREATE OR REPLACE VIEW web_v1.rank_ladder AS SELECT 2'; "
-            "EXECUTE 'CREATE OR REPLACE VIEW web_v1.members AS SELECT 2'; "
-            "END $$;\n",
+            "crates/cutover/migrations/0002_unrelated_alter.sql",
+            "GRANT SELECT ON web_v1.members TO two_bot_runtime;\n",
         )
-        res_ok, elapsed_ok = self._commit("full 3581 fix")
+        res_grant, _ = self._commit("grant only")
+        self.assertNotEqual(res_grant.returncode, 0, res_grant.stdout + res_grant.stderr)
+        self.assertIn("view web_v1.members", res_grant.stderr)
+        self.assertNotEqual(self._ci_check(self.base_sha).returncode, 0)
+
+        # Negative control 4: migration replaces view in wrong schema (`public.members`).
+        self._add_migration(
+            "crates/cutover/migrations/0002_unrelated_alter.sql",
+            "CREATE OR REPLACE VIEW public.members AS SELECT 2 AS member_id;\n",
+        )
+        res_wrong_schema, _ = self._commit("wrong schema view")
+        self.assertNotEqual(res_wrong_schema.returncode, 0)
+        self.assertIn("view web_v1.members", res_wrong_schema.stderr)
+
+        # Negative control 5: ALTER VIEW metadata alone does not replace the view definition.
+        self._add_migration(
+            "crates/cutover/migrations/0002_unrelated_alter.sql",
+            "ALTER VIEW web_v1.members SET (security_invoker = true);\n",
+        )
+        res_alter_view, _ = self._commit("alter view metadata only")
+        self.assertNotEqual(res_alter_view.returncode, 0)
+        self.assertIn("view web_v1.members", res_alter_view.stderr)
+        self.assertNotEqual(self._ci_check(self.base_sha).returncode, 0)
+
+        # Positive control 1: direct CREATE OR REPLACE VIEW web_v1.members passes both commit and CI.
+        self._add_migration(
+            "crates/cutover/migrations/0002_unrelated_alter.sql",
+            "CREATE OR REPLACE VIEW web_v1.members AS SELECT 2 AS member_id;\n",
+        )
+        res_ok, elapsed_ok = self._commit("replace web_v1.members")
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
         self.assertLess(elapsed_ok, 5.0)
+        self.assertEqual(self._ci_check(self.base_sha).returncode, 0)
+
+    def test_0515_dynamic_do_view_loop_and_literal_whitespace_and_contract_version_and_deleted_mirror(self):
+        # 1. Quote-preserving whitespace change in string literal ('a  b' -> 'a b') is caught.
+        ws_edited = (
+            "-- web_v1 views\n"
+            "CREATE OR REPLACE VIEW web_v1.rank_counts AS SELECT 1 AS rank_key, 'a b' AS label;\n"
+            "CREATE OR REPLACE VIEW web_v1.rank_ladder AS SELECT 1 AS rank_key;\n"
+            "CREATE OR REPLACE VIEW web_v1.members AS SELECT 1 AS member_id;\n"
+            "UPDATE web_contract_meta SET contract_version = '1.3' WHERE singleton AND contract_version = '1.2';\n"
+        )
+        (self.root / "sql/web_v1.sql").write_text(ws_edited, encoding="utf-8")
+        run("git", "add", "sql/web_v1.sql", cwd=self.root)
+        res_ws, _ = self._commit("literal whitespace")
+        self.assertNotEqual(res_ws.returncode, 0)
+        self.assertIn("view web_v1.rank_counts", res_ws.stderr)
+
+        # 2. Dynamic 0515-style DO block replacing all changed views passes.
+        all_views_edited = (
+            "-- web_v1 views\n"
+            "CREATE OR REPLACE VIEW web_v1.rank_counts AS SELECT 2 AS rank_key, 'a b' AS label;\n"
+            "CREATE OR REPLACE VIEW web_v1.rank_ladder AS SELECT 2 AS rank_key;\n"
+            "CREATE OR REPLACE VIEW web_v1.members AS SELECT 2 AS member_id;\n"
+            "UPDATE web_contract_meta SET contract_version = '1.4' WHERE singleton AND contract_version = '1.3';\n"
+        )
+        (self.root / "sql/web_v1.sql").write_text(all_views_edited, encoding="utf-8")
+        run("git", "add", "sql/web_v1.sql", cwd=self.root)
+        dynamic_views_only = (
+            "DO $migration$\n"
+            "DECLARE\n"
+            "  web text := CASE current_schema() WHEN 'public' THEN 'web_v1' ELSE current_schema() || '_web_v1' END;\n"
+            "  view_name text; definition text;\n"
+            "BEGIN\n"
+            "  FOR view_name, definition IN VALUES\n"
+            "    ('rank_counts', $v$SELECT 2 AS rank_key, 'a b' AS label$v$),\n"
+            "    ('rank_ladder', $v$SELECT 2 AS rank_key$v$),\n"
+            "    ('members', $v$SELECT 2 AS member_id$v$)\n"
+            "  LOOP\n"
+            "    EXECUTE format('CREATE OR REPLACE VIEW %I.%I AS ', web, view_name) || definition;\n"
+            "  END LOOP;\n"
+            "END $migration$;\n"
+        )
+        self._add_migration("crates/cutover/migrations/0002_dynamic_views.sql", dynamic_views_only)
+        # Missing contract_version '1.4' update must be refused!
+        res_no_cv, _ = self._commit("missing contract version")
+        self.assertNotEqual(res_no_cv.returncode, 0)
+        self.assertIn("contract_version '1.4'", res_no_cv.stderr)
+        self.assertNotEqual(self._ci_check(self.base_sha).returncode, 0)
+
+        # Adding UPDATE web_contract_meta SET contract_version = '1.4' makes commit + CI pass!
+        self._add_migration(
+            "crates/cutover/migrations/0002_dynamic_views.sql",
+            dynamic_views_only
+            + "UPDATE web_contract_meta SET contract_version = '1.4' WHERE singleton AND contract_version = '1.3';\n",
+        )
+        res_dyn_ok, _ = self._commit("dynamic views plus contract version")
+        self.assertEqual(res_dyn_ok.returncode, 0, res_dyn_ok.stdout + res_dyn_ok.stderr)
+        self.assertEqual(self._ci_check(self.base_sha).returncode, 0)
+
+        # 3. Deleting the store mirror crates/store/sql/web_v1.sql must be refused at commit and CI.
+        base_after = run("git", "rev-parse", "HEAD", cwd=self.root).stdout.strip()
+        (self.root / "crates/store/sql/web_v1.sql").unlink()
+        run("git", "add", "-u", "crates/store/sql/web_v1.sql", cwd=self.root)
+        res_del, _ = self._commit("delete web_v1 mirror")
+        self.assertNotEqual(res_del.returncode, 0)
+        self.assertIn("watched contract SQL file was deleted", res_del.stderr)
+        self.assertNotEqual(self._ci_check(base_after).returncode, 0)
 
     def test_comment_only_edit_to_web_v1_passes(self):
         original = (self.root / "sql/web_v1.sql").read_text(encoding="utf-8")
@@ -341,8 +487,6 @@ class StagedCommitTests(unittest.TestCase):
         self.assertLess(elapsed, 5.0)
 
     def test_commit_checks_only_staged_new_or_changed_migrations(self):
-        # Unstaged bad migration must not block an unrelated staged commit,
-        # and the historical bad 0001_legacy.sql in HEAD must not block either.
         (self.root / "crates/cutover/migrations/0009_unstaged_bad.sql").write_text(
             "DROP DATABASE two_bot;\n", encoding="utf-8"
         )
@@ -353,7 +497,6 @@ class StagedCommitTests(unittest.TestCase):
         self.assertLess(elapsed, 5.0)
         (self.root / "crates/cutover/migrations/0009_unstaged_bad.sql").unlink()
 
-        # Staged large-table non-CONCURRENT index is refused at commit.
         self._add_migration(
             "crates/cutover/migrations/0002_lock_table.sql",
             "CREATE INDEX idx_es_lock ON event_store (event_type);\n",
@@ -363,7 +506,6 @@ class StagedCommitTests(unittest.TestCase):
         self.assertIn("[large-table-index-not-concurrent]", res_idx.stderr)
         self.assertLess(elapsed_idx, 5.0)
 
-        # Staged migration dropping a view the live release reads is refused at commit.
         self._add_migration(
             "crates/cutover/migrations/0002_lock_table.sql",
             "DROP VIEW IF EXISTS web_v1.rank_counts;\n",
