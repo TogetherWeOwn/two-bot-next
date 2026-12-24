@@ -4611,11 +4611,9 @@ message alone until a restart. After any other failure it tries again, with at m
 one such edit per tick. Before another try it reads the message, and it does nothing
 if the button is off. After a giveaway's second failure in a row no button is turned
 off for one tick, after the third for two, and so on up to 20 ticks, which is about
-five minutes. A restart forgets these waits. Each such edit ends after two seconds
-at most, also when Discord does not answer. A click can wait that long. It can still be
-lost if Discord then takes about half a second to answer it too, or if several members
-click at once. If the bot is killed during such an edit, the send lane stays busy for up
-to a minute, and clicks in that minute can be lost. Every other edit does the same.
+five minutes. A restart forgets these waits. Each such edit, and each read of the
+search, ends after two seconds at most, also when Discord does not answer. Clicks do not
+wait for either of them.
 
 If a button still refuses everyone and the log has no such line, the bot did not
 find the message yet, or it lacks View Channel or Read Message History there.

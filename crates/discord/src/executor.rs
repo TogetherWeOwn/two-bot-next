@@ -84,9 +84,9 @@ pub const MODERATION_TIMEOUT_MS: u64 = 5_000;
 /// acknowledgement window. Only provably pre-wire admission-Blocked failures
 /// may consume it; every other error returns immediately with no retry.
 pub const RECEIPT_ADMISSION_BUDGET_MS: u64 = 2_500;
-/// Budget for one call of a search for a lost message, ms. It is shorter than a click
-/// waits for the lane, so one call alone makes no click give up. Together with other
-/// calls or a slow answer to the click it still can. A call that is cut off frees the lane.
+/// Budget for one call of a search for a lost message, ms. A round of the giveaway job
+/// makes up to four of them. Without any answer they still end before the next round,
+/// so they delay no countdown edit.
 const SEARCH_CALL_MS: u64 = 2_000;
 /// Backoff between admission-Blocked retries, ms.
 pub const BLOCKED_RETRY_SLEEP_MS: u64 = 20;
@@ -360,15 +360,15 @@ enum CallbackAdmission {
     StopAtCutoff,
     /// See [`ActionExecutor::starting_by`].
     StartBy(Instant),
-    /// Only for [`ActionExecutor::close_lost_message`]. See [`settles_as_read`].
-    AsRead,
+    /// Give the lane back and then send. See [`ActionExecutor::send_for_search`].
+    GiveBackFirst,
 }
 
 /// Whether nothing is lost if the outcome of a call stays unknown, because the same
 /// call can be sent again. Such a call gives its own admission back however it ends,
 /// also after its caller is gone.
 fn settles_as_read(request: &Request, admission: CallbackAdmission) -> bool {
-    request.method() == Method::Get || matches!(admission, CallbackAdmission::AsRead)
+    request.method() == Method::Get || matches!(admission, CallbackAdmission::GiveBackFirst)
 }
 
 enum SendBudget {
@@ -979,6 +979,11 @@ impl HyperTransport {
                 complete_early_release(permit, "start_by").await;
             }
             return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
+        }
+        if matches!(callback_admission, CallbackAdmission::GiveBackFirst) {
+            if let (Some(held), Some(admission)) = (permit.take(), &self.admission) {
+                permit = Some(held.give_back(Arc::clone(admission)).await?);
+            }
         }
         let mut unsent = UnsentStrict(if strict {
             permit
@@ -2095,29 +2100,26 @@ impl ActionExecutor {
             .await
     }
 
-    /// One read of a search that no member waits for. The calls that it keeps from the lane
-    /// go before the next such read.
+    /// One call of a search for a lost message. Discord may never answer it, and no
+    /// member waits for it, so it keeps no other call waiting. It takes its turn on the
+    /// send lane, gives the lane back and only then goes out. So it does not go out
+    /// while another call has the lane or a limit is in force. A 429 still holds every
+    /// call back. Use it only for a call that can be sent twice without harm.
+    async fn send_for_search(&self, request: &Request) -> Result<RawResponse, DiscordError> {
+        let deadline = Instant::now() + Duration::from_millis(SEARCH_CALL_MS);
+        let admission = CallbackAdmission::GiveBackFirst;
+        let (res, _) = self
+            .send_with_deadline(request, Some(false), deadline, admission)
+            .await?;
+        accept(res, &[200])
+    }
+
     pub(crate) async fn read_for_search(
         &self,
         path: &str,
     ) -> Result<serde_json::Value, DiscordError> {
-        let route = raw_get_route(path).map_err(DiscordError::Rejected)?;
-        let deadline = Instant::now() + Duration::from_millis(SEARCH_CALL_MS);
-        let res = self
-            .lookup_once(&Request::from_route(&route), &[200], deadline)
-            .await?;
-        serde_json::from_slice(&res.body)
-            .map_err(|_| DiscordError::Unavailable("invalid JSON response".into()))
-    }
-
-    /// [`Self::read_for_search`] without turns. After a lookup, the calls that it kept from
-    /// a busy lane go one by one, and a click behind them can give up.
-    pub(crate) async fn read_briefly(&self, path: &str) -> Result<serde_json::Value, DiscordError> {
         let request = Request::from_route(&raw_get_route(path).map_err(DiscordError::Rejected)?);
-        let budget = Duration::from_millis(SEARCH_CALL_MS);
-        let res = self
-            .call_once_raw_lane_for(&request, &[200], Some(false), budget)
-            .await?;
+        let res = self.send_for_search(&request).await?;
         serde_json::from_slice(&res.body)
             .map_err(|_| DiscordError::Unavailable("invalid JSON response".into()))
     }
@@ -3548,12 +3550,9 @@ impl ActionExecutor {
         Ok(())
     }
 
-    /// Turn off the button of a message whose id was never saved. No member waits
-    /// for that, so it ends after [`SEARCH_CALL_MS`], and like [`Self::read_briefly`]
-    /// it does not queue for the send lane. After any other edit, only an answer that
-    /// shows what the edit did gives the lane back. This one gives it back without an
-    /// answer too. Nothing else edits this message, and a second edit changes nothing
-    /// more, so there is no effect to protect. A 429 still holds the lane.
+    /// Turn off the button of a message whose id was never saved, as a call of the search
+    /// that found it. Nothing else edits this message, and a second edit changes nothing
+    /// more. So an edit without an answer has no effect to protect with the send lane.
     pub(crate) async fn close_lost_message(
         &self,
         channel_id: &str,
@@ -3562,11 +3561,7 @@ impl ActionExecutor {
         components: &[serde_json::Value],
     ) -> Result<(), DiscordError> {
         let req = Self::update_message_request(channel_id, message_id, content, components)?;
-        let deadline = Instant::now() + Duration::from_millis(SEARCH_CALL_MS);
-        let (res, _) = self
-            .send_with_deadline(&req, Some(false), deadline, CallbackAdmission::AsRead)
-            .await?;
-        mutation_receipt_id(&accept(res, &[200])?.body).map(drop)
+        mutation_receipt_id(&self.send_for_search(&req).await?.body).map(drop)
     }
 
     /// Shared PATCH builder for message edits: the same ceiling, snowflake,

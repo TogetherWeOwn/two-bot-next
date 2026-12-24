@@ -113,6 +113,10 @@ impl SendAdmission for PgSendAdmission {
     fn admit_until(&self, at: Instant) -> ClaimFuture<'_> {
         self.claim(Some(at))
     }
+
+    fn extend(&self, cooldown: SendCooldown) -> AdmissionFuture<'_, Result<(), AdmissionError>> {
+        Box::pin(Self::extend(self, cooldown))
+    }
 }
 
 // The transaction future must drop its borrow before we can consume the

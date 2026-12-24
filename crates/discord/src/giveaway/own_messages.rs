@@ -97,7 +97,7 @@ impl ActionExecutor {
     ) -> Result<Look, DiscordError> {
         let after = after.unwrap_or_else(|| id_at(card.since - CLOCK_SLACK));
         let path = history_path(card, &format!("&after={after}"));
-        let page = read_history(card, &self.read_briefly(&path).await?)?;
+        let page = read_history(card, &self.read_for_search(&path).await?)?;
         let more = page.full && page.newest < id_at(card.since + sent_within + CLOCK_SLACK);
         Ok(match page.found {
             Some(found) => Look::Found(found),
@@ -107,7 +107,7 @@ impl ActionExecutor {
     }
 
     pub(super) async fn own_id(&self) -> Result<u64, DiscordError> {
-        self.read_briefly("/users/@me").await?["id"]
+        self.read_for_search("/users/@me").await?["id"]
             .as_str()
             .and_then(|id| id.parse().ok())
             .ok_or_else(|| DiscordError::Unavailable("bot identity unknown".into()))

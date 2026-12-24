@@ -49,20 +49,23 @@ installed by this change.
    a fully collected read-only failure may release admission and be retried.
    Mutation refusals release only on documented no-effect statuses
    400/401/403/404/405/429, not arbitrary 4xx responses.
-   One edit is an exception. `ActionExecutor::close_lost_message` turns off the
-   button of an ended giveaway whose message id was never saved. It is admitted,
-   paced and counted like any other mutation, and a 429 installs its hold, also
-   without a body. Everything else is settled as for a read. The edit ends two
-   seconds after it started, like a read of the same search. A click has 2.5 seconds
-   for admission and its own answer. The edit releases its own generation however
-   it ends: after any answer, after half an answer or none, and when its caller was
-   cancelled. The fence keeps an uncertain effect from being repeated, and this edit
-   has none to repeat: nothing else edits that message, and the same edit twice
-   leaves the same message. The job also reads the message again before another try,
-   and does not edit it if the button is off. As after a read that was cut off,
-   Discord can still be working on the edit when the next call is sent. A process
-   that dies during the edit leaves occupancy to the lease as usual. Do not use it
-   for another mutation.
+   The calls of a search for a lost message are an exception. They read a channel's
+   history and the bot's own id, and `ActionExecutor::close_lost_message` turns off the
+   button of an ended giveaway whose message id was never saved. No member waits for
+   them, and Discord may never answer them. A click has 2.5 seconds for admission and
+   its own answer, so a click cannot wait for such a call, however short its limit is.
+   `ActionExecutor::send_for_search` takes the lane like any other call, gives it back
+   and only then sends. So these calls are refused while another call has the lane or a
+   hold is in force, and they are paced and counted. If the lane cannot be given back,
+   nothing is sent. While they wait for an answer, for two seconds at most, any other
+   call can go out next to them. A 429 still installs its hold, also without a body and
+   while another call has the lane. If the database refuses that hold, the lane is not
+   held. A process that dies while it waits leaves no occupancy. One that dies in the
+   moment between taking the lane and giving it back leaves it to the lease as usual.
+   The fence keeps an uncertain effect from being repeated, and the edit has none to
+   repeat: nothing else edits that message, and the same edit twice leaves the same
+   message. The job also reads the message again before another try, and does not edit
+   it if the button is off. Do not use this for another mutation.
 
 Finite deadlines use the database clock. All Discord channel/bucket cooldowns
 are conservatively promoted to the whole token. Both header and body timing are

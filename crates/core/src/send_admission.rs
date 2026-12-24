@@ -10,7 +10,7 @@
 //! mutation effect. A permit is NOT an idempotency/execution lease.
 
 use sha2::{Digest, Sha256};
-use std::{fmt, future::Future, pin::Pin};
+use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
 pub type AdmissionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type ClaimFuture<'a> = AdmissionFuture<'a, Result<AdmissionPermit, AdmissionError>>;
@@ -88,6 +88,12 @@ pub trait SendAdmission: Send + Sync + fmt::Debug {
         Box::pin(async move { before_claim_cutoff(at, self.admit()).await? })
     }
 
+    /// Hold every call back, also while one is in flight. Never clears or shortens
+    /// a hold, and never releases the lane.
+    fn extend(&self, _cooldown: SendCooldown) -> AdmissionFuture<'_, Result<(), AdmissionError>> {
+        Box::pin(async { Err(AdmissionError::Configuration) })
+    }
+
     /// Strict admission must never fall back to an ordinary, lease-reclaimable claim.
     fn admit_strict(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         Box::pin(async { Err(AdmissionError::Configuration) })
@@ -128,6 +134,32 @@ impl AdmissionPermit {
 
     pub async fn complete(self, cooldown: Option<SendCooldown>) -> Result<(), AdmissionError> {
         self.0.complete(cooldown).await
+    }
+
+    /// Release the lane of `admission` before the call is sent. What is left can only
+    /// extend a hold. It is for a call that may overlap with others and may be repeated.
+    pub async fn give_back(
+        self,
+        admission: Arc<dyn SendAdmission>,
+    ) -> Result<Self, AdmissionError> {
+        self.complete(None).await?;
+        Ok(Self::new(Box::new(ExtendOnly(admission))))
+    }
+}
+
+struct ExtendOnly(Arc<dyn SendAdmission>);
+
+impl SendCompletion for ExtendOnly {
+    fn complete(
+        self: Box<Self>,
+        cooldown: Option<SendCooldown>,
+    ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
+        Box::pin(async move {
+            match cooldown {
+                Some(cooldown) => self.0.extend(cooldown).await,
+                None => Ok(()),
+            }
+        })
     }
 }
 
