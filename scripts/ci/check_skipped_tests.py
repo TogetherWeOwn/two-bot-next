@@ -107,9 +107,10 @@ def main(messages, runs, doc_tests, root=ROOT):
     found += (f"the doc test {name} never runs, because of `ignore`" for name in ignored_doc_tests(doc_tests))
 
     compiled = {file for program in programs for file in sources(program, root)}
-    tracked = subprocess.run(["git", "ls-files", "-z", "--", ":(glob)crates/*/tests/*.rs"],
-                             cwd=root, check=True, stdout=subprocess.PIPE, text=True).stdout
-    for path in filter(None, tracked.split("\0")):
+    # `--others` adds files that a CI step generates and git ignores.
+    files = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--", ":(glob)crates/*/tests/*.rs"],
+                           cwd=root, check=True, stdout=subprocess.PIPE, text=True).stdout
+    for path in filter(None, files.split("\0")):
         if (root / path).resolve() not in compiled:
             found.append(f"no program compiles {path}. Add it to the test list in its crate's Cargo.toml.")
 
