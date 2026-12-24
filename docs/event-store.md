@@ -64,24 +64,31 @@ AutoMod action only its IDs and action type. Other events are hashed whole, beca
 new channel name, for example, is what tells two changes apart. The order of the JSON
 fields makes no difference. The hashes are deleted with the row.
 
-Before an insert, the writer looks at the events about the same thing in time order. An
-event equal to the one right before it, within 300 seconds, is the same event and is not
-stored again.
+Before an insert, the writer looks at the events about the same thing. An event equal to
+the one right before it, within 300 seconds, is the same event and is not stored again.
 A real second time has something different in between: a member who is banned twice
 was unbanned first.
 
-A second leave of a member is a repeat only if the running bot stored the first one and
-has missed no event since. After a gap, a new session or a restart it counts again,
-because the member may have come back in between.
+That is only true if nothing in between is missing. So an event that can happen twice,
+such as a ban, a reaction or a leave, repeats only an event that the running bot got in
+the same session and saved, with no break since. A break is a restart, a new session,
+a hole in the sequence, an outage of the server, a full queue or a failed save. After a
+break the event counts again, because the bot may have missed the unban. A copy then
+counts again too, and so does the copy that a second connection gets. An event with an
+ID or time of its own, such as a new channel, a deletion or an edit, is known after a
+break and from another connection as well. Nothing is compared with rows from before
+the last change of the server's analytics settings.
+
+Reaction clears are stored with the gateway commit, which can be later than the
+reactions around them. So the reaction writer notes a clear when it arrives, and a
+reaction on that message counts again after it.
 
 For some kinds a repeat and a real second event look the same with nothing recorded in
 between. They keep one row for each delivery, so a real one is never lost:
 webhook and integration list changes, pin changes, voice effects, thread list
 syncs, server snapshots, removals of the bot from the server, automod actions without a
-message ID, message updates without an edit time, reaction clears, and reactions on a
-message that was cleared within the 300 seconds. A server snapshot lies between two
-removals, but a restart records one too, so it cannot tell them apart. Voice states are
-compared within one connection only, because voice time is added up along a connection.
+message ID, message updates without an edit time, and reaction clears. A server snapshot
+lies between two removals, but a restart records one too, so it cannot tell them apart.
 
 Discord sends the old edit time again when something else about a message changes. So
 two updates in a row count as one if they have the same edit time, pinned state, flags
