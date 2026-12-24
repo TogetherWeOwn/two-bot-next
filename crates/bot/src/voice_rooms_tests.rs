@@ -9232,6 +9232,38 @@ async fn finish_detached_after(delay: Duration) {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_rename_that_timed_out_retries_within_seconds_not_minutes() {
+    const FIRST_RETRY_MS: u64 = 15_000;
+    // `Some` is a detached request that takes that long, as in production; `None` is awaited inline.
+    for request_ms in [None, Some(10_000)] {
+        let (live, store, http, trace) = fixture();
+        slow_rename_room(&live, &store);
+        *http.slow_renames.lock().unwrap() = request_ms;
+        http.rename_errors
+            .lock()
+            .unwrap()
+            .push_back(RoomHttpError::RenameDeferred);
+        let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+        worker.propose_name(700, "templated", 0);
+        dispatch(&mut worker, 0).await;
+
+        let timed_out_at = request_ms.unwrap_or(0);
+        let request = Duration::from_millis(timed_out_at);
+        finish_detached_after(request).await;
+        assert!(!worker.dispatch_one(timed_out_at).await);
+        assert!(!worker.dispatch_one(timed_out_at + FIRST_RETRY_MS - 1).await);
+        assert_eq!(renames_sent(&trace), ["rename:700:templated"]);
+
+        dispatch(&mut worker, timed_out_at + FIRST_RETRY_MS).await;
+        finish_detached_after(request).await;
+        assert_eq!(
+            renames_sent(&trace),
+            ["rename:700:templated", "rename:700:templated"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn voice_name_obsolete_detached_retry_cannot_replace_a_newer_queued_name() {
     let (live, store, http, trace) = fixture();
