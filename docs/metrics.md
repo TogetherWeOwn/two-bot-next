@@ -833,6 +833,12 @@ exposition proxy, and ownership and bearer controls are unchanged.
   as a 500 Response, which is mapped to 504 without proxying its text, and
   a fetch or stream that ignores abort still settles at the deadline) and
   the upstream metrics body is capped at 128 KiB (larger → `502`, generic body).
+- Production readback: `gh workflow run production-metrics-readback.yml --ref main`
+  reads both `/ops/metrics` views once. It parses each page, because the Worker
+  answers `200` even when it decoded invalid bytes, and prints the UTC time, the
+  `/readyz` revision and `PASS` or `FAIL` per view, never a page. It refuses
+  redirects and fails if a deploy lands during the read. A pass describes the
+  printed revision, so check that it contains the change you are verifying.
 - Rules live in `wrangler/src/alert-rules.ts`; each links to a
   [runbook](runbook.md#metrics-alerts) section (a test enforces the anchors):
 
