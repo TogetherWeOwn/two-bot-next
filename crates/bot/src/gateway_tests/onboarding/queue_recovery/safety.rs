@@ -14,7 +14,7 @@ use crate::gateway::{DispatchCapture, ShardState};
 use crate::{automod_gateway, containment_runtime, join_risk_runtime, raid_runtime};
 
 use super::departures::{
-    join_and_wait, members_before_the_pause, mentions, message, Benches, Pause, ERASED,
+    join_and_wait, members_before_the_pause, mentions, message, on_record, Benches, Pause, ERASED,
     ERASURE_AND_BACKUPS, NEWCOMER, STAYS,
 };
 use super::lost_session::start_after;
@@ -408,6 +408,96 @@ async fn onboarding_queue_containment_counts_what_the_bot_must_not_record() {
         nothing_about(bench, [OTHER_BOT.to_string()]).await;
         nothing_about(bench, (known..12).map(|n| (NEWCOMER + n).to_string())).await;
         nothing_about(bench, missed[known as usize..].iter().map(event_id)).await;
+    })
+    .await;
+}
+
+async fn opt_out(bench: &Bench, member: u64) {
+    let db = CutoverDb::from_pool(bench.db.pool().clone());
+    let (guild, member) = (server().to_string(), member.to_string());
+    opt_out_member(&db, &guild, &member, "queue-recovery-test")
+        .await
+        .unwrap();
+}
+
+/// A member opts out and is erased. Only the opt-out stays, so that nothing new is
+/// recorded about them. In the pause they join, write, get kicked and banned, and
+/// leave. The moderator who does it is on record, and also bans [`MEMBER`], who is
+/// too. Containment counts everything, and the bot stores only the ban of [`MEMBER`].
+#[tokio::test]
+async fn onboarding_queue_opted_out_member_who_was_erased_does_not_come_back() {
+    in_every_pause(&[Pause::Restart], async |_, bench, first| {
+        let erased = ERASED.to_string();
+        opt_out(bench, ERASED).await;
+        bench.erase(ERASED).await;
+        let only_the_opt_out = ["public.privacy_opt_out_audit", "public.privacy_opt_outs"];
+        assert_eq!(tables_with(bench, &erased).await, only_the_opt_out);
+
+        let now = now_millis_for_test();
+        bench.world().here.insert(STAYS, now);
+        bench.world().roles.insert(STAYS, MODERATOR_ROLE);
+        let mut kick = bans(first + 5, STAYS, ERASED);
+        kick["d"]["action_type"] = 20.into();
+        let missed = [
+            join(first, ERASED, now),
+            says(first + 1, ERASED, FORBIDDEN),
+            bans(first + 2, STAYS, MEMBER),
+            bans(first + 3, STAYS, ERASED),
+            bans(first + 4, STAYS, ERASED),
+            kick,
+            bans(first + 6, STAYS, ERASED),
+            bans(first + 7, ERASED, MEMBER),
+            left(first + 8, ERASED),
+        ];
+        let before = (bench.welcomed(), bench.goodbyes());
+        let protection = protects_after(bench, &missed).await;
+
+        assert_eq!(tables_with(bench, &erased).await, only_the_opt_out);
+        let passed_over = [1, 3, 4, 5, 6, 7].map(|n: usize| event_id(&missed[n]));
+        nothing_about(bench, passed_over).await;
+        assert_eq!((bench.welcomed(), bench.goodbyes()), before);
+        let control = tables_with(bench, &event_id(&missed[2])).await;
+        if is_staging() {
+            assert_eq!(control, ["public.containment_events", "public.event_store"]);
+            let [alert] = protection.alerts.as_slice() else {
+                panic!("{protection:?}");
+            };
+            assert!(alert.contains("heat 5/5"), "{alert}");
+            assert!(alert.contains(&format!("Executor: `{STAYS}`")), "{alert}");
+            assert!(alert.contains("target: `unknown`"), "{alert}");
+            assert!(!alert.contains(&erased), "{alert}");
+            assert_eq!(protection.deleted, [event_id(&missed[1])]);
+            assert_eq!(protection.roles_taken.len(), 1, "{protection:?}");
+        } else {
+            assert_eq!(control, ["public.event_store"]);
+            assert_eq!(protection, Protection::default());
+        }
+    })
+    .await;
+}
+
+/// A member who uses music opts out. In the pause somebody else is erased, and a
+/// moderator kicks the member. Their music goes because they left. Who was kicked is
+/// not recorded, because the bot cannot tell them from an erased member.
+#[tokio::test]
+async fn onboarding_queue_kick_of_an_opted_out_member_only_deletes_their_music() {
+    in_every_pause(&[Pause::Erasure], async |_, bench, first| {
+        opt_out(bench, MEMBER).await;
+        assert_eq!(on_record(bench, MEMBER).await["music settings"], 1);
+        bench.world().here.remove(&MEMBER);
+        let mut kick = bans(first, STAYS, MEMBER);
+        kick["d"]["action_type"] = 20.into();
+        let missed = [kick, left(first + 1, MEMBER)];
+        let before = bench.goodbyes();
+        assert_eq!(
+            protects_after(bench, &missed).await,
+            Protection::default(),
+            "one kick is no attack"
+        );
+        assert_eq!(on_record(bench, MEMBER).await["music settings"], 0);
+        assert_eq!(mentions(bench, MEMBER).await, 0);
+        nothing_about(bench, [event_id(&missed[0])]).await;
+        assert_eq!(bench.goodbyes(), before);
     })
     .await;
 }

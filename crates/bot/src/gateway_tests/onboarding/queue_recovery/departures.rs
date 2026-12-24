@@ -139,7 +139,7 @@ async fn uses_music(bench: &Bench, member: u64) {
 }
 
 /// What the bot has on record about a member of this server.
-async fn on_record(bench: &Bench, member: u64) -> Value {
+pub(super) async fn on_record(bench: &Bench, member: u64) -> Value {
     sqlx::query_scalar(
         "SELECT jsonb_build_object(
              'here', (SELECT left_at IS NULL FROM members
