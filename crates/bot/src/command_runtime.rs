@@ -192,13 +192,16 @@ pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 /// cannot starve moderation. `BUSY` carries the one-call "busy" replies.
 /// `REACTIONS` keeps self-role reaction bursts off the message lane, so neither
 /// burst can discard the other's automations.
-pub(crate) const DISPATCH_LIMITS: [usize; 6] = [16, 16, 2, 8, 8, 8];
+/// `TEXT_COMMANDS` takes every `!word` message. An answer keeps its slot while it
+/// waits for the send lane, so a burst of them must not use up `MESSAGES`.
+pub(crate) const DISPATCH_LIMITS: [usize; 7] = [16, 16, 2, 8, 8, 8, 64];
 pub(crate) const LANE_MESSAGES: usize = 0;
 pub(crate) const LANE_INTERACTIONS: usize = 1;
 const LANE_REGISTRY: usize = 2;
 pub(crate) const LANE_PRIVILEGED: usize = 3;
 pub(crate) const LANE_BUSY: usize = 4;
 pub(crate) const LANE_REACTIONS: usize = 5;
+pub(crate) const LANE_TEXT_COMMANDS: usize = 6;
 
 const _: () = assert!(
     PER_USER_IN_FLIGHT < DISPATCH_LIMITS[LANE_REACTIONS],
@@ -233,8 +236,13 @@ impl DispatchTasks {
     fn record_drop(&mut self, lanes: &[usize], reason: &'static str, message: &'static str) {
         for &lane in lanes {
             self.drops[lane] = self.drops[lane].saturating_add(1);
+            let label = if lane == LANE_TEXT_COMMANDS {
+                LANE_MESSAGES
+            } else {
+                lane
+            };
             two_bot_core::metrics::global()
-                .dispatch_drop(two_bot_core::metrics::DISPATCH_LANES[lane]);
+                .dispatch_drop(two_bot_core::metrics::DISPATCH_LANES[label]);
         }
         let now = std::time::Instant::now();
         let due = self
@@ -247,7 +255,12 @@ impl DispatchTasks {
     }
 }
 
-const _: () = assert!(two_bot_core::metrics::DISPATCH_LANES.len() == DISPATCH_LIMITS.len());
+/// Every lane has its own drop label, except that a refused text command counts
+/// as a refused message.
+const _: () = assert!(
+    two_bot_core::metrics::DISPATCH_LANES.len() == LANE_TEXT_COMMANDS
+        && DISPATCH_LIMITS.len() == LANE_TEXT_COMMANDS + 1
+);
 
 /// Cancels admitted work on gateway exit, including supervisor cancellation.
 /// Interrupted channel effects retain their durable claims for reconciliation.
@@ -1300,7 +1313,11 @@ impl CommandRuntime {
                 }
                 let runtime = Arc::clone(self);
                 let message = Message::clone(Deref::deref(message.as_ref()));
-                self.spawn(LANE_MESSAGES, async move {
+                let lane = match two_bot_core::trigger_word(&message.content) {
+                    Some(_) => LANE_TEXT_COMMANDS,
+                    None => LANE_MESSAGES,
+                };
+                self.spawn(lane, async move {
                     two_bot_discord::flow::in_message_flow(&message, async {
                         if let Some(custom) = runtime.gateway_commands.get() {
                             custom.handle_message(&message, verdict).await;
@@ -2335,8 +2352,11 @@ impl CommandRuntime {
                 {
                     Ok(true) => {
                         if let Some(previous) = grant.previous_message_id {
-                            self.delete_quiet(&channel_id, &previous, RETIRE_REASON)
-                                .await;
+                            Self::log_failed_cleanup(
+                                self.executor
+                                    .delete_replaced_sticky(&channel_id, &previous, RETIRE_REASON)
+                                    .await,
+                            );
                         }
                         self.audit(
                             &guild_id,
@@ -3109,19 +3129,23 @@ impl CommandRuntime {
         }
     }
 
-    /// Best-effort message delete: cleanup failures are logged, never fatal
-    /// (legacy swallows them the same way).
-    async fn delete_quiet(&self, channel_id: &str, message_id: &str, reason: &str) {
-        if let Err(err) = self
-            .executor
-            .delete_message(channel_id, message_id, reason)
-            .await
-        {
+    /// Cleanup failures are logged, never fatal (legacy swallows them the same way).
+    fn log_failed_cleanup(deleted: Result<(), DiscordError>) {
+        if let Err(err) = deleted {
             warn!(
                 reason = discord_class(&err),
                 "sticky cleanup delete failed; continuing"
             );
         }
+    }
+
+    /// Best-effort message delete in one attempt.
+    async fn delete_quiet(&self, channel_id: &str, message_id: &str, reason: &str) {
+        Self::log_failed_cleanup(
+            self.executor
+                .delete_message(channel_id, message_id, reason)
+                .await,
+        );
     }
 
     /// Release this attempt's claim after a definitive outcome; failure

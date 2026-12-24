@@ -4478,9 +4478,9 @@ mod tests {
             "CaptureOnly prefix candidate is counted by the worker path"
         );
         assert_eq!(
-            runtime.lane_in_flight(crate::command_runtime::LANE_MESSAGES),
+            runtime.lane_in_flight(crate::command_runtime::LANE_TEXT_COMMANDS),
             0,
-            "refused prefix telemetry starts no message-lane work"
+            "refused prefix telemetry starts no text command work"
         );
         let accept_event = message_event("4000000000000000002", STAGING_GUILD_ID);
         assert_eq!(
