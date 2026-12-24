@@ -21,7 +21,7 @@ use crate::community_classifier::classifier_config_from_live;
 use crate::membership::{is_foreign_return, written_return, Membership};
 use crate::onboarding::OnboardingJob;
 
-use futures_util::StreamExt as _;
+use futures_util::{FutureExt as _, StreamExt as _};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
@@ -811,6 +811,39 @@ impl ReceivedDispatch {
             capture_guild: None,
             lifecycle_guild: None,
         }
+    }
+}
+
+/// How long reception may go on emptying the resumed connection once RESUMED
+/// is saved. Discord takes no reply to a press after three seconds.
+const COLD_RESUME_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A cold RESUME replayed missed dispatches but cannot populate a fresh cache
+/// or list the servers, so a new session follows. Dispatches keep arriving on
+/// the resumed connection until then, and only this process can still read them.
+enum ColdResume {
+    /// RESUMED is on its way through the ordered writer.
+    Saving(tokio::sync::oneshot::Receiver<()>),
+    /// RESUMED is saved. Read what already arrived, but not past this time.
+    CatchingUp(tokio::time::Instant),
+}
+
+impl ColdResume {
+    /// Wait for the save, then allow [`COLD_RESUME_CATCH_UP`] from there.
+    /// `false`: the writer stopped without saving.
+    async fn saved(&mut self) -> bool {
+        if let Self::Saving(committed) = self {
+            if committed.await.is_err() {
+                return false;
+            }
+            *self = Self::CatchingUp(tokio::time::Instant::now() + COLD_RESUME_CATCH_UP);
+        }
+        true
+    }
+
+    /// The time to catch up is over, even if more dispatches are waiting.
+    fn overdue(&self) -> bool {
+        matches!(self, Self::CatchingUp(until) if tokio::time::Instant::now() >= *until)
     }
 }
 
@@ -2110,7 +2143,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             CHECKPOINT_IO_MAX,
             crate::gateway_metrics::Observer::default(),
             restart,
-            None::<tokio::sync::oneshot::Receiver<()>>,
+            None::<ColdResume>,
             live,
             seeding_tick,
             activity_tick,
@@ -2147,27 +2180,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let membership = membership.clone();
             async move {
                 let work: Result<Option<ReceivedWork>, sqlx::Error> = async {
-                    if let Some(committed) = bootstrap.take() {
-                        // A cold RESUME replayed missed dispatches but cannot
-                        // populate a fresh cache or list the servers. IDENTIFY
-                        // only once RESUMED has committed; READY + GuildCreate
-                        // then rebuild both.
-                        if committed.await.is_err() {
-                            return Ok(None);
-                        }
-                        disconnect_live(live.as_deref()).await;
-                        transport_disconnected(&state, &generation, &generation_wake).await;
-                        voice_disconnected(voice.as_ref());
-                        // Twilight consumes the boot session from config on
-                        // construction; the config clone starts a fresh IDENTIFY.
-                        restart.interrupted();
-                        shard = Shard::with_config(shard.id(), shard.config().clone());
-                        info!("cold resume committed; requesting voice snapshot via identify");
-                    }
                     let mut reconnect_failures = 0u32;
                     loop {
+                        // A steady stream of dispatches must not hide the save.
+                        if let Some(resume) = bootstrap.as_mut() {
+                            if resume.saved().now_or_never() == Some(false) {
+                                return Ok(None);
+                            }
+                        }
+                        let mut identify = bootstrap.as_ref().is_some_and(ColdResume::overdue);
                         let next = tokio::select! {
                             biased;
+                            () = std::future::ready(()), if identify => None,
                             _ = activity_tick.tick(), if !activity.is_empty() => {
                                 if let Some(cursor) = received.clone() {
                                     liveness.covered();
@@ -2176,12 +2200,34 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 continue;
                             }
                             next = shard.next() => next,
+                            // Nothing more has arrived on the resumed connection.
+                            saved = async { bootstrap.as_mut().expect("cold resume").saved().await }, if bootstrap.is_some() => {
+                                if !saved {
+                                    return Ok(None);
+                                }
+                                identify = true;
+                                None
+                            }
                             _ = seeding_tick.tick(), if voice.is_some() => {
                                 return Ok(Some(ReceivedWork::VoiceSeedingCheckpoint(
                                     tokio::time::Instant::now(), generation.load(Ordering::Acquire),
                                 )));
                             }
                         };
+                        if identify {
+                            // IDENTIFY only now that RESUMED has committed; READY +
+                            // GuildCreate then rebuild the cache and server list.
+                            bootstrap = None;
+                            disconnect_live(live.as_deref()).await;
+                            transport_disconnected(&state, &generation, &generation_wake).await;
+                            voice_disconnected(voice.as_ref());
+                            // Twilight consumes the boot session from config on
+                            // construction; the config clone starts a fresh IDENTIFY.
+                            restart.interrupted();
+                            shard = Shard::with_config(shard.id(), shard.config().clone());
+                            info!("cold resume committed; requesting voice snapshot via identify");
+                            continue;
+                        }
                         let item = match next {
                             Some(item) => item,
                             None => {
@@ -2225,7 +2271,11 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             let rejected = matches!(message, Message::Close(Some(ref frame)) if matches!(frame.code, 4007 | 4009));
                             let clear = rejected || shard.session().is_none();
                             if rejected { shard = Shard::with_config(shard.id(), shard.config().clone()); }
-                            if clear { return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity)))); }
+                            if clear {
+                                // The session is gone, so an IDENTIFY follows anyway.
+                                bootstrap = None;
+                                return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity))));
+                            }
                             continue;
                         };
                         let observed_at = two_bot_core::now_iso();
@@ -2261,7 +2311,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             })?;
                             transport_disconnected(&state, &generation, &generation_wake).await;
                             voice_disconnected(voice.as_ref());
-                            if invalidates_session(resumable) { return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity)))); }
+                            if invalidates_session(resumable) {
+                                bootstrap = None;
+                                return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity))));
+                            }
                         }
                         if header.op == 11 && liveness.confirmed.load(Ordering::Acquire) {
                             let now_ms = two_bot_core::funnel::now_millis_for_test();
@@ -2557,7 +2610,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 voice.as_ref().is_some_and(|voice| voice.needs_bootstrap(pipeline.cache()))) {
                                 let (sender, receiver) = tokio::sync::oneshot::channel();
                                 committed = Some(sender);
-                                bootstrap = Some(receiver);
+                                bootstrap = Some(ColdResume::Saving(receiver));
                             }
                         }
                         let extra_capture = (extra_capture.is_some() || (!activity.is_empty()
