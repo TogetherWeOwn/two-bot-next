@@ -1083,8 +1083,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         return;
       }
       if (!page.closed) {
+        // Shared again only once this check passes: a later check cannot vouch for a page this one could not.
+        shared.page = undefined;
         if (!await proven()) return this.#retire(card.marker);
         page.closed = true;
+        shared.page = page;
       }
       const begun = card.begun ?? card.started;
       const settled = card.state !== "unresolved" || scan >= begun + SETTLED_MS;
