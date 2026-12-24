@@ -8,7 +8,7 @@
 //! so: an import brings one without the purge, and
 //! [`opt_out_member`](super::opt_out_member) deletes nothing if there is one.
 //!
-//! Older opt-outs purged only [`ALWAYS_PURGED`], and the rest stays until retention
+//! Older opt-outs purged only `ALWAYS_PURGED`, and the rest stays until retention
 //! removes it. Whatever the previous database keeps of an opted-out member in the
 //! other tables is such a rest, so it stays here too.
 

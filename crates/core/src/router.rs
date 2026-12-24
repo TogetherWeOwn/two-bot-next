@@ -2270,4 +2270,32 @@ mod tests {
             );
         }
     }
+
+    /// Regression for #3224: preparing a list changed who answers `/music`, so a list that
+    /// Discord refused left the command unanswered.
+    #[test]
+    fn only_a_command_list_discord_accepted_changes_who_answers_music() {
+        let saved = |name: &str| CustomCommand {
+            name: name.to_owned(),
+            description: "Stored custom row".to_owned(),
+            enabled: true,
+        };
+        for lyrics in [false, true] {
+            let router = router();
+            router.enable_music(lyrics);
+            let built_in = router.publish_set(&[]).unwrap();
+            assert!(!router.music_owns_command("music"), "nothing accepted yet");
+            router.confirm_music_publication(&built_in);
+            assert!(router.music_owns_command("music"));
+
+            let other = router.publish_set(&[saved("faq")]).unwrap();
+            router.confirm_music_publication(&other);
+            assert!(router.music_owns_command("music"), "/faq is not /music");
+
+            let custom = router.publish_set(&[saved("music")]).unwrap();
+            assert!(router.music_owns_command("music"), "only prepared");
+            router.confirm_music_publication(&custom);
+            assert!(!router.music_owns_command("music"));
+        }
+    }
 }

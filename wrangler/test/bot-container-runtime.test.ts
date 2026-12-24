@@ -119,3 +119,20 @@ test("a storage outage after a confirmed native stop still reports the stop", as
   await bot.destroy();
   assert.equal(container.running, false);
 });
+
+test("only the metrics scrape asks the container to compress its reply", async t => {
+  const { open, container } = harness(t);
+  const bot = open();
+  await bot.start(undefined, { waitInterval: 1 });
+  const asked: Record<string, string | null> = {};
+  t.mock.method(container, "getTcpPort", () => ({
+    fetch: async (url: string, request?: Request) => {
+      asked[new URL(url).pathname] = new Headers(request?.headers).get("accept-encoding");
+      return new Response("ok");
+    },
+  }));
+  await bot.containerFetch("http://c/metrics", { headers: { "x-kept": "1" }, signal: AbortSignal.timeout(5_000) });
+  await bot.containerFetch("http://c/readyz");
+  assert.equal(asked["/metrics"], "gzip");
+  assert.equal(asked["/readyz"], null);
+});
