@@ -2,7 +2,9 @@
 //! import. Each story says what a member did before the backup and after it.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
+use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use two_bot_core::backup::dump::{dump, restore};
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
@@ -159,7 +161,14 @@ impl Database {
         let test_db = TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
             .await
             .expect("disposable migrated database");
-        let db = CutoverDb::from_pool(test_db.pool().clone());
+        // The command has one connection to each database.
+        let one = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(test_db.pool().connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let db = CutoverDb::from_pool(one);
         Self { test_db, db }
     }
 

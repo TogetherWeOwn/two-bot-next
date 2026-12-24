@@ -230,13 +230,29 @@ pub async fn repeat_after_restore(
     previous: &CutoverDb,
     mode: ErasureMode<'_>,
 ) -> Result<Repeated, RepeatError> {
-    let mut locks = (
+    let mut locks = [
         restored.pool().acquire().await?.detach(),
         previous.pool().acquire().await?.detach(),
-    );
-    lock(&mut locks.0).await?;
-    lock(&mut locks.1).await?;
+    ];
+    let result = async {
+        for connection in &mut locks {
+            lock(connection).await?;
+        }
+        repeat(restored, previous, mode).await
+    }
+    .await;
+    // Otherwise the server keeps the lock until it notices that the connection is gone.
+    for connection in &mut locks {
+        let _ = connection.execute("SELECT pg_advisory_unlock_all()").await;
+    }
+    result
+}
 
+async fn repeat(
+    restored: &CutoverDb,
+    previous: &CutoverDb,
+    mode: ErasureMode<'_>,
+) -> Result<Repeated, RepeatError> {
     let evidence = Evidence::read(previous).await?;
     let work = Work::left_in(restored, &evidence).await?;
     let mut repeated = Repeated {
