@@ -3237,15 +3237,17 @@ TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT +
   read, so a hide counts for every command sent after it is saved. Any change on the website
   withholds the boards until its 10-minute job delivers the new list. That job
   pages `scheduled.failing` for `leaderboard:hides` when the bot refuses. A retry
-  or late delivery of a list the bot already holds is not refused. Fix that
-  delivery, or the website if it is down.
+  or late delivery of a list the bot already holds is skipped, not refused, and
+  does not page. Fix that delivery, or the website if it is down.
 - Staff have not [confirmed support coverage](#confirm-support-coverage). Until
   then the website's Sparks board and profile voice line are withheld as well.
 - A server purge deleted this server's hides here (the server is in
   `web_contract_meta.purged_guild_ids`). Nothing shows whose they were, so both services'
   boards, ranks and the website's profile voice line for that server stay closed in this
   database for good. Confirming coverage is refused, and no website list, restart or
-  restore opens them. Other servers are not affected.
+  restore opens them. Other servers are not affected. The website's list and its single
+  hides for that server are refused before anything is stored. The website logs
+  `leaderboard_hides.guild_purged` at most once per run and does not page.
 - The website's list or the staff confirmation was given while the database served
   another server (`web_contract_meta.hides_guild_id`). Both steps count again once given
   for this one.
@@ -3412,7 +3414,9 @@ What closes the boards depends on the kind of backup:
 - **The bot's own archive**, restored with `two-bot restore`. The restore clears the
   website's list time and the support coverage, so both services withhold their boards.
   It keeps every purged server the target already lists, beside those in the archive.
-  Go to [Reconcile and reopen](#reconcile-and-reopen).
+  The archive is older than the purge of any server only the target lists, so that
+  server's rows are back. The restore queues its purge again and prints how many it
+  queued. Go to [Reconcile and reopen](#reconcile-and-reopen).
 - **A copy of the whole database**, such as a provider backup, a point-in-time recovery, a
   restored branch or a `pg_dump`. It keeps the list time and the old confirmation. The
   website opens its boards as soon as it reads the copy. The boards here open too, at once
@@ -3446,15 +3450,35 @@ What closes the boards depends on the kind of backup:
 2. Replace the restored `leaderboard_hides` and `privacy_opt_outs` rows with the current
    rows from the old database. Compare both sides before the bot or the website uses the
    restored one. They must be the same, so a choice that a member cleared is gone too.
-   Add every server in the old database's `web_contract_meta.purged_guild_ids` to the
-   restored one's, keeping its own, so a purge from after the backup still closes that
-   server. Its boards stay closed, but if the bot is not in that server, its rows are back
-   from the backup and no purge is queued. Tell the Privacy owner before you go on.
-3. Start the bot and the website on the restored database. `/leaderboard`, `/rank` and the
-   website's member board must all answer "unavailable".
-4. Wait for the website's next 10-minute list. `web_list` in `web_v1.leaderboard_visibility`
-   must be later than the start in step 3, and the website's `/leaderboards/discord-sync`
-   must answer that same time.
+   Then close every server the old database purged. Read its list, then run both
+   statements in one transaction on the restored database with that list. The restored
+   rows of a server it lacks are from before the purge, so its purge is queued again:
+
+   ```sql
+   -- On the old database.
+   SELECT purged_guild_ids FROM web_contract_meta;
+   -- On the restored database, with that list.
+   BEGIN;
+   INSERT INTO retention_guild_purge_queue (guild_id)
+   SELECT listed.guild FROM unnest('<list>'::text[]) AS listed(guild), web_contract_meta meta
+    WHERE meta.singleton AND listed.guild <> ALL (meta.purged_guild_ids)
+   ON CONFLICT (guild_id) DO NOTHING;
+   UPDATE web_contract_meta
+      SET purged_guild_ids = ARRAY(SELECT DISTINCT unnest(purged_guild_ids || '<list>'::text[]) ORDER BY 1)
+    WHERE singleton;
+   COMMIT;
+   ```
+3. Start the bot on the restored database and keep the website's Jobs Worker stopped.
+   `/leaderboard` and `/rank` must answer "unavailable". Wait for the retention run after
+   READY. Every server the restore or step 2 queued must have left
+   `retention_guild_purge_queue`. The run purges a server once Discord confirms that the
+   bot is out of it. A server the bot is in again is cancelled when Discord lists it after
+   the start. Its rows stay, as after any return, but its boards stay closed. The list
+   alone never purges a server. A server still queued is [a held
+   purge](#a-purge-that-waits-for-a-server-the-bot-is-in). Do not go on until it is resolved.
+4. Start the website. Its member board must answer "unavailable". Wait for its next
+   10-minute list. `web_list` in `web_v1.leaderboard_visibility` must be later than the
+   start, and the website's `/leaderboards/discord-sync` must answer that same time.
 5. Do all of [Confirm support coverage](#confirm-support-coverage) again, last. Two members
    of staff read the sources again and the Privacy owner agrees again. A confirmation, list
    or count from before the restore does not count. The boards open when you apply it.

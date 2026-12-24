@@ -514,49 +514,62 @@ pub async fn set_leaderboard_opt_out<'e>(
     Ok(result.rows_affected() == 1)
 }
 
+/// What became of a website list. Only [`WebHides::Applied`] stored it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebHides {
+    /// The list is now the stored one.
+    Applied,
+    /// This guild already holds a list at least as new. Nothing changed.
+    Superseded,
+    /// A guild purge emptied this guild here. Nothing changed, so no member ID
+    /// of a purged guild comes back.
+    GuildPurged,
+    /// Another guild's database, or a time over a minute ahead, which would
+    /// refuse every correct list until then. Nothing changed.
+    Refused,
+}
+
 /// Replace every website hide with the website's full list as of `as_of_ms`.
-/// Returns true once this guild holds this list or a newer one, so a retry or a
-/// late delivery is not a failure. Returns false, and changes nothing, when the
-/// database belongs to another guild or `as_of_ms` is over a minute ahead:
-/// storing that time would refuse every correct list until then. A list or staff
-/// confirmation given for another guild no longer counts.
+/// It decides under the same row lock a guild purge takes first, so a purge that
+/// commits first refuses the list, and one that commits after deletes it. A list
+/// or staff confirmation given for another guild no longer counts.
 pub async fn replace_web_hides(
     pool: &PgPool,
     guild: u64,
     as_of_ms: i64,
     members: &[String],
-) -> Result<bool, sqlx::Error> {
+) -> Result<WebHides, sqlx::Error> {
     let guild = guild.to_string();
     let as_of = format_iso_millis(as_of_ms);
     let mut tx = pool.begin().await?;
-    let newer = sqlx::query(
+    let state: Option<(bool, bool, bool)> = sqlx::query_as(
+        "SELECT $1 = ANY (purged_guild_ids),
+                COALESCE(guild_id, $1) = $1
+                    AND $2::text::timestamptz <= now() + interval '1 minute',
+                COALESCE(hides_guild_id = $1 AND web_hides_synced_at >= $2::text::timestamptz, false)
+         FROM web_contract_meta WHERE singleton FOR UPDATE",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match state {
+        Some((true, _, _)) => return Ok(WebHides::GuildPurged),
+        None | Some((false, false, _)) => return Ok(WebHides::Refused),
+        Some((false, true, true)) => return Ok(WebHides::Superseded),
+        Some((false, true, false)) => {}
+    }
+    sqlx::query(
         "UPDATE web_contract_meta
          SET web_hides_synced_at = $2::text::timestamptz, hides_guild_id = $1,
              support_hides_confirmed_at = CASE WHEN hides_guild_id = $1
                                                THEN support_hides_confirmed_at END
-         WHERE singleton AND COALESCE(guild_id, $1) = $1
-           AND (web_hides_synced_at IS NULL OR web_hides_synced_at < $2::text::timestamptz
-                OR hides_guild_id <> $1)
-           AND $2::text::timestamptz <= now() + interval '1 minute'",
+         WHERE singleton",
     )
     .bind(&guild)
     .bind(&as_of)
     .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        == 1;
-    if !newer {
-        return sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM web_contract_meta
-                            WHERE singleton AND COALESCE(guild_id, $1) = $1
-                              AND hides_guild_id = $1
-                              AND web_hides_synced_at >= $2::text::timestamptz)",
-        )
-        .bind(&guild)
-        .bind(&as_of)
-        .fetch_one(&mut *tx)
-        .await;
-    }
+    .await?;
     // A hide saved after the list was read is not missing from it.
     sqlx::query(
         "DELETE FROM leaderboard_hides
@@ -580,7 +593,7 @@ pub async fn replace_web_hides(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(WebHides::Applied)
 }
 
 /// Support hides recorded for the guild, and whether staff confirmed that they

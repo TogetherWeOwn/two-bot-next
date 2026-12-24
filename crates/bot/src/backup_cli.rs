@@ -606,6 +606,12 @@ async fn cmd_restore(args: &[String]) -> i32 {
             for (table, count) in &report.initialized_tables {
                 eprintln!("restore: WARNING: {table}: initialized {count} schema-required baseline row(s), not archived data");
             }
+            if report.queued_guild_purges > 0 {
+                eprintln!(
+                    "restore: {} server purge(s) queued again: the archive is older than their purge. Keep the website stopped until they finish (runbook: Restore a backup)",
+                    report.queued_guild_purges
+                );
+            }
             if report.missing_member_ban_ownership {
                 eprintln!(
                     "restore: old v3 dump has no member-ban ownership; acceptance not inferred"

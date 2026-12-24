@@ -67,6 +67,7 @@ Send a signed `POST /internal/actions` with `Idempotency-Key` and `{"action":"le
 Use canonical Discord ID strings. `guild_id` must match the receiver's `GUILD_ID`, and `discord_id` must identify the member authenticated by the signing caller.
 `true` sets the website's hide at once. `false` is recorded, but only the next [full list](#leaderboard-hides-sync) removes the hide, because a late `false` could show a member who hid again. Discord, support and analytics hides are never touched.
 The result echoes the original `opted_out` boolean. Retry with the same body, key and a fresh signed nonce.
+For a guild a purge emptied here it is `{"opted_out":false,"skipped":"guild_purged"}` and nothing is stored, not even the key, so the member's ID does not come back. The website treats it as delivered.
 Committed replays include `Idempotent-Replay: true`. A different valid body with the same caller and key returns `409 version_conflict`.
 
 ## Supporter role sync
@@ -82,7 +83,13 @@ Retry identical bytes with the original key and a fresh signed nonce. If the rec
 The website's 10-minute job sends every member who hides from leaderboards there:
 `{"action":"leaderboard_hides.sync","guild_id":"…","as_of":"2026-12-01T00:00:00.000Z","member_ids":["…"]}`.
 `as_of` is the website database time of the read. The bot replaces its website hides in one transaction and never touches the other sources. It needs no `Idempotency-Key`.
-The result is `{"applied":true}`, also for a retry or a late delivery once the bot holds this list or a newer one for the guild. It is `false`, with nothing changed, when `as_of` is more than a minute ahead or the database belongs to another guild.
+The result is `{"applied":true}` only when the bot stored this list. Otherwise `applied` is `false` and nothing changed:
+
+- `"skipped":"superseded"` for a retry or a late delivery once the bot holds this list or a newer one for the guild. The website does not page.
+- `"skipped":"guild_purged"` for a guild a purge emptied here, whatever the database serves now. The website logs `leaderboard_hides.guild_purged` and does not page or retry early.
+- No `skipped` when `as_of` is more than a minute ahead or the database belongs to another guild. The website pages.
+
+The bot decides under the row lock that a guild purge takes first, so a list either lands before the purge, which then deletes it, or is refused.
 `/leaderboard` and `/rank` answer that they are unavailable until the website [confirms](bot-site-contract.md) that the stored list matches what its members have saved, so nobody is shown while a change is on its way.
 Web Jobs scope always accepts this action. The general staging receiver accepts it with the `leaderboard_opt_out` gate.
 

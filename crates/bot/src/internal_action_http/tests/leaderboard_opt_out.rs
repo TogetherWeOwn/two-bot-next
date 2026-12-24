@@ -163,7 +163,7 @@ async fn hides_sync_replaces_the_list_retries_safely_and_refuses_bad_scope() {
         .execute(db.pool())
         .await
         .unwrap();
-    let hide = body(5_000, listed);
+    let hide = body(5_000, listed.clone());
     let (status, _, _) = send(&enabled, &hide).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     let synced: bool =
@@ -177,17 +177,50 @@ async fn hides_sync_replaces_the_list_retries_safely_and_refuses_bad_scope() {
         .await
         .unwrap();
 
-    // A retry or a late older list is already done, so the website does not page.
-    for (body, hidden) in [
-        (&hide, true),
-        (&hide, true),
-        (&body(8_000, json!([])), true),
-        (&body(1_000, json!([])), false),
+    // A retry or a late older list is skipped, never applied, and does not page.
+    let superseded = json!({"applied": false, "skipped": "superseded"});
+    for (body, result, hidden) in [
+        (&hide, json!({"applied": true}), true),
+        (&hide, superseded.clone(), true),
+        (&body(8_000, json!([])), superseded, true),
+        (&body(1_000, json!([])), json!({"applied": true}), false),
     ] {
         let (status, _, answer) = send(&enabled, body).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(answer["result"], json!({"applied": true}));
+        assert_eq!(answer["result"], result);
         assert_eq!(preference(&db).await, hidden);
     }
+
+    // After a purge of this server no list or single hide stores its member IDs.
+    sqlx::query("UPDATE web_contract_meta SET purged_guild_ids = ARRAY[$1]")
+        .bind(staging_guild())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let purged = json!({"applied": false, "skipped": "guild_purged"});
+    for age_ms in [500, 1_000, 9_000] {
+        let (status, _, answer) = send(&enabled, &body(age_ms, listed.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["result"], purged);
+    }
+    let out = payload(true).to_string();
+    for _ in 0..2 {
+        let (status, _, reply) = answer(enabled.clone(), signed(&out, "old", "purged-hide")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            reply["result"],
+            json!({"opted_out": false, "skipped": "guild_purged"})
+        );
+    }
+    assert!(!preference(&db).await);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM internal_idempotency WHERE target_id = $1)
+              + (SELECT count(*) FROM internal_action_log WHERE target_id = $1)",
+    )
+    .bind(MEMBER.to_string())
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(kept, 0, "no claim or audit names the member");
     db.close().await.unwrap();
 }

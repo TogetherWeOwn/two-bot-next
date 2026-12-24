@@ -2638,13 +2638,20 @@ async fn write_leaderboard_opt_out(
     if state.draining.load(Ordering::SeqCst) {
         return reject(Failure::code(ErrorCode::InProgress));
     }
+    use two_bot_core::internal_action_store::LeaderboardOptOutWrite;
     let replayed = match state
         .store
         .write_leaderboard_opt_out(&identity, request)
         .await
     {
-        Ok(Some(replayed)) => replayed,
-        Ok(None) => return reject(Failure::code(ErrorCode::VersionConflict)),
+        Ok(LeaderboardOptOutWrite::Stored { replayed }) => replayed,
+        Ok(LeaderboardOptOutWrite::KeyReused) => {
+            return reject(Failure::code(ErrorCode::VersionConflict))
+        }
+        // The bot holds no preference for this guild, and the website needs no retry.
+        Ok(LeaderboardOptOutWrite::GuildPurged) => {
+            return event_read_response(json!({"opted_out": false, "skipped": "guild_purged"}), id)
+        }
         Err(InternalStoreError::TransitionRefused) => return reject(Failure::reconciliation()),
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
@@ -2660,7 +2667,9 @@ async fn write_leaderboard_opt_out(
     wire
 }
 
-/// Replace the website's hides. `applied` is false when a newer list already landed.
+/// Replace the website's hides. `applied` is true only when this list was stored.
+/// `skipped` tells the website that nothing is wrong (`superseded`) or that this
+/// database refuses the guild for good (`guild_purged`).
 async fn sync_leaderboard_hides(
     state: &ReceiverState,
     decision: &AuthDecision,
@@ -2683,7 +2692,8 @@ async fn sync_leaderboard_hides(
     if state.draining.load(Ordering::SeqCst) {
         return reject(Failure::code(ErrorCode::InProgress));
     }
-    let applied = match two_bot_core::voice_seeding_store::replace_web_hides(
+    use two_bot_core::voice_seeding_store::{replace_web_hides, WebHides};
+    let outcome = match replace_web_hides(
         state.store.pool(),
         request.guild_id,
         request.as_of_ms,
@@ -2691,13 +2701,19 @@ async fn sync_leaderboard_hides(
     )
     .await
     {
-        Ok(applied) => applied,
+        Ok(outcome) => outcome,
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
     state
         .action_metrics()
         .internal_action(internal_family(action), "executed");
-    event_read_response(json!({"applied": applied}), id)
+    let result = match outcome {
+        WebHides::Applied => json!({"applied": true}),
+        WebHides::Superseded => json!({"applied": false, "skipped": "superseded"}),
+        WebHides::GuildPurged => json!({"applied": false, "skipped": "guild_purged"}),
+        WebHides::Refused => json!({"applied": false}),
+    };
+    event_read_response(result, id)
 }
 
 /// Mutating `event.upsert` / `event.cancel`: validate the caller's `event_key`

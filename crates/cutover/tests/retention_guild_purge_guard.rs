@@ -12,7 +12,7 @@
 
 use sqlx::PgPool;
 use two_bot_core::leveling_store::seasonal_leaderboard;
-use two_bot_core::voice_seeding_store::{replace_web_hides, set_support_coverage};
+use two_bot_core::voice_seeding_store::{replace_web_hides, set_support_coverage, WebHides};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::retention::{
     handle_guild_delete, request_user_deletion, run_retention, RetentionMode, RetentionReport,
@@ -516,7 +516,9 @@ async fn guild_purge_closes_that_guild_for_good_and_no_other() {
         for (step, guild) in [GONE_GUILD, OTHER_GUILD].into_iter().enumerate() {
             let id: u64 = guild.parse().unwrap();
             let at = now_ms + step as i64;
-            let landed = replace_web_hides(pool, id, at, &[]).await.unwrap();
+            let landed = replace_web_hides(pool, id, at, &[MEMBER.to_owned()])
+                .await
+                .unwrap();
             let confirmed = set_support_coverage(pool, id, true).await.unwrap();
             let list = two_bot_core::funnel::format_iso_millis(at);
             let board = seasonal_leaderboard(pool, guild, SEASON, 25, Some(&list))
@@ -528,9 +530,16 @@ async fn guild_purge_closes_that_guild_for_good_and_no_other() {
                 });
             let serves = bound_to.is_none_or(|bound| bound == guild);
             let opens = serves && guild == OTHER_GUILD;
+            // The purged guild's list is refused whatever the binding, and no
+            // member ID of it comes back.
+            let outcome = match (guild == GONE_GUILD, serves) {
+                (true, _) => WebHides::GuildPurged,
+                (false, true) => WebHides::Applied,
+                (false, false) => WebHides::Refused,
+            };
             assert_eq!(
                 (landed, confirmed),
-                (serves, opens),
+                (outcome, opens),
                 "{guild} bound to {bound_to:?}"
             );
             match board {
@@ -541,6 +550,9 @@ async fn guild_purge_closes_that_guild_for_good_and_no_other() {
                 Err(_) => assert!(!opens, "{guild} bound to {bound_to:?} stays closed"),
             }
         }
+        let gone_hides =
+            "SELECT count(*) FROM leaderboard_hides WHERE guild_id = '333333333333333333'";
+        assert_eq!(count(pool, gone_hides).await, 0, "bound to {bound_to:?}");
 
         // What the website reads, as counter and event writes bind each guild.
         for guild in [GONE_GUILD, OTHER_GUILD, NEVER_PURGED] {

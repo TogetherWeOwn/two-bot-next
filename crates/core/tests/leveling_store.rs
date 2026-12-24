@@ -19,7 +19,7 @@ use two_bot_core::leveling::{
 use two_bot_core::leveling_store as store;
 use two_bot_core::voice_seeding_store::{
     leaderboard_opted_out, replace_web_hides, set_leaderboard_opt_out, set_support_coverage,
-    support_coverage, HideSource,
+    support_coverage, HideSource, WebHides,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -457,34 +457,43 @@ async fn boards_need_the_confirmed_website_list_and_confirmed_support_coverage(
     assert!(withheld(None).await, "never synced");
 
     let list = [A.to_owned(), A.to_owned()];
-    assert!(
-        !replace_web_hides(pool, guild, clock + 120_000, &list).await?,
+    assert_eq!(
+        replace_web_hides(pool, guild, clock + 120_000, &list).await?,
+        WebHides::Refused,
         "a list from the future would block every correct one"
     );
-    assert!(replace_web_hides(pool, guild, clock - 5_000, &list).await?);
+    assert_eq!(
+        replace_web_hides(pool, guild, clock - 5_000, &list).await?,
+        WebHides::Applied
+    );
     assert!(hidden().await? && !withheld(Some(clock - 5_000)).await);
     assert!(withheld(None).await, "the website did not confirm the list");
     assert!(
         withheld(Some(clock - 6_000)).await,
         "it confirmed another list"
     );
-    assert!(
-        replace_web_hides(pool, guild, clock - 5_000, &[]).await?,
-        "a repeated delivery is already done"
-    );
-    assert!(
-        replace_web_hides(pool, guild, clock - 9_000, &[]).await?,
-        "a late older list is already superseded"
-    );
+    for late in [clock - 5_000, clock - 9_000] {
+        assert_eq!(
+            replace_web_hides(pool, guild, late, &[]).await?,
+            WebHides::Superseded,
+            "a repeated or older list is skipped, never applied"
+        );
+    }
     assert!(
         hidden().await? && !withheld(Some(clock - 5_000)).await,
         "neither changed anything"
     );
-    assert!(replace_web_hides(pool, guild, clock - 1_000, &[]).await?);
+    assert_eq!(
+        replace_web_hides(pool, guild, clock - 1_000, &[]).await?,
+        WebHides::Applied
+    );
     assert!(!hidden().await?);
 
     set_leaderboard_opt_out(pool, guild, member, HideSource::Web, true).await?;
-    assert!(replace_web_hides(pool, guild, clock - 500, &[]).await?);
+    assert_eq!(
+        replace_web_hides(pool, guild, clock - 500, &[]).await?,
+        WebHides::Applied
+    );
     assert!(hidden().await?, "a hide saved after the read survives it");
 
     assert!(set_support_coverage(pool, guild, false).await?);
@@ -500,11 +509,49 @@ async fn boards_need_the_confirmed_website_list_and_confirmed_support_coverage(
     sqlx::raw_sql("UPDATE web_contract_meta SET guild_id = '2'")
         .execute(pool)
         .await?;
-    assert!(!replace_web_hides(pool, guild, clock, &[]).await?);
+    assert_eq!(
+        replace_web_hides(pool, guild, clock, &[]).await?,
+        WebHides::Refused
+    );
     assert!(!set_support_coverage(pool, guild, true).await?);
     assert!(
         withheld(Some(clock - 500)).await,
         "another guild's database"
+    );
+
+    // Once a purge emptied the guild, no list of it lands again: fresh, repeated
+    // or older, unbound, bound to it or to another guild. Another guild's list
+    // still lands.
+    sqlx::query("DELETE FROM leaderboard_hides")
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE web_contract_meta SET purged_guild_ids = ARRAY[$1]")
+        .bind(GUILD)
+        .execute(pool)
+        .await?;
+    for bound in [None, Some("2"), Some(GUILD)] {
+        sqlx::query("UPDATE web_contract_meta SET guild_id = $1")
+            .bind(bound)
+            .execute(pool)
+            .await?;
+        for at in [clock, clock - 500, clock - 9_000] {
+            assert_eq!(
+                replace_web_hides(pool, guild, at, &list).await?,
+                WebHides::GuildPurged
+            );
+        }
+    }
+    assert!(
+        !hidden().await?,
+        "no member ID of the purged guild came back"
+    );
+    sqlx::query("UPDATE web_contract_meta SET guild_id = NULL")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        replace_web_hides(pool, guild + 1, clock, &list).await?,
+        WebHides::Applied,
+        "another guild"
     );
     fixture.close().await.expect("drop test database");
     Ok(())
@@ -525,7 +572,10 @@ async fn an_outdated_list_landing_mid_read_shows_nobody_it_would_unhide(
     .execute(pool)
     .await?;
     let clock = OffsetDateTime::now_utc().unix_timestamp() * 1000;
-    assert!(replace_web_hides(pool, guild, clock - 5_000, &[A.to_owned()]).await?);
+    assert_eq!(
+        replace_web_hides(pool, guild, clock - 5_000, &[A.to_owned()]).await?,
+        WebHides::Applied
+    );
     let confirmed = two_bot_core::format_iso_millis(clock - 5_000);
 
     // The website read this list while the member was shown for a moment. It

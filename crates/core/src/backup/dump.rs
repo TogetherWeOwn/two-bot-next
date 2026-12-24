@@ -456,6 +456,9 @@ pub struct RestoreReport {
     /// `voice_access_controls` rows the 0469/0470 replays inserted for
     /// guilds whose restrictions only the legacy stores held.
     pub voice_access_controls_added: u64,
+    /// Guild purges queued again because the target lists the guild and the
+    /// archive, made before that purge, does not.
+    pub queued_guild_purges: u64,
     erasure_fence_counts: BTreeMap<&'static str, u64>,
     pub ok: bool,
 }
@@ -479,6 +482,7 @@ impl RestoreReport {
                 archived.saturating_sub(self.translated_voice_command_role_members)
             }
             "voice_access_controls" => archived + self.voice_access_controls_added,
+            "retention_guild_purge_queue" => archived + self.queued_guild_purges,
             _ => self
                 .erasure_fence_counts
                 .get(table)
@@ -995,7 +999,24 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         .await?;
     }
 
+    // A guild the target lists and the archive does not was purged after the
+    // archive was made, so its rows are back. Queue its purge again: the bot's
+    // retention deletes them once Discord confirms the bot is out of that guild,
+    // and holds them for a guild the bot is back in. The list alone never purges.
+    let mut queued_guild_purges = 0;
     if !purged_guilds.is_empty() {
+        queued_guild_purges = sqlx::query(
+            "INSERT INTO retention_guild_purge_queue (guild_id)
+             SELECT guild FROM unnest($1::text[]) AS listed(guild)
+             WHERE NOT EXISTS (SELECT FROM web_contract_meta meta
+                               WHERE meta.singleton
+                                 AND COALESCE((to_jsonb(meta) -> 'purged_guild_ids') ? guild, false))
+             ON CONFLICT (guild_id) DO NOTHING",
+        )
+        .bind(&purged_guilds)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         let kept = sqlx::query(
             "UPDATE web_contract_meta
              SET purged_guild_ids = ARRAY(SELECT DISTINCT unnest(purged_guild_ids || $1::text[]) ORDER BY 1)
@@ -1081,6 +1102,7 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         translated_voice_command_role_members,
         translated_voice_creation_gates,
         voice_access_controls_added,
+        queued_guild_purges,
         erasure_fence_counts,
         ok: true,
     };

@@ -40,6 +40,17 @@ impl From<sqlx::Error> for InternalStoreError {
     }
 }
 
+/// What became of a website leaderboard preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaderboardOptOutWrite {
+    /// Stored, or the replay of the stored answer.
+    Stored { replayed: bool },
+    /// The idempotency key was used before with different bytes.
+    KeyReused,
+    /// A guild purge emptied this guild here. Nothing was written.
+    GuildPurged,
+}
+
 /// A scalar Discord ID, never an arbitrary response/log string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscordId(String);
@@ -554,12 +565,13 @@ impl InternalActionStore {
 
     /// Keep the preference, idempotency claim and terminal audit in the same
     /// transaction. A dropped request leaves a replayable receipt or no write.
-    /// Returns whether the response is a replay; `None` means key reuse with different bytes.
+    /// A guild a purge emptied here writes nothing, not even the claim, so no
+    /// member ID of it comes back. It decides under the row lock the purge takes.
     pub async fn write_leaderboard_opt_out(
         &self,
         identity: &RequestIdentity,
         request: LeaderboardOptOutRequest,
-    ) -> Result<Option<bool>, InternalStoreError> {
+    ) -> Result<LeaderboardOptOutWrite, InternalStoreError> {
         if identity.action != LEADERBOARD_OPT_OUT_ACTION {
             return Err(InternalStoreError::InvalidInput);
         }
@@ -569,6 +581,15 @@ impl InternalActionStore {
             ..AuditSubject::default()
         };
         let mut tx = self.pool.begin().await?;
+        let purged: Option<bool> = sqlx::query_scalar(
+            "SELECT $1 = ANY (purged_guild_ids) FROM web_contract_meta WHERE singleton FOR SHARE",
+        )
+        .bind(request.guild_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if purged == Some(true) {
+            return Ok(LeaderboardOptOutWrite::GuildPurged);
+        }
         let replayed = match Self::claim_in_tx(&mut tx, identity, &subject).await? {
             InternalClaim::Claimed(claim) => {
                 // Only the website's next full list removes a hide. A late
@@ -597,11 +618,11 @@ impl InternalActionStore {
                 outcome: None,
                 stop_reason: None,
             }) => true,
-            InternalClaim::Mismatch => return Ok(None),
+            InternalClaim::Mismatch => return Ok(LeaderboardOptOutWrite::KeyReused),
             _ => return Err(InternalStoreError::TransitionRefused),
         };
         tx.commit().await?;
-        Ok(Some(replayed))
+        Ok(LeaderboardOptOutWrite::Stored { replayed })
     }
 
     /// Release only when the caller proves the mutation was never dispatched.

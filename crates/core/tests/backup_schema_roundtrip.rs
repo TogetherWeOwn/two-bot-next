@@ -1813,6 +1813,16 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
             ["100000000000000008", "100000000000000009"],
             "rows from before a guild purge do not undo it"
         );
+        let queued: Vec<String> =
+            sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            (queued.as_slice(), report.queued_guild_purges),
+            (["100000000000000009".to_owned()].as_slice(), 1),
+            "the archive predates that purge, so its rows are queued for deletion again"
+        );
         let hides: Vec<(String, String)> =
             sqlx::query_as("SELECT member_id, source FROM leaderboard_hides")
                 .fetch_all(pool)
