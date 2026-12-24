@@ -68,7 +68,9 @@ installed by this change.
    hold at once, and again until the database accepts it or the limit ends. Other processes
    see the limit only once it is saved. If the database refuses the hold and still admits
    calls, another process can send until then. If the process also dies before the hold is
-   saved, nobody knows of the limit until Discord refuses the next call.
+   saved, nobody knows of the limit until Discord refuses the next call. So searches do
+   not cause a limit by reading a channel again right after another one, in any process.
+   `claim_history` keeps the time of the last search in the database.
    The fence keeps an uncertain effect from being repeated, and the edit has none to
    repeat: nothing else edits that message, and the same edit twice leaves the same
    message. The job also reads the message again before another try, and does not edit

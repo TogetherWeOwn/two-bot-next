@@ -4593,7 +4593,12 @@ minutes after it, up to 100 at a time. A tick that sends a countdown edit does n
 search. Every other tick reads once, for one giveaway: the one with the fewest
 reads so far. Among those an open giveaway goes first, then the newest. So every
 giveaway gets its turn, also when the channels of others cannot be read. With 100
-newer ones before it, that takes at least 25 minutes. There is no fixed time by
+newer ones before it, that takes at least 25 minutes. After a search read a channel,
+nothing reads that channel for a lost giveaway or LFG post in the next ten seconds, also
+if the bot stops or another copy of it runs. A search that comes too early skips that
+turn. Two searches do not wait: the one for the next lost post of the same LFG sweep, and
+the one for an LFG post that is over. The time is in the row
+`history.search:<guild>:<channel>` of `automation_audit_log`. There is no fixed time by
 which the message is found. Countdown edits can take up tick after tick, and other
 calls can keep the bot's send lane busy. If the lane is busy or Discord does not
 answer, the job fails, the log says `giveaway message search failed` with the

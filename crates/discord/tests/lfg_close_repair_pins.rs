@@ -539,3 +539,20 @@ async fn a_limit_of_a_search_counts_after_the_database_refused_it_once() {
     assert!(a_click_goes_out(&executor, 97_982).await, "after the limit");
     f.finish().await;
 }
+
+/// Another worker has just read the channel. A post that is still open waits for the
+/// next sweep. One that is over is closed now, as when its channel cannot be read.
+#[tokio::test]
+async fn only_an_open_post_waits_for_another_search() {
+    let open = ("lfg-97901", "2199-01-01T00:00:00.000Z", LfgStatus::Open, 0);
+    let over = ("lfg-97902", OLD, LfgStatus::Closed, 1);
+    for (id, starts_at, status, reads) in [open, over] {
+        let f = Fixture::with_history(200, json!([])).await;
+        f.seed(&post(id, None, starts_at)).await;
+        let other = store::claim_history(f.db.pool(), GUILD, CHANNEL, Some("other worker"));
+        assert!(other.await.unwrap());
+        f.tick(clock(), 20).await;
+        assert_eq!(f.saved(id).await.status, status, "{starts_at}");
+        assert_eq!(f.finish().await.len(), reads, "{starts_at}: reads");
+    }
+}

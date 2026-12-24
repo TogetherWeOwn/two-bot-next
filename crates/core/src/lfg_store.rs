@@ -20,6 +20,7 @@ use crate::automation_quota::{lock_quota, AutomationQuota, QuotaWriteError};
 use super::lfg::{
     adjudicate_signup, iso_millis_utc, LfgPost, LfgRole, LfgSignup, LfgStatus, SignupOutcome,
 };
+pub use crate::giveaway_store::claim_history;
 
 /// Map an integer column the DDL CHECK-constrains (slots 1–99, position ≥ 0).
 fn decode_range(column: &'static str, value: i32) -> Result<u8, sqlx::Error> {

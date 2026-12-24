@@ -713,6 +713,9 @@ impl GiveawayRuntime {
         // Counted first, because the job's timeout can cut the read off.
         let looking = Search::Looking { rounds, after };
         searches.of.insert(row.id.clone(), looking);
+        if !self.may_read_history(&row).await? {
+            return Ok(());
+        }
         let search = match self.read_page(&row, after, &mut searches.bot).await {
             Ok(Look::Found(message)) => Search::Found {
                 message,
@@ -735,6 +738,10 @@ impl GiveawayRuntime {
         };
         searches.of.insert(row.id.clone(), search);
         Ok(())
+    }
+
+    async fn may_read_history(&self, row: &GiveawayRow) -> Result<bool, sqlx::Error> {
+        store::claim_history(&self.pool, &row.guild_id, &row.channel_id, None).await
     }
 
     async fn read_page(
@@ -819,6 +826,10 @@ impl GiveawayRuntime {
         failed: u32,
         searches: &mut Searches,
     ) -> Result<(), GiveawayJobError> {
+        // Only after a failed edit is the message read again.
+        if failed > 0 && !self.may_read_history(&row).await? {
+            return Ok(());
+        }
         // The saved row stays as it is. Only its message still looks open.
         row.message_id = message.id.clone();
         let count = store::entry_count(&self.pool, &row.guild_id, &row.id).await?;

@@ -96,6 +96,12 @@ pub const LFG_EXPIRY_GRACE: time::Duration = time::Duration::minutes(15);
 pub const LFG_ORPHAN_AGE: time::Duration = time::Duration::minutes(5);
 pub const LFG_SWEEP_MAX_ROWS: usize = 20;
 
+/// The name of this process. Each start of the bot has its own.
+static WORKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let started = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    format!("{}-{started}", std::process::id())
+});
+
 /// Store-backed feature service. The shared interaction runtime owns routing and replies.
 #[derive(Debug)]
 pub struct LfgInteractions {
@@ -774,6 +780,13 @@ impl LfgInteractions {
         }
         let mut unrecovered = false;
         if post.message_id.is_none() {
+            let (channel, worker) = (&post.channel_id, Some(WORKER.as_str()));
+            let free = store::claim_history(&self.pool, guild_id, channel, worker).await?;
+            // An expired post is closed even if its channel cannot be read, so it does
+            // not wait either.
+            if !free && !expired {
+                return Ok(false);
+            }
             let found = executor
                 .find_own_card(
                     &post.channel_id,

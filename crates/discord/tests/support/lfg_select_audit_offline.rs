@@ -606,6 +606,14 @@ pub mod lfg_store {
     ) -> Result<(), QuotaWriteError> {
         panic!("create is outside this offline acceptance slice")
     }
+    pub async fn claim_history(
+        _pool: &PgPool,
+        _guild: &str,
+        _channel: &str,
+        _worker: Option<&str>,
+    ) -> Result<bool, Error> {
+        panic!("create is outside this offline acceptance slice")
+    }
     pub async fn save_lfg_message_id(
         _pool: &PgPool,
         _guild: &str,
