@@ -1,53 +1,25 @@
 #![no_main]
 
-//! Hostile-input hold for database-URL validation.
+//! Hostile-input hold for database-URL validation and TLS-fenced parsing.
 //!
-//! `validate` runs before SQLx ever sees the URL: SQLx 0.9 WARN-logs both
-//! key and value for unrecognized query parameters, so an allowlist miss
-//! must refuse before the driver parses. `connect_options` keeps that order
-//! (`validate` first, then the passfile-silenced `FromStr`) and maps every
-//! failure to a fixed `InvalidArgument` message, so connection secrets can
-//! never ride error text into logs.
-//!
-//! Properties (no panic/hang, refusal before SQLx, fixed vocabulary):
-//! - Arbitrary UTF-8 strings go through both `validate` and
-//!   `connect_options`. Invalid UTF-8 is discarded, matching the other
-//!   `&str` harnesses.
-//! - Input over 64 KiB is bounded by the documented `-max_len=65536`
-//!   campaign flag; each iteration does exactly one `validate` plus one
-//!   `connect_options` parse, so allocation stays O(input).
-//! - `validate` errors are exactly the two fixed `&'static str` values;
-//!   exact equality (not a substring check) proves failing input is never
-//!   echoed.
-//! - `connect_options` only ever fails as `InvalidArgument` carrying one of
-//!   those same two fixed strings (compared through its `Debug` rendering so
-//!   this target needs no direct SQLx dependency): an `unsupported` refusal
-//!   propagates the pre-parse refusal (never a driver parse), and any
-//!   driver-parse failure maps to the fixed invalid-URL message. No other
-//!   error variant may escape, and both seams are deterministic across
-//!   repeated calls.
-//! - No database, network, Discord client or real secret is touched; only
-//!   the two synchronous pure-parse seams run. Seeds are synthetic.
+//! `validate` runs before TLS enforcement or SQLx ever sees the URL: SQLx 0.9
+//! WARN-logs both key and value for unrecognized query parameters, so an
+//! allowlist miss must refuse before the driver parses. `database_tls::connect_options`
+//! keeps that order (`validate`, then `enforce`, then the passfile-silenced
+//! `FromStr`, then `apply`) and maps every failure to a fixed static message,
+//! so connection secrets can never ride error text into logs.
 
 use libfuzzer_sys::fuzz_target;
-use two_bot_core::database_url::{connect_options, validate};
+use two_bot_core::database_tls::{connect_options, enforce, TlsPolicy};
+use two_bot_core::database_url::validate;
 
 /// Campaign bound (`-max_len=65536`): one bounded parse per seam per
 /// iteration keeps hostile inputs from becoming a hang.
 const MAX_INPUT_BYTES: usize = 65536;
 
-/// Fixed vocabulary from `crates/core/src/database_url.rs`. Exact-match
-/// assertions below pin this set; any new error string must update this
-/// target on its own card.
+/// Fixed vocabulary from `crates/core/src/database_url.rs`.
 const INVALID_URL: &str = "invalid database URL";
 const UNSUPPORTED_PARAM: &str = "unsupported database URL parameter";
-
-/// Exact `InvalidArgument` rendering for a fixed message. Comparing through
-/// `Debug` pins both the variant and the message without a direct SQLx
-/// dependency; any new variant or interpolated message fails the fuzzer.
-fn expected_debug(message: &str) -> String {
-    format!("InvalidArgument({message:?})")
-}
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > MAX_INPUT_BYTES {
@@ -67,7 +39,16 @@ fuzz_target!(|data: &[u8]| {
     );
     assert_eq!(validate("not a database url"), Err(INVALID_URL));
     assert_eq!(validate(""), Err(INVALID_URL));
-    assert!(connect_options("postgres://agent-testdb/db?sslmode=require").is_ok());
+    assert!(connect_options(
+        "postgres://agent-testdb/db?sslmode=require",
+        TlsPolicy::LocalOnly
+    )
+    .is_ok());
+    assert!(connect_options(
+        "postgres://agent-testdb/db?sslmode=require",
+        TlsPolicy::Required
+    )
+    .is_err());
 
     let validated = validate(raw);
     match validated {
@@ -78,34 +59,40 @@ fuzz_target!(|data: &[u8]| {
         ),
     }
 
-    // Seam 2: refusal before SQLx, still fixed vocabulary. `connect_options`
-    // validates before the driver parses, so an unsupported key can never
-    // reach the driver's WARN log; the propagated message proves the order.
-    let connected = connect_options(raw);
-    let connected_ok = connected.is_ok();
-    match validated {
-        Err(expected) => {
-            let error = connected.expect_err("validate refusal must refuse connect_options");
-            assert_eq!(
-                format!("{error:?}"),
-                expected_debug(expected),
-                "validate refusal must propagate before the driver parses"
-            );
+    for policy in [TlsPolicy::Required, TlsPolicy::LocalOnly] {
+        let connected = connect_options(raw, policy);
+        let connected_ok = connected.is_ok();
+        match validated {
+            Err(expected) => {
+                let error = connected.expect_err("validate refusal must refuse connect_options");
+                assert_eq!(
+                    error, expected,
+                    "validate refusal must propagate before TLS enforcement or driver parse"
+                );
+            }
+            Ok(()) => match enforce(raw, policy) {
+                Err(expected) => {
+                    let error = connected.expect_err("TLS refusal must refuse connect_options");
+                    assert_eq!(
+                        error, expected,
+                        "TLS refusal must propagate before driver parse"
+                    );
+                }
+                Ok(()) => match connected {
+                    Ok(_) => {}
+                    Err(error) => assert_eq!(
+                        error, INVALID_URL,
+                        "driver-parse failure must stay the fixed invalid-URL message"
+                    ),
+                },
+            },
         }
-        Ok(()) => match connected {
-            Ok(_) => {}
-            Err(error) => assert_eq!(
-                format!("{error:?}"),
-                expected_debug(INVALID_URL),
-                "driver-parse failure must stay the fixed invalid-URL message"
-            ),
-        },
+        assert_eq!(
+            connect_options(raw, policy).is_ok(),
+            connected_ok,
+            "connect_options must parse deterministically"
+        );
     }
 
-    assert_eq!(validate(raw).map_err(|message| message), validated);
-    assert_eq!(
-        connect_options(raw).is_ok(),
-        connected_ok,
-        "connect_options must parse deterministically"
-    );
+    assert_eq!(validate(raw), validated);
 });

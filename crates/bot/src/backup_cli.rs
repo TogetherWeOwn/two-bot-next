@@ -80,12 +80,7 @@ async fn open_pool_with_tls(
     url: &str,
     tls: two_bot_core::database_tls::TlsPolicy,
 ) -> Result<sqlx::PgPool, &'static str> {
-    two_bot_core::database_url::validate(url)?;
-    two_bot_core::database_tls::enforce(url, tls)?;
-    let options = two_bot_core::database_tls::apply(
-        two_bot_core::database_url::connect_options(url).map_err(|_| "invalid database URL")?,
-        tls,
-    );
+    let options = two_bot_core::database_tls::connect_options(url, tls)?;
     let options = options.options([backup_statement_timeout_option()]);
     backup_pool_options()
         .connect_with(options)
@@ -1115,15 +1110,8 @@ async fn governed_guild_config_api(
     }
     let url = env_var("TWO_DATABASE_URL").ok_or("TWO_DATABASE_URL admission authority required")?;
     let tls = tls_policy_from_env().map_err(|_| "Discord admission authority unavailable")?;
-    two_bot_core::database_url::validate(&url)
+    let options = two_bot_core::database_tls::connect_options(&url, tls)
         .map_err(|_| "Discord admission authority unavailable")?;
-    two_bot_core::database_tls::enforce(&url, tls)
-        .map_err(|_| "Discord admission authority unavailable")?;
-    let options = two_bot_core::database_tls::apply(
-        two_bot_core::database_url::connect_options(&url)
-            .map_err(|_| "Discord admission authority unavailable")?,
-        tls,
-    );
     let options = options.options([guild_config_statement_timeout_option()]);
     let pool = guild_config_admission_pool_options()
         .connect_with(options)

@@ -31,7 +31,7 @@ rotate keys, encrypt memory, or provide zeroization.
 
 Do not print raw sqlx connection errors, parser errors, task panics, or remote HTTP bodies.
 They can echo credentials. Database URLs are parsed through
-`database_url::connect_options`; re-audit the query-key allowlist in `database_url.rs` on
+`database_tls::connect_options`; re-audit the query-key allowlist in `database_url.rs` on
 SQLx upgrades.
 
 

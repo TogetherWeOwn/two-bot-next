@@ -1,6 +1,8 @@
 #![cfg(test)]
 use super::*;
+use crate::LanePolicy;
 use two_bot_core::backup::guild_config_api::GuildConfigDiscordApi;
+use two_bot_core::send_admission::LaneOutcome;
 
 async fn assert_unknown_fences_restart(db: &TestDatabase, mock: &MockDiscord) {
     let occupied: bool = sqlx::query_scalar("SELECT in_flight FROM public.discord_send_admission")
@@ -17,7 +19,7 @@ async fn assert_unknown_fences_restart(db: &TestDatabase, mock: &MockDiscord) {
         ActionExecutor::with_admission(token(), Some(mock.origin.clone()), gate.clone()).unwrap();
     assert!(matches!(
         restarted
-            .post_message(CHANNEL, "replacement", Some(2))
+            .post_message(CHANNEL, "replacement", Some(2), LanePolicy::FailFast)
             .await,
         Err(DiscordError::Unavailable(_))
     ));
@@ -70,7 +72,12 @@ async fn admission_action_uncertain_status_and_invalid_receipts_keep_cross_pool_
                 ActionExecutor::with_admission(token(), Some(mock.origin.clone()), gate).unwrap();
             assert!(matches!(
                 action
-                    .post_message(CHANNEL, "first sticky replacement", Some(1))
+                    .post_message(
+                        CHANNEL,
+                        "first sticky replacement",
+                        Some(1),
+                        LanePolicy::FailFast
+                    )
                     .await,
                 Err(DiscordError::Unavailable(_))
             ));
@@ -88,7 +95,10 @@ async fn admission_valid_mutation_receipts_release_for_other_transports() {
     let action =
         ActionExecutor::with_admission(token(), Some(mock.origin.clone()), gate.clone()).unwrap();
     assert_eq!(
-        action.post_message(CHANNEL, "fixture", None).await.unwrap(),
+        action
+            .post_message(CHANNEL, "fixture", None, LanePolicy::FailFast)
+            .await
+            .unwrap(),
         MESSAGE
     );
     let api_base = format!("{}/api/v10", mock.origin);
@@ -136,7 +146,7 @@ async fn admission_read_only_complete_5xx_does_not_hold_mutation_lane() {
         .admit()
         .await
         .expect("read-only status has no uncertain mutation");
-    permit.complete(None).await.unwrap();
+    permit.finish(LaneOutcome::Sent).await.unwrap();
     assert_eq!(
         mock.count(),
         2,
@@ -180,16 +190,25 @@ async fn admission_caller_authorization_cannot_bypass_another_tokens_held_lane()
         .build()
         .unwrap();
     assert_eq!(
-        transport.send_request(&request, None).await.unwrap_err(),
+        transport
+            .send_mutation(&request, None, |_| crate::LaneVerdict::Unknown(()))
+            .await
+            .unwrap_err(),
         "caller-supplied authorization is forbidden"
     );
     assert_eq!(mock.count(), 0);
-    gate_a.admit().await.unwrap().complete(None).await.unwrap();
+    gate_a
+        .admit()
+        .await
+        .unwrap()
+        .finish(LaneOutcome::Sent)
+        .await
+        .unwrap();
     assert!(matches!(gate_b.admit().await, Err(AdmissionError::Blocked)));
     let action =
         ActionExecutor::with_admission(token_a.clone(), Some(mock.origin.clone()), gate_a).unwrap();
     action
-        .post_message(CHANNEL, "bound token", None)
+        .post_message(CHANNEL, "bound token", None, LanePolicy::FailFast)
         .await
         .unwrap();
     assert_eq!(

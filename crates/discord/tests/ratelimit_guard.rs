@@ -116,7 +116,12 @@ async fn callback_401_is_not_bot_token_failure_and_ack_is_essential() {
     let first = executor(&mock, &guard);
     assert!(matches!(
         first
-            .answer_interaction(1234, "callback-fixture-token", &pong())
+            .answer_interaction(
+                1234,
+                "callback-fixture-token",
+                &pong(),
+                two_bot_discord::LanePolicy::FailFast,
+            )
             .await,
         Err(DiscordError::Rejected(_))
     ));
@@ -127,7 +132,12 @@ async fn callback_401_is_not_bot_token_failure_and_ack_is_essential() {
         Err(DiscordError::Guard(GuardError::CircuitOpen))
     );
     first
-        .answer_interaction(1234, "callback-fixture-token", &pong())
+        .answer_interaction(
+            1234,
+            "callback-fixture-token",
+            &pong(),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .unwrap();
     assert_eq!(mock.requests().len(), 2);

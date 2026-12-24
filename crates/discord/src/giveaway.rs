@@ -1038,10 +1038,11 @@ impl GiveawayRuntime {
     async fn finish(&self, interaction: &Interaction, text: impl AsRef<str>) {
         if self
             .executor
-            .edit_interaction_response_with_blocked_retry(
+            .edit_interaction_response(
                 interaction.application_id.get(),
                 &interaction.token,
                 text.as_ref(),
+                crate::LanePolicy::Receipt,
             )
             .await
             .is_err()

@@ -358,17 +358,17 @@ impl ChannelModerationRuntime {
         };
         // Discord's initial response deadline is three seconds. Leave a margin
         // rather than using the executor's five-second mutation abort here.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.executor.answer_interaction_with_blocked_retry(
+        self.executor
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &defer,
-            ),
-        )
-        .await
-        .map_err(|_| ChannelResponseError::Defer)?
-        .map_err(|_| ChannelResponseError::Defer)?;
+                crate::LanePolicy::InteractionCallbackBefore(
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+                ),
+            )
+            .await
+            .map_err(|_| ChannelResponseError::Defer)?;
         let result = self.execute(router, interaction).await;
         let text = match &result {
             Ok(Some(reply)) => reply.text.as_str(),
@@ -383,11 +383,12 @@ impl ChannelModerationRuntime {
         };
         let edit = if collapse {
             self.executor
-                .edit_interaction_response_with_components_and_blocked_retry(
+                .edit_interaction_response_with_components(
                     interaction.application_id.get(),
                     &interaction.token,
                     text,
                     &[],
+                    crate::LanePolicy::ReceiptBounded,
                 )
                 .await
         } else if let Some(digest32) = preview_buttons {
@@ -423,29 +424,32 @@ impl ChannelModerationRuntime {
                 ],
             })];
             self.executor
-                .edit_interaction_response_with_components_and_blocked_retry(
+                .edit_interaction_response_with_components(
                     interaction.application_id.get(),
                     &interaction.token,
                     text,
                     &components,
+                    crate::LanePolicy::ReceiptBounded,
                 )
                 .await
         } else if matches!(&result, Ok(Some(reply)) if reply.outcome == "channel_inspect") {
             // Staff must see their bounded saved reason verbatim. The shared
             // private-view edit still disables all allowed_mentions explicitly.
             self.executor
-                .edit_interaction_response_without_mention_neutralization_with_blocked_retry(
+                .edit_interaction_response_without_mention_neutralization(
                     interaction.application_id.get(),
                     &interaction.token,
                     text,
+                    crate::LanePolicy::Receipt,
                 )
                 .await
         } else {
             self.executor
-                .edit_interaction_response_with_blocked_retry(
+                .edit_interaction_response(
                     interaction.application_id.get(),
                     &interaction.token,
                     text,
+                    crate::LanePolicy::Receipt,
                 )
                 .await
         };

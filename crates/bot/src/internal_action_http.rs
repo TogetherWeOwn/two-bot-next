@@ -644,7 +644,10 @@ async fn moderation_guild_facts(
         )
     };
     let guild = executor
-        .get_json_strict(&format!("/guilds/{guild_id}"))
+        .get_json_strict(
+            &format!("/guilds/{guild_id}"),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .map_err(|_| refuse())?
         .ok_or_else(refuse)?;
@@ -733,7 +736,10 @@ async fn moderation_fetched_member(
         )
     };
     let member = executor
-        .get_json_strict(&format!("/guilds/{guild_id}/members/{user_id}"))
+        .get_json_strict(
+            &format!("/guilds/{guild_id}/members/{user_id}"),
+            two_bot_discord::LanePolicy::FailFast,
+        )
         .await
         .map_err(|_| refuse())?;
     let Some(member) = member else {

@@ -4,7 +4,7 @@
 //! Never format a request builder, provider body, or transport error here: any
 //! of them may contain the member's OAuth token.
 
-use super::{ActionExecutor, RawResponse};
+use super::{is_definitive_rejection, ActionExecutor, CallbackAdmission, LaneVerdict, RawResponse};
 use crate::ratelimit_guard::GuardError;
 use serde::Deserialize;
 use std::time::Duration;
@@ -173,8 +173,24 @@ struct RoleSnapshot {
 }
 
 impl ActionExecutor {
+    fn map_member_transport_error(error: super::DiscordError, timeout_ms: u64) -> MemberError {
+        match error {
+            super::DiscordError::Guard(error) => MemberError::Guard(error),
+            super::DiscordError::Timeout => MemberError::Action(ActionError::new(
+                ErrorCode::UpstreamTimeout,
+                format!("Discord did not answer in {timeout_ms}ms"),
+                "discord_timeout",
+            )),
+            _ => MemberError::Action(ActionError::new(
+                ErrorCode::DiscordUnavailable,
+                "Discord was unreachable",
+                "discord_unreachable",
+            )),
+        }
+    }
+
     #[inline(never)]
-    async fn member_request(
+    async fn member_get(
         &self,
         request: Result<Request, twilight_http::Error>,
         timeout_ms: u64,
@@ -186,22 +202,11 @@ impl ActionExecutor {
                 "discord_request_invalid",
             )
         })?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let (response, _) = self
-            .send_with_timeout_for(&request, None, Duration::from_millis(timeout_ms))
+            .send_get_attempt(&request, None, deadline, CallbackAdmission::RecoverReady)
             .await
-            .map_err(|error| match error {
-                super::DiscordError::Guard(error) => MemberError::Guard(error),
-                super::DiscordError::Timeout => MemberError::Action(ActionError::new(
-                    ErrorCode::UpstreamTimeout,
-                    format!("Discord did not answer in {timeout_ms}ms"),
-                    "discord_timeout",
-                )),
-                _ => MemberError::Action(ActionError::new(
-                    ErrorCode::DiscordUnavailable,
-                    "Discord was unreachable",
-                    "discord_unreachable",
-                )),
-            })?;
+            .map_err(|error| Self::map_member_transport_error(error, timeout_ms))?;
         if let Some(error) = member_status_error(&response) {
             tracing::warn!(code = error.code.as_str(), reason = %error.log_reason,
                 "internal member action refused");
@@ -210,13 +215,53 @@ impl ActionExecutor {
         Ok(response)
     }
 
+    #[inline(never)]
+    async fn member_mutation<T: Send>(
+        &self,
+        request: Result<Request, twilight_http::Error>,
+        timeout_ms: u64,
+        classify: impl FnOnce(&RawResponse) -> LaneVerdict<Result<T, MemberError>> + Send,
+    ) -> Result<T, MemberError> {
+        let request = request.map_err(|_| {
+            ActionError::new(
+                ErrorCode::Malformed,
+                "Invalid Discord request",
+                "discord_request_invalid",
+            )
+        })?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let settled = self
+            .send_mutation_attempt(
+                &request,
+                None,
+                deadline,
+                CallbackAdmission::RecoverReady,
+                |response| {
+                    if let Some(error) = member_status_error(response) {
+                        tracing::warn!(code = error.code.as_str(), reason = %error.log_reason,
+                            "internal member action refused");
+                        if response.status == 429 || is_definitive_rejection(response.status) {
+                            LaneVerdict::Refused(Err(error.into()))
+                        } else {
+                            LaneVerdict::Unknown(Err(error.into()))
+                        }
+                    } else {
+                        classify(response)
+                    }
+                },
+            )
+            .await
+            .map_err(|error| Self::map_member_transport_error(error, timeout_ms))?;
+        settled.value
+    }
+
     async fn internal_member_roles(
         &self,
         guild_id: &str,
         user_id: &str,
     ) -> Result<Option<Vec<String>>, MemberError> {
         let response = self
-            .member_request(
+            .member_get(
                 self.inner
                     .factory
                     .guild_member(numeric_id(guild_id)?.cast(), numeric_id(user_id)?.cast())
@@ -366,26 +411,23 @@ impl ActionExecutor {
             )
             .into());
         }
-        let mut response = self
-            .member_request(
-                self.inner
-                    .factory
-                    .add_guild_member(
-                        numeric_id(guild_id)?.cast(),
-                        numeric_id(request.discord_id())?.cast(),
-                        access_token,
-                    )
-                    .try_into_request(),
-                ADD_MEMBER_TIMEOUT_MS,
-            )
-            .await?;
-        let outcome = match response.status {
-            201 => MemberOutcome::Added,
-            200 | 204 => MemberOutcome::AlreadyMember,
-            _ => return Err(unreadable().into()),
-        };
-        response.complete().await;
-        Ok(outcome)
+        self.member_mutation(
+            self.inner
+                .factory
+                .add_guild_member(
+                    numeric_id(guild_id)?.cast(),
+                    numeric_id(request.discord_id())?.cast(),
+                    access_token,
+                )
+                .try_into_request(),
+            ADD_MEMBER_TIMEOUT_MS,
+            |response| match response.status {
+                201 => LaneVerdict::Sent(Ok(MemberOutcome::Added)),
+                200 | 204 => LaneVerdict::Sent(Ok(MemberOutcome::AlreadyMember)),
+                _ => LaneVerdict::Unknown(Err(unreadable().into())),
+            },
+        )
+        .await
     }
 
     /// A resolved allowlisted role, with an authoritative hierarchy read before
@@ -432,7 +474,7 @@ impl ActionExecutor {
             .await?
             .ok_or_else(unreadable)?;
         let response = self
-            .member_request(
+            .member_get(
                 self.inner.factory.roles(guild).try_into_request(),
                 ROLE_TIMEOUT_MS,
             )
@@ -465,25 +507,25 @@ impl ActionExecutor {
                 validated_retry_after_header: None,
                 retry_after_header: None,
                 body: vec![],
-                completion: None,
             })
             .expect("403 is a refusal")
             .into());
         }
-        let mut response = self
-            .member_request(
-                self.inner
-                    .factory
-                    .add_guild_member_role(guild, user, role)
-                    .try_into_request(),
-                ROLE_TIMEOUT_MS,
-            )
-            .await?;
-        if response.status != 204 {
-            return Err(unreadable().into());
-        }
-        response.complete().await;
-        Ok(MemberOutcome::Assigned)
+        self.member_mutation(
+            self.inner
+                .factory
+                .add_guild_member_role(guild, user, role)
+                .try_into_request(),
+            ROLE_TIMEOUT_MS,
+            |response| {
+                if response.status == 204 {
+                    LaneVerdict::Sent(Ok(MemberOutcome::Assigned))
+                } else {
+                    LaneVerdict::Unknown(Err(unreadable().into()))
+                }
+            },
+        )
+        .await
     }
 
     /// Converge only the configured role. Grants require live verification.
@@ -567,7 +609,7 @@ mod tests {
         .expect("loopback executor");
         let content = "fixture-private-content".repeat(100);
         let error = executor
-            .member_request(
+            .member_mutation(
                 executor
                     .inner
                     .factory
@@ -575,6 +617,7 @@ mod tests {
                     .content(&content)
                     .try_into_request(),
                 ROLE_TIMEOUT_MS,
+                |_| LaneVerdict::Unknown(Ok(())),
             )
             .await
             .expect_err("oversized request must fail before dispatch");

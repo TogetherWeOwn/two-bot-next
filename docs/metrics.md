@@ -430,7 +430,7 @@ as dynamic labels.
   channel or time labels and no per-event log line; hourly curves use
   `increase(...[1h])`.
 - `two_bot_db_errors_total{op}` — `op` is `admission` or `other`. Recorded
-  by `Metrics::db_error`; send-admission SQL (admit/extend/complete storage
+  by `Metrics::db_error`; send-admission SQL (admit/extend/finish storage
   failures) reports as `admission`, and failed voice actor store loads
   report as `other`.
 - `two_bot_containment_store_errors_total{op}` — `op` is `complete_incident`
@@ -440,7 +440,7 @@ as dynamic labels.
   Unknown operations collapse to `other`; no error text becomes a label.
 - `two_bot_send_admissions_total{outcome}` — `outcome` is `admitted`,
   `blocked`, `storage_error` or `other`. Recorded once per `admit()`
-  decision by the Postgres admission gate; failed `complete()`/`extend()`
+  decision by the Postgres admission gate; failed `finish()`/`extend()`
   storage writes count only in `two_bot_db_errors_total`.
 - `two_bot_send_admission_blocked_total{route_class}` — one count per `blocked`
   `admit()` decision, classified by the refused request's method and path

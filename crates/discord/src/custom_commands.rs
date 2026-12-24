@@ -355,17 +355,15 @@ impl CustomCommandRuntime {
         };
         match outcome {
             SlashOutcome::Refuse { refusal } => {
-                tokio::time::timeout_at(
-                    received + Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS),
-                    self.executor.answer_interaction_with_blocked_retry(
+                self.executor
+                    .answer_interaction(
                         interaction.id.get(),
                         &interaction.token,
                         &refusal_response(refusal),
-                    ),
-                )
-                .await
-                .map_err(|_| CustomCommandError::Delivery)?
-                .map_err(|_| CustomCommandError::Delivery)?;
+                        crate::LanePolicy::InteractionCallbackSince(received),
+                    )
+                    .await
+                    .map_err(|_| CustomCommandError::Delivery)?;
                 Ok(true)
             }
             SlashOutcome::Handled {
@@ -597,10 +595,11 @@ impl CustomCommandRuntime {
             Ok(content) => {
                 match self
                     .executor
-                    .post_message_with_blocked_retry(
+                    .post_message(
                         &message.channel_id.to_string(),
                         &content,
                         Some(message.id.get()),
+                        crate::LanePolicy::Receipt,
                     )
                     .await
                 {
@@ -681,15 +680,15 @@ impl CustomCommandRuntime {
                 // wire outcome (provably pre-wire or uncertain alike) is
                 // spent, never retried, and never propagated: ownership is
                 // decided by the failed lookup, not by the reply landing.
-                let _attempted = tokio::time::timeout_at(
-                    received + Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS),
-                    self.executor.answer_interaction_with_blocked_retry(
+                let _attempted = self
+                    .executor
+                    .answer_interaction(
                         interaction.id.get(),
                         &interaction.token,
                         &response,
-                    ),
-                )
-                .await;
+                        crate::LanePolicy::InteractionCallbackSince(received),
+                    )
+                    .await;
                 Ok(true)
             }
             _ => Ok(false),
@@ -707,17 +706,15 @@ impl CustomCommandRuntime {
         received: tokio::time::Instant,
         body: &str,
     ) -> Result<bool, CustomCommandError> {
-        tokio::time::timeout_at(
-            received + Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS),
-            self.executor.answer_interaction_with_blocked_retry(
+        self.executor
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &text_response(InteractionReply::new(body, true)),
-            ),
-        )
-        .await
-        .map_err(|_| CustomCommandError::Delivery)?
-        .map_err(|_| CustomCommandError::Delivery)?;
+                crate::LanePolicy::InteractionCallbackSince(received),
+            )
+            .await
+            .map_err(|_| CustomCommandError::Delivery)?;
         Ok(true)
     }
 
@@ -735,17 +732,15 @@ impl CustomCommandRuntime {
                 ..Default::default()
             }),
         };
-        tokio::time::timeout_at(
-            received + Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS),
-            self.executor.answer_interaction_with_blocked_retry(
+        self.executor
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &response,
-            ),
-        )
-        .await
-        .map_err(|_| CustomCommandError::DeliveryUnknown)?
-        .map_err(delivery_error)
+                crate::LanePolicy::InteractionCallbackSince(received),
+            )
+            .await
+            .map_err(delivery_error)
     }
 
     /// Inspect-view completion: same retry/error contract as [`Self::complete`],
@@ -758,10 +753,11 @@ impl CustomCommandRuntime {
         content: &str,
     ) -> Result<(), CustomCommandError> {
         self.executor
-            .edit_interaction_response_without_mention_neutralization_with_blocked_retry(
+            .edit_interaction_response_without_mention_neutralization(
                 self.application_id,
                 &interaction.token,
                 content,
+                crate::LanePolicy::Receipt,
             )
             .await
             .map_err(delivery_error)
@@ -773,10 +769,11 @@ impl CustomCommandRuntime {
         content: &str,
     ) -> Result<(), CustomCommandError> {
         self.executor
-            .edit_interaction_response_with_blocked_retry(
+            .edit_interaction_response(
                 self.application_id,
                 &interaction.token,
                 content,
+                crate::LanePolicy::Receipt,
             )
             .await
             .map_err(delivery_error)

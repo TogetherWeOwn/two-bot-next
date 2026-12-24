@@ -181,8 +181,12 @@ fn legacy_explicit_hostile_query_keys_rejected_before_driver_logs() {
             "sslmode=require&API_KEY=fixture-query-secret",
         ] {
             let url = format!("postgres://operator:explicit@live.invalid:5432/bot?{query}");
-            let error =
-                two_bot_cutover::legacy_copy::options::guarded_target(&url, true).unwrap_err();
+            let error = two_bot_cutover::legacy_copy::options::guarded_target(
+                &url,
+                true,
+                two_bot_core::database_tls::TlsPolicy::Required,
+            )
+            .unwrap_err();
             assert!(
                 !error.contains("fixture"),
                 "legacy rejection echoed the query value"
@@ -205,8 +209,9 @@ fn shared_parser_valid_passfile_child() {
     }
     let capture = tracing_capture::Capture::default();
     tracing::subscriber::with_default(capture.clone(), || {
-        let options = two_bot_core::database_url::connect_options(
+        let options = two_bot_core::database_tls::connect_options(
             "postgres://fixture-user@agent-testdb/db?sslmode=disable",
+            two_bot_core::database_tls::TlsPolicy::LocalOnly,
         )
         .unwrap();
         let debug = format!("{options:?}");

@@ -166,20 +166,22 @@ impl OnboardingRuntime {
         if components.is_empty() {
             return self
                 .executor
-                .edit_interaction_response_with_blocked_retry(
+                .edit_interaction_response(
                     interaction.application_id.get(),
                     &interaction.token,
                     &content,
+                    two_bot_discord::LanePolicy::Receipt,
                 )
                 .await
                 .map_err(|_| RuntimeError::Discord);
         }
         self.executor
-            .edit_interaction_response_with_components_and_blocked_retry(
+            .edit_interaction_response_with_components(
                 interaction.application_id.get(),
                 &interaction.token,
                 &content,
                 &components,
+                two_bot_discord::LanePolicy::ReceiptBounded,
             )
             .await
             .map_err(|_| RuntimeError::Discord)

@@ -369,6 +369,7 @@ async fn flow_reply(
                 interaction.application_id.get(),
                 &interaction.token,
                 result.reply(false),
+                two_bot_discord::LanePolicy::FailFast,
             )
             .await;
         assert!(sent.is_ok());

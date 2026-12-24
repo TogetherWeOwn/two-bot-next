@@ -968,10 +968,11 @@ impl LevelingRuntime {
             _ => unreachable!(),
         };
         self.executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction(
                 interaction.id.get(),
                 &interaction.token,
                 &super::interactions::deferred_response(ephemeral),
+                crate::LanePolicy::InteractionCallback,
             )
             .await?;
         let seeding_visible = guild != two_bot_core::backup::guild_config::LIVE_GUILD_ID
@@ -1027,10 +1028,11 @@ impl LevelingRuntime {
         match content {
             Ok(content) => {
                 self.executor
-                    .edit_interaction_response_with_blocked_retry(
+                    .edit_interaction_response(
                         application_id,
                         &interaction.token,
                         &content,
+                        crate::LanePolicy::Receipt,
                     )
                     .await?;
                 Ok(true)
@@ -1044,10 +1046,11 @@ impl LevelingRuntime {
                 two_bot_core::interaction_scope::record_failure("store_unavailable");
                 let _edit = self
                     .executor
-                    .edit_interaction_response_with_blocked_retry(
+                    .edit_interaction_response(
                         application_id,
                         &interaction.token,
                         unavailable,
+                        crate::LanePolicy::Receipt,
                     )
                     .await;
                 Err(LevelingRuntimeError::Store(store))

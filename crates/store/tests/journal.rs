@@ -4,11 +4,11 @@
 //!
 //! Run: `cargo test -p two-bot-store --locked --test journal`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres};
+use two_bot_core::database_tls::{connect_options, TlsPolicy};
 use two_bot_store::journal::{
     advance_watermark, entries_since, identity, record, restorable_point, watermark_for,
     JournalEntry, JournalOp,
@@ -26,7 +26,8 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL for DB tests");
-        let options = PgConnectOptions::from_str(&url).expect("invalid TEST_DATABASE_URL");
+        let options =
+            connect_options(&url, TlsPolicy::LocalOnly).expect("invalid TEST_DATABASE_URL");
         let ci_container = std::env::var("CI").as_deref() == Ok("true")
             && matches!(options.get_host(), "localhost" | "127.0.0.1" | "postgres");
         assert!(

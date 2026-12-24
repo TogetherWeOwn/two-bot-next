@@ -8,8 +8,8 @@ installed by this change.
 ## Callable interface and authority
 
 `two_bot_core::send_admission` exports `SendAdmission`, `AdmissionPermit`,
-`AdmissionError`, `SendCooldown`, `TokenKey` and, with feature `db`,
-`PgSendAdmission`.
+`LaneOutcome`, `LaneFinished`, `run_in_lane`, `AdmissionError`, `SendCooldown`,
+`TokenKey` and, with feature `db`, `PgSendAdmission`.
 
 1. Apply migration `0361_discord_send_admission.sql` through the existing,
    separately authorized migration process. Every consumer of the same token
@@ -35,20 +35,27 @@ installed by this change.
    Busy, finite-held, or indefinite-held lanes return `AdmissionError::Blocked`;
    unavailable/missing storage returns `Storage`. This interface does not wait
    or poll for another sender. Callers report/defer new independent work.
-4. `permit.complete(cooldown).await` consumes the permit and atomically extends
-   the hold **and** releases occupancy, conditional on the exact generation.
+4. `AdmissionPermit` is `#[must_use]` and finishes via
+   `permit.finish(outcome).await -> Result<LaneFinished, AdmissionError>`,
+   where `outcome` is `LaneOutcome::Sent`, `LaneOutcome::Refused(cooldown)` or
+   `LaneOutcome::Unknown`. `Sent` and `Refused` atomically extend the hold and
+   release occupancy conditional on the exact generation; `Unknown` keeps the
+   lane occupied until the lease expires or reconciliation runs.
    External `PgSendAdmission::extend` is monotonic and cannot release a claim.
-   Completion never clears an existing indefinite or longer finite hold.
-   **A complete HTTP exchange is not a certain mutation.** Mutation 5xx,
-   redirects/request timeouts and malformed/missing required success receipts
-   retain occupancy. ActionExecutor carries a consuming permit in its raw
-   mutation response until the owning verb validates its accepted status and
-   any required resource id/JSON receipt. Message creation never substitutes an
-   empty id for an unreadable receipt. Guild-config restore validates its
-   resource-id receipt before release. Reads have an explicit separate policy:
-   a fully collected read-only failure may release admission and be retried.
-   Mutation refusals release only on documented no-effect statuses
-   400/401/403/404/405/429, not arbitrary 4xx responses.
+   Finishing never clears an existing indefinite or longer finite hold.
+   **A complete HTTP exchange is not a certain mutation.** `HyperTransport`
+   splits reads (`send_get`) from writes (`send_mutation`), where callers
+   return a `LaneVerdict<T>` (`Sent`, `Refused`, or `Unknown`) and the
+   transport settles the permit before returning `SettledExchange<T>`.
+   `RawResponse` never carries an unsettled permit. Transport defense in depth
+   restricts `Sent` to 2xx and `Refused` to 429 or `is_definitive_rejection`
+   (400/401/403/404/405/413/415/422); 5xx, redirects, request timeouts,
+   truncated bodies, and missing receipts stay `Unknown`.
+   Waiting for a busy lane, its time limits, its poll cadence, the start-cutoff
+   fence, and the pre-wire-only `AdmissionError::Blocked` retry rule live in
+   `two_bot_discord::LanePolicy`. Every interactive or ticket verb requires a
+   `LanePolicy` argument so callers pick a policy instead of skipping wait
+   logic.
 
 Finite deadlines use the database clock. All Discord channel/bucket cooldowns
 are conservatively promoted to the whole token. Both header and body timing are
@@ -132,11 +139,7 @@ until the durable hold allows it.
   Twilight retries. The explicit validated loopback-only fixture can run without
   a database; if an authority is supplied but unavailable, it is never bypassed.
 
-Admission database bootstraps parse only through
-`database_url::connect_options` before `connect_with`/`connect_lazy_with`. This
-rejects unsupported URL query keys before SQLx can log their values and suppresses
-malformed passfile diagnostics during parsing without disabling valid passfile
-credential lookup. Website admission remains lazy; no bootstrap migrates or
+Website admission remains lazy; no bootstrap migrates or
 grants privileges. Loopback fixture validation uses typed IPv4/IPv6 hosts;
 IPv6 `http://[::1]:port` is allowed, but nonloopback, userinfo, path/query/fragment
 and HTTPS ungoverned origins remain refused.

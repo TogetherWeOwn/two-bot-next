@@ -489,7 +489,7 @@ async fn repair_respects_real_durable_send_admission_and_remains_retryable() {
     let before = f.rest.requests().len();
     let _blocked = f.tick_with(&executor, GUILD, BOT, clock(), 20).await;
     let during = f.rest.requests().len();
-    held.complete(None)
+    held.finish(two_bot_core::send_admission::LaneOutcome::Sent)
         .await
         .expect("release known pre-wire fixture holder");
     let retry = f

@@ -317,16 +317,12 @@ fn branch_id_valid(id: &str) -> bool {
 /// Binding-shape refusal shared by `validate_request` (pre-connect) and
 /// `verify_target` (binding match): pooled ports, pooler-style usernames and
 /// branch mismatches all refuse before any DDL.
-fn check_binding_shape(
-    req: &Request,
-    options: &sqlx::postgres::PgConnectOptions,
-) -> Result<(), RunError> {
+fn check_binding_shape(req: &Request, port: u16, username: &str) -> Result<(), RunError> {
     // Transaction pooling (PgBouncer, transaction mode) is unsound for the
     // per-connection SET ROLE and the SQLx advisory lock: only direct 5432.
-    if options.get_port() != 5432 {
+    if port != 5432 {
         return refuse("pooled ports are refused; use the direct 5432 endpoint");
     }
-    let username = options.get_username();
     // Dedicated and replica bouncers append `|name` to the username and
     // share the pinned host: the host pin alone cannot exclude them.
     if username.contains('|') {
@@ -703,8 +699,8 @@ pub fn validate_request(req: &Request) -> Result<(), RunError> {
         ));
     }
     if let Some(url) = req.url.as_deref().filter(|u| !u.is_empty()) {
-        if let Ok(options) = two_bot_core::database_url::connect_options(url) {
-            check_binding_shape(req, &options)?;
+        if let Ok(target) = two_bot_core::database_url::inspect_target(url) {
+            check_binding_shape(req, target.port, &target.username)?;
         }
     }
     Ok(())
@@ -754,11 +750,13 @@ fn verify_target(req: &Request, tls: TlsPolicy) -> Result<PgConnectOptions, RunE
     if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
         return refuse(format!("{binding} value is not a Postgres URL"));
     }
-    two_bot_core::database_url::validate(url).map_err(|m| RunError::Refused(m.to_owned()))?;
-    database_tls::enforce(url, tls).map_err(|m| RunError::Refused(m.to_owned()))?;
-    let options = two_bot_core::database_url::connect_options(url)
-        .map_err(|_| RunError::Refused(format!("{binding} value is not a valid database URL")))?;
-    let options = database_tls::apply(options, tls);
+    let options = database_tls::connect_options(url, tls).map_err(|message| {
+        if message == "invalid database URL" {
+            RunError::Refused(format!("{binding} value is not a valid database URL"))
+        } else {
+            RunError::Refused(message.to_owned())
+        }
+    })?;
     let host = options.get_host().to_ascii_lowercase();
     let database = options.get_database().unwrap_or_default();
     if host.contains("-pooler") {
@@ -796,7 +794,7 @@ fn verify_target(req: &Request, tls: TlsPolicy) -> Result<PgConnectOptions, RunE
         }
         return refuse("PlanetScale hosts require --staging-branch-id");
     }
-    check_binding_shape(req, &options)?;
+    check_binding_shape(req, options.get_port(), options.get_username())?;
     Ok(options)
 }
 

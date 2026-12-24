@@ -202,7 +202,7 @@ increment, not per retry or per completion). The `outcome` label is
 `admitted` (Ok), `blocked` (lane or cooldown refusal), `storage_error` (the
 admission SQL itself failed; also counted in
 `two_bot_db_errors_total{op="admission"}`), or `other` (anything else).
-Failed `complete()`/`extend()` storage writes count only in the DB-error
+Failed `finish()`/`extend()` storage writes count only in the DB-error
 counter above: the admit decision was already recorded. Fixed cardinality:
 four series. Series contract: [metrics](metrics.md).
 

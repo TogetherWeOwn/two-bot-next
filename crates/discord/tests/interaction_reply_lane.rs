@@ -116,7 +116,9 @@ fn process(db: &TestDatabase, discord: &MockRest, case: &str) -> ActionExecutor 
 }
 
 async fn next_call(rest: &ActionExecutor) -> Result<(), DiscordError> {
-    rest.post_message("900", "next", None).await.map(|_| ())
+    rest.post_message("900", "next", None, two_bot_discord::LanePolicy::FailFast)
+        .await
+        .map(|_| ())
 }
 
 fn refused(result: &Result<(), DiscordError>) -> bool {

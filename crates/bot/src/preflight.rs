@@ -337,7 +337,7 @@ async fn read_discord_response(
         request.map_err(|_| Check::fail(check, "Discord request invalid (checks stopped)"))?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let (response, _) = transport
-        .send_request(&request, Some(deadline))
+        .send_get(&request, Some(deadline))
         .await
         .map_err(|_| {
             Check::fail(

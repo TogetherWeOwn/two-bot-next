@@ -13,7 +13,8 @@ use twilight_model::id::marker::{GuildMarker, ScheduledEventMarker};
 use two_bot_core::internal_actions::{ActionError, ErrorCode, EventInput, EventPlace};
 use two_bot_core::{normalize_event, EventStatus, RawScheduledEvent, ScheduledEventMirror};
 
-use crate::executor::snowflake;
+use crate::executor::{is_definitive_rejection, snowflake, throw_for_status};
+use crate::lane::{LanePolicy, LaneVerdict};
 use crate::ratelimit_guard::GuardError;
 use crate::{ActionExecutor, DiscordError};
 
@@ -236,42 +237,73 @@ impl ActionExecutor {
         let request = request
             .build()
             .map_err(|error| DiscordError::Rejected(format!("build: {error}")))?;
-        let mut response = self.call_once_raw(request, &[200, 201]).await?;
-        let body: Value = serde_json::from_slice(&response.body)
-            .map_err(|_| EventActionError::InvalidResponse)?;
-        let id = canonical_snowflake(&body["id"]).ok_or(EventActionError::InvalidResponse)?;
-        if canonical_snowflake(&body["guild_id"]) != Some(guild_id)
-            || expected_id.is_some_and(|expected| expected != id)
-        {
-            return Err(EventActionError::InvalidResponse);
-        }
-        let channel_id = match body.get("channel_id") {
-            None | Some(Value::Null) => None,
-            Some(channel) => Some(
-                canonical_snowflake(channel)
-                    .ok_or(EventActionError::InvalidResponse)?
-                    .to_owned(),
-            ),
+        let parse_event =
+            |raw_body: &[u8]| -> Result<(Value, two_bot_core::ScheduledEvent), EventActionError> {
+                let body: Value = serde_json::from_slice(raw_body)
+                    .map_err(|_| EventActionError::InvalidResponse)?;
+                let id =
+                    canonical_snowflake(&body["id"]).ok_or(EventActionError::InvalidResponse)?;
+                if canonical_snowflake(&body["guild_id"]) != Some(guild_id)
+                    || expected_id.is_some_and(|expected| expected != id)
+                {
+                    return Err(EventActionError::InvalidResponse);
+                }
+                let channel_id = match body.get("channel_id") {
+                    None | Some(Value::Null) => None,
+                    Some(channel) => Some(
+                        canonical_snowflake(channel)
+                            .ok_or(EventActionError::InvalidResponse)?
+                            .to_owned(),
+                    ),
+                };
+                let string = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_owned);
+                let event = normalize_event(&RawScheduledEvent {
+                    id: Some(id.to_owned()),
+                    name: string("name"),
+                    scheduled_start_time: string("scheduled_start_time"),
+                    scheduled_end_time: match body.get("scheduled_end_time") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(end)) => Some(end.clone()),
+                        Some(_) => return Err(EventActionError::InvalidResponse),
+                    },
+                    channel_id,
+                    description: string("description"),
+                    status: body.get("status").and_then(Value::as_i64),
+                })
+                .ok_or(EventActionError::InvalidResponse)?;
+                if matches!(call, EventCall::Cancel { .. })
+                    && event.status != EventStatus::Cancelled
+                {
+                    return Err(EventActionError::InvalidResponse);
+                }
+                Ok((body, event))
+            };
+        let (body, event) = if matches!(call, EventCall::Read { .. }) {
+            let response = self
+                .call_get_with_policy(&request, &[200, 201], None, LanePolicy::FailFast)
+                .await?;
+            parse_event(&response.body)?
+        } else {
+            let settled = self
+                .send_mutation_with_policy(&request, None, LanePolicy::FailFast, |res| {
+                    match res.status {
+                        200 | 201 => match parse_event(&res.body) {
+                            Ok(parsed) => LaneVerdict::Sent(Ok(parsed)),
+                            Err(error) => LaneVerdict::Unknown(Err(error)),
+                        },
+                        status if status == 429 || is_definitive_rejection(status) => {
+                            LaneVerdict::Refused(Err(EventActionError::Discord(throw_for_status(
+                                res,
+                            ))))
+                        }
+                        _ => LaneVerdict::Unknown(Err(EventActionError::Discord(
+                            throw_for_status(res),
+                        ))),
+                    }
+                })
+                .await?;
+            settled.value?
         };
-        let string = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_owned);
-        let event = normalize_event(&RawScheduledEvent {
-            id: Some(id.to_owned()),
-            name: string("name"),
-            scheduled_start_time: string("scheduled_start_time"),
-            scheduled_end_time: match body.get("scheduled_end_time") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(end)) => Some(end.clone()),
-                Some(_) => return Err(EventActionError::InvalidResponse),
-            },
-            channel_id,
-            description: string("description"),
-            status: body.get("status").and_then(Value::as_i64),
-        })
-        .ok_or(EventActionError::InvalidResponse)?;
-        if matches!(call, EventCall::Cancel { .. }) && event.status != EventStatus::Cancelled {
-            return Err(EventActionError::InvalidResponse);
-        }
-        response.complete().await;
         let observed_at = stamp();
         mirror
             .upsert(guild_id, &observed_at, &event)

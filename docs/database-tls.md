@@ -2,23 +2,17 @@
 
 Threat-model [F6](threat-model.md) requires authenticated TLS for PlanetScale
 (`*.psdb.cloud`, production and any staging host bound to it) and Neon
-(`*.neon.tech`). The `two_bot_core::database_tls` module fences the database URL before SQLx parses
-it. `two_bot_cutover::connect` (cutover CLIs, `two-bot db roles verify` and the
-bot's website/community job pool) calls it after the `database_url` key
-allowlist and before `connect_options`. The three bot-side send-admission pools
-share one helper
-(`website_jobs::admission_pool_with_tls`, used by the website jobs, the preflight
-`admission_transport` and the commands CLI `executor`). The cutover tools' fourth
-pool (`RestClient::from_env`) uses its own `admission_connect_options` helper.
-The migration target pool (`staging_migrate::verify_target` plus `connect`,
-serving both the staging and production targets) enforces the same policy on
-its secret binding after the host/database pin checks' URL allowlist step and
-before `connect_options`, then applies the effective TLS mode. All paths
-validate before enforcing TLS, then parse and apply the effective TLS
-mode. Application pools configure statement and acquire timeouts; the migration
-target pool bounds acquisition only. It adds no statement timeout, since DDL
-such as an index build can legitimately exceed the application's 15 s limit.
-Operator-supplied or server-default statement timeouts remain in effect.
+(`*.neon.tech`). `two_bot_core::database_tls::connect_options` is the sole
+public URL-to-`PgConnectOptions` parser. It validates the URL query-key
+allowlist, enforces the caller's `TlsPolicy`, parses with silenced passfile
+diagnostics, and applies the effective SQLx TLS mode. The raw `database_url::connect_options` helper is crate-private (`E0603`
+outside `two_bot_core`), `ConnectOptions::from_url` is disallowed in root
+`clippy.toml`, and `crates/core/tests/database_url_acceptance.rs` refuses raw
+`PgConnectOptions::from_str` / `.parse()` calls outside
+`crates/core/src/database_url.rs`. Application pools configure statement and acquire timeouts;
+the migration target pool bounds acquisition only. It adds no statement timeout,
+since DDL such as an index build can legitimately exceed the application's 15 s
+limit. Operator-supplied or server-default statement timeouts remain in effect.
 
 ## Connection entry points
 
@@ -26,22 +20,6 @@ Use `two_bot_store::pool::connect_pool_with_tls` for an eager runtime pool.
 Admission and retention use `connect_lazy_pool_with_tls` to apply the same
 URL and TLS policy without opening a socket during registration. Both use a
 15 s statement timeout and 10 s acquire timeout.
-
-The required Rust lint lane checks Clippy's resolved SQLx pool and direct
-connection diagnostics against added source lines, including macro call sites
-reported by Clippy. Existing constructor lines are grandfathered. These
-include disposable test fixtures and specialized restore, migration and
-cutover paths with their own connection requirements. When changing a
-grandfathered constructor, use a fenced entry point. The store connector owns
-the one new raw lazy constructor and uses the same validated options as its
-eager counterpart. The lint job compiles a fixture covering aliases, builder
-methods, direct connections and both fenced entry points without opening a
-database connection.
-
-The SQLx policy starts in WARN under the CI lane policy. Its findings are
-advisory during rollout. Existing Clippy warnings and compiler errors still
-fail the check lane. The filter's HARD mode is exercised by fixtures before
-the workflow enables enforcement.
 
 ## Setting
 

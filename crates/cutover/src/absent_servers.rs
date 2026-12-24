@@ -192,7 +192,7 @@ async fn discord(
     if place(&options) != place(reading) {
         return refuse("TWO_DATABASE_URL must name the database that is read");
     }
-    check_binding_shape(req, &options)?;
+    check_binding_shape(req, options.get_port(), options.get_username())?;
     // Added last, so it wins over an environment that starts every session read-only.
     let options = options.options([("default_transaction_read_only", "off")]);
     let unavailable = || RunError::Refused("the send lane is unavailable".to_owned());

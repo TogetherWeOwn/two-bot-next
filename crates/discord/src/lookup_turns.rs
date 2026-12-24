@@ -19,29 +19,12 @@ use tokio::{
     sync::OwnedMutexGuard,
     time::{timeout, timeout_at, Instant},
 };
-use two_bot_core::send_admission::{
-    AdmissionError, AdmissionFuture, AdmissionPermit, SendCompletion, SendCooldown,
-};
+use two_bot_core::send_admission::AdmissionError;
 
-use crate::{executor::RawResponse, DiscordError};
+use crate::DiscordError;
 
 /// Ends when it is dropped.
 pub(crate) type Turn = OwnedMutexGuard<()>;
-
-/// An answer that still has the lane has the turn too, until it gives the lane back.
-struct InTurn(AdmissionPermit, Turn);
-
-impl SendCompletion for InTurn {
-    fn complete(
-        self: Box<Self>,
-        cooldown: Option<SendCooldown>,
-    ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
-        Box::pin(async move {
-            let Self(permit, _turn) = *self;
-            permit.complete(cooldown).await
-        })
-    }
-}
 
 #[derive(Debug, Default)]
 pub(crate) struct LookupTurns {
@@ -89,13 +72,15 @@ impl LookupTurns {
     }
 
     /// Any other call. If a lookup kept it from the lane, it waits up to `wait` for its turn.
-    pub(crate) async fn call<F>(
+    /// Because settlement runs inside `attempt`, holding `_turn` across `attempt` keeps the
+    /// turn until the send lane has been given back.
+    pub(crate) async fn call<T, F>(
         &self,
         wait: Duration,
-        attempt: impl Fn() -> F,
-    ) -> Result<(RawResponse, bool), DiscordError>
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<T, DiscordError>
     where
-        F: Future<Output = Result<(RawResponse, bool), DiscordError>>,
+        F: Future<Output = Result<T, DiscordError>>,
     {
         let ended = self.ended.load(Ordering::SeqCst);
         let sent = attempt().await;
@@ -106,15 +91,9 @@ impl LookupTurns {
         if !lookup {
             return sent;
         }
-        let Some(turn) = self.take(wait).await else {
+        let Some(_turn) = self.take(wait).await else {
             return sent;
         };
-        let mut sent = attempt().await;
-        if let Ok((response, _)) = &mut sent {
-            let permit = response.completion.take();
-            response.completion =
-                permit.map(|permit| AdmissionPermit::new(Box::new(InTurn(permit, turn))));
-        }
-        sent
+        attempt().await
     }
 }

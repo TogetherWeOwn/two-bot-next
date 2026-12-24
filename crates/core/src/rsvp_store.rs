@@ -694,7 +694,8 @@ fn iso_millis(dt: sqlx::types::time::OffsetDateTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use crate::database_tls::{connect_options, TlsPolicy};
+    use sqlx::postgres::PgPoolOptions;
 
     use super::super::rsvp::{checkin_classification, AttendanceProof, RsvpStatus};
     use super::*;
@@ -713,7 +714,8 @@ mod tests {
         prefix: &str,
         url: &str,
     ) -> Result<(Pool<Postgres>, String), sqlx::Error> {
-        let options: PgConnectOptions = url.parse()?;
+        let options = connect_options(url, TlsPolicy::LocalOnly)
+            .map_err(|msg| sqlx::Error::InvalidArgument(msg.to_owned()))?;
         assert_eq!(
             options.get_host(),
             "agent-testdb",

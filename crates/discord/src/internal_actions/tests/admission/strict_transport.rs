@@ -78,12 +78,18 @@ async fn admission_strict_transport_connection_error_settles_only_reads() {
         ));
         let settled = lane(&db).await;
         assert!(!settled.in_flight && settled.pending.is_none());
-        other.admit().await.unwrap().complete(None).await.unwrap();
+        other
+            .admit()
+            .await
+            .unwrap()
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
+            .await
+            .unwrap();
         other
             .admit_strict()
             .await
             .unwrap()
-            .complete(None)
+            .finish(two_bot_core::send_admission::LaneOutcome::Sent)
             .await
             .unwrap();
 

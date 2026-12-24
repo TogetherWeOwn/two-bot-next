@@ -17,7 +17,11 @@ use two_bot_core::feeds_store::*;
 /// but never used: CI exports it for every suite, and these tests connect to
 /// `agent_test` with an isolated schema.
 fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
-    let options: PgConnectOptions = url.parse().map_err(|_| "invalid test URL")?;
+    let options = two_bot_core::database_tls::connect_options(
+        url,
+        two_bot_core::database_tls::TlsPolicy::LocalOnly,
+    )
+    .map_err(|_| "invalid test URL")?;
     if options.get_host() != "agent-testdb" || options.get_socket().is_some() {
         return Err("refusing non-test host");
     }

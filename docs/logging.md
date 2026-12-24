@@ -240,8 +240,8 @@ to those reports. The command surface classifies database and Discord failures w
 `admission_storage_unavailable`, `admission_configuration_invalid` and
 `admission_stale_claim`. `scripts/ci/test_db_error_lints.py` enforces it. Database URL query keys are validated before SQLx parses them:
 unsupported keys (including `sslpassword`) are rejected without logging keys or
-values. Parse-scoped passfile diagnostics are suppressed by the existing core
-`database_url` helper; do not bypass that helper with direct SQLx URL parsing.
+values. Parse-scoped passfile diagnostics are suppressed inside
+`database_tls::connect_options`.
 
 The JSON formatter is an encoder, **not a general secret scrubber**. Call sites
 must select safe fields before emission. Global third-party debug/trace can expose
