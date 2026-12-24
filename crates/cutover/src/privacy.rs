@@ -1,13 +1,16 @@
 //! Member privacy opt-out: atomic purge plus guild-scoped suppression plus
 //! exactly one audit receipt, and the per-guild analytics toggles.
 //!
-//! An opt-out deletes the member's event-store rows for the opting guild
+//! An opt-out deletes the member's analytics rows for the opting guild
 //! only — `events` (with the reviewed `member_erasure` predicate, so rows
 //! that merely mention the snowflake in serialized metadata go too),
 //! the `members` projection row, `invite_snapshots` rows attributing
-//! invites to them, Steam links and games, analytics captures in `event_store`, and
+//! invites to them, Steam links and games, analytics captures in `event_store`,
 //! `community_facts` rows (actor, metadata,
-//! source-event and idempotency matches from the same reviewed plan) —
+//! source-event and idempotency matches from the same reviewed plan), XP
+//! totals, seasons, awards and cooldowns, Voice Seeding totals and streaks,
+//! Sparks naming them as either member, badges, catch-up rows, event voice
+//! presence, and closed lobby cards they started —
 //! then installs the `(guild_id, member_id)` suppression
 //! row that makes every gated write seam drop future per-user persistence
 //! for that pair. The transaction also writes exactly one
@@ -17,7 +20,7 @@
 //! its suppression and receipt.
 //!
 //! Scope is deliberately narrower than `erase_member`: moderation,
-//! automation, audit, XP/level, ticket, voice-room, onboarding and settings
+//! automation, audit, ticket, voice-room, onboarding, rank-role and settings
 //! rows are untouched. Those tables serve safety, delivery and
 //! accountability rather than analytics; wiping them on an analytics
 //! opt-out would blind moderation and break delivery receipts. A member who
@@ -36,16 +39,17 @@
 pub mod steam_import;
 
 use sqlx::{PgConnection, Postgres, Transaction};
+use two_bot_core::privacy::lock_member_change;
 
 use crate::db::CutoverDb;
 use crate::member_erasure::{plan, TableCount};
 use crate::retention::CAPTURE_AUDIT;
 
-/// The event-store tables an opt-out purges, in count/delete order.
-/// `community_facts` joins the set so an opted-out member's message, voice
-/// and join facts leave with the funnel rows; its predicate is the reviewed
-/// erasure-plan entry for that table.
-const PURGE_TABLES: [&str; 7] = [
+/// The tables an opt-out purges, in count/delete order. Predicates are the
+/// reviewed erasure-plan entries, narrowed in `opt_out` where an opt-out
+/// keeps rows that an erasure deletes. `member_ranks` is not here: it mirrors
+/// Discord roles, including Member roles that staff granted.
+const PURGE_TABLES: [&str; 19] = [
     "events",
     "members",
     "invite_snapshots",
@@ -53,6 +57,18 @@ const PURGE_TABLES: [&str; 7] = [
     "event_store",
     "steam_member_games",
     "steam_member_links",
+    "event_voice_presence",
+    "event_voice_sessions",
+    "lobby_beacons",
+    "member_badges",
+    "member_catchup_members",
+    "member_levels",
+    "member_season_xp",
+    "member_voice_seeding_stats",
+    "voice_seeding_daily",
+    "voice_spark_events",
+    "xp_awards",
+    "xp_cooldowns",
 ];
 
 fn valid_identity(guild: &str, member: &str) -> bool {
@@ -80,7 +96,7 @@ pub enum OptOutOutcome {
     Cooldown,
 }
 
-/// Purge the member's event-store rows for the guild, install guild-scoped
+/// Purge the member's analytics rows for the guild, install guild-scoped
 /// suppression, and write exactly one audit receipt — all in one
 /// transaction. Already-suppressed pairs return zero per-table counts and
 /// write no receipt. Operator calls have no cooldown. Never puts the subject
@@ -145,19 +161,6 @@ async fn begin_member_change<'a>(
     Ok(tx)
 }
 
-/// Order capture with suppression changes, including an absent opt-out row.
-pub(crate) async fn lock_member_change(
-    connection: &mut PgConnection,
-    guild: &str,
-    member: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("privacy:{guild}:{member}"))
-        .execute(connection)
-        .await?;
-    Ok(())
-}
-
 /// Order capture with settings changes, including the first settings write.
 pub async fn lock_analytics_settings(
     connection: &mut PgConnection,
@@ -194,10 +197,11 @@ async fn opt_out(
                 "opt-out purge table missing from erasure plan".into(),
             ));
         };
-        let predicate = if table == "event_store" {
-            format!("({}) AND event_type <> '{CAPTURE_AUDIT}'", entry.predicate)
-        } else {
-            entry.predicate.clone()
+        let predicate = match table {
+            "event_store" => format!("({}) AND event_type <> '{CAPTURE_AUDIT}'", entry.predicate),
+            // The bot needs an open row to close its Discord card, then deletes it.
+            "lobby_beacons" => format!("({}) AND status = 'closed'", entry.predicate),
+            _ => entry.predicate.clone(),
         };
         predicates.push((table, predicate));
     }
