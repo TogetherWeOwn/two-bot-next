@@ -534,10 +534,11 @@ continue to use `receiver_bind_failed`.
 
 | Event | Callsite (stable anchor) | Level | Fields | Meaning |
 | --- | --- | --- | --- | --- |
-| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: cumulative refusals for this responder instance | All 16 responder permits are occupied. The refused interaction sends no callback and runs no command; no detached busy-response task is started. |
+| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: cumulative unanswered interactions for this responder instance | All 16 responder permits are occupied. The refused interaction sends no callback and runs no command. For a voice-room interaction, all 8 busy replies are occupied too, and each one also logs `interaction_completed` with `error_class` `voice_dropped`. |
+| `voice busy reply failed; not retried` | `crates/bot/src/voice_rooms.rs` (`VoiceResponder::refuse_busy`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `error`: the bounded `RoomHttpError` text | All 16 responder permits were occupied and Discord did not confirm the one busy reply. The command did not run. |
 
-The counter increments on every refusal. The warning is sampled at most once
-per 60-second wall-clock window per responder, shared across guilds and
+The counter increments on every unanswered interaction. The warning is sampled
+at most once per 60-second wall-clock window per responder, shared across guilds and
 interaction kinds; suppressed warnings do not extend the window. `dropped`
 is a log field, not a metrics series. No interaction token, command arguments,
 member name or response body is logged. This execution bound is distinct from
