@@ -3624,13 +3624,32 @@ that Discord will accept RESUME.
 
 Funnel effects, member projections/activity and checkpoint advancement commit
 in one transaction. Same-session sequences at/below the committed sequence are
-duplicates, not replayed effects. A burst that fills the 64-event dispatch
-queue pauses reading (`gateway_backlog_full`) and does not restart the bot. A
-handler stuck for 20 seconds does: `gateway_failed` gives the reason
-`dispatch I/O deadline exceeded`, and RESUME replays the events that never ran.
-Checkpoint I/O is bounded by the smaller of
+duplicates, not replayed effects. Checkpoint I/O is bounded by the smaller of
 5 seconds and one-quarter of the HELLO heartbeat interval, with readiness
 `starting` while it runs. Initialization/hydration has a different budget.
+
+A burst that fills the 64-event dispatch queue pauses reading
+(`gateway_backlog_full`). The full queue alone does not restart the bot. A
+handler that makes no progress for 20 seconds does: `gateway_failed` gives the
+reason `dispatch I/O deadline exceeded`. What happens to member presses:
+
+- **Queue full, connection kept:** presses run in order. One that waits past
+  Discord's 3-second reply limit can go unanswered.
+- **RESUME accepted:** Discord replays what came after the last event the bot
+  read or, after a restart, the last one it saved. If the bot stopped after an
+  action ran but before its sequence was saved, that action can run twice.
+- **Session replaced:** events the bot had not read can be lost. After a restart,
+  so can events it had read but not saved. This happens when Discord refuses
+  RESUME. The bot can also ask for a new session after an accepted RESUME
+  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)).
+
+No counter reports that last loss. `two_bot_gateway_missed_events_total` finds
+gaps only inside one session, so it stays flat when the session is replaced.
+`two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
+`two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
+loss possible but does not prove it. A restart resets all three. Report possible
+loss without a number. [#3629](https://github.com/TogetherWeOwn/two-bot-next/issues/3629)
+tracks a dedicated signal.
 
 Close codes **4007/4009** discard the checkpoint and construct a fresh shard;
 opcode 9 `d:false` also clears durable state. Twilight owns transport fallback.

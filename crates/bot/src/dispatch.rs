@@ -104,15 +104,20 @@ impl BacklogLog {
     }
 }
 
-/// A full queue pauses `stream` and holds its last event: unread events wait at
-/// the sender, in order. The I/O deadline bounds the pause, because every slot
-/// frees with a finished handler. It is under the 41 s Discord heartbeat.
+/// A full queue pauses `stream` and holds the event that did not fit. Order is
+/// kept, but unread events depend on the connection or an accepted RESUME.
 ///
-/// Stop reception/readiness before the drain. Both an individual handler and
-/// the entire drain are bounded.
+/// `io_max` does not bound the pause: a handler can renew its deadline before a
+/// slot frees. A paused stream sends no heartbeat, so one can go out late even
+/// when the pause is shorter than the heartbeat interval.
+///
+/// Stop reception/readiness before the drain. `io_max` limits the time between
+/// deadline renewals and `drain_max` limits the entire drain.
 /// Timeout is fatal: spawn_blocking cannot cancel running code. The essential
 /// task supervisor MUST exit the process, not await runtime shutdown or reconnect
-/// alongside an old writer. A durable checkpoint replays uncommitted dispatches.
+/// alongside an old writer. Uncommitted dispatches replay from the durable
+/// checkpoint only if Discord accepts RESUME. That replay can repeat an action
+/// that ran before its checkpoint was saved.
 pub async fn dispatch_bounded<T, S, F, Stop, Stopped>(
     stream: S,
     capacity: usize,
