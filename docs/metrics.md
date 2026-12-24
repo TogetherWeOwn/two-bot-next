@@ -638,7 +638,9 @@ or was cancelled, and `handled` is every other flow, including timely policy or 
 confirmed after 3 seconds, so a command that succeeded but acknowledged late reads `handled` and
 `missed_3s_deadline`, never `errored`. A flow whose callback task could not be admitted never
 ran, so it counts `errored` and `missed_3s_deadline`. Silent Help refusals for a different guild
-or application are excluded.
+or application are excluded. A repeated `/help` callback that Discord refuses as already answered
+(`already_answered` in the log) counts in none of the three. This excludes only the refused attempt:
+an earlier attempt keeps its own count, unless the process died before recording it or before a scrape.
 
 These series count attempts, so one `/help` can count more than once. After a crash or a reconnect
 Discord can repeat a `/help` that the bot already answered. The bot answers again, and Discord
