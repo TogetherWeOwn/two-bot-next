@@ -44,7 +44,7 @@ pub(crate) enum Unrecorded {
         joined_at_ms: i64,
     },
     Message {
-        delivery: MessageDelivery,
+        delivery: Box<MessageDelivery>,
         observed_at: String,
     },
     AuditEntry {
@@ -89,7 +89,7 @@ impl LimitedReplay {
             return Ok(None);
         }
         let message = |delivery| Unrecorded::Message {
-            delivery,
+            delivery: Box::new(delivery),
             observed_at: observed_at.to_owned(),
         };
         match fields["t"].as_str() {
@@ -179,7 +179,7 @@ impl Unrecorded {
                     crate::automod_gateway::process_unrecorded(
                         automod,
                         ledger,
-                        delivery,
+                        *delivery,
                         &observed_at,
                     )
                     .await;
