@@ -1809,6 +1809,9 @@ impl MusicControl for SlowThenFast {
 
 #[tokio::test]
 async fn a_newer_autocomplete_replaces_the_search_still_running() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let logs = crate::tuning_test_support::Capture::default();
     let _guard = tracing::subscriber::set_default(logs.subscriber());
     let music = Arc::new(SlowThenFast(Notify::new(), Mutex::default()));
@@ -1863,7 +1866,7 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
     let records = logs.records();
     let [replaced, reply, released] = records.as_slice() else {
         panic!(
-            "expected exactly three autocomplete records, got {}",
+            "expected exactly three autocomplete records, got {}: {records:?}",
             records.len()
         );
     };
@@ -1884,6 +1887,9 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
 
 #[tokio::test(start_paused = true)]
 async fn play_autocomplete_reports_a_reply_timeout_without_logging_other_suggestions() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let logs = crate::tuning_test_support::Capture::default();
     let _guard = tracing::subscriber::set_default(logs.subscriber());
     for name in ["play", "play-next", "remove-favorite"] {
