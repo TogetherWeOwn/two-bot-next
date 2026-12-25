@@ -374,6 +374,11 @@ confirmed Discord event ID to prevent duplicate events. The next scheduling
 attempt drops records older than 366 days. Guild purge removes the settings and
 scheduling records.
 
+Each event reminder records the start time it was for, so a moved event gets one
+reminder for each start. The record names the server and event but no member. The
+reminder check runs every 15 seconds and deletes the record 130 minutes after it
+was made. A nightly backup can hold a copy until that backup is removed.
+
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling retention windows. The legacy settings use 30 days for raw
 presence and voice, and 45 days for the audit-log cache, which includes both
