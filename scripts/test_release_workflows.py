@@ -613,6 +613,41 @@ print(json.dumps({{"status": "ahead"}} if "/compare/" in path else {{"branch_pol
         done = simulate("deploy-production.yml", CANDIDATE, {"deploy": "failure"}, {"gate": {"worker": "true"}})
         self.assertEqual(done["rollback"], "success")
 
+    def test_only_a_finished_restore_leaves_the_proof_that_the_result_reads(self):
+        rollback, result = (WORKFLOWS["deploy-production.yml"]["jobs"][name]["steps"] for name in ("rollback", "result"))
+        restore = next(i for i, s in enumerate(rollback) if s.get("name", "").startswith("Roll back to the pre-deploy"))
+        (keep,) = rollback[restore + 1:]
+        self.assertEqual(keep["if"], rollback[restore]["if"], "no status function, so a failed restore keeps nothing")
+        self.assertNotIn("continue-on-error", str(rollback[restore]) + str(keep))
+        kept = [path.removeprefix("${{ runner.temp }}/") for path in keep["with"]["path"].split()]
+        self.assertEqual(kept, [rc.RESTORE_SNAPSHOT, rc.RESTORE_EVIDENCE])
+        for path in kept:
+            self.assertIn(f"$RUNNER_TEMP/{path}", rollback[restore]["run"])
+        # A pattern without a match is no error, but a download that fails is: then nothing is recorded, and a rerun can still read the proof.
+        (fetch,) = [s for s in result if "pattern" in s.get("with", {})]
+        self.assertEqual((fetch["with"]["pattern"], fetch["with"]["merge-multiple"]), (keep["with"]["name"], True))
+        self.assertTrue({"if", "continue-on-error"}.isdisjoint(fetch))
+        self.assertEqual(fetch["with"]["path"], "${{ runner.temp }}/restored")
+        compare = next(s for s in result if s.get("id") == "compare")
+        self.assertLess(result.index(fetch), result.index(compare))
+        self.assertIn('--restored "$RUNNER_TEMP/restored"', compare["run"])
+
+    def test_a_refused_rerun_leaves_no_trace_on_the_commit_or_in_production(self):
+        """The refusal fails the job, and a later step that runs after a failure would write over what attempt 1 reported."""
+        late = 0
+        for name, _ in rc.COMPONENTS.values():
+            for job_name, job in WORKFLOWS[name]["jobs"].items():
+                if not job.get("steps") or 'test "$GITHUB_RUN_ATTEMPT" = 1' not in str(job["steps"][0].get("run")):
+                    continue
+                for s in job["steps"][1:]:
+                    refused, done = ({"success": ok, "failure": not ok, "cancelled": False, "github.run_attempt": attempt,
+                                      "steps.deploy.outcome": outcome, "steps.changed.outputs.changed": ""}
+                                     for ok, attempt, outcome in ((False, "2", "skipped"), (False, "1", "success")))
+                    condition = s.get("if", "success()")
+                    self.assertFalse(evaluate(condition, refused), f"{name}: {job_name}: {s.get('name')}")
+                    late += evaluate(condition, done)
+        self.assertEqual(late, 2, "a failed first attempt still records its Deployment and its commit status")
+
     def test_every_promotion_records_a_result_from_its_own_claim(self):
         for component, (name, _) in rc.COMPONENTS.items():
             job = WORKFLOWS[name]["jobs"]["result"]

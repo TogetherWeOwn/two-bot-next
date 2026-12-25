@@ -19,6 +19,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_candidate as rc  # noqa: E402
 import release_candidate_fixture as fixture  # noqa: E402
+import test_worker_container_rollback as cloudflare  # noqa: E402
+import worker_container_rollback as rollback  # noqa: E402
 
 RUN, CI = 900, {"run_id": 77, "attempt": 1}
 SETTINGS = {"PRODUCTION_WORKER_URL": "https://production.example.test", "STAGING_WORKER_URL": "https://staging.example.test",
@@ -429,11 +431,11 @@ class Command(World):
                                        "status": "completed", "conclusion": "success"}]}
         raise AssertionError(path)
 
-    def resolve(self, source, scopes="worker", action="release", kind="release", present="present", github=None, **env):
+    def resolve(self, source, scopes="worker", action="release", kind="release", present="present", github=None, live=None, recorded="", **env):
         real = rc.git
         script = {"DEPLOY_ID": f"2026.12.25.1+{source[:7]}"}
-        with (mock.patch.object(rc, "github", github or self.github), mock.patch.object(rc, "live_revision", return_value=self.baseline),
-              mock.patch.object(rc, "script", return_value=script), mock.patch.object(rc, "pipeline_digest", return_value="a" * 64),
+        with (mock.patch.object(rc, "github", github or self.github), mock.patch.object(rc, "live_revision", return_value=self.baseline if live is None else live),
+              mock.patch.object(rc, "newest_success_deployment", return_value=recorded), mock.patch.object(rc, "script", return_value=script), mock.patch.object(rc, "pipeline_digest", return_value="a" * 64),
               mock.patch.object(rc, "git", lambda *args: present if args[0] == "ls-tree" else real(*args))):
             return self.call("resolve", f"--source-sha={source}", f"--scopes={scopes}", f"--kind={kind}", "--urgency=normal",
                              "--risk=r", "--recovery=r", f"--music-action={action}", "--channel=nightly", "--expires-hours=72",
@@ -455,6 +457,52 @@ class Command(World):
         for bad in ("worker, worker", "worker,", "", "worker migrations", "Worker"):
             with self.subTest(bad):
                 self.assertIn("scopes are repeated or unknown", self.resolve(self.source, bad)[1])
+
+    def test_migrations_are_prepared_only_against_the_revision_that_answers(self):
+        """A Worker can serve although recording its Deployment failed. The newest record then names older code."""
+        for scopes in ("migrations", "worker,migrations"):
+            for recorded in (self.first, self.baseline, ""):
+                with self.subTest(scopes, recorded=recorded):
+                    code, message = self.resolve(self.source, scopes, live="", recorded=recorded)
+                    self.assertEqual((code, "live production revision is unreadable" in message), (1, True), message)
+                    self.assertFalse(self.out.exists(), "nothing is built or planned")
+        code, message = self.resolve(self.source, "worker,migrations", recorded=self.first)
+        self.assertEqual(code, 0, message)
+        self.assertEqual({entry["baseline"] for entry in self.drafted()["components"].values()}, {self.baseline})
+
+    def test_a_worker_that_does_not_answer_can_still_be_replaced_without_migrations(self):
+        code, message = self.resolve(self.source, "worker", live="", recorded=self.baseline)
+        self.assertEqual(code, 0, message)
+        self.assertEqual(self.drafted()["components"]["worker"]["baseline"], self.baseline)
+        self.out.unlink()
+        self.assertEqual(self.resolve(self.source, "worker", live="", recorded="")[0], 1)
+        self.assertFalse(self.out.exists())
+
+    def test_the_gate_admits_migrations_only_against_the_revision_that_answers(self):
+        (self.repo / rc.APPROVERS).parent.mkdir(exist_ok=True)
+        (self.repo / rc.APPROVERS).write_text(self.owner.line())
+        self.addCleanup((self.repo / rc.APPROVERS).unlink)
+
+        def github(path):
+            return {f"actions/runs/{RUN}": fixture.producer() | {"id": RUN}}.get(path) or ({"total_count": 0} if "artifacts" in path else self.github(path))
+        for scopes, live, recorded, reason in (
+                (["migrations"], "", self.baseline, "live production revision is unreadable"),
+                (["worker", "migrations"], "", self.baseline, "live production revision is unreadable"),
+                (["worker", "migrations"], self.first, self.baseline, "changed in production"),
+                (["worker", "migrations"], self.baseline, self.first, None), (["migrations"], self.baseline, "", None),
+                (["worker"], "", self.baseline, None)):
+            raw, payload = self.seal(self.draft(scopes))
+            self.out.unlink(missing_ok=True)
+            with (self.subTest(scopes, live=live, recorded=recorded), mock.patch.object(rc, "github", github),
+                  mock.patch.object(rc, "pipeline_digest", return_value="a" * 64), mock.patch.object(rc, "live_revision", return_value=live),
+                  mock.patch.object(rc, "newest_success_deployment", return_value=recorded),
+                  mock.patch.object(rc, "current_settings", return_value=json.loads(raw)["settings"]),
+                  mock.patch.object(rc, "datetime", mock.Mock(wraps=rc.datetime, now=lambda _: rc.moment("2026-12-25T01:00:00Z"),
+                                                               strptime=rc.datetime.strptime))):
+                code, message = self.call("admit", "--component=bot", f"--candidate-run={RUN}", f"--digest={rc.sha256(raw)}",
+                                          f"--payload={payload}", RELEASE_APPROVAL=self.owner.sign(raw))
+                self.assertEqual((code, reason is None or reason in message), (0 if reason is None else 1, True), message)
+                self.assertEqual(self.out.exists(), reason is None)
 
     def drafted(self):
         return json.loads((Path(self.tmp.name) / "part/draft.json").read_text())
@@ -624,11 +672,13 @@ class Results(World):
         skipped = self.ran["bot"] | {"migrate_apply": "skipped", "deploy": "skipped"}
         self.assertEqual(self.outcome("bot", skipped, {}, manifest)[0], "no_change")
 
-    def test_a_rollback_counts_only_when_the_baseline_answers(self):
+    def test_a_rollback_counts_only_with_its_proof_and_when_the_baseline_answers(self):
         results = self.ran["bot"] | {"deploy": "failure", "rollback": "success"}
-        for seen, expected in (({"sha": self.baseline}, "rolled_back"), ({"sha": self.source}, "failed"), (None, "unverified")):
-            overall, scopes = self.outcome("bot", results, self.good | {"worker": seen})
-            self.assertEqual((overall, scopes["migrations"]), (expected, "succeeded"))
+        for proof in ({}, {"rollback": {"sha": self.baseline}}):
+            for seen, expected in (({"sha": self.baseline}, "rolled_back"), ({"sha": self.source}, "failed"), (None, "unverified")):
+                overall, scopes = self.outcome("bot", results, self.good | {"worker": seen} | proof)
+                self.assertEqual((overall, scopes["migrations"]), (expected if proof else "failed", "succeeded"))
+        self.assertEqual(self.outcome("bot", results | {"rollback": "failure"}, self.good | {"worker": {"sha": self.baseline}} | proof)[0], "failed")
 
     def test_the_command_reads_each_component_back_and_keeps_the_evidence(self):
         raw, payload = self.seal()
@@ -655,8 +705,8 @@ class Results(World):
         self.assertEqual(self.outcome("music", ran | {"drain": "failure"}, seen, manifest)[0], "failed")
         self.assertEqual(self.outcome("music", self.ran["music"], seen, manifest)[0], "unverified")
 
-    def rerun(self, component, needs, first=None, recorded=0, live=None, manifest=None):
-        """What the result job of attempt 2 writes, given its `needs`, attempt 1's jobs and whether attempt 1 left a result."""
+    def rerun(self, component, needs, first=None, recorded=0, live=None, manifest=None, restored=None, attempt="2"):
+        """What the result job of an attempt writes, given its `needs`, attempt 1's jobs, whether attempt 1 left a result and its proof of a restore."""
         raw, payload = self.seal(manifest)
         first = self.ran[component] | (first or {})
         rows = [{"name": rc.JOB_TITLES[name], "conclusion": conclusion} for name, conclusion in first.items()]
@@ -672,8 +722,9 @@ class Results(World):
         jobs = {name: {"result": result, "outputs": {}} for name, result in (self.ran[component] | needs).items()}
         with (mock.patch.object(rc, "github", github), mock.patch.object(rc, "live_revision", return_value=live),
               contextlib.redirect_stdout(io.StringIO()) as said):
-            code = rc.main(["result", "--component", component, "--digest", rc.sha256(raw), "--payload", str(payload), "--out", str(out)],
-                           {"JOBS": json.dumps(jobs), "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_OUTPUT": str(output)})
+            code = rc.main(["result", "--component", component, "--digest", rc.sha256(raw), "--payload", str(payload), "--out", str(out),
+                            *(["--restored", str(restored)] if restored else [])],
+                           {"JOBS": json.dumps(jobs), "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": attempt, "GITHUB_OUTPUT": str(output)})
         self.assertEqual(code, 0, said.getvalue())
         return json.loads(out.read_text())["outcome"] if out.exists() else output.read_text()
 
@@ -698,8 +749,95 @@ class Results(World):
         self.assertEqual(self.rerun("bot", ran, first=ran, live=self.source, manifest=worker), "succeeded")
         self.assertEqual(self.rerun("bot", ran, first=ran, live=self.later, manifest=worker), "unverified")
         back = ran | {"deploy": "failure", "rollback": "success"}
-        self.assertEqual(self.rerun("bot", back, first=back, live=self.baseline, manifest=worker), "rolled_back")
-        self.assertEqual(self.rerun("bot", back, first=back, live=self.later, manifest=worker), "unverified")
+        proof = self.proof()
+        self.assertEqual(self.rerun("bot", back, first=back, live=self.baseline, manifest=worker, restored=proof), "rolled_back")
+        self.assertEqual(self.rerun("bot", back, first=back, live=self.later, manifest=worker, restored=proof), "unverified")
+
+    def proof(self, sha=None, snapshot=None, evidence=None):
+        """What the rollback job keeps after it restored the previous version and image."""
+        sha, image = sha or self.baseline, "sha256:" + "a" * 64
+        root = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        files = {"snapshot/production-rollback-snapshot.json": {
+                     "has_previous": True, "worker": "w", "application": "a", "serving_version": cloudflare.GOOD_VERSION, "serving_sha": sha,
+                     "serving_image": f"registry.cloudflare.com/acct/a@{image}"} | (snapshot or {}),
+                 "production-auto-rollback-evidence.json": {
+                     "variant": "production", "worker": "w", "application": "a", "gate": "stable-200-gateway-ready", "provenance": "validated",
+                     "provenance_sha": sha, "restored_version": cloudflare.GOOD_VERSION, "restored_image_digest": image,
+                     "from_version": cloudflare.BAD_VERSION} | (evidence or {})}
+        for name, value in files.items():
+            (root / name).parent.mkdir(exist_ok=True)
+            (root / name).write_text(json.dumps(value))
+        return root
+
+    def rollbacks(self, manifest, live, restored=None):
+        """The outcome of a failed deploy whose rollback job is green: in its own attempt, and in a rerun where that job only refused."""
+        ran = {"migrate_apply": "skipped", "deploy": "failure", "rollback": "success"}
+        return {self.rerun("bot", ran, live=live, manifest=manifest, restored=restored, attempt="1"),
+                self.rerun("bot", ran | {"rollback": "failure"}, first=ran, live=live, manifest=manifest, restored=restored)}
+
+    def test_a_green_rollback_job_without_proof_is_never_rolled_back(self):
+        """No snapshot, or nothing to undo: the job is green and restored nothing. The same commit can also be a different build."""
+        worker, again = self.draft(["worker"]), self.draft(["worker"])
+        again["components"]["worker"] |= {"baseline": self.source, "adds": []}
+        for name, manifest, live in (("the previous commit answers", worker, self.baseline), ("the same commit was built again", again, self.source)):
+            with self.subTest(name):
+                self.assertEqual(self.rollbacks(manifest, live), {"failed"})
+                self.assertEqual(self.rollbacks(manifest, live, Path(self.tmp.name) / "no-artifact"), {"failed"})
+                self.assertEqual(self.rollbacks(manifest, live, self.proof(live)), {"rolled_back"})
+
+    def test_proof_of_anything_but_the_previous_version_and_image_is_no_proof(self):
+        worker = self.draft(["worker"])
+        cases = {
+            "the failed build's version": {"evidence": {"restored_version": cloudflare.BAD_VERSION}},
+            "another image": {"evidence": {"restored_image_digest": "sha256:" + "b" * 64}},
+            "another commit": {"evidence": {"provenance_sha": self.source}},
+            "not the approved baseline": {"sha": self.first},
+            "another Worker": {"evidence": {"worker": "other"}}, "another application": {"evidence": {"application": "other"}},
+            "staging": {"evidence": {"variant": "staging"}}, "no stable answer": {"evidence": {"gate": None}},
+            "an unproven commit": {"evidence": {"provenance": "legacy-no-sha"}},
+            "a stamp that is missing on both sides": {"snapshot": {"serving_sha": None}, "evidence": {"provenance_sha": None}},
+            "no version on either side": {"snapshot": {"serving_version": None}, "evidence": {"restored_version": None}},
+            "no image on either side": {"snapshot": {"serving_image": "@"}, "evidence": {"restored_image_digest": ""}},
+            "no previous version": {"snapshot": {"serving_image": None}},
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.rollbacks(worker, self.baseline, self.proof(**change)), {"failed"})
+        for name in ("snapshot/production-rollback-snapshot.json", "production-auto-rollback-evidence.json"):
+            for text in (None, "", "{", "[]", "null"):
+                proof = self.proof()
+                (proof / name).unlink() if text is None else (proof / name).write_text(text)
+                with self.subTest(name, text=text):
+                    self.assertEqual(self.rollbacks(worker, self.baseline, proof), {"failed"})
+
+    def test_the_rollback_script_itself_writes_that_proof(self):
+        """The real snapshot and restore against a stand-in Cloudflare. The failed deploy built the same commit again."""
+        root, sha = Path(tempfile.mkdtemp(dir=self.tmp.name)), self.source
+        (root / "snapshot").mkdir()
+        snapshot, evidence = root / "snapshot/production-rollback-snapshot.json", root / "production-auto-rollback-evidence.json"
+        common = ["--variant", "production", "--worker", cloudflare.WORKER, "--application", cloudflare.APPLICATION]
+        env = {"CLOUDFLARE_ACCOUNT_ID": cloudflare.ACCOUNT, "CLOUDFLARE_API_TOKEN": "token", "OWNERSHIP_CONTROL_TOKEN": "t" * 32}
+
+        def call(serving, *argv):
+            routes, state = cloudflare.RollbackRunTests().routes(serving=serving)
+            for version in (cloudflare.GOOD_VERSION, cloudflare.BAD_VERSION):
+                routes[("GET", f"/workers/scripts/{cloudflare.WORKER}/versions/{version}")] = cloudflare.version_route(version, sha)
+            routes |= cloudflare.MainProvenanceTests().snapshot_routes()
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(rollback.main(list(argv), environ=env, client_factory=lambda *_: cloudflare.FakeClient(routes)), 0, said.getvalue())
+            return state
+        with (mock.patch.object(cloudflare, "SHA", sha), mock.patch.dict(rollback.Rollback.__init__.__kwdefaults__, sleep=lambda _: None),
+              mock.patch.object(rollback, "control_client", return_value=cloudflare.control_stub()[0]),
+              mock.patch.object(rollback, "require_ordinary_production_rollback")):
+            call(cloudflare.GOOD_VERSION, "snapshot", *common, "--out", str(snapshot))
+            state = call(cloudflare.BAD_VERSION, "rollback", *common, "--worker-url", "https://two-bot-next-production.acct.workers.dev",
+                         "--snapshot", str(snapshot), "--actor", "a:b", "--evidence", str(evidence))
+        self.assertEqual(state.history[0], cloudflare.GOOD_VERSION)
+        again = self.draft(["worker"])
+        again["components"]["worker"] |= {"baseline": sha, "adds": []}
+        self.assertEqual(self.rollbacks(again, sha, root), {"rolled_back"})
+        result = json.loads((Path(self.tmp.name) / "result.json").read_text())
+        self.assertEqual(result["observed"]["rollback"], {"sha": sha, "version": cloudflare.GOOD_VERSION, "image": "sha256:" + "a" * 64})
 
 
 if __name__ == "__main__":
