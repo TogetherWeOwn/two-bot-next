@@ -11,6 +11,7 @@ use twilight_model::id::{marker::GuildMarker, Id};
 use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
 use two_bot_core::self_roles::DISCORD_EPOCH_MS;
 use two_bot_cutover::gateway_session::GatewayCapture;
+use two_bot_cutover::guild_dispatch_capture::event_identity::EventIdentity;
 
 pub(crate) fn deployment_guild(
     guild: u64,
@@ -87,6 +88,9 @@ pub(crate) fn translate(
             row.event_time_ms = i64::try_from((entry.id.get() >> 22) + DISCORD_EPOCH_MS).ok();
         }
         _ => return None,
+    }
+    if row.audit_log_entry_id.is_none() {
+        row.identity = EventIdentity::of_event(event);
     }
     Some(row)
 }

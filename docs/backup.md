@@ -356,7 +356,8 @@ version membership when checking for 0475.
 Older archives without attendance clear both tables in the restore transaction
 without backfill. The migration enables neither capture nor attendance reads.
 Version 18 archives preserve Voice Seeding stats, badges, preferences, Spark detail and beacons.
-Older archives clear these rows. Before reopening a restored service, reapply authorized erasures,
+Older archives clear these rows. Before reopening a restored service, reapply authorized erasures
+(not the ones that a [rollback import](rollback-delta.md#members-who-were-erased-or-opted-out) repeats),
 reconcile visibility preferences and run detail expiry. After Voice Seeding collects data, use a
 0483-compatible build and v18 archive. Tombstone `deleted_at` cells must be real dates in
 exact `YYYY-MM-DDTHH:MM:SS.sssZ` form: inspection refuses missing, null,
@@ -396,7 +397,37 @@ one of two paths:
 
 On both paths, a row that cannot be journaled is logged as a warning and its
 event is kept. [`rollback-delta`](rollback-delta.md) can still export that
-event, because it selects `events` rows by `recorded_at`, not by the journal.
+event, because it compares `events` with the backup file, or uses `recorded_at`,
+and not the journal.
+
+A stored milestone that moves to an earlier message has its own kind of entry,
+`JournalOp::MilestoneMove`: the `events` row id and nothing else. The gateway
+writes one for the first three messages. The message and log backfills write one
+for those and for the first voice visit. A rollback does not undo it. It restores
+the backup and then takes the row from the live database, with
+[`rollback-delta`](rollback-delta.md). The table has no name for a fourth kind, so
+the entry is stored as an `update` without a pre-image. Every other update or
+delete still needs a pre-image, for writing and for reading.
+
+The moves that one message causes and their entries commit together, or none of
+them does. If the database refuses one, or a lock takes longer than half a second,
+the milestones stay as they are and the message waits. The gateway commits the
+rest, and with it a note in `backfill_cursors`: the row id of one of the member's
+milestones, the message time and the channel. The bot tries these messages again
+when it starts and every 30 seconds, and stops at the first that fails again. The
+note goes in the transaction that moves the milestones. While messages wait, the bot
+logs `late_messages_waiting` with their number.
+
+A backup leaves these notes out. In a rollback, [`rollback-delta`](rollback-delta.md)
+takes them from the live database. If only the backup is left, they are lost with
+everything else since then, and those milestones stay on the later message. A restore
+keeps a note that is already in the target only if the backup has the same row for it.
+
+If the note can't be written either, or the connection is lost, the whole gateway
+commit fails, the saved position stays where it was, and the bot stops. The next
+process asks Discord to resume from that position. If Discord accepts, it sends that
+message and the later ones again. If Discord refuses, the bot starts a new session,
+and those messages are lost.
 
 Migration ledgers (`_sqlx_migrations`, `schema_migrations` and the store
 chain's `_two_bot_migrations`) describe target DDL and are never restored.

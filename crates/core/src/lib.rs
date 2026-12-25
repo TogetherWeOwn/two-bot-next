@@ -302,7 +302,7 @@ pub use feature_commands::{
 };
 pub use funnel::{
     format_iso_millis, idempotency_key, is_measurable_gate_clearing, now_iso, parse_iso_millis,
-    EventType, FunnelEvent, Snowflake, MESSAGE_RUNGS,
+    place_message, EventType, FunnelEvent, MessageLadder, Snowflake, MESSAGE_RUNGS,
 };
 pub use giveaway::{
     adjudicate_eligibility, draw, draw_seed, eligible_hash, extend_deadline_ms, is_due,

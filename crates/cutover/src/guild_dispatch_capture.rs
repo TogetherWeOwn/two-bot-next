@@ -3,13 +3,16 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgConnection};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use twilight_model::id::{marker::GenericMarker, Id};
 use two_bot_core::gateway_session::GatewaySession;
 
 use crate::retention::CAPTURE_VOICE;
+use event_identity::{EventIdentity, Incoming};
 
 mod activity;
+pub mod event_identity;
+
 const MAX_FRAME_BYTES: usize = 256 * 1024;
 
 type Snowflake = Id<GenericMarker>;
@@ -65,12 +68,19 @@ pub struct GuildDispatchCapture {
     user: Option<Snowflake>,
     channel: Option<Snowflake>,
     metadata: Metadata,
+    identity: Option<EventIdentity>,
 }
 
 impl GuildDispatchCapture {
     /// Read only the supported dispatches, with a byte cap before allocating
     /// inventories. Unknown fields are skipped by serde.
     pub fn project(guild: u64, kind: &str, text: &str) -> Option<Box<Self>> {
+        let mut row = Self::project_metadata(guild, kind, text)?;
+        row.identity = EventIdentity::of_dispatch(kind, text);
+        Some(row)
+    }
+
+    fn project_metadata(guild: u64, kind: &str, text: &str) -> Option<Box<Self>> {
         let project: fn(Payload) -> Option<(Option<Snowflake>, Metadata)> = match kind {
             "GUILD_EMOJIS_UPDATE" => |d| Some((None, inventory(d.emojis?))),
             "GUILD_STICKERS_UPDATE" => |d| Some((None, inventory(d.stickers?))),
@@ -130,6 +140,7 @@ impl GuildDispatchCapture {
             user,
             channel,
             metadata,
+            identity: None,
         }))
     }
 
@@ -142,12 +153,24 @@ impl GuildDispatchCapture {
         tx: &mut PgConnection,
         guild: &str,
         session: &GatewaySession,
+        since: u64,
     ) -> Result<(), sqlx::Error> {
         if self.guild.to_string() != guild {
             return Ok(());
         }
         let session_hash = session_hash(&session.session_id);
-        let dedup = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
+        let delivery = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
+        let incoming = Incoming {
+            event_type: &self.kind,
+            identity: self.identity.as_ref(),
+            at_us: session.updated_at_ms * 1_000,
+            session: &session_hash,
+            sequence: session.sequence,
+            since,
+        };
+        if event_identity::repeats(tx, guild, &[incoming]).await? == [true] {
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
                                       dedup_key, dispatch_ids, dispatch_trigger_type, action_type,
@@ -161,7 +184,7 @@ impl GuildDispatchCapture {
         .bind(self.user.map(|id| id.to_string()))
         .bind(self.channel.map(|id| id.to_string()))
         .bind(session.updated_at_ms)
-        .bind(dedup)
+        .bind(event_identity::dedup_key(delivery, self.identity.as_ref()))
         .bind(
             self.metadata
                 .ids
@@ -215,6 +238,8 @@ pub struct ActivityRow {
     at: i64,
     key: String,
     answer: Option<i64>,
+    #[serde(skip)]
+    identity: Option<EventIdentity>,
 }
 
 impl ActivityRow {
@@ -225,7 +250,10 @@ impl ActivityRow {
         let row = GuildDispatchCapture::project(guild, kind, text)?;
         let (channel, user) = (row.channel?, row.user?);
         let hash = session_hash(&session.session_id);
-        let key = format!("guild-dispatch:{guild}:{hash}:{}", session.sequence);
+        let key = event_identity::dedup_key(
+            format!("guild-dispatch:{guild}:{hash}:{}", session.sequence),
+            row.identity.as_ref(),
+        );
         Some(Self {
             guild,
             session: hash,
@@ -236,6 +264,7 @@ impl ActivityRow {
             at: session.updated_at_ms,
             key,
             answer: row.metadata.answer_id,
+            identity: row.identity,
         })
     }
 }
@@ -243,30 +272,41 @@ impl ActivityRow {
 pub(crate) async fn insert_activity(
     connection: &mut PgConnection,
     guild: &str,
-    rows: Vec<ActivityRow>,
+    mut rows: Vec<ActivityRow>,
     saved: Option<(&str, u64)>,
+    since: u64,
 ) -> Result<(), sqlx::Error> {
     let saved = saved.map(|(session_id, sequence)| (session_hash(session_id), sequence));
-    let mut unique = BTreeMap::<String, ActivityRow>::new();
     let guild_number = guild.parse().ok();
-    for row in rows {
-        if guild_number != Some(row.guild) {
-            continue;
-        }
-        if saved
-            .as_ref()
-            .is_some_and(|(hash, seq)| row.session == *hash && row.seq <= *seq)
-        {
-            continue;
-        }
-        unique.entry(row.key.clone()).or_insert(row);
-    }
+    let mut seen = BTreeSet::new();
+    rows.retain(|row| {
+        guild_number == Some(row.guild)
+            && seen.insert((row.session.clone(), row.seq))
+            && saved
+                .as_ref()
+                .is_none_or(|(hash, seq)| row.session != *hash || row.seq > *seq)
+    });
+    let incoming: Vec<_> = rows
+        .iter()
+        .map(|row| Incoming {
+            event_type: &row.kind,
+            identity: row.identity.as_ref(),
+            at_us: row.at * 1_000,
+            session: &row.session,
+            sequence: row.seq,
+            since,
+        })
+        .collect();
+    let mut repeated = event_identity::repeats(connection, guild, &incoming)
+        .await?
+        .into_iter();
+    rows.retain(|_| repeated.next() == Some(false));
     sqlx::query(r#"INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
                  dedup_key, dispatch_answer_id)
          SELECT kind, $2, "user", channel, to_timestamp(at::double precision / 1000), key, answer
          FROM jsonb_to_recordset($1) AS r(kind text, "user" text, channel text, at bigint, key text, answer bigint)
          ON CONFLICT (dedup_key) DO NOTHING"#)
-        .bind(Json(unique.into_values().collect::<Vec<_>>()))
+        .bind(Json(rows))
         .bind(guild).execute(connection).await?;
     Ok(())
 }

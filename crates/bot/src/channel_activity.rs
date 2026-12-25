@@ -2,15 +2,24 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{types::Json, PgPool};
-use std::time::Duration;
+use sqlx::types::Json;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use twilight_model::{
     id::{marker::GenericMarker, Id},
     util::Timestamp,
 };
 use two_bot_core::metrics::{self, ChannelActivityDropReason, Metrics};
-use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW_RETENTION_DAYS};
+use two_bot_cutover::{
+    gateway_session::GatewaySessionStore,
+    guild_dispatch_capture::event_identity::{self, EventIdentity, Gaps, Incoming, Place, Stretch},
+    privacy::lock_analytics_settings,
+    retention::ANALYTICS_RAW_RETENTION_DAYS,
+};
 
 use crate::event_capture::{CaptureHealth, CaptureLoss, CaptureWriter};
 
@@ -20,6 +29,7 @@ const BATCH: usize = 128;
 const BATCH_LINGER: Duration = Duration::from_secs(1);
 const PROBE_RETRY: Duration = Duration::from_secs(5);
 const MAX_THREADS: usize = 1_000;
+const MAX_CLEARED: usize = 1_000;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -35,6 +45,11 @@ pub enum Kind {
     ThreadDelete,
     ThreadListSync,
     ThreadMemberUpdate,
+    // These leave no row here. They end what a later event can repeat.
+    MessageReactionRemoveAll,
+    MessageReactionRemoveEmoji,
+    GuildCreate,
+    GuildDelete,
     #[serde(other)]
     Other,
 }
@@ -43,6 +58,13 @@ impl Kind {
     pub fn from_dispatch(name: &str) -> Self {
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
             .unwrap_or(Self::Other)
+    }
+
+    fn name(self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|name| name.as_str().map(str::to_owned))
+            .unwrap_or_default()
     }
 }
 
@@ -74,6 +96,7 @@ struct Metadata {
     guild_id: Option<Snowflake>,
     id: Option<Snowflake>,
     channel_id: Option<Snowflake>,
+    message_id: Option<Snowflake>,
     parent_id: Option<Snowflake>,
     owner_id: Option<Snowflake>,
     author: Option<Author>,
@@ -94,6 +117,17 @@ struct Row {
     dedup_key: String,
     #[serde(flatten)]
     state: Option<ThreadState>,
+    #[serde(skip)]
+    known: Option<(EventIdentity, Place)>,
+}
+
+/// The last sequence that cleared the reactions of a message, by message. The gateway commit stores the
+/// clears and can be behind this writer.
+#[derive(Default)]
+struct Cleared {
+    /// The sequences are from after this gap.
+    gaps: u64,
+    messages: HashMap<Snowflake, u64>,
 }
 
 pub struct Capture {
@@ -101,13 +135,17 @@ pub struct Capture {
     sender: mpsc::Sender<Row>,
     metrics: &'static Metrics,
     health: CaptureHealth,
+    gaps: Gaps,
+    cleared: Mutex<Cleared>,
 }
 
 impl Capture {
+    /// Rows are written only while the record is as `gateway` left it.
     pub fn start(
-        pool: PgPool,
+        gateway: GatewaySessionStore,
         guild: u64,
         flag: Option<&str>,
+        gaps: Gaps,
     ) -> Option<(Self, tokio::task::JoinHandle<()>)> {
         if flag != Some("1") {
             return None;
@@ -118,7 +156,7 @@ impl Capture {
         let health = CaptureHealth::new("channel_activity");
         let writer = CaptureWriter(health.clone());
         let task = tokio::spawn(write_batches(
-            pool,
+            gateway,
             guild.to_string(),
             receiver,
             metrics,
@@ -130,6 +168,8 @@ impl Capture {
                 sender,
                 metrics,
                 health,
+                gaps,
+                cleared: Mutex::default(),
             },
             task,
         ))
@@ -149,7 +189,7 @@ impl Capture {
         sequence: u64,
         at_ms: i64,
     ) -> bool {
-        let Some(rows) = project(self.guild, kind, text, session, sequence, at_ms) else {
+        let Some(rows) = project(self, kind, text, session, sequence, at_ms) else {
             return false;
         };
         match self.sender.try_reserve_many(rows.len()) {
@@ -160,6 +200,7 @@ impl Capture {
             }
             Err(error) => {
                 self.health.invalidate(CaptureLoss::from(&error));
+                self.gaps.add();
                 let reason = match error {
                     TrySendError::Full(()) => ChannelActivityDropReason::QueueFull,
                     TrySendError::Closed(()) => ChannelActivityDropReason::QueueClosed,
@@ -171,10 +212,42 @@ impl Capture {
         }
         kind == Kind::MessageUpdate
     }
+
+    /// The clears after the last gap.
+    fn cleared(&self) -> MutexGuard<'_, Cleared> {
+        let mut cleared = self.cleared.lock().unwrap_or_else(PoisonError::into_inner);
+        let gaps = self.gaps.known();
+        if cleared.gaps != gaps {
+            *cleared = Cleared {
+                gaps,
+                ..Cleared::default()
+            };
+        }
+        cleared
+    }
+
+    fn clear(&self, message: Snowflake, sequence: u64) {
+        if self.cleared().messages.len() == MAX_CLEARED {
+            self.gaps.add();
+        }
+        self.cleared().messages.insert(message, sequence);
+    }
+
+    fn place(&self, session: String, sequence: u64, message: Option<Snowflake>) -> Place {
+        let cleared = self.cleared();
+        Place {
+            session,
+            sequence,
+            gaps: cleared.gaps,
+            cleared: message
+                .and_then(|id| cleared.messages.get(&id).copied())
+                .unwrap_or(0),
+        }
+    }
 }
 
 fn project(
-    guild: Snowflake,
+    capture: &Capture,
     kind: Kind,
     text: &str,
     session: &str,
@@ -184,6 +257,7 @@ fn project(
     if kind == Kind::Other {
         return None;
     }
+    let guild = capture.guild;
     // Discord reuses sequence numbers across sessions. Keep only a digest of
     // the opaque session ID. A row ID distinguishes fan-out within a dispatch.
     let session = hex::encode(Sha256::digest(session.as_bytes()));
@@ -196,19 +270,43 @@ fn project(
         d.threads
             .into_iter()
             .filter(|thread| thread.guild_id.is_none_or(|id| id == guild))
-            .filter_map(|thread| row(guild, kind, thread, &delivery, at_ms))
+            .filter_map(|thread| row(guild, kind, thread, &delivery, at_ms, None))
             .collect()
     } else {
         let Envelope { d }: Envelope<Metadata> = serde_json::from_str(text).ok()?;
+        if matches!(kind, Kind::GuildCreate | Kind::GuildDelete) {
+            // An outage hides events and leaves no hole in the sequence.
+            if d.id == Some(guild) {
+                capture.gaps.add();
+            }
+            return None;
+        }
         if d.guild_id != Some(guild) {
             return None;
         }
-        vec![row(guild, kind, d, &delivery, at_ms)?]
+        let known = match kind {
+            // The two creations carry their own id as the key.
+            Kind::MessageCreate | Kind::ThreadCreate => None,
+            Kind::MessageReactionRemoveAll | Kind::MessageReactionRemoveEmoji => {
+                capture.clear(d.message_id?, sequence);
+                return None;
+            }
+            _ => EventIdentity::of_dispatch(&kind.name(), text)
+                .map(|identity| (identity, capture.place(session, sequence, d.message_id))),
+        };
+        vec![row(guild, kind, d, &delivery, at_ms, known)?]
     };
     Some(rows.into_iter())
 }
 
-fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) -> Option<Row> {
+fn row(
+    guild: Snowflake,
+    kind: Kind,
+    d: Metadata,
+    delivery: &str,
+    at_ms: i64,
+    known: Option<(EventIdentity, Place)>,
+) -> Option<Row> {
     use Kind::*;
     let (channel, message, thread, user) = match kind {
         MessageCreate => (d.channel_id?, d.id, None, Some(d.author.as_ref()?.id)),
@@ -217,7 +315,7 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
         ThreadCreate | ThreadUpdate | ThreadListSync => (d.id?, None, d.id, Some(d.owner_id?)),
         ThreadDelete => (d.id?, None, d.id, None),
         ThreadMemberUpdate => (d.id?, None, d.id, Some(d.user_id?)),
-        Other => return None,
+        _ => return None,
     };
     let event_us = if kind == MessageCreate {
         d.timestamp?.as_micros()
@@ -228,7 +326,10 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
         MessageCreate => format!("activity:message:{guild}:{channel}:{}", message?),
         ThreadCreate => format!("activity:thread:{guild}:{channel}"),
         ThreadListSync => format!("{delivery}:{channel}"),
-        _ => delivery.to_owned(),
+        _ => {
+            let identity = known.as_ref().map(|(identity, _)| identity);
+            event_identity::dedup_key(delivery.to_owned(), identity)
+        }
     };
     Some(Row {
         event_type: kind,
@@ -240,19 +341,22 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
         event_us,
         dedup_key,
         state: d.thread_metadata.filter(|_| thread.is_some()),
+        known,
     })
 }
 
 async fn write_batches(
-    pool: PgPool,
+    gateway: GatewaySessionStore,
     guild: String,
     mut receiver: mpsc::Receiver<Row>,
     metrics: &Metrics,
     writer: CaptureWriter,
 ) {
     let mut rows = Vec::with_capacity(BATCH);
+    let mut stretch = Stretch::default();
     while writer.0.pending() && receiver.is_empty() && !receiver.is_closed() {
-        let probe = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &[])).await;
+        let probe =
+            tokio::time::timeout(WRITE_TIMEOUT, insert(&gateway, &guild, &[], &mut stretch)).await;
         if matches!(probe, Ok(Ok(()))) {
             writer.0.committed();
         } else {
@@ -260,11 +364,14 @@ async fn write_batches(
         }
     }
     while receive_batch(&mut receiver, &mut rows).await {
-        let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
+        let result =
+            tokio::time::timeout(WRITE_TIMEOUT, insert(&gateway, &guild, &rows, &mut stretch))
+                .await;
         if matches!(result, Ok(Ok(()))) {
             writer.0.committed();
         } else {
             writer.0.invalidate(CaptureLoss::WriteFailed);
+            stretch = Stretch::default();
             metrics
                 .channel_activity_drop(ChannelActivityDropReason::WriteFailed, rows.len() as u64);
             metrics.db_error("other");
@@ -295,11 +402,27 @@ async fn receive_batch(receiver: &mut mpsc::Receiver<Row>, rows: &mut Vec<Row>) 
     true
 }
 
-async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
+async fn insert(
+    gateway: &GatewaySessionStore,
+    guild: &str,
+    rows: &[Row],
+    stretch: &mut Stretch,
+) -> Result<(), sqlx::Error> {
+    let mut tx = gateway.hold_record().await?;
     lock_analytics_settings(&mut tx, guild).await?;
+    event_identity::take_turns(&mut tx, guild).await?;
+    let names: Vec<_> = rows.iter().map(|row| row.event_type.name()).collect();
+    let incoming: Vec<_> = rows
+        .iter()
+        .zip(&names)
+        .map(|(row, name)| Incoming::held(name, row.event_us, row.known.as_ref(), stretch))
+        .collect();
+    let repeated = event_identity::repeats(&mut tx, guild, &incoming).await?;
+    let rows: Vec<_> = rows
+        .iter()
+        .zip(repeated)
+        .filter_map(|(row, repeated)| (!repeated).then_some(row))
+        .collect();
     sqlx::query(
         "WITH batch AS (
            SELECT *, LEAST(to_timestamp(event_us / 1000000.0), statement_timestamp()) AS event_time
@@ -343,6 +466,7 @@ mod tests {
     use serde_json::{json, Value};
     use std::pin::pin;
 
+    use sqlx::PgPool;
     use tokio::time::Instant;
     use two_bot_cutover::{
         privacy::{opt_out_member, set_analytics_settings},
@@ -370,6 +494,8 @@ mod tests {
                 sender,
                 metrics: metrics::global(),
                 health: CaptureHealth::new("channel_activity"),
+                gaps: Gaps::default(),
+                cleared: Mutex::default(),
             },
             receiver,
         )
@@ -418,9 +544,10 @@ mod tests {
 
     async fn exercise(pool: PgPool) {
         let guild = GUILD.parse().unwrap();
-        assert!(Capture::start(pool.clone(), guild, None).is_none());
-        assert!(Capture::start(pool.clone(), guild, Some("true")).is_none());
-        let start = || Capture::start(pool.clone(), guild, Some("1")).unwrap();
+        let gateway = GatewaySessionStore::new(pool.clone(), GUILD.to_owned(), 0);
+        assert!(Capture::start(gateway.clone(), guild, None, Gaps::default()).is_none());
+        assert!(Capture::start(gateway.clone(), guild, Some("true"), Gaps::default()).is_none());
+        let start = || Capture::start(gateway.clone(), guild, Some("1"), Gaps::default()).unwrap();
         let now = time::OffsetDateTime::now_utc();
         let at = now.unix_timestamp() * 1_000;
         let frames: Vec<(Kind, Value)> =

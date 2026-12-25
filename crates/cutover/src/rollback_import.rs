@@ -33,18 +33,25 @@
 //! as `guild_settings.cas_version` excluded from both sides): an identical
 //! row is an idempotent re-run, while a skipped row with no identical match
 //! is divergent (a pre-existing row with different values keeps the target
-//! values). Divergent rows are reported per table with
-//! their keys and fail the CLI (exit 3) unless `--acknowledge-divergent` is
-//! passed. `lfg_roles` has no timestamp column but round-trips as a parent
-//! join: the exporter emits the roles of every exported `lfg_posts` row, so a
-//! post-freeze post imports with its roles and signups instead of aborting on
-//! the missing parent.
+//! values). Before that check, two kinds of rows take earlier times from the
+//! file: a stored milestone and a member's first and third message and first
+//! voice visit, see `settle_milestones`. Members who were erased or opted out
+//! around the rollback are compared first, see `rollback_erasures`: that can
+//! delete rows of the target, leave rows of the file out or refuse the import, and
+//! an older erasure fence takes the later time. It also ends the opt-out of a member
+//! who opted in again after the backup, and stores what a receipt shows although the
+//! file lacks its row. Divergent rows are reported per table with
+//! their keys and fail the CLI (exit 3) unless `--acknowledge-divergent` is passed.
+//! `lfg_roles` has no timestamp column but round-trips as a parent join: the
+//! exporter emits the roles of every exported `lfg_posts` row, so a post-freeze
+//! post imports with its roles and signups instead of aborting on the missing
+//! parent.
 
 use std::collections::BTreeMap;
 
 use sqlx::{Executor, PgPool};
 use thiserror::Error;
-use two_bot_core::backup::dump::end_stay_proofs;
+use two_bot_core::backup::dump::{end_stay_proofs, ERASURE_FENCES, WAITING_FOR_ROW};
 use two_bot_core::backup::dump_file::{
     is_canonical_tombstone_timestamp, DESTINATION_OWNED_COLUMNS,
 };
@@ -52,6 +59,10 @@ use two_bot_core::backup::DUMP_TABLES;
 
 use crate::rollback_delta::{
     TableMeasure, MAX_EXPORT_ROWS_PER_TABLE, PARENT_JOINED_TABLES, TABLE_SPECS,
+};
+use crate::rollback_erasures::{
+    receipt_row, rows_of_notes, Erasures, LeftOut, INSERT_OPT_OUT_RECEIPT, NOTES,
+    OPT_OUT_RECEIPT_KEY,
 };
 
 /// Plan format version, bumped only for breaking JSON changes.
@@ -103,8 +114,35 @@ pub enum ImportApplyError {
     ConstraintViolation { table: String, constraint: String },
     #[error("invalid table name in validated import")]
     InvalidTable(String),
+    /// Server and member. See `rollback_erasures`.
+    #[error(
+        "nothing was imported: these members were erased or opted out on the live database, but this \
+         one has older and newer rows of them, or the bot already ran here: {}. Restore the backup into \
+         an empty database and import before the bot starts. Or, to give up what both databases have of \
+         these members, run erase-member here for each and import again",
+        named(members)
+    )]
+    MixedMembers { members: Vec<(String, String)> },
+    /// Server and member. See `rollback_erasures`.
+    #[error(
+        "nothing was imported: these members opted in again on the live database after the backup, but \
+         they are opted out here, and the bot already ran here, so they may have asked for that again: {}. \
+         Restore the backup into an empty database and import before the bot starts. Or, to keep this \
+         database, ask each of them to use /privacy opt-in here, or /privacy opt-out once more to stay \
+         out, and import again",
+        named(members)
+    )]
+    OptInAfterBotRan { members: Vec<(String, String)> },
     #[error("scheduled_events_tombstone row requires canonical millisecond UTC deleted_at")]
     InvalidTombstoneTimestamp,
+}
+
+fn named(members: &[(String, String)]) -> String {
+    let named: Vec<String> = members
+        .iter()
+        .map(|(guild, member)| format!("guild_id={guild} member_id={member}"))
+        .collect();
+    named.join(", ")
 }
 
 /// True when the exporter can emit rows for `table`: a measured table (one
@@ -234,7 +272,8 @@ pub struct TableOutcome {
 /// the number of import rows processed. `divergent` is the subset of skipped
 /// rows with no identical match in the target (`target @> incoming` fails,
 /// destination-owned columns excluded):
-/// a first run that drops updates vs an identical re-run. `divergent_keys`
+/// a first run that drops updates vs an identical re-run. It also counts the
+/// members who are still opted out, but not in the file. `divergent_keys`
 /// names up to [`MAX_DIVERGENT_KEYS`] `table:key` entries for the runbook's
 /// manual-reconciliation list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,9 +281,27 @@ pub struct ApplyOutcome {
     pub inserted: u64,
     pub skipped: u64,
     pub divergent: u64,
+    /// Stored milestones that moved to the earlier message of the live row. A
+    /// subset of `skipped`.
+    pub moved: u64,
+    /// Rows that the target lost, because the live database removed their member
+    /// after the backup, see `rollback_erasures`.
+    pub erased: u64,
+    /// Opt-outs that ended, because the member opted in again on the live database
+    /// after the backup.
+    pub opted_in: u64,
     pub per_table: Vec<TableOutcome>,
     pub divergent_keys: Vec<String>,
 }
+
+/// Milestones that only ever move to an earlier message or visit, see
+/// [`crate::db::record_earliest`].
+const MOVING_MILESTONES: [&str; 4] = [
+    "first_message",
+    "second_message",
+    "third_message",
+    "first_voice_session",
+];
 
 /// Cap on reported divergent keys: the count is always exact, only the key
 /// list is bounded so a wide rollback cannot flood operator output.
@@ -283,6 +340,9 @@ pub fn row_key_hint(row: &serde_json::Value) -> String {
     }
     if let (Some(g), Some(m)) = (str_field("guild_id"), str_field("member_id")) {
         return format!("guild_id={g} member_id={m}");
+    }
+    if let Some(family) = str_field("family") {
+        return format!("family={family}");
     }
     if let Some(ticket) = str_field("ticket_id") {
         return format!("ticket_id={ticket}");
@@ -441,6 +501,16 @@ pub fn divergence_check_sql(
 #[must_use = "building the SQL performs no I/O"]
 pub fn insert_sql(table: &str, pk_columns: &[String]) -> Result<String, ImportApplyError> {
     let table_q = quote(table)?;
+    if let Some((_, cutoff)) = ERASURE_FENCES.iter().find(|(name, _)| *name == table) {
+        return Ok(format!(
+            "INSERT INTO {table_q} SELECT * FROM jsonb_populate_record(NULL::{table_q}, $1)
+             ON CONFLICT (guild_id, member_key) DO UPDATE SET {cutoff} = EXCLUDED.{cutoff}
+             WHERE {table_q}.{cutoff} < EXCLUDED.{cutoff}"
+        ));
+    }
+    if table == "privacy_opt_out_audit" {
+        return Ok(INSERT_OPT_OUT_RECEIPT.to_owned());
+    }
     if !pk_columns.is_empty() {
         return Ok(format!(
             "INSERT INTO {table_q} SELECT * FROM jsonb_populate_record(NULL::{table_q}, $1) ON CONFLICT DO NOTHING"
@@ -457,6 +527,31 @@ pub fn insert_sql(table: &str, pk_columns: &[String]) -> Result<String, ImportAp
         "INSERT INTO {table_q} SELECT _r.* FROM jsonb_populate_record(NULL::{table_q}, $1) AS _r \
          WHERE NOT EXISTS (SELECT 1 FROM {table_q} WHERE {stored} = {incoming})"
     ))
+}
+
+/// Is this a late message that waits for its milestone? It names an `events` row
+/// by its id, see [`WAITING_FOR_ROW`].
+fn is_waiting_message(row: &ImportRow) -> bool {
+    let family = row.row.get("family").and_then(serde_json::Value::as_str);
+    row.table == "backfill_cursors" && family.is_some_and(|f| f.starts_with("late-message:"))
+}
+
+/// Insert a waiting message only if the target has the very row that it waits
+/// for, and check that it is there. Both take the exported row. The time of the
+/// last try may differ. Otherwise the message is reported as divergent.
+fn waiting_message_sql() -> (String, String) {
+    (
+        format!(
+            "INSERT INTO backfill_cursors
+             SELECT note.* FROM jsonb_populate_record(NULL::backfill_cursors, $1::jsonb) AS note
+             WHERE {WAITING_FOR_ROW} = $1::jsonb ->> 'waits_for_row' ON CONFLICT DO NOTHING"
+        ),
+        format!(
+            "SELECT EXISTS (SELECT FROM backfill_cursors
+             WHERE family = $1::jsonb ->> 'family' AND cursor = $1::jsonb ->> 'cursor'
+               AND {WAITING_FOR_ROW} = $1::jsonb ->> 'waits_for_row')"
+        ),
+    )
 }
 
 /// Name the integrity violation when the server names one: a `Some` label for
@@ -512,6 +607,74 @@ async fn advance_owned_sequences(
     Ok(())
 }
 
+/// Bring stored milestones to their live values, and the member rows with them.
+///
+/// The gateway and the backfills move a milestone to an earlier message that they
+/// learn of late, never to a later one. If the file has such a row and the target
+/// has the older state of it, move it only if it is the same row, by id, key and
+/// `recorded_at`, and only to an earlier time. So a row that was deleted and
+/// written again is left alone and reported, and an older file cannot undo what
+/// the target learned since.
+///
+/// `members` repeats three of these times. Set them from the events of this file
+/// that the target now holds. This also completes a member whose row was in the
+/// backup before the messages came, with no moved milestone at all.
+async fn settle_milestones(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    rows: &[ImportRow],
+) -> Result<u64, sqlx::Error> {
+    let milestones: serde_json::Value = rows
+        .iter()
+        .filter(|row| {
+            let kind = row
+                .row
+                .get("event_type")
+                .and_then(serde_json::Value::as_str);
+            row.table == "events" && kind.is_some_and(|kind| MOVING_MILESTONES.contains(&kind))
+        })
+        .map(|row| row.row.clone())
+        .collect();
+    if milestones.as_array().is_none_or(Vec::is_empty) {
+        return Ok(0);
+    }
+    let moved = sqlx::query(
+        "UPDATE events AS stored
+         SET occurred_at = live.occurred_at, source = live.source, metadata = live.metadata
+         FROM jsonb_populate_recordset(NULL::events, $1) AS live
+         WHERE stored.id = live.id AND stored.idempotency_key = live.idempotency_key
+           AND stored.recorded_at = live.recorded_at AND live.occurred_at < stored.occurred_at",
+    )
+    .bind(&milestones)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    sqlx::query(
+        "UPDATE members AS member
+         SET first_message_at = LEAST(member.first_message_at, held.first_message_at),
+             third_message_at = LEAST(member.third_message_at, held.third_message_at),
+             first_voice_at = LEAST(member.first_voice_at, held.first_voice_at)
+         FROM (
+             SELECT stored.guild_id, stored.member_id,
+                 min(stored.occurred_at) FILTER (WHERE stored.event_type = 'first_message') AS first_message_at,
+                 min(stored.occurred_at) FILTER (WHERE stored.event_type = 'third_message') AS third_message_at,
+                 min(stored.occurred_at) FILTER (WHERE stored.event_type = 'first_voice_session') AS first_voice_at
+             FROM events AS stored
+             JOIN jsonb_populate_recordset(NULL::events, $1) AS live
+               ON stored.id = live.id AND stored.idempotency_key = live.idempotency_key
+             GROUP BY stored.guild_id, stored.member_id
+         ) AS held
+         WHERE member.guild_id = held.guild_id AND member.member_id = held.member_id
+           AND (member.first_message_at, member.third_message_at, member.first_voice_at)
+               IS DISTINCT FROM (LEAST(member.first_message_at, held.first_message_at),
+                                 LEAST(member.third_message_at, held.third_message_at),
+                                 LEAST(member.first_voice_at, held.first_voice_at))",
+    )
+    .bind(&milestones)
+    .execute(&mut **tx)
+    .await?;
+    Ok(moved)
+}
+
 /// Replay validated rows into the target inside one transaction. Each row is
 /// mapped back onto its table's columns with `jsonb_populate_record`: keyed
 /// tables insert with bare `ON CONFLICT DO NOTHING`, while the keyless
@@ -519,13 +682,15 @@ async fn advance_owned_sequences(
 /// identical re-run changes nothing either way. Rows apply in [`DUMP_TABLES`]
 /// parent-first order. The transaction pins `TIME ZONE 'UTC'` (like the
 /// exporter) so timestamptz comparison is session-independent.
+/// Milestones and member times are settled next, see `settle_milestones`.
 /// Returns inserted vs skipped counts plus the divergent subset: skipped rows
 /// with no identical match (primary-keyed `target @> incoming` fails,
 /// destination-owned columns excluded) keep
 /// the target values and must be reconciled by hand. Afterwards the target has no
 /// proof of any stay, see [`end_stay_proofs`]. A failed insert names
 /// its table and constraint for integrity violations; other server errors
-/// stay redacted database errors.
+/// stay redacted database errors. An import that could delete what the bot has
+/// stored in the target fails too, see `rollback_erasures`.
 pub async fn apply_import(
     pool: &PgPool,
     rows: &[ImportRow],
@@ -536,6 +701,7 @@ pub async fn apply_import(
     }) {
         return Err(ImportApplyError::InvalidTombstoneTimestamp);
     }
+    let rows = &[rows, &rows_of_notes(rows)].concat();
     let ordered = ordered_rows(rows);
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
@@ -558,25 +724,38 @@ pub async fn apply_import(
                 .await?;
         }
     }
+    let erasures = Erasures::compare(&mut tx, rows).await?;
+    let erased = erasures.repeat(&mut tx).await?;
+    let opted_in = erasures.let_back_in(&mut tx).await?;
     let mut inserted: u64 = 0;
-    let mut skipped: u64 = 0;
+    let mut skipped_rows: Vec<&ImportRow> = Vec::new();
     let mut divergent: u64 = 0;
     let mut per_table: Vec<TableOutcome> = Vec::new();
     let mut divergent_keys: Vec<String> = Vec::new();
     let mut divergence_sql_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut insert_sql_cache: BTreeMap<String, String> = BTreeMap::new();
+    let (waiting_insert_sql, waiting_check_sql) = waiting_message_sql();
     for row in &ordered {
-        if !divergence_sql_cache.contains_key(row.table.as_str()) {
-            let pk_cols = primary_key_columns(&mut *tx, row.table.as_str()).await?;
+        let waiting = is_waiting_message(row);
+        if !waiting && !divergence_sql_cache.contains_key(row.table.as_str()) {
+            let pk_cols = if row.table == "privacy_opt_out_audit" {
+                OPT_OUT_RECEIPT_KEY.map(str::to_owned).to_vec()
+            } else {
+                primary_key_columns(&mut *tx, row.table.as_str()).await?
+            };
             let divergence_sql = divergence_check_sql(row.table.as_str(), &pk_cols)?;
             let row_insert_sql = insert_sql(row.table.as_str(), &pk_cols)?;
             divergence_sql_cache.insert(row.table.clone(), divergence_sql);
             insert_sql_cache.insert(row.table.clone(), row_insert_sql);
         }
-        let sql = insert_sql_cache
-            .get(row.table.as_str())
-            .expect("just cached")
-            .clone();
+        let sql = if waiting {
+            waiting_insert_sql.clone()
+        } else {
+            insert_sql_cache
+                .get(row.table.as_str())
+                .expect("just cached")
+                .clone()
+        };
         let affected = match sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&row.row)
             .execute(&mut *tx)
@@ -613,21 +792,69 @@ pub async fn apply_import(
             inserted += affected;
             entry.inserted += affected;
         } else {
-            skipped += 1;
             entry.skipped += 1;
-            let identical_sql = divergence_sql_cache
+            skipped_rows.push(row);
+        }
+    }
+    // What the target has removed since this file was made.
+    let mut left_out: u64 = 0;
+    let LeftOut {
+        rows: taken_back,
+        kept_out,
+    } = erasures.take_back(&mut tx, rows).await?;
+    for (table, rows) in taken_back {
+        let entry = per_table.iter_mut().find(|entry| entry.table == table);
+        let entry = entry.expect("only rows of this import are taken back");
+        entry.inserted -= rows;
+        entry.skipped += rows;
+        entry.divergent += rows;
+        left_out += rows;
+        divergent_keys.push(format!("{table}:{rows} rows removed here since"));
+    }
+    inserted -= left_out;
+    divergent += left_out;
+    if !kept_out.is_empty() {
+        divergent += kept_out.len() as u64;
+        divergent_keys.push(format!(
+            "privacy_opt_outs:{} members are still opted out here, but not in this file: {}",
+            kept_out.len(),
+            named(&kept_out[..kept_out.len().min(MAX_DIVERGENT_KEYS)])
+        ));
+    }
+    let moved = settle_milestones(&mut tx, rows).await?;
+    for row in &skipped_rows {
+        let identical_sql = if is_waiting_message(row) {
+            &waiting_check_sql
+        } else {
+            divergence_sql_cache
                 .get(row.table.as_str())
-                .expect("just cached");
-            let identical: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(identical_sql.clone()))
-                .bind(&row.row)
-                .fetch_one(&mut *tx)
-                .await?;
-            if !identical {
-                divergent += 1;
+                .expect("cached at its insert")
+        };
+        let mut incoming = row.row.clone();
+        // The import may have given a receipt another id. An opt-out that was asked for
+        // again has a later time in the file, and is the same one.
+        let mut ignored = match row.table.as_str() {
+            "privacy_opt_out_audit" => vec!["id"],
+            "privacy_opt_outs" => vec!["opted_out_at"],
+            _ => Vec::new(),
+        };
+        if receipt_row(&row.table).is_some() {
+            ignored.extend(NOTES);
+        }
+        for column in ignored {
+            incoming.as_object_mut().map(|row| row.remove(column));
+        }
+        let identical: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(identical_sql.clone()))
+            .bind(&incoming)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !identical {
+            divergent += 1;
+            if let Some(entry) = per_table.iter_mut().find(|e| e.table == row.table) {
                 entry.divergent += 1;
-                if divergent_keys.len() < MAX_DIVERGENT_KEYS {
-                    divergent_keys.push(format!("{}:{}", row.table, row_key_hint(&row.row)));
-                }
+            }
+            if divergent_keys.len() < MAX_DIVERGENT_KEYS {
+                divergent_keys.push(format!("{}:{}", row.table, row_key_hint(&row.row)));
             }
         }
     }
@@ -642,8 +869,11 @@ pub async fn apply_import(
     tx.commit().await?;
     Ok(ApplyOutcome {
         inserted,
-        skipped,
+        skipped: skipped_rows.len() as u64 + left_out,
         divergent,
+        moved,
+        erased,
+        opted_in,
         per_table,
         divergent_keys,
     })

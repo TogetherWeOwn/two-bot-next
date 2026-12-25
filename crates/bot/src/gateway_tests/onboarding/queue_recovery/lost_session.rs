@@ -36,7 +36,7 @@ async fn run_with(
     resume: &str,
     identify: &str,
 ) -> Runner {
-    sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
+    sqlx::query("UPDATE gateway_sessions SET resume_url = $1 WHERE shard_id = 0")
         .bind(resume)
         .execute(bench.db.pool())
         .await

@@ -3239,7 +3239,11 @@ activity keeps counting until the server owner decides.
 2. If the request is declined, tell the member the reason and that they can reply for another
    review or email legal@two.gg. Change nothing in the bot. Their activity keeps counting.
 3. If it is approved, opt the member out. This deletes their stored analytics and
-   stops new ones. Without `--actor` and `--execute` it only shows the state.
+   stops new ones. Without `--actor` and `--execute` it only shows the state. If that is
+   already `opted out`, run the second command all the same. It stores that the opt-out was
+   decided now, so that an import after a rollback does not end it. An older version of the
+   command does not store that. During a rollback, see
+   [Requests during a rollback](rollback-delta.md#requests-during-a-rollback).
 
    ```sh
    cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \

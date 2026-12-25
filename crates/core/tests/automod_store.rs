@@ -318,6 +318,43 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         .await
         .unwrap());
 
+    // Another bot is checking the same message. This one gets its verdict, or checks the
+    // message itself if that one gave up.
+    let clean = StoredOutcome {
+        matched: false,
+        deleted: false,
+        outcome: CompletionKind::Accepted,
+    };
+    for gives_up in [false, true] {
+        let checked_key = key(&format!("checked-{gives_up}"), "create", false);
+        let checking = acquire(&store, &checked_key).await;
+        let second = tokio::spawn({
+            let store = store.clone();
+            async move { store.claim(&checked_key).await.unwrap() }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!second.is_finished(), "there is no verdict yet");
+        if gives_up {
+            assert!(store.release_unmutated(&checking).await.unwrap());
+            assert!(matches!(second.await.unwrap(), ClaimResult::Acquired(_)));
+        } else {
+            assert!(store.complete(&checking, &clean).await.unwrap());
+            assert!(matches!(second.await.unwrap(), ClaimResult::Replayed(r) if r == clean));
+        }
+    }
+    // Once a message has matched, there is nothing to wait for.
+    let matched_key = key("matched", "create", false);
+    let matching = acquire(&store, &matched_key).await;
+    let matched = AutomodMatch {
+        subject: subject("matched"),
+        filter: AutomodFilter::BadWords,
+        funnel: FunnelDisposition::CaptureOnly,
+    };
+    assert!(store.preserve_match(&matching, &matched).await.unwrap());
+    let second = store.claim(&matched_key);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(1), second).await;
+    assert!(matches!(second.unwrap().unwrap(), ClaimResult::InFlight));
+
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM automod_processed_messages")
         .fetch_one(&pool)
         .await

@@ -2,6 +2,7 @@
 //! import. Each story says what a member did before the backup and after it.
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
@@ -12,7 +13,6 @@ use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::privacy::restored::{repeat_after_restore, RepeatError, Repeated};
 use two_bot_cutover::privacy::{is_opted_out, opt_back_in, opt_out_member};
 use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
-use two_bot_cutover::rollback_delta::export_delta;
 use two_bot_cutover::rollback_import::{apply_import, parse_import};
 use two_bot_testsupport::TestDatabase;
 
@@ -79,6 +79,14 @@ const BACK_IN: Story = story(
     false,
     false,
 );
+/// Asked for the opt-out twice. The second time has no receipt.
+const REPEATED_AND_IN: Story = story(
+    "123456789012345608",
+    &[Joins, OptsOut, OptsOut],
+    &[OptsIn, Joins],
+    false,
+    false,
+);
 const DELETED: Story = story(
     "123456789012345605",
     &[Joins],
@@ -97,6 +105,14 @@ const NOT_DELETED_YET: Story = story(
     "123456789012345607",
     &[Joins],
     &[AsksForDeletion],
+    false,
+    false,
+);
+/// Not in [`stories`].
+const AGAIN_AND_IN: Story = story(
+    "123456789012345609",
+    &[Joins, OptsOut],
+    &[OptsIn, OptsOut, OptsIn, Joins],
     false,
     false,
 );
@@ -137,17 +153,21 @@ fn stories() -> Vec<Story> {
         DELETED,
         ASKED_BEFORE,
         NOT_DELETED_YET,
+        REPEATED_AND_IN,
     ];
     stories.extend(SETTLED);
     stories
 }
 
-const TO_REPEAT: Repeated = Repeated {
-    opt_outs: 3,
-    opt_ins: 1,
-    deletions: 3,
-    operator_erasures: 1,
-};
+fn to_repeat() -> Repeated {
+    Repeated {
+        opt_outs: 3,
+        opt_ins: 2,
+        deletions: 3,
+        operator_erasures: 1,
+        ..Default::default()
+    }
+}
 
 struct Database {
     test_db: TestDatabase,
@@ -230,6 +250,44 @@ impl Database {
                 self.does(story.member, *step).await;
             }
         }
+        self.checkpoint("0").await;
+    }
+
+    /// The bot saves its position. Its clock can be ahead of the one here.
+    async fn checkpoint(&self, ahead: &str) {
+        sqlx::query(
+            "INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
+             VALUES ($1, 0, 'session', 1, 'wss://test', clock_timestamp() + $2::interval)
+             ON CONFLICT (guild_id, shard_id) DO UPDATE SET updated_at = EXCLUDED.updated_at",
+        )
+        .bind(GUILD)
+        .bind(ahead)
+        .execute(self.pool())
+        .await
+        .unwrap();
+    }
+
+    /// The rows since the backup, as in the order of a rollback.
+    async fn export(&self, since: &str, archive: &Archive) -> String {
+        let path = archive.0.with_extension("export");
+        let base_url = std::env::var("TWO_TEST_DATABASE_URL").unwrap();
+        let (server, _) = base_url.rsplit_once('/').unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rollback-delta"))
+            .env_clear()
+            .env(
+                "TWO_DATABASE_URL",
+                format!("{server}/{}", self.test_db.name()),
+            )
+            .env("TWO_DATABASE_TLS", "local-only")
+            .args(["--since", since, "--backup", archive.0.to_str().unwrap()])
+            .args(["--export", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{said}");
+        let lines = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        lines
     }
 
     async fn after_the_backup(&self) {
@@ -308,7 +366,7 @@ async fn a_restored_database_gets_the_later_opt_outs_and_deletions() {
     assert!(!had[0].is_empty() && !had[4].is_empty(), "they are back");
 
     let dry_run = repeat_after_restore(&restored.db, &previous.db, ErasureMode::DryRun).await;
-    assert_eq!(dry_run.unwrap(), TO_REPEAT);
+    assert_eq!(dry_run.unwrap(), to_repeat());
     for (story, had) in std::iter::zip(stories(), &had) {
         assert_eq!(restored.joined(GUILD, story.member).await, *had, "dry run");
     }
@@ -317,7 +375,7 @@ async fn a_restored_database_gets_the_later_opt_outs_and_deletions() {
         .unwrap());
 
     let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
-    assert_eq!(repeated.unwrap(), TO_REPEAT);
+    assert_eq!(repeated.unwrap(), to_repeat());
     for (story, mut had) in std::iter::zip(stories(), had) {
         let member = story.member;
         if !story.keeps {
@@ -340,66 +398,165 @@ async fn a_restored_database_gets_the_later_opt_outs_and_deletions() {
     previous.close().await;
 }
 
-/// The database from before a cutover gets the rows since then from a file. Repeating
-/// comes first, because the file also brings the receipts, and then the older one
-/// looks as if it had done the purges itself.
+/// The database from before a cutover gets the rows since then from a file. The import
+/// repeats the purges itself. If they were repeated before it, nothing of a member who
+/// came back is lost.
 #[tokio::test]
-async fn an_older_database_gets_them_before_a_rollback_import() {
+async fn an_older_database_gets_them_from_a_rollback_import() {
+    let mut problems = Vec::new();
     for repeat_first in [true, false] {
         let (older, newer) = (Database::new().await, Database::new().await);
         older.before_the_backup().await;
-        newer.bring_back(&Archive::of(&older).await).await;
+        let archive = Archive::of(&older).await;
+        newer.bring_back(&archive).await;
         let since: String = sqlx::query_scalar("SELECT to_json(clock_timestamp()) #>> '{}'")
             .fetch_one(newer.pool())
             .await
             .unwrap();
         newer.after_the_backup().await;
-        let mut lines = String::new();
-        let mut keep = |line: String| {
-            lines.push_str(&line);
-            lines.push('\n');
-            Ok(())
-        };
-        export_delta(newer.pool(), &since, &mut keep).await.unwrap();
+        newer.checkpoint("0").await;
+        let lines = newer.export(&since, &archive).await;
 
         if repeat_first {
             let repeated = repeat_after_restore(&older.db, &newer.db, EXECUTE).await;
-            assert_eq!(repeated.unwrap(), TO_REPEAT);
+            assert_eq!(repeated.unwrap(), to_repeat());
         }
         let imported = apply_import(older.pool(), &parse_import(&lines).unwrap())
             .await
             .unwrap();
         for key in &imported.divergent_keys {
-            // The older database keeps its own, later cutoffs.
-            assert!(!repeat_first || key.contains("_erasure_fences"), "{key}");
+            // The older database keeps its own, later cutoffs, and its own position.
+            if !key.contains("_erasure_fences") && !key.contains("gateway_sessions") {
+                problems.push(format!("repeated first: {repeat_first}: {key}"));
+            }
         }
-        let then = repeat_after_restore(&older.db, &newer.db, EXECUTE).await;
-        let then = then.unwrap();
-        if repeat_first {
-            assert_eq!(then, Repeated::default());
-            for story in stories().iter().filter(|story| !story.keeps) {
-                let member = story.member;
-                let mut current = newer.joined(GUILD, member).await;
-                if member == NOT_DELETED_YET.member {
-                    current.clear();
-                }
-                assert_eq!(older.joined(GUILD, member).await, current, "{member}");
-                assert_eq!(
-                    is_opted_out(&older.db, GUILD, member).await.unwrap(),
-                    story.opted_out,
-                    "{member}"
-                );
+        for story in stories() {
+            let member = story.member;
+            let mut current = newer.joined(GUILD, member).await;
+            if repeat_first && member == NOT_DELETED_YET.member {
+                current.clear();
             }
-        } else {
-            assert!(older.joined(GUILD, OPTED_OUT.member).await.is_empty());
-            for missed in [OUT_AND_IN, DELETED] {
-                let joined = older.joined(GUILD, missed.member).await;
-                let current = newer.joined(GUILD, missed.member).await;
-                assert_eq!(joined.len(), current.len() + 1, "too late to tell");
+            let joined = older.joined(GUILD, member).await;
+            let out = is_opted_out(&older.db, GUILD, member).await.unwrap();
+            if joined != current || out != story.opted_out {
+                problems.push(format!(
+                    "repeated first: {repeat_first}: {member} is out: {out}, {joined:?} and not {current:?}"
+                ));
             }
+        }
+        // Nothing is left to do, except for the request that the bot works off.
+        let then = repeat_after_restore(&older.db, &newer.db, ErasureMode::DryRun).await;
+        if then.as_ref().ok() != Some(&Repeated::default()) {
+            problems.push(format!("repeated first: {repeat_first}: then {then:?}"));
         }
         older.close().await;
         newer.close().await;
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Somebody asks for an opt-out again in the restored database, where the member still
+/// is opted out. The previous database cannot know that, so its older opt-in does not
+/// count, and neither does the file of a rollback import after it.
+#[tokio::test]
+async fn an_opt_out_that_was_asked_for_again_here_stays() {
+    let mut problems = Vec::new();
+    // The second has a later receipt in the previous database, so its purge is repeated.
+    let asks = [BACK_IN, REPEATED_AND_IN, AGAIN_AND_IN];
+    for ahead in ["0", "1 hour"] {
+        let (restored, previous) = (Database::new().await, Database::new().await);
+        previous.before_the_backup().await;
+        for step in AGAIN_AND_IN.before {
+            previous.does(AGAIN_AND_IN.member, *step).await;
+        }
+        previous.checkpoint(ahead).await;
+        let archive = Archive::of(&previous).await;
+        let since: String = sqlx::query_scalar("SELECT to_json(clock_timestamp()) #>> '{}'")
+            .fetch_one(previous.pool())
+            .await
+            .unwrap();
+        previous.after_the_backup().await;
+        for step in AGAIN_AND_IN.after {
+            previous.does(AGAIN_AND_IN.member, *step).await;
+        }
+        previous.checkpoint(ahead).await;
+        restored.bring_back(&archive).await;
+        for story in &asks {
+            restored.does(story.member, OptsOut).await;
+        }
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        let repeated = repeated.unwrap();
+        assert_eq!(repeated.kept_opt_outs, asks.len());
+        let repeated = format!("{repeated:?}");
+        let lines = previous.export(&since, &archive).await;
+        let mut check = Vec::new();
+        for story in &asks {
+            check.push(
+                is_opted_out(&restored.db, GUILD, story.member)
+                    .await
+                    .unwrap(),
+            );
+        }
+        apply_import(restored.pool(), &parse_import(&lines).unwrap())
+            .await
+            .unwrap();
+        for story in &asks {
+            check.push(
+                is_opted_out(&restored.db, GUILD, story.member)
+                    .await
+                    .unwrap(),
+            );
+            check.push(restored.joined(GUILD, story.member).await.is_empty());
+        }
+        if check.contains(&false) {
+            problems.push(format!("clock ahead by {ahead}: {check:?}, {repeated}"));
+        }
+        let other = is_opted_out(&restored.db, GUILD, OUT_AND_IN.member).await;
+        assert!(
+            !other.unwrap(),
+            "the others are as in the previous database"
+        );
+        restored.close().await;
+        previous.close().await;
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// `repeat-privacy` stores receipts of its own. Who opts in on the previous database after it
+/// is in after the import too, also if their opt-out there was a repeated one and the clock
+/// there was ahead.
+#[tokio::test]
+async fn an_opt_in_after_the_repeat_counts() {
+    let member = OPTED_OUT.member;
+    for ahead in ["0", "1 hour"] {
+        let (restored, previous) = (Database::new().await, Database::new().await);
+        previous.before_the_backup().await;
+        previous.checkpoint(ahead).await;
+        let archive = Archive::of(&previous).await;
+        let since: String = sqlx::query_scalar("SELECT to_json(clock_timestamp()) #>> '{}'")
+            .fetch_one(previous.pool())
+            .await
+            .unwrap();
+        restored.bring_back(&archive).await;
+        for step in [OptsOut, OptsOut] {
+            previous.does(member, step).await;
+        }
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        repeated.unwrap();
+        assert!(is_opted_out(&restored.db, GUILD, member).await.unwrap());
+        for step in [OptsIn, Joins] {
+            previous.does(member, step).await;
+        }
+        let lines = previous.export(&since, &archive).await;
+        apply_import(restored.pool(), &parse_import(&lines).unwrap())
+            .await
+            .unwrap();
+        let out = is_opted_out(&restored.db, GUILD, member).await.unwrap();
+        assert!(!out, "clock ahead by {ahead}");
+        let joined = restored.joined(GUILD, member).await;
+        assert_eq!(joined, previous.joined(GUILD, member).await);
+        restored.close().await;
+        previous.close().await;
     }
 }
 

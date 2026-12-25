@@ -8875,7 +8875,7 @@ async fn room_lifecycle_captures_roll_up_and_expire_on_voice_schedule() {
     opt_out(ERASED_GUEST + 1).await;
 
     let (close, drained) = tokio::sync::watch::channel(false);
-    let (capture, writer) = Capture::start(GUILD, pool.clone(), drained);
+    let (capture, writer) = Capture::start(GUILD, pool.clone(), drained, Default::default());
     let (live, store, http, _) = fixture_for_guild(GUILD);
     store.creators.lock().unwrap()[0].guild_id = GUILD;
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
