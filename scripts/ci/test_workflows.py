@@ -348,6 +348,111 @@ sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[s
         self.assertIn(f"grep '^{{\"listener\"' | head -c {limit + 1} > \"$scratch/listener\"", script)
         self.assertIn("set -euo pipefail", script)
 
+    def test_music_qualification_hears_each_rooms_own_player_and_always_disarms(self):
+        armed, cleanup = self.workflows["deploy-music-staging.yml"]["jobs"]["qualify"]["steps"][3:5]
+        self.assertEqual(cleanup["if"], "always() && (inputs.joins == '0' || steps.armed.outputs.uploaded == 'true')")
+        # Synthetic Cloudflare, Discord and Docker: a listener hears only the player it names, and only in its own room.
+        stub = f"#!{sys.executable}\n" + """
+import json, os, sys
+from pathlib import Path
+name, args, path = Path(sys.argv[0]).name, sys.argv[1:], Path(os.environ["WORLD"])
+world = json.loads(path.read_text())
+if name == "python3" and args[0] != "scripts/music-deploy.py":
+    os.execv(sys.executable, [sys.executable, *args])
+elif name == "python3":
+    world["checks"].append(args[1:])
+elif name == "openssl":
+    print("ab" * 32)
+elif name == "npx":
+    world["uploads"].append({"args": args, "secrets": json.loads(Path(args[args.index("--secrets-file") + 1]).read_text())})
+    Path(os.environ["WRANGLER_OUTPUT_FILE_PATH"]).write_text(json.dumps(
+        {"type": "deploy", "worker_name": "two-music-staging", "targets": ["https://two-music-staging.synthetic.workers.dev"]}))
+elif name == "docker" and args[0] == "run":
+    world["listeners"][args[args.index("--name") + 1]] = {k: os.environ[f"MUSIC_{k}"] for k in ("DISCORD_TOKEN", "CHANNEL_ID", "LISTEN_FOR")}
+elif name == "docker" and args[0] == "inspect":
+    print("true")
+elif name == "docker" and args[0] == "logs":
+    print('{"message":"music listener ready"}')
+    print(json.dumps({"listener": world["listeners"][args[1]].get("result")}))
+elif name == "curl":
+    token = sys.stdin.read().split()[-1].strip('"') if "--config" in args else None
+    answer, status = {}, 200
+    hist = {"le_ms": [21, 25, 30, 40, 60, 100, 250], "n": [49, 0, 0, 0, 0, 0, 0, 0], "max_us": 20500}
+    def play(slot, room):
+        player = world["ids"][world["uploads"][-1]["secrets"][f"MUSIC_BOT_TOKEN_{slot}"]]
+        for listener in world["listeners"].values():
+            if listener["CHANNEL_ID"] == room:
+                heard = [slot] if listener["LISTEN_FOR"] == player and listener["DISCORD_TOKEN"] != world["deaf"] else []
+                listener["result"] = {"ok": True, "close_4017": 0, "joins_heard": len(heard), "heard_ssrcs": heard,
+                                      "media_datagrams": 50 * len(heard), "arrival": hist}
+        return json.dumps({"self_deaf": True, "opus_frames_sent": 50, "close_4017": 0, "media_datagrams": 0, "ssrc": slot, "start_to_audio_ms": 90,
+                           "cadence": {"counters": {"frames_sent": 50, "frames_expected": 50, "underruns": 0}, "gap": hist}})
+    if args[-1].endswith("/users/@me"):
+        print(json.dumps({"id": world["ids"][token]}))
+    elif args[-1].endswith("/voice-states/@me"):
+        answer, status = ({"channel_id": "1"}, 200) if token == world["in_voice"] else ({"code": 10065}, 404)
+    elif not token:
+        status = 401
+    elif args[-1].endswith("/smoke?receive=2"):
+        rooms = world["uploads"][-1]["secrets"]["MUSIC_SMOKE_CHANNEL_ID"].split(",")
+        answer = {"fourth_refused": True, "exit_confirmed": True, "sessions": [
+            {"identity": slot, "epoch": epoch, "room": room, **({"receipt": play(slot, room)} if played else {})}
+            for slot, epoch, room, played in zip((1, 2, 3, 1), (1, 1, 1, 2), rooms, (True, True, False, False))]}
+    else:
+        answer = {"receipt": play(1, world["uploads"][-1]["secrets"]["MUSIC_SMOKE_CHANNEL_ID"]), "stop_confirmed": True}
+    if "--output" in args:
+        Path(args[args.index("--output") + 1]).write_text(json.dumps(answer))
+        print(status)
+path.write_text(json.dumps(world))
+"""
+        rooms = [f"20000000000000000{i}" for i in range(1, 5)]
+        ids = {token: f"50000000000000000{i}" for i, token in enumerate(("S1", "S2", "S3", "Reserved01"), 1)}
+        staffed = {"music-listener-1": ("Reserved01", rooms[0], ids["S1"]), "music-listener-2": ("S3", rooms[1], ids["S2"])}
+        for case, soak, world, passed in (
+            ("both rooms heard", "", {}, True), ("second room silent", "", {"deaf": "S3"}, False),
+            ("S3 already in voice", "", {"in_voice": "S3"}, False), ("one-room soak", "1", {}, True),
+        ):
+            with self.subTest(case), tempfile.TemporaryDirectory() as directory:
+                temp = Path(directory)
+                (temp / "wrangler").mkdir()
+                shutil.copy(ROOT / "wrangler/music.wrangler.toml", temp / "wrangler")
+                (temp / "scripts").symlink_to(ROOT / "scripts")
+                for name in ("curl", "docker", "npx", "openssl", "python3", "sleep"):
+                    (temp / name).write_text(stub)
+                    (temp / name).chmod(0o755)
+                state = temp / "world"
+                state.write_text(json.dumps({"ids": ids, "deaf": None, "in_voice": None, "checks": [], "uploads": [], "listeners": {}, **world}))
+                env = {**dict.fromkeys([*armed["env"], *cleanup["env"]], "synthetic"), "PATH": f"{temp}:/usr/bin:/bin", "TMPDIR": directory,
+                       "WORLD": str(state), "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "1", "GITHUB_OUTPUT": str(temp / "output"),
+                       "GITHUB_STEP_SUMMARY": str(temp / "summary"), "WRANGLER_OUTPUT_FILE_PATH": str(temp / "wrangler.jsonl"),
+                       "MUSIC_BOT_TOKEN_1": "disarmed" if soak else "S1", "MUSIC_BOT_TOKEN_2": "S2", "MUSIC_BOT_TOKEN_3": "S3",
+                       "POOL3_RESERVED01_TOKEN": "" if soak else "Reserved01", "MUSIC_GUILD_ID": "100000000000000001",
+                       "MUSIC_SMOKE_CHANNEL_ID": rooms[0], "SATURATION_CHANNELS": "" if soak else ",".join(rooms[1:]),
+                       "JOINS": "1", "SOAK_SECONDS": soak or "0", "INSTANCE_TYPE": ""}
+                def step(script):
+                    return subprocess.run(["bash", "-e", "-c", script], cwd=temp / "wrangler", env=env, capture_output=True, text=True, timeout=60)
+                run = step(armed["run"])
+                self.assertEqual(run.returncode, 0 if passed else 1, run.stdout + run.stderr)
+                ran = json.loads(state.read_text())
+                self.assertEqual(ran["checks"][0], ["qualify", "--production-holds", "1" if soak else "0"])
+                if world.get("in_voice"):
+                    self.assertEqual((ran["uploads"], (temp / "output").exists()), ([], False), "nothing is armed, so nothing needs disarming")
+                    continue
+                self.assertEqual((temp / "output").read_text(), "uploaded=true\n")
+                self.assertEqual([ran["uploads"][0]["secrets"][f"MUSIC_BOT_TOKEN_{n}"] for n in (1, 2, 3)],
+                                 ["S2", "disarmed", "disarmed"] if soak else ["S1", "S2", "disarmed"], "a listener's token never reaches Cloudflare")
+                self.assertEqual({name: tuple(listener.values())[:3] for name, listener in ran["listeners"].items()},
+                                 {"music-listener": ("S3", rooms[0], ids["S2"])} if soak else staffed)
+                summary = json.loads((temp / "summary").read_text().replace("```json", "").replace("```", ""))
+                self.assertIs(summary["pass"], passed)
+                self.assertEqual(summary["soak"]["seconds"] if soak else summary["listeners_matched"], 1 if soak or not passed else 2)
+                disarmed = step(cleanup["run"])
+                self.assertEqual(disarmed.returncode, 0, disarmed.stderr)
+                ran = json.loads(state.read_text())
+                self.assertEqual({v for k, v in ran["uploads"][1]["secrets"].items() if k.startswith("MUSIC_BOT_TOKEN_")}, {"disarmed"})
+                self.assertIn("MUSIC_POOL_SIZE:0", ran["uploads"][1]["args"])
+                self.assertEqual((ran["checks"][-1][0], ran["checks"][-1][-2:]), ("live", ["--pool", "0"]))
+
     def test_release_never_cancels_or_drops_a_queued_release(self):
         concurrency = self.workflows["release.yml"]["concurrency"]
         self.assertEqual(concurrency["cancel-in-progress"], "false")

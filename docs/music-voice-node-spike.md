@@ -219,7 +219,7 @@ Cloudflare shows `two-music-production` absent or serving `MUSIC_POOL_SIZE` 1 or
 and `main` commits no more than 1 (`music-deploy.py qualify --production-holds 1`), or when
 [its Discord apps](production-deploy.md#when-staging-refuses-to-start-a-player) are unknown or shared; the
 shared `deploy-music` queue keeps a production upload from landing mid-run. The
-saturation rehearsal needs all three apps, so it still requires production never
+saturation rehearsal plays as S1, so it still requires production never
 uploaded. It uploads staging armed (pool 1, a per-run `MUSIC_SMOKE_AUTH` and workers.dev on).
 DAVE keys a group only once a second member is in the call, so a player alone never
 sends audio. The run first seats S3 in the channel as a silent DAVE listener (the same
@@ -268,17 +268,23 @@ max are reported, not gated. Every number is in the run summary for a before and
 
 Dispatch the same workflow with `joins` set to `1`, the first fixture room in
 `channel_id`, and three more TWO Staging voice channel IDs, comma-separated,
-in `saturation_channels`. Seat a DAVE-capable listener in each fixture room.
-The fourth room plays only after reassignment. The armed upload uses the
-three staging Music app tokens and pool 3.
+in `saturation_channels`. The run seats its own listeners: Reserved01 in the first
+room and S3 in the second. Both stay on the Actions runner, and their tokens never
+reach Cloudflare. Before the upload it refuses unless the two players and two
+listeners are four different bots and S3 is out of voice. The armed upload uses
+pool 3 with S1 and S2 as the first two players. Slot 3 gets a disarmed token: it
+takes a lease and never plays.
 
-The keyed smoke launches one player in each of the first three rooms before
-requesting their playback receipts together. While those requests are open,
-it checks that the allocator refuses a fourth room and reports all three occupied rooms. After confirming
-the first player's exit, it checks that the fourth room can play with the same
-identity at a higher epoch. Every fixture must send Opus frames with zero 4017
-closes or player media ingress. The workflow overwrites all three tokens and
-verifies pool 0 after the attempt, including on failure.
+The keyed smoke (`POST /smoke?receive=2`) launches the players in room order, so
+slot 1 plays in the first room and slot 2 in the second, then requests both
+playback receipts together. While those requests are open, it checks that the
+allocator refuses a fourth room and reports all three occupied rooms. After
+confirming the first player's exit, it checks that the fourth room gets the same
+identity at a higher epoch. The gate passes only if both players sent Opus frames
+and each listener counted media from its own room's player, matched by SSRC, with
+zero 4017 closes and no player media ingress. The third and fourth rooms have no
+listener: they prove capacity and slot reuse, not playback. The workflow overwrites
+all three tokens and verifies pool 0 after the attempt, including on failure.
 
 ## TWO Music control path (Phase 5a)
 
