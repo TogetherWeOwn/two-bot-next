@@ -2,7 +2,6 @@ import email.message
 import http.client
 import importlib
 import io
-import json
 import unittest
 import urllib.request
 from pathlib import Path

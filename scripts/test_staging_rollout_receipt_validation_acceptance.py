@@ -1,6 +1,5 @@
 import argparse
 import contextlib
-import copy
 from datetime import datetime, timezone
 import io
 import json

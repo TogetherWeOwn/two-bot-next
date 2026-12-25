@@ -11,6 +11,7 @@ the sampled guard is defense in depth.
 """
 
 import argparse
+from dataclasses import dataclass
 import errno
 import fcntl
 import hashlib
@@ -1082,10 +1083,53 @@ def shared_pool_retain(pool, inventory, proc_root='/proc', now=None, max_age=60,
                 pass
 
 
+@dataclass(frozen=True)
+class WorkspaceInventoryRow:
+    path: str
+    live_run: bool
+    referenced: bool
+    issue_id: str
+    status: str
+    target_provenance: str | None
+
+
+def parse_workspace_inventory_row(raw_row: object) -> WorkspaceInventoryRow:
+    if not isinstance(raw_row, dict):
+        raise Refusal('ambiguous workspace attribution')
+    if 'path' not in raw_row or not isinstance(raw_row['path'], str) or not os.path.isabs(raw_row['path']):
+        raise Refusal('ambiguous workspace attribution')
+    raw = raw_row['path']
+    canonical = os.path.normpath(raw)
+    if raw != canonical:
+        raise Refusal('ambiguous workspace attribution')
+    live_run = raw_row.get('live_run')
+    referenced = raw_row.get('referenced')
+    if type(live_run) is not bool or type(referenced) is not bool:
+        raise Refusal('ambiguous workspace attribution')
+    issue_id = raw_row.get('issue_id')
+    status = raw_row.get('status')
+    if not isinstance(issue_id, str) or not issue_id or status not in TERMINAL | {
+            'backlog', 'todo', 'in_progress', 'in_review', 'blocked'}:
+        raise Refusal('missing issue attribution/status')
+    provenance = raw_row.get('target_provenance')
+    if provenance is not None and not isinstance(provenance, str):
+        provenance = None
+    return WorkspaceInventoryRow(
+        path=canonical,
+        live_run=live_run,
+        referenced=referenced,
+        issue_id=issue_id,
+        status=status,
+        target_provenance=provenance,
+    )
+
+
 def retention_audit(worktrees, inventory, proc_root='/proc', now=None, max_age=60):
     worktrees = real_directory(worktrees)
     started = time.monotonic()
     now = time.time() if now is None else now
+    if not isinstance(inventory, dict):
+        raise Refusal('need complete host-scope control-plane inventory')
     if (inventory.get('version') != 1 or inventory.get('complete') is not True
             or inventory.get('process_scope') != 'host'):
         raise Refusal('need complete host-scope control-plane inventory')
@@ -1095,22 +1139,14 @@ def retention_audit(worktrees, inventory, proc_root='/proc', now=None, max_age=6
     rows = inventory.get('workspaces')
     if not isinstance(rows, list):
         raise Refusal('inventory workspaces must be a list')
-    indexed = {}
+    indexed: dict[str, WorkspaceInventoryRow] = {}
     identities = {}
     target_identities = {}
-    for row in rows:
-        raw = row['path']
-        # Lexical canonicalization alone cannot catch symlink/bind-mount aliases.
-        if not isinstance(raw, str) or not os.path.isabs(raw):
+    for raw_row in rows:
+        parsed = parse_workspace_inventory_row(raw_row)
+        canonical = parsed.path
+        if canonical in indexed:
             raise Refusal('ambiguous workspace attribution')
-        canonical = os.path.normpath(raw)
-        if raw != canonical or canonical in indexed:
-            raise Refusal('ambiguous workspace attribution')
-        if type(row.get('live_run')) is not bool or type(row.get('referenced')) is not bool:
-            raise Refusal('ambiguous workspace attribution')
-        if not row.get('issue_id') or row.get('status') not in TERMINAL | {
-                'backlog', 'todo', 'in_progress', 'in_review', 'blocked'}:
-            raise Refusal('missing issue attribution/status')
         try:
             resolved = os.path.realpath(canonical)
         except OSError:
@@ -1141,7 +1177,7 @@ def retention_audit(worktrees, inventory, proc_root='/proc', now=None, max_age=6
             if target_identity in target_identities:
                 raise Refusal('ambiguous target attribution')
             target_identities[target_identity] = canonical
-        indexed[canonical] = row
+        indexed[canonical] = parsed
     refs, deleted = process_references(proc_root)
     real_workspaces = {}
     for workspace in sorted(worktrees.iterdir()):
@@ -1174,10 +1210,10 @@ def retention_audit(worktrees, inventory, proc_root='/proc', now=None, max_age=6
         if not row:
             result['reason'] = 'unattributed'
             continue
-        if row['status'] not in TERMINAL or row['live_run'] or row['referenced']:
+        if row.status not in TERMINAL or row.live_run or row.referenced:
             result['reason'] = 'live run, workspace reference, or nonterminal issue'
             continue
-        if row.get('target_provenance') != 'build_output_only':
+        if row.target_provenance != 'build_output_only':
             result['reason'] = ('unclassified or mixed target provenance; '
                                 'Operator build-output-only classification required')
             continue
@@ -1243,7 +1279,7 @@ def retention_audit(worktrees, inventory, proc_root='/proc', now=None, max_age=6
         try:
             ignored = subprocess.run(['git', '-C', str(workspace), 'check-ignore', '-q', 'target'],
                                      capture_output=True, env=git_env,
-                                     timeout=live_git_timeout())
+                                     timeout=live_git_timeout(), check=False)
         except subprocess.TimeoutExpired:
             result['reason'] = ('cannot verify ignore status (git-timeout); '
                                 'next: capture a new inventory and re-run '

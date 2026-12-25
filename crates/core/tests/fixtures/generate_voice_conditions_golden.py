@@ -20,7 +20,8 @@ import hashlib
 import json
 import os
 
-SHARED = json.load(open('tests/voice_templates/corpus.json'))
+with open('tests/voice_templates/corpus.json', encoding='utf-8') as corpus_file:
+    SHARED = json.load(corpus_file)
 CTX = SHARED['contexts']
 SPEC_SHA = SHARED['spec']['sha256']
 assert SHARED['spec']['path'] == 'docs/voice-rooms.md'

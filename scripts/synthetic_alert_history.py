@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 
 import http.client
-import os
 import urllib.error
 import urllib.parse
 import urllib.request

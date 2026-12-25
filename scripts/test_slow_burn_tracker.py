@@ -2,7 +2,6 @@ import importlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -363,6 +362,8 @@ class TrackerCacheDuplicateKeyTests(unittest.TestCase):
 
 from test_slow_burn_tracker_intake_acceptance import TrackerIntakeAcceptanceTests
 from test_slow_burn_tracker_scratch_acceptance import TrackerScratchAcceptanceTests
+
+__all__ = ["TrackerIntakeAcceptanceTests", "TrackerScratchAcceptanceTests"]
 
 if __name__ == "__main__":
     unittest.main()

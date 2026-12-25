@@ -148,7 +148,7 @@ class LoopbackDiscord:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def stateful(self, key, payload):
-        method, path = key
+        _method, _path = key
         if key == ("GET", CHANNEL_PATH):
             return 200, {}, json.dumps(self.channel).encode()
         if key == ("PATCH", CHANNEL_PATH):

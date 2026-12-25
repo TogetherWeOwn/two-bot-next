@@ -154,22 +154,32 @@ def moment(raw):
 
 def run_identity(run, workflow, event):
     require(isinstance(run, dict), "invalid_run")
-    require(run.get("path", "").split("@")[0] == workflow
+    path_val = run.get("path")
+    repo_val = run.get("repository")
+    head_repo = run.get("head_repository")
+    head_sha = run.get("head_sha")
+    require(isinstance(path_val, str) and path_val.split("@")[0] == workflow
             and run.get("event") == event and run.get("head_branch") == "main"
-            and (run.get("repository") or {}).get("full_name") == REPO
-            and (run.get("head_repository") or {}).get("full_name") == REPO
-            and SHA.fullmatch(run.get("head_sha") or ""), "run_provenance_mismatch")
+            and isinstance(repo_val, dict) and repo_val.get("full_name") == REPO
+            and isinstance(head_repo, dict) and head_repo.get("full_name") == REPO
+            and isinstance(head_sha, str) and bool(SHA.fullmatch(head_sha)), "run_provenance_mismatch")
 
 
 def artifact_files(run_id, name):
     listing = read(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100")
-    require(listing.get("total_count", 101) <= 100, "artifact_listing_truncated")
-    matches = [row for row in listing.get("artifacts", []) if row.get("name") == name]
+    require(isinstance(listing, dict), "artifact_listing_invalid")
+    total_count = listing.get("total_count", 101)
+    require(type(total_count) is int and total_count <= 100, "artifact_listing_truncated")
+    raw_artifacts = listing.get("artifacts", [])
+    require(isinstance(raw_artifacts, list), "artifact_listing_invalid")
+    matches = [row for row in raw_artifacts if isinstance(row, dict) and row.get("name") == name]
     require(len(matches) == 1, "artifact_missing_or_ambiguous")
     artifact = matches[0]
-    require(not artifact.get("expired") and type(artifact.get("id")) is int
-            and 0 < artifact.get("size_in_bytes", 0) <= MAX_BYTES, "artifact_invalid")
-    archive = read(f"repos/{REPO}/actions/artifacts/{artifact['id']}/zip", binary=True)
+    artifact_id = artifact.get("id")
+    size_in_bytes = artifact.get("size_in_bytes", 0)
+    require(not artifact.get("expired") and type(artifact_id) is int
+            and type(size_in_bytes) is int and 0 < size_in_bytes <= MAX_BYTES, "artifact_invalid")
+    archive = read(f"repos/{REPO}/actions/artifacts/{artifact_id}/zip", binary=True)
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
             items = bundle.infolist()
@@ -192,15 +202,19 @@ def artifact_files(run_id, name):
 
 
 def validate_evidence(files):
-    snapshot = files.get("staging-rollback-snapshot.json") or {}
-    restore = files.get("auto-rollback-evidence.json") or {}
-    error_gate = files.get("error-rate-gate.json") or {}
+    raw_snapshot = files.get("staging-rollback-snapshot.json")
+    raw_restore = files.get("auto-rollback-evidence.json")
+    raw_error_gate = files.get("error-rate-gate.json")
+    snapshot = raw_snapshot if isinstance(raw_snapshot, dict) else {}
+    restore = raw_restore if isinstance(raw_restore, dict) else {}
+    error_gate = raw_error_gate if isinstance(raw_error_gate, dict) else {}
     require(snapshot.get("worker") == "two-bot-next-staging" and snapshot.get("has_previous") is True,
             "staging_snapshot_missing")
     require(restore.get("variant") == "staging" and restore.get("worker") == "two-bot-next-staging",
             "restore_not_staging")
     version = snapshot.get("serving_version")
-    image = snapshot.get("serving_image") or ""
+    image = snapshot.get("serving_image")
+    require(isinstance(image, str), "invalid_snapshot_members")
     digest = image.rsplit("@", 1)[-1]
     require(isinstance(version, str) and VERSION.fullmatch(version) and DIGEST.fullmatch(digest),
             "invalid_snapshot_members")

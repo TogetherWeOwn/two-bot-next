@@ -1,10 +1,8 @@
 import contextlib
 import importlib
-import io
 import json
 import sys
 import unittest
-from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 

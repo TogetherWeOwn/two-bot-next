@@ -1,0 +1,241 @@
+target-version = "py311"
+
+[lint]
+select = [
+  "F",
+  "E9",
+  "E711",
+  "E712",
+  "E721",
+  "E722",
+  "B002",
+  "B003",
+  "B004",
+  "B005",
+  "B006",
+  "B009",
+  "B010",
+  "B011",
+  "B012",
+  "B013",
+  "B014",
+  "B015",
+  "B016",
+  "B017",
+  "B018",
+  "B019",
+  "B020",
+  "B021",
+  "B022",
+  "B024",
+  "B025",
+  "B026",
+  "B029",
+  "B030",
+  "B031",
+  "B032",
+  "B033",
+  "B034",
+  "B035",
+  "B039",
+  "PLE",
+  "PLW0120",
+  "PLW0127",
+  "PLW0128",
+  "PLW0129",
+  "PLW0131",
+  "PLW0133",
+  "PLW0177",
+  "PLW0211",
+  "PLW0245",
+  "PLW0602",
+  "PLW0604",
+  "PLW0642",
+  "PLW0711",
+  "PLW1501",
+  "PLW1508",
+  "PLW1509",
+  "PLW1510",
+  "PLW2101",
+  "PLW3301",
+  "S101",
+  "SIM101",
+  "SIM115",
+  "SIM201",
+  "SIM202",
+  "SIM220",
+  "SIM221",
+  "SIM222",
+  "SIM223",
+  "RUF006",
+  "RUF013",
+  "RUF016",
+  "RUF018",
+  "RUF019",
+  "RUF020",
+  "RUF026",
+  "RUF043",
+  "RUF059",
+  "T10",
+  "TID251",
+  "DTZ011",
+  "DTZ012",
+]
+
+[lint.flake8-tidy-imports.banned-api]
+"json.load".msg = "Parse outside JSON through scripts/script_intake.py parse_json instead of raw json.load."
+"json.loads".msg = "Parse outside JSON through scripts/script_intake.py parse_json instead of raw json.loads."
+"json.JSONDecoder".msg = "Parse outside JSON through scripts/script_intake.py parse_json instead of raw json.JSONDecoder."
+"script_intake.decode_json".msg = "Use script_intake.parse_json (returns closed JsonValue/JsonObject) instead of legacy dict-returning decode_json."
+"scripts.script_intake.decode_json".msg = "Use script_intake.parse_json (returns closed JsonValue/JsonObject) instead of legacy dict-returning decode_json."
+"script_intake.decode_legacy_json".msg = "Use script_intake.parse_json (returns closed JsonValue/JsonObject) instead of decode_legacy_json."
+"scripts.script_intake.decode_legacy_json".msg = "Use script_intake.parse_json (returns closed JsonValue/JsonObject) instead of decode_legacy_json."
+
+[lint.per-file-ignores]
+"scripts/script_intake.py" = ["TID251"]
+# Test-only S101/PLW1510 globs (never match .github/scripts/test_site_sweep.py or new TID251 calls).
+"scripts/**/test_*.py" = ["S101", "PLW1510"]
+"scripts/**/test-*.py" = ["S101", "PLW1510"]
+".github/scripts/tests/**/*.py" = ["S101", "PLW1510"]
+".github/scripts/test_site_selftest.py" = ["S101"]
+"tests/**/*.py" = ["S101", "PLW1510"]
+"crates/**/tests/**/*.py" = ["S101", "PLW1510"]
+"wrangler/scripts/test-*.py" = ["S101", "PLW1510"]
+# Existing legacy scripts that still call raw json or dict-returning decode_json/decode_legacy_json.
+"scripts/cargo_cache.py" = ["TID251"]
+"scripts/check-secret-debug.py" = ["TID251"]
+"scripts/check_run_record.py" = ["TID251"]
+"scripts/ci/merge-coverage-shards.py" = ["TID251"]
+"scripts/ci/music_candidate.py" = ["TID251"]
+"scripts/ci/music_gate.py" = ["TID251"]
+"scripts/ci/music_room_audit.py" = ["TID251"]
+"scripts/ci/production_statbot_backfill.py" = ["TID251"]
+"scripts/ci/schema_gate_common.py" = ["TID251"]
+"scripts/ci/staging_absence_check.py" = ["TID251"]
+"scripts/ci/staging_migrate_claim.py" = ["TID251"]
+"scripts/container-smoke.py" = ["TID251"]
+"scripts/container_stdout_read.py" = ["TID251"]
+"scripts/cutover_freeze_drill.py" = ["TID251"]
+"scripts/cutover_watch_checkpoint.py" = ["TID251"]
+"scripts/deletion_status.py" = ["TID251"]
+"scripts/deploy_id.py" = ["TID251"]
+"scripts/digest_resolve.py" = ["TID251"]
+"scripts/generate_command_reference.py" = ["TID251"]
+"scripts/incident_issue.py" = ["TID251"]
+"scripts/music_launch_receipt.py" = ["TID251"]
+"scripts/passive_gateway_evidence.py" = ["TID251"]
+"scripts/prod_passive_probe.py" = ["TID251"]
+"scripts/production_deploy.py" = ["TID251"]
+"scripts/provision_music_emojis.py" = ["TID251"]
+"scripts/qa_cutover_probes.py" = ["TID251"]
+"scripts/release-sbom-target.py" = ["TID251"]
+"scripts/rollback_proof.py" = ["TID251"]
+"scripts/rollback_readiness_probe.py" = ["TID251"]
+"scripts/runtime-image-evidence.py" = ["TID251"]
+"scripts/runtime_database_access.py" = ["TID251"]
+"scripts/slow_burn_tracker.py" = ["TID251"]
+"scripts/staging_attendance_acceptance.py" = ["TID251"]
+"scripts/staging_automation_read_smoke.py" = ["TID251"]
+"scripts/staging_edge_cases.py" = ["TID251"]
+"scripts/staging_guild_e2e_prep.py" = ["TID251"]
+"scripts/staging_health_contract_probe.py" = ["TID251"]
+"scripts/staging_migrate_approval.py" = ["TID251"]
+"scripts/staging_probe.py" = ["TID251"]
+"scripts/staging_rollout.py" = ["TID251"]
+"scripts/staging_smoke_run.py" = ["TID251"]
+"scripts/staging_token_boundary.py" = ["TID251"]
+"scripts/staging_voice_smoke.py" = ["TID251"]
+"scripts/staging_voice_synthetic.py" = ["TID251"]
+"scripts/synthetic_alert_history.py" = ["TID251"]
+"scripts/t0_acceptance_report.py" = ["TID251"]
+"scripts/validate-sbom.py" = ["TID251"]
+"scripts/voice_denied_copy.py" = ["TID251"]
+"scripts/vulnerability-preflight.py" = ["TID251"]
+"wrangler/scripts/music-deploy.py" = ["TID251"]
+# Existing legacy test and experiment fixtures that still call raw json or legacy decoders.
+"crates/core/tests/fixtures/generate_voice_conditions_golden.py" = ["TID251"]
+"scripts/ci/test_community_facts_runner.py" = ["TID251"]
+"scripts/ci/test_flake_ledger.py" = ["TID251"]
+"scripts/ci/test_music_candidate.py" = ["TID251"]
+"scripts/ci/test_music_gate.py" = ["TID251"]
+"scripts/ci/test_music_room_audit.py" = ["TID251"]
+"scripts/ci/test_production_schema_gate.py" = ["TID251"]
+"scripts/ci/test_provision_music_emojis.py" = ["TID251"]
+"scripts/ci/test_release_restore_handoff.py" = ["TID251"]
+"scripts/ci/test_roles_gate.py" = ["TID251"]
+"scripts/ci/test_schema_gate_contract.py" = ["TID251"]
+"scripts/ci/test_schema_gate_plan_binding_acceptance.py" = ["TID251"]
+"scripts/ci/test_script_intake.py" = ["TID251"]
+"scripts/ci/test_staging_attendance_acceptance.py" = ["TID251"]
+"scripts/ci/test_staging_automation_registration_acceptance.py" = ["TID251"]
+"scripts/ci/test_staging_migrate_approval.py" = ["TID251"]
+"scripts/ci/test_staging_migrate_claim.py" = ["TID251"]
+"scripts/ci/test_staging_migrate_claim_explicit_target_acceptance.py" = ["TID251"]
+"scripts/ci/test_staging_recovery_status.py" = ["TID251"]
+"scripts/ci/test_staging_voice_registration_acceptance.py" = ["TID251"]
+"scripts/ci/test_statbot_capture_cutoff.py" = ["TID251"]
+"scripts/ci/test_t0_acceptance_report.py" = ["TID251"]
+"scripts/test-deploy-production.py" = ["TID251"]
+"scripts/test-logging-container.py" = ["TID251"]
+"scripts/test-runtime-image-evidence.py" = ["TID251"]
+"scripts/test_cargo_cache.py" = ["TID251"]
+"scripts/test_container_stdout_read.py" = ["TID251"]
+"scripts/test_container_stdout_read_acceptance.py" = ["TID251"]
+"scripts/test_cutover_freeze_drill.py" = ["TID251"]
+"scripts/test_cutover_freeze_drill_observation_acceptance.py" = ["TID251"]
+"scripts/test_cutover_watch_checkpoint_receipt_acceptance.py" = ["TID251"]
+"scripts/test_deletion_status.py" = ["TID251"]
+"scripts/test_deploy_id.py" = ["TID251"]
+"scripts/test_deploy_units.py" = ["TID251"]
+"scripts/test_pool_capacity_acceptance.py" = ["TID251"]
+"scripts/test_prod_passive_probe.py" = ["TID251"]
+"scripts/test_prod_passive_probe_build_identity_acceptance.py" = ["TID251"]
+"scripts/test_prod_passive_probe_duplicate_key_acceptance.py" = ["TID251"]
+"scripts/test_qa_cutover_probes.py" = ["TID251"]
+"scripts/test_qa_cutover_verdict_acceptance.py" = ["TID251"]
+"scripts/test_rollback_proof.py" = ["TID251"]
+"scripts/test_rollback_readiness_input_limits_acceptance.py" = ["TID251"]
+"scripts/test_runtime_image_inspect_acceptance.py" = ["TID251"]
+"scripts/test_slow_burn_tracker.py" = ["TID251"]
+"scripts/test_slow_burn_tracker_duplicate_key_acceptance.py" = ["TID251"]
+"scripts/test_slow_burn_tracker_intake_acceptance.py" = ["TID251"]
+"scripts/test_slow_burn_tracker_scratch_acceptance.py" = ["TID251"]
+"scripts/test_staging_automation_read_smoke.py" = ["TID251"]
+"scripts/test_staging_health_contract_probe.py" = ["TID251"]
+"scripts/test_staging_health_contract_probe_build_identity_acceptance.py" = ["TID251"]
+"scripts/test_staging_health_contract_probe_duplicate_key_acceptance.py" = ["TID251"]
+"scripts/test_staging_help_embed_smoke.py" = ["TID251"]
+"scripts/test_staging_rollout.py" = ["TID251"]
+"scripts/test_staging_rollout_duplicate_key_acceptance.py" = ["TID251"]
+"scripts/test_staging_rollout_receipt_validation_acceptance.py" = ["TID251"]
+"scripts/test_staging_smoke_run.py" = ["TID251"]
+"scripts/test_staging_voice_smoke.py" = ["TID251"]
+"scripts/test_staging_voice_synthetic.py" = ["TID251"]
+"scripts/test_staging_voice_synthetic_gateway_intake_acceptance.py" = ["TID251"]
+"scripts/test_staging_voice_synthetic_owned_room_acceptance.py" = ["TID251"]
+"scripts/test_synthetic_alert.py" = ["TID251"]
+"scripts/test_synthetic_alert_admission.py" = ["TID251"]
+"scripts/test_worker_container_rollback.py" = ["TID251"]
+"scripts/test_worker_container_rollback_dry_run_acceptance.py" = ["TID251"]
+"scripts/test_worker_container_rollback_duplicate_key_acceptance.py" = ["TID251"]
+"scripts/test_worker_container_rollback_listing.py" = ["TID251"]
+"tests/event_write_cutoff/recorder.py" = ["TID251"]
+"tests/event_write_cutoff/rehearse.py" = ["TID251"]
+"tests/event_write_cutoff/request.py" = ["TID251"]
+"tests/event_write_cutoff/verify_release_positions.py" = ["TID251"]
+"tests/experiment-3458/dead_code.py" = ["TID251"]
+"tests/experiment-3458/scope.py" = ["TID251"]
+"tests/experiment-3460/fake_discord.py" = ["TID251"]
+"tests/experiment-3460/measure.py" = ["TID251"]
+"tests/experiment-3460/run.py" = ["TID251"]
+"tests/experiment-3468/history.py" = ["TID251"]
+"tests/experiment-3468/replay.py" = ["TID251"]
+"tests/experiment-3468/same_tests.py" = ["TID251"]
+"tests/voice_templates/validate.py" = ["TID251"]
+"wrangler/scripts/test-music-deploy.py" = ["TID251"]
+# Files changed by open pull requests at adoption time.
+"scripts/check-migrations.py" = ["PLW1510", "TID251"]
+"scripts/check_migration_rollback_safe.py" = ["PLW1510"]
+"scripts/ci/coverage_partition.py" = ["PLW1510"]
+"scripts/ci/test_workflows.py" = ["F402", "TID251"]
+"scripts/test_rollback_readiness_probe.py" = ["RUF059", "TID251"]

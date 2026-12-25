@@ -758,7 +758,7 @@ class RollbackRunTests(unittest.TestCase):
     def test_production_variant_fences_then_takes_over_with_epoch(self):
         routes, _ = self.routes()
         control, calls = control_stub()
-        rb, client, _ = make_rollback(routes, control=control, variant="production")
+        rb, _client, _ = make_rollback(routes, control=control, variant="production")
         rb.take_over(GOOD_VERSION)
         self.assertEqual([(action, epoch) for action, epoch, _ in calls],
                          [("status", None), ("fence", 9), ("status", None), ("takeover", 9)])
@@ -799,7 +799,7 @@ class RollbackRunTests(unittest.TestCase):
 
     def test_failed_restore_leaves_fixed_vocabulary_only(self):
         routes, _ = self.routes()
-        routes[(f"GET", f"/containers/applications/{APP_ID}/rollouts/r-new")] = \
+        routes[("GET", f"/containers/applications/{APP_ID}/rollouts/r-new")] = \
             lambda: {"success": True, "result": dict(
                 rollout_row("r-new", good_image(),
                             created="2026-10-15T01:00:00Z", target_version=9),

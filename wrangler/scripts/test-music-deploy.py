@@ -254,9 +254,11 @@ class Lost(io.BytesIO):
         super().__init__(data)
         self.failure = failure
 
-    def read(self, size):
+    def read(self, size=-1):
         data = super().read(size)
-        if len(data) < size:
+        if size is not None and size >= 0 and len(data) < size:
+            raise self.failure
+        if (size is None or size < 0) and not data:
             raise self.failure
         return data
 

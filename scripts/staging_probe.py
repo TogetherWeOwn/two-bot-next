@@ -117,13 +117,16 @@ Fetch = Callable[[str, str], Reply]
 
 def make_fetch(origin: str, timeout: float = 20.0) -> Fetch:
     parts = urllib.parse.urlsplit(origin)
+    hostname = parts.hostname
+    if not hostname:
+        raise ValueError("probe origin is missing a hostname")
     # http.client never follows redirects.
     connection = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
 
     def fetch(method: str, path: str) -> Reply:
         if method not in ("GET", "HEAD") or not path.startswith("/"):
             raise ValueError("read-only probe: GET/HEAD on an absolute path only")
-        conn = connection(parts.hostname, parts.port, timeout=timeout)
+        conn = connection(hostname, parts.port, timeout=timeout)
         try:
             conn.request(method, path, headers={"user-agent": USER_AGENT, "accept": "*/*"})
             response = conn.getresponse()

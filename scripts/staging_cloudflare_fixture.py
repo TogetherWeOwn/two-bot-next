@@ -50,6 +50,8 @@ class CloudflareFake:
         self.serving_image = row["target_configuration"]["image"]
 
     def application_listing(self):
+        if self.application is None:
+            return []
         app = deepcopy(self.application)
         app["configuration"]["image"] = next(self._application_listing, self.serving_image)
         return [app]

@@ -786,7 +786,7 @@ def last_release(repo: str) -> tuple[str, str] | None:
 
 
 def git_says(*args: str) -> int:
-    return subprocess.run(["git", *args], capture_output=True).returncode
+    return subprocess.run(["git", *args], capture_output=True, check=False).returncode
 
 
 def is_ancestor(old: str, new: str) -> bool:

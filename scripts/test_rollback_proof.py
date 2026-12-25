@@ -8,7 +8,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -385,7 +384,7 @@ class RollbackProofTests(unittest.TestCase):
                                         ("message-less 504 after a long body", gh_http_error(504, "x" * 9000), True),
                                         ("spoofed 502 text on a 404", gh_http_error(404, "zzz (HTTP 502) yy"), False)):
             with self.subTest(label):
-                code, receipt, commands, pause, _ = self.prove_with_reads([failure, gh_output(jobs())] if retried
+                code, receipt, _commands, pause, _ = self.prove_with_reads([failure, gh_output(jobs())] if retried
                                                                            else [failure])
                 self.assertEqual(code, 0 if retried else 1, receipt)
                 self.assertEqual(pause.call_count, 1 if retried else 0)

@@ -196,6 +196,14 @@ class SkippedTests(unittest.TestCase):
             with self.subTest(lines=lines), self.assertRaises(SystemExit):
                 check.listed(program)
 
+    def test_missing_cargo_or_listed_fields_report_clear_message(self):
+        with self.assertRaises(SystemExit) as cargo_err:
+            check.test_programs([{"profile": {"test": True}}], self.root)
+        self.assertIn("missing required field 'reason'", str(cargo_err.exception))
+
+        with self.assertRaisesRegex(ValueError, "listed test missing required field 'source_path'"):
+            check.parse_listed_test({"name": "a", "ignore": False, "start_line": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

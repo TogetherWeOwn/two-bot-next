@@ -1,7 +1,3 @@
-import contextlib
-import http.client
-import io
-import json
 import os
 import sys
 import tempfile

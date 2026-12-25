@@ -1,12 +1,10 @@
-from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
-from io import BytesIO, StringIO
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import Mock, call, patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
