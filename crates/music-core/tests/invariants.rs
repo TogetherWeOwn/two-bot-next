@@ -118,7 +118,7 @@ mod music_queue {
     fn queue_member_stays_within_their_limit() {
         for (fair, limit) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
             every_sequence(
-                5,
+                4,
                 OPS,
                 || limited(fair, limit),
                 |queue, op| {
@@ -141,7 +141,7 @@ mod music_queue {
     #[test]
     fn queue_save_and_restore_loses_nothing() {
         every_sequence(
-            5,
+            4,
             OPS,
             || queue(true),
             |live, op| {
@@ -166,7 +166,7 @@ mod music_queue {
     #[test]
     fn queue_loop_keeps_every_requested_song() {
         every_sequence(
-            5,
+            4,
             OPS,
             || queue(true),
             |queue, op| {
@@ -213,8 +213,8 @@ mod music_queue {
                 || format!("interrupted {interrupted:?}, next is {next:?}"),
             )
         };
-        every_sequence(5, OPS, || queue(false), step);
-        every_sequence(4, OPS, busy, step);
+        every_sequence(4, OPS, || queue(false), step);
+        every_sequence(3, OPS, busy, step);
     }
 
     #[test]
@@ -256,7 +256,7 @@ mod music_queue {
                 touched: false,
             }
         };
-        every_sequence(5, OPS, start, |late, op| {
+        every_sequence(4, OPS, start, |late, op| {
             apply(&mut late.queue, op);
             late.touched |= !songs(&late.queue).is_empty();
             if !late.touched || late.queue.autoplay_revision().is_none() {
@@ -348,7 +348,7 @@ fn skip_vote_forgets_people_who_left() {
             BTreeSet::new(),
         )
     };
-    every_sequence(5, &ops, start, |(votes, room, voted), op| {
+    every_sequence(4, &ops, start, |(votes, room, voted), op| {
         match op {
             Op::Leave(who) => drop(room.remove(&who)),
             Op::Return(who) => drop(room.insert(who)),

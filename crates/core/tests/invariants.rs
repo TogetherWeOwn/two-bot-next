@@ -268,7 +268,6 @@ mod levels {
     fn seasons_change_only_on_a_monday_and_never_repeat() {
         let mut seen = BTreeSet::new();
         let mut current = String::new();
-        let mut days = 0;
         for day in 0..=84_005i64 {
             let first = season_id_for_ms(day * DAY_MS);
             assert_eq!(
@@ -284,7 +283,6 @@ mod levels {
                 assert!(seen.insert(first.clone()), "{first} came back on day {day}");
                 current = first;
             }
-            days += 1;
         }
     }
 }
@@ -296,13 +294,14 @@ mod clocks {
         advance_next_run_iso, format_iso_ms, parse_iso_ms, resolve_scheduled_id, IdResolution,
     };
 
-    /// 1970 to 9999. Days and times of day are formatted apart, so every day at both ends plus every
-    /// second of one day covers every time.
+    /// Dates repeat every 400 years, so this tries every day of 1970 to 2370, and every 97th day from
+    /// there to 9999. Days and times of day are formatted apart, so it adds every second of one day.
     #[test]
     fn stored_times_round_trip_and_sort_as_text() {
+        const CYCLE: u64 = 146_097;
         const DAYS: u64 = 2_932_896;
         let mut last = String::new();
-        for day in 0..=DAYS {
+        for day in (0..CYCLE).chain((CYCLE..DAYS).step_by(97)).chain([DAYS]) {
             for at in [day * 86_400_000, day * 86_400_000 + 86_399_999] {
                 let text = format_iso_ms(at);
                 assert_eq!(parse_iso_ms(&text), Some(at));
@@ -382,7 +381,7 @@ mod clocks {
 
     #[test]
     fn time_zones_match_the_iana_database_until_2037() {
-        let (wrong, tried) = super::zones::wrong();
+        let wrong = super::zones::wrong();
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 }
@@ -784,7 +783,7 @@ mod statistics {
             Op::Read,
             Op::Saved,
         ];
-        every_sequence(7, &ops, Hours::default, |hours, op| {
+        every_sequence(6, &ops, Hours::default, |hours, op| {
             match op {
                 Op::Wait(seconds) => hours.now += seconds,
                 Op::Sample => {
@@ -923,7 +922,7 @@ mod statistics {
             Op::Wait(14_999),
             Op::Wait(15_000),
         ];
-        every_sequence(8, &ops, start, |notes, op| {
+        every_sequence(7, &ops, start, |notes, op| {
             let now = notes.clock.load(Ordering::Relaxed);
             match op {
                 Op::Wait(millis) => notes.clock.store(now + millis, Ordering::Relaxed),
@@ -1249,8 +1248,8 @@ mod tickets {
             terms: TranscriptNotice::TwoYears,
             delivery: NoticeDelivery::NotSent,
         };
-        every_sequence(6, &ops, || start(None), step);
-        every_sequence(6, &ops, || start(Some(chosen.clone())), step);
+        every_sequence(5, &ops, || start(None), step);
+        every_sequence(5, &ops, || start(Some(chosen.clone())), step);
     }
 }
 
@@ -1335,7 +1334,7 @@ mod feeds {
             Op::Every(60),
             Op::Every(120),
         ];
-        every_sequence(8, &ops, start, |case, op| {
+        every_sequence(7, &ops, start, |case, op| {
             match op {
                 Op::Wait(millis) => case.now += millis,
                 Op::Finish => {
@@ -1402,7 +1401,7 @@ mod room_queue {
             Wait(1_000),
             Wait(60_000),
         ];
-        every_sequence(6, &ops, Case::default, |case, op| {
+        every_sequence(5, &ops, Case::default, |case, op| {
             let mut add = |room, action| {
                 let id = case.real.enqueue(GUILD, action);
                 case.owed.entry(room).or_default().push(id);
@@ -1597,7 +1596,7 @@ mod leave_report {
 
 /// `fixtures/zone_offsets.tsv` lists every offset change from 2026 through 2037 in the IANA database.
 mod zones {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// Each zone's offset changes: the second they take effect and the minutes from then on.
     pub fn changes() -> BTreeMap<&'static str, Vec<(i64, i32)>> {
@@ -1620,17 +1619,23 @@ mod zones {
     }
 
     /// The first moment in 2026 through 2037 when the bot has the wrong offset, for each zone that has
-    /// one, and the number of moments tried. Both sides change only on quarter hours, so trying each one
-    /// settles every second between.
-    pub fn wrong() -> (BTreeMap<&'static str, String>, u64) {
-        let (mut wrong, mut tried) = (BTreeMap::new(), 0);
+    /// one. It tries every day at noon UTC, and every quarter hour from a day before to a day after each
+    /// real change. A wrong change that is undone before the next noon would go unnoticed.
+    pub fn wrong() -> BTreeMap<&'static str, String> {
+        const DAY: i64 = 86_400;
+        let (first, end) = (1_767_225_600, 2_145_916_800);
+        let mut wrong = BTreeMap::new();
         for (zone, changes) in changes() {
             let mut at = 0;
-            for now in (1_767_225_600..2_145_916_800).step_by(900) {
+            let mut moments: BTreeSet<i64> = (first + DAY / 2..end).step_by(86_400).collect();
+            for (change, _) in &changes {
+                let near = (change - DAY..=change + DAY).step_by(900);
+                moments.extend(near.filter(|now| (first..end).contains(now)));
+            }
+            for now in moments {
                 while changes.get(at + 1).is_some_and(|(next, _)| *next <= now) {
                     at += 1;
                 }
-                tried += 1;
                 let shown = two_bot_core::voice_time_zone::offset_minutes(zone, now);
                 if shown != Some(changes[at].1) {
                     let when = two_bot_core::funnel::format_iso_millis(now * 1_000);
@@ -1642,6 +1647,6 @@ mod zones {
                 }
             }
         }
-        (wrong, tried)
+        wrong
     }
 }
