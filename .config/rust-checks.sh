@@ -858,6 +858,7 @@ run_prepush() {
   fi
 
   local seen_oids=()
+  local checked_refs=()
   local local_ref local_oid remote_ref
   while IFS=' ' read -r local_ref local_oid remote_ref _ || [ -n "${local_oid:-}" ]; do
     [ -n "${local_oid:-}" ] || continue
@@ -875,6 +876,18 @@ run_prepush() {
     [ "$already" -eq 0 ] || continue
     seen_oids+=("$local_oid:$remote_ref")
     check_one_commit "$root" "$git_dir" "$state_dir" "$remote_name" "$local_oid" "$local_ref" "$remote_ref" "$explicit_base"
+    checked_refs+=("$local_oid $local_ref")
+  done
+
+  # Over HTTP(S), git reads the local ref again after this hook and pushes what it finds.
+  local entry
+  for entry in "${checked_refs[@]}"; do
+    local_oid="${entry%% *}"
+    local_ref="${entry#* }"
+    if [ "$(git -C "$root" rev-parse --verify -q "$local_ref")" != "$local_oid" ]; then
+      printf 'Push refused: %s moved from %s during the check. Push again.\n' "$local_ref" "${local_oid:0:10}" >&2
+      return 1
+    fi
   done
 }
 
