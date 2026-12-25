@@ -274,6 +274,29 @@ run_parallel_lanes() {
   )
 }
 
+fetch_branch_oid() {
+  local root="$1"
+  local remote="$2"
+  local branch="$3"
+  local ref="refs/two-bot-prepush/$BASHPID"
+
+  if [ -z "$remote" ] || [ "${TWO_BOT_PREPUSH_NO_FETCH:-0}" = "1" ]; then
+    return 1
+  fi
+  if ! timeout 15 git -C "$root" fetch --no-tags --quiet --no-write-fetch-head \
+    "$remote" "+refs/heads/$branch:$ref" >/dev/null 2>&1; then
+    local lookup_rc=0
+    timeout 15 git -C "$root" ls-remote --exit-code --heads "$remote" "refs/heads/$branch" >/dev/null 2>&1 || lookup_rc=$?
+    # 2 means the remote answered and has no such branch, so a cached copy is stale.
+    [ "$lookup_rc" -ne 2 ] || return 2
+    return 1
+  fi
+  local rc=0
+  git -C "$root" rev-parse --verify "$ref^{commit}" || rc=$?
+  git -C "$root" update-ref -d "$ref"
+  return "$rc"
+}
+
 resolve_base_oid() {
   local root="$1"
   local remote_name="$2"
@@ -310,18 +333,30 @@ resolve_base_oid() {
   if [[ "$local_ref" == refs/heads/* ]]; then
     local branch="${local_ref#refs/heads/}"
     local configured=""
+    local live_rc=1
     configured="$(git -C "$root" config --get "branch.$branch.t3-merge-base-ref" 2>/dev/null || true)"
     if [ -n "$configured" ] && git -C "$root" rev-parse --verify -q "${configured}^{commit}" >/dev/null; then
       if [ "$configured" != "refs/remotes/origin/main" ] || [ -z "$remote_name" ]; then
-        git -C "$root" rev-parse --verify "${configured}^{commit}"
-        return $?
+        if [ -n "$remote_name" ] && [[ "$configured" == refs/remotes/*/* ]]; then
+          local tracked="${configured#refs/remotes/}"
+          live_rc=0
+          fetch_branch_oid "$root" "${tracked%%/*}" "${tracked#*/}" || live_rc=$?
+          [ "$live_rc" -ne 0 ] || return 0
+        fi
+        if [ "$live_rc" -ne 2 ]; then
+          git -C "$root" rev-parse --verify "${configured}^{commit}"
+          return $?
+        fi
       fi
     fi
     configured="$(git -C "$root" config --get "branch.$branch.gh-merge-base" 2>/dev/null || true)"
     if [ -n "$configured" ] && [ "$configured" != "main" ]; then
+      live_rc=0
+      fetch_branch_oid "$root" "$remote_name" "$configured" || live_rc=$?
+      [ "$live_rc" -ne 0 ] || return 0
       local candidate
       for candidate in "refs/remotes/${remote_name:-origin}/$configured" "refs/remotes/origin/$configured" "$configured"; do
-        if git -C "$root" rev-parse --verify -q "${candidate}^{commit}" >/dev/null; then
+        if [ "$live_rc" -ne 2 ] && git -C "$root" rev-parse --verify -q "${candidate}^{commit}" >/dev/null; then
           git -C "$root" rev-parse --verify "${candidate}^{commit}"
           return $?
         fi
@@ -329,13 +364,8 @@ resolve_base_oid() {
     fi
   fi
 
-  if [ -n "$remote_name" ] && [ "${TWO_BOT_PREPUSH_NO_FETCH:-0}" != "1" ]; then
-    if timeout 15 git -C "$root" fetch --no-tags --quiet "$remote_name" main >/dev/null 2>&1; then
-      if git -C "$root" rev-parse --verify -q "FETCH_HEAD^{commit}" >/dev/null; then
-        git -C "$root" rev-parse --verify "FETCH_HEAD^{commit}"
-        return $?
-      fi
-    fi
+  if fetch_branch_oid "$root" "$remote_name" main; then
+    return 0
   fi
 
   local fallback
@@ -713,7 +743,7 @@ check_one_commit() {
   if [ -n "$base_oid" ] && ! git -C "$root" merge-base --is-ancestor "$base_oid" "$local_oid"; then
     local merge_out=""
     local merge_rc=0
-    merge_out="$(git -C "$root" merge-tree --write-tree "$base_oid" "$local_oid" 2>&1)" || merge_rc=$?
+    merge_out="$(git -C "$root" merge-tree --write-tree "$base_oid" "$local_oid")" || merge_rc=$?
     if [ "$merge_rc" -ne 0 ]; then
       printf 'Push refused: %s conflicts with base %s.\n' "${local_oid:0:10}" "${base_oid:0:10}" >&2
       printf '%s\n' "$merge_out" >&2

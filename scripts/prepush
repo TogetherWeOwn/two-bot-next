@@ -4,18 +4,24 @@ set -euo pipefail
 if [ "${1:-}" = "--push" ]; then
   shift
 fi
-
-if [ -n "${TWO_BOT_PREPUSH_STAMP:-}" ] && [ -s "$TWO_BOT_PREPUSH_STAMP" ]; then
-  exit 0
-fi
-
-root="$(git rev-parse --show-toplevel)"
-cd "$root"
-if [ -n "${TWO_BOT_PREPUSH_STAMP:-}" ]; then
-  printf 'ran\n' > "$TWO_BOT_PREPUSH_STAMP"
-fi
-
 if [ "$#" -eq 0 ] && [ -n "${TWO_BOT_PREPUSH_REMOTE:-}" ]; then
-  exec bash "$root/.config/rust-checks.sh" prepush "$TWO_BOT_PREPUSH_REMOTE"
+  set -- "$TWO_BOT_PREPUSH_REMOTE"
 fi
-exec bash "$root/.config/rust-checks.sh" prepush "$@"
+
+cd "$(git rev-parse --show-toplevel)"
+
+if [ -z "${TWO_BOT_PREPUSH_STAMP:-}" ]; then
+  exec bash .config/rust-checks.sh prepush "$@"
+fi
+
+# An upstream hook can hide this check's exit status, so the stamp keeps it for the
+# chained pre-push hook, which calls this script again last.
+if [ ! -s "$TWO_BOT_PREPUSH_STAMP" ]; then
+  if [ -n "${TWO_BOT_PREPUSH_UPDATES:-}" ]; then
+    exec < "$TWO_BOT_PREPUSH_UPDATES"
+  fi
+  status=0
+  bash .config/rust-checks.sh prepush "$@" || status=$?
+  printf '%s\n' "$status" > "$TWO_BOT_PREPUSH_STAMP"
+fi
+exit "$(cat "$TWO_BOT_PREPUSH_STAMP")"

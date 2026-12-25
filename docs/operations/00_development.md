@@ -29,7 +29,8 @@ tests against a disposable Postgres service, the Worker and deploy-tooling check
 Local hooks and CI share one Rust check definition in
 [`.config/rust-checks.sh`](../../.config/rust-checks.sh). `make setup` and
 `scripts/setup-worktree.sh` run `.githooks/install.sh` to wire `.githooks/pre-push` in every
-worktree while keeping any pre-existing `core.hooksPath` hooks active. Before a push leaves the
+worktree while keeping any pre-existing `core.hooksPath` hooks active. A failed check blocks the
+push even when one of those hooks runs it and ignores the result. Before a push leaves the
 machine, `.config/rust-checks.sh prepush` computes the trial merge with the target base branch,
 applies `.github/actions/ci-inputs/inputs.sh keep-only rust` in `target/prepush/tree`, and runs
 formatting, workspace clippy with all features, `two-bot-core` `db`-only clippy, standalone

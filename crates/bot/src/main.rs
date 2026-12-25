@@ -74,6 +74,7 @@ mod gateway_backoff;
 mod gateway_commands;
 mod gateway_failure;
 mod gateway_metrics;
+mod gateway_replay;
 mod gateway_restart;
 #[cfg(test)]
 mod gateway_tests;
@@ -111,6 +112,7 @@ mod lfg_jobs_tests;
 mod lfg_lifecycle_jobs_acceptance;
 #[cfg(test)]
 mod lifecycle_tests;
+mod live_feed;
 mod logging;
 mod member_cli;
 mod member_count;
@@ -145,6 +147,7 @@ mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
+mod repeat_privacy_cli;
 mod restore_drill;
 mod retention_alerts;
 #[cfg(test)]
@@ -710,6 +713,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let state = Arc::clone(&gateway);
         let slot = Arc::clone(&automod_slot);
         let voice_cache = Arc::clone(&voice_cache);
+        let site_cache = Arc::clone(&voice_cache);
         let gateway_membership = Arc::clone(&membership);
         let self_roles = self_roles.clone();
         let member = member.clone();
@@ -929,6 +933,17 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             )
                         })?,
                     };
+                    let live_feed = live_feed::LiveFeed::from_env(
+                        guild_id,
+                        site_cache,
+                        Arc::clone(&voice_clock),
+                        Arc::clone(&state),
+                        raid_executor.clone(),
+                        pool.clone(),
+                    )
+                    .map(|feed| feed.start(worker_shutdown.subscribe()));
+                    let feeds_site = live_feed.is_some();
+                    lock_worker_supervisors(&worker_supervisors_task).extend(live_feed);
                     let (raid, raid_supervisor) = raid_runtime::start_from_env(
                         pool.clone(),
                         raid_executor.clone(),
@@ -1042,6 +1057,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     let shard_state = ShardState {
                         readiness: Arc::clone(&state),
                         snapshot_owner: live_snapshot_owner,
+                        feeds_site,
                         capture,
                         capture_guild: gateway_capture::deployment_guild(
                             guild_id,
@@ -1441,7 +1457,7 @@ fn lock_worker_supervisors(
 ) -> std::sync::MutexGuard<'_, Vec<tokio::task::JoinHandle<()>>> {
     #[expect(
         clippy::expect_used,
-        reason = "worker supervisor list critical sections perform only Vec push and drain"
+        reason = "worker supervisor list critical sections perform only Vec push, extend and drain"
     )]
     supervisors.lock().expect("worker supervisors")
 }
