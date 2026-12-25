@@ -571,6 +571,44 @@ class Promotion(unittest.TestCase):
         music = step("deploy-music-production.yml", "production", "Deploy")["run"]
         self.assertIn('deploy "$RUNNER_TEMP/release/music/index.js" --no-bundle --config music.release.json', music)
 
+    def test_the_deploy_job_ships_the_approved_image_and_builds_none(self):
+        """The real step and the real script. Without the image context, Wrangler would build a new image from the source."""
+        job = WORKFLOWS["deploy-production.yml"]["jobs"]["deploy"]
+        config = step("deploy-production.yml", "deploy", "Render the production deploy config")
+        with tempfile.TemporaryDirectory() as directory:
+            shell = Shell(directory, python3=f"""
+import sys
+sys.path.insert(0, {str(ROOT / "scripts")!r})
+import production_deploy
+assert sys.argv[1] == "../scripts/production_deploy.py"
+sys.exit(production_deploy.main(sys.argv[2:]))""")
+            (shell.root / "wrangler.toml").write_text((ROOT / "wrangler/wrangler.toml").read_text())
+            done = shell.run(config, SHA=SHA, BUILD_ID="900-1", DEPLOY_ID=f"2026.12.25.1+{SHA[:7]}", GITHUB_ENV=str(shell.root / "env"))
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            name, path = (shell.root / "env").read_text().strip().split("=", 1)
+            (container,) = json.loads(Path(path).read_text())["env"]["production"]["containers"]
+            image = shell.root.resolve() / "image"
+            self.assertEqual((container["image"], container["image_build_context"]), (str(image / "Dockerfile"), str(image)))
+        self.assertIn('--context "$RUNNER_TEMP/image"', step("deploy-production.yml", "deploy", "Verify the payload and load its image")["run"])
+        self.assertIn(f"--config ${{{{ env.{name} }}}} ", step("deploy-production.yml", "deploy", "Deploy to production")["with"]["command"])
+        self.assertNotIn("if", config)
+        self.assertNotIn("docker build", str(job))
+
+    def test_an_admitted_approval_is_used_up_under_the_name_that_the_next_gate_counts(self):
+        """The claim is what makes an approval work once. Without it, `count_claims` finds nothing and the gate admits it again."""
+        gate = WORKFLOWS["release-gate.yml"]["jobs"]["admit"]
+        names = [s.get("name") for s in gate["steps"]]
+        self.assertEqual(names[names.index("Admit the candidate") + 1:], ["Use up the approval"], "nothing in between can end the job")
+        claim = gate["steps"][-1]
+        self.assertEqual(set(claim), {"name", "uses", "with"}, "no condition and no ignored failure")
+        self.assertRegex(claim["uses"], r"^actions/upload-artifact@[0-9a-f]{40}$")
+        self.assertTrue({"if", "continue-on-error"}.isdisjoint(gate), "a claim that fails fails the gate")
+        for component in rc.COMPONENTS:
+            facts = {"inputs.component": component, "inputs.manifest_sha256": CANDIDATE["manifest_sha256"]}
+            self.assertEqual(render(claim["with"]["name"], facts), rc.claim_name(component, CANDIDATE["manifest_sha256"]))
+        self.assertEqual((claim["with"]["path"], claim["with"]["if-no-files-found"]), ("${{ runner.temp }}/release/manifest.json", "error"))
+        self.assertGreater(claim["with"]["retention-days"], rc.MAX_LIFETIME.days, "the claim outlives every approval")
+
     def test_every_payload_is_verified_before_the_first_production_secret(self):
         for name, job in (("deploy-production.yml", "deploy"), ("deploy-music-production.yml", "production"),
                           ("deploy-music-production.yml", "staging")):
