@@ -11,9 +11,16 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::automod::AutomodFilter;
 use crate::automod_runtime::{
-    AutomodClaimLedger, AutomodMatch, DeliveryKey, LedgerClaim, MessageSubject, ViolationRecord,
+    AutomodClaimLedger, AutomodMatch, DeliveryKey, LedgerClaim, MessageDeliveryKind,
+    MessageSubject, ViolationRecord, WaitingMatch,
 };
 pub use crate::automod_runtime::{CompletionKind, StoredOutcome};
+
+/// How old a stored match may be when a start looks for it.
+pub const WAITING_MATCH_MAX_AGE_MINUTES: i32 = 15;
+/// The most stored matches that one start takes on. A start needs at least three Discord
+/// calls for each, 110 ms apart, so it cannot get through more before they are too old.
+pub const WAITING_MATCHES_MAX: i64 = 3_000;
 
 #[derive(Debug, Clone)]
 pub struct AutomodStore {
@@ -102,6 +109,13 @@ impl AutomodClaimLedger for AutomodStore {
     ) -> impl Future<Output = Result<ViolationRecord, sqlx::Error>> + Send {
         self.record_violation(claim, subject, filter, at_iso)
     }
+
+    fn ledger_waiting(
+        &self,
+        guild_id: &str,
+    ) -> impl Future<Output = Result<Vec<WaitingMatch>, sqlx::Error>> + Send {
+        self.waiting_matches(guild_id)
+    }
 }
 
 /// One conflicting delivery-claim row: settled receipt plus the preserved
@@ -113,8 +127,15 @@ type ClaimRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<Vec<i64>>,
     bool,
 );
+
+/// Rows of a build before migration 0516 have none, so their repeats count as unproven.
+fn stored_copies(ages: Option<Vec<i64>>) -> Vec<u64> {
+    let ages = ages.unwrap_or_default().into_iter();
+    ages.map(i64::cast_unsigned).collect()
+}
 
 impl AutomodStore {
     #[must_use]
@@ -144,7 +165,7 @@ impl AutomodStore {
         }
         let row: Option<ClaimRow> = sqlx::query_as(
             "SELECT result_json, matched_filter, matched_guild_id, matched_channel_id,
-                    matched_message_id, matched_author_id, released
+                    matched_message_id, matched_author_id, matched_earlier_copies_ms, released
              FROM automod_delivery_claims
              WHERE guild_id = $1 AND message_id = $2 AND delivery_kind = $3
                AND dry_run = $4 AND request_hash = $5",
@@ -157,7 +178,7 @@ impl AutomodStore {
         .fetch_optional(&self.pool)
         .await?;
         match row {
-            Some((Some(result), _, _, _, _, _, _)) => Ok(ClaimResult::Replayed(result.0)),
+            Some((Some(result), ..)) => Ok(ClaimResult::Replayed(result.0)),
             Some((
                 None,
                 Some(filter_name),
@@ -165,6 +186,7 @@ impl AutomodStore {
                 Some(channel_id),
                 Some(message_id),
                 Some(author_id),
+                copies,
                 true,
             )) => {
                 let Some(filter) = AutomodFilter::from_persisted_name(&filter_name) else {
@@ -181,6 +203,7 @@ impl AutomodStore {
                         author_id,
                     },
                     filter,
+                    earlier_copies_ms: stored_copies(copies),
                     funnel: key.kind.funnel(true),
                 };
                 // Rotate ownership to the retry so it can reconcile through
@@ -218,6 +241,71 @@ impl AutomodStore {
         }
     }
 
+    /// The matches that [`Self::claim`] would hand out as [`ClaimResult::Preserved`],
+    /// from the last [`WAITING_MATCH_MAX_AGE_MINUTES`]. Reads only.
+    pub async fn waiting_matches(&self, guild_id: &str) -> Result<Vec<WaitingMatch>, sqlx::Error> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<Vec<i64>>,
+            String,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT message_id, delivery_kind, request_hash, matched_filter,
+                    matched_channel_id, matched_author_id, matched_earlier_copies_ms,
+                    to_char(claimed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
+             FROM automod_delivery_claims
+             WHERE guild_id = $1 AND dry_run = FALSE AND released = TRUE
+               AND result_json IS NULL AND mutation_started = FALSE AND counted = FALSE
+               AND matched_filter IS NOT NULL AND matched_channel_id IS NOT NULL
+               AND matched_author_id IS NOT NULL AND matched_guild_id = guild_id
+               AND matched_message_id = message_id
+               AND claimed_at > CURRENT_TIMESTAMP - make_interval(mins => $2)
+             ORDER BY claimed_at, message_id, delivery_kind
+             LIMIT $3",
+        )
+        .bind(guild_id)
+        .bind(WAITING_MATCH_MAX_AGE_MINUTES)
+        .bind(WAITING_MATCHES_MAX)
+        .fetch_all(&self.pool)
+        .await?;
+        let matches = rows.into_iter().filter_map(
+            |(message_id, kind, request_hash, filter, channel_id, author_id, copies, at_iso)| {
+                let kind = match kind.as_str() {
+                    "create" => MessageDeliveryKind::Create,
+                    "update" => MessageDeliveryKind::Update,
+                    _ => return None,
+                };
+                Some(WaitingMatch {
+                    matched: AutomodMatch {
+                        subject: MessageSubject {
+                            guild_id: guild_id.to_owned(),
+                            channel_id,
+                            message_id: message_id.clone(),
+                            author_id,
+                        },
+                        filter: AutomodFilter::from_persisted_name(&filter)?,
+                        earlier_copies_ms: stored_copies(copies),
+                        funnel: kind.funnel(true),
+                    },
+                    key: DeliveryKey {
+                        guild_id: guild_id.to_owned(),
+                        message_id,
+                        kind,
+                        dry_run: false,
+                        request_hash,
+                    },
+                    claimed_at_iso: at_iso,
+                })
+            },
+        );
+        Ok(matches.collect())
+    }
+
     /// Preserve a pre-count match decision on the winning claim. The gateway
     /// calls this immediately after `inspect` returns a match, before target
     /// resolution: a same-revision retry then replays these IDs/reason code
@@ -238,11 +326,13 @@ impl AutomodStore {
                 "preserved match requires a matching enforce claim".into(),
             ));
         }
+        let ages = matched.earlier_copies_ms.iter();
+        let earlier_copies: Vec<i64> = ages.map(|age| age.cast_signed()).collect();
         let affected = sqlx::query(
             "UPDATE automod_delivery_claims
              SET matched_filter = $1, matched_guild_id = $2, matched_channel_id = $3,
-                 matched_message_id = $4, matched_author_id = $5
-             WHERE claim_token = $6 AND guild_id = $7 AND message_id = $8
+                 matched_message_id = $4, matched_author_id = $5, matched_earlier_copies_ms = $6
+             WHERE claim_token = $7 AND guild_id = $8 AND message_id = $9
                AND matched_filter IS NULL AND mutation_started = FALSE
                AND counted = FALSE AND result_json IS NULL AND released = FALSE",
         )
@@ -251,6 +341,7 @@ impl AutomodStore {
         .bind(&matched.subject.channel_id)
         .bind(&matched.subject.message_id)
         .bind(&matched.subject.author_id)
+        .bind(earlier_copies)
         .bind(claim.token.expose())
         .bind(&claim.key.guild_id)
         .bind(&claim.key.message_id)
@@ -524,6 +615,7 @@ mod tests {
                 author_id: "author".into(),
             },
             filter: AutomodFilter::BadWords,
+            earlier_copies_ms: Vec::new(),
             funnel: FunnelDisposition::CaptureOnly,
         };
         let result = ClaimResult::Preserved(claim, matched);

@@ -48,6 +48,22 @@ const EXPIRY_CADENCE: Duration = Duration::from_secs(60);
 /// Discord from taking the shard down. A timed-out claim stays unsettled for
 /// recorded reconciliation and is never resent.
 pub(crate) const PROCESS_MAX: Duration = Duration::from_secs(12);
+const _: () = {
+    use two_bot_discord::automod_lane::{HANDS_OFF_AFTER, READS_UNTIL, ROOM_WAIT};
+    let call = two_bot_discord::MODERATION_TIMEOUT_MS as u128;
+    assert!(
+        ROOM_WAIT.as_millis() < PROCESS_MAX.as_millis(),
+        "the wait for room must end before the delivery is cut"
+    );
+    assert!(
+        READS_UNTIL.as_millis() + call + 1_000 < PROCESS_MAX.as_millis(),
+        "the last read must end before the delivery is cut"
+    );
+    assert!(
+        HANDS_OFF_AFTER.as_millis() + 2 * call < PROCESS_MAX.as_millis(),
+        "the last read and the DELETE must end before the delivery is cut"
+    );
+};
 
 /// Gates resolved from configuration. Owen and the protected roles come from
 /// the moderation settings, never from `TWO_AUTOMOD_ENFORCE`.
@@ -235,12 +251,16 @@ pub(crate) fn build(
         resolved.owen_user_id,
         resolved.protected_role_ids,
     );
-    Arc::new(AutomodActivation::new(
+    let guild_id = resolved.scope.guild_id.clone();
+    let activation = AutomodActivation::new(
         AutomodRuntime::new(resolved.config, resolved.scope),
         AutomodStore::new(pool),
         facts,
         executor,
-    ))
+    );
+    Arc::new(activation.with_live_config(move || {
+        preview_live_config(&guild_id, crate::settings_jobs::live().as_ref())
+    }))
 }
 
 /// Parse a gateway delivery timestamp, refusing unparseable input: a
@@ -357,6 +377,19 @@ pub(crate) async fn process_unrecorded<L, F, T>(
     let processed = activation.process_with(ledger, delivery, at_iso);
     if tokio::time::timeout(PROCESS_MAX, processed).await.is_err() {
         warn!("automod delivery timed out; it has no claim");
+    }
+}
+
+pub(crate) fn recover(automod: Arc<ProductionAutomod>) -> Recovery {
+    let task = async move { automod.recover(crate::settings_jobs::first_read()).await };
+    Recovery(tokio::spawn(task).abort_handle())
+}
+
+pub(crate) struct Recovery(tokio::task::AbortHandle);
+
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

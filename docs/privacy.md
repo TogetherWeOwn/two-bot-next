@@ -123,7 +123,10 @@ are outside this implementation's scope.
 - Automod violation counts and once-per-message ledgers store member and message
   IDs and filter names, never content (`automod_violations`,
   `automod_processed_messages`). Per-delivery replay claims may keep a matched
-  author ID (`automod_delivery_claims.matched_author_id`). Settled claims
+  author ID (`automod_delivery_claims.matched_author_id`) and, for a repeated
+  message, how long before it its earlier copies came
+  (`matched_earlier_copies_ms`), without copies that named somebody who was not on
+  record after an erasure or a restore. Settled claims
   (result recorded) are erased with the member; an unsettled claim (in flight,
   started, counted or released without a result) is a replay guard and makes
   erasure refuse until it settles, so a gateway retry cannot sanction twice.

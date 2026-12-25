@@ -456,6 +456,9 @@ These are lost for the events that the bot passes over:
 - The staff audit row for a ban, kick or other action. Its Discord entry ID would lead
   back to the person. Discord keeps its own audit log for 45 days.
 - The join-risk flag of a new account.
+- An automod check for which other calls keep the send lane busy for 2.5 s. Automod may
+  not store the message for later, so it leaves it up. The log then says
+  `automod gave up on a delivery that it may not store: send lane busy`, without an ID.
 - Joins, messages and voice time in statistics, levels and facts.
 - After a crash, the counts in memory. An alert can then come twice. A containment
   that was under way is not taken up again.

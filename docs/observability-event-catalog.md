@@ -167,7 +167,7 @@ Additional gateway series pair with the labels above:
 | `two_bot_gateway_prefix_trigger_refused_total{reason="verdict"}` | In-scope prefix candidates refused by the automod verdict; the worker records candidates even when its capture-only gate prevents detached dispatch. Unmatched content, scope mismatches, bot/webhook messages and disabled text-command gates never increment it |
 | `two_bot_presence_capture_total{outcome}` | Presence-update capture decisions on the hot path; `outcome` is `inserted` (first delivery stored a row), `duplicate` (same-key retry absorbed by the dedup key) or `rejected` (refused before the insert). Deliberately unconsumed: no production callsite records the family yet |
 | `two_bot_channel_activity_dropped_rows_total{reason}` | Discarded channel-activity rows grouped by `queue_full`, `queue_closed` or `write_failed`. Each series starts at zero and the reason is the only label. Operators use these samples for the [controlled capture smoke](runbook.md#event-store-capture-gaps-and-lag) |
-| `two_bot_automod_decisions_total{outcome}` | Terminal automod inspection outcomes; `outcome` is `accepted`, `already_processed`, `dry_run`, `protected`, `deleted`, `warned`, `timed_out` or `sanction_refused`. Recorded once per committed `StoredOutcome` by the shared activation; replays and retained claims never count. Fixed eight series from process start; no message text, excerpts or user IDs become labels. `sanction_refused` is consumed by `automod_sanction_refused` (tickets on any increase); the other seven outcomes are policy working as designed |
+| `two_bot_automod_decisions_total{outcome}` | Terminal automod inspection outcomes; `outcome` is `accepted`, `already_processed`, `dry_run`, `protected`, `deleted`, `warned`, `timed_out` or `sanction_refused`. `accepted` includes a match whose message was gone or broke no rule any more when automod read it. Recorded once per committed `StoredOutcome` by the shared activation; replays and retained claims never count. Fixed eight series from process start; no message text, excerpts or user IDs become labels. `sanction_refused` is consumed by `automod_sanction_refused` (tickets on any increase); the other seven outcomes are policy working as designed |
 | `two_bot_automod_previews_total{result,filter,mode}` | Private preview outcomes counted before callback dispatch. See [the 24 fixed tuples](metrics.md#label-allowlists-stable). Successful audit replays and permission denials do not count; audit failures count only as `unavailable`. Not an alert input |
 
 ## Raid and join-risk observer drops
@@ -189,11 +189,12 @@ happen after gateway persistence and are not retried. See
 
 ## Automod facts read warnings
 
-Source: `RestAutomodFacts::get` in `crates/discord/src/automod_activation.rs`.
+Source: `RestAutomodFacts::read` in `crates/discord/src/automod_activation.rs`.
 
 | Event | Callsite (stable anchor) | Level | Fields | Meaning |
 | --- | --- | --- | --- | --- |
-| `automod_facts_read_failed` | `crates/discord/src/automod_activation.rs` (`RestAutomodFacts::get`) | WARN | `step`: `guild`, `bot_member`, `target_member` or `message`; `cause`: the fixed vocabulary from `DiscordError::cause()` in `crates/discord/src/executor.rs` | A strict Discord facts read failed; the caller still returns unavailable facts and preserves the existing fail-closed decision. Enrichment's author-member read uses `target_member`. |
+| `automod_facts_read_failed` | `crates/discord/src/automod_activation.rs` (`RestAutomodFacts::read`) | WARN | `step`: `guild`, `bot_member`, `target_member` or `message`; `cause`: the fixed vocabulary from `DiscordError::cause()` in `crates/discord/src/executor.rs` | A strict Discord facts read failed; the caller still returns unavailable facts and preserves the existing fail-closed decision. A read that a busy send lane refused is tried again in the background, so `admission_blocked` means the lane stayed busy for 2.5 s. A read that ends because the bot stops is not logged here, and neither is a busy lane during [a later look](automod-operator-guide.md#deliveries-that-wait-for-a-later-look), which has no time limit. Enrichment's author-member read uses `target_member`. |
+| `automod_channel_unreadable` | `crates/discord/src/automod_activation.rs` (`RestAutomodFacts::warn_unreadable`) | WARN | `channel_id`: the channel or thread | Discord refused the read of a message that broke a rule, so automod deletes nothing in this channel. The bot needs [more permissions there](automod-operator-guide.md#channels-where-the-bot-cannot-read-messages). |
 
 Only `Err` emits: successful reads and 404 (`Ok(None)`) stay silent and do not
 consume the warning window. The first failure emits immediately, then at most
@@ -202,10 +203,13 @@ guilds. This constant-memory sampler also bounds each guild's warnings; a
 failure in one guild can suppress another guild's warning in the same window.
 Suppressed failures do not extend the window. The event carries no path,
 guild/member/message IDs, response body or formatted error. It adds no metric
-or retry and does not change `ActivationOutcome::Unavailable` or the eight
-terminal decision outcomes above. Missing or incomplete facts can still yield
+and does not change the eight terminal decision outcomes above. Missing or incomplete facts can still yield
 `Unavailable` without this warning; the warning is a sampled error signal,
 not a count of unavailable decisions.
+
+`automod_channel_unreadable` is separate from that sampler. Each channel gets at most
+one line an hour, for at most 100 channels an hour. The line carries only the channel
+ID: no guild, member, message or text.
 
 ## Voice stall gauge series
 

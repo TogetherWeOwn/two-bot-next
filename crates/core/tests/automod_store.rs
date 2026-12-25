@@ -1,13 +1,15 @@
 #![cfg(feature = "db")]
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::PgPool;
 use std::str::FromStr;
 use two_bot_core::automod_runtime::{
     AutomodMatch, DeliveryKey, FunnelDisposition, MessageDeliveryKind, MessageSubject,
     STAGING_GUILD_ID,
 };
 use two_bot_core::automod_store::{
-    AutomodStore, ClaimResult, CompletionKind, DeliveryClaim, StoredOutcome,
+    AutomodStore, ClaimResult, CompletionKind, DeliveryClaim, StoredOutcome, WAITING_MATCHES_MAX,
+    WAITING_MATCH_MAX_AGE_MINUTES,
 };
 use two_bot_core::AutomodFilter;
 
@@ -47,14 +49,13 @@ async fn acquire(store: &AutomodStore, key: &DeliveryKey) -> DeliveryClaim {
     claim
 }
 
-#[tokio::test]
-async fn durable_claims_ledger_concurrency_and_recovery() {
+async fn fixture(name: &str) -> (PgPool, String, PgPool) {
     let admin = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(test_options())
         .await
         .expect("agent-testdb must be available; never substitute credentials or another database");
-    let schema = format!("automod_test_{}", std::process::id());
+    let schema = format!("{name}_{}", std::process::id());
     sqlx::QueryBuilder::<sqlx::Postgres>::new("CREATE SCHEMA ")
         .push(&schema)
         .build()
@@ -88,6 +89,164 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../cutover/migrations/0516_automod_repeat_evidence.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    (admin, schema, pool)
+}
+
+async fn drop_fixture((admin, schema, pool): (PgPool, String, PgPool)) {
+    pool.close().await;
+    sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP SCHEMA ")
+        .push(&schema)
+        .push(" CASCADE")
+        .build()
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+#[tokio::test]
+async fn waiting_matches_are_recent_unowned_and_untouched() {
+    let fixture = fixture("automod_waiting_test").await;
+    let pool = &fixture.2;
+    let store = AutomodStore::new(pool.clone());
+    let at = "2026-09-30T00:00:00.000Z";
+    let copies = |filter| match filter {
+        AutomodFilter::RepeatedMessage => vec![0, 4_000, u64::from(u32::MAX)],
+        _ => vec![],
+    };
+    let stored = async |key: &DeliveryKey, filter: AutomodFilter| {
+        let claim = acquire(&store, key).await;
+        let matched = AutomodMatch {
+            subject: subject(&key.message_id),
+            filter,
+            earlier_copies_ms: copies(filter),
+            funnel: key.kind.funnel(true),
+        };
+        assert!(store.preserve_match(&claim, &matched).await.unwrap());
+        claim
+    };
+    let left = async |key: &DeliveryKey, filter: AutomodFilter| {
+        let claim = stored(key, filter).await;
+        assert!(store.release_unmutated(&claim).await.unwrap());
+    };
+    let age = async |id: &str, seconds: i32| {
+        let aged = sqlx::query(
+            "UPDATE automod_delivery_claims
+             SET claimed_at = CURRENT_TIMESTAMP - make_interval(secs => $1) WHERE message_id = $2",
+        );
+        aged.bind(f64::from(seconds))
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    let bad = AutomodFilter::BadWords;
+
+    let create = key("new", "create", false);
+    let mut edit = key("edited", "edit", false);
+    edit.kind = MessageDeliveryKind::Update;
+    left(&create, AutomodFilter::RepeatedMessage).await;
+    left(&edit, bad).await;
+    let limit = WAITING_MATCH_MAX_AGE_MINUTES * 60;
+    age("edited", limit - 30).await;
+
+    left(&key("old", "create", false), bad).await;
+    age("old", limit + 30).await;
+    left(&key("unknown", "create", false), bad).await;
+    sqlx::query(
+        "UPDATE automod_delivery_claims SET matched_filter = 'later' WHERE message_id = 'unknown'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut elsewhere = key("elsewhere", "create", false);
+    elsewhere.guild_id = "1".into();
+    let claim = acquire(&store, &elsewhere).await;
+    let mut there = subject("elsewhere");
+    there.guild_id = "1".into();
+    let matched = AutomodMatch {
+        subject: there,
+        filter: bad,
+        earlier_copies_ms: vec![],
+        funnel: FunnelDisposition::CaptureOnly,
+    };
+    assert!(store.preserve_match(&claim, &matched).await.unwrap());
+    assert!(store.release_unmutated(&claim).await.unwrap());
+    acquire(&store, &key("undecided", "create", false)).await;
+    acquire(&store, &key("dry-run", "create", true)).await;
+    let owned = stored(&key("owned", "create", false), bad).await;
+    let counted = stored(&key("counted", "create", false), bad).await;
+    store
+        .record_violation(&counted, &subject("counted"), bad, at)
+        .await
+        .unwrap();
+    let started = stored(&key("started", "create", false), bad).await;
+    assert!(store.mark_mutation_started(&started).await.unwrap());
+
+    let rows = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT c::text FROM automod_delivery_claims c ORDER BY message_id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    };
+    let before = rows().await;
+    let found = store.waiting_matches(STAGING_GUILD_ID).await.unwrap();
+    assert_eq!(rows().await, before, "nothing changed");
+    let expected = [(&edit, bad), (&create, AutomodFilter::RepeatedMessage)];
+    assert_eq!(found.len(), 2, "{found:?}");
+    for (found, (key, filter)) in found.iter().zip(expected) {
+        assert_eq!(&found.key, key);
+        assert_eq!(found.matched.subject, subject(&key.message_id));
+        assert_eq!(found.matched.filter, filter);
+        assert_eq!(found.matched.earlier_copies_ms, copies(filter));
+        assert_eq!(found.matched.funnel, key.kind.funnel(true));
+        assert!(two_bot_core::parse_iso_millis(&found.claimed_at_iso).is_some());
+        assert!(found.claimed_at_iso.as_str() > at && found.claimed_at_iso.ends_with('Z'));
+    }
+    assert!(
+        store.release_unmutated(&owned).await.unwrap(),
+        "still owned"
+    );
+
+    let older_build = "UPDATE automod_delivery_claims SET matched_earlier_copies_ms = NULL";
+    sqlx::query(older_build).execute(pool).await.unwrap();
+    let found = store.waiting_matches(STAGING_GUILD_ID).await.unwrap();
+    assert!(found[1].matched.earlier_copies_ms.is_empty());
+
+    let claims = tokio::join!(store.claim(&create), store.claim(&create));
+    let won = |claim: &ClaimResult| matches!(claim, ClaimResult::Preserved(..));
+    let (first, second) = (claims.0.unwrap(), claims.1.unwrap());
+    assert!(won(&first) != won(&second), "{first:?} {second:?}");
+
+    age("unknown", limit + 30).await;
+    sqlx::query(
+        "INSERT INTO automod_delivery_claims
+             (guild_id, message_id, delivery_kind, dry_run, request_hash, released, matched_filter,
+              matched_guild_id, matched_channel_id, matched_message_id, matched_author_id)
+         SELECT guild_id, 'more-' || n, 'create', FALSE, request_hash, TRUE, matched_filter,
+                guild_id, matched_channel_id, 'more-' || n, matched_author_id
+         FROM automod_delivery_claims, generate_series(0, $1) AS n WHERE message_id = 'edited'",
+    )
+    .bind(WAITING_MATCHES_MAX)
+    .execute(pool)
+    .await
+    .unwrap();
+    let found = store.waiting_matches(STAGING_GUILD_ID).await.unwrap();
+    assert_eq!(found.len() as i64, WAITING_MATCHES_MAX);
+    assert_eq!(found[0].key, edit, "the oldest come first");
+    drop_fixture(fixture).await;
+}
+
+#[tokio::test]
+async fn durable_claims_ledger_concurrency_and_recovery() {
+    let fixture = fixture("automod_test").await;
+    let pool = &fixture.2;
     let store = AutomodStore::new(pool.clone());
     let at = "2026-09-30T00:00:00.000Z";
 
@@ -184,6 +343,7 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
                 &AutomodMatch {
                     subject: subject("dry"),
                     filter: AutomodFilter::BadWords,
+                    earlier_copies_ms: vec![],
                     funnel: FunnelDisposition::CaptureOnly,
                 }
             )
@@ -266,7 +426,8 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     let preserved_first = acquire(&store, &preserved_key).await;
     let preserved_match = AutomodMatch {
         subject: subject("preserved"),
-        filter: AutomodFilter::BadWords,
+        filter: AutomodFilter::RepeatedMessage,
+        earlier_copies_ms: vec![0, 30_000],
         funnel: FunnelDisposition::CaptureOnly,
     };
     assert!(store
@@ -284,9 +445,7 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     let ClaimResult::Preserved(retry, replayed) = store.claim(&preserved_key).await.unwrap() else {
         panic!("released decision must replay to the retry")
     };
-    assert_eq!(replayed.subject, subject("preserved"));
-    assert_eq!(replayed.filter, AutomodFilter::BadWords);
-    assert_eq!(replayed.funnel, FunnelDisposition::CaptureOnly);
+    assert_eq!(replayed, preserved_match);
     let preserved_record = store
         .record_violation(&retry, &subject("preserved"), replayed.filter, at)
         .await
@@ -319,14 +478,14 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         .unwrap());
 
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM automod_processed_messages")
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap();
     assert_eq!(count, 5);
     let (count,): (i32,) = sqlx::query_as(
         "SELECT violation_count FROM automod_violations WHERE user_id = '444444444444444444'",
     )
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     assert_eq!(count, 5);
@@ -334,18 +493,9 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
         "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema()
          AND column_name IN ('content', 'message_content', 'matched_excerpt')",
     )
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await
     .unwrap();
     assert_eq!(text_columns, 0);
-
-    pool.close().await;
-    sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP SCHEMA ")
-        .push(&schema)
-        .push(" CASCADE")
-        .build()
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    drop_fixture(fixture).await;
 }

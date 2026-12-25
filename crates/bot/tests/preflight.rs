@@ -461,6 +461,72 @@ async fn wrong_guild_wrong_type_embed_and_manage_message_denials_fail() {
     }
 }
 
+fn guild_channel(id: u64, kind: u8, deny: Permissions) -> Value {
+    json!({"id": id.to_string(), "guild_id": GUILD.to_string(), "name": TOKEN, "type": kind,
+        "permission_overwrites": [{"id": BOT.to_string(), "type": 1, "allow": "0",
+            "deny": deny.bits().to_string()}]})
+}
+
+#[tokio::test]
+async fn automod_needs_message_history_where_it_can_delete() {
+    let base = permissions() | Permissions::READ_MESSAGE_HISTORY | Permissions::CONNECT;
+    let (none, history) = (Permissions::empty(), Permissions::READ_MESSAGE_HISTORY);
+    let healthy = vec![
+        channel(),
+        guild_channel(7001, 0, none),
+        guild_channel(7002, 2, none),
+        guild_channel(7003, 4, history),
+        guild_channel(7004, 0, history),
+        guild_channel(7005, 0, history | Permissions::VIEW_CHANNEL),
+        guild_channel(7006, 0, history | Permissions::MANAGE_MESSAGES),
+    ];
+    let broken = vec![
+        guild_channel(7011, 0, history),
+        guild_channel(7012, 2, Permissions::CONNECT),
+        guild_channel(7013, 13, history | Permissions::CONNECT),
+    ];
+    let missing = [
+        ("automod channel 7011", "READ_MESSAGE_HISTORY"),
+        ("automod channel 7012", "CONNECT"),
+        ("automod channel 7013", "READ_MESSAGE_HISTORY and CONNECT"),
+    ];
+    for (channels, checked, missing) in [
+        (healthy.clone(), 3, &missing[..0]),
+        ([healthy, broken].concat(), 6, &missing[..]),
+    ] {
+        let configured = vec![channel(), guild_channel(7004, 0, history)];
+        let mut replies = script_channels(base, (1 << 15) | (1 << 18), 1, false, configured);
+        replies.push(ScriptedResponse::json(200, json!(channels)));
+        let mock = mock(replies).await;
+        let automod = [
+            ("TWO_AUTOMOD", "1"),
+            ("TWO_AUTOMOD_EXEMPT_CHANNEL_IDS", "7004"),
+        ];
+        let output = cli(&mock, &["--json"], &automod).await;
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let text = |check: &Value, key: &str| check[key].as_str().unwrap().to_owned();
+        let failed: Vec<_> = checks
+            .iter()
+            .filter(|check| check["status"] == "FAIL")
+            .map(|check| (text(check, "check"), text(check, "detail")))
+            .collect();
+        let expected = missing.iter().map(|(channel, names)| {
+            let detail = format!("automod deletes nothing here without {names}");
+            ((*channel).to_owned(), detail)
+        });
+        assert_eq!(failed, expected.collect::<Vec<_>>());
+        assert_eq!(output.status.code(), Some(i32::from(!missing.is_empty())));
+        let summary = format!(
+            "message history checked in {checked} channels where the bot can delete messages"
+        );
+        assert!(checks
+            .iter()
+            .any(|check| check["check"] == "automod channels" && check["detail"] == *summary));
+        mock.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn rejected_token_stops_and_does_not_echo_response_or_try_a_fallback() {
     let mock = mock(vec![ScriptedResponse::json(

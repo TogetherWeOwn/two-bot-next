@@ -114,6 +114,18 @@ impl DeliveryKey {
         })
     }
 
+    /// Whether `now`, the message as it was read later, was not edited after the delivery
+    /// with this key.
+    #[must_use]
+    pub fn is_revision(&self, now: &MessageDelivery) -> bool {
+        match self.kind {
+            MessageDeliveryKind::Create => now.edited_timestamp_ms.is_none(),
+            MessageDeliveryKind::Update => {
+                Self::from_delivery(now, self.dry_run).as_ref() == Some(self)
+            }
+        }
+    }
+
     #[must_use]
     pub fn kind_name(&self) -> &'static str {
         match self.kind {
@@ -159,6 +171,11 @@ pub struct MessageSubject {
 pub struct AutomodMatch {
     pub subject: MessageSubject,
     pub filter: AutomodFilter,
+    /// For [`AutomodFilter::RepeatedMessage`]: how many milliseconds before this message
+    /// its identical earlier ones came. A later look needs them to judge the repeat by the
+    /// settings of that moment, because the history has moved on. Empty for other filters,
+    /// and without copies that [`AutomodRuntime::inspect_unrecorded`] saw.
+    pub earlier_copies_ms: Vec<u64>,
     pub funnel: FunnelDisposition,
 }
 
@@ -303,9 +320,24 @@ impl AutomodRuntime {
             .expire(now_ms, self.config.policy.repeated_message_window_seconds);
     }
 
+    #[must_use]
+    pub fn guild_id(&self) -> &str {
+        &self.scope.guild_id
+    }
+
     /// Call only after winning the durable delivery claim. Retries must replay
     /// the stored outcome, not observe the repeat tracker or award the funnel.
     pub fn inspect(&mut self, delivery: &MessageDelivery) -> Inspection {
+        self.inspect_as(delivery, RepeatObservation::Create)
+    }
+
+    /// [`Self::inspect`] for a delivery of which nothing may be stored. Its content counts
+    /// for later repeats, but no later match says when it came.
+    pub fn inspect_unrecorded(&mut self, delivery: &MessageDelivery) -> Inspection {
+        self.inspect_as(delivery, RepeatObservation::UnrecordedCreate)
+    }
+
+    fn inspect_as(&mut self, delivery: &MessageDelivery, create: RepeatObservation) -> Inspection {
         let Some(guild_id) = delivery.guild_id.as_deref() else {
             return Inspection::Ignore;
         };
@@ -349,14 +381,14 @@ impl AutomodRuntime {
                             newest.max(message.observed_timestamp_ms)
                         }),
                 );
-                RepeatObservation::Create
+                create
             }
             MessageDeliveryKind::Update if delivery.edited_timestamp_ms.is_some() => {
                 RepeatObservation::Revision
             }
             MessageDeliveryKind::Update => RepeatObservation::UnstampedUpdate,
         };
-        let Some(filter) = match_automod_with_clock(
+        let Some((filter, earlier_copies_ms)) = match_automod_with_clock(
             &message,
             &self.config.policy,
             &mut self.repeats,
@@ -372,8 +404,46 @@ impl AutomodRuntime {
                 author_id: message.author_id,
             },
             filter,
+            earlier_copies_ms,
             funnel: delivery.kind.funnel(true),
         })
+    }
+
+    /// The filter that a matched message breaks as it is now, under the current policy.
+    /// `None` when it breaks none. The earlier copies that were found with the match
+    /// count too, unless the message was `edited` since. Records nothing.
+    pub fn filter_now(
+        &mut self,
+        matched: &AutomodMatch,
+        now: &AutomodMessage,
+        edited: bool,
+    ) -> Option<AutomodFilter> {
+        let subject = &matched.subject;
+        if now.guild_id != subject.guild_id
+            || now.channel_id != subject.channel_id
+            || now.message_id != subject.message_id
+            || now.author_id != subject.author_id
+            || self.config.policy.is_exempt(now)
+        {
+            return None;
+        }
+        let repeated = !edited
+            && matched.filter == AutomodFilter::RepeatedMessage
+            && self.config.policy.is_repeat(&matched.earlier_copies_ms);
+        match_automod_with_clock(
+            now,
+            &self.config.policy,
+            &mut self.repeats,
+            RepeatObservation::UnstampedUpdate,
+        )
+        .map(|(filter, _)| filter)
+        .or(repeated.then_some(AutomodFilter::RepeatedMessage))
+    }
+
+    /// The current settings without repeat history.
+    #[must_use]
+    pub fn without_repeat_history(&self) -> Self {
+        Self::new(self.config.clone(), self.scope.clone())
     }
 
     /// Resolve protection BEFORE recording a violation or executing any effect.
@@ -559,14 +629,25 @@ pub enum LedgerClaim<C> {
     Preserved(C, AutomodMatch),
 }
 
+/// A stored match that no process owns: nothing is counted and nothing was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingMatch {
+    pub key: DeliveryKey,
+    pub matched: AutomodMatch,
+    /// When the delivery was first claimed.
+    pub claimed_at_iso: String,
+}
+
 /// Claim-ledger seam for the shared activation orchestrator. One method per
 /// durable store operation it needs. Implementations must honour the store
 /// contract: claims fence stale completions, counting is insert-first
 /// idempotent per message, only an active unmutated enforce claim can carry a
 /// preserved decision, and nothing releases a started or counted claim.
-pub trait AutomodClaimLedger: Send + Sync {
+pub trait AutomodClaimLedger: Send + Sync + 'static {
     type Claim: Send + Sync;
     type Error: std::fmt::Display + Send;
+    /// Whether anything about a delivery on this ledger may be stored.
+    const ON_RECORD: bool = true;
 
     fn ledger_claim(
         &self,
@@ -597,4 +678,13 @@ pub trait AutomodClaimLedger: Send + Sync {
         filter: AutomodFilter,
         at_iso: &str,
     ) -> impl Future<Output = Result<ViolationRecord, Self::Error>> + Send;
+    /// The recent matches that no process owns, oldest first. Takes no claim, so a
+    /// process that still works on one keeps it. A ledger that does not outlive its
+    /// process has none.
+    fn ledger_waiting(
+        &self,
+        _guild_id: &str,
+    ) -> impl Future<Output = Result<Vec<WaitingMatch>, Self::Error>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
 }

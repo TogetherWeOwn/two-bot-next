@@ -164,6 +164,30 @@ pub fn with_fetched_message(
     })
 }
 
+/// The delivery that Discord would send for a message as it is now. `role_ids` may name
+/// the server itself, which a delivery never does.
+pub(crate) fn current_delivery(
+    message: &Message,
+    kind: MessageDeliveryKind,
+    guild_id: &str,
+    role_ids: &[String],
+) -> Option<MessageDelivery> {
+    let edited_timestamp_ms = message.edited_timestamp.and_then(millis);
+    let observed_ms = edited_timestamp_ms.or_else(|| millis(message.timestamp))?;
+    let mut facts = snapshot(message, guild_id.to_owned(), role_ids, observed_ms);
+    facts.role_ids.retain(|role| role != guild_id);
+    Some(MessageDelivery {
+        kind,
+        guild_id: Some(guild_id.to_owned()),
+        channel_id: facts.channel_id.clone(),
+        message_id: facts.message_id.clone(),
+        snapshot: Some(facts),
+        create_pending_roles: None,
+        edited_timestamp_ms,
+        observed_timestamp_ms: observed_ms,
+    })
+}
+
 fn snapshot(
     message: &Message,
     guild_id: String,

@@ -122,7 +122,13 @@ until the durable hold allows it.
     permission again and sends it with the same nonce. Only a post that may have reached
     Discord is looked up instead of sent again.
   - A paced kick and the registry publish at boot, which repeat on their own.
+  - The gateway worker's try at an automod delete, so that the next event does not wait.
+    Automod's background task then waits for its turn.
   - Member actions and voice moves from the website, which fail at once.
+
+  Automod's background task makes one call after the other. If the lane refused any call
+  of this process since the task last looked, the task leaves the lane free for 60 ms
+  before its next call. A command that tries again every 20 ms gets the lane then.
 - **Website-contract jobs (added to main during this change):** the supervised
   counter/rank/events adapters construct a governed ActionExecutor from the same
   gateway `DATABASE_URL`. Community presence probes reuse that same executor for
@@ -229,7 +235,9 @@ block, and indefinite/finite-cooldown holds never reclaim. The lease exists
 because a storage outage during completion wedged staging boot forever in
 October 2026: every restart's admission was refused and the container never
 served. The 60 s value is load-bearing, not arbitrary: one admitted attempt
-holds the lane for a single HTTP exchange, and every in-process retry loop is
+holds the lane for a single HTTP exchange (automod's background delete for two: it
+reads the message first, and sends nothing once it has had the lane for 30 s), and
+every in-process retry loop is
 bounded (5 tries at 5 s plus 500/1000/2000/4000 ms backoffs: under 35 s
 all-in), so the same process can never retry the same intent across the lease
 boundary. Only a new process past 60 s can reclaim, and those carry new

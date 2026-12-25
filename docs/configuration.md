@@ -35,7 +35,7 @@ Live snapshot consumers (canonical table; gateway facts and attendance share
 
 | Runtime | Call sites | Reads | When |
 | --- | --- | --- | --- |
-| automod | `automod_gateway.rs:211-223`, `:328` | 10 live lists, thresholds, enforce flag (`:116-127`) | every message delivery |
+| automod | `automod_gateway.rs::process`, `automod_gateway.rs::refresh_from_poller` | 10 live lists, thresholds, enforce flag (`LIVE_KEYS`) | every message delivery |
 | feed | `feed_jobs.rs:235-237`, `:266` | `TWO_FEED_POLL_SECONDS` (`:207`), `TWO_ANNOUNCEMENTS` (`:244`) | supervisor cadence + per-tick gates (`:276-327`, `:385-419`) |
 | audit | `audit_runtime.rs:308`, `:438` | 3 mirror destinations (`CHANNEL_KEYS`) | every record (`:483`) and sweep (`:497`), once installed |
 | ticket | `ticket_runtime.rs:749-752`, `:1491` | 3 destinations + cooldown (`:311-339`, `:719-744`) | every execute/recovery and purge; effective ops changes included |
@@ -67,7 +67,7 @@ while refused (`crates/bot/src/containment_runtime.rs:318-330`,
 dry-run row keeps the boot value (`:159-168`) while a malformed channel row
 fails the job; message-path automod
 applies its ten live lists, thresholds and the enforce flag from the snapshot
-on every delivery (`crates/bot/src/automod_gateway.rs:116-127`, `:211-223`, `:328`);
+on every delivery (`crates/bot/src/automod_gateway.rs` `LIVE_KEYS`, `refresh_from_poller`);
 the feed poller applies `TWO_FEED_POLL_SECONDS` from the snapshot to the
 supervisor cadence and its per-tick schedule gate, so a changed interval
 reschedules the next run to last-run + new interval without a restart

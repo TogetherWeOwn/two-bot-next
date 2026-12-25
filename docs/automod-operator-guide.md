@@ -51,12 +51,12 @@ Order matters for operators reading a verdict:
 
 ## Effects: the sanction ladder and what each outcome means
 
-`AutomodEffect` (`crates/core/src/automod_runtime.rs:425`) is the only
+`AutomodEffect` (`crates/core/src/automod_runtime.rs`) is the only
 vocabulary automod acts in:
 
 - `DeleteMessage` — delete the exact matched message, always first.
 - `WarnMember` — the counted ledger row **is** the warning; Discord gets no
-  call (`crates/discord/src/automod_activation.rs:316`).
+  call (`enforce` in `crates/discord/src/automod_activation.rs`).
 - `TimeoutMember { seconds }` — follows a *confirmed* delete; default 600 s.
 
 The rung comes from `sanction_for`
@@ -66,7 +66,7 @@ or below the violation count (count clamped to ≥ 1). The default ladder
 600 s; `TWO_AUTOMOD_SANCTIONS` replaces it (must start at violation 1,
 unique integer thresholds 1–100).
 
-`PlanOutcome` (`crates/core/src/automod_runtime.rs:432`) tells you why a
+`PlanOutcome` (`crates/core/src/automod_runtime.rs`) tells you why a
 plan did what it did:
 
 | Outcome | Meaning for the operator |
@@ -99,11 +99,14 @@ What an operator needs:
 - Only CREATEs enter or prune repeat history. Edits re-inspect all other
   filters against CREATE history but record, prune and advance nothing;
   they never award XP.
+- Automod remembers only the last messages of each member, as many as the repeat
+  count. After you [raise the count](#raising-the-repeat-count), a running bot may
+  need a few new copies before it finds a repeat again.
 
 If repeats seem under-counted after a restart or traffic spike, suspect a
-swept tracker plus a preserved-decision replay (same-revision retries replay
-the stored IDs/reason code instead of re-running the tracker), not a lost
-message.
+swept tracker plus a preserved-decision replay (same-revision retries judge the
+stored earlier copies by the current settings instead of re-running the tracker),
+not a lost message.
 
 ## Corpus management
 
@@ -129,10 +132,286 @@ Operator-relevant rules:
 ## Failure signals and triage
 
 Per-delivery results are `ActivationOutcome`
-(`crates/discord/src/automod_activation.rs:74`): `Bypassed`, `Duplicate`,
-`Unavailable`, `Completed` (typed receipt; `deleted` is a confirmed REST
-result, never an intention) or `Retained`. A `Retained` claim waits for
-recorded reconciliation; nothing is retried, leased or resent automatically.
+(`crates/discord/src/automod_activation.rs`): `Bypassed`, `Duplicate`,
+`Unavailable`, `Waiting`, `Completed` (typed receipt; `deleted` is a confirmed
+REST result, never an intention) or `Retained`. A `Retained` claim waits for
+recorded reconciliation; nothing that Discord may have seen is sent again.
+
+### The look at a message before its delete
+
+An event can be old when automod gets it. Discord sends events again after a
+restart, and a delivery can wait behind others. So automod judges every match by
+what the message is now:
+
+1. It takes over the live settings.
+2. It reads the bot's own roles, then the server, then the author.
+3. It waits for the send lane, and then keeps it until step 6 is done. A protected
+   author's message is not deleted, so there it keeps the lane only for step 4. If it
+   has waited for more than 0.75 s since it read the server, it reads the server and the
+   author again now, before step 4.
+4. It reads the message.
+5. It takes over the live settings again. If the message is gone, could not be
+   read or breaks no rule now, nothing is deleted or counted. A switch to dry-run
+   stops the delete too.
+6. It claims the match, counts the violation and sends the delete.
+
+If the message is gone or breaks no rule now, the match is settled as `Accepted`,
+and no later start looks at it again. If the message could not be read, it stays up.
+
+A repeated message is judged by the repeat settings of that moment and by how long
+before it the earlier copies came, which the claim store keeps with the match. The
+match knows [only some of the earlier copies](#raising-the-repeat-count). After an
+edit, only the copies that this process has seen count.
+
+Step 4 needs `Read Message History` in the channel. Without it, automod deletes and
+counts nothing there, and `automod_facts_read_failed` shows step `message` with cause
+`rejected`. See [how to find such a channel](#channels-where-the-bot-cannot-read-messages).
+After another failed read, the match gets
+[a later look](#deliveries-that-wait-for-a-later-look).
+
+A change between step 4 and the delete is still missed. That gap is only as long as
+the claim store needs, because automod does not wait for the lane in it.
+
+A role or an owner that changes after the last read of the server, or an author's new role
+after the last read of the author, does not count for this message any more. From the last
+read of the server to the delete, automod reads the author and the message, and waits for
+at most 0.75 s. That is about 1.2 s if Discord answers in 150 ms, and about 5 s if it
+answers in 2 s.
+
+Every wait counts for the 0.75 s, and they count together: for a call that has the lane,
+for a lookup about the bot's servers, which can take 5 s, and for a rate limit. If the
+second reads fail or need a rate limit pause of more than 1 s, nothing is deleted or
+counted. The match then waits for [a later look](#deliveries-that-wait-for-a-later-look),
+which starts with fresh reads.
+
+Steps 4 and 6 use the lane one after the other, so other calls find it busy for up to two
+calls, or up to four if automod reads the server and the author again. The bot answers a
+command only if it gets the lane within 2.5 s. If Discord and the claim store together need
+longer than that, a command that arrives at the start stays without an answer.
+
+### Raising the repeat count
+
+A match knows a limited number of earlier copies. Automod remembers only the last
+messages of each member, as many as `TWO_AUTOMOD_REPEAT_COUNT` says. With a match it
+keeps how long before it the copies among them came, if they were inside the window.
+That is at most 20 numbers, because the count is at most 20.
+
+If you raise the count while a repeated message waits, the match may know too few
+copies for the new count, even if the channel has enough. Automod then leaves the
+message up and does not count it, unless it breaks another rule. For example:
+
+1. The count is 3, and a member sends the same text six times. The sixth message waits.
+2. You raise the count to 5.
+3. The match knows three earlier copies. With the sixth message that makes four, so
+   automod does not see a repeat any more.
+
+The same happens if the bot restarts during the wait. Raising the count by 1 can be
+enough, for example if the member sent something else in between. Lowering the count,
+or changing only the window, does not have this effect.
+
+The match is settled as `Accepted`, like a message that breaks no rule. No later start
+looks at it again, and setting the count back does not change that. No log line names
+the message, and `two_bot_automod_decisions_total` counts it with the clean ones.
+
+What to do:
+
+- Raise the count when no raid is running, if you can wait.
+- If you raised it during a raid, look through the channels for copies that are still
+  up. Remove by hand the ones that you do not want to keep.
+
+### Deliveries that wait for the send lane
+
+`Waiting` means another Discord call held the shared send lane. The gateway
+worker goes on with the next event, and one background task finishes the waiting
+deliveries in order. At most 64 can wait. Each stays uncounted until the task
+holds the lane for its delete. Once other calls have kept the lane busy for 2.5 s
+without a break since a delivery came, the task goes on with the next one. The match
+then waits for [a later look](#deliveries-that-wait-for-a-later-look).
+
+If a match finds the queue full, the gateway worker waits for room, for up to 10 s,
+but only until another event comes. Then the match waits for a later look. The worker
+also goes on at once when other calls have kept the lane busy for 2.5 s without a
+break, or while reads fail.
+
+Every edit, and a message that came without member data, has no stored match before
+the bot has read it, and a crash would lose it. So the gateway worker reads it itself,
+also while others wait in the queue, and every event behind it waits for that. If the
+worker does not get the lane, the delivery joins the queue and goes before all stored
+matches. That can be a few milliseconds after the event, because the worker asks for a
+busy lane only once. If the bot then stops or crashes before the task has read the message,
+the message stays up, unless Discord sends the event again. The delivery stays in the queue
+until the task gets the lane, also when a call that a crash cut off keeps the lane busy for
+a minute. If the queue is full, the newest stored match makes room for it and waits for a
+later look.
+
+A lookup about the bot's servers can have the lane for up to 5 s. The task then
+waits for its turn, as
+[other calls do](discord-send-admission.md#transportbootstrap-handoff), and that
+time is not part of the 2.5 s. If the lookup gets the lane before one of the
+gateway worker's own reads, that read and every event behind it wait.
+
+While no delivery waits, the gateway worker makes all calls for a match itself, usually
+five. When another event comes meanwhile, or after 1.5 s, the worker ends the call that it
+is in and leaves the match to the background task, which starts again with the first
+call. Only the [last look and the delete](#the-look-at-a-message-before-its-delete) stay
+together.
+
+So a raid does not hold up the gateway worker, but its deletes can come late, because the
+task handles one message after the other. For each match it reads the server's roles, the
+author and the message again. So a role that becomes a staff role while matches wait
+protects its members from the next match on. While more matches wait, the task reads the
+bot's own roles only once every 2 s. They decide about warnings and timeouts, never about
+a delete. When Discord answers in 150 ms, the task deletes about 1.4 messages a second.
+In test raids of 1.5 bad messages a second for two minutes, the last delete came 4 to 23 s
+after the last message. It comes later when the bot's machine is short of CPU time.
+
+A message that names somebody who is
+[not on record](onboarding-operator-guide.md#what-is-passed-over-still-counts-for-safety)
+after an erasure or a restore never joins the queue or the claim store. The gateway worker
+handles it itself and waits up to 2.5 s for a busy lane.
+
+A lookup, a very slow answer or many edits can still hold up the gateway worker. If more
+than 64 events wait behind it, the bot
+[stops reading](runbook.md#restart-semantics-durable-resume-not-full-state-recovery)
+until the worker has taken the next one. Matches in the queue go on in that time.
+
+The task finds out about an edit or a deletion only when it
+[looks at the message](#the-look-at-a-message-before-its-delete). Discord's event
+about an edit joins the queue behind the message, and events about deletions do
+not reach automod.
+
+### Deliveries that wait for a later look
+
+The claim store keeps a match from the moment that automod finds it. So the task can
+look at it again without a restart. It does that after a failed read, a lane that
+stayed busy for 2.5 s, or a full queue. Each look runs the
+[six steps](#the-look-at-a-message-before-its-delete) again, so it deletes nothing that
+was cleaned up in the meantime, and counts nothing twice.
+
+- **Order.** New deliveries go first, the oldest of them at the front.
+- **Lane still busy.** The task asks for the lane every 20 ms for up to 2.5 s, pauses
+  for 250 ms and starts again. A new delivery ends this at once and goes first.
+- **Failed read.** Timeouts, 5xx answers, rate limits and executor guards count as
+  failed. Automod then tries nothing for 1 s, also no new message. After that it looks
+  at one match. If the read fails again, the next rest is twice as long, and at least
+  four times as long as that look took, but at most 30 s. The first look that works
+  ends the rest for all matches. So the bot has the lane for other calls while Discord
+  is slow, however many bad messages come. Discord's rate limits and the
+  [invalid-request breaker](runbook.md#alert-rest-breaker-opens) apply to each read
+  as before.
+- **End.** After a failed look the task gives up on every match that it has had for 15
+  minutes. It logs `automod gave up on unsettled matches` with their number.
+- **At most 3,000 matches.** The message of any further one stays up.
+
+Some messages get no later look:
+
+- Discord refused the read, for example with a 403. Only
+  [the next start](#what-a-restart-does-with-stored-matches) tries again.
+- The read of an edit, or of a message that came without member data, failed.
+- The claim store failed.
+
+### Channels where the bot cannot read messages
+
+The bot needs `Read Message History` in the channel, and in the chat of a voice
+channel also `Connect`. Without them, automod deletes and counts nothing there, even
+if the bot has `Manage Messages`.
+
+Automod cannot do better without these permissions. An event can be old, and the bot
+cannot tell. If the author has edited the message since, Discord's event about the
+edit can still be on its way. Until it comes, the bot sees the same as for a message
+that nobody changed: one event with a bad text, and a refused read. So any rule that
+deletes the unchanged message also deletes the edited one. A free send lane or an
+event that was never saved does not change that. Each other Discord call that shows
+the message needs the same permission, or it changes or publishes the message.
+
+To find these channels:
+
+1. Before the rollout, run [`two-bot preflight`](preflight.md) with the environment
+   of the deployment. Each `FAIL` line `automod channel <id>` names a channel where
+   the bot can delete messages but automod cannot read them, and the permission that
+   it needs.
+2. Give the bot's role that permission in the channel. If automod should not work
+   there, put the channel in `TWO_AUTOMOD_EXEMPT_CHANNEL_IDS` instead.
+3. Run the preflight again, until no such line is left. In a text channel,
+   `/mod-preflight` shows the same permissions for that channel.
+4. After the rollout, look for the warning `automod_channel_unreadable`. Its field
+   `channel_id` names the channel or thread. It comes with the first bad message
+   there, and then at most once an hour. It is the only sign if somebody changes the
+   permissions later.
+
+After you give the permission, new messages are handled at once. Automod looks at
+earlier ones again only at [the next start](#what-a-restart-does-with-stored-matches),
+if they are less than 15 minutes old. Check the others by hand.
+
+### What a stop does to waiting deliveries
+
+How much time the waiting deliveries get depends on the stop:
+
+- **Clean stop.** The task goes on for up to 12 s after the last event. The
+  [shutdown limit](configuration.md#shutdown) includes this time.
+- **Error stop.** `dispatch I/O deadline exceeded` and
+  `dispatch drain deadline exceeded` are two examples. The task goes on for the 75 s in which
+  [`/readyz` reports the failure](startup-diagnostics.md). A shutdown signal ends
+  this time at once.
+- **Crash.** The task ends at once, without a warning.
+
+Later looks go on in the same time, after the waiting deliveries. If a rest would end
+after that time, the task stops at once.
+
+At a clean stop or an error stop, a delivery that is past step 5 gets up to 10 s
+to finish. If it needs longer, the bot stops without a warning about it. The
+messages of all others stay up, uncounted. One warning,
+`automod stopped with waiting deliveries`, says how many there are. It counts the
+matches that wait for a later look too, and those that this start found in the claim
+store but had not looked at yet.
+
+Nothing joins the queue after that. If the gateway worker gets an event that
+would have to wait, it keeps the event for up to 12 s and does not save its
+position. If the bot ends within that time, Discord sends the event again.
+
+### What a restart does with stored matches
+
+A resumed session does not bring those messages back. The gateway worker saves its
+position after it has put a match in the queue, and Discord sends only what comes
+after that position. So the bot looks for them itself. The claim store keeps every
+match that waits, and each start reads the matches of the last 15 minutes that
+nothing was counted or sent for. It takes at most 3,000, the oldest first. The bot
+could not get through more before the rest are 15 minutes old.
+
+- The task starts on them once the bot has read the live settings, normally within
+  15 s. If the settings cannot be read, it leaves the messages up.
+- It judges each one with the
+  [six steps](#the-look-at-a-message-before-its-delete). So a message that was edited
+  clean or removed in the meantime is not counted. In dry-run the task leaves the
+  matches for a later start.
+- New deliveries go first, and each has its own 2.5 s for the lane.
+- After a busy lane or a failed read, the match gets
+  [a later look](#deliveries-that-wait-for-a-later-look). A bot that crashed during a
+  call can keep the lane busy for up to a minute.
+
+This includes the matches that waited for a later look when the bot stopped, and those
+that Discord did not let the bot read.
+
+Some messages do not come back this way:
+
+- An edit, or a message that came without member data, was still in the queue because
+  the gateway worker had not got the lane to read it. The warning about the stop counts
+  these in `waiting` but not in `stored`.
+- A match is older than 15 minutes, or it is not among the oldest 3,000.
+- The author has left the server, so automod cannot read their roles.
+- A repeated message was stored by a build from before migration `0516`, which kept
+  nothing about the earlier copies.
+
+If Discord does send one of these messages again, automod handles it then. However
+often a message comes back, it is counted once.
+
+After a crash, the message that automod was working on can stay up too, even if Discord
+sends it again. Its claim was never released, so the next start takes it for a message
+that another process still handles. In a raid the bot works on a message nearly all the
+time, so look through the channel after a crash.
+
+### Signals
+
 Failed strict Discord facts reads have the sampled `automod_facts_read_failed`
 warning below as their `Unavailable` signal. A 404 or incomplete snapshot stays
 silent, so not every unavailable result has a matching warning.
@@ -141,15 +420,28 @@ silent, so not every unavailable result has a matching warning.
 | --- | --- | --- |
 | `automod_config_invalid` (`gateway_failure`) | Boot rejected the automod environment | Check `TWO_AUTOMOD_*` values and `TWO_OWEN_USER_ID`; fix config, restart. Never bypass the gate. |
 | `automod_executor_failed` (`gateway_failure`) | REST executor failed to build | Check executor/token/network configuration; no Discord mutation was attempted. |
-| Boot warning `TWO_AUTOMOD_ENFORCE is set to a value other than 0 or 1` | Deployment value is neither `0` nor `1`; dry-run in effect | Set the deployment value to exactly `0` or `1`. The "automod activation wired" line (`crates/bot/src/main.rs:643`) reports the boot-resolved `mode` (`dry_run`/`enforce`). |
-| WARN `automod_facts_read_failed` with fixed `step` and `cause` | A strict facts read failed; automod keeps the existing `Unavailable`/fail-closed behavior. `step` is `guild`, `bot_member`, `target_member` (also enrichment's author membership) or `message`. First failure then at most one line per 60 s per resolver across all steps/guilds; not a per-delivery count. | For `rejected`, check bot permissions/access; for `rate_limited`, inspect Discord limits; for `unavailable`/`timeout`, inspect upstream/network health; for guard causes, inspect shared executor guard state. No retry or live activation is authorized by this signal. See the [event catalog](observability-event-catalog.md#automod-facts-read-warnings) for fields and sampling limits. |
+| Boot warning `TWO_AUTOMOD_ENFORCE is set to a value other than 0 or 1` | Deployment value is neither `0` nor `1`; dry-run in effect | Set the deployment value to exactly `0` or `1`. The "automod activation wired" line (`crates/bot/src/main.rs`) reports the boot-resolved `mode` (`dry_run`/`enforce`). |
+| WARN `automod_facts_read_failed` with fixed `step` and `cause` | A strict facts read failed; automod keeps the existing `Unavailable`/fail-closed behavior. `step` is `guild`, `bot_member`, `target_member` (also enrichment's author membership) or `message`. First failure then at most one line per 60 s per resolver across all steps/guilds; not a per-delivery count. | For `rejected`, check bot permissions/access; for `rate_limited`, inspect Discord limits; for `unavailable`/`timeout`, inspect upstream/network health; for guard causes, inspect shared executor guard state; for `admission_blocked`, the send lane stayed busy for 2.5 s, so see [send admission blocked](runbook.md#alert-send-admission-blocked). Except after `rejected`, automod [looks again later](#deliveries-that-wait-for-a-later-look) by itself. Do not send the action by hand or go live because of this signal. See the [event catalog](observability-event-catalog.md#automod-facts-read-warnings) for fields and sampling limits. |
+| WARN `automod_channel_unreadable` with `channel_id` | Discord refused to let the bot read a bad message in this channel or thread. At most once an hour for each channel, and for at most 100 channels an hour. | Automod deletes nothing there. Give the bot [the permission that it needs](#channels-where-the-bot-cannot-read-messages), or exempt the channel. |
+| WARN `automod gave up on unsettled matches` | Reads were still failing 15 minutes after these matches came, or after the bot started. `matches` is their number. | Treat the messages as still up. Check Discord's health and the `cause` in `automod_facts_read_failed`. |
+| WARN `automod has too many unsettled matches` | 3,000 matches already wait for a later look, so this one gets none | Same as above. The next start looks at it if it comes within 15 minutes. |
+| WARN `automod waiting queue full` | An edit, or a message without member data, got no room in the queue. Either 64 others like it waited there, or 3,000 matches already waited for a later look. | Automod does not check it again. Treat the message as still up. Check how fast Discord and the claim store answer, and [what holds the lane](runbook.md#alert-send-admission-blocked). |
+| WARN `automod gave up on a delivery that it may not store: send lane busy` | Other calls kept the lane busy for 2.5 s while the bot checked a message that names somebody who is not on record | The message stays up, and automod does not look at it again. If this warning keeps coming, check [what holds the lane](runbook.md#alert-send-admission-blocked). |
+| WARN `automod delete not sent: send lane busy` | Other calls kept the lane busy for 2.5 s right before a delete | The match gets [a later look](#deliveries-that-wait-for-a-later-look). If this warning keeps coming, check [what holds the lane](runbook.md#alert-send-admission-blocked). |
+| WARN `automod delete not sent; counted message left up` with `message_id` and `cause` | The violation was counted, but the bot stopped its own delete before Discord got it. With `guard_admission_timeout`, the claim store took more than 30 s while the bot held the lane, or the lane store took too long. With `unavailable`, the lane store failed. Other `guard_` causes are the executor guard. The outcome is `SanctionRefused` with `deleted: false`. | The message is still up, and automod does not try it again, not even after a restart. Remove it by hand if needed. Check DB health, or the executor guard for its causes. |
+| WARN `automod stopped with waiting deliveries` | The bot stopped before the task had finished all deliveries. The field `waiting` is the number of unfinished deliveries, with those that wait for a later look. It includes the one that the task was handling, if the stop ended it before its delete. `stored` is how many of them have a stored match. | [The next start](#what-a-restart-does-with-stored-matches) looks at the `stored` ones again if it comes within 15 minutes. Treat the others as still up. The task had not finished checking them, so automod might have left some of them up anyway. |
+| INFO `automod looks at stored matches again` | A start found `matches` stored matches that an earlier process had not finished | None. The outcomes are in `two_bot_automod_decisions_total`. |
+| WARN `automod stored matches unavailable` or `automod stored matches timed out` | The claim store failed when a start looked for stored matches | Check DB health. The next start looks again if it comes within 15 minutes. |
+| WARN `automod waiting delivery stuck` | The task gave up on a delivery after 120 s because the claim store hung | The message may be up or gone. Inspect the claim ledger and DB health. |
 | `Retained(UncertainDelete)` | Delete response uncertain; no follow-up sanction sent | Recorded reconciliation case. Do not resend the sanction by hand; reconcile through the claim ledger. |
 | `Retained(UncertainTimeout)` | Delete confirmed, timeout uncertain | Same as above; the delete happened, the timeout is unknown. |
 | `Retained(Ledger)`, `Retained(CompletionRefused)` | Store write failed after possible counting | Inspect the claim ledger and DB health; duplicate suppression favors no repeated sanctions. |
 | `Retained(FenceRefused)`, `Retained(PreserveRefused)`, `Retained(PlanUnavailable)` | Mutation fence, pre-count preservation or planning refused | Nothing was sent. Check store role grants (migrations `0220`–`0223` matrix) and the plan outcome; fail-closed is intended. |
+| WARN `automod claim unavailable` with `error` | The claim store failed when automod claimed a message, either at its first look or after the wait for the send lane | This attempt deleted and counted nothing. If the match was stored before the failure, [the next start](#what-a-restart-does-with-stored-matches) tries again. Otherwise automod does not repeat it. Check DB health. Treat a message that broke a rule as still up. |
 | `Completed` with `SanctionRefused`, `deleted: true` | Warn/timeout refused: bot role too low or missing `MODERATE_MEMBERS` | Raise the bot's role above the target and grant moderation permission; the delete succeeded. |
-| `Completed` with `SanctionRefused`, `deleted: false` | Delete rejected before mutation (permission, guard paused/circuit open); no ladder step | Check `MANAGE_MESSAGES` in the channel and executor guard state; the message was not deleted. |
+| `Completed` with `SanctionRefused`, `deleted: false` | Delete rejected before mutation (permission, guard paused/circuit open), or not sent at all; no ladder step | The message was not deleted. If `automod delete not sent; counted message left up` names it, start there. Otherwise check `MANAGE_MESSAGES` in the channel. |
 | Expected message untouched, outcome `Bypassed` | Outside the fence (wrong guild, DM, unapproved identity) | Verify the staging guild scope and activation approval; flags alone never widen scope. |
+| Expected message untouched, `Completed` with `Accepted`, `matched: true` | The message broke a rule when it came. When automod read it, it was gone, or automod found no broken rule. | None, if someone cleaned it up or the settings now allow it. If the repeat count went up, [check the message yourself](#raising-the-repeat-count). |
 | Expected message untouched, `Completed` with `DryRun` (matched) | Dry-run mode: matched, captured, nothing counted or sent | Check the boot-resolved `mode`; set `TWO_AUTOMOD_ENFORCE` to exactly `1` through the authorized procedure. |
 | Expected message untouched, clean `Accept` | Exempt channel/role, automod disabled, or no filter matched | Check `TWO_AUTOMOD_BYPASS_ROLE_IDS`, `TWO_AUTOMOD_EXEMPT_CHANNEL_IDS` and the filter knobs. |
 | `two_bot_gateway_prefix_trigger_refused_total{reason="verdict"}` rising | Text automations refused by capture-only verdicts | Expected while automod holds a message capture-only; matched, unavailable, timed-out and uninspected creates all refuse triggers. See the [observability catalog](observability-event-catalog.md). |

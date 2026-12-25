@@ -107,6 +107,14 @@ export is required. The report names this coverage gate explicitly.
    for text channels covered by enabled automod, except its exemption list. All
    four effective booleans are printed for every channel. A denial/missing channel
    is FAIL, not a skipped PASS.
+8. With automod enabled, `GET /guilds/{guild.id}/channels` lists the server's
+   channels. Automod reads each message before it deletes it. So every channel where
+   the bot has View Channel and Manage Messages also needs Read Message History, and
+   a voice or stage channel needs Connect. Each channel without them is a FAIL named
+   `automod channel <id>`, with the missing permission. Categories and the channels in
+   `TWO_AUTOMOD_EXEMPT_CHANNEL_IDS` are left out. The check covers threads through
+   their parent channel. See
+   [channels where the bot cannot read messages](automod-operator-guide.md#channels-where-the-bot-cannot-read-messages).
 
 ### Channel target census
 
@@ -189,7 +197,7 @@ Acceptance launches the **real binary** against the existing scripted mock REST
 double, with a cleared environment and fake token. It covers PASS/WARN/FAIL,
 intent gates, the session-start budget gate (PASS/WARN/FAIL on `remaining`,
 malformed, missing field, 429 and 5xx), role hierarchy/managed/deleted roles,
-channel denials, JSON/table output, credential rejection, invalid config and
+channel denials, automod's channel list, JSON/table output, credential rejection, invalid config and
 zero API writes. The fake REST
 names and error bodies intentionally contain the fake token to detect accidental
 logging. With only the explicit loopback fixture and no `TWO_DATABASE_URL`, no

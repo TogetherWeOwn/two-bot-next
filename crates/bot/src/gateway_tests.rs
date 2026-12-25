@@ -29,6 +29,7 @@ use crate::gateway::{
 };
 
 mod activity_capture;
+mod automod_lane;
 mod backpressure_acceptance;
 mod checkpoint_refresh_safety;
 mod checkpoint_touch;

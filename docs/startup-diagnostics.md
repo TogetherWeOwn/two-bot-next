@@ -55,7 +55,10 @@ no free-form text can reach the field. After a failure `/readyz` adds
 (omitted while there is none) and keeps serving for 15 seconds after a
 startup failure (`shutdown::FAILURE_LINGER`) or 75 seconds after a
 running-gateway failure (`shutdown::RUNTIME_FAILURE_LINGER`) before the drain
-and exit-1 restart. A shutdown signal ends the linger at once. Readers:
+and exit-1 restart. A shutdown signal ends the linger at once. After a
+running-gateway failure, automod uses this time for
+[deliveries that still wait](automod-operator-guide.md#what-a-stop-does-to-waiting-deliveries).
+Readers:
 
 - Worker keepalive: one `console.warn` JSON line
   `{"event":"container_gateway_failure","phase":…,"class":…,"release":…,"worker_version":…}`

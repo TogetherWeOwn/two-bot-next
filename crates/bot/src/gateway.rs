@@ -2680,6 +2680,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
         },
     );
     info!(msg = "gateway_started", shard = ?ShardId::ONE, "gateway shard loop started");
+    let waiting_automod = automod.clone();
+    let recovery = automod.clone().map(crate::automod_gateway::recover);
     let handle = tokio::runtime::Handle::current();
     let worker_state = Arc::clone(&state);
     let worker_voice = voice;
@@ -2721,6 +2723,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let _dispatch_guard = dispatch_span.enter();
             if worker_failed.load(Ordering::Acquire) {
                 return;
+            }
+            if let Some(automod) = &automod {
+                automod.hand_off_while(worker.events_wait());
             }
             let apply = |work, group: Option<&mut Vec<PendingGatewayCommit>>| match work {
                 ReceivedWork::Activity(deadline, cursor, activity, unverified, unrecorded) => {
@@ -3031,17 +3036,30 @@ pub async fn run_shard<I: InviteSource + 'static>(
         }
     };
     shutdown_liveness.stop_refresh().await;
-    if writer_drained_cleanly
+    let stopped_cleanly = writer_drained_cleanly
         && result.is_ok()
-        && error.lock().expect("gateway error lock").is_none()
-    {
+        && error.lock().expect("gateway error lock").is_none();
+    if stopped_cleanly {
         commit_shutdown_cursor(&shutdown_store, &shutdown_liveness).await;
     }
     drop(rsvp_sender);
-    let drained = match rsvp_drain {
-        Some(task) => join_rsvp_drain(task, &rsvp_acks, crate::dispatch::DISPATCH_DRAIN_MAX).await,
-        None => Ok(()),
+    // A resume does not bring back the automod deliveries that wait for the send lane,
+    // because their events are saved.
+    drop(recovery);
+    let drain_automod = async {
+        if let Some(automod) = waiting_automod.filter(|_| stopped_cleanly) {
+            automod.finish(crate::automod_gateway::PROCESS_MAX).await;
+        }
     };
+    let drain_rsvp = async {
+        match rsvp_drain {
+            Some(task) => {
+                join_rsvp_drain(task, &rsvp_acks, crate::dispatch::DISPATCH_DRAIN_MAX).await
+            }
+            None => Ok(()),
+        }
+    };
+    let ((), drained) = tokio::join!(drain_automod, drain_rsvp);
     if let Some(tickets) = tickets {
         tickets.shutdown().await;
     }
@@ -4218,6 +4236,7 @@ mod tests {
         use two_bot_discord::automod_activation::{
             AutomodActivation, AutomodFacts, FetchedMessage,
         };
+        use two_bot_discord::automod_lane::LaneUse;
         use two_bot_discord::ActionExecutor;
 
         ensure_crypto_provider();
@@ -4285,11 +4304,29 @@ mod tests {
 
         struct NeverFacts;
         impl AutomodFacts for NeverFacts {
-            async fn fetch_message(&self, _: &str, _: &str, _: &str) -> Option<FetchedMessage> {
+            async fn fetch_message(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &LaneUse<'_>,
+            ) -> Option<FetchedMessage> {
                 None
             }
-            async fn target_facts(&self, _: &MessageSubject) -> Option<TargetFacts> {
+            async fn target_facts(
+                &self,
+                _: &MessageSubject,
+                _: &LaneUse<'_>,
+            ) -> Option<TargetFacts> {
                 None
+            }
+            async fn current_message(
+                &self,
+                _: &MessageSubject,
+                _: &LaneUse<'_>,
+            ) -> Result<Option<twilight_model::channel::Message>, two_bot_discord::DiscordError>
+            {
+                Ok(None)
             }
         }
 
@@ -4358,11 +4395,29 @@ mod tests {
         };
         struct NeverFactsAgain;
         impl AutomodFacts for NeverFactsAgain {
-            async fn fetch_message(&self, _: &str, _: &str, _: &str) -> Option<FetchedMessage> {
+            async fn fetch_message(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &LaneUse<'_>,
+            ) -> Option<FetchedMessage> {
                 None
             }
-            async fn target_facts(&self, _: &MessageSubject) -> Option<TargetFacts> {
+            async fn target_facts(
+                &self,
+                _: &MessageSubject,
+                _: &LaneUse<'_>,
+            ) -> Option<TargetFacts> {
                 None
+            }
+            async fn current_message(
+                &self,
+                _: &MessageSubject,
+                _: &LaneUse<'_>,
+            ) -> Result<Option<twilight_model::channel::Message>, two_bot_discord::DiscordError>
+            {
+                Ok(None)
             }
         }
         let accept_activation = AutomodActivation::new(

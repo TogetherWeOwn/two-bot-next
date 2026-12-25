@@ -151,6 +151,13 @@ async fn definitions(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     .await
 }
 
+/// 0515 and every later migration.
+fn since_0515() -> Vec<i64> {
+    let cutover = Chain::Cutover.migrator().expect("cutover migrations");
+    let versions = cutover.iter().map(|migration| migration.version);
+    versions.filter(|version| *version >= VERSION).collect()
+}
+
 /// A database on the release before 0515, with every reviewed owner and grant.
 async fn seed_five_ranks(
     fx: &Fixture,
@@ -233,7 +240,7 @@ pub async fn upgrade() -> TestResult {
     assert_eq!(ladder(&reader).await?.len(), 5);
 
     let planned = plan(&fx).await;
-    assert_eq!(planned.pending, [VERSION]);
+    assert_eq!(planned.pending, since_0515());
     assert!(planned.store_pending.is_empty());
 
     // The migration role may replace only its own views. Another owner stops
@@ -250,7 +257,7 @@ pub async fn upgrade() -> TestResult {
     assert_eq!(cards(&reader).await?, five);
     owner("two_bot_migrator").execute(&mut admin).await?;
     assert_eq!(contract_shape(&mut admin).await?, shape);
-    assert_eq!(plan(&fx).await.pending, [VERSION]);
+    assert_eq!(plan(&fx).await.pending, since_0515());
 
     let (code, output) = apply(&fx, &planned).await;
     assert_eq!(code, 0, "{output}");
