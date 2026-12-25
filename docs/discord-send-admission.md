@@ -83,12 +83,18 @@ until the durable hold allows it.
   servers it is in, and Discord may take up to five seconds per answer. If such a lookup
   keeps another `ActionExecutor` call of the same process from the lane, that call waits
   for its turn and is tried once more. The refused attempt never reached Discord. The
-  wait ends after ten seconds, for a read with a deadline at that deadline, and for an
-  interaction callback after 2.5 seconds. The reads of a start have the
-  [boot window](#boot-window) for it. Calls that waited go one after another, before
-  the next lookup. Each starts once the one before it has given the lane back. A self-role
-  call takes its turn first, before the last check that the change is still wanted.
-  Any other holder of the lane still refuses a call at once. A ticket opening then tries
+  wait ends after ten seconds, or for a read with a deadline at that deadline. The reads
+  of a start have the [boot window](#boot-window) for it. Calls that waited go one after
+  another, before the next lookup. Each starts once the one before it has given the lane
+  back. A self-role call takes its turn first, before the last check that the change is
+  still wanted.
+  Replies to interactions do not wait for the lookup. They
+  [take the lane from it](#replies-and-reads). If the lane still refuses the reply during
+  the lookup — for instance because of another reply — it tries again every 20 ms: a
+  callback or a component edit other than the RSVP answer for up to 2.5 seconds, and the
+  RSVP answer or any other edit, follow-up or original-reply delete for up to ten. Once
+  the lookup ends, a reply that is still refused gives its turn back right away, so later
+  calls do not wait behind it. Any other holder of the lane still refuses a call at once. A ticket opening then tries
   the call again for up to six seconds. An attempt that gets the lane after that gives it
   back unused. Interaction callbacks, interaction edits and answers to text commands such
   as `!faq` try again for up to 2.5 seconds. If the lane stays busy, a text command writes
@@ -192,6 +198,17 @@ before occupancy is released. A stalled admission/completion loses its task at
 the bound and leaves any unconfirmed durable outcome occupied; process loss
 still uses the lease below. Mutations, generic permit Drop, shutdown publication
 rules and the lease duration are unchanged.
+
+<a id="replies-and-reads"></a>
+**Replies do not wait for reads.** Discord drops an interaction after three
+seconds, but a read may hold the lane for five. `admit_reply` therefore lets a
+request on an interaction token (the callback, edits or deletion of the reply, and
+follow-ups) take the lane from a read that the same process has on the wire. It
+bumps the generation like a lease reclaim, so the read keeps running beside
+later requests but can no longer free the lane. A 429 that the read gets later
+still extends the hold. Holds, sends and strict claims block a reply as before,
+and so does a read of another process, such as an administrative tool. A reply is
+a send too, so replies that come at the same moment go one after another.
 
 `get_json_strict_until` and `current_bot_user_id_until` cap the caller’s deadline
 at the moderation budget (five seconds max). At cutoff the owner only settles

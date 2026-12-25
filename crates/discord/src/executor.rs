@@ -937,6 +937,8 @@ impl HyperTransport {
             (Some(admission), _) => {
                 let take = if strict {
                     admission.admit_strict()
+                } else if is_interaction_token_request(request) {
+                    admission.admit_reply()
                 } else {
                     admission.admit()
                 };
@@ -1889,6 +1891,7 @@ impl ActionExecutor {
     }
 
     /// One attempt. If a lookup about the bot's servers has the lane, it waits for its turn.
+    /// A reply to an interaction does not wait for the lookup.
     async fn send_with_timeout(
         &self,
         request: &Request,
@@ -1902,13 +1905,16 @@ impl ActionExecutor {
             ),
             None => (self.turn_wait(), CallbackAdmission::RecoverReady),
         };
+        let attempt = || {
+            let deadline = Instant::now() + self.inner.moderation_timeout;
+            self.send_with_deadline(request, lane, deadline, admission)
+        };
         let turns = &self.inner.transport.turns;
-        turns
-            .call(wait, || {
-                let deadline = Instant::now() + self.inner.moderation_timeout;
-                self.send_with_deadline(request, lane, deadline, admission)
-            })
-            .await
+        if is_interaction_token_request(request) {
+            turns.reply(wait, attempt).await
+        } else {
+            turns.call(wait, attempt).await
+        }
     }
 
     async fn send_with_timeout_for(
@@ -4330,7 +4336,7 @@ impl ActionExecutor {
         };
         let turns = &self.inner.transport.turns;
         let (mut res, _) = turns
-            .call(
+            .reply(
                 budget.min(start_by.saturating_duration_since(Instant::now())),
                 || self.send_with_deadline(&req, None, deadline, callback_admission),
             )
