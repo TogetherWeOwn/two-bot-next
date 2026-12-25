@@ -4,7 +4,10 @@
 
 use super::sticky_cleanup_tests::{rate_limited, World, FIRST};
 use super::sticky_lane_tests::{bot, put_sticky};
-use super::{slash, wait_for_timeout, ActivityOutcome, CHANNEL, CHANNEL_S, GUILD_S};
+use super::{
+    option, slash, wait_for_timeout, ActivityOutcome, CommandOptionValue, CHANNEL, CHANNEL_S,
+    GUILD_S,
+};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::collections::VecDeque;
@@ -30,8 +33,12 @@ pub(super) enum Break {
     Lost,
     /// The database gets it after [`Relay::late`].
     Late,
+    /// As [`AnswerLost`](Self::AnswerLost), for the `COMMIT` that follows the statement.
+    CommitAnswerLost,
+    /// The database runs it, and does not notice that the bot is gone.
+    Unnoticed,
 }
-use Break::{AnswerLost, Late, Lost};
+use Break::{AnswerLost, CommitAnswerLost, Late, Lost, Unnoticed};
 
 /// Passes everything on between the bot and its database, except what `breaks` says.
 pub(super) struct Relay {
@@ -102,7 +109,8 @@ impl Relay {
                     let packet = &up[..read];
                     if has(packet, self.statement.as_bytes()) {
                         prepared = true;
-                    } else if std::mem::take(&mut prepared) {
+                    } else if prepared && self.is_due(packet) {
+                        prepared = false;
                         let next = self.breaks.lock().unwrap().pop_front();
                         if let Some(next) = next {
                             self.away.send_replace(self.outage);
@@ -120,10 +128,20 @@ impl Relay {
         }
     }
 
+    fn is_due(&self, packet: &[u8]) -> bool {
+        let next = self.breaks.lock().unwrap().front().copied();
+        !matches!(next, Some(CommitAnswerLost)) || has(packet, b"COMMIT")
+    }
+
     async fn break_off(&self, next: Break, packet: &[u8], mut server: TcpStream) {
         match next {
             Lost => return,
-            AnswerLost => {}
+            AnswerLost | CommitAnswerLost => {}
+            Unnoticed => {
+                server.write_all(packet).await.unwrap();
+                let _ = server.read_to_end(&mut Vec::new()).await;
+                return;
+            }
             Late => {
                 on(&self.late).await;
             }
@@ -402,10 +420,45 @@ async fn a_new_process_leaves_a_post_that_was_not_saved_to_an_administrator() {
     world.end().await;
 }
 
+/// The command comes after the outage, and the bot stops before it saves the post again.
+#[tokio::test]
+async fn a_change_does_not_forget_a_post_that_only_the_bot_knew() {
+    let change = |command: &'static str| async move {
+        let mut world = World::new([]).await;
+        let relay = Relay::between(&mut world, SAVE, &[Lost], true).await;
+        let chat = chat(&world);
+        let post = nothing_is_deleted_in_the_outage(&world, &relay).await;
+        // The bot has just tried to save it again, and now waits for four seconds.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        relay.end_the_outage();
+        let options = match command {
+            "sticky" => {
+                let body = CommandOptionValue::String("new rules".into());
+                vec![option("body", body)]
+            }
+            _ => Vec::new(),
+        };
+        let interaction = slash(command, Some(CHANNEL), options);
+        world.bot.on_interaction(&interaction).await;
+        chat.abort();
+        drop(world.bot.dispatch_guard());
+
+        world.bot = bot(world.pool(), &world.rest);
+        world.pass(10).await;
+        if command == "sticky" {
+            only(world, post).await;
+        } else {
+            world.wait_for(&[]).await;
+            world.end().await;
+        }
+    };
+    tokio::join!(change("sticky"), change("sticky-remove"));
+}
+
 #[tokio::test]
 async fn a_removal_whose_answer_is_lost_still_deletes_the_sticky() {
     let mut world = World::new([]).await;
-    Relay::between(&mut world, REMOVE, &[AnswerLost], false).await;
+    Relay::between(&mut world, REMOVE, &[CommitAnswerLost], false).await;
     let remove = slash("sticky-remove", Some(CHANNEL), Vec::new());
     world.bot.on_interaction(&remove).await;
     assert_eq!(world.live(), [FIRST], "the bot does not know it yet");
@@ -413,4 +466,16 @@ async fn a_removal_whose_answer_is_lost_still_deletes_the_sticky() {
     wait_for_timeout(gone, "the removed sticky to go", Duration::from_secs(15)).await;
     world.wait_for(&[]).await;
     world.end().await;
+}
+
+#[tokio::test]
+async fn a_removal_that_was_cut_off_changes_nothing_and_ends_by_itself() {
+    let mut world = World::new([]).await;
+    Relay::between(&mut world, REMOVE, &[Unnoticed], false).await;
+    let remove = slash("sticky-remove", Some(CHANNEL), Vec::new());
+    world.bot.on_interaction(&remove).await;
+    assert_eq!(world.live(), [FIRST]);
+    assert_eq!(sticky(world.pool()).await, (Some(FIRST), false, false));
+    let next = soon(world.repost()).await;
+    only(world, next).await;
 }
