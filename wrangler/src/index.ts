@@ -62,6 +62,7 @@ import {
   ACTIONS_PATH,
   CONTAINER_MARKER,
   CONTAINER_MARKER_VALUE,
+  FORWARDING_TIMEOUT_HEADER,
   LIVE_SNAPSHOT_DISPATCH_HEADER,
   RECEIVER_BIND,
   RECEIVER_PORT,
@@ -69,6 +70,7 @@ import {
   SIGNING_HEADERS,
   allowlistedHeaders,
   boundRead,
+  callerDeadline,
   envelope,
   forwardRequest,
   handleActionsIngress,
@@ -78,6 +80,7 @@ import {
   readBody,
   receiverEnabled,
   relayReceiverResponse,
+  remainingTime,
   webJobsSigning,
   type IngressEnv,
 } from "./internal-actions.ts";
@@ -473,6 +476,10 @@ function releaseBody(response: Response): void {
   void response.body?.cancel().catch(() => {});
 }
 
+function unavailable(requestId: string, timedOut: boolean): Response {
+  return envelope(503, "unavailable", true, timedOut ? { [FORWARDING_TIMEOUT_HEADER]: "1" } : {}, requestId);
+}
+
 /**
  * Settle a container fetch at `signal`'s deadline even when the SDK ignores
  * abort. A response that arrives after the deadline is released best-effort
@@ -820,7 +827,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   private id(): string { return deploymentId(this.env.CF_VERSION_METADATA?.id); }
 
-  /** Nested container calls use nested DO gates, never a non-reentrant JS mutex.
+  /** Do not wait on container I/O in a nested gate: timers made in the outer gate,
+   * such as a request deadline, cannot fire until the nested one closes.
    * Catch inside the gate: throwing there resets the DO. All container I/O
    * stays inside the gate, so a takeover drains admitted starts/probes first.
    * https://developers.cloudflare.com/durable-objects/api/state/#blockconcurrencywhile
@@ -837,16 +845,30 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   private async owned<T>(operation: (use?: StagingUse) => Promise<T>, lapsed?: () => boolean): Promise<T> {
     return this.gated(async () => {
-      if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
-      if (this.recoveryFailed) throw new OwnershipRefused("shutdown_unconfirmed");
-      await this.ownership.require(this.id());
-      if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
-      if (!this.boundedStaging()) return operation();
-      const use = await this.requireStagingUse();
-      if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
+      const use = await this.requireAdmitted(lapsed);
+      if (!use) return operation();
       try { return await operation(use); }
       finally { await this.requireStagingUse(); }
     });
+  }
+
+  private async requireAdmitted(lapsed?: () => boolean): Promise<StagingUse | undefined> {
+    if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
+    if (this.recoveryFailed) throw new OwnershipRefused("shutdown_unconfirmed");
+    await this.ownership.require(this.id());
+    if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
+    if (!this.boundedStaging()) return undefined;
+    const use = await this.requireStagingUse();
+    if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
+    return use;
+  }
+
+  /** The caller holds the gate. A call its deadline left behind rejects, so it skips the last check. */
+  private async admitted<T>(operation: () => Promise<T>): Promise<T> {
+    const use = await this.requireAdmitted();
+    const result = await operation();
+    if (use) await this.requireStagingUse();
+    return result;
   }
 
   private voiceMoveConfigured(): boolean {
@@ -1017,7 +1039,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   ): Promise<Response> {
     const container = bot.ctx.container;
     return handleLiveSnapshotRelay(request, clientKey, scope, {
-      whileOwned: (operation) => bot.owned(operation),
+      whileOwned: (operation, lapsed) => bot.owned(operation, lapsed),
       fence: bot.ownership,
       deploymentId: bot.id(),
       stampedDeploymentId,
@@ -1360,7 +1382,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     const state = await this.getState();
     request.signal.throwIfAborted();
     if (!container.running || state.status !== "healthy") {
-      await this.startAndWaitForPorts(this.defaultPort, { abort: request.signal });
+      await this.startForFetch(this.defaultPort, request.signal);
     }
     request.signal.throwIfAborted();
     const url = new URL(request.url);
@@ -1547,7 +1569,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
       const container = this.ctx.container;
       if (lapsed() || !container?.running) return new Response(null, { status: 503 });
-      return relayControl((sent) => container.getTcpPort(this.defaultPort).fetch(sent), forward, signal);
+      const gated = remainingTime(deadline);
+      return relayControl((sent) => container.getTcpPort(this.defaultPort).fetch(sent), new Request(forward, { signal: gated }), gated);
     }, lapsed).catch((error: unknown) => {
       refused(error);
       return new Response(null, { status: 503 });
@@ -1593,17 +1616,13 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     if ("refusal" in checked) return checked.refusal;
     const body = await readBody(request, requestId, this.lastRelease);
     if ("refusal" in body) return body.refusal;
-    const forwardingDeadline = Date.now() + REQUEST_TIMEOUT_MS;
-    const forward = forwardRequest(
-      `http://c${ACTIONS_PATH}`,
-      checked.headers,
-      body.bytes,
-      AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    );
-    const signal = forward.signal;
+    const forwardingDeadline = callerDeadline(request, REQUEST_TIMEOUT_MS);
     try {
       return await this.owned(async (use) => {
+        const signal = remainingTime(forwardingDeadline);
+        const forward = forwardRequest(`http://c${ACTIONS_PATH}`, checked.headers, body.bytes, signal);
         const owner = await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
+        if (Date.now() >= forwardingDeadline) throw new OwnershipRefused("deadline_expired");
         if (!this.ctx.container?.running) return envelope(503, "unavailable", true, {}, requestId);
         const identity = { deploymentId: this.id(), sha: this.env.CONTAINER_RELEASE ?? "", owner };
         if (use && this.voiceMoveConfigured() && voiceMoveAllowed(use, identity) && !signal.aborted) {
@@ -1614,24 +1633,24 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         try {
           upstream = await deadlineFetch(this.containerFetch(forward, RECEIVER_PORT), signal);
         } catch {
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, signal.aborted);
         }
         if (signal.aborted) {
           releaseBody(upstream);
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, true);
         }
         let relayed: Response;
         try {
           relayed = await relayReceiverResponse(upstream, requestId, signal, this.lastRelease);
         } catch {
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, signal.aborted);
         }
-        if (signal.aborted) return envelope(503, "unavailable", true, {}, requestId);
+        if (signal.aborted) return unavailable(requestId, true);
         return relayed;
-      });
+      }, () => Date.now() >= forwardingDeadline);
     } catch (error) {
       refused(error, requestId);
-      return envelope(503, "unavailable", true, {}, requestId);
+      return unavailable(requestId, error instanceof OwnershipRefused && error.reason === "deadline_expired");
     }
   }
 
@@ -1642,12 +1661,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     if ("refusal" in checked) return checked.refusal;
     const body = await readEventsubBody(request, requestId, this.lastRelease);
     if ("refusal" in body) return body.refusal;
-    const forward = forwardRequest(
-      `http://c${EVENTSUB_PATH}`,
-      checked.headers,
-      body.bytes,
-      AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    );
+    const forwardingDeadline = callerDeadline(request, REQUEST_TIMEOUT_MS);
     const reloadKey = this.env.TWO_EVENTSUB_RELOAD_KEY;
     if (reloadKey) {
       const secret = this.env.TWO_TWITCH_WEBHOOK_SECRET;
@@ -1658,35 +1672,37 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         refresh = null;
       }
       if (!refresh) return envelope(503, "unavailable", true, {}, requestId);
-      refresh.forEach((value, name) => forward.headers.set(name, value));
+      refresh.forEach((value, name) => checked.headers.set(name, value));
     }
-    const signal = forward.signal;
     try {
       return await this.owned(async () => {
+        const signal = remainingTime(forwardingDeadline);
+        const forward = forwardRequest(`http://c${EVENTSUB_PATH}`, checked.headers, body.bytes, signal);
         await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
+        if (Date.now() >= forwardingDeadline) throw new OwnershipRefused("deadline_expired");
         if (!this.ctx.container?.running) return envelope(503, "unavailable", true, {}, requestId);
         let upstream: Response;
         try {
           upstream = await deadlineFetch(this.containerFetch(forward, EVENTSUB_RECEIVER_PORT), signal);
         } catch {
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, signal.aborted);
         }
         if (signal.aborted) {
           releaseBody(upstream);
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, true);
         }
         let relayed: Response;
         try {
           relayed = await relayEventsubResponse(upstream, requestId, signal, this.lastRelease);
         } catch {
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, signal.aborted);
         }
-        if (signal.aborted) return envelope(503, "unavailable", true, {}, requestId);
+        if (signal.aborted) return unavailable(requestId, true);
         return relayed;
-      });
+      }, () => Date.now() >= forwardingDeadline);
     } catch (error) {
       refused(error, requestId);
-      return envelope(503, "unavailable", true, {}, requestId);
+      return unavailable(requestId, error instanceof OwnershipRefused && error.reason === "deadline_expired");
     }
   }
 
@@ -1982,24 +1998,30 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   }
 
   override async startAndWaitForPorts(...args: Parameters<Container<Env>["startAndWaitForPorts"]>): Promise<void> {
-    // containerFetch always names one port. While a receiver is enabled its
-    // port is checked with it; the explicit port stays first for startup.
     const [ports, ...rest] = args;
     const options = typeof ports === "object" && ports !== null && !Array.isArray(ports)
       ? ports.startOptions : rest[1];
     this.checkRecoveryStartOptions(options);
-    let checked = ports;
-    if (typeof ports === "number" && (receiverEnabled(this.env) || eventsubReceiverForwarded(this.env))) {
-      const extra = [ports, this.defaultPort ?? ports];
-      if (receiverEnabled(this.env)) extra.push(RECEIVER_PORT);
-      if (eventsubReceiverForwarded(this.env)) extra.push(EVENTSUB_RECEIVER_PORT);
-      checked = [...new Set(extra)];
-    }
+    const checked = typeof ports === "number" ? this.portsToCheck(ports) : ports;
     return this.owned(() => super.startAndWaitForPorts(checked, ...rest));
   }
 
+  /** While a receiver is enabled its port is checked with the named one, which stays first for startup. */
+  private portsToCheck(port: number): number[] {
+    const ports = [port];
+    if (receiverEnabled(this.env) || eventsubReceiverForwarded(this.env)) ports.push(this.defaultPort);
+    if (receiverEnabled(this.env)) ports.push(RECEIVER_PORT);
+    if (eventsubReceiverForwarded(this.env)) ports.push(EVENTSUB_RECEIVER_PORT);
+    return [...new Set(ports)];
+  }
+
+  protected override async startForFetch(port: number, abort: AbortSignal): Promise<void> {
+    return this.admitted(() => super.startAndWaitForPorts(this.portsToCheck(port), { abort }));
+  }
+
+  /** The caller must hold the gate, so a takeover still waits for this call. */
   override async containerFetch(...args: Parameters<Container<Env>["containerFetch"]>): Promise<Response> {
-    return this.owned(() => super.containerFetch(...args));
+    return this.admitted(() => super.containerFetch(...args));
   }
 
   override async stop(...args: Parameters<Container<Env>["stop"]>): Promise<void> {
