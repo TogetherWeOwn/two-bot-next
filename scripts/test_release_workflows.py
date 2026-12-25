@@ -46,16 +46,26 @@ def changes_production(workflow, job):
             or "DISCORD_RELEASE_WEBHOOK_URL" in str(job))
 
 
-def evaluate(expression, facts):
-    """GitHub's `if` for the operators these workflows use. A bare condition also needs success(), which a cancelled run never has."""
+def value(expression, facts):
+    """A GitHub expression's value, for the operators these workflows use. As in GitHub, '' is false and '0' is true."""
     text = re.sub(r"^\$\{\{(.*)\}\}$", r"\1", str(expression).strip(), flags=re.S)
-    implicit = not re.search(r"\b(always|cancelled|failure|success)\(\)", text)
     text = re.sub(r"'[^']*'|\b[a-z_]+(?:\.[\w-]+)+", lambda m: m[0] if m[0][0] == "'" else f"look({m[0]!r})", text)
     text = text.replace("!=", "<>").replace("!", " not ").replace("<>", "!=").replace("&&", " and ").replace("||", " or ")
     names = {"look": lambda name: facts.get(name, ""), "always": lambda: True, "cancelled": lambda: facts["cancelled"],
              "success": lambda: facts["success"], "failure": lambda: facts["failure"], "startsWith": lambda text, start: text.startswith(start),
              "contains": lambda text, part: part in text}
-    return (not implicit or facts["success"]) and bool(eval(" ".join(text.split()), {"__builtins__": {}}, names))  # noqa: S307
+    return eval(" ".join(text.split()), {"__builtins__": {}}, names)  # noqa: S307
+
+
+def evaluate(expression, facts):
+    """GitHub's `if`. A bare condition also needs success(), which a cancelled run never has."""
+    implicit = not re.search(r"\b(always|cancelled|failure|success)\(\)", str(expression))
+    return (not implicit or facts["success"]) and bool(value(expression, facts))
+
+
+def render(text, facts):
+    """A workflow string with every expression in it filled in."""
+    return re.sub(r"\$\{\{.*?\}\}", lambda m: str(value(m[0], facts)), str(text), flags=re.S)
 
 
 def simulate(name, inputs, results=None, outputs=None, cancelled=False):
@@ -608,6 +618,38 @@ class Promotion(unittest.TestCase):
             asked = set(re.findall(r"needs\.gate\.outputs\.(\w+)", str(WORKFLOWS[name])))
             self.assertLessEqual(asked, set(returned), name)
             self.assertLessEqual(asked, set(gate["jobs"]["admit"]["outputs"]), name)
+
+    LYRICS = "vars.TWO_MUSIC_LYRICS_ENABLED"
+
+    def test_every_deploy_ships_the_approved_lyrics_setting_whatever_the_variable_says_now(self):
+        """The gate reads the repository's variable. A deploy job runs later, and its environment can hold another value."""
+        bot = step("deploy-production.yml", "deploy", "Deploy to production")["with"]["command"]
+        for approved, now in (("1", "0"), ("1", ""), ("0", "1"), ("", "1")):
+            for scope, action in (("worker", ""), ("music", "release"), ("music", "production")):
+                entry = {"action": action, "baseline": BASE, "version": OLD, "build_id": "900-1", "deploy_id": "1"}
+                admitted = rc.gate_outputs({"source_sha": SHA, "expires_at": "2999-01-01T00:00:00Z", "files": {}, "components": {scope: entry},
+                                            "settings": rc.current_settings({scope: entry}, {"TWO_MUSIC_LYRICS_ENABLED": approved})})
+                facts = {self.LYRICS: now, "needs.gate.result": "success", **{f"needs.gate.outputs.{k}": v for k, v in admitted.items()}}
+                ships = "1" if approved == "1" else "0"
+                with self.subTest(scope, action=action, approved=approved, now=now):
+                    if scope == "worker":
+                        self.assertEqual(re.findall(r"--var TWO_MUSIC_LYRICS_ENABLED:(\S*)", render(bot, facts)), [ships])
+                    else:
+                        for job in ("staging", "production"):
+                            self.assertEqual(render(step("deploy-music-production.yml", job, "Deploy")["env"]["MUSIC_LYRICS"], facts), ships, job)
+
+    def test_only_the_staging_upload_without_a_candidate_reads_the_lyrics_variable_itself(self):
+        reads = {}
+        for name, _ in rc.COMPONENTS.values():
+            for job_name, job in ({"": {k: v for k, v in WORKFLOWS[name].items() if k != "jobs"}} | WORKFLOWS[name]["jobs"]).items():
+                self.assertNotRegex(str(job), r"\bvars\s*\[|\(\s*vars\s*\)", "a read that the next line would miss")
+                if found := re.findall(r"\$\{\{[^}]*vars\.TWO_MUSIC_LYRICS_ENABLED.*?\}\}", str(job), re.I):
+                    reads[name, job_name] = len(found)
+        self.assertEqual(reads, {("deploy-music-production.yml", "staging"): 1})
+        lyrics = step("deploy-music-production.yml", "staging", "Deploy")["env"]["MUSIC_LYRICS"]
+        for now, ships in (("1", "1"), ("0", "0"), ("", "0"), ("true", "0")):
+            self.assertEqual(render(lyrics, {"needs.gate.result": "skipped", self.LYRICS: now}), ships, "action staging has no gate")
+        self.assertEqual(render(lyrics, {"needs.gate.result": "success", self.LYRICS: "1"}), "", "never the variable after a gate")
 
     def test_an_approval_is_bound_to_every_script_that_reads_what_is_live(self):
         """A changed reader has to make the candidate stale, like a changed gate does."""

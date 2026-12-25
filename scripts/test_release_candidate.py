@@ -215,6 +215,7 @@ class Gate(World):
         self.assertEqual((outputs["music_baseline"], outputs["music_version"]), (self.baseline, fixture.MUSIC_VERSION))
         self.assertEqual((outputs["worker_baseline"], outputs["worker_version"]), (self.baseline, fixture.WORKER_VERSION))
         self.assertEqual(outputs["notes_sha256"], rc.sha256((payload / rc.NOTES).read_bytes()))
+        self.assertEqual(outputs["music_lyrics"], "1")
         self.assertEqual([row["number"] for row in manifest["components"]["worker"]["adds"]], [2, 1], "#3 merged later")
 
     def test_a_stale_wider_or_changed_approval_is_refused(self):
@@ -349,6 +350,7 @@ class Gate(World):
         self.assertEqual([path.name for path in payload.rglob("*") if path.is_file()], ["manifest.json"])
         outputs = rc.gate_outputs(self.admit(raw, payload, "music", **self.drain_facts()))
         self.assertEqual((outputs["source_sha"], outputs["music_version"]), (self.baseline, fixture.MUSIC_VERSION))
+        self.assertNotIn("music_lyrics", outputs, "a drain approves no setting")
         self.assertEqual(outputs["expires"], int(rc.moment(fixture.EXPIRES).timestamp()))
 
     def test_a_drain_passes_every_other_gate(self):

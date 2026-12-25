@@ -276,7 +276,7 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           environment: production
-          command: deploy ${{ runner.temp }}/release/worker/index.js --no-bundle --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.gate.outputs.source_sha }} --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
+          command: deploy ${{ runner.temp }}/release/worker/index.js --no-bundle --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.gate.outputs.source_sha }} --var TWO_MUSIC_LYRICS_ENABLED:${{ needs.gate.outputs.music_lyrics }}
 
       - name: Read the new active production version
         id: after
