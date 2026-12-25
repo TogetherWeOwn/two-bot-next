@@ -159,19 +159,20 @@ async fn onboarding_queue_two_members_who_choose_at_once_both_get_their_roles() 
             assert_eq!(settled, ("completed".into(), 1));
         }
 
-        let mut table = picker.table();
-        table.acknowledged.sort();
-        assert_eq!(table.acknowledged, ["7301", "7302"], "each once");
-        for id in ["7301", "7302"] {
-            assert!(
-                table.answers[id].starts_with("Done."),
-                "{:?}",
-                table.answers
-            );
+        {
+            let mut table = picker.table();
+            table.acknowledged.sort();
+            assert_eq!(table.acknowledged, ["7301", "7302"], "each once");
+            for id in ["7301", "7302"] {
+                assert!(
+                    table.answers[id].starts_with("Done."),
+                    "{:?}",
+                    table.answers
+                );
+            }
+            assert_eq!(table.roles[&MEMBER], games(&first));
+            assert_eq!(table.roles[&(MEMBER + 1)], games(&second));
         }
-        assert_eq!(table.roles[&MEMBER], games(&first));
-        assert_eq!(table.roles[&(MEMBER + 1)], games(&second));
-        drop(table);
         let recorded = bench.recorded(EVENT_GAME_ROLES_SELECTED).await;
         assert_eq!(recorded, [MEMBER, MEMBER + 1]);
         runner.stop().await;
