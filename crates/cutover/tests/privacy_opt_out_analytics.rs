@@ -475,7 +475,7 @@ async fn wait_for_purge_lock(pool: &PgPool, expected: i64) {
         loop {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_locks WHERE NOT granted
-                 AND relation = 'privacy_opt_out_audit'::regclass
+                 AND mode = 'ShareRowExclusiveLock'
                  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
             )
             .fetch_one(pool)

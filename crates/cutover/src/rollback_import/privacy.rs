@@ -33,14 +33,17 @@ impl<'a> ImportPrivacy<'a> {
             }
             opt_outs.insert((guild, member));
         }
+        // Every import ends the stay proofs in `members` last. An opt-out locks that
+        // table first, so without this lock the two could wait for each other.
         let tables: Vec<_> = PURGE_TABLES
             .into_iter()
-            .filter(|table| !opt_outs.is_empty() || rows.iter().any(|row| row.table == *table))
+            .filter(|table| {
+                *table == "members"
+                    || !opt_outs.is_empty()
+                    || rows.iter().any(|row| row.table == *table)
+            })
             .collect();
         let mut checks = BTreeMap::new();
-        if tables.is_empty() {
-            return Ok(Self { checks, opt_outs });
-        }
         // Targets predating migration 0433 have neither privacy table. A
         // partially installed privacy schema must fail closed at the lock.
         let has_privacy: bool = sqlx::query_scalar(

@@ -183,7 +183,8 @@ not matter. The offline dry run counts input rows only.
   before retrying.
 
 The import takes the same table locks as opt-out before checking activity
-and holds them through commit. Importing suppressions also takes the member
+and holds them through commit. Every import locks `members`, because it ends
+the stay proofs there. Importing suppressions also takes the member
 locks first. A concurrent opt-out either blocks the replay or purges the
 rows that just landed.
 
