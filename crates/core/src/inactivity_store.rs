@@ -117,11 +117,33 @@ impl GuildSweep {
     }
 }
 
+/// SQL for the flag that covers a member's current quiet spell: their
+/// `inactive_flagged_at`, or NULL when they have been seen since it was
+/// decided. A sweep only flags members last seen before its cutoff, so anyone
+/// seen at or after that cutoff has returned, even if the activity was saved
+/// late and is older than the flag itself. The cutoff comes from the flag's
+/// own event, found by its unique key, because the threshold can change later.
+/// Without a readable event, only activity since the flag counts as a return.
+macro_rules! current_flag {
+    () => {
+        r#"CASE WHEN COALESCE(last_active_at, joined_at) >= COALESCE(
+                    (SELECT members.inactive_flagged_at - make_interval(hours => 24 *
+                            substring(flag.metadata FROM '^[{]"thresholdDays":([0-9]{1,6})[}]$')::int)
+                       FROM events AS flag
+                      WHERE flag.idempotency_key = members.guild_id || ':' || members.member_id
+                            || ':member_inactive:' || to_char(members.inactive_flagged_at
+                                AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+                    inactive_flagged_at)
+                THEN NULL ELSE inactive_flagged_at END"#
+    };
+}
+
 /// One hourly sweep (legacy `flagInactive`): select members still present,
-/// not bots, quiet since before the cutoff, and either never flagged or last
-/// flagged before the cutoff; record one `member_inactive` event each and
-/// return their ids. `days` is the `TWO_INACTIVITY_DAYS` threshold, `now` the
-/// sweep time as ISO-8601 UTC. An unparseable `now` fails the sweep with
+/// not bots, quiet since before the cutoff, and not yet flagged for this quiet
+/// spell; record one `member_inactive` event each and return their ids.
+/// Each quiet spell is flagged once; legacy repeated the flag. `days` is the
+/// `TWO_INACTIVITY_DAYS` threshold, `now` the sweep time as ISO-8601 UTC. An
+/// unparseable `now` fails the sweep with
 /// [`InactivityStoreError::InvalidTimestamp`] before any query or write.
 pub async fn run_sweep(
     pool: &Pool<Postgres>,
@@ -149,13 +171,12 @@ async fn run_sweep_inner(
     let (now_ms, days) = (progress.now_ms, progress.days);
     let cutoff_ms = super::inactivity::inactivity_cutoff_ms(now_ms, days);
     let cutoff = super::funnel::format_iso_millis(cutoff_ms);
-    /// One sweep row: guild, member, last-seen, flagged-at, bot flag.
+    /// One sweep row: guild, member, last-seen, bot flag.
     /// Timestamps decode as `OffsetDateTime` and format in Rust (the
     /// `rsvp_store` `iso_millis` pattern): no `to_char` quoting in SQL.
     type SweepRow = (
         String,
         String,
-        Option<sqlx::types::time::OffsetDateTime>,
         Option<sqlx::types::time::OffsetDateTime>,
         bool,
     );
@@ -169,13 +190,14 @@ async fn run_sweep_inner(
     macro_rules! select_members {
         ($guild_filter:literal) => {
             concat!(
-                "SELECT guild_id, member_id, COALESCE(last_active_at, joined_at),
-                    inactive_flagged_at, is_bot
+                "SELECT guild_id, member_id, COALESCE(last_active_at, joined_at), is_bot
                FROM members
               WHERE left_at IS NULL
                 AND NOT is_bot
                 AND COALESCE(last_active_at, joined_at) < $1::timestamptz
-                AND (inactive_flagged_at IS NULL OR inactive_flagged_at < $1::timestamptz)
+                AND ",
+                current_flag!(),
+                " IS NULL
                 AND NOT EXISTS (
                     SELECT 1 FROM privacy_opt_outs AS opt
                     WHERE opt.guild_id = members.guild_id
@@ -223,15 +245,15 @@ async fn run_sweep_inner(
         let page_len = rows.len();
         let page_end = rows
             .last()
-            .map(|(guild_id, member_id, _, _, _)| (guild_id.clone(), member_id.clone()));
+            .map(|(guild_id, member_id, _, _)| (guild_id.clone(), member_id.clone()));
         let candidates: Vec<InactivityCandidate> = rows
             .into_iter()
             .map(
-                |(guild_id, member_id, last_seen, flagged_at, is_bot)| InactivityCandidate {
+                |(guild_id, member_id, last_seen, is_bot)| InactivityCandidate {
                     guild_id,
                     member_id,
                     last_seen_ms: last_seen.as_ref().map(epoch_millis),
-                    flagged_at_ms: flagged_at.as_ref().map(epoch_millis),
+                    flagged_at_ms: None,
                     is_bot,
                     has_left: false,
                 },
@@ -264,10 +286,12 @@ async fn run_sweep_inner(
                 bool,
                 Option<sqlx::types::time::OffsetDateTime>,
             );
-            let fresh: Option<FreshRow> = sqlx::query_as(
-                "SELECT COALESCE(last_active_at, joined_at), inactive_flagged_at, is_bot, left_at
+            let fresh: Option<FreshRow> = sqlx::query_as(concat!(
+                "SELECT COALESCE(last_active_at, joined_at), ",
+                current_flag!(),
+                ", is_bot, left_at
                FROM members WHERE guild_id = $1 AND member_id = $2 FOR UPDATE",
-            )
+            ))
             .bind(&flagged.guild_id)
             .bind(&flagged.member_id)
             .fetch_optional(&mut *tx)
@@ -284,7 +308,7 @@ async fn run_sweep_inner(
                 is_bot,
                 has_left: left_at.is_some(),
             };
-            if !should_flag(&current, cutoff_ms) {
+            if current.flagged_at_ms.is_some() || !should_flag(&current, cutoff_ms) {
                 tx.rollback().await?;
                 continue;
             }
