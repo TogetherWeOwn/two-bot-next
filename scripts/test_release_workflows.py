@@ -22,7 +22,9 @@ import release_candidate as rc  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = {path.name: yaml.safe_load(path.read_text()) for path in (ROOT / ".github/workflows").glob("*.yml")}
 MANUAL = {"workflow_dispatch", "workflow_call"}
-SHA = "a" * 40
+SHA, BASE = "a" * 40, "b" * 40
+# Two builds of BASE.
+OLD, NEW = "aaaaaaaa-2222-4333-8444-555555555555", "bbbbbbbb-2222-4333-8444-555555555555"
 CANDIDATE = {"candidate_run": "900", "manifest_sha256": "b" * 64, "approval": "c2ln"}
 # Jobs that use a production environment and change nothing there.
 READS = {("production-metrics-readback.yml", "readback"), ("production-ownership-status.yml", "status"),
@@ -83,6 +85,22 @@ def needs(job):
 
 def step(workflow, job, name):
     return next(s for s in WORKFLOWS[workflow]["jobs"][job]["steps"] if s.get("name") == name)
+
+
+class Shell:
+    """Runs a workflow step's own shell in a scratch directory, with some commands replaced by Python."""
+
+    def __init__(self, directory, **commands):
+        self.root = Path(directory)
+        for name, code in commands.items():
+            (self.root / "bin").mkdir(exist_ok=True)
+            (self.root / "bin" / name).write_text(f"#!{sys.executable}\n{code}\n")
+            (self.root / "bin" / name).chmod(0o755)
+
+    def run(self, s, **env):
+        return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", s["run"]], cwd=self.root, capture_output=True, text=True, timeout=60, env={
+            "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(self.root / "output"), "RUNNER_TEMP": str(self.root),
+            "CLOUDFLARE_ACCOUNT_ID": "c" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40, "PYTHONDONTWRITEBYTECODE": "1"} | env)
 
 
 class Merges(unittest.TestCase):
@@ -574,6 +592,108 @@ class Promotion(unittest.TestCase):
             self.assertEqual(called.read_text().splitlines(), [
                 "wrangler/scripts/music-deploy.py", "drain", "--sha", "a" * 40, "--version", "v", "--expires", expires,
                 "--repo", rc.REPO, "--run", "music drain run 77"])
+
+    def test_the_deploy_job_replaces_only_the_version_that_was_approved(self):
+        """The step right before the upload runs the real script against a stand-in Cloudflare."""
+        steps = WORKFLOWS["deploy-production.yml"]["jobs"]["deploy"]["steps"]
+        last = steps[next(i for i, s in enumerate(steps) if s.get("name") == "Deploy to production") - 1]
+        for name, serves, expires, code in (("unchanged", [[OLD, 100]], 60, 0), ("a new build of the same commit", [[NEW, 100]], 60, 1),
+                                            ("split traffic", [[OLD, 50], [NEW, 50]], 60, 1), ("nothing serves", [], 60, 1),
+                                            ("no answer", None, 60, 1), ("expired", [[OLD, 100]], -1, 1)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                shell = Shell(directory, python3=f"""
+import json, os, sys
+sys.path.insert(0, {str(ROOT / "scripts")!r})
+import worker_container_rollback as rollback
+def api(self, path):
+    serves = json.loads(os.environ["SERVES"])
+    if serves is None:
+        raise rollback.GateError("api_transport_failure")
+    if path.endswith("/deployments"):
+        return {{"deployments": [{{"versions": [{{"version_id": v, "percentage": p}} for v, p in serves]}}] if serves else []}}
+    return {{"id": path.rsplit("/", 1)[1], "annotations": {{"workers/message": {BASE!r}}}}}
+rollback.RollbackClient.api = api
+assert sys.argv[1] == "../scripts/worker_container_rollback.py"
+sys.exit(rollback.main(sys.argv[2:]))""")
+                done = shell.run(last, SERVES=json.dumps(serves), VERSION=OLD, EXPIRES=str(int(time.time()) + expires))
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        self.assertEqual((last["env"].get("VERSION"), last["env"]["EXPIRES"]), ("${{ needs.gate.outputs.worker_version }}", "${{ needs.gate.outputs.expires }}"))
+
+    def test_the_migrations_run_only_while_the_approved_version_answers(self):
+        """The real step, with a stand-in /readyz and runner. The container it runs in has no Python."""
+        apply = step("deploy-production.yml", "migrate_apply", "Apply the planned migrations")
+        ledger = {"success": True, "version": 509}
+        good = {"headers": f"HTTP/2 200\r\nx-two-worker-version: {OLD}\r\n\r\n", "body": json.dumps({"build_revision": BASE})}
+        for name, answer, expires, applied in (
+                ("unchanged", good, 60, True), ("a failing check on the same version", good | {"headers": good["headers"].replace("200", "503")}, 60, True),
+                ("a new build of the same commit", good | {"headers": good["headers"].replace(OLD, NEW)}, 60, False),
+                ("another commit", good | {"body": json.dumps({"build_revision": SHA})}, 60, False), ("no version", good | {"headers": "HTTP/2 200\r\n\r\n"}, 60, False),
+                ("no revision", good | {"body": "{}"}, 60, False), ("not JSON", good | {"body": "<html>"}, 60, False), ("no answer", None, 60, False),
+                ("expired", good, -1, False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                shell = Shell(directory, curl="""
+import json, os, sys
+answer = json.loads(os.environ["ANSWER"])
+if answer is None:
+    sys.exit(28)
+for flag, key in (("-D", "headers"), ("-o", "body")):
+    with open(sys.argv[sys.argv.index(flag) + 1], "w", newline="") as out:
+        out.write(answer[key])""", **{"apt-get": ""})
+                files = {"production-migrate-manifest.json": json.dumps({
+                             "target": dict.fromkeys(("host", "database", "branch_id"), "x"), "pending_before": [509], "pending_store_before": [],
+                             "plan_manifest_sha256": "x", "store_plan_manifest_sha256": "x"}),
+                         "target/debug/staging-migrate": "#!/bin/sh\ntouch applied\necho '" + json.dumps({
+                             "ledger_after": [ledger], "ledger_before": [], "ledger_store_after": [], "ledger_store_before": []}) + "'\n"}
+                for path, text in files.items():
+                    (shell.root / "release/migrations" / path).parent.mkdir(parents=True, exist_ok=True)
+                    (shell.root / "release/migrations" / path).write_text(text)
+                plan = rc.sha256("".join(f"{rc.sha256(text.encode())}  {path}\n" for path, text in files.items()).encode())
+                done = shell.run(apply, ANSWER=json.dumps(answer), PLAN_SHA256=plan, SOURCE_SHA=SHA, CANDIDATE_RUN="900", VERSION=OLD, BASELINE=BASE,
+                                 EXPIRES=str(int(time.time()) + expires), PRODUCTION_WORKER_URL="https://production.example.test/")
+                self.assertEqual(((shell.root / "applied").exists(), done.returncode == 0), (applied, applied), done.stdout + done.stderr)
+        self.assertEqual({key: apply["env"].get(key) for key in ("VERSION", "BASELINE", "PRODUCTION_WORKER_URL")},
+                         {"VERSION": "${{ needs.gate.outputs.worker_version }}", "BASELINE": "${{ needs.gate.outputs.worker_baseline }}",
+                          "PRODUCTION_WORKER_URL": "${{ vars.PRODUCTION_WORKER_URL }}"})
+
+    def test_music_is_replaced_only_while_the_approved_version_serves(self):
+        """The real Deploy step and the real script, with a stand-in Wrangler. The Discord delivery Worker is uploaded in between."""
+        deploy = step("deploy-music-production.yml", "production", "Deploy")
+        for name, serves, during, expires, wrote in (
+                ("unchanged", OLD, OLD, 60, ["followups", "music"]), ("a new build of the same commit", NEW, NEW, 60, []),
+                ("replaced during the first upload", OLD, NEW, 60, ["followups"]), ("no answer", "", "", 60, []), ("expired", OLD, OLD, -1, [])):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                shell = Shell(directory, python3=f"""
+import os, runpy, sys
+from pathlib import Path
+if sys.argv[2] == "deploy-followups":
+    with open("wrote", "a") as out:
+        out.write("followups\\n")
+    Path("serves").write_text(os.environ["DURING"])
+else:
+    sys.argv = sys.argv[1:]
+    assert sys.argv[0] == "scripts/music-deploy.py"
+    runpy.run_path({str(ROOT / "wrangler/scripts/music-deploy.py")!r}, run_name="__main__")""", npx=f"""
+import json, sys
+from pathlib import Path
+serves, args = Path("serves").read_text(), sys.argv[3:]
+if args[0] == "deploy":
+    with open("wrote", "a") as out:
+        out.write("music\\n")
+elif not serves:
+    sys.exit(1)
+elif args[0] == "deployments":
+    print(json.dumps({{"versions": [{{"version_id": serves, "percentage": 100}}]}}))
+else:
+    print(json.dumps({{"id": args[2], "annotations": {{"workers/tag": {BASE!r}, "workers/message": "music production run 1"}}}}))""")
+                (shell.root / "serves").write_text(serves)
+                (shell.root / "music-followups.wrangler.toml").touch()
+                (shell.root / "wrote").touch()
+                done = shell.run(deploy, DURING=during, BASELINE=BASE, VERSION=OLD, SHA=SHA, ACTION="production", MUSIC_LYRICS="0", GITHUB_RUN_ATTEMPT="1",
+                                 GITHUB_RUN_ID="77", EXPIRES=str(int(time.time()) + expires))
+                self.assertEqual((shell.root / "wrote").read_text().split(), wrote, done.stdout + done.stderr)
+                self.assertEqual(done.returncode == 0, wrote[-1:] == ["music"])
+        self.assertEqual({key: deploy["env"].get(key) for key in ("BASELINE", "VERSION")},
+                         {"BASELINE": "${{ needs.gate.outputs.music_baseline }}", "VERSION": "${{ needs.gate.outputs.music_version }}"})
 
     def test_only_a_drain_goes_past_the_ci_check(self):
         """Runs the real guard with a stand-in GitHub whose CI on the commit is red."""

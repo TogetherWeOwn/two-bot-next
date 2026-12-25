@@ -10,6 +10,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -427,7 +429,7 @@ class Command(World):
             return {"number": number, "title": f"PR {number}", "merged": True, "merge_commit_sha": commit,
                     "base": {"ref": "main", "repo": {"id": rc.REPOSITORY_ID}}}
         if "ci.yml" in path:
-            return {"workflow_runs": [{"id": 77, "run_attempt": 1, "run_number": 5, "head_sha": self.source,
+            return {"workflow_runs": [{"id": 77, "run_attempt": 1, "run_number": 5, "head_sha": re.search("head_sha=([0-9a-f]{40})", path)[1],
                                        "status": "completed", "conclusion": "success"}]}
         raise AssertionError(path)
 
@@ -440,7 +442,88 @@ class Command(World):
             return self.call("resolve", f"--source-sha={source}", f"--scopes={scopes}", f"--kind={kind}", "--urgency=normal",
                              "--risk=r", "--recovery=r", f"--music-action={action}", "--channel=nightly", "--expires-hours=72",
                              "--out", str(Path(self.tmp.name) / "part"),
-                             **{"GITHUB_WORKFLOW_REF": f"{rc.REPO}/{rc.PREPARE}@refs/heads/main"} | env)
+                             **{"GITHUB_WORKFLOW_REF": f"{rc.REPO}/{rc.PREPARE}@refs/heads/main"} | self.serving() | env)
+
+    FIRST_BUILD, SECOND_BUILD = "aaaaaaaa-2222-4333-8444-555555555555", "bbbbbbbb-2222-4333-8444-555555555555"
+
+    def serving(self, version=FIRST_BUILD, sha=None):
+        """What a run's own reads of Cloudflare say that both Workers serve."""
+        live = {"sha": sha or self.baseline, "version": version}
+        return {"WORKER_LIVE": json.dumps(live), "MUSIC_LIVE": json.dumps(live | {"action": "release"})}
+
+    def candidate(self, source, scopes, **options):
+        """A candidate from the real `resolve` and `assemble`."""
+        shutil.rmtree(Path(self.tmp.name) / "part", ignore_errors=True)
+        code, message = self.resolve(source, scopes, **options)
+        self.assertEqual(code, 0, message)
+        return self.seal(self.drafted())
+
+    def gate(self, component, raw, payload, answer=None, recorded="", **serving):
+        """What the real `admit` says about a signed candidate while production serves `serving`. Empty when it is admitted."""
+        (self.repo / rc.APPROVERS).parent.mkdir(exist_ok=True)
+        (self.repo / rc.APPROVERS).write_text(self.owner.line())
+        self.addCleanup((self.repo / rc.APPROVERS).unlink, missing_ok=True)
+        manifest = json.loads(raw)
+
+        def github(path):
+            return {f"actions/runs/{RUN}": fixture.producer() | {"id": RUN}}.get(path) or ({"total_count": 0} if "artifacts" in path else self.github(path))
+        with (mock.patch.object(rc, "github", github), mock.patch.object(rc, "pipeline_digest", return_value="a" * 64),
+              mock.patch.object(rc, "live_revision", return_value=self.baseline if answer is None else answer),
+              mock.patch.object(rc, "newest_success_deployment", return_value=recorded, create=True)):
+            code, message = self.call(
+                "admit", f"--component={component}", f"--candidate-run={RUN}", f"--digest={rc.sha256(raw)}", f"--payload={payload}",
+                *([f"--source-sha={manifest['source_sha']}", f"--music-action={manifest['components']['music']['action']}"] if component == "music" else []),
+                RELEASE_APPROVAL=self.owner.sign(raw), GITHUB_WORKFLOW_REF=f"{rc.REPO}/.github/workflows/{rc.COMPONENTS[component][0]}@refs/heads/main",
+                **self.serving() | serving)
+        self.assertEqual(code, 1 if message.startswith("::error::") else 0, message)
+        return message if code else ""
+
+    def test_another_promotion_of_the_live_commit_makes_an_unused_candidate_stale(self):
+        """Two approved candidates over one live build. The second deploys the commit that is already live, which is a new build of it."""
+        for component, scopes, action in (("bot", "worker", "release"), ("bot", "migrations", "release"), ("bot", "worker,migrations", "release"),
+                                          ("music", "music", "release"), ("music", "music", "production")):
+            with self.subTest(scopes, action=action):
+                waiting = self.candidate(self.source, scopes, action=action)
+                again = self.candidate(self.baseline, scopes, action=action)
+                self.assertNotEqual(waiting[0], again[0])
+                self.assertEqual((self.gate(component, *waiting), self.gate(component, *again)), ("", ""), "both fit what they were prepared over")
+                for candidate in (waiting, again):
+                    self.assertIn("changed in production", self.gate(component, *candidate, **self.serving(self.SECOND_BUILD)))
+                self.assertEqual(self.gate(component, *waiting), "", "a rollback to that same version makes it fit again")
+
+    def test_a_change_of_something_else_leaves_an_approval_usable(self):
+        other = self.serving(self.SECOND_BUILD, self.first)
+        bot, music = self.candidate(self.source, "worker,migrations"), self.candidate(self.source, "music")
+        self.assertEqual(self.gate("bot", *bot, MUSIC_LIVE=other["MUSIC_LIVE"]), "", "another Music release")
+        self.assertEqual(self.gate("music", *music, WORKER_LIVE=other["WORKER_LIVE"], answer=self.first), "", "another bot release")
+        for recorded in (self.first, self.later, ""):
+            self.assertEqual(self.gate("bot", *bot, recorded=recorded), "", "a Deployment record proves nothing either way")
+        both = self.candidate(self.source, "worker,music")
+        self.assertEqual(self.gate("bot", *both, MUSIC_LIVE=other["MUSIC_LIVE"]), "")
+        self.assertIn("changed in production", self.gate("music", *both, MUSIC_LIVE=other["MUSIC_LIVE"]))
+
+    def test_a_worker_that_does_not_answer_is_named_by_cloudflare_alone(self):
+        """An outage must not stop a Worker release, and it must not loosen what the release replaces."""
+        down = self.candidate(self.source, "worker", live="")
+        self.assertEqual(self.drafted()["components"]["worker"]["baseline"], self.baseline)
+        self.assertEqual(self.gate("bot", *down, answer=""), "")
+        self.assertIn("changed in production", self.gate("bot", *down, answer="", **self.serving(self.SECOND_BUILD)))
+        self.assertIn("changed in production", self.gate("bot", *down, answer="", **self.serving(sha=self.first)))
+
+    def test_a_missing_or_contradicted_identity_is_refused_whatever_is_recorded(self):
+        for scopes in ("worker", "migrations", "worker,migrations"):
+            candidate = self.candidate(self.source, scopes)
+            self.out.unlink()
+            for reason, facts in (("was not read from Cloudflare", {"WORKER_LIVE": ""}), ("another commit", {"live": self.first})):
+                for answers in ("up", "down") if "live" not in facts else ("up",):
+                    with self.subTest(scopes, reason=reason, answers=answers):
+                        shutil.rmtree(Path(self.tmp.name) / "part", ignore_errors=True)
+                        asked = {"live": self.baseline if answers == "up" else ""} | facts
+                        code, message = self.resolve(self.source, scopes, recorded=self.baseline, **asked)
+                        self.assertEqual((code, self.out.exists()), (1, False), message)
+                        self.assertIn(reason, message)
+                        serving = {key: value for key, value in facts.items() if key != "live"}
+                        self.assertIn(reason, self.gate("bot", *candidate, answer=asked["live"], recorded=self.baseline, **serving))
 
     def test_resolve_pins_the_exact_pull_requests_between_production_and_the_source(self):
         code, message = self.resolve(self.source)
