@@ -325,6 +325,16 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "_two_bot_migrations",
 ];
 
+/// Allocators of excluded tables whose ids outlive their rows: the music Worker
+/// holds tokens made from favorite ids, and members type playlist ids. From v22
+/// an archive carries their positions, but never the rows. An older archive
+/// cannot, so a fresh target restored from one can issue the same ids again.
+pub const ROWLESS_ALLOCATORS: &[(&str, &str)] =
+    &[("music_favorites", "id"), ("music_playlists", "id")];
+
+/// First version that carries [`ROWLESS_ALLOCATORS`].
+const ROWLESS_ALLOCATORS_VERSION: u32 = 22;
+
 /// Columns whose value only holds in the destination: never archived, never restored.
 pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     // CAS tokens come from the never-reseeded guild_settings_cas_seq, and
@@ -352,8 +362,8 @@ pub fn is_destination_owned(table: &str, column: &str) -> bool {
         .any(|(owned_table, owned_column)| *owned_table == table && *owned_column == column)
 }
 
-/// Write complete v21 coverage and read historical v3–v20 archives.
-pub const DUMP_VERSION: u32 = 21;
+/// Write complete v22 coverage and read historical v3–v21 archives.
+pub const DUMP_VERSION: u32 = 22;
 
 /// A table name in the dump, validated against [`DUMP_TABLES`].
 pub type DumpTable = String;
@@ -453,6 +463,17 @@ impl DumpManifest {
         self.sequence_marks
             .iter()
             .find(|mark| mark.table == table && mark.column == column)
+    }
+
+    /// The [`ROWLESS_ALLOCATORS`] this archive has no position for: all of them
+    /// before v22, none since.
+    #[must_use]
+    pub fn missing_rowless_allocators(&self) -> Vec<String> {
+        ROWLESS_ALLOCATORS
+            .iter()
+            .filter(|(table, column)| self.sequence_mark(table, column).is_none())
+            .map(|(table, column)| format!("{table}.{column}"))
+            .collect()
     }
 
     /// Old v3 archives predate complete table coverage. Restore clears these
@@ -1185,7 +1206,16 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
             missing.join(", ")
         )));
     }
-    serde_json::from_value(obj.clone()).map_err(|e| refuse(format!("manifest is malformed: {e}")))
+    let manifest: DumpManifest = serde_json::from_value(obj.clone())
+        .map_err(|e| refuse(format!("manifest is malformed: {e}")))?;
+    let unmarked = manifest.missing_rowless_allocators();
+    if manifest.version >= ROWLESS_ALLOCATORS_VERSION && !unmarked.is_empty() {
+        return Err(refuse(format!(
+            "manifest has no sequence mark for {}",
+            unmarked.join(", ")
+        )));
+    }
+    Ok(manifest)
 }
 
 fn required_manifest_tables(version: Option<u64>) -> Vec<&'static str> {
@@ -1293,13 +1323,20 @@ fn validate_sequence_marks(marks: &Value) -> Result<(), DumpError> {
         let table = mark
             .get("table")
             .and_then(Value::as_str)
-            .filter(|table| is_dump_table(table))
+            .filter(|table| {
+                is_dump_table(table) || ROWLESS_ALLOCATORS.iter().any(|(name, _)| name == table)
+            })
             .ok_or_else(|| refuse("manifest sequence mark names no backup table"))?;
         let column = mark
             .get("column")
             .and_then(Value::as_str)
             .filter(|column| !column.is_empty())
             .ok_or_else(|| refuse(format!("manifest sequence mark on {table} has no column")))?;
+        if !is_dump_table(table) && !ROWLESS_ALLOCATORS.contains(&(table, column)) {
+            return Err(refuse(format!(
+                "manifest sequence mark {table}.{column} is not an allocator this backup format owns"
+            )));
+        }
         if mark.get("lastValue").and_then(Value::as_i64).is_none()
             || mark.get("isCalled").and_then(Value::as_bool).is_none()
             || mark
@@ -1401,7 +1438,15 @@ mod tests {
             "tables": tables,
             "eventsSequence": 1,
             "schemaMigrations": ["001"],
+            "sequenceMarks": rowless_marks(),
         })
+    }
+
+    fn rowless_marks() -> Value {
+        ROWLESS_ALLOCATORS
+            .iter()
+            .map(|(table, column)| serde_json::json!({"table": table, "column": column, "lastValue": 1, "isCalled": false, "increment": 1}))
+            .collect()
     }
 
     fn gzip_lines(objs: &[Value]) -> Vec<u8> {
@@ -1591,19 +1636,57 @@ mod tests {
             {"table": "members", "column": "backup_identity", "lastValue": 17, "isCalled": false, "increment": 3},
             {"table": "guild_settings", "column": "cas_version", "lastValue": -9, "isCalled": true, "increment": -1},
             {"table": "xp_awards", "column": "id", "lastValue": i64::MAX, "isCalled": true, "increment": 1},
+            {"table": "music_favorites", "column": "id", "lastValue": 6, "isCalled": true, "increment": 1},
+            {"table": "music_playlists", "column": "id", "lastValue": 1, "isCalled": false, "increment": 1},
         ]);
         let marks = inspect_bytes(&gzip_lines(&objs))
             .unwrap()
             .manifest
             .sequence_marks;
         let next: Vec<_> = marks.iter().map(SequenceMark::next).collect();
-        assert_eq!(next, vec![Some(42), Some(17), Some(-10), None]);
-        let manifest = inspect_bytes(&gzip_lines(&empty_dump())).unwrap().manifest;
+        assert_eq!(
+            next,
+            vec![Some(42), Some(17), Some(-10), None, Some(7), Some(1)]
+        );
+        let mut unmarked = empty_dump();
+        unmarked[0]["version"] = serde_json::json!(21);
+        unmarked[0]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("sequenceMarks");
+        let manifest = inspect_bytes(&gzip_lines(&unmarked)).unwrap().manifest;
         assert!(manifest.sequence_marks.is_empty());
         assert!(serde_json::to_value(&manifest)
             .unwrap()
             .get("sequenceMarks")
             .is_none());
+    }
+
+    #[test]
+    fn music_positions_are_required_from_v22_and_optional_before() {
+        let both = rowless_marks();
+        let marks = both.as_array().unwrap();
+        for (kept, missing) in [
+            (vec![], "music_favorites.id, music_playlists.id"),
+            (vec![marks[0].clone()], "music_playlists.id"),
+            (vec![marks[1].clone()], "music_favorites.id"),
+        ] {
+            let mut objs = empty_dump();
+            objs[0]["sequenceMarks"] = kept.into();
+            let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
+            let expected = format!("manifest has no sequence mark for {missing}");
+            assert_eq!(err.to_string(), expected);
+            objs[0]["version"] = serde_json::json!(21);
+            let old = inspect_bytes(&gzip_lines(&objs)).unwrap().manifest;
+            assert_eq!(old.missing_rowless_allocators().join(", "), missing);
+        }
+        let mut row = empty_dump();
+        row.insert(
+            1,
+            serde_json::json!({"kind": "row", "table": "music_favorites", "data": {"id": "1"}}),
+        );
+        let err = inspect_bytes(&gzip_lines(&row)).unwrap_err();
+        assert!(err.to_string().contains("not a table this backup format"));
     }
 
     #[test]
@@ -1621,6 +1704,8 @@ mod tests {
             serde_json::json!([1]),
             serde_json::json!([good.clone(), good.clone()]),
             with("table", serde_json::json!("website_users")),
+            with("table", serde_json::json!("gateway_onboarding_jobs")),
+            serde_json::json!([{"table": "music_favorites", "column": "other", "lastValue": 1, "isCalled": true, "increment": 1}]),
             with("table", Value::Null),
             with("column", serde_json::json!("")),
             with("column", serde_json::json!(1)),
@@ -1636,6 +1721,8 @@ mod tests {
         cases.push(serde_json::json!([missing]));
         for marks in cases {
             let mut objs = empty_dump();
+            // v21, so no case is refused only because it lacks the music marks.
+            objs[0]["version"] = serde_json::json!(21);
             objs[0]["sequenceMarks"] = marks.clone();
             let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
             assert!(err.to_string().contains("sequence"), "{marks}: {err}");
