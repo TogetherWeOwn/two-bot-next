@@ -10,6 +10,7 @@ use std::time::Duration;
 use sqlx::{Pool, Postgres};
 use tokio::time::Instant;
 use two_bot_core::send_admission::AdmissionError;
+use two_bot_core::sticky::{store, ClaimGrant};
 
 use crate::executor::{ActionExecutor, DiscordError, BLOCKED_RETRY_SLEEP_MS};
 use crate::ratelimit_guard::GuardError;
@@ -20,13 +21,14 @@ pub const REFUSED_STICKY_WAIT_MS: u64 = 500;
 
 /// Proof that the post made under one claim is not in the channel.
 ///
-/// It lifts the fence of that claim only, and only once. Code outside this module
-/// can't make one:
+/// It lifts the fence of that claim only. No other post is made under the claim, so the
+/// proof stays true. Code outside this module can't make one:
 ///
 /// ```compile_fail,E0451
 /// use two_bot_discord::repost::NotPosted;
 /// let forged = NotPosted { claim_token: "claim".to_owned() };
 /// ```
+#[derive(Clone)]
 pub struct NotPosted {
     claim_token: String,
 }
@@ -176,17 +178,43 @@ fn refused_by_lane(error: &DiscordError) -> bool {
     .any(|refusal| detail == &refusal.to_string()))
 }
 
+/// The database did not say whether it gave the claim. The caller posts only after it has the
+/// claim, so nothing was posted under this one.
+pub struct UnclearClaim {
+    pub error: sqlx::Error,
+    pub not_posted: NotPosted,
+}
+
+/// Claim a sticky for the only post under a new `claim_token`.
+pub async fn claim_sticky(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    channel_id: &str,
+    claim_token: &str,
+    now_ms: i64,
+) -> Result<Option<ClaimGrant>, UnclearClaim> {
+    store::claim_sticky_post(pool, guild_id, channel_id, claim_token, now_ms)
+        .await
+        .map_err(|error| UnclearClaim {
+            error,
+            not_posted: NotPosted::under(claim_token),
+        })
+}
+
 /// Release the sticky claim that `not_posted` was made under, so the next message in
-/// the channel can post the sticky again. A newer claim is left alone.
+/// the channel can post the sticky again. A newer claim is left alone. The proof says
+/// nothing about an older attempt: without `claimed_at`, the outcome of its post is
+/// unknown, and the sticky stays locked for an administrator. Returns whether the claim was
+/// still there. After an error, call it again.
 pub async fn release_sticky_post(
     pool: &Pool<Postgres>,
     guild_id: &str,
     channel_id: &str,
     not_posted: NotPosted,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<bool, sqlx::Error> {
+    let released = sqlx::query(
         "UPDATE sticky_messages SET claim_token = NULL, claimed_at = NULL,
-           delivery_uncertain = FALSE
+           delivery_uncertain = claimed_at IS NULL
           WHERE guild_id = $1 AND channel_id = $2 AND claim_token = $3",
     )
     .bind(guild_id)
@@ -194,7 +222,7 @@ pub async fn release_sticky_post(
     .bind(not_posted.claim_token)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(released.rows_affected() > 0)
 }
 
 /// End the cleanup of a message that is gone, and the wait for it. A sticky that waited only

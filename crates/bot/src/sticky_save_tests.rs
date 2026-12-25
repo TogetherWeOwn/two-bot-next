@@ -23,7 +23,7 @@ const REMOVE: &str = "DELETE FROM sticky_messages";
 
 /// What happens to a statement when the connection breaks.
 #[derive(Clone, Copy)]
-enum Break {
+pub(super) enum Break {
     /// The database runs it, but the bot does not get the answer.
     AnswerLost,
     /// It never reaches the database.
@@ -34,7 +34,7 @@ enum Break {
 use Break::{AnswerLost, Late, Lost};
 
 /// Passes everything on between the bot and its database, except what `breaks` says.
-struct Relay {
+pub(super) struct Relay {
     breaks: Mutex<VecDeque<Break>>,
     statement: &'static str,
     /// No connection reaches the database after the first break.
@@ -59,7 +59,7 @@ async fn on(signal: &watch::Sender<bool>) {
 
 impl Relay {
     /// A bot of `world` that reaches the database through the relay.
-    async fn between(
+    pub(super) async fn between(
         world: &mut World,
         statement: &'static str,
         breaks: &[Break],
@@ -143,7 +143,7 @@ impl Relay {
         on(&self.away).await;
     }
 
-    fn end_the_outage(&self) {
+    pub(super) fn end_the_outage(&self) {
         self.away.send_replace(false);
     }
 }

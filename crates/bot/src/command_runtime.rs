@@ -113,7 +113,7 @@ use two_bot_discord::{
 use two_bot_discord::{
     executor::{InteractionAck, BLOCKED_RETRY_SLEEP_MS, MODERATION_TIMEOUT_MS},
     interactions::text_response,
-    repost::{release_sticky_post, FailedPost, GoneSticky, NotPosted},
+    repost::{claim_sticky, release_sticky_post, FailedPost, GoneSticky, NotPosted, UnclearClaim},
 };
 
 use crate::activation::BootActivation;
@@ -123,7 +123,7 @@ use crate::db_log::{
 use crate::interaction_admission::{
     accepts_busy_reply, is_privileged, UserSlots, BUSY_REPLY, PER_USER_IN_FLIGHT,
 };
-use crate::sticky_cleanup::StickyCleanup;
+use crate::sticky_cleanup::{StickyCleanup, SAVE_PAUSE};
 
 /// Audit-log reason for retiring the previous sticky (legacy audits carry a
 /// free-text reason; kept short — `audit_reason` caps at 512 chars).
@@ -141,6 +141,8 @@ pub(crate) const UNCERTAIN_DELIVERY_CODE: &str = "sticky_delivery_uncertain";
 pub(crate) const UNCERTAIN_DELIVERY_NEXT_ACTION: &str = "inspect_channel_before_sticky_reset";
 /// Reason for the `/sticky-remove` Discord cleanup delete.
 const REMOVE_REASON: &str = "sticky-remove";
+/// The bot gives a claim back once more after this time, in case the database got it late.
+const LATE_CLAIM: Duration = Duration::from_secs(60);
 /// Safe reply when the store fails — never leak sqlx internals to Discord.
 const STORE_FAILURE_REPLY: &str = "Sticky command failed; try again.";
 /// Same shape for the feed slice's store failures.
@@ -2531,15 +2533,14 @@ impl CommandRuntime {
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
         let claim_token = format!("s{attempt:x}");
         let Some(grant) =
-            (match store::claim_sticky_post(&self.pool, &guild_id, &channel_id, &claim_token, now)
-                .await
-            {
+            (match claim_sticky(&self.pool, &guild_id, &channel_id, &claim_token, now).await {
                 Ok(grant) => grant,
-                Err(err) => {
+                Err(UnclearClaim { error, not_posted }) => {
                     warn!(
-                        reason = db_class(&err),
-                        "sticky claim failed; skipping activity"
+                        reason = db_class(&error),
+                        "sticky claim failed; giving it back before another try"
                     );
+                    self.give_back_claim(channel, not_posted, Some(message));
                     return ActivityOutcome::None;
                 }
             })
@@ -2644,7 +2645,8 @@ impl CommandRuntime {
                 // mutation). Timeouts, transport losses and ambiguous
                 // statuses re-arm the fence: the post may be live.
                 if let Some(not_posted) = not_posted {
-                    self.release(&guild_id, &channel_id, not_posted).await;
+                    let waits = no_turn.then_some(message);
+                    self.release(channel, not_posted, waits).await;
                     if !already_audited {
                         self.audit(
                             &guild_id,
@@ -3367,16 +3369,56 @@ impl CommandRuntime {
         tried
     }
 
-    /// Release this attempt's claim after a definitive outcome; failure
-    /// leaves the delivery fence armed for an administrator reset (the claim
-    /// itself still expires in 60s, but expiry no longer authorizes a post).
-    async fn release(&self, guild_id: &str, channel_id: &str, not_posted: NotPosted) {
-        if let Err(err) = release_sticky_post(&self.pool, guild_id, channel_id, not_posted).await {
+    /// Release this attempt's claim after a definitive outcome. The delivery fence stays
+    /// armed until the database has taken that.
+    async fn release(&self, channel: u64, not_posted: NotPosted, waits: Option<u64>) {
+        let (guild_id, channel_id) = (self.guild_id.to_string(), channel.to_string());
+        let released =
+            release_sticky_post(&self.pool, &guild_id, &channel_id, not_posted.clone()).await;
+        if let Err(err) = released {
             warn!(
                 reason = db_class(&err),
                 "sticky claim release failed; uncertainty fence retained"
             );
+            self.give_back_claim(channel, not_posted, waits);
         }
+    }
+
+    /// Give back the claim of an attempt that posted nothing, however long the database is
+    /// away. After that, look at the sticky again for the message that `waits`.
+    fn give_back_claim(&self, channel: u64, not_posted: NotPosted, waits: Option<u64>) {
+        let Some(runtime) = self.weak_self.upgrade() else {
+            return;
+        };
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped {
+            return;
+        }
+        let task = tokio::spawn(async move {
+            let (guild_id, channel_id) = (runtime.guild_id.to_string(), channel.to_string());
+            // The claim can still be on its way when its connection breaks.
+            for wait in [SAVE_PAUSE.0, LATE_CLAIM] {
+                tokio::time::sleep(wait).await;
+                let mut pause = SAVE_PAUSE.0;
+                let was_claimed = loop {
+                    let proof = not_posted.clone();
+                    match release_sticky_post(&runtime.pool, &guild_id, &channel_id, proof).await {
+                        Ok(was_claimed) => break was_claimed,
+                        Err(err) => warn!(
+                            reason = db_class(&err),
+                            "sticky claim not given back; asking the database again"
+                        ),
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause = SAVE_PAUSE.1.min(pause * 2);
+                };
+                if let Some(message) = waits.filter(|_| was_claimed || wait < LATE_CLAIM) {
+                    runtime.repost_sticky_later(channel, message, POST_TIMEOUT);
+                }
+            }
+        });
+        tasks.sticky_tasks.retain(|task| !task.is_finished());
+        tasks.sticky_tasks.push(task.abort_handle());
     }
 
     /// Re-arm the delivery fence on any uncertain outcome — the claim's
