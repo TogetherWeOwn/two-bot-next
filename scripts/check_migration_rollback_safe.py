@@ -41,6 +41,9 @@ LITERAL = (
 LITERAL_RE = re.compile(LITERAL, re.S)
 LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
 LITERAL_OR_ALTER_RE = re.compile(LITERAL + r"|;|\b(?i:ALTER\s+TABLE)\b", re.S)
+CONCAT_RE = re.compile(r"(?:\s*::\s*[\w.]+(?:\s*\([\d\s,]*\)|\s*\[\d*\])*)*\s*\|\|\s*")
+VALUE_TOKEN_RE = re.compile(LITERAL + r"|\s*[(\[]|[\w$.]+|.", re.S)
+UNKNOWN_PART = "\nunresolved\n"
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
     rf"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
@@ -119,35 +122,83 @@ def unquote_literal(literal):
     return None
 
 
-def _strip_inside_literal(literal):
-    text = literal.group()
-    if text.startswith('"'):
-        return text
-    if text[0] in "eE":
+def literal_text(literal):
+    """The text of any string literal, with the common E'' escapes decoded."""
+    if literal[0] in "eE":
         escapes = {"n": "\n", "r": "\r", "t": "\t", "'": "''"}
-        text = re.sub(r"\\(.)", lambda e: escapes.get(e.group(1), e.group(1)), text[1:], flags=re.S)
-    return "'" + readable_sql(unquote_literal(text)) + "'"
+        literal = re.sub(r"\\(.)", lambda e: escapes.get(e.group(1), e.group(1)), literal[1:], flags=re.S)
+    return unquote_literal(literal)
+
+
+def value_end(sql, start):
+    """Where the value at start ends: x, "x", f(x), x[1], (x) or CASE ... END. Returns start for anything else."""
+    end = start
+    depth = 0
+    for token in VALUE_TOKEN_RE.finditer(sql, start):
+        text = token.group().strip().upper()
+        if text in ("(", "[", "CASE"):
+            depth += 1
+        elif text == ";" or (depth == 0 and not re.match(r'[\w$."]', text)):
+            break
+        elif text in (")", "]", "END"):
+            depth -= 1
+        end = token.end()
+    return end
+
+
+def read_concatenation(sql, literal):
+    """Read 'a' || x || 'b', starting at its first literal. Returns every SQL text to check, and where it ends.
+
+    A part that is not a string can be anything: a name, nothing, or the newline that ends a comment. It is read as a
+    name on its own line, as the strings inside it (CASE ... THEN ', DROP COLUMN c' END), and alone.
+    """
+    named = [literal_text(literal.group())]
+    filled = named[:]
+    alone = []
+    pos = literal.end()
+    while concat := CONCAT_RE.match(sql, pos):
+        part = LITERAL_RE.match(sql, concat.end())
+        if part and not part.group().startswith('"'):
+            pos = part.end()
+            named.append(literal_text(part.group()))
+            filled.append(named[-1])
+            continue
+        end = value_end(sql, concat.end())
+        if end == concat.end():
+            break
+        pos = end
+        alone.append(sql[concat.end() : pos])
+        strings = [literal_text(s.group()) for s in LITERAL_RE.finditer(alone[-1]) if not s.group().startswith('"')]
+        named.append(UNKNOWN_PART)
+        filled.append("\n".join(filter(None, strings)) or UNKNOWN_PART)
+    return dict.fromkeys(["".join(named), "".join(filled), *alone]), pos
 
 
 def readable_sql(sql):
     """Blank comments, and empty the strings of ALTER TABLE statements, so that ";", "," and "(" can be read as SQL.
 
     A string in an ALTER TABLE statement is a value, such as DEFAULT ';'. Any other string can hold SQL (a DO body or
-    EXECUTE text), so its text stays and gets the same treatment.
+    EXECUTE text), so its text stays and gets the same treatment, after joining it with the strings that || adds to it.
     """
+    sql = strip_sql_comments(sql)
+    out = []
+    pos = 0
     in_alter_table = False
-
-    def visit(token):
-        nonlocal in_alter_table
+    while token := LITERAL_OR_ALTER_RE.search(sql, pos):
+        out.append(sql[pos : token.start()])
         text = token.group()
+        pos = token.end()
         if text == ";" or text[0] in "aA":
             in_alter_table = text != ";"
-            return text
-        if in_alter_table and not text.startswith('"'):
-            return "''"
-        return _strip_inside_literal(token)
-
-    return LITERAL_OR_ALTER_RE.sub(visit, strip_sql_comments(sql))
+            out.append(text)
+        elif text.startswith('"'):
+            out.append(text)
+        elif in_alter_table:
+            out.append("''")
+        else:
+            texts, pos = read_concatenation(sql, token)
+            out.append("'" + "; ".join(map(readable_sql, texts)) + "'")
+    return "".join(out) + sql[pos:]
 
 
 def bare(name):
@@ -203,7 +254,7 @@ def findings(sql):
                 if re.search(r"\bNOT\s+NULL\b", rest, re.I) and not serial and not re.search(
                         r"\b(?:DEFAULT|GENERATED|IDENTITY)\b", rest, re.I):
                     found.append(("not-null", bare(add.group(1))))
-    return found
+    return list(dict.fromkeys(found))
 
 
 def _existing_source_paths(base, cwd=None):
