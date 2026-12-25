@@ -265,7 +265,7 @@ async fn rank_rescans_after_a_stale_handoff_or_a_failed_counter_tick() {
             .bind(guild).bind((9100 + index).to_string()).bind(start).execute(db.pool()).await.unwrap();
     }
 
-    let roster_watch: &'static RosterWatch = Box::leak(Box::new(RosterWatch::default()));
+    let roster_watch = RosterWatch::leaked_live();
     for (handoff_guild, age, failed_counter, current_generation) in [
         (
             guild,
