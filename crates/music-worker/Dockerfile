@@ -13,12 +13,11 @@ RUN sed -Ei 's@http://deb.debian.org/(debian[^ ]*)@https://snapshot.debian.org/a
 # Discord libdave v1.3.0/cpp and the MLS++ revision in its OpenSSL 3 overlay.
 ADD --checksum=sha256:7e1e3950e3b87bec716db21a7ded4521674988b97319e8a192045127e4d601a3 https://codeload.github.com/discord/libdave/tar.gz/b5463c443df74db75a713c775b09a847621e6d62 libdave.tar.gz
 ADD --checksum=sha256:7a9d6318627e548903bc65c3dc5a4de4a90290983efea9a49af8561ed3f999f5 https://codeload.github.com/cisco/mlspp/tar.gz/1cc50a124a3bc4e143a787ec934280dc70c1034d mlspp.tar.gz
-# A Welcome's ratchet tree can be tens of MiB of native nodes in a few KiB of blank
-# bytes, a nested or JSON credential costs gigabytes or overflows the stack, and a Commit
-# of two-byte proposal references costs tens of MiB. The patch refuses a tree past 8191
-# nodes, every non-basic credential (#3019) and a Commit past 4096 proposals (#3331); the
-# test after the build proves all three. The libdave patch checks each message of a
-# proposals list before it decodes the next, so a list of commits stops at the first (#3669).
+# One 256 KiB voice gateway message can cost far more than its size to decode. The MLS++
+# patch refuses a tree past 8191 nodes, every non-basic credential (#3019), a Commit past
+# 4096 proposals (#3331) and malformed unmerged leaves, which are quadratic to validate.
+# The libdave patch checks each proposal before it decodes the next (#3669). The tests
+# after the build prove these bounds.
 COPY crates/music-worker/native/*.patch /native-patches/
 RUN mkdir mlspp libdave \
     && tar -xf mlspp.tar.gz --strip-components=1 -C mlspp \
