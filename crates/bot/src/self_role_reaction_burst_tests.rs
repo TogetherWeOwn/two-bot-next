@@ -1,0 +1,320 @@
+//! Quick reactions on a role menu, through the real dispatch, admission, store
+//! and role execution. Only Discord is doubled. Every scenario dispatches its
+//! reactions back to back, so most of them share one millisecond.
+
+#![cfg(test)]
+
+use super::*;
+use crate::{
+    command_runtime::{CommandRuntime, DISPATCH_LIMITS, LANE_REACTIONS},
+    interaction_admission::PER_USER_IN_FLIGHT,
+    self_role_handlers::tests::reaction,
+};
+use twilight_gateway::Event;
+use twilight_model::{
+    channel::message::EmojiReactionType,
+    gateway::payload::incoming::{ReactionAdd, ReactionRemove},
+    id::Id,
+};
+use two_bot_core::{InteractionRouter, RouterGates};
+
+/// Role `n` of the menu is `FIRST_ROLE + n`, picked with the nth emoji.
+const FIRST_ROLE: u64 = 100_000_000_000_000_100;
+const EMOJI: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+/// Long enough that a burst is still running when its last reaction arrives.
+const DISCORD_DELAY: Duration = Duration::from_millis(100);
+const MEMBER: u64 = 100_000_000_000_000_002;
+
+type Held = Arc<Mutex<HashMap<String, BTreeSet<String>>>>;
+
+struct Burst {
+    pool: PgPool,
+    held: Held,
+    mock: MockRest,
+    command: Arc<CommandRuntime>,
+}
+
+impl Burst {
+    async fn new(pool: PgPool, exclusive: bool) -> TestResult<Self> {
+        for migration in [
+            include_str!("../../cutover/migrations/0449_self_role_ticket_acknowledgement.sql"),
+            include_str!("../../cutover/migrations/0330_guild_settings.sql"),
+        ] {
+            sqlx::raw_sql(migration).execute(&pool).await?;
+        }
+        let held = Held::default();
+        let state = Arc::clone(&held);
+        let mock = MockRest::with_responder(move |request| discord(&state, request)).await;
+        let executor = ActionExecutor::with_proxy_and_moderation_timeout(
+            "fixture-token".into(),
+            Some(mock.origin()),
+            RENDEZVOUS,
+        )?;
+        let feature = SelfRoleRuntime {
+            store: SelfRoleStore::new(pool.clone()),
+            executor: executor.clone(),
+            guild_id: GUILD.into(),
+            bot_id: BOT.into(),
+        };
+        let mut panel = catalogue(PanelMode::Reaction, exclusive, "burst");
+        panel.options = EMOJI
+            .iter()
+            .zip(FIRST_ROLE..)
+            .map(|(emoji, role)| option(emoji, &role.to_string(), emoji))
+            .collect();
+        let service = Arc::new(recovery_service(feature, &panel)?);
+        let router = InteractionRouter::new(RouterGates {
+            configured_guild: Some(GUILD.parse()?),
+            scorecard: false,
+            automations: false,
+            announcements: false,
+            moderation: false,
+            voice: false,
+            voice_assistant: false,
+            tickets: false,
+            self_roles: true,
+            onboarding_picker: false,
+            session_picker: false,
+        });
+        let command = CommandRuntime::new_with_self_roles(
+            pool.clone(),
+            executor,
+            router,
+            GUILD.parse()?,
+            false,
+            service,
+        );
+        Ok(Self {
+            pool,
+            held,
+            mock,
+            command,
+        })
+    }
+
+    fn react(&self, member: u64, emoji: &str, add: bool) -> bool {
+        let mut reaction = reaction();
+        reaction.user_id = Id::new(member);
+        reaction.emoji = EmojiReactionType::Unicode { name: emoji.into() };
+        self.command.dispatch(&if add {
+            Event::ReactionAdd(Box::new(ReactionAdd(reaction)))
+        } else {
+            Event::ReactionRemove(Box::new(ReactionRemove(reaction)))
+        })
+    }
+
+    /// `+a` adds the reaction for role a, `-a` removes it.
+    fn burst(&self, member: u64, actions: &[&str]) {
+        for action in actions {
+            let (sign, emoji) = action.split_at(1);
+            assert!(self.react(member, emoji, sign == "+"), "{action} refused");
+        }
+    }
+
+    /// Wait until the reaction lane is idle and `rows` changes are settled.
+    /// Returns the most lane slots seen in use. A shortfall is reported by the
+    /// caller's assertions, not by a timeout here.
+    async fn settle(&self, rows: i64) -> TestResult<usize> {
+        let mut most = 0;
+        let mut idle_since = tokio::time::Instant::now();
+        loop {
+            let busy = self.command.lane_in_flight(LANE_REACTIONS);
+            most = most.max(busy);
+            if busy > 0 {
+                idle_since = tokio::time::Instant::now();
+            } else {
+                let settled: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM self_role_audit WHERE outcome <> 'processing'",
+                )
+                .fetch_one(&self.pool)
+                .await?;
+                if settled >= rows || idle_since.elapsed() > Duration::from_secs(2) {
+                    return Ok(most);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn held(&self, member: u64) -> String {
+        let held = self.held.lock().unwrap();
+        let Some(roles) = held.get(&member.to_string()) else {
+            return String::new();
+        };
+        EMOJI
+            .iter()
+            .zip(FIRST_ROLE..)
+            .filter(|(_, role)| roles.contains(&role.to_string()))
+            .map(|(emoji, _)| *emoji)
+            .collect()
+    }
+
+    /// `option:outcome` for every history row, in the order the bot accepted them.
+    async fn history(&self) -> TestResult<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT option_key || ':' || outcome FROM self_role_audit
+             ORDER BY event_order COLLATE \"C\"",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+}
+
+fn discord(held: &Held, request: &RestRequest) -> ScriptedResponse {
+    let Some(path) = request.path.strip_prefix("/api/v10") else {
+        return ScriptedResponse::status(404);
+    };
+    let members = format!("/guilds/{GUILD}/members/");
+    if let Some(rest) = path.strip_prefix(&members) {
+        let mut held = held.lock().unwrap();
+        match (request.method.as_str(), rest.split_once("/roles/")) {
+            ("GET", None) if rest == BOT => ScriptedResponse::json(
+                200,
+                json!({"user":{"id":BOT,"bot":true},"roles":[BOT_ROLE]}),
+            ),
+            ("GET", None) => {
+                let roles = held.entry(rest.to_owned()).or_default();
+                ScriptedResponse::json(200, json!({"user":{"id":rest},"roles":roles}))
+            }
+            ("PUT", Some((member, role))) => {
+                held.entry(member.to_owned())
+                    .or_default()
+                    .insert(role.to_owned());
+                ScriptedResponse::status(204)
+            }
+            ("DELETE", Some((member, role))) => {
+                held.entry(member.to_owned()).or_default().remove(role);
+                ScriptedResponse::status(204)
+            }
+            _ => ScriptedResponse::status(404),
+        }
+    } else if path == format!("/guilds/{GUILD}/roles") {
+        let mut roles = vec![
+            json!({"id":GUILD,"permissions":"1024","position":0,"managed":false,"color":0}),
+            json!({"id":BOT_ROLE,"permissions":"268435456","position":10,"managed":true,"color":0}),
+        ];
+        for role in (FIRST_ROLE..).take(EMOJI.len()) {
+            roles.push(json!({"id":role.to_string(),"permissions":"0","position":2,"managed":false,"color":0}));
+        }
+        ScriptedResponse::json(200, json!(roles))
+    } else if path == format!("/guilds/{GUILD}/channels") {
+        ScriptedResponse::json(
+            200,
+            json!([{"id":CHANNEL,"guild_id":GUILD,"name":"games","permission_overwrites":[]}]),
+        )
+    } else if path == format!("/channels/{CHANNEL}/messages/{MESSAGE}") {
+        ScriptedResponse::json(200, json!({"id":MESSAGE,"channel_id":CHANNEL}))
+            .delayed(DISCORD_DELAY)
+    } else {
+        ScriptedResponse::status(404)
+    }
+}
+
+#[tokio::test]
+async fn five_quick_picks_give_five_roles() -> TestResult {
+    isolated(|pool| async move { five_quick(pool, "+", "assigned", "abcde").await }).await
+}
+
+#[tokio::test]
+async fn five_quick_removals_take_five_roles_off() -> TestResult {
+    isolated(|pool| async move { five_quick(pool, "-", "removed", "").await }).await
+}
+
+async fn five_quick(pool: PgPool, sign: &str, outcome: &str, held: &str) -> TestResult {
+    let menu = Burst::new(pool, false).await?;
+    if sign == "-" {
+        let roles = (FIRST_ROLE..).take(5).map(|role| role.to_string());
+        let mut held = menu.held.lock().unwrap();
+        held.insert(MEMBER.to_string(), roles.collect());
+    }
+    for emoji in &EMOJI[..5] {
+        menu.react(MEMBER, emoji, sign == "+");
+    }
+    let most = menu.settle(5).await?;
+    assert_eq!(menu.held(MEMBER), held);
+    let expected = EMOJI[..5].iter().map(|emoji| format!("{emoji}:{outcome}"));
+    assert_eq!(menu.history().await?, expected.collect::<Vec<_>>());
+    assert!(most <= PER_USER_IN_FLIGHT, "{most} slots for one member");
+    assert_eq!(menu.command.dispatch_drops_total(LANE_REACTIONS), 0);
+    menu.mock.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_last_quick_action_on_each_role_wins() -> TestResult {
+    isolated(|pool| async move {
+        let menu = Burst::new(pool, false).await?;
+        menu.burst(MEMBER, &["+a", "-a", "+b", "-b", "+b"]);
+        menu.settle(5).await?;
+        assert_eq!(menu.held(MEMBER), "b");
+        let expected = [
+            "a:assigned",
+            "a:removed",
+            "b:assigned",
+            "b:removed",
+            "b:assigned",
+        ];
+        assert_eq!(menu.history().await?, expected);
+        menu.mock.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
+/// On a single-choice menu a member often adds the new choice before taking the
+/// old one off. The late removal must not cancel the new choice.
+#[tokio::test]
+async fn a_quick_switch_on_a_single_choice_menu_keeps_the_new_choice() -> TestResult {
+    isolated(|pool| async move {
+        let menu = Burst::new(pool, true).await?;
+        menu.burst(MEMBER, &["+a", "+b", "-a"]);
+        menu.settle(3).await?;
+        assert_eq!(menu.held(MEMBER), "b", "{:?}", menu.history().await?);
+        menu.mock.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
+/// A burst leaves lane slots for others and a member slot for a button. After
+/// the gateway stops, no waiting pick starts.
+#[tokio::test]
+async fn a_burst_leaves_room_and_stops_with_the_gateway() -> TestResult {
+    isolated(|pool| async move {
+        let menu = Burst::new(pool, false).await?;
+        let running = || menu.command.lane_in_flight(LANE_REACTIONS);
+        menu.burst(MEMBER, &["+a", "+b", "+c", "+d", "+e", "+f"]);
+        assert!(running() < PER_USER_IN_FLIGHT);
+        assert!(menu.command.acquire_user_slot_for_test(MEMBER).is_some());
+        let before = running();
+        menu.burst(MEMBER + 1000, &["+a"]);
+        assert_eq!(running(), before + 1);
+        drop(menu.command.dispatch_guard());
+        assert!(menu.settle(7).await? <= before + 1);
+        let started = menu.mock.requests().len();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(menu.mock.requests().len(), started);
+        assert_eq!(menu.held(MEMBER), "");
+        menu.mock.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_full_lane_delays_a_pick_and_does_not_lose_it() -> TestResult {
+    isolated(|pool| async move {
+        let menu = Burst::new(pool, false).await?;
+        for _ in 0..DISPATCH_LIMITS[LANE_REACTIONS] {
+            let hold = Duration::from_millis(300);
+            assert!(menu.command.hold_lane_for_test(LANE_REACTIONS, hold));
+        }
+        menu.burst(MEMBER, &["+a"]);
+        menu.settle(1).await?;
+        assert_eq!(menu.held(MEMBER), "a");
+        assert_eq!(menu.history().await?, ["a:assigned"]);
+        menu.mock.shutdown().await;
+        Ok(())
+    })
+    .await
+}

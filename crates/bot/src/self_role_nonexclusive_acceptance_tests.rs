@@ -17,6 +17,8 @@
 
 #![cfg(test)]
 
+#[path = "self_role_reaction_burst_tests.rs"]
+mod reaction_burst;
 #[path = "self_role_refusal_acceptance_tests.rs"]
 mod refusal_acceptance;
 
