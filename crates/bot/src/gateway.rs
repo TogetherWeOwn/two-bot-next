@@ -1206,6 +1206,9 @@ struct PendingGatewayCommit {
     write: FunnelDispatch,
     deadline: std::time::Duration,
     timer: crate::gateway_metrics::DispatchTimer,
+    /// The award store already wrote for this dispatch. Commit its checkpoint before
+    /// the next one is applied, so that a replay repeats one such write at most.
+    award_saved: bool,
 }
 
 /// Covers stream termination, receive/checkpoint failures and task
@@ -1531,6 +1534,7 @@ fn apply_dispatch<I: InviteSource>(
     let mut event_capture = None;
     let mut music_departure = None;
     let mut lifecycle = Vec::new();
+    let mut award_saved = false;
     if let Some((guild, mut row)) = lifecycle_message {
         crate::gateway_lifecycle_capture::attribute_message(&mut row, pipeline.cache(), guild);
         lifecycle.push(row);
@@ -1633,9 +1637,13 @@ fn apply_dispatch<I: InviteSource>(
                 deadline,
                 async {
                     match pipeline.drain(requests).await {
-                        Ok(_) => Ok(()),
+                        Ok(awards) => {
+                            award_saved = !awards.is_empty();
+                            Ok(())
+                        }
                         Err(error) => {
                             let committed_awards = error.committed_awards().len();
+                            award_saved = committed_awards > 0;
                             let cause = crate::db_log::leveling_class(&error);
                             let error = leveling_dispatch_failure(error);
                             let code = crate::db_log::error_code(&error);
@@ -1781,6 +1789,7 @@ fn apply_dispatch<I: InviteSource>(
                 },
                 deadline,
                 timer,
+                award_saved,
             });
             return Ok(());
         }
@@ -2891,18 +2900,26 @@ pub async fn run_shard<I: InviteSource + 'static>(
 
             let operation = (|| {
                 let queued = worker.queued_len().min(FunnelDispatch::MAX_GROUP_SIZE - 1);
-                if queued == 0 || worker_voice.is_some() || pipeline.has_dispatch_side_effects() {
-                    return apply(work, None);
-                }
                 let group_messages = automod.is_none();
-                let group_voice = crate::audit_runtime::handle().is_none();
-                let Some((first, work_generation)) =
-                    work.groupable_checkpoint(group_messages, group_voice)
+                // A voice update hands work to the voice actor and can save XP
+                // and audit rows, so it keeps a checkpoint of its own.
+                let group_voice = worker_voice.is_none()
+                    && !pipeline.has_dispatch_side_effects()
+                    && crate::audit_runtime::handle().is_none();
+                let Some((first, work_generation)) = work
+                    .groupable_checkpoint(group_messages, group_voice)
+                    .filter(|_| queued > 0)
+                    .map(|(first, generation)| (first.clone(), generation))
                 else {
                     return apply(work, None);
                 };
-                let mut followups = Vec::new();
+
+                let mut pending: Vec<PendingGatewayCommit> = Vec::new();
+                let mut prepared = apply(work, Some(&mut pending));
                 for offset in (1_u64..).take(queued) {
+                    if prepared.is_err() || pending.last().is_some_and(|last| last.award_saved) {
+                        break;
+                    }
                     let expected_sequence = first.sequence.checked_add(offset);
                     let Some(next) = worker.next_if(|next| {
                         next.groupable_checkpoint(group_messages, group_voice)
@@ -2914,27 +2931,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     }) else {
                         break;
                     };
-                    followups.push(next);
-                }
-                if followups.is_empty() {
-                    return apply(work, None);
-                }
-
-                let mut pending = Vec::with_capacity(followups.len() + 1);
-                let mut prepared = Ok(());
-                for dispatch in std::iter::once(work).chain(followups) {
                     if !worker.renew_deadline() {
                         return Ok(());
                     }
-                    prepared = apply(dispatch, Some(&mut pending));
-                    if prepared.is_err() {
-                        break;
-                    }
+                    prepared = apply(next, Some(&mut pending));
                 }
                 let Some(last) = pending.last() else {
                     return prepared;
                 };
-                if !worker.renew_deadline() {
+                if !worker.renew_deadline() && !last.award_saved {
                     return prepared;
                 }
                 let session_id = last.write.session.session_id.clone();
