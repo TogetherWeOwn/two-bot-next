@@ -204,6 +204,8 @@ async fn write_counter_tables(
 /// Refuses a ranked-over-human count before opening the transaction (legacy
 /// `rank_snapshot_invariant_failed`): a finding, not a row. Rows of ranks that
 /// left the ladder are not in the snapshot, so they are kept as they were.
+/// `member_ranks` rows are written only when the member's rank changed, so
+/// their `updated_at` is the time of that change.
 pub async fn write_rank_snapshot(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -252,22 +254,42 @@ pub async fn write_rank_snapshot(
     sqlx::query("LOCK TABLE member_exclusions, member_ranks IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM member_ranks WHERE guild_id = $1")
-        .bind(guild_id)
-        .execute(&mut *tx)
-        .await?;
-    for member in &snapshot.member_ranks {
-        sqlx::query(
-            "INSERT INTO member_ranks (guild_id, member_id, rank_key, updated_at)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(guild_id)
-        .bind(&member.member_id)
-        .bind(member.rank_key.map(|k| k.key()))
-        .bind(observed_at)
-        .execute(&mut *tx)
-        .await?;
-    }
+    let (member_ids, rank_keys): (Vec<&str>, Vec<Option<&str>>) = snapshot
+        .member_ranks
+        .iter()
+        .map(|m| (m.member_id.as_str(), m.rank_key.map(|k| k.key())))
+        .unzip();
+    sqlx::query(
+        "DELETE FROM member_ranks old
+          WHERE guild_id = $1
+            AND NOT EXISTS (
+              SELECT FROM unnest($2::text[]) AS new (member_id)
+               WHERE new.member_id = old.member_id
+            )",
+    )
+    .bind(guild_id)
+    .bind(&member_ids)
+    .execute(&mut *tx)
+    .await?;
+    // The join drops unchanged ranks before the insert. Filtering them in
+    // ON CONFLICT instead would still lock, and so write, every row.
+    sqlx::query(
+        "INSERT INTO member_ranks (guild_id, member_id, rank_key, updated_at)
+         SELECT $1, new.member_id, new.rank_key, $4
+           FROM unnest($2::text[], $3::text[]) AS new (member_id, rank_key)
+           LEFT JOIN member_ranks old
+             ON old.guild_id = $1 AND old.member_id = new.member_id
+          WHERE old.member_id IS NULL OR old.rank_key IS DISTINCT FROM new.rank_key
+         ON CONFLICT (guild_id, member_id) DO UPDATE SET
+           rank_key = excluded.rank_key,
+           updated_at = excluded.updated_at",
+    )
+    .bind(guild_id)
+    .bind(&member_ids)
+    .bind(&rank_keys)
+    .bind(observed_at)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM member_exclusions WHERE guild_id = $1")
         .bind(guild_id)
         .execute(&mut *tx)
