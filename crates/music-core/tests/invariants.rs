@@ -138,8 +138,8 @@ mod music_queue {
                 }
                 queue
             };
-            every_sequence(4, OPS, || limited(fair, limit), &check);
-            every_sequence(3, OPS, finished, &check);
+            every_sequence(4, OPS, || limited(fair, limit), check);
+            every_sequence(3, OPS, finished, check);
         }
     }
 
