@@ -227,10 +227,36 @@ impl VoiceHistory {
         }
     }
 
-    fn stored_leave(&self, channel: &str, leave: SeenLeave) -> Option<usize> {
-        self.rows_of_leave(channel, leave)
-            .min_by_key(|(_, at_ms, _)| (at_ms - leave.ended_ms).abs())
-            .map(|(row, ..)| row)
+    /// `events` keeps the end of [`VisitMatch::Measures`] without a start. This process
+    /// measured it, so here it gets that start again.
+    fn stored_leave(&mut self, channel: &str, leave: SeenLeave) -> Option<usize> {
+        let distance = |(_, at_ms, _): &(usize, i64, _)| (at_ms - leave.ended_ms).abs();
+        let known = self.rows_of_leave(channel, leave).min_by_key(distance);
+        let known_row = known.map(|(row, ..)| row);
+        let Some(own_ms) = leave.started_ms else {
+            return known_row;
+        };
+        let start_ms = (self.halves.iter())
+            .filter(|h| h.half == VoiceHalf::Start && h.channel == channel)
+            .map(|h| h.at_ms)
+            .filter(|at_ms| near(*at_ms, own_ms))
+            .min_by_key(|at_ms| (at_ms - own_ms).abs());
+        if known.is_some_and(|(.., from_ms)| start_ms.is_none() || from_ms == start_ms) {
+            return known_row;
+        }
+        let started_ms = start_ms.unwrap_or(own_ms);
+        let without_a_start = self
+            .ends(channel)
+            .filter(|(_, at_ms, from_ms)| from_ms.is_none() && started_ms < *at_ms)
+            .filter(|(_, at_ms, _)| near(*at_ms, leave.ended_ms))
+            .min_by_key(distance);
+        let Some((row, ..)) = without_a_start else {
+            return known_row;
+        };
+        self.halves[row].half = VoiceHalf::End {
+            started_ms: Some(started_ms),
+        };
+        Some(row)
     }
 
     fn rows_of_leave<'a>(
@@ -425,7 +451,8 @@ impl VoiceHistory {
     /// leave is an old one too, because a process stores in order. With both starts known the
     /// nearer visit counts, because that process can have missed the whole visit.
     fn is_last_visit(&self, visit: &Visit, started_ms: i64, ended_ms: Option<i64>) -> bool {
-        let Some((row, last)) = self.last_leave.filter(|(row, _)| visit.start < *row) else {
+        let is_before = |row: usize| visit.start < row || visit.end == Some(row);
+        let Some((row, last)) = self.last_leave.filter(|(row, _)| is_before(*row)) else {
             return false;
         };
         let channel = &self.get(row).channel;
@@ -1241,6 +1268,33 @@ mod tests {
         assert_eq!(leave, VisitMatch::Both { started_ms: 507 });
         let stored = vec![(0, None), (507, Some(61_507))];
         assert_eq!(table.visits(), (stored, vec![107]));
+    }
+
+    #[test]
+    fn a_return_is_kept_after_an_end_that_another_process_stored() {
+        for end in [UNKNOWN, measured_from(0)] {
+            for (start_of_return, join, leave_again) in [
+                (None, VisitMatch::New, VisitMatch::EndOf { start: 2 }),
+                (
+                    Some(3_200),
+                    VisitMatch::Repeat,
+                    VisitMatch::Both { started_ms: 1_700 },
+                ),
+            ] {
+                let mut table = Table::new(&[]);
+                table.push(A, 3_000, end);
+                if let Some(at_ms) = start_of_return {
+                    table.push(A, at_ms, VoiceHalf::Start);
+                }
+                table.push(A, 0, VoiceHalf::Start);
+                let seen = leave(0, 1_500);
+                let found = [
+                    table.store_after(seen, A, 1_700, VoiceHalf::Start),
+                    table.store_after(seen, A, 2_100, measured_from(1_700)),
+                ];
+                assert_eq!(found, [join, leave_again], "{end:?}, {start_of_return:?}");
+            }
+        }
     }
 
     /// Two processes, each late in its own way, connecting and stopping at any

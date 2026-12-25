@@ -2410,6 +2410,50 @@ async fn an_end_that_the_old_process_stored_is_not_stored_again() {
     .await;
 }
 
+/// The old process knows the member only from its list, and stamps the leave after the
+/// return that the new one saw.
+#[tokio::test]
+async fn a_return_after_an_end_without_a_start_is_kept() {
+    const FRAMES: [Frame; 3] = [(None, 1_500), (ONE, 1_700), (None, 4_000)];
+    with_db(async |db| {
+        let mut report = Report::new(LATE);
+        for commit in COMMITS {
+            for by_old in 1..=FRAMES.len() {
+                let mut steps = vec![
+                    (1, Snapshot(None, EARLIER)),
+                    (1, Voice(ONE, 0)),
+                    (0, Snapshot(ONE, 1_000)),
+                ];
+                for (index, (channel, at_ms)) in FRAMES.into_iter().enumerate() {
+                    if index < by_old {
+                        steps.push((0, Voice(channel, at_ms)));
+                    }
+                    steps.push((1, Voice(channel, at_ms)));
+                }
+                let member = report.next_member();
+                hand_over(&db.pool, [LATE, 0], commit, member, steps).await;
+                let returned = (ONE, 1_700, Some(4_000));
+                let facts = Expected {
+                    visits: vec![(ONE, 0, Some(1_500)), returned],
+                    loose_ends: vec![],
+                    seconds: None,
+                };
+                let events = Expected {
+                    visits: vec![(ONE, 0, None), returned],
+                    loose_ends: vec![(ONE, 1_500)],
+                    seconds: None,
+                };
+                let run = format!("{commit:?}, the old process saved {by_old}");
+                report
+                    .check_tables(&db.pool, &[facts, events], &[], run)
+                    .await;
+            }
+        }
+        report.finish();
+    })
+    .await;
+}
+
 /// To measure an end is a write like any other, so not for a member who opted out.
 #[tokio::test]
 async fn a_stored_end_stays_as_it_is_without_consent() {
