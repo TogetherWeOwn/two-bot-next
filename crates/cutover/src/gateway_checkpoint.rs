@@ -391,8 +391,7 @@ impl CheckedSave {
     }
 
     pub(super) fn for_unverify(place: i32, own: bool, found: RowImage) -> Option<Self> {
-        let gap = CheckedTrust::from_stored(&found, MismatchTrust::Replay(0))
-            .downgrade_to_gap()?;
+        let gap = CheckedTrust::from_stored(&found, MismatchTrust::Replay(0)).downgrade_to_gap()?;
         let mark = format_mark(&found.session_id, found.sequence, gap.raw());
         Some(Self {
             place,
@@ -773,7 +772,10 @@ mod tests {
 
         for (file, source) in [
             ("gateway_session.rs", include_str!("gateway_session.rs")),
-            ("gateway_funnel_commit.rs", include_str!("gateway_funnel_commit.rs")),
+            (
+                "gateway_funnel_commit.rs",
+                include_str!("gateway_funnel_commit.rs"),
+            ),
         ] {
             assert!(
                 !writes_checkpoint_position_or_mark(source),
