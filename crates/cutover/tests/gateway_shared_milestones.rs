@@ -953,8 +953,8 @@ async fn any_number_of_bots_save_what_only_they_got() {
     }
 }
 
-/// The older bot does not save joins and leaves. If the newest one has ended, nobody
-/// would. So the older one has to stop too, and its next start takes over.
+/// Next to a newer bot with its list, the older one does not save joins and leaves. If the
+/// newest one has ended, nobody would. So the older one has to stop too, and its next start takes over.
 #[tokio::test]
 async fn an_older_bot_stops_after_the_newest_one_has() {
     const MINUTE: i64 = 60_000;
@@ -1166,8 +1166,8 @@ async fn an_erasure_waits_for_rows_that_are_on_their_way() {
     close(db, second).await;
 }
 
-/// Discord tells both bots that a member left. Only the newest one saves it, and queues
-/// the goodbye. The older one still answers who clicked in its session.
+/// Discord tells both bots that a member left. Once the newest one has its list, only that
+/// one saves it, and queues the goodbye. The older one still answers who clicked in its session.
 #[tokio::test]
 async fn only_the_newest_bot_saves_what_is_not_a_message() {
     let Some((db, second)) = database().await else {
@@ -1175,6 +1175,13 @@ async fn only_the_newest_bot_saves_what_is_not_a_message() {
     };
     let mut bots = refused(db.pool(), &second).await;
     begin(&mut bots[1]).await;
+    let mut list = bots[1].receive(1, 1);
+    list.session.updated_at_ms -= 60_000;
+    list.batch = FunnelBatch {
+        is_server_list: true,
+        ..Default::default()
+    };
+    save(&bots[1].store, list, Path::Funnel).await.unwrap();
     let member = 7;
     // Each bot notes when it heard of the leave.
     let leave = |bot: usize, minute: u32| FunnelEvent {

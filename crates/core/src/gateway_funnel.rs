@@ -46,6 +46,10 @@ pub struct FunnelBatch {
     pub invite_snapshots: Vec<InviteSnapshotWrite>,
     /// Whose join in `events` has the time that Discord gave, and that time.
     pub discord_join: Option<(Snowflake, String)>,
+    /// When the stay that a leave ends began, if the bot knows it.
+    pub left_stay_ms: Option<i64>,
+    /// The dispatch is the list of who is in the server.
+    pub is_server_list: bool,
 }
 
 #[derive(Clone, Default)]
