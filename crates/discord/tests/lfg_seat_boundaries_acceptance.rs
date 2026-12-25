@@ -61,6 +61,10 @@ async fn seed(pool: &sqlx::PgPool) {
             lfg::SignupOutcome::Joined
         );
     }
+    // The seeded message already shows this roster.
+    store::clear_lfg_close_refresh(pool, GUILD, POST)
+        .await
+        .expect("seed shown roster");
 }
 
 async fn snapshot(pool: &sqlx::PgPool) -> Value {
@@ -182,14 +186,22 @@ fn audit(id: &str) -> RsvpAudit {
     }
 }
 
-fn committed_capacity(before: &Value, after: &Value, seats: u8, audit_count: usize) {
+/// `refresh_owed` is whether the visible message still has to show the seats.
+fn committed_capacity(
+    before: &Value,
+    after: &Value,
+    seats: u8,
+    audit_count: usize,
+    refresh_owed: bool,
+) {
     let mut roles = before["roles"].clone();
     roles[0]["slots"] = json!(seats);
     assert_eq!(after["roles"], roles);
-    for table in ["posts", "signups"] {
-        assert_eq!(after[table], before[table]);
-        assert_eq!(after["versions"][table], before["versions"][table]);
-    }
+    let mut posts = before["posts"].clone();
+    posts[0]["close_refresh_pending"] = json!(refresh_owed);
+    assert_eq!(after["posts"], posts);
+    assert_eq!(after["signups"], before["signups"]);
+    assert_eq!(after["versions"]["signups"], before["versions"]["signups"]);
     assert_eq!(
         after["audits"].as_array().expect("audits").len(),
         audit_count
@@ -250,7 +262,7 @@ async fn audit_insert_failure_rolls_back_capacity_and_never_refreshes_the_messag
     assert!(!text.contains("saved") && !text.contains("updated"));
     assert!(!text.contains("seat_boundary_audit_fault") && !text.contains("23514"));
     assert!(control.expect("positive control transport"));
-    committed_capacity(&before, &saved, 3, 2);
+    committed_capacity(&before, &saved, 3, 2, false);
     assert!(saved["audits"]
         .as_array()
         .expect("saved audits")
@@ -305,7 +317,7 @@ async fn duplicate_audit_identity_refuses_a_distinct_capacity_increase_atomicall
     db.close().await.expect("teardown");
 
     assert_eq!(first, store::LfgSeatEditOutcome::Updated);
-    committed_capacity(&original, &before, 2, 1);
+    committed_capacity(&original, &before, 2, 1, true);
     assert!(
         refused,
         "a distinct increase reused an audit identity instead of refusing"
@@ -318,7 +330,7 @@ async fn duplicate_audit_identity_refuses_a_distinct_capacity_increase_atomicall
         control.expect("fresh identity control"),
         store::LfgSeatEditOutcome::Updated
     );
-    committed_capacity(&before, &saved, 3, 2);
+    committed_capacity(&before, &saved, 3, 2, true);
     assert_eq!(saved["audits"][0], before["audits"][0]);
 }
 

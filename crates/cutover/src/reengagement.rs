@@ -17,10 +17,11 @@ use two_bot_core::{
 };
 
 /// Guild-scoped, read-only reengagement list: quiet members past the
-/// `days` cutoff, in `member_id` order. The SQL mirrors the sweep's WHERE
-/// clause ([`two_bot_core::inactivity_store`]) restricted to one guild, and
-/// the rows are passed through the pure [`flag_inactive`] selector so the
-/// output matches the selector row-for-row by construction.
+/// `days` cutoff, in `member_id` order. Unlike the sweep
+/// ([`two_bot_core::inactivity_store`]), it lists a member again once their
+/// flag is older than the cutoff, even in the same quiet spell. The rows are
+/// passed through the pure [`flag_inactive`] selector so the output matches
+/// the selector row-for-row by construction.
 pub async fn list_reengagement(
     pool: &PgPool,
     guild: &str,
@@ -41,13 +42,13 @@ pub async fn list_reengagement(
         bool,
     );
     let rows: Vec<ReengagementRow> = sqlx::query_as(
-        "SELECT guild_id, member_id, COALESCE(last_active_at, joined_at),
+        "SELECT guild_id, member_id, GREATEST(last_active_at, joined_at),
                 inactive_flagged_at, is_bot
            FROM members
           WHERE guild_id = $1
             AND left_at IS NULL
             AND NOT is_bot
-            AND COALESCE(last_active_at, joined_at) < $2::timestamptz
+            AND GREATEST(last_active_at, joined_at) < $2::timestamptz
             AND (inactive_flagged_at IS NULL OR inactive_flagged_at < $2::timestamptz)
           ORDER BY member_id",
     )

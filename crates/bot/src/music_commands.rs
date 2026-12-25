@@ -65,6 +65,7 @@ const QUEUE_PAGE_SIZE: usize = 5;
 const PLAY_TIMEOUT: Duration = Duration::from_secs(45);
 const PLAY_POOL_BUSY: &[u8] = br#"{"kind":"pool_busy"}"#;
 const PLAY_ALREADY_QUEUED: &[u8] = br#"{"kind":"already_queued"}"#;
+const PLAY_QUEUE_FULL: &[u8] = br#"{"kind":"queue_full"}"#;
 const PLAY_LIVE_STARTED: &[u8] = br#"{"kind":"live_started"}"#;
 const PLAY_NOT_AVAILABLE: &[u8] = br#"{"kind":"not_available"}"#;
 const PLAY_REQUEST_LIMIT: &[u8] = br#"{"kind":"request_limit"}"#;
@@ -170,6 +171,8 @@ pub enum Reply {
     Done,
     PoolBusy,
     AlreadyQueued,
+    /// The room's queue has no place for the song, so it was not added.
+    QueueFull,
     LiveStarted,
     /// NNTune could not confirm a source for the song.
     NotAvailable,
@@ -824,6 +827,7 @@ impl MusicControl for SignedMusic {
                         let limit = [
                             PLAY_POOL_BUSY,
                             PLAY_ALREADY_QUEUED,
+                            PLAY_QUEUE_FULL,
                             PLAY_LIVE_STARTED,
                             PLAY_NOT_AVAILABLE,
                             PLAY_REQUEST_LIMIT,
@@ -840,6 +844,7 @@ impl MusicControl for SignedMusic {
                         match body.as_ref() {
                             PLAY_POOL_BUSY => Ok(Reply::PoolBusy),
                             PLAY_ALREADY_QUEUED => Ok(Reply::AlreadyQueued),
+                            PLAY_QUEUE_FULL => Ok(Reply::QueueFull),
                             PLAY_LIVE_STARTED => Ok(Reply::LiveStarted),
                             PLAY_NOT_AVAILABLE => Ok(Reply::NotAvailable),
                             PLAY_REQUEST_LIMIT => Ok(Reply::RequestLimit),
@@ -1411,6 +1416,7 @@ async fn queue_playlist(music: &dyn MusicControl, at: &Invocation, tracks: Vec<S
             Ok(Ok(Reply::PoolBusy)) if queued == 0 => {
                 return "All music slots are busy. Try again in a moment.".into()
             }
+            Ok(Ok(Reply::QueueFull)) if queued == 0 => return QUEUE_FULL.into(),
             _ => break,
         }
     }
@@ -1634,6 +1640,7 @@ async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: b
         Ok(Reply::RequestLimit) => "Live plays are used up for now. Try again later.".to_owned(),
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
+        Ok(Reply::QueueFull) => QUEUE_FULL.to_owned(),
         _ => unconfirmed(LIVE_UNAVAILABLE).to_owned(),
     }
 }
@@ -1803,6 +1810,7 @@ async fn execute(
         },
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
+        Ok(Reply::QueueFull) => QUEUE_FULL.to_owned(),
         Ok(Reply::NowPlaying(None) | Reply::Timestamp(None)) => "Nothing is playing.".to_owned(),
         Ok(Reply::Timestamp(Some(time))) => {
             const CELLS: usize = 10;
@@ -1914,6 +1922,7 @@ const SUGGEST: Duration = Duration::from_millis(1_800);
 
 const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
 const NOT_IN_VOICE: &str = "Please join a voice channel first.";
+const QUEUE_FULL: &str = "The queue is full, so nothing was added. Try again when a song ends.";
 /// Green and orange of the reply embeds.
 const ADDED_COLOR: u32 = 0x00_FF_00;
 const NOT_FOUND_COLOR: u32 = 0xFF_B5_3F;

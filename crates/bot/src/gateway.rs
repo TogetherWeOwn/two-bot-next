@@ -21,6 +21,7 @@ use crate::community_classifier::classifier_config_from_live;
 use crate::gateway_replay::{LimitedReplay, Unrecorded, UnrecordedLedger};
 use crate::membership::{is_foreign_return, written_return, Membership};
 use crate::onboarding::OnboardingJob;
+use crate::roster_watch::RosterWatch;
 
 use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
@@ -37,6 +38,7 @@ use two_bot_core::gateway_session::{
     boot_decision_with_policy, dispatch_action, invalidates_session, BootAction, BootDecision,
     DispatchAction, GatewaySession, ResumePolicy,
 };
+use two_bot_core::voice_visits::LastRows;
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
     is_onboarding_queue_full, FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore,
@@ -339,7 +341,7 @@ impl LiveCache {
     }
 }
 
-type LiveInteractions = Arc<std::sync::Mutex<LiveCache>>;
+type LiveInteractions = Arc<tokio::sync::Mutex<LiveCache>>;
 
 async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, expected: u64) {
     loop {
@@ -813,6 +815,7 @@ struct ReceivedDispatch {
     received: tokio::time::Instant,
     completion: Option<tokio::sync::oneshot::Receiver<bool>>,
     voice_snapshot_generation: Option<u64>,
+    before_session: LastRows,
     capture_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
     lifecycle_guild: Option<Id<GuildMarker>>,
 }
@@ -825,6 +828,7 @@ impl ReceivedDispatch {
             received: tokio::time::Instant::now(),
             completion: None,
             voice_snapshot_generation: None,
+            before_session: LastRows::default(),
             capture_guild: None,
             lifecycle_guild: None,
         }
@@ -1594,6 +1598,9 @@ fn apply_dispatch<I: InviteSource>(
                 .shared_cache()
                 .confirm_voice_snapshot(guild.get(), generation);
         }
+        if matches!(dispatch.event, Event::Ready(_)) {
+            pipeline.voice_session_follows(dispatch.before_session);
+        }
         // Voice after the cache update, so snapshots are complete.
         if let Some(voice) = worker_voice.as_ref() {
             voice.handle_received(&dispatch.event, pipeline.cache(), dispatch.received);
@@ -1744,6 +1751,14 @@ fn apply_dispatch<I: InviteSource>(
             None
         }
     };
+    // A worker can claim the job as soon as it commits. Hold the cache until the reply
+    // token is in it, so that the worker cannot miss it.
+    let registration = match onboarding_job {
+        Some(OnboardingJob::Interaction(interaction)) => {
+            Some((handle.block_on(writer_live.lock()), interaction))
+        }
+        _ => None,
+    };
     let (checkpoint_result, checkpoint_stage) = if let Some(error) = dispatch_error {
         (Err(error), "pre_commit")
     } else if acknowledgement_held {
@@ -1810,20 +1825,17 @@ fn apply_dispatch<I: InviteSource>(
             }
             let mut ticket_error: Option<sqlx::Error> = None;
             if let Some(id) = job_id {
-                if let Some(OnboardingJob::Interaction(interaction)) = onboarding_job {
+                if let Some((mut live, interaction)) = registration {
                     match acknowledgement {
                         Some(ticket) => {
-                            writer_live
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(
-                                    id,
-                                    LiveInteraction {
-                                        interaction,
-                                        ticket,
-                                        generation: observed_generation,
-                                    },
-                                );
+                            live.insert(
+                                id,
+                                LiveInteraction {
+                                    interaction,
+                                    ticket,
+                                    generation: observed_generation,
+                                },
+                            );
                         }
                         None => {
                             ticket_error = Some(missing_ingress_ticket_failure());
@@ -1947,6 +1959,7 @@ pub struct ShardState {
     pub(crate) guild_dispatch_capture: DispatchCapture,
     pub(crate) membership: Option<Arc<Membership>>,
     pub(crate) fact_capture: Arc<crate::community_jobs::CaptureSpan>,
+    pub(crate) roster_watch: &'static RosterWatch,
 }
 
 impl ShardState {
@@ -1983,6 +1996,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             guild_dispatch_capture: DispatchCapture::default(),
             membership: None,
             fact_capture: Arc::default(),
+            roster_watch: RosterWatch::global(),
         }
     }
 }
@@ -2029,6 +2043,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         guild_dispatch_capture,
         membership,
         fact_capture,
+        roster_watch,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
@@ -2174,6 +2189,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             activity_tick,
             Vec::new(),
             limited_replay,
+            LastRows::default(),
         ),
         move |(
             mut shard,
@@ -2187,6 +2203,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut activity_tick,
             mut activity,
             mut limited_replay,
+            mut before_session,
         )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
@@ -2258,6 +2275,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 disconnect_live(live.as_deref()).await;
                                 transport_disconnected(&state, &generation, &generation_wake).await;
                                 voice_disconnected(voice.as_ref());
+                                roster_watch.disconnected();
                                 // Twilight already backed off the failed connect.
                                 // Decorrelate shards without stacking a growing wait.
                                 let delay = two_bot::gateway_backoff::wait_reconnect_spread(
@@ -2282,6 +2300,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             crate::logging::shard_closed(&message);
                             transport_disconnected(&state, &generation, &generation_wake).await;
                             voice_disconnected(voice.as_ref());
+                            roster_watch.disconnected();
                             let rejected = matches!(message, Message::Close(Some(ref frame)) if matches!(frame.code, 4007 | 4009));
                             let clear = rejected || shard.session().is_none();
                             if rejected { shard = Shard::with_config(shard.id(), shard.config().clone()); }
@@ -2290,6 +2309,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let observed_at = two_bot_core::now_iso();
                         let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
+                        // Twilight can drop a connection without a Close message, and a cold
+                        // resume replaces it. So a reconnect request and the next Hello
+                        // count as a disconnect too.
+                        if matches!(header.op, 7 | 9 | 10) {
+                            roster_watch.disconnected();
+                        }
                         if matches!(header.op, 7 | 9) {
                             restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
@@ -2301,6 +2326,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             let hello: HelloPacket = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway hello".into()))?;
                             if hello.d.heartbeat_interval == 0 { return Err(sqlx::Error::InvalidArgument("zero heartbeat interval".into())); }
                             deadline = CHECKPOINT_IO_MAX.min(std::time::Duration::from_millis(hello.d.heartbeat_interval) / 4);
+                            // Without a session, Twilight asks for a new one. It can send
+                            // that IDENTIFY only on a later poll, so after this read.
+                            // A RESUME can bring frames that are stored already.
+                            if shard.session().is_none() {
+                                before_session = last_rows(&refresh_store).await;
+                                if let Some(receipts) = receipts {
+                                    receipts.follow(before_session);
+                                }
+                            }
                         }
                         if header.op == 9 {
                             let resumable = Header::parse_session_resumable(&text).map_err(|error| {
@@ -2387,7 +2421,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             shard.state() == twilight_gateway::ShardState::Active, missed,
                         );
                         if missed > 0 || !same_session {
-                            crate::roster_watch::RosterWatch::global().mark_dirty();
+                            roster_watch.mark_dirty();
                             disconnect_live(live.as_deref()).await;
                         }
                         // Not at RESUMED. Discord may send the one of an earlier start
@@ -2396,7 +2430,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             limited_replay = None;
                         }
                         if let Some(replay) = limited_replay.as_mut().filter(|replay| !replay.takes(&text)) {
-                            crate::roster_watch::RosterWatch::global().mark_dirty();
+                            roster_watch.mark_dirty();
                             let unrecorded = replay.pass_over(text, &observed_at, automod_enabled)?;
                             received = Some(checkpoint.clone());
                             let unverified = liveness.covered();
@@ -2469,6 +2503,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         received = Some(checkpoint.clone());
                         let parsed = parsed.map(Event::from);
+                        if let Some(event) = &parsed {
+                            roster_watch.observe(event, refresh_store.guild_id());
+                        }
                         if let (Some(membership), Some(event)) = (&membership, &parsed) {
                             membership.observe(event);
                             if matches!(event, Event::Ready(_) | Event::GuildCreate(_) | Event::GuildDelete(_)) {
@@ -2500,9 +2537,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 _ => return true,
                             };
                             if guild.get().to_string() == refresh_store.guild_id() {
-                                if member {
-                                    crate::roster_watch::RosterWatch::global().mark_dirty();
-                                }
                                 return true;
                             }
                             // Discord delivers every guild on the shard, and the
@@ -2531,7 +2565,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
-                            Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, voice_snapshot_generation, capture_guild, lifecycle_guild })
+                            Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, voice_snapshot_generation, before_session, capture_guild, lifecycle_guild })
                         });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
@@ -2670,6 +2704,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     activity_tick,
                     activity,
                     limited_replay,
+                    before_session,
                 );
                 match work {
                     Ok(Some(work)) => Some((work, next)),
@@ -2742,8 +2777,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             store.commit_activity(&cursor, activity).await
                         },
                     ));
-                    if committed.is_ok() {
-                        writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
+                    match &committed {
+                        Ok(()) => {
+                            writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
+                        }
+                        Err(_) => {
+                            two_bot_core::metrics::global().checkpoint_failure("commit");
+                        }
                     }
                     committed
                 }
@@ -2816,13 +2856,17 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     restart_replay,
                 } => {
                     if unverified {
-                        handle.block_on(checkpoint_io(
-                            &worker_state,
-                            &generation,
-                            &checkpoint_failures,
-                            deadline,
-                            store.unverify(),
-                        ))?;
+                        handle
+                            .block_on(checkpoint_io(
+                                &worker_state,
+                                &generation,
+                                &checkpoint_failures,
+                                deadline,
+                                store.unverify(),
+                            ))
+                            .inspect_err(|_| {
+                                two_bot_core::metrics::global().checkpoint_failure("commit");
+                            })?;
                     }
                     let returned = foreign_return
                         .as_deref()
@@ -3179,10 +3223,7 @@ async fn onboarding_queue(
             })
             .await?
             {
-                let live = live_interactions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&saved.id);
+                let live = live_interactions.lock().await.remove(&saved.id);
                 let job = if let Some(live) = &live {
                     Some(OnboardingJob::Interaction(live.interaction.clone()))
                 } else {
@@ -3207,11 +3248,14 @@ async fn onboarding_queue(
                                         _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
                                         result = async {
                                             if live.ticket.await.unwrap_or(false) {
-                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await
+                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await.map(|()| true)
                                             } else {
                                                 runtime.unconfirmed_interaction(&live.interaction).await
                                             }
-                                        } => result?,
+                                        } => if !result? {
+                                            warn!(job_id = saved.id, "onboarding interaction expired before its acknowledgement; member must reselect");
+                                            return Ok(true);
+                                        },
                                     }
                                 } else {
                                     runtime.deliver(job, &saved, drain_began).await?;
@@ -3424,6 +3468,18 @@ pub fn build_pipeline(
     )
 }
 
+/// What is stored before this process asks for a new session. It must not wait
+/// for the database, so without an answer nothing counts as stored.
+async fn last_rows(store: &GatewaySessionStore) -> LastRows {
+    match tokio::time::timeout(CHECKPOINT_TOUCH_IO_MAX, store.last_rows()).await {
+        Ok(Ok(rows)) => rows,
+        _ => {
+            warn!("last stored rows unavailable; a quick return to voice can be missed");
+            LastRows::default()
+        }
+    }
+}
+
 pub async fn build_persistent_pipeline(
     store: &GatewaySessionStore,
     guild_id: Snowflake,
@@ -3451,10 +3507,18 @@ pub async fn build_persistent_pipeline(
     // frames that Discord replays then meet an empty cache: a leave saves nothing, a move
     // saves no end, and a mute saves a false start.
     match store.open_voice_rooms(VOICE_ROOMS_READ_MAX).await {
-        Ok(rooms) => pipeline.restore_voice_rooms(guild_id, rooms),
-        Err(_) => warn!(
-            "saved voice rooms unavailable; voice changes during this restart may be missing or wrong"
-        ),
+        Ok(saved) => {
+            if let Some(receipts) = crate::voice_receipts::of(store.guild_id()) {
+                receipts.resume(&saved);
+            }
+            pipeline.restore_voice_rooms(guild_id, saved);
+        }
+        Err(_) => {
+            pipeline.start_without_voice_rooms();
+            warn!(
+                "saved voice rooms unavailable; voice changes during this restart may be missing or wrong"
+            );
+        }
     }
     Ok(pipeline)
 }
@@ -3584,6 +3648,10 @@ mod deferred_poison_acceptance;
 #[cfg(test)]
 #[path = "gateway_fact_loss_tests.rs"]
 mod fact_loss_tests;
+
+#[cfg(test)]
+#[path = "gateway_early_claim_tests.rs"]
+mod early_claim_tests;
 
 #[cfg(test)]
 mod tests {

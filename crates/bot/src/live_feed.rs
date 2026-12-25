@@ -25,6 +25,7 @@ use twilight_model::{
 };
 use two_bot::{live_delivery::Delivery, live_transport::LiveTransport};
 use two_bot_core::{
+    backup::guild_config::LIVE_GUILD_ID,
     community_snapshots::{
         build_community_snapshot, build_counter_reading, match_rank_roles, RaidWindow, RankRole,
         RosterMember,
@@ -66,6 +67,8 @@ const MAX_EVENTS: usize = 100;
 
 pub(crate) struct LiveFeed {
     guild: Snowflake,
+    /// The configured rank roles, read only for the home server.
+    home_rank_role_ids: Option<String>,
     cache: Arc<SharedCache>,
     clock: Arc<VoiceOccupancyClock>,
     gateway: Arc<RwLock<GatewayState>>,
@@ -116,6 +119,7 @@ impl LiveFeed {
         };
         Some(Self {
             guild,
+            home_rank_role_ids: std::env::var(website_jobs::HOME_RANK_ROLE_IDS).ok(),
             cache,
             clock,
             gateway,
@@ -214,23 +218,14 @@ impl LiveFeed {
         if *self.gateway.try_read().ok()? != GatewayState::Connected {
             return None;
         }
-        let (mut rooms, private, roster, named_roles) = self
-            .cache
-            .with_continuous_voice_snapshot(self.guild, |cache| {
-                let rooms = collect_rooms(cache, self.guild)?;
-                let roles = roles(cache, self.guild)?;
-                let private = private_rooms(cache, self.guild, &rooms, &roles)?;
-                let named_roles = roles
-                    .into_iter()
-                    .map(|role| (role.id.to_string(), role.name))
-                    .collect::<Vec<_>>();
-                Some((
-                    rooms,
-                    private,
-                    complete_roster(cache, self.guild),
-                    named_roles,
-                ))
-            })??;
+        let (mut rooms, private, roster, roles) =
+            self.cache
+                .with_continuous_voice_snapshot(self.guild, |cache| {
+                    let rooms = collect_rooms(cache, self.guild)?;
+                    let roles = roles(cache, self.guild)?;
+                    let private = private_rooms(cache, self.guild, &rooms, &roles)?;
+                    Some((rooms, private, complete_roster(cache, self.guild), roles))
+                })??;
         self.clock.stamp_rooms(self.guild, &mut rooms);
         let lookups = self.lookups.borrow();
         if let Some(keys) = current(lookups.event_keys.as_ref()) {
@@ -245,7 +240,8 @@ impl LiveFeed {
             roster.as_deref(),
             current(lookups.online.as_ref()).copied(),
             current(lookups.raid_windows.as_ref()).map(Vec::as_slice),
-            &rank_ladder(self.guild, &named_roles).unwrap_or_default(),
+            &rank_ladder(self.guild, self.home_rank_role_ids.as_deref(), &roles)
+                .unwrap_or_default(),
         );
         let events = current(lookups.scheduled_events.as_ref());
         encode(self.guild, voice, private, counts, events)
@@ -363,12 +359,31 @@ fn complete_roster(cache: &DefaultInMemoryCache, guild: Snowflake) -> Option<Vec
         .collect()
 }
 
-fn rank_ladder(guild: Snowflake, named_roles: &[(String, String)]) -> Option<Vec<RankRole>> {
-    match std::env::var(website_jobs::HOME_RANK_ROLE_IDS) {
-        Ok(ids) if guild.to_string() == two_bot_core::backup::guild_config::LIVE_GUILD_ID => {
-            website_jobs::configured_home_rank_roles(&ids)
+/// The rank roles, or `None` unless each one is a current role of the server.
+/// The rank job refuses the same servers, so the site never gets a count here
+/// that the job would not publish.
+fn rank_ladder(
+    guild: Snowflake,
+    home_rank_role_ids: Option<&str>,
+    roles: &[Role],
+) -> Option<Vec<RankRole>> {
+    match home_rank_role_ids {
+        Some(ids) if guild.to_string() == LIVE_GUILD_ID => {
+            website_jobs::configured_home_rank_roles(ids).filter(|ladder| {
+                ladder.iter().all(|rung| {
+                    roles
+                        .iter()
+                        .any(|role| role.id.to_string() == rung.role_id && !role.managed)
+                })
+            })
         }
-        _ => match_rank_roles(named_roles),
+        _ => {
+            let named: Vec<_> = roles
+                .iter()
+                .map(|role| (role.id.to_string(), role.name.clone()))
+                .collect();
+            match_rank_roles(&named)
+        }
     }
 }
 

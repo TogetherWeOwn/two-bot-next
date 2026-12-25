@@ -21,6 +21,7 @@ const HOUR_MS: u64 = 3_600_000;
 struct Row {
     id: String,
     next_run_at: String,
+    slot_at: Option<String>,
     interval_seconds: Option<i64>,
     enabled: bool,
 }
@@ -45,6 +46,7 @@ impl Queue {
         self.rows.push(Row {
             id: id.to_owned(),
             next_run_at: format_iso_ms(next_run_at_ms),
+            slot_at: None,
             interval_seconds,
             enabled: true,
         });
@@ -74,7 +76,7 @@ impl Queue {
     }
 
     /// `claim_due`: lease the earliest due row (`next_run_at, id`) by
-    /// parking it at the lease horizon.
+    /// parking it at the lease horizon, keeping its scheduled time.
     fn claim(&mut self, now_ms: u64) -> Option<String> {
         let now = format_iso_ms(now_ms);
         let id = self
@@ -84,17 +86,20 @@ impl Queue {
             .min_by(|a, b| (&a.next_run_at, &a.id).cmp(&(&b.next_run_at, &b.id)))?
             .id
             .clone();
-        self.row_mut(&id).next_run_at = format_iso_ms(lease_until_ms(now_ms));
+        let row = self.row_mut(&id);
+        row.slot_at.get_or_insert(row.next_run_at.clone());
+        row.next_run_at = format_iso_ms(lease_until_ms(now_ms));
         Some(id)
     }
 
-    /// `complete_run`: recurring rows advance from the run instant, one-shots
-    /// disable.
+    /// `complete_run`: recurring rows return to their scheduled times,
+    /// one-shots disable.
     fn complete(&mut self, id: &str, ran_at_ms: u64) {
         let row = self.row_mut(id);
+        let slot = row.slot_at.take().expect("only a claimed row completes");
         match row.interval_seconds {
             Some(interval) => {
-                row.next_run_at = advance_next_run_iso(&format_iso_ms(ran_at_ms), interval)
+                row.next_run_at = advance_next_run_iso(&slot, &format_iso_ms(ran_at_ms), interval)
                     .expect("writer-shaped run instant parses");
             }
             None => row.enabled = false,
@@ -212,36 +217,60 @@ fn tick_claims_earliest_due_first_ties_by_id_and_caps_at_batch_limit() {
     assert!(queue.tick(T0 + 2 * SCHEDULER_TICK_MS, ok).is_empty());
 }
 
+/// #3543: a late run must not move later posts, and an outage must not cause a
+/// burst. The bot comes back in every minute of an hour, after 5 missed posts.
 #[test]
-fn recurring_row_advances_from_run_time_without_catch_up_burst() {
-    let interval_seconds = 3_600;
-    let mut queue = Queue::default();
-    queue.put("hourly", T0, Some(interval_seconds));
-
-    let resume = T0 + 5 * HOUR_MS + 7 * 60_000;
-    let mut posts = Vec::new();
-    let mut now = resume;
-    while now < resume + HOUR_MS {
-        if !queue.tick(now, ok).is_empty() {
-            posts.push(now);
+fn late_recurring_row_posts_once_and_returns_to_its_scheduled_time() {
+    for minute in 0..60 {
+        let mut queue = Queue::default();
+        queue.put("hourly", T0, Some(3_600));
+        let resume = T0 + 5 * HOUR_MS + minute * 60_000;
+        let mut posts = Vec::new();
+        for tick in 0..3 * HOUR_MS / SCHEDULER_TICK_MS {
+            let now = resume + tick * SCHEDULER_TICK_MS;
+            posts.extend(queue.tick(now, ok).iter().map(|_| now));
         }
-        now += SCHEDULER_TICK_MS;
+        assert_eq!(posts[0], resume, "the missed post goes out once, late");
+        assert!(
+            posts[1..]
+                .iter()
+                .all(|at| (at - T0).is_multiple_of(HOUR_MS)),
+            "minute {minute}: later posts are on the hour: {posts:?}"
+        );
+        assert!(
+            posts.windows(2).all(|p| p[1] - p[0] > HOUR_MS / 2),
+            "minute {minute}: no two posts close together: {posts:?}"
+        );
     }
-    assert_eq!(posts, [resume], "exactly one post for the missed backlog");
+}
 
-    let next = &queue.row("hourly").next_run_at;
+#[test]
+fn next_run_keeps_the_scheduled_time_at_every_lateness() {
+    for interval in [60, 3_600, 86_400, 31_536_000] {
+        let interval_ms = interval as u64 * 1_000;
+        for step in 0..=400 {
+            let ran = T0 + step * interval_ms / 100;
+            let next = advance_next_run_ms(T0, ran, interval);
+            assert_eq!((next - T0) % interval_ms, 0, "{interval} s, step {step}");
+            let gap = next - ran;
+            assert!(gap > interval_ms / 2 && gap <= interval_ms * 3 / 2);
+        }
+    }
     assert_eq!(
-        parse_iso_ms(next),
-        Some(advance_next_run_ms(resume, interval_seconds))
+        advance_next_run_ms(T0, T0 - 5_000, 60),
+        T0 + 60_000,
+        "a clock that stepped back still moves on"
     );
-    assert_eq!(*next, format_iso_ms(resume + HOUR_MS));
-    assert_ne!(
-        *next,
-        format_iso_ms(T0 + HOUR_MS),
-        "advancing from the old schedule would leave the row overdue"
+    assert_eq!(advance_next_run_ms(0, u64::MAX, 60), u64::MAX);
+    assert_eq!(
+        advance_next_run_iso("not a time", &format_iso_ms(T0), 60),
+        Some(format_iso_ms(T0 + 60_000)),
+        "a hand-edited slot counts from the run"
     );
-    assert!(!queue.is_due("hourly", resume + HOUR_MS - 1));
-    assert_eq!(queue.tick(resume + HOUR_MS, ok), ["hourly"]);
+    assert_eq!(
+        advance_next_run_iso(&format_iso_ms(T0), "not a time", 60),
+        None
+    );
 }
 
 #[test]
@@ -307,7 +336,7 @@ fn permanent_failure_advances_or_disables_like_a_run() {
     assert!(!queue.row("gone-once").enabled);
     assert_eq!(
         queue.row("gone-hourly").next_run_at,
-        format_iso_ms(T0 + HOUR_MS)
+        format_iso_ms(T0 - 1 + HOUR_MS)
     );
     assert!(queue.tick(T0 + SCHEDULER_TICK_MS, ok).is_empty());
 }

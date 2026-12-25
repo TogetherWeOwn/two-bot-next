@@ -33,6 +33,83 @@ class Findings(unittest.TestCase):
         self.assertEqual(self.kinds("ALTER TABLE t ALTER COLUMN a SET NOT NULL;"), [("drop", "a")])
         self.assertEqual(self.kinds("ALTER TABLE t ALTER COLUMN a TYPE TEXT;"), [("drop", "a")])
 
+    def test_view_function_type_drops_and_renames(self):
+        self.assertEqual(self.kinds("DROP VIEW IF EXISTS web_v1.rank_counts;"), [("drop", "rank_counts")])
+        self.assertEqual(self.kinds("DROP MATERIALIZED VIEW mv_stats;"), [("drop", "mv_stats")])
+        self.assertEqual(self.kinds("ALTER VIEW web_v1.rank_counts RENAME TO rank_counts_v2;"), [("drop", "rank_counts")])
+        self.assertEqual(self.kinds("ALTER VIEW web_v1.rank_counts RENAME COLUMN rank_key TO rk;"), [("drop", "rank_key")])
+        self.assertEqual(self.kinds("DROP FUNCTION IF EXISTS public.live_fn(bigint);"), [("drop", "live_fn")])
+        self.assertEqual(self.kinds('DROP FUNCTION IF EXISTS "public"."live_fn"(bigint), other_fn(int) CASCADE;'), [("drop", "live_fn"), ("drop", "other_fn")])
+        self.assertEqual(self.kinds("ALTER FUNCTION public.live_fn(bigint) RENAME TO old_fn;"), [("drop", "live_fn")])
+        self.assertEqual(self.kinds("ALTER FUNCTION public.live_fn RENAME TO old_fn;"), [("drop", "live_fn")])
+        self.assertEqual(self.kinds("DROP TYPE IF EXISTS rank_kind;"), [("drop", "rank_kind")])
+        self.assertEqual(self.kinds("ALTER TYPE rank_kind RENAME VALUE 'prospect' TO 'rookie';"), [("drop", "prospect")])
+
+    def test_comment_markers_inside_strings_do_not_hide_a_drop(self):
+        drop = "ALTER TABLE t DROP COLUMN a;"
+        for sql in (
+            f"SELECT '--'; {drop}",
+            f"SELECT '/*'; {drop} SELECT '*/';",
+            f"SELECT 'it''s --'; {drop}",
+            f"SELECT E'\\'--'; {drop}",
+            f"SELECT $$--$$; {drop}",
+            f"SELECT $q$/*$q$; {drop} SELECT '*/';",
+            f'SELECT 1 AS "--"; {drop}',
+            f"-- /*\n{drop}\n-- */",
+            f"DO $$ BEGIN PERFORM '--'; {drop} END $$;",
+            f"DO $$ BEGIN EXECUTE 'SELECT ''--''; {drop}'; END $$;",
+            f"DO $$ BEGIN EXECUTE E'-- note\\n{drop}'; END $$;",
+            "DO $$ BEGIN EXECUTE 'ALTER TABLE t DROP /* old */ COLUMN a'; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [("drop", "a")])
+
+    def test_real_comments_stay_ignored(self):
+        drop = "ALTER TABLE t DROP COLUMN a;"
+        for sql in (
+            f"-- don't {drop}\nSELECT 'x';",
+            f"/* it's\n{drop} */ SELECT 1;",
+            f"/* outer /* inner */ {drop} */ SELECT 1;",
+            f"SELECT '--'; -- {drop}",
+            f"DO $$ BEGIN\n  -- don't {drop}\n  /* {drop} */ NULL;\nEND $$;",
+            f"DO $$ BEGIN EXECUTE 'SELECT 1 -- {drop}'; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [])
+
+    def test_separators_inside_a_value_do_not_hide_a_later_clause(self):
+        for sql, expected in (
+            ("ALTER TABLE t ADD COLUMN s text DEFAULT ';', DROP COLUMN a;", [("drop", "a")]),
+            ("ALTER TABLE t ALTER COLUMN s SET DEFAULT ';', DROP COLUMN a;", [("drop", "a")]),
+            ("ALTER TABLE t ADD COLUMN s text DEFAULT ';', ADD COLUMN n text NOT NULL;", [("not-null", "n")]),
+            ("ALTER TABLE t ALTER COLUMN s SET DEFAULT '(', DROP COLUMN a, DROP COLUMN b;",
+             [("drop", "a"), ("drop", "b")]),
+            ("ALTER TABLE t ALTER COLUMN s SET DEFAULT ')', DROP COLUMN a, DROP COLUMN b;",
+             [("drop", "a"), ("drop", "b")]),
+            ("alter\n  table t ADD COLUMN s text DEFAULT 'it''s;', DROP COLUMN a;", [("drop", "a")]),
+            ("ALTER TABLE t ADD COLUMN s text DEFAULT E'\\';', DROP COLUMN a;", [("drop", "a")]),
+            ("ALTER TABLE t ADD COLUMN s text DEFAULT $q$;($q$, DROP COLUMN a, DROP COLUMN b;",
+             [("drop", "a"), ("drop", "b")]),
+            ("ALTER TABLE t ADD CHECK (s <> ';'), DROP COLUMN a;", [("drop", "a")]),
+            ('ALTER TABLE "T" ADD COLUMN s text DEFAULT \';\', DROP COLUMN "A";', [("drop", "a")]),
+            ("DO $$ BEGIN ALTER TABLE t ADD COLUMN s text DEFAULT ';', DROP COLUMN a; END $$;", [("drop", "a")]),
+            ("DO $$ BEGIN EXECUTE 'ALTER TABLE t ADD COLUMN s text DEFAULT '';'', DROP COLUMN a'; END $$;",
+             [("drop", "a")]),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), expected)
+
+    def test_a_semicolon_inside_a_do_body_or_execute_text_separates_statements(self):
+        for sql in (
+            "DO $$ BEGIN ALTER TABLE t ADD COLUMN s text DEFAULT ';'; ALTER TABLE t DROP COLUMN a; END $$;",
+            "DO $$ BEGIN PERFORM 1; ALTER TABLE t DROP COLUMN a; DROP INDEX i; END $$;",
+            "DO $$ BEGIN EXECUTE 'SELECT 1; ALTER TABLE t DROP COLUMN a; DROP INDEX i'; END $$;",
+            "DO $$ BEGIN EXECUTE 'ALTER TABLE t ' || 'DROP COLUMN a;'; END $$;",
+            "ALTER TABLE t ADD COLUMN s text DEFAULT ';'; DO $$ BEGIN ALTER TABLE t DROP COLUMN a; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [("drop", "a")])
+
     def test_safe_statements(self):
         for sql in (
             "CREATE TABLE t (id BIGINT NOT NULL, name TEXT NOT NULL);",
@@ -78,6 +155,17 @@ class Repo(unittest.TestCase):
     def test_dropping_a_name_the_live_release_uses_fails(self):
         self.assertEqual(self.check("ALTER TABLE things DROP COLUMN live_col;\n"), 1)
 
+    def test_a_live_drop_after_a_string_with_a_comment_marker_fails(self):
+        drop = "ALTER TABLE things DROP COLUMN live_col;"
+        self.assertEqual(self.check(f"SELECT '--'; {drop}\n"), 1)
+        self.assertEqual(self.check(f"SELECT '/*'; {drop} SELECT '*/';\n"), 1)
+        self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\nSELECT '--'; {drop}\n"), 0)
+
+    def test_a_live_drop_after_a_default_with_a_semicolon_fails(self):
+        sql = "ALTER TABLE things ADD COLUMN sep text DEFAULT ';', DROP COLUMN live_col;\n"
+        self.assertEqual(self.check(sql), 1)
+        self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\n{sql}"), 0)
+
     def test_dropping_an_unused_name_passes(self):
         self.assertEqual(self.check("ALTER TABLE things DROP COLUMN dead_col;\n"), 0)
 
@@ -93,6 +181,14 @@ class Repo(unittest.TestCase):
     def test_missing_base_passes(self):
         self.assertEqual(check.main(["--base", ""]), 0)
         self.assertEqual(check.main(["--base", "0" * 40]), 0)
+
+    def test_dropping_view_used_in_live_code_fails(self):
+        (Path(self.dir) / "sql").mkdir()
+        (Path(self.dir) / "sql/web_v1.sql").write_text("CREATE VIEW web_v1.live_view AS SELECT 1;\n")
+        run("git", "add", "-A", cwd=self.dir)
+        run("git", "commit", "-qm", "add view", cwd=self.dir)
+        self.base = run("git", "rev-parse", "HEAD", cwd=self.dir)
+        self.assertEqual(self.check("DROP VIEW IF EXISTS web_v1.live_view;\n"), 1)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ mod phase_isolation_acceptance;
 mod uncertainty_acceptance;
 
 use serde_json::{json, Value};
-use two_bot_core::{advance_next_run_iso, get_scheduled, put_scheduled, ScheduledWrite};
+use two_bot_core::{get_scheduled, put_scheduled, ScheduledWrite};
 use two_bot_testsupport::TestDatabase;
 
 use super::*;
@@ -273,7 +273,7 @@ async fn due_one_shot_posts_once_with_legacy_mentions_and_leaves_the_due_set() {
 }
 
 #[tokio::test]
-async fn recurring_row_advances_next_run_at_from_the_run() {
+async fn recurring_row_keeps_its_scheduled_time_after_a_late_run() {
     let Some(fixture) = fixture().await else {
         return;
     };
@@ -286,10 +286,7 @@ async fn recurring_row_advances_next_run_at_from_the_run() {
 
     let advanced = row(pool, "daily").await;
     assert!(advanced.enabled);
-    assert_eq!(
-        advanced.next_run_at,
-        advance_next_run_iso(&format_iso_ms(T0), 86_400).unwrap()
-    );
+    assert_eq!(advanced.next_run_at, format_iso_ms(T0 - 1_000 + 86_400_000));
     assert_eq!(advanced.claim_token, None);
     assert_eq!(
         advanced.occurrence_nonce, None,
@@ -318,6 +315,39 @@ async fn recurring_row_advances_next_run_at_from_the_run() {
 
 fn parse_iso(iso: &str) -> u64 {
     two_bot_core::parse_iso_ms(iso).expect("ISO timestamp")
+}
+
+/// #3543: hourly posts, 5 h 58 min down, then a tick every minute. Counts the
+/// requests Discord receives.
+#[tokio::test]
+async fn long_outage_posts_once_and_returns_to_the_scheduled_time() {
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    seed(pool, "hourly", T0, Some(3_600)).await;
+    let mock = MockRest::start(vec![], posted()).await;
+    let rest = executor(&mock);
+
+    let mut sent_at = Vec::new();
+    for minute in 358..=490 {
+        let before = posts(&mock).len();
+        tick(pool, &rest, GUILD, || T0 + minute * 60_000)
+            .await
+            .expect("tick");
+        sent_at.extend((before..posts(&mock).len()).map(|_| minute));
+    }
+    assert_eq!(
+        sent_at,
+        [358, 420, 480],
+        "one late post, none 2 minutes later, then on the hour"
+    );
+    assert_eq!(
+        row(pool, "hourly").await.next_run_at,
+        format_iso_ms(T0 + 9 * 3_600_000)
+    );
+    mock.shutdown().await;
+    fixture.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -474,7 +504,7 @@ async fn non_retryable_failure_completes_the_occurrence_and_is_audited() {
     assert!(hourly.enabled);
     assert_eq!(
         hourly.next_run_at,
-        advance_next_run_iso(&format_iso_ms(T0), 3_600).unwrap(),
+        format_iso_ms(T0 - 1_000 + 3_600_000),
         "a refused recurring row advances instead of wedging the queue"
     );
     for id in ["denied", "hourly"] {

@@ -156,8 +156,13 @@ fn website_tick_schedules(roster_sample: u64) -> [(Kind, Duration, Duration); 3]
     ]
 }
 
-/// While no member change is signalled, a scanned roster is reused for this
-/// long, then the counter reconciles with one scan: at most 96 scans a day.
+/// While the gateway delivers no member events, a scanned roster is reused only
+/// this long: enough for the rank tick right behind the counter to share it.
+const MAX_SHARED_ROSTER_AGE: Duration = Duration::from_secs(10);
+
+/// While member events flow and no change is signalled, a scanned roster is
+/// reused for this long, then the counter reconciles with one scan: at most 96
+/// scans a day.
 pub(crate) const ROSTER_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// The roster one tick read; `generation` was read before its first request.
@@ -169,10 +174,10 @@ pub(crate) struct CounterRoster {
 }
 
 impl CounterRoster {
-    fn is_current(&self, guild: &str, now: Instant, generation: u64) -> bool {
+    fn is_current(&self, guild: &str, now: Instant, generation: u64, max_age: Duration) -> bool {
         self.guild == guild
             && self.generation == generation
-            && now.saturating_duration_since(self.started_at) < ROSTER_RECONCILE_INTERVAL
+            && now.saturating_duration_since(self.started_at) < max_age
     }
 }
 
@@ -198,7 +203,7 @@ impl ObservationLane {
 #[cfg(test)]
 impl Default for ObservationLane {
     fn default() -> Self {
-        Self::with_watch(None, Box::leak(Box::new(RosterWatch::default())))
+        Self::with_watch(None, RosterWatch::leaked_live())
     }
 }
 
@@ -1149,6 +1154,8 @@ async fn snapshot_once(
         return Ok(());
     }
     let previous = lane.take();
+    // Stamped before any read, so a slow tick cannot pass for a newer one.
+    let observed_at = now_iso();
     let Some(windows) = read_raid_windows(pool, guild)
         .await
         .map_err(|_| ErrorClass::Database)?
@@ -1166,9 +1173,14 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    let current_generation = observation.watch.generation();
+    let max_age = if observation.watch.is_live() {
+        ROSTER_RECONCILE_INTERVAL
+    } else {
+        MAX_SHARED_ROSTER_AGE
+    };
+    let generation = observation.watch.generation();
     let observed = match previous {
-        Some(previous) if previous.is_current(guild, Instant::now(), current_generation) => {
+        Some(previous) if previous.is_current(guild, Instant::now(), generation, max_age) => {
             previous
         }
         _ => match scan_roster(kind, rest, guild, observation).await? {
@@ -1199,12 +1211,19 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    write_rank_snapshot(pool, guild, &now_iso(), &snapshot)
-        .await
-        .map_err(|error| match error {
-            WebsiteStoreError::Invariant { .. } => ErrorClass::Configuration,
-            _ => ErrorClass::Database,
-        })?;
-    *lane = Some(observed);
-    Ok(())
+    match write_rank_snapshot(pool, guild, &observed_at, &snapshot).await {
+        Ok(()) => {
+            *lane = Some(observed);
+            Ok(())
+        }
+        Err(WebsiteStoreError::Stale) => {
+            tracing::warn!(
+                job = "rank",
+                "a newer snapshot is already published; publication skipped"
+            );
+            Ok(())
+        }
+        Err(WebsiteStoreError::Invariant { .. }) => Err(ErrorClass::Configuration),
+        Err(WebsiteStoreError::Db(_)) => Err(ErrorClass::Database),
+    }
 }

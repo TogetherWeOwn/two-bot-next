@@ -58,7 +58,10 @@
 mod moderation;
 mod windows;
 
-pub use moderation::{sweep as run_moderation_retention, ModerationSweep};
+pub use moderation::{
+    schema_violations as moderation_retention_schema_violations, sweep as run_moderation_retention,
+    sweep_at as run_moderation_retention_at, ModerationSweep,
+};
 pub use windows::V12Cutover;
 use windows::{AUDIT, DETAIL, RAW};
 
@@ -1911,8 +1914,10 @@ async fn erase_voice_reservations(
 // Non-member event authority is not part of member erasure. A guild purge
 // removes references before its durable fences, including omitted events.
 // Never purge these rows merely because the exact mirror drops an event.
+// So is the list of old sticky messages, which names no member.
 const EVENT_GUILD_PURGE_TABLES: &[&str] = &[
     "guild_event_tools",
+    "sticky_old_messages",
     "event_voice_channels",
     "internal_event_keys",
     "event_attendance_windows",

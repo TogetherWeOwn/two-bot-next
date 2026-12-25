@@ -214,7 +214,7 @@ test("incident playbooks cite emitted metrics and selected literal log messages"
     ["crates/bot/src/main.rs", "durable gateway failed; checkpoint unchanged, readiness unavailable"],
     ["crates/bot/src/jobs.rs", "periodic job failed"],
     ["crates/bot/src/command_runtime.rs", "sticky lookup failed; skipping activity"],
-    ["crates/bot/src/command_runtime.rs", "sticky claim failed; skipping activity"],
+    ["crates/bot/src/command_runtime.rs", "sticky claim failed; giving it back before another try"],
     ["wrangler/src/index.ts", "two-bot container stopped"],
     ["crates/bot/src/server.rs", "SIGTERM received; draining"],
     ["crates/discord/src/ratelimit_guard.rs", "Discord refused the bot token; REST disabled until restart"],

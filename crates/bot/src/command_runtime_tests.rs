@@ -41,10 +41,28 @@ mod member_dispatch_authority_acceptance;
 mod member_strict_decode_acceptance;
 #[path = "moderation_recent_acceptance.rs"]
 mod moderation_recent_acceptance;
+#[path = "sticky_change_tests.rs"]
+mod sticky_change_tests;
+#[path = "sticky_claim_tests.rs"]
+mod sticky_claim_tests;
+#[path = "sticky_cleanup_tests.rs"]
+mod sticky_cleanup_tests;
 #[path = "sticky_lane_tests.rs"]
 mod sticky_lane_tests;
+#[path = "sticky_lock_tests.rs"]
+mod sticky_lock_tests;
+#[path = "sticky_rate_limit_tests.rs"]
+mod sticky_rate_limit_tests;
+#[path = "sticky_save_tests.rs"]
+mod sticky_save_tests;
+#[path = "sticky_text_change_tests.rs"]
+mod sticky_text_change_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
+#[path = "sticky_under_answer_tests.rs"]
+mod sticky_under_answer_tests;
+#[path = "sticky_under_message_tests.rs"]
+mod sticky_under_message_tests;
 #[path = "sticky_unsaved_preview_acceptance_tests.rs"]
 mod sticky_unsaved_preview_acceptance_tests;
 #[path = "tempban_inventory_acceptance_tests.rs"]
@@ -388,7 +406,7 @@ pub(crate) fn message(id: u64, channel: u64, bot: bool, guild: Option<u64>) -> M
         embeds: vec![],
         flags: Some(MessageFlags::empty()),
         guild_id: guild.map(Id::new),
-        id: Id::new(4_000_000_000_000_000_000 + id),
+        id: Id::new(9_100_000_000_000_000_000 + id),
         #[allow(deprecated)]
         interaction: None,
         interaction_metadata: None,
@@ -1719,6 +1737,44 @@ async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_e
         "refusal leaves no claim or warning"
     );
     db.close().await.expect("dispose fixture");
+}
+
+/// A saved warning whose completion could not be recorded must not ask for a
+/// retry: the next `/warn` is a new request and would add a second warning.
+#[tokio::test]
+async fn a_saved_warning_with_a_failed_completion_does_not_ask_for_a_retry() {
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    sqlx::query(
+        "ALTER TABLE moderation_idempotency ADD CONSTRAINT refuse_done CHECK (state <> 'done')",
+    )
+    .execute(db.pool())
+    .await
+    .expect("refuse completion");
+    let mut script = vec![RestResponse::status(200)];
+    script.extend(authority_reads(true));
+    script.push(scripted_json(serde_json::json!(
+        {"user": {"id": "3333", "bot": false}, "roles": []}
+    )));
+    script.push(scripted_json(
+        serde_json::json!({"user": {"id": "4444", "bot": true}, "roles": ["103"]}),
+    ));
+    script.push(RestResponse::status(200));
+    let (mock, origin) = MockRest::start_script(script).await;
+    let runtime = runtime_with_member(member_gates(), origin, db.pool().clone());
+    runtime.on_interaction(&member_slash("warn")).await;
+    let warnings: i64 = sqlx::query_scalar("SELECT count(*) FROM moderation_warnings")
+        .fetch_one(db.pool())
+        .await
+        .expect("warning rows");
+    let reply = mock.deferred_reply()["content"].to_string();
+    mock.shutdown().await;
+    db.close().await.expect("dispose fixture");
+    assert_eq!(warnings, 1, "the warning is saved");
+    assert!(
+        reply.contains("may already") && !reply.contains("failed; try again"),
+        "{reply}"
+    );
 }
 
 #[tokio::test]

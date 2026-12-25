@@ -204,7 +204,7 @@ impl GiveawayRuntime {
                 .await?
                 .is_none()
                 {
-                    return Ok("Giveaway is unknown or not paused.".into());
+                    return Ok("Giveaway is unknown, not paused, or mid-draw.".into());
                 }
                 if let Ok(Some(row)) = store::get_giveaway(&self.pool, &guild, &id).await {
                     if self.update(&row).await.is_err() {
@@ -448,15 +448,18 @@ impl GiveawayRuntime {
             }
             Err(error) => return Err(error),
         };
-        if let Err(error) =
-            store::audit_reroll(&self.pool, guild, id, draw_no, Some(actor), now).await
+        if store::audit_reroll(&self.pool, guild, id, draw_no, Some(actor), now)
+            .await
+            .is_err()
         {
             tracing::warn!(
                 guild_id = guild,
                 giveaway_id = id,
                 "giveaway reroll audit failed; details withheld"
             );
-            return Err(error);
+            // The round is saved, so a retry would draw another winner. The
+            // tick writes the missing audit row and announces this round.
+            return Ok("Giveaway rerolled; its announcement will retry shortly.".into());
         }
         if self.announce(&row, &draw).await {
             Ok("Giveaway rerolled.".into())

@@ -213,6 +213,24 @@ async fn a_deferred_slash_command_lets_the_next_call_go_out() {
     db.close().await.unwrap();
 }
 
+/// Discord has no reply to edit if it never took the acknowledgement (#3666).
+#[tokio::test]
+async fn a_reply_that_was_never_acknowledged_lets_the_next_call_go_out() {
+    let db = database().await;
+    let unknown = ScriptedResponse::json(404, json!({"code": 10015}));
+    let discord = discord(move |_| unknown.clone()).await;
+    let edited = process(&db, &discord, "never-acknowledged")
+        .edit_unconfirmed_interaction_response_with_blocked_retry(APPLICATION, "made-up", "again")
+        .await;
+    assert_eq!(edited, Ok(false));
+    next_call(&process(&db, &discord, "never-acknowledged"))
+        .await
+        .expect("the lane is free");
+    assert_eq!(replies_sent(&discord), 1);
+    discord.shutdown().await;
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_unconfirmed_reply_keeps_the_lane() {
     let db = database().await;

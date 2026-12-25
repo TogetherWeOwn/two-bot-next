@@ -3772,6 +3772,20 @@ Source: [`automation_quota.rs`](../crates/core/src/automation_quota.rs),
 [`feeds_store.rs`](../crates/core/src/feeds_store.rs),
 [`lfg_store.rs`](../crates/core/src/lfg_store.rs).
 
+### Recurring schedule times
+
+A recurring post keeps the times it was set for. A late run does not move later
+posts. After an outage the missed post goes out once, and other missed ones are
+skipped. The next post is the scheduled time nearest to one interval later, so
+two posts are always more than half an interval apart. Times are fixed in UTC: a
+daily post moves by an hour on local clocks when daylight saving changes.
+
+A claim or retry overwrites `next_run_at`, so `slot_at` holds the scheduled time
+until the run completes. A release from before migration 0518 does not clear it,
+so a claim ignores a `slot_at` that is older than the definition's `updated_at`.
+A schedule that had already moved before migration 0518 keeps its current time.
+Replace it to set a new one.
+
 ### Scheduled delivery uncertainty
 
 Before a scheduled POST, the store arms `delivery_uncertain` under the current
@@ -4211,8 +4225,60 @@ not expire or clear on process restart.
 The paced floor is 110 ms (kick floor 350 ms). Sticky message POST and interaction
 callback/edit use single five-second attempts without that pacing path; a sticky
 POST that provably left nothing in the channel releases its claim so later message
-activity can try again. A lane refusal is such a proof, and the sticky first waits up
-to 2.5 seconds for the lane.
+activity can try again. A lane refusal is such a proof. The sticky first waits up to
+2.5 seconds for the lane, and then tries again every five seconds without new activity.
+So does a sticky POST that got a 429, once Discord's delay is over. A 403 or another
+refusal waits for the next message.
+
+An administrator's `/sticky` or `/sticky-remove` and a repost of the same sticky exclude each
+other through a PostgreSQL advisory lock, also in two processes. A repost that comes between
+the first answer to the command and its write sends nothing, and comes back after the quiet
+window. If the connection of a command dies unnoticed, PostgreSQL ends the lock after three seconds.
+
+`/sticky` in a channel that already shows the sticky posts it again after the quiet window, at
+least five seconds later, also when nobody writes. Several changes in that time share one post.
+A sticky that was never posted still waits for the first message.
+
+<a id="old-sticky-messages"></a>
+A repost, `/sticky-remove` and a post that lost its claim leave an old message behind. The
+same statement that replaces or removes the sticky keeps its ID in `sticky_old_messages`.
+The bot deletes that row once Discord confirms the delete or no longer knows the message.
+Until then it tries again without further chat, also after a restart:
+
+| Answer to the delete | Next try | `sticky.cleanup` in `automation_audit_log` |
+|---|---|---|
+| The lane was closed, or a 429 | After 3 seconds, then up to a minute apart. The lane stays closed for as long as Discord asked | `pending` |
+| 5xx, a timeout or a broken connection | After a minute, because such an answer closes the lane that long. Then twice as long each time, up to an hour | `pending` |
+| 403 or another refusal | After a restart, or once the bot could delete another message in the channel | `rejected` |
+
+The reason names the message and the cause. A row with `ok` follows once the message is gone.
+`SELECT * FROM sticky_old_messages` shows what is left. If a moderator deletes the message,
+the next try ends it.
+
+The bot deletes a post only if the database has confirmed that it is not the current
+sticky. If the save of a post brings an error, the bot saves it again. If that brings no
+answer either, the bot reads the sticky under a lock, and from then on a late save of that
+post changes nothing. `/sticky` and `/sticky-remove` save such a post first, if they reach the
+process that made it. While the database cannot be reached, the log has
+`sticky post not settled; asking again before any delete`, and both copies stay.
+
+A post that did not become the sticky locks it, so the bot does not post a third copy. This
+happens when the text changed during the post, or when the database refused the save. If a
+newer post is the sticky already, the bot only deletes the old one. Otherwise
+`delivery_uncertain` is true in `sticky_messages`:
+
+| `claim_token` | What the bot waits for |
+|---|---|
+| `orphans` and message IDs | The delete of these messages. The last one lifts the lock, also after a restart. After a 403, delete them by hand and run `/sticky` |
+| Empty, or anything else for more than a minute | An administrator. A post may be in the channel that the bot does not know, because it got no clear answer or stopped before it could save the post. Delete the newer copy by hand and run `/sticky` again |
+
+If the database does not say whether it gave the bot a claim, nothing was posted under it.
+The bot gives that claim back once the database answers, and then posts the sticky. Only a
+stop of the bot before that leaves the claim to an administrator.
+
+`/sticky` lifts both locks at once. Builds from before this lock do not know `orphans`: they
+keep the sticky locked until `/sticky`.
+
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 
@@ -4290,7 +4356,7 @@ does not prove a live binding.
 Use literal `durable gateway failed; checkpoint unchanged, readiness unavailable`
 (no underlying SQL error), `periodic job failed` (`job`, `error_class=database`),
 and `sticky lookup failed; skipping activity` /
-`sticky claim failed; skipping activity` (`reason`, a fixed database class
+`sticky claim failed; giving it back before another try` (`reason`, a fixed database class
 from `crates/bot/src/db_log.rs` such as `pool_timeout` or `connection`).
 The informational
 `jobs` readiness object records `last_error_class`, `consecutive_failures` and
@@ -4351,6 +4417,13 @@ ends that task and supervision exits the process. There is no durable offline
 spool. Sticky lookup/claim DB failures skip reposting; sticky/feed command
 failures produce failure replies. Command tasks are detached **before** the
 checkpoint commits, so not every Discord effect belongs to that transaction.
+
+A scheduled message moves the channel's sticky below it without a member's message.
+The `scheduled_messages` ticker does this in the first tick that can post after the
+cooldown ends. A tick starts every 15 seconds, and a slow one delays the next.
+If Discord refuses the sticky, `automation_audit_log` gets `sticky.run` / `post_failed`
+with the reason `scheduled_repost_refused`. The ticker then waits for the next
+scheduled message. An uncertain sticky stays locked until an administrator resets it.
 
 Periodic `counter`, `rank`, `scheduled_events` and conditionally registered
 `presence_probe`, `community_scorecard`, `inactivity` jobs can fail `database`
@@ -4759,7 +4832,7 @@ store-only system calls use NULL. Actions are `giveaway.pause`,
 stays NULL. No prize/body, entrant roster, seed/nonce, claim capability or raw
 database error belongs in these facts or command logs.
 
-Pause still requires an unclaimed open row. Resume locks the paused row and
+Pause still requires an unclaimed open row. Resume locks an unclaimed paused row and
 adds the nonnegative paused span before reopening entries. Extend locks an
 unclaimed open or paused row, adds the validated duration and preserves its status.
 Unknown/foreign targets, wrong states and invalid deadlines create neither a

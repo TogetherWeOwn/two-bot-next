@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && oxlint --type-aware",
+    "lint": "oxlint --type-aware",
     "test": "node --import ./test/cloudflare-loader.mjs --test test/*.test.ts",
     "test:smoke": "node --import ./test/cloudflare-loader.mjs --test test/smoke-checker.test.ts test/smoke-bounded-intake-acceptance.test.ts test/smoke-builder-pins.test.ts",
     "deploy": "wrangler deploy",
@@ -24,6 +25,8 @@
     "@types/pg": "8.23.1",
     "esbuild": "0.28.2",
     "miniflare": "5.20260926.1-alpha",
+    "oxlint": "1.99.0",
+    "oxlint-tsgolint": "7.1.2000",
     "typescript": "7.0.2",
     "wrangler": "4.168.0"
   },

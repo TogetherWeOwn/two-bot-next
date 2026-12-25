@@ -28,7 +28,7 @@
 //!   (same conversion the funnel port applies), names and checks preserved.
 //!
 //! Discord order (legacy `onChannelActivity`): claim → post replacement →
-//! record → delete previous (best-effort, errors swallowed) → audit. Posting
+//! record → delete previous (tried again until Discord confirms it) → audit. Posting
 //! before deleting avoids losing the sticky when the post fails; a failed
 //! post releases the claim and deletes any orphan replacement. The card
 //! acceptance phrase "previous sticky deleted before re-post" is the visible
@@ -221,7 +221,7 @@ pub enum ActivityDecision {
     /// Inside the debounce window: coalesced, no re-post.
     Hold,
     /// Outside the window: post `body`, then delete `previous_message_id`
-    /// (best-effort) once the replacement is recorded.
+    /// once the replacement is recorded.
     Repost {
         body: String,
         previous_message_id: Option<String>,
@@ -282,14 +282,14 @@ impl ActivityOutcome {
 /// row's `lastMessageId` for Discord cleanup).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoveOutcome {
-    /// Row deleted; the executor best-effort deletes the Discord message.
+    /// Row deleted; the executor deletes the Discord message.
     Removed { previous_message_id: Option<String> },
     /// No row existed (`'absent'` audit outcome).
     Absent,
 }
 
 /// The single winner's post plan from an atomic claim: the body to post plus
-/// the previous message id to delete (best-effort) once the replacement is
+/// the previous message id to delete once the replacement is
 /// recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimGrant {
@@ -297,14 +297,46 @@ pub struct ClaimGrant {
     pub previous_message_id: Option<String>,
 }
 
+/// A message of a sticky that the bot no longer wants, and how long to wait before the next
+/// try to delete it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickyCleanup {
+    pub channel_id: String,
+    pub message_id: String,
+    pub wait: std::time::Duration,
+}
+
+/// Why a message that the bot tried to delete may still be in the channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupFailure {
+    /// Discord did not take the request: the send lane was closed, or a 429.
+    NotTaken,
+    /// No clear answer. Such a call closes the send lane for a minute, so the pause starts
+    /// there and doubles, up to an hour.
+    Unclear,
+    /// Discord refused for good, for example because the bot lost access to the channel.
+    Refused,
+}
+
+/// What [`store::settle_sticky_post`] found out about a post.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnconfirmedPost {
+    IsSticky,
+    NotSaved,
+    /// Something else had taken the sticky, for example new text.
+    LostItsClaim,
+}
+
 /// Audit actions for `automation_audit_log` (legacy `sticky.create` /
-/// `sticky.update` / `sticky.delete` / `sticky.run`).
+/// `sticky.update` / `sticky.delete` / `sticky.run`). `sticky.cleanup` is about one message
+/// that a repost or a removal left behind: `pending`, `rejected`, and `ok` once it is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StickyAuditAction {
     Create,
     Update,
     Delete,
     Run,
+    Cleanup,
 }
 
 impl StickyAuditAction {
@@ -316,18 +348,20 @@ impl StickyAuditAction {
             Self::Update => "sticky.update",
             Self::Delete => "sticky.delete",
             Self::Run => "sticky.run",
+            Self::Cleanup => "sticky.cleanup",
         }
     }
 }
 
 /// Audit outcomes (legacy `'ok'` / `'rejected'` / `'absent'` /
-/// `'post_failed'`; holds write no row).
+/// `'post_failed'`; holds write no row), plus `'pending'` for a cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StickyAuditOutcome {
     Ok,
     Rejected,
     Absent,
     PostFailed,
+    Pending,
 }
 
 /// Validated inputs for [`store::put_sticky`] (legacy `PutStickyInput`).
@@ -370,6 +404,7 @@ impl StickyAuditOutcome {
             Self::Rejected => "rejected",
             Self::Absent => "absent",
             Self::PostFailed => "post_failed",
+            Self::Pending => "pending",
         }
     }
 }
@@ -389,9 +424,11 @@ pub fn automations_enabled(vars: &HashMap<String, String>) -> bool {
 /// time crate — matching the cutover store's string-free numeric style.
 #[cfg(feature = "db")]
 pub mod store {
-    use sqlx::{Pool, Postgres};
+    use sqlx::{PgExecutor, Pool, Postgres};
 
-    use super::{PutSticky, StickyAudit, StickyState};
+    use super::{
+        CleanupFailure, PutSticky, StickyAudit, StickyCleanup, StickyState, UnconfirmedPost,
+    };
 
     /// One decoded `sticky_messages` row (column order of `get_sticky`).
     type StickyRow = (
@@ -406,7 +443,7 @@ pub mod store {
 
     /// Fetch one channel's sticky (`store.getSticky`).
     pub async fn get_sticky(
-        pool: &Pool<Postgres>,
+        db: impl PgExecutor<'_>,
         guild_id: &str,
         channel_id: &str,
     ) -> Result<Option<StickyState>, sqlx::Error> {
@@ -417,7 +454,7 @@ pub mod store {
         )
         .bind(guild_id)
         .bind(channel_id)
-        .fetch_optional(pool)
+        .fetch_optional(db)
         .await?;
         Ok(row.map(
             |(
@@ -450,7 +487,7 @@ pub mod store {
     /// distinguishes insert from update atomically — no read-then-write
     /// race; legacy read first only to name the audit action).
     pub async fn put_sticky(
-        pool: &Pool<Postgres>,
+        db: impl PgExecutor<'_>,
         input: &PutSticky<'_>,
     ) -> Result<bool, sqlx::Error> {
         let created: (bool,) = sqlx::query_as(
@@ -481,7 +518,7 @@ pub mod store {
         .bind(input.now_ms)
         .bind(input.actor_id)
         .bind(input.now_ms)
-        .fetch_one(pool)
+        .fetch_one(db)
         .await?;
         Ok(created.0)
     }
@@ -534,53 +571,69 @@ pub mod store {
     /// Record a successful replacement post (`store.recordStickyPost`):
     /// remembers the new message id, stamps the post time, releases the
     /// claim and disarms the delivery fence the claim armed (a recorded id
-    /// is definitive). Returns `false` when the claim moved on (caller must
-    /// delete the orphan replacement — legacy does exactly this).
+    /// is definitive). The same statement keeps the replaced message for
+    /// cleanup. Returns `false` when the claim moved on. An error does not
+    /// mean that nothing was saved: only the answer may be lost. The caller
+    /// asks [`settle_sticky_post`] before it deletes the replacement.
     pub async fn record_sticky_post(
-        pool: &Pool<Postgres>,
+        db: impl PgExecutor<'_>,
         guild_id: &str,
         channel_id: &str,
         message_id: &str,
         posted_at_ms: i64,
         claim_token: &str,
     ) -> Result<bool, sqlx::Error> {
-        let done = sqlx::query(
-            "UPDATE sticky_messages SET
-               last_message_id = $3,
-               last_posted_at = to_timestamp($4::DOUBLE PRECISION / 1000.0),
-               claim_token = NULL, claimed_at = NULL,
-               delivery_uncertain = FALSE
-              WHERE guild_id = $1 AND channel_id = $2 AND claim_token = $5",
+        sqlx::query_scalar(
+            "WITH recorded AS (
+               UPDATE sticky_messages SET
+                 last_message_id = $3,
+                 last_posted_at = to_timestamp($4::DOUBLE PRECISION / 1000.0),
+                 claim_token = NULL, claimed_at = NULL,
+                 delivery_uncertain = FALSE
+                WHERE guild_id = $1 AND channel_id = $2 AND claim_token = $5
+                RETURNING guild_id, channel_id
+             ), replaced AS (
+               -- Every part of a statement reads the row as it was before the statement.
+               INSERT INTO sticky_old_messages (guild_id, channel_id, message_id)
+               SELECT guild_id, channel_id, last_message_id
+                 FROM recorded JOIN sticky_messages USING (guild_id, channel_id)
+                WHERE last_message_id IS NOT NULL
+               ON CONFLICT DO NOTHING
+             )
+             SELECT EXISTS (SELECT FROM recorded)",
         )
         .bind(guild_id)
         .bind(channel_id)
         .bind(message_id)
         .bind(posted_at_ms)
         .bind(claim_token)
-        .execute(pool)
-        .await?;
-        Ok(done.rows_affected() > 0)
+        .fetch_one(db)
+        .await
     }
 
-    /// Re-arm the delivery fence without touching the claim. For an
-    /// unconfirmed orphan cleanup (obsolete completion or failed record):
-    /// a live unrecorded replacement may exist, so future attempts must hold
-    /// until an administrator reconfigures. Idempotent and claim-blind on
-    /// purpose — setting an already-armed fence is a no-op — and a no-op
-    /// when the row is gone (administrator remove), so absence is never
-    /// resurrected. Never clears: only the token-gated record/release paths
-    /// and an explicit administrator update disarm.
+    /// Re-arm the delivery fence after the post of `claim_token`, whose
+    /// outcome is unknown: it may be live, so future attempts must hold until
+    /// an administrator reconfigures. Idempotent, and a no-op when the row is
+    /// gone (administrator remove), so absence is never resurrected. An
+    /// attempt that still has its claim is fenced already, and nothing
+    /// changes. A newer attempt keeps its claim without `claimed_at`, which
+    /// tells [`settle_sticky_post`] about the unknown post. A lock that waits
+    /// for a clean-up becomes this one, because no clean-up can find that post.
     pub async fn mark_sticky_delivery_uncertain(
         pool: &Pool<Postgres>,
         guild_id: &str,
         channel_id: &str,
+        claim_token: &str,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "UPDATE sticky_messages SET delivery_uncertain = TRUE
+            "UPDATE sticky_messages SET delivery_uncertain = TRUE,
+               claimed_at = CASE WHEN claim_token = $3 THEN claimed_at END,
+               claim_token = CASE WHEN claim_token NOT LIKE 'orphans %' THEN claim_token END
               WHERE guild_id = $1 AND channel_id = $2",
         )
         .bind(guild_id)
         .bind(channel_id)
+        .bind(claim_token)
         .execute(pool)
         .await?;
         Ok(())
@@ -589,21 +642,28 @@ pub mod store {
     /// Atomically delete a sticky (`store.deleteSticky` + `deleteSticky`
     /// service half: legacy deletes the message best-effort after the row
     /// delete). [`RemoveOutcome::Removed`](super::RemoveOutcome::Removed) carries
-    /// the previous message id for Discord cleanup;
+    /// the previous message id for Discord cleanup, which the same statement keeps;
     /// [`RemoveOutcome::Absent`](super::RemoveOutcome::Absent) means no row existed.
     pub async fn delete_sticky(
-        pool: &Pool<Postgres>,
+        db: impl PgExecutor<'_>,
         guild_id: &str,
         channel_id: &str,
     ) -> Result<super::RemoveOutcome, sqlx::Error> {
         let row: Option<(Option<String>,)> = sqlx::query_as(
-            "DELETE FROM sticky_messages
-              WHERE guild_id = $1 AND channel_id = $2
-              RETURNING last_message_id",
+            "WITH removed AS (
+               DELETE FROM sticky_messages
+                WHERE guild_id = $1 AND channel_id = $2
+                RETURNING guild_id, channel_id, last_message_id
+             ), kept AS (
+               INSERT INTO sticky_old_messages (guild_id, channel_id, message_id)
+               SELECT * FROM removed WHERE last_message_id IS NOT NULL
+               ON CONFLICT DO NOTHING
+             )
+             SELECT last_message_id FROM removed",
         )
         .bind(guild_id)
         .bind(channel_id)
-        .fetch_optional(pool)
+        .fetch_optional(db)
         .await?;
         Ok(match row {
             Some((previous_message_id,)) => super::RemoveOutcome::Removed {
@@ -611,6 +671,252 @@ pub mod store {
             },
             None => super::RemoveOutcome::Absent,
         })
+    }
+
+    /// True if the scheduled message `m` is recorded and newer than the sticky `s`.
+    /// Message IDs are decimal text, so the longer one is newer. A sticky that was never
+    /// posted has no ID, and then only a run after it was set counts.
+    macro_rules! scheduled_is_newer {
+        () => {
+            r#"m.last_message_id ~ '^[1-9][0-9]*$'
+               AND CASE WHEN s.last_message_id IS NULL
+                        THEN m.last_run_at >= to_char(s.created_at AT TIME ZONE 'UTC',
+                                                      'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+                        ELSE (length(m.last_message_id), m.last_message_id COLLATE "C")
+                           > (length(s.last_message_id), s.last_message_id COLLATE "C")
+                   END"#
+        };
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+    pub struct BuriedSticky {
+        pub channel_id: String,
+        /// The end of its cooldown. Zero if it was never posted.
+        pub due_at_ms: i64,
+        /// When the newest scheduled message in its channel ran.
+        pub scheduled_run_at: String,
+    }
+
+    /// The stickies with a confirmed scheduled message below them. They are only
+    /// candidates: [`claim_buried_sticky`] decides.
+    pub async fn buried_stickies(
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+    ) -> Result<Vec<BuriedSticky>, sqlx::Error> {
+        sqlx::query_as(concat!(
+            "SELECT DISTINCT ON (s.channel_id) s.channel_id,
+                    COALESCE((extract(epoch from s.last_posted_at) * 1000)::BIGINT
+                             + s.debounce_seconds::BIGINT * 1000, 0) AS due_at_ms,
+                    m.last_run_at AS scheduled_run_at
+               FROM sticky_messages s
+               JOIN scheduled_messages m USING (guild_id, channel_id)
+              WHERE s.guild_id = $1 AND s.enabled AND NOT s.delivery_uncertain
+                AND m.last_run_at IS NOT NULL AND ",
+            scheduled_is_newer!(),
+            r#" ORDER BY s.channel_id, length(m.last_message_id) DESC,
+                         m.last_message_id COLLATE "C" DESC"#
+        ))
+        .bind(guild_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// [`claim_sticky_post`] for a sticky that is above a scheduled message at the moment
+    /// of the claim. `None` also if a `sticky.run` failed with the reason `refused` since
+    /// `since_ms`. The claim counts once the caller commits.
+    pub async fn claim_buried_sticky(
+        connection: &mut sqlx::PgConnection,
+        guild_id: &str,
+        channel_id: &str,
+        claim_token: &str,
+        now_ms: i64,
+        refused: &str,
+        since_ms: i64,
+    ) -> Result<Option<super::ClaimGrant>, sqlx::Error> {
+        let expired_cutoff_ms =
+            now_ms.saturating_sub((super::CLAIM_EXPIRY_SECONDS.saturating_mul(1000)) as i64);
+        let row: Option<(String, Option<String>)> = sqlx::query_as(concat!(
+            "UPDATE sticky_messages s
+                SET claim_token = $3,
+                    claimed_at = to_timestamp($4::DOUBLE PRECISION / 1000.0),
+                    delivery_uncertain = TRUE
+              WHERE s.guild_id = $1 AND s.channel_id = $2 AND s.enabled
+                AND NOT s.delivery_uncertain
+                AND (s.claim_token IS NULL
+                     OR s.claimed_at <= to_timestamp($5::DOUBLE PRECISION / 1000.0))
+                AND (s.last_posted_at IS NULL
+                     OR s.last_posted_at <= to_timestamp($4::DOUBLE PRECISION / 1000.0)
+                        - (s.debounce_seconds * interval '1 second'))
+                AND EXISTS (
+                  SELECT 1 FROM scheduled_messages m
+                   WHERE m.guild_id = s.guild_id AND m.channel_id = s.channel_id AND ",
+            scheduled_is_newer!(),
+            ")
+                AND NOT EXISTS (
+                  SELECT 1 FROM automation_audit_log a
+                   WHERE a.guild_id = $1 AND a.target_key = $2 AND a.action = 'sticky.run'
+                     AND a.outcome = 'post_failed' AND a.reason = $6
+                     AND a.created_at >= to_timestamp($7::DOUBLE PRECISION / 1000.0))
+              RETURNING s.body, s.last_message_id"
+        ))
+        .bind(guild_id)
+        .bind(channel_id)
+        .bind(claim_token)
+        .bind(now_ms)
+        .bind(expired_cutoff_ms)
+        .bind(refused)
+        .bind(since_ms)
+        .fetch_optional(connection)
+        .await?;
+        Ok(row.map(|(body, previous_message_id)| super::ClaimGrant {
+            body,
+            previous_message_id,
+        }))
+    }
+
+    /// Find out what became of a post that [`record_sticky_post`] did not confirm.
+    ///
+    /// If it is not the channel's sticky, it cannot become it any more. One transaction keeps
+    /// the post for cleanup and locks the sticky until that is done: `claim_token` becomes
+    /// `orphans` and the posts to wait for, so a save that arrives later changes nothing. Only
+    /// the confirmed delete of each of them, or an administrator, lifts that lock. A newer
+    /// attempt keeps its claim. After a post with an unknown outcome the lock names nobody, and
+    /// waits for an administrator. A post above the current sticky needs no lock: like a
+    /// replaced one, it only has to be deleted. After an error, call it again.
+    pub async fn settle_sticky_post(
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+        channel_id: &str,
+        message_id: &str,
+        claim_token: &str,
+    ) -> Result<UnconfirmedPost, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        // The lock waits for a save that is still running.
+        let sticky: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT last_message_id, claim_token FROM sticky_messages
+              WHERE guild_id = $1 AND channel_id = $2 FOR UPDATE",
+        )
+        .bind(guild_id)
+        .bind(channel_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (saved, claim) = sticky.unwrap_or_default();
+        if saved.as_deref() == Some(message_id) {
+            return Ok(UnconfirmedPost::IsSticky);
+        }
+        let above_the_sticky =
+            saved.and_then(|id| id.parse::<u64>().ok()) > message_id.parse().ok();
+        sqlx::query(
+            "UPDATE sticky_messages SET delivery_uncertain = TRUE, claimed_at = NULL,
+               claim_token = CASE
+                 WHEN claim_token LIKE 'orphans %' THEN claim_token || ' ' || $4
+                 WHEN claim_token IS NULL OR claimed_at IS NOT NULL THEN 'orphans ' || $4
+               END
+              WHERE guild_id = $1 AND channel_id = $2
+                AND (claim_token = $3
+                     OR (NOT $5 AND (claim_token LIKE 'orphans %'
+                                     OR (claim_token IS NULL AND NOT delivery_uncertain))))",
+        )
+        .bind(guild_id)
+        .bind(channel_id)
+        .bind(claim_token)
+        .bind(message_id)
+        .bind(above_the_sticky)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sticky_old_messages (guild_id, channel_id, message_id)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(guild_id)
+        .bind(channel_id)
+        .bind(message_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(if claim.as_deref() == Some(claim_token) {
+            UnconfirmedPost::NotSaved
+        } else {
+            UnconfirmedPost::LostItsClaim
+        })
+    }
+
+    /// Try again what Discord refused. For the start of the bot, which may follow a repair.
+    pub async fn retry_refused_cleanups(
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE sticky_old_messages SET state = 'pending', next_attempt_at = clock_timestamp()
+              WHERE guild_id = $1 AND state = 'refused'",
+        )
+        .bind(guild_id)
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The message to try next. Never the current sticky. Nothing adds that one, but a wrong
+    /// delete cannot be undone.
+    pub async fn next_cleanup(
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+    ) -> Result<Option<StickyCleanup>, sqlx::Error> {
+        let row: Option<(String, String, f64)> = sqlx::query_as(
+            "SELECT channel_id, message_id,
+                    GREATEST(extract(epoch FROM next_attempt_at - clock_timestamp()), 0)::float8
+               FROM sticky_old_messages AS old
+              WHERE guild_id = $1 AND state <> 'refused'
+                AND NOT EXISTS (
+                  SELECT FROM sticky_messages AS sticky
+                   WHERE sticky.guild_id = old.guild_id AND sticky.channel_id = old.channel_id
+                     AND sticky.last_message_id = old.message_id)
+              ORDER BY next_attempt_at LIMIT 1",
+        )
+        .bind(guild_id)
+        .fetch_optional(pool)
+        .await?;
+        Ok(row.map(|(channel_id, message_id, wait)| StickyCleanup {
+            channel_id,
+            message_id,
+            wait: std::time::Duration::from_secs_f64(wait),
+        }))
+    }
+
+    /// The message may still be there. Returns whether that is news for the audit log.
+    pub async fn postpone_cleanup(
+        pool: &Pool<Postgres>,
+        channel_id: &str,
+        message_id: &str,
+        failure: CleanupFailure,
+    ) -> Result<bool, sqlx::Error> {
+        let state = match failure {
+            CleanupFailure::Refused => "refused",
+            CleanupFailure::NotTaken | CleanupFailure::Unclear => "pending",
+        };
+        let news: Option<bool> = sqlx::query_scalar(
+            "WITH before AS (
+               SELECT channel_id, message_id, state FROM sticky_old_messages
+                WHERE channel_id = $1 AND message_id = $2 FOR UPDATE
+             )
+             UPDATE sticky_old_messages AS old SET
+               state = $3,
+               failures = old.failures + $4::int,
+               next_attempt_at = clock_timestamp() + CASE $4::int
+                 WHEN 0 THEN interval '3 seconds'
+                 ELSE LEAST(interval '1 minute' * power(2, LEAST(old.failures, 6)), interval '1 hour')
+               END
+               FROM before
+              WHERE old.channel_id = before.channel_id AND old.message_id = before.message_id
+              RETURNING before.state <> $3",
+        )
+        .bind(channel_id)
+        .bind(message_id)
+        .bind(state)
+        .bind(i32::from(failure == CleanupFailure::Unclear))
+        .fetch_optional(pool)
+        .await?;
+        Ok(news.unwrap_or(false))
     }
 
     /// Append an automation audit row (`store.audit` for the `sticky.*`

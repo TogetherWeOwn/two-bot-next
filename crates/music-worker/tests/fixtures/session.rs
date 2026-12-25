@@ -442,31 +442,34 @@ async fn a_live_enqueue_shows_its_hint_on_the_card_until_audio_frames_flow() {
     assert!(matches!(more, Frame::Audio(_) | Frame::Idle));
 }
 
-/// The music Worker's real code under Node: a bot-signed live play goes through its NNTune live
-/// request, lease and launch to this container's app, which plays audio once. An NNTune 5xx or
-/// timeout answers 503 and launches nothing. Discord and NNTune are synthetic.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_failure_is_503() {
-    use std::collections::HashMap;
-    use std::future::IntoFuture;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
+const GUILD: &str = "100000000000000001";
+const CHANNEL: &str = "200000000000000001";
 
-    use music_core::control::{Direction, Envelope};
-    use tokio::sync::mpsc::unbounded_channel;
-
-    const GUILD: &str = "100000000000000001";
-    const CHANNEL: &str = "200000000000000001";
-    let hmac: [u8; 32] = rand::random();
+/// The music Worker's fixture `script` under Node. It starts players at the `launch_url` it is given.
+fn worker_script(script: &str, launch_url: &str) -> std::process::Command {
     let wrangler = concat!(env!("CARGO_MANIFEST_DIR"), "/../../wrangler");
     assert!(
         std::path::Path::new(wrangler).join("node_modules").exists(),
         "this test runs the music Worker under Node: run `npm ci --prefix wrangler`"
     );
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut node = std::process::Command::new("node");
+    node.current_dir(wrangler)
+        .args(["--import", "./test/cloudflare-loader.mjs"])
+        .args([&format!("test/fixtures/{script}"), launch_url])
+        .env("MUSIC_GUILD_ID", GUILD)
+        .env("MUSIC_CHANNEL_ID", CHANNEL);
+    node
+}
 
-    // The Worker's container start: the app is started with the key and env the launch passes.
-    let (launched, mut launches) = unbounded_channel::<Arc<Shared>>();
+/// The Worker's container start: a player app gets the key and env the launch passes. `/save` is
+/// what that player would hand the Worker for its replacement. `/later` lets the given milliseconds
+/// pass for the places it keeps free. `/replace` and `/stop` are the steps of a player that ends.
+/// `/finish` ends the playing song as its last audio frame does.
+async fn player_launcher() -> (String, mpsc::UnboundedReceiver<Arc<Shared>>) {
+    use std::collections::HashMap;
+    use std::future::IntoFuture;
+
+    let (launched, launches) = mpsc::unbounded_channel::<Arc<Shared>>();
     let launch = Router::new().route(
         "/launch",
         axum::routing::post(
@@ -478,9 +481,45 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
                     key: Secret::new(key),
                     ..shared(Session::new(), String::new())
                 });
+                let saved = live.clone();
+                let save = || async move {
+                    let saves = Saves {
+                        http: reqwest::Client::new(),
+                        endpoint: "http://music.internal/resume".into(),
+                        epoch: HeaderValue::from_static("1"),
+                    };
+                    let request = saves.save_request(&saved).unwrap().build().unwrap();
+                    let body = request.body().unwrap().as_bytes().unwrap().to_vec();
+                    (
+                        [("x-music-holds", request.headers()["x-music-holds"].clone())],
+                        body,
+                    )
+                };
+                let waiting = live.clone();
+                let later = |ms: String| async move {
+                    if let Some((_, until)) = &mut waiting.lock().unwrap().awaited {
+                        *until -= Duration::from_millis(ms.parse().unwrap());
+                    }
+                };
+                let ending = live.clone();
+                let replace = || async move { ending.lock().unwrap().replace() };
+                let stopping = live.clone();
+                let stop = || async move { stopping.lock().unwrap().stop() };
+                let playing = live.clone();
+                let finish = || async move {
+                    let mut session = playing.lock().unwrap();
+                    session.queue.finish();
+                    session.accept_current();
+                };
+                let app = app(live.clone())
+                    .route("/save", axum::routing::get(save))
+                    .route("/later", axum::routing::post(later))
+                    .route("/replace", axum::routing::post(replace))
+                    .route("/stop", axum::routing::post(stop))
+                    .route("/finish", axum::routing::post(finish));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let origin = format!("http://{}", listener.local_addr().unwrap());
-                tokio::spawn(axum::serve(listener, app(live.clone())).into_future());
+                tokio::spawn(axum::serve(listener, app).into_future());
                 launched.send(live).unwrap();
                 origin
             },
@@ -489,6 +528,32 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let launch_url = format!("http://{}/launch", listener.local_addr().unwrap());
     tokio::spawn(axum::serve(listener, launch).into_future());
+    (launch_url, launches)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_players_queue_and_new_requests_all_survive_failed_restores() {
+    let (launch_url, _launches) = player_launcher().await;
+    let mut node = worker_script("restore-worker.ts", &launch_url);
+    let run = tokio::task::spawn_blocking(move || node.output().unwrap());
+    let run = run.await.unwrap();
+    let report = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{report}");
+}
+
+/// The music Worker's real code under Node: a bot-signed live play goes through its NNTune live
+/// request, lease and launch to this container's app, which plays audio once. An NNTune 5xx or
+/// timeout answers 503 and launches nothing. Discord and NNTune are synthetic.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_failure_is_503() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Stdio};
+
+    use music_core::control::{Direction, Envelope};
+
+    let hmac: [u8; 32] = rand::random();
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let (launch_url, mut launches) = player_launcher().await;
 
     struct Worker(Child, String);
     impl Drop for Worker {
@@ -498,12 +563,8 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
         }
     }
     let worker = |nntune: &str| {
-        let mut child = Command::new("node")
-            .current_dir(wrangler)
-            .args(["--import", "./test/cloudflare-loader.mjs"])
-            .args(["test/fixtures/live-play-worker.ts", &launch_url, nntune])
-            .env("MUSIC_GUILD_ID", GUILD)
-            .env("MUSIC_CHANNEL_ID", CHANNEL)
+        let mut child = worker_script("live-play-worker.ts", &launch_url)
+            .arg(nntune)
             .env("MUSIC_CONTROL_HMAC", hex(&hmac))
             .stdout(Stdio::piped())
             .spawn()
@@ -1098,13 +1159,9 @@ async fn control_enforces_enqueue_limits() {
 
     command["requester"] = json!("1");
     command["duration_ms"] = json!(20 * 60 * 1000 + 1);
-    assert_eq!(
-        post(&app, KEY, &command.to_string())
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::CONFLICT
-    );
+    let refused = post(&app, KEY, &command.to_string()).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(!refused.headers().contains_key("x-music-enqueue-result"));
     command["duration_ms"] = json!(20 * 60 * 1000);
     let recording = |index: usize| format!("10000000-0000-4000-8000-{index:012x}");
     for index in 0..101 {
@@ -1141,13 +1198,9 @@ async fn control_enforces_enqueue_limits() {
         "already_queued"
     );
     command["requester"] = json!("12");
-    assert_eq!(
-        post(&app, KEY, &command.to_string())
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::CONFLICT
-    );
+    let full = post(&app, KEY, &command.to_string()).await.unwrap();
+    assert_eq!(full.status(), StatusCode::CONFLICT);
+    assert_eq!(full.headers()["x-music-enqueue-result"], "queue_full");
 }
 
 #[tokio::test]
@@ -1525,6 +1578,46 @@ async fn card_caches_permanent_track_failures() {
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_button_on_an_unchanged_card_still_works_after_its_member_check_backs_off() {
+    let shared = Arc::new(shared(queued_session(), String::new()));
+    let router = app(shared.clone());
+    let config = CardConfig::from_env(&|key| {
+        (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
+    })
+    .unwrap();
+    let client = Client::new("https://api.nntune.com", "ntk_fixture")
+        .unwrap()
+        .with_fixture(|_| {
+            Ok(reqwest::Response::from(axum::http::Response::new(
+                json!({"title": "Current"}).to_string(),
+            )))
+        });
+    let started = tokio::time::Instant::now();
+    let attempts = std::cell::Cell::new(0);
+    now_playing::publish(
+        config,
+        Arc::new(client),
+        || {
+            let live = started.elapsed() < Duration::from_secs(40);
+            live.then(|| shared.lock().unwrap().card_view())
+        },
+        |_, revision, play| {
+            attempts.set(attempts.get() + 1);
+            std::future::ready(if attempts.get() == 2 {
+                Delivery::Backoff(Duration::from_secs(2))
+            } else {
+                shared.lock().unwrap().published_card = Some((revision, play));
+                Delivery::Delivered
+            })
+        },
+    )
+    .await;
+    assert_eq!(attempts.get(), 3);
+    let press = r#"{"action":"card","button":"pause","revision":"1"}"#;
+    assert_eq!(post(&router, KEY, press).await.unwrap().status(), 204);
+}
+
 #[tokio::test]
 async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
     let shared = Arc::new(shared(Session::new(), String::new()));
@@ -1651,6 +1744,129 @@ async fn card_history_view_pages_its_songs_and_closes_with_the_queue_view() {
     assert!(shared.lock().unwrap().history.is_none());
 }
 
+/// Nine songs and a second member's request for one of them, after two skips and a Previous.
+fn replayed_session() -> Session {
+    let mut session = Session::new();
+    let requests = (1..=9).map(|n| (n, REQUESTER));
+    for (n, requester) in requests.chain([(5, OTHER_REQUESTER)]) {
+        let body = json!({"action": "enqueue", "duration_ms": 1000, "requester": requester,
+            "recording_mbid": format!("10000000-0000-4000-8000-{n:012}")});
+        session
+            .apply(serde_json::from_value(body).unwrap())
+            .unwrap();
+    }
+    for control in [Control::Skip, Control::Skip, Control::Previous] {
+        session.apply(control).unwrap();
+    }
+    session
+}
+
+const OTHER_REQUESTER: &str = "987654321098765432";
+
+/// The waiting songs as the queue command counts them, in the card's row format.
+async fn command_rows(shared: &Arc<Shared>) -> Vec<String> {
+    let status = json!({"action": "status"}).to_string();
+    let response = post(&app(shared.clone()), KEY, &status).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 8192).await;
+    let status: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+    let requesters = status["requesters"].as_array().unwrap();
+    let songs = status["upcoming"].as_array().unwrap().iter();
+    songs
+        .zip(requesters)
+        .enumerate()
+        .map(|(index, (song, requester))| {
+            let title = song.as_str().unwrap().chars().last().unwrap();
+            let requester = requester.as_str().unwrap();
+            format!("**Song {title}**\n-# `{:02}`・<@{requester}>", index + 1)
+        })
+        .collect()
+}
+
+/// The playing song's text, then every waiting row, read from each page of the published card.
+async fn card_rows(shared: &Arc<Shared>) -> (String, Vec<String>) {
+    let mut texts = Vec::new();
+    let pages = shared.lock().unwrap().queue_window(1).0;
+    for page in 1..=pages {
+        shared.lock().unwrap().queue_page = Some(page);
+        let config = CardConfig::from_env(&|key| {
+            (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
+        });
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(|request| {
+                let title = format!("Song {}", request.url().path().chars().last().unwrap());
+                let body = json!({ "title": title }).to_string();
+                Ok(reqwest::Response::from(axum::http::Response::new(body)))
+            });
+        let sent = Mutex::new(None);
+        now_playing::publish(
+            config.unwrap(),
+            Arc::new(client),
+            || {
+                let unsent = sent.lock().unwrap().is_none();
+                unsent.then(|| shared.lock().unwrap().card_view())
+            },
+            |body, _, _| {
+                *sent.lock().unwrap() = Some(body);
+                std::future::ready(Delivery::Delivered)
+            },
+        )
+        .await;
+        let update = sent.into_inner().unwrap().unwrap();
+        let parts = update["body"]["components"][0]["components"].as_array();
+        let content = parts.unwrap().iter().filter_map(|part| {
+            let text = part["content"].as_str()?;
+            text.contains("Song ").then(|| text.to_owned())
+        });
+        texts.extend(content);
+    }
+    (texts.remove(0), texts)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_card_numbers_waiting_songs_as_the_queue_command_does() {
+    let shared = Arc::new(shared(replayed_session(), String::new()));
+    let edits = [
+        None,
+        Some(Control::Remove { from: 2 }),
+        Some(Control::Move { from: 1, to: 7 }),
+        Some(Control::Skip),
+    ];
+    for edit in edits {
+        if let Some(edit) = edit {
+            shared.lock().unwrap().apply(edit).unwrap();
+        }
+        let (playing, rows) = card_rows(&shared).await;
+        assert_eq!(rows, command_rows(&shared).await);
+        assert!(playing.contains("-# Now playing・<@"), "{playing}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_number_read_from_the_card_removes_the_song_it_names() {
+    let shared = Arc::new(shared(replayed_session(), String::new()));
+    let (_, rows) = card_rows(&shared).await;
+    // The same recording waits twice; only the row's number tells the two apart.
+    assert_eq!(rows.iter().filter(|row| row.contains("Song 5")).count(), 2);
+    let picked = rows
+        .iter()
+        .position(|row| row.contains("Song 5") && row.contains(REQUESTER))
+        .unwrap();
+    let from = rows[picked].split('`').nth(1).unwrap().parse().unwrap();
+    let names = |rows: &[String]| -> Vec<String> {
+        let row = |row: &String| {
+            let mut parts = row.split('`');
+            format!("{:?} {:?}", parts.next(), parts.nth(1))
+        };
+        rows.iter().map(row).collect()
+    };
+    let mut expected = names(&rows);
+    expected.remove(picked);
+    let remove = Control::Remove { from };
+    shared.lock().unwrap().apply(remove).unwrap();
+    assert_eq!(names(&card_rows(&shared).await.1), expected);
+}
+
 #[test]
 fn a_replacement_player_carries_the_queue_order_position_and_pause() {
     let id = |n: u8| format!("10000000-0000-4000-8000-{n:012x}");
@@ -1714,4 +1930,135 @@ fn a_replacement_player_carries_the_queue_order_position_and_pause() {
 
     old.apply(Control::Stop).unwrap();
     assert!(old.resume_point().is_none());
+}
+
+#[tokio::test]
+async fn a_full_saved_queue_stops_an_autoplay_pick_and_resumes_in_its_place() {
+    let song = |n: u64| Track {
+        recording_mbid: format!("10000000-0000-4000-8000-{n:012x}"),
+        duration: Duration::from_secs(60),
+    };
+    let mut old = Session::new();
+    for n in 1..=MAX_UPCOMING as u64 + 1 {
+        let member = NonZeroU64::new(n).unwrap();
+        old.queue.add(member, song(n), false).unwrap();
+        old.queue.start_next();
+    }
+    let saved = old.resume_point().unwrap();
+
+    let mut new = Session::new();
+    let revision = new.queue.autoplay_revision().unwrap();
+    new.queue.commit_autoplay(revision, song(500)).unwrap();
+    new.accept_current();
+    new.attribution = Some(Some(7));
+    let play = new.play;
+    let (audio, frames) = mpsc::channel(1);
+    new.job = Some(Job {
+        frames: Some(frames),
+        done: tokio::spawn(async { Ok(()) }),
+    });
+    new.restore(saved).unwrap();
+    assert_eq!(new.queue.current(), Some(&song(1)));
+    assert_eq!(new.queue.upcoming().len(), MAX_UPCOMING);
+    assert!(audio.is_closed(), "the pick's audio has stopped");
+    assert_eq!((new.attribution, new.play), (None, play + 1));
+}
+
+/// A full queue: one song playing and `MAX_UPCOMING` waiting, each with this live hint.
+fn full_queue(hint: &serde_json::Value) -> Session {
+    let mut session = Session::new();
+    session.opened_ms = 1_000;
+    for n in 0..=MAX_UPCOMING {
+        let body = json!({"action": "enqueue", "recording_mbid": format!("10000000-0000-4000-8000-{n:012x}"),
+            "duration_ms": 60_000, "requester": (n / 10 + 1).to_string(), "requested_at_ms": 1420070400000_u64, "live": hint});
+        session
+            .apply(serde_json::from_value(body).unwrap())
+            .unwrap();
+    }
+    session
+}
+
+fn save_of(session: &Session) -> String {
+    serde_json::to_string(&session.resume_point()).unwrap()
+}
+
+/// A full queue's save, brought to exactly `size` bytes by hints written in `letter`.
+fn full_save(size: usize, letter: char) -> String {
+    let empty = json!({"title": "", "artist": "", "release": "", "art_url": ""});
+    let session = full_queue(&empty);
+    let mut left = size - save_of(&session).len();
+    let mut save = json!(session.resume_point());
+    let queue = &mut save["queue"];
+    let mut songs = vec![queue["current"].take()];
+    songs.append(queue["upcoming"].as_array_mut().unwrap());
+    for song in &mut songs {
+        for field in ["title", "artist", "release", "art_url"] {
+            let letters = (left / letter.len_utf8()).min(1024);
+            let text = match letters {
+                0 => "x".repeat(left),
+                _ => letter.to_string().repeat(letters),
+            };
+            left -= text.len();
+            song["live"][field] = json!(text);
+        }
+    }
+    queue["current"] = songs.remove(0);
+    queue["upcoming"] = json!(songs);
+    let save = save.to_string();
+    assert_eq!(save.len(), size);
+    save
+}
+
+fn post_restore(
+    app: &Router,
+    save: &str,
+) -> impl Future<Output = Result<Response, std::convert::Infallible>> {
+    let request = axum::http::Request::post("/restore")
+        .header(SESSION, KEY)
+        .body(Body::from(save.to_owned()))
+        .unwrap();
+    app.clone().oneshot(request)
+}
+
+#[tokio::test]
+async fn a_full_queue_restores_up_to_the_byte_limit_and_its_longest_hints_pass_it() {
+    let longest = "x".repeat(1024);
+    let hint = json!({"title": longest, "artist": longest, "release": longest, "art_url": longest});
+    assert!(save_of(&full_queue(&hint)).len() > MAX_RESUME_BYTES);
+    for letter in ['x', '歌', '🎵'] {
+        for (size, status) in [(MAX_RESUME_BYTES, 204), (MAX_RESUME_BYTES + 1, 413)] {
+            let new = Arc::new(shared(Session::new(), String::new()));
+            let save = full_save(size, letter);
+            let response = post_restore(&app(new.clone()), &save).await.unwrap();
+            assert_eq!(response.status(), status, "{size} bytes of {letter}");
+            let restored = save_of(&new.lock().unwrap());
+            if status == 204 {
+                assert_eq!(restored.len(), size, "the player writes the size it read");
+                let parse = |text| serde_json::from_str::<serde_json::Value>(text).unwrap();
+                assert_eq!(parse(&restored), parse(&save));
+            } else {
+                assert_eq!(restored, "null");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_restore_keeps_the_songs_queued_before_and_after_it() {
+    let player = Arc::new(shared(queued_session(), String::new()));
+    let app = app(player.clone());
+    let queued = || save_of(&player.lock().unwrap());
+    let before = queued();
+    let no_songs = json!({"opened_ms": 1, "paused": false,
+        "queue": {"current": null, "position_ms": 0, "upcoming": [], "loop_mode": "off", "shuffle": false}});
+    let bad_recording = before.replace(RECORDING, "not-a-recording");
+    for save in ["{", "{}", &no_songs.to_string(), &bad_recording] {
+        assert_eq!(post_restore(&app, save).await.unwrap().status(), 400);
+        assert_eq!(queued(), before);
+    }
+    let later = enqueue_body().replace(RECORDING, "10000000-0000-4000-8000-000000000002");
+    assert_eq!(post(&app, KEY, &later).await.unwrap().status(), 204);
+    let session = player.lock().unwrap();
+    assert!(session.queue.current().is_some());
+    assert_eq!(session.queue.upcoming().len(), 1);
 }

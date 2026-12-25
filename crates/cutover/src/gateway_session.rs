@@ -18,6 +18,8 @@ use two_bot_core::gateway_funnel::{FunnelBatch, SnapshotWrite};
 use two_bot_core::gateway_session::{BootDirective, DispatchAction, GatewaySession, ResumePolicy};
 use two_bot_core::onboarding_store::record_unconfirmed;
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
+use two_bot_core::voice::SavedRooms;
+use two_bot_core::voice_visits::LastRows;
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
 use crate::db::{project_event, FunnelWrite};
@@ -27,6 +29,8 @@ use crate::retention::CAPTURE_AUDIT;
 #[path = "gateway_funnel_commit.rs"]
 mod funnel_commit;
 pub use funnel_commit::FunnelDispatch;
+#[path = "gateway_voice_visits.rs"]
+mod voice_visits;
 
 /// A captured feature job, not a second owner of membership funnel facts.
 /// Payloads must contain data only, never credentials or callback tokens.
@@ -956,6 +960,17 @@ impl GatewaySessionStore {
         lifecycle: &[LifecycleCapture],
         music_departure: Option<MusicDeparture>,
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        // Only the batch writes a vote's answer. A direct row would lose it and
+        // could keep the batched row out by taking its delivery key.
+        let is_vote = crate::guild_dispatch_capture::is_activity;
+        if capture.as_ref().is_some_and(|row| {
+            is_vote(row.event_type) || row.extra.as_ref().is_some_and(|extra| extra.is_activity())
+        }) || lifecycle.iter().any(|row| is_vote(row.event_type))
+        {
+            return Err(sqlx::Error::InvalidArgument(
+                "gateway poll vote must use the activity batch; checkpoint unchanged".into(),
+            ));
+        }
         if job.is_none()
             && capture.is_none()
             && lifecycle.is_empty()
@@ -1206,7 +1221,9 @@ impl GatewaySessionStore {
                 }
             }
         }
-        for event in batch.events {
+        let mut events = batch.events;
+        voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut [&mut events]).await?;
+        for event in events {
             if event.guild_id.to_string() != self.guild_id {
                 return Err(sqlx::Error::InvalidArgument(
                     "gateway batch belongs to another guild".into(),
@@ -1605,9 +1622,14 @@ impl GatewaySessionStore {
             .collect()
     }
 
-    /// The room of each member whose last saved voice row is a start, as `(member, room)`.
-    /// After a restart the cache is empty, and the frames Discord held back name only the
-    /// new room.
+    /// The room of each member whose last saved voice row is a start. After a restart the
+    /// cache is empty, and the frames Discord held back name only the new room. It can be an
+    /// old room. The process before can have had a list with the member elsewhere, and no row
+    /// says so.
+    ///
+    /// Also the last rows that were saved with the checkpoint of this start. `community_facts`
+    /// can be ahead of it, so the last of those that has its row in `events` counts. There are
+    /// none if the checkpoint changed since, because then a later event can be stored already.
     ///
     /// A start can do without this, so it gives up after `within`. The gateway has one
     /// connection. A read that was given up could hold it past the first checkpoint, so
@@ -1615,31 +1637,82 @@ impl GatewaySessionStore {
     pub async fn open_voice_rooms(
         &self,
         within: std::time::Duration,
-    ) -> Result<Vec<(u64, u64)>, sqlx::Error> {
+    ) -> Result<SavedRooms, sqlx::Error> {
         let deadline = tokio::time::Instant::now() + within;
+        let checkpoint = {
+            let held = self.writer.lock().await;
+            let held = held.as_ref().filter(|held| !Held::replays(Some(held)));
+            held.and_then(|held| held.stored.clone())
+        };
         let mut connection = tokio::time::timeout_at(deadline, self.pool.acquire())
             .await
             .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        let read = sqlx::query_as::<_, (String, String)>(
-            "SELECT member_id, substr(source, 9) FROM (
+        let read = async {
+            let rooms: Vec<(String, String)> = sqlx::query_as(
+                "SELECT member_id, substr(source, 9) FROM (
                SELECT DISTINCT ON (member_id) member_id, source, event_type FROM events
                WHERE guild_id = $1 AND member_id IS NOT NULL
                  AND event_type IN ('voice_session_start', 'voice_session_end')
                  AND occurred_at > now() - interval '24 hours'
                ORDER BY member_id, occurred_at DESC, id DESC) last
              WHERE event_type = 'voice_session_start' AND source LIKE 'channel:%'",
-        )
-        .bind(&self.guild_id)
-        .fetch_all(&mut *connection);
-        let Ok(rows) = tokio::time::timeout_at(deadline, read).await else {
+            )
+            .bind(&self.guild_id)
+            .fetch_all(&mut *connection)
+            .await?;
+            let rows: Option<(i64, i64)> = sqlx::query_as(
+                "WITH recent AS MATERIALIZED (
+                   SELECT id, concat_ws(':', guild_id, actor_id, CASE event_type
+                     WHEN 'voice_session_started' THEN 'voice_session_start'
+                     ELSE 'voice_session_end' END, occurred_at, source) AS in_events
+                   FROM community_facts
+                   WHERE guild_id = $1
+                     AND event_type IN ('voice_session_started', 'voice_session_ended')
+                     AND occurred_at > to_char((now() - interval '24 hours') AT TIME ZONE 'UTC',
+                                               'YYYY-MM-DD\"T\"HH24:MI:SS'))
+                 SELECT coalesce((SELECT max(id) FROM events), 0), coalesce((
+                   SELECT max(id) FROM recent WHERE EXISTS (
+                     SELECT FROM events WHERE idempotency_key = in_events)), 0)
+                 FROM gateway_sessions
+                 WHERE guild_id = $1 AND shard_id = $2 AND verified_checkpoint = $3",
+            )
+            .bind(&self.guild_id)
+            .bind(self.shard_id)
+            .bind(checkpoint)
+            .fetch_optional(&mut *connection)
+            .await?;
+            Ok::<_, sqlx::Error>((rooms, rows))
+        };
+        let Ok(read) = tokio::time::timeout_at(deadline, read).await else {
             drop(connection.detach());
             return Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
         };
-        let rows = rows?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(member, room)| Some((member.parse().ok()?, room.parse().ok()?)))
-            .collect())
+        let (rooms, rows) = read?;
+        let rooms = rooms.into_iter();
+        Ok(SavedRooms {
+            rooms: rooms
+                .filter_map(|(member, room)| Some((member.parse().ok()?, room.parse().ok()?)))
+                .collect(),
+            rows: rows.map_or_else(LastRows::default, |(events, community_facts)| LastRows {
+                events,
+                community_facts,
+            }),
+        })
+    }
+
+    /// An ID is given before its row can be read. So a smaller one is from a frame that some
+    /// process had by now, even if its commit is still to come.
+    pub async fn last_rows(&self) -> Result<LastRows, sqlx::Error> {
+        let (events, community_facts) = sqlx::query_as(
+            "SELECT coalesce((SELECT max(id) FROM events), 0),
+                    coalesce((SELECT max(id) FROM community_facts), 0)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(LastRows {
+            events,
+            community_facts,
+        })
     }
 
     /// The only durable read models the S3 funnel needs on a cold resume.

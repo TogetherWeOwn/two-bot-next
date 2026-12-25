@@ -149,7 +149,7 @@ jobs:
         run: bash .github/scripts/install-rust-toolchain.sh
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: bash .config/rust-checks.sh fmt
 
       - name: Docker dependency-layer manifests (offline)
         run: python3 scripts/check-docker-manifests.py
@@ -177,19 +177,17 @@ jobs:
           SIDE_BY_SIDE_DIR="$RUNNER_TEMP/side-by-side" python3 scripts/ci/side_by_side.py start bash -ec '
             export CARGO_TARGET_DIR=target/build
             cargo build --workspace --locked --all-features
-            cargo check --profile test -p two-bot --lib --bins --features two-bot-core/db --locked
+            bash .config/rust-checks.sh check-bot-test
           '
 
       - name: Check lints
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: bash .config/rust-checks.sh clippy-workspace
 
       - name: Check lints (two-bot-core with db only)
-        run: cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings
+        run: bash .config/rust-checks.sh clippy-core-db
 
       - name: Check rustdoc
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --all-features --no-deps --locked
+        run: bash .config/rust-checks.sh rustdoc
 
       - name: Build, and packages built alone
         shell: bash
@@ -707,6 +705,10 @@ jobs:
         run: python3 scripts/check-migrations.py --base-ref "$BASE_SHA"
       - name: Offline fixtures for the migration safety check
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_migration_rollback_safe.py
+      - name: Offline fixtures for the migration lock check
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-check-migrations.py
+      - name: Fixtures for the SQL lint
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_lint_migrations.py
 
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.

@@ -137,6 +137,10 @@ impl GuildDispatchCapture {
         CAPTURE_VOICE.contains(&self.kind.as_str())
     }
 
+    pub(crate) fn is_activity(&self) -> bool {
+        is_activity(&self.kind)
+    }
+
     pub(crate) async fn insert(
         self,
         tx: &mut PgConnection,

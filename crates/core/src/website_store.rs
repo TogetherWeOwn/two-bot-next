@@ -60,7 +60,7 @@ pub const WEB_CONTRACT_VIEWS: [&str; 15] = [
 /// fails the build, never a boot.
 const WEB_CONTRACT_SQL: &str = include_str!("../../../sql/web_v1.sql");
 
-/// Store failure: database error vs the rank invariant backstop.
+/// Store failure: a database error, or a rank snapshot that must not publish.
 #[derive(Debug, thiserror::Error)]
 pub enum WebsiteStoreError {
     #[error("database error: {0}")]
@@ -71,6 +71,9 @@ pub enum WebsiteStoreError {
         "rank snapshot violates the website invariant (ranked={ranked}, humans={humans}); wrote nothing"
     )]
     Invariant { ranked: usize, humans: usize },
+    /// A snapshot observed later is already stored. Nothing was written.
+    #[error("a newer rank snapshot is already stored; wrote nothing")]
+    Stale,
 }
 
 /// Ground the raid windows against the funnel history (legacy
@@ -201,9 +204,15 @@ async fn write_counter_tables(
 /// ladder would make the cross-view invariant unprovable at the exact moment
 /// it matters, so this is one commit or nothing.
 ///
+/// `observed_at` is when the observation began. Two bots overlap in a deploy,
+/// so a slow read can finish after a newer one has published. That write is
+/// refused as [`WebsiteStoreError::Stale`].
+///
 /// Refuses a ranked-over-human count before opening the transaction (legacy
 /// `rank_snapshot_invariant_failed`): a finding, not a row. Rows of ranks that
 /// left the ladder are not in the snapshot, so they are kept as they were.
+/// `member_ranks` rows are written only when the member's rank changed, so
+/// their `updated_at` is the time of that change.
 pub async fn write_rank_snapshot(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -224,6 +233,22 @@ pub async fn write_rank_snapshot(
         snapshot.human_member_count as i32,
     )
     .await?;
+    // The counter row stays locked until commit, so writers take turns and this
+    // read sees what the last one stored.
+    let ranks: Vec<&str> = snapshot.rank_rows.iter().map(|row| row.key.key()).collect();
+    let stale: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM rank_snapshots
+          WHERE guild_id = $1 AND rank_key = ANY($2) AND snapshot_at > $3)",
+    )
+    .bind(guild_id)
+    .bind(&ranks)
+    .bind(observed_at)
+    .fetch_one(&mut *tx)
+    .await?;
+    if stale {
+        tx.rollback().await?;
+        return Err(WebsiteStoreError::Stale);
+    }
     for row in &snapshot.rank_rows {
         sqlx::query("UPDATE rank_ladder SET rank_label = $1, role_id = $2 WHERE rank_key = $3")
             .bind(row.key.label())
@@ -247,22 +272,47 @@ pub async fn write_rank_snapshot(
         .execute(&mut *tx)
         .await?;
     }
-    sqlx::query("DELETE FROM member_ranks WHERE guild_id = $1")
-        .bind(guild_id)
+    // Lock both tables in the alphabetical order the retention sweep uses.
+    // Otherwise this job and a sweep can each wait for the other.
+    sqlx::query("LOCK TABLE member_exclusions, member_ranks IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
-    for member in &snapshot.member_ranks {
-        sqlx::query(
-            "INSERT INTO member_ranks (guild_id, member_id, rank_key, updated_at)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(guild_id)
-        .bind(&member.member_id)
-        .bind(member.rank_key.map(|k| k.key()))
-        .bind(observed_at)
-        .execute(&mut *tx)
-        .await?;
-    }
+    let (member_ids, rank_keys): (Vec<&str>, Vec<Option<&str>>) = snapshot
+        .member_ranks
+        .iter()
+        .map(|m| (m.member_id.as_str(), m.rank_key.map(|k| k.key())))
+        .unzip();
+    sqlx::query(
+        "DELETE FROM member_ranks old
+          WHERE guild_id = $1
+            AND NOT EXISTS (
+              SELECT FROM unnest($2::text[]) AS new (member_id)
+               WHERE new.member_id = old.member_id
+            )",
+    )
+    .bind(guild_id)
+    .bind(&member_ids)
+    .execute(&mut *tx)
+    .await?;
+    // The join drops unchanged ranks before the insert. Filtering them in
+    // ON CONFLICT instead would still lock, and so write, every row.
+    sqlx::query(
+        "INSERT INTO member_ranks (guild_id, member_id, rank_key, updated_at)
+         SELECT $1, new.member_id, new.rank_key, $4
+           FROM unnest($2::text[], $3::text[]) AS new (member_id, rank_key)
+           LEFT JOIN member_ranks old
+             ON old.guild_id = $1 AND old.member_id = new.member_id
+          WHERE old.member_id IS NULL OR old.rank_key IS DISTINCT FROM new.rank_key
+         ON CONFLICT (guild_id, member_id) DO UPDATE SET
+           rank_key = excluded.rank_key,
+           updated_at = excluded.updated_at",
+    )
+    .bind(guild_id)
+    .bind(&member_ids)
+    .bind(&rank_keys)
+    .bind(observed_at)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("DELETE FROM member_exclusions WHERE guild_id = $1")
         .bind(guild_id)
         .execute(&mut *tx)

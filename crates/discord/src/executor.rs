@@ -69,7 +69,10 @@ use two_bot_core::{
     KickStatus, ModerationExecution, PurgeReport, PurgeStopReason, MAX_HTTP_TRIES,
     MAX_RETRY_AFTER_MS, SEND_MESSAGES_BIT,
 };
-use two_bot_core::{game_night::RsvpWebhook, send_admission::AdmissionPermit};
+use two_bot_core::{
+    game_night::RsvpWebhook,
+    send_admission::{AdmissionError, AdmissionPermit},
+};
 
 /// Minimum gap between paced requests, ms (legacy `rest.ts` default).
 pub const PACE_INTERVAL_MS: u64 = 110;
@@ -350,11 +353,33 @@ pub struct RawResponse {
     pub(crate) completion: Option<two_bot_core::send_admission::AdmissionPermit>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum CallbackAdmission {
     RecoverReady,
     /// See [`ActionExecutor::starting_by`]. Retried callbacks use it too.
     StartBy(Instant),
+    /// See [`ActionExecutor::sending_if`].
+    If(LaneStep<bool>),
+}
+
+/// What a call does besides its request while it has the send lane.
+#[derive(Clone)]
+struct LaneStep<T>(Arc<dyn Fn() -> LaneStepFuture<T> + Send + Sync>);
+type LaneStepFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+impl<T> LaneStep<T> {
+    fn new<F>(step: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(step())))
+    }
+}
+
+impl<T> std::fmt::Debug for LaneStep<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LaneStep")
+    }
 }
 
 enum SendBudget {
@@ -952,11 +977,20 @@ impl HyperTransport {
                 })
             }
         };
-        if matches!(callback_admission, CallbackAdmission::StartBy(at) if Instant::now() >= at) {
-            if let Some(permit) = permit {
-                complete_early_release(permit, "start_by").await;
+        let refusal = match &callback_admission {
+            CallbackAdmission::StartBy(at) if Instant::now() >= *at => {
+                Some((AdmissionError::Blocked, "start_by"))
             }
-            return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
+            CallbackAdmission::If(LaneStep(wanted)) if !wanted().await => {
+                Some((AdmissionError::StaleClaim, "not_wanted"))
+            }
+            _ => None,
+        };
+        if let Some((refusal, site)) = refusal {
+            if let Some(permit) = permit {
+                complete_early_release(permit, site).await;
+            }
+            return Err(refusal.into());
         }
         let mut unsent = UnsentStrict(if strict {
             permit
@@ -1468,6 +1502,8 @@ pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
     pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
     start_by: Option<Instant>,
+    send_if: Option<LaneStep<bool>>,
+    before_release: Option<LaneStep<()>>,
     /// See [`ActionExecutor::self_roles_waiting_until`].
     self_roles_wait_until: Option<Instant>,
 }
@@ -1608,6 +1644,8 @@ impl ActionExecutor {
         Ok(Self {
             rsvp_webhook: None,
             start_by: None,
+            send_if: None,
+            before_release: None,
             self_roles_wait_until: None,
             inner: Arc::new(ExecutorInner {
                 transport,
@@ -1645,6 +1683,31 @@ impl ActionExecutor {
     pub fn starting_by(&self, end: Instant) -> Self {
         Self {
             start_by: Some(end),
+            ..self.clone()
+        }
+    }
+
+    /// For a call that can become unwanted while it waits for the send lane. Once it has the
+    /// lane, it asks `wanted`. If the answer is no, it gives the lane back, sends nothing and
+    /// fails with [`AdmissionError::StaleClaim`].
+    pub(crate) fn sending_if<F>(&self, wanted: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = bool> + Send + 'static,
+    {
+        Self {
+            send_if: Some(LaneStep::new(wanted)),
+            ..self.clone()
+        }
+    }
+
+    /// For the answer to an interaction. Between Discord's receipt and `step`, no other call
+    /// gets the send lane.
+    pub(crate) fn before_release<F>(&self, step: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            before_release: Some(LaneStep::new(step)),
             ..self.clone()
         }
     }
@@ -1900,13 +1963,19 @@ impl ActionExecutor {
                     .min(self.turn_wait()),
                 CallbackAdmission::StartBy(end),
             ),
-            None => (self.turn_wait(), CallbackAdmission::RecoverReady),
+            None => {
+                let send_if = self.send_if.clone().map(CallbackAdmission::If);
+                (
+                    self.turn_wait(),
+                    send_if.unwrap_or(CallbackAdmission::RecoverReady),
+                )
+            }
         };
         let turns = &self.inner.transport.turns;
         turns
             .call(wait, || {
                 let deadline = Instant::now() + self.inner.moderation_timeout;
-                self.send_with_deadline(request, lane, deadline, admission)
+                self.send_with_deadline(request, lane, deadline, admission.clone())
             })
             .await
     }
@@ -3381,13 +3450,12 @@ impl ActionExecutor {
         self.call_once_raw(req, &[200, 204]).await
     }
 
-    /// Delete one message with a proven-absence receipt, for orphan rollback
-    /// that must distinguish "gone" from "unknown" (sticky re-post): `Ok(true)`
+    /// Delete one message with a proven-absence receipt, for a sticky's old
+    /// messages, where "gone" must differ from "unknown": `Ok(true)`
     /// deleted, `Ok(false)` the message was already absent (Discord's 404
     /// proves absence, so a retry is safe), `Err` the outcome is uncertain —
     /// including rejections, which prove only that this delete did not land,
-    /// not that the orphan is gone. Retirement keeps best-effort
-    /// [`Self::delete_message`].
+    /// not that the message is gone.
     pub async fn delete_message_with_absence_receipt(
         &self,
         channel_id: &str,
@@ -4326,13 +4394,13 @@ impl ActionExecutor {
         let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
         let start_by = match callback_admission {
             CallbackAdmission::StartBy(end) => end.min(deadline),
-            CallbackAdmission::RecoverReady => deadline,
+            _ => deadline,
         };
         let turns = &self.inner.transport.turns;
         let (mut res, _) = turns
             .call(
                 budget.min(start_by.saturating_duration_since(Instant::now())),
-                || self.send_with_deadline(&req, None, deadline, callback_admission),
+                || self.send_with_deadline(&req, None, deadline, callback_admission.clone()),
             )
             .await?;
         match res.status {
@@ -4346,6 +4414,9 @@ impl ActionExecutor {
         InteractionAck::confirmed(interaction_id.get());
         if let Some((kind, elapsed)) = discovery_ack {
             kind.record_accepted(&response, elapsed);
+        }
+        if let Some(LaneStep(step)) = &self.before_release {
+            step().await;
         }
         res.complete().await;
         Ok(())
@@ -4375,7 +4446,7 @@ impl ActionExecutor {
     }
 
     /// [`Self::retry_admission_blocked`] with the caller's budget and backoff.
-    async fn retry_admission_blocked_before<T, F, Fut>(
+    pub(crate) async fn retry_admission_blocked_before<T, F, Fut>(
         &self,
         deadline: Instant,
         sleep: Duration,
@@ -4669,6 +4740,25 @@ impl ActionExecutor {
         content: &str,
         neutralize_mentions: bool,
     ) -> Result<(), DiscordError> {
+        let req = self.response_edit(
+            application_id,
+            interaction_token,
+            content,
+            neutralize_mentions,
+        )?;
+        let mut res = self.call_once_raw(req, &[200]).await?;
+        mutation_receipt_id(&res.body)?;
+        res.complete().await;
+        Ok(())
+    }
+
+    fn response_edit(
+        &self,
+        application_id: u64,
+        interaction_token: &str,
+        content: &str,
+        neutralize_mentions: bool,
+    ) -> Result<Request, DiscordError> {
         let application = Id::<ApplicationMarker>::new_checked(application_id)
             .ok_or_else(|| DiscordError::Rejected("bad application id".to_owned()))?;
         let content = if neutralize_mentions {
@@ -4686,11 +4776,7 @@ impl ActionExecutor {
                 .content(Some(&content))
                 .allowed_mentions(Some(&mentions)),
         )?;
-        let req = Self::explicit_mentions(req, &mentions)?;
-        let mut res = self.call_once_raw(req, &[200]).await?;
-        mutation_receipt_id(&res.body)?;
-        res.complete().await;
-        Ok(())
+        Self::explicit_mentions(req, &mentions)
     }
 
     /// Complete an acknowledged interaction by editing its original response,
@@ -4763,6 +4849,28 @@ impl ActionExecutor {
                 .await
         })
         .await
+    }
+
+    /// [`Self::edit_interaction_response_with_blocked_retry`] for an interaction whose
+    /// acknowledgement was not confirmed. `false` if Discord never took it: then there
+    /// is no response to edit, and the member cannot be told.
+    pub async fn edit_unconfirmed_interaction_response_with_blocked_retry(
+        &self,
+        application_id: u64,
+        interaction_token: &str,
+        content: &str,
+    ) -> Result<bool, DiscordError> {
+        let req = self.response_edit(application_id, interaction_token, content, true)?;
+        let (res, _) = self
+            .retry_admission_blocked(|_| self.send_with_timeout(&req, None))
+            .await?;
+        if is_not_found_with(&res, DISCORD_CODE_UNKNOWN_WEBHOOK) {
+            return Ok(false);
+        }
+        let mut res = accept(res, &[200])?;
+        mutation_receipt_id(&res.body)?;
+        res.complete().await;
+        Ok(true)
     }
 
     /// Complete a deferred interaction with one sanitized embed. Only admission
@@ -5041,15 +5149,23 @@ pub fn is_definitive_rejection(status: u16) -> bool {
 /// bare 404 — proves the message is gone and settles a close-repair retry.
 const DISCORD_CODE_UNKNOWN_MESSAGE: i64 = 10008;
 
+/// Discord JSON error code for an unknown webhook, such as the token of an interaction
+/// that was not acknowledged in time.
+const DISCORD_CODE_UNKNOWN_WEBHOOK: i64 = 10015;
+
 /// True only for a 404 whose JSON body carries [`DISCORD_CODE_UNKNOWN_MESSAGE`].
 /// Any other code, a non-numeric code or an unreadable body is not proof of
 /// absence, so the repair stays retryable. Never copies the remote body.
 fn is_unknown_message_response(res: &RawResponse) -> bool {
+    is_not_found_with(res, DISCORD_CODE_UNKNOWN_MESSAGE)
+}
+
+fn is_not_found_with(res: &RawResponse, code: i64) -> bool {
     res.status == 404
         && serde_json::from_slice::<serde_json::Value>(&res.body)
             .ok()
             .and_then(|body| body.get("code").and_then(serde_json::Value::as_i64))
-            == Some(DISCORD_CODE_UNKNOWN_MESSAGE)
+            == Some(code)
 }
 
 fn accept(res: RawResponse, accepted: &[u16]) -> Result<RawResponse, DiscordError> {

@@ -464,7 +464,7 @@ test("DO uses the one existing 20000ms deadline through body admission, then acc
   const deadline = new AbortController();
   let deadlineCalls = 0;
   t.mock.method(AbortSignal, "timeout", (ms: number) => {
-    assert.equal(ms, 20000, "do not enlarge or replace the receiver deadline");
+    assert.ok(ms > 19000 && ms <= 20000, "do not enlarge or replace the receiver deadline");
     deadlineCalls++;
     return deadlineCalls === 1 ? deadline.signal : new AbortController().signal;
   });

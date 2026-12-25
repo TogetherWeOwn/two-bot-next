@@ -116,6 +116,10 @@ async fn seed(pool: &sqlx::PgPool, guild: &str, starts: &str) {
             lfg::SignupOutcome::Joined
         );
     }
+    // The seeded message already shows this roster.
+    store::clear_lfg_close_refresh(pool, guild, POST)
+        .await
+        .expect("seed shown roster");
 }
 
 async fn snapshot(pool: &sqlx::PgPool) -> Value {
@@ -198,13 +202,15 @@ fn seats_only(before: &Value, after: &Value, seats: i64) {
         after["roles"], expected_roles,
         "only the existing tank role's absolute seat count may change"
     );
+    // The post row is written to note that the message needs a refresh, and the
+    // confirmed refresh takes the note back, so no value differs.
     for table in ["posts", "signups"] {
         assert_eq!(after[table], before[table], "changed {table}");
-        assert_eq!(
-            after["versions"][table], before["versions"][table],
-            "rewrote {table}"
-        );
     }
+    assert_eq!(
+        after["versions"]["signups"], before["versions"]["signups"],
+        "rewrote signups"
+    );
     for role in ["healer", "dps"] {
         assert_eq!(
             after["versions"]["roles"][role], before["versions"]["roles"][role],

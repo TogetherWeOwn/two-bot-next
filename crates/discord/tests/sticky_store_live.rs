@@ -12,7 +12,8 @@
 //! its own scratch schema and drops it at the end.
 //!
 //! Applies the real `0150_sticky_messages.sql` migration plus the
-//! `0454_sticky_delivery_uncertainty.sql` fence column (single-statement
+//! `0454_sticky_delivery_uncertainty.sql` fence column and the
+//! `0517_sticky_old_messages.sql` table (single-statement
 //! `raw_sql`, so the checked-in files are what gets verified), then drives
 //! the card acceptance end to end: bursts coalesce to one re-post, remove
 //! clears state, updates preserve the live post columns, and an uncertain
@@ -23,15 +24,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, PgPool};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use two_bot_core::sticky::store::{
     audit_sticky, claim_sticky_post, delete_sticky, get_sticky, mark_sticky_delivery_uncertain,
-    put_sticky, record_sticky_post,
+    put_sticky, record_sticky_post, settle_sticky_post,
 };
 use two_bot_core::sticky::{
     decide_activity, ActivityDecision, PutSticky, RemoveOutcome, StickyAudit, StickyAuditAction,
-    StickyAuditOutcome,
+    StickyAuditOutcome, UnconfirmedPost,
 };
-use two_bot_discord::repost::{release_sticky_post, NotPosted};
+use two_bot_discord::repost::{finish_sticky_cleanup, release_sticky_post, GoneSticky, NotPosted};
 use two_bot_discord::ActionExecutor;
 
 /// A real proof for `claim_token`: the executor refuses this channel id before sending.
@@ -48,6 +51,25 @@ async fn refused_post(claim_token: &str) -> NotPosted {
         .unwrap()
 }
 
+/// A real proof: Discord confirms the delete of this message.
+async fn gone(channel: &str, message: &str) -> GoneSticky {
+    let _ = two_bot_testsupport::rustls_provider().install_default();
+    let discord = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", discord.local_addr().unwrap());
+    let executor = ActionExecutor::with_proxy("fixture-token".to_owned(), Some(origin)).unwrap();
+    let confirm = async {
+        let (mut client, _) = discord.accept().await.unwrap();
+        let _ = client.read(&mut [0; 4096]).await.unwrap();
+        let answer = b"HTTP/1.1 204 No Content\r\n\r\n";
+        client.write_all(answer).await.unwrap();
+    };
+    let (deleted, ()) = tokio::join!(
+        executor.delete_old_sticky(channel, message, "test"),
+        confirm
+    );
+    deleted.unwrap()
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -59,6 +81,8 @@ const TEST_URL: &str = "postgres://agent_test:@agent-testdb:5432/agent_test";
 const DDL: &str = include_str!("../../cutover/migrations/0150_sticky_messages.sql");
 const DDL_UNCERTAINTY: &str =
     include_str!("../../cutover/migrations/0454_sticky_delivery_uncertainty.sql");
+const DDL_OLD_MESSAGES: &str =
+    include_str!("../../cutover/migrations/0517_sticky_old_messages.sql");
 
 fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     // sqlx applies query-string overrides (host, hostaddr, user, dbname,
@@ -126,6 +150,10 @@ async fn sticky_live_round_trip() {
         .execute(&pool)
         .await
         .expect("0454 fence migration applies cleanly");
+    sqlx::raw_sql(DDL_OLD_MESSAGES)
+        .execute(&pool)
+        .await
+        .expect("0517 old messages migration applies cleanly");
 
     let now = now_ms();
     let (guild, held, burst, gone) = ("g-live", "c-held", "c-burst", "c-remove");
@@ -317,6 +345,10 @@ async fn sticky_live_legacy_upgrade() {
         .execute(&pool)
         .await
         .expect("fence migration applies to upgraded schema");
+    sqlx::raw_sql(DDL_OLD_MESSAGES)
+        .execute(&pool)
+        .await
+        .expect("0517 old messages migration applies cleanly");
     let (typed,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM information_schema.columns
          WHERE table_schema = $1 AND data_type = 'timestamp with time zone'
@@ -457,6 +489,10 @@ async fn sticky_live_uncertainty_fence() {
         .execute(&pool)
         .await
         .expect("0454 fence migration applies cleanly");
+    sqlx::raw_sql(DDL_OLD_MESSAGES)
+        .execute(&pool)
+        .await
+        .expect("0517 old messages migration applies cleanly");
 
     let now = now_ms();
     let (guild, channel) = ("g-fence", "c-fence");
@@ -501,7 +537,7 @@ async fn sticky_live_uncertainty_fence() {
             .expect("record")
     );
 
-    mark_sticky_delivery_uncertain(&pool, guild, channel)
+    mark_sticky_delivery_uncertain(&pool, guild, channel, "retry")
         .await
         .expect("re-arm fence");
     assert!(
@@ -532,6 +568,68 @@ async fn sticky_live_uncertainty_fence() {
             .is_some(),
         "administrator reconfigure resets the fence"
     );
+
+    cleanup(pool, options, schema).await;
+}
+
+/// Posts that did not become the sticky lock it until the last of them is gone.
+#[tokio::test]
+async fn sticky_live_lock_ends_with_the_last_unwanted_post() {
+    let (pool, options, schema) = scratch_pool().await;
+    for ddl in [DDL, DDL_UNCERTAINTY, DDL_OLD_MESSAGES] {
+        sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
+    }
+    let (guild, channel) = ("1", "3333");
+    let (first, second) = (gone(channel, "11").await, gone(channel, "12").await);
+    let sticky = PutSticky {
+        guild_id: guild,
+        channel_id: channel,
+        body: "rules",
+        debounce_seconds: 1,
+        enabled: true,
+        actor_id: "admin",
+        now_ms: now_ms(),
+    };
+    put_sticky(&pool, &sticky).await.unwrap();
+    // It is long after every lease.
+    let claim = async |token: &str| {
+        claim_sticky_post(&pool, guild, channel, token, now_ms() + 120_000)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    let unwanted = async |message: &str, token: &str| {
+        let post = settle_sticky_post(&pool, guild, channel, message, token)
+            .await
+            .unwrap();
+        assert_ne!(post, UnconfirmedPost::IsSticky);
+    };
+    let end = async |gone: &GoneSticky| finish_sticky_cleanup(&pool, guild, gone).await.unwrap();
+
+    assert!(claim("first").await);
+    unwanted("11", "first").await;
+    // The bot asks again, because it did not get the answer.
+    unwanted("11", "first").await;
+    unwanted("12", "second").await;
+    assert!(!claim("early").await);
+    end(&second).await;
+    end(&second).await;
+    assert!(!claim("early").await, "the first post is still there");
+    end(&first).await;
+
+    assert!(claim("newer").await);
+    end(&first).await;
+    end(&second).await;
+    assert!(!claim("late").await, "an old clean-up ended a newer lock");
+    let late_save = record_sticky_post(&pool, guild, channel, "11", now_ms(), "first");
+    assert!(!late_save.await.unwrap());
+    assert!(
+        record_sticky_post(&pool, guild, channel, "13", now_ms(), "newer")
+            .await
+            .unwrap()
+    );
+    unwanted("12", "second").await;
+    assert!(claim("next").await, "the current sticky is below that post");
 
     cleanup(pool, options, schema).await;
 }

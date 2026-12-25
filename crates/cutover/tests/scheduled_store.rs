@@ -164,6 +164,7 @@ async fn migrate(pool: &PgPool) {
         include_str!("../migrations/0140_scheduled_messages.sql"),
         include_str!("../migrations/0141_scheduled_messages_legacy_upgrade.sql"),
         include_str!("../migrations/0142_scheduled_delivery_uncertainty.sql"),
+        include_str!("../migrations/0518_scheduled_slot.sql"),
         include_str!("../migrations/0150_sticky_messages.sql"),
     ] {
         sqlx::raw_sql(migration)
@@ -645,11 +646,142 @@ async fn stale_completion_loses_and_recurring_advances() {
         assert!(done.enabled, "recurring rows stay enabled");
         assert_eq!(
             done.next_run_at,
-            iso(NOW + 3_600_000),
-            "advance from run time: no catch-up burst"
+            iso(T0 + 3_600_000),
+            "10 minutes late does not move the next hour"
         );
         assert!(done.claim_token.is_none());
         assert!(done.occurrence_nonce.is_none());
+    })
+    .await;
+}
+
+/// Claim and complete one occurrence at `now`; returns the new due time.
+async fn run_at(pool: &PgPool, guild: &str, id: &str, now: u64) -> String {
+    let claimed = claim_due(pool, guild, &iso(now), "run", &iso(now + 60_000), "n")
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1, "due at {}", iso(now));
+    complete_run(pool, guild, id, &iso(now), Some("msg"), "run")
+        .await
+        .unwrap()
+        .expect("the run is recorded")
+        .next_run_at
+}
+
+/// #3543. Every way a run can be late: the poll, a refused send, a process that
+/// died holding the claim, and an outage.
+#[tokio::test]
+async fn daily_post_keeps_its_time_of_day_however_late_it_runs() {
+    const DAY: u64 = 86_400_000;
+    with_db(|pool| async move {
+        let pool = &pool;
+        let guild = "sched-daily";
+        assert!(
+            put_scheduled(pool, &write(guild, "daily", &iso(T0), Some(86_400)))
+                .await
+                .unwrap()
+        );
+        for day in 0..3 {
+            let next = run_at(pool, guild, "daily", T0 + day * DAY + 10_000).await;
+            assert_eq!(next, iso(T0 + (day + 1) * DAY), "10 s late on day {day}");
+        }
+
+        let due = T0 + 3 * DAY;
+        assert_eq!(claim_at(pool, guild, due).await, 1);
+        let refused = refused_post("held").await;
+        assert!(
+            retry_scheduled(pool, guild, "daily", &iso(due + 30_000), refused)
+                .await
+                .unwrap()
+        );
+        assert_eq!(claim_at(pool, guild, due + 30_000).await, 1, "tried again");
+        assert_eq!(claim_at(pool, guild, due + 60_000).await, 0, "leased");
+        let next = run_at(pool, guild, "daily", due + 90_000).await;
+        assert_eq!(next, iso(due + DAY), "a retry and a lost lease");
+
+        let back = due + 4 * DAY - 120_000;
+        let next = run_at(pool, guild, "daily", back).await;
+        assert_eq!(
+            next,
+            iso(due + 5 * DAY),
+            "back 2 minutes before a scheduled time: one post, not two"
+        );
+    })
+    .await;
+}
+
+async fn claim_at(pool: &PgPool, guild: &str, now: u64) -> usize {
+    claim_due(pool, guild, &iso(now), "held", &iso(now + 60_000), "n")
+        .await
+        .unwrap()
+        .len()
+}
+
+#[tokio::test]
+async fn replacing_a_claimed_schedule_forgets_its_old_time() {
+    with_db(|pool| async move {
+        let pool = &pool;
+        let guild = "sched-replace-slot";
+        for due in [T0, T0 + 1_234_000] {
+            assert!(
+                put_scheduled(pool, &write(guild, "hourly", &iso(due), Some(3_600)))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(claim_at(pool, guild, due).await, 1);
+        }
+        let next = run_at(pool, guild, "hourly", T0 + 1_234_000 + 60_000).await;
+        assert_eq!(next, iso(T0 + 1_234_000 + 3_600_000));
+    })
+    .await;
+}
+
+/// #3543. A release from before `slot_at` neither reads nor clears it, so a
+/// rollback can leave the time of a definition that no longer exists.
+#[tokio::test]
+async fn slot_left_by_an_older_release_counts_only_for_its_own_definition() {
+    async fn older_release_requeues(pool: &PgPool, guild: &str, next: u64, updated: u64) {
+        let written = sqlx::query(
+            "UPDATE scheduled_messages
+                SET next_run_at = $2, updated_at = $3, claim_token = NULL, claimed_at = NULL,
+                    occurrence_nonce = NULL, delivery_uncertain = FALSE
+              WHERE guild_id = $1 AND slot_at IS NOT NULL",
+        )
+        .bind(guild)
+        .bind(iso(next))
+        .bind(iso(updated))
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(written.rows_affected(), 1, "the slot is still there");
+    }
+
+    const HOUR: u64 = 3_600_000;
+    with_db(|pool| async move {
+        let pool = &pool;
+        let guild = "sched-rollback-slot";
+        assert!(
+            put_scheduled(pool, &write(guild, "hourly", &iso(T0), Some(3_600)))
+                .await
+                .unwrap()
+        );
+        assert_eq!(claim_at(pool, guild, T0).await, 1, "left unfinished");
+        let finished = T0 + 90_000;
+        older_release_requeues(pool, guild, finished + HOUR, T0).await;
+        let next = run_at(pool, guild, "hourly", finished + HOUR).await;
+        assert_eq!(
+            next,
+            iso(T0 + 2 * HOUR),
+            "same definition: its time returns"
+        );
+
+        assert_eq!(claim_at(pool, guild, T0 + 2 * HOUR).await, 1, "unfinished");
+        let replaced = T0 + 2 * HOUR + 300_000;
+        let due = replaced + 1_234_000;
+        older_release_requeues(pool, guild, due, replaced).await;
+        assert_eq!(claim_at(pool, guild, due).await, 1, "lost again");
+        let next = run_at(pool, guild, "hourly", due + 60_000).await;
+        assert_eq!(next, iso(due + HOUR), "replaced: the new time counts");
     })
     .await;
 }

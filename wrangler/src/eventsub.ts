@@ -1,6 +1,7 @@
 import { TokenBuckets } from "./redirect.ts";
 import { LOG_QUERY_URL } from "./alert-rules.ts";
 import { UNKNOWN_RELEASE, normalizeRelease } from "./error-events.ts";
+import { FORWARDING_DEADLINE_HEADER, FORWARDING_TIMEOUT_HEADER } from "./internal-actions.ts";
 import { REQUEST_ID_HEADER, ensureRequestId, isRequestId, newRequestId } from "./request-id.ts";
 import { applySecurityHeaders, withSecurityHeaders } from "./security-headers.ts";
 
@@ -276,6 +277,7 @@ export async function handleEventsubIngress(
       body.bytes,
       signal,
     );
+    sanitized.headers.set(FORWARDING_DEADLINE_HEADER, String(Date.now() + REQUEST_TIMEOUT_MS));
     try {
       forwardPromise = forward(sanitized);
     } catch {
@@ -295,7 +297,7 @@ export async function handleEventsubIngress(
     });
     try {
       const upstream = await Promise.race([forwardPromise, deadline]);
-      if (upstream === "timeout") {
+      if (upstream === "timeout" || upstream.headers.has(FORWARDING_TIMEOUT_HEADER)) {
         abortOrphan();
         return refuse(504, "upstream_timeout", true, undefined, requestId, release);
       }

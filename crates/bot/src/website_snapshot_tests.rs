@@ -265,7 +265,7 @@ async fn rank_rescans_after_a_stale_handoff_or_a_failed_counter_tick() {
             .bind(guild).bind((9100 + index).to_string()).bind(start).execute(db.pool()).await.unwrap();
     }
 
-    let roster_watch: &'static RosterWatch = Box::leak(Box::new(RosterWatch::default()));
+    let roster_watch = RosterWatch::leaked_live();
     for (handoff_guild, age, failed_counter, current_generation) in [
         (
             guild,
@@ -314,6 +314,89 @@ async fn rank_rescans_after_a_stale_handoff_or_a_failed_counter_tick() {
             .all(|request| request.path.contains("/members?")));
         mock.shutdown().await;
     }
+    db.close().await.expect("drop disposable test database");
+}
+
+/// Two bots overlap in a deploy. The old one reads the members first, but its
+/// scan is slow, so it is ready to publish after the new one has published.
+#[tokio::test]
+async fn a_slow_rank_tick_never_replaces_a_newer_snapshot() {
+    let Some(db) = fixture().await else {
+        return;
+    };
+    let guild = "2222";
+    for (index, anomaly) in two_bot_core::RAID_ANOMALIES.iter().enumerate() {
+        let (start, _) = two_bot_core::window_bounds(anomaly.start, anomaly.end).unwrap();
+        sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
+            .bind(guild).bind((9100 + index).to_string()).bind(start).execute(db.pool()).await.unwrap();
+    }
+    let roster = |roles: Value| {
+        let page = json!([{"user": {"id": "1000", "bot": false}, "roles": roles}]);
+        ScriptedResponse::json(200, page)
+    };
+    let roles = || {
+        let roles = json!([{"id": "11", "name": "Prospect"}, {"id": "12", "name": "Member"}]);
+        ScriptedResponse::json(200, json!({ "roles": roles }))
+    };
+    let (old, gate) = MockRest::start_gated_at(
+        vec![roster(json!(["11"])), roles()],
+        ScriptedResponse::status(500),
+        0,
+    )
+    .await;
+    let new = MockRest::start(
+        vec![roster(json!(["11", "12"])), roles()],
+        ScriptedResponse::status(500),
+    )
+    .await;
+    let (old_rest, new_rest) = (executor(&old), executor(&new));
+    let (old_lane, new_lane) = (ObservationLane::default(), ObservationLane::default());
+    let (_stop, shutdown) = watch::channel(false);
+
+    let slow = run_once(
+        Kind::Rank,
+        db.pool(),
+        &old_rest,
+        guild,
+        &old_lane,
+        &shutdown,
+    );
+    let overtake = async {
+        gate.wait_for_request().await;
+        // Stamps have millisecond precision.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        run_once(
+            Kind::Rank,
+            db.pool(),
+            &new_rest,
+            guild,
+            &new_lane,
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        let published = mirror(db.pool()).await;
+        gate.release();
+        published
+    };
+    let (slow, published) = tokio::join!(slow, overtake);
+    assert_eq!(slow, Ok(()));
+    assert_eq!(mirror(db.pool()).await, published);
+    let shown: Vec<(String, Option<i32>)> =
+        sqlx::query_as("SELECT rank_key, member_count FROM web_v1.rank_counts")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        shown,
+        [
+            ("prospect".to_owned(), Some(0)),
+            ("member".to_owned(), Some(1))
+        ]
+    );
+    assert_eq!(old.requests().len(), 2, "the old bot finished its reads");
+    old.shutdown().await;
+    new.shutdown().await;
     db.close().await.expect("drop disposable test database");
 }
 
