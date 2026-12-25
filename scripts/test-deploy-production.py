@@ -242,6 +242,7 @@ class DeployGateScript(unittest.TestCase):
                 self.assertNotEqual(code, 0, message)
 
 
+LIVE_SHA, LIVE_VERSION = "b" * 40, "00000000-2222-4333-8444-555555555555"
 FAKE_RUNNER = """#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
@@ -279,6 +280,12 @@ class MigrationStepsRun(unittest.TestCase):
         tools.mkdir()
         (tools / "apt-get").write_text("#!/bin/sh\nexit 0\n")
         (tools / "apt-get").chmod(0o755)
+        # Production answers as the approved version, so every refusal below has its own reason.
+        (tools / "curl").write_text(f"""#!/bin/sh
+printf 'HTTP/2 200\\r\\nx-two-worker-version: {LIVE_VERSION}\\r\\n\\r\\n' > readyz.headers
+echo '{{"build_revision": "{LIVE_SHA}"}}' > readyz.json
+""")
+        (tools / "curl").chmod(0o755)
         self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "GITHUB_SHA": "d" * 40, "GITHUB_RUN_ID": "1",
                     "FAKE_RUNNER_LOG": str(self.tmp / "calls.jsonl"), "FAKE_PENDING": "509,510"}
 
@@ -309,7 +316,8 @@ class MigrationStepsRun(unittest.TestCase):
                  for name in release_candidate.SCOPE_FILES["migrations"]}
         pending = json.loads((work / "part" / release_candidate.PLAN).read_text())["pending_before"]
         return work / "part", release_candidate.gate_outputs(
-            {"source_sha": "c" * 40, "expires_at": "2999-01-01T00:00:00Z", "files": files, "components": {"migrations": {"pending": pending, "store_pending": []}}})
+            {"source_sha": "c" * 40, "expires_at": "2999-01-01T00:00:00Z", "files": files, "components": {"migrations": {
+                "baseline": LIVE_SHA, "version": LIVE_VERSION, "pending": pending, "store_pending": []}}})
 
     def apply(self, part, outputs, change=None):
         work = self.tmp / "apply"

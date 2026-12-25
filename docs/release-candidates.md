@@ -47,6 +47,8 @@ The manifest (`two-bot-release/1`) holds:
 - the repository name and ID, the source commit, `kind`, `urgency`, and the risk and recovery notes
 - per scope, the commit production served (`baseline`) and each pull request added or removed.
   GitHub confirmed that each one merged into `main` as that commit
+- for `worker`, `migrations` and `music`, the ID of the Cloudflare version that served (`version`).
+  Two builds can share a commit. They never share a version
 - the SHA-256 of every payload file, and the variables that change a deploy
 - the CI run and the dry runs that passed. A candidate exists only when all of them did. Only a
   [drain](#stop-music) names no CI run
@@ -54,21 +56,27 @@ The manifest (`two-bot-release/1`) holds:
 
 `scripts/fixtures/release-candidate/` holds two sealed candidates for offline tests: a release and
 a drain. `expected.json` and `music-drain-expected.json` say what a reader must conclude from them.
-The commits and pull requests are real. The payload, run IDs, version ID and times are made up.
+The commits and pull requests are real. The payload, run IDs, version IDs and times are made up.
 Every reader of the contract tests the same bytes. Rewrite them with
 `python3 scripts/release_candidate_fixture.py`.
 
 ### What the Inbox must read
 
-The schema is still `two-bot-release/1`, and a release manifest did not change. The drain is new:
+The schema is still `two-bot-release/1`. Two things are new.
 
-- `components` is only `music`, with `action: drain` and one more field, `version`. That is the ID of
-  the live Cloudflare version. `baseline` equals `source_sha`. `adds` and `removes` are empty.
+`worker`, `migrations` and `music` each need `version`, the ID of the live Cloudflare version that the
+release replaces. A manifest without it is invalid. The release fixture changed with it, so take the new
+bytes. Show it next to `baseline`.
+
+A drain is a new kind of manifest:
+
+- `components` is only `music`, with `action: drain`. `baseline` equals `source_sha`. `adds` and
+  `removes` are empty.
 - `files` and `settings` are empty, and `dry_run.ci` is `null`. In any other candidate a missing CI
   run is invalid.
 - Show it as "stop Music", never as a release without changes.
 
-In the output of `list`, `changes.music` now has `action`, and for a drain also `version`.
+In the output of `list`, `changes` now has `version` for those three, and `changes.music` has `action`.
 `baseline_action` is still `release`, `production` or `drain`. It now describes what Cloudflare
 serves, not the newest green run. A run has one `release-result-*` artifact, from the first attempt that
 could report. A rerun does not replace it.
@@ -80,8 +88,9 @@ could report. A rerun does not replace it.
 - the run is a first attempt, dispatched on protected `main`
 - the candidate came from a successful first attempt of `release-prepare.yml` on `main`
 - the manifest is the named one, has not expired, and covers this component
-- production still serves the baseline, and the pull requests are exactly the approved ones. With
-  migrations, `/readyz` itself has to name the baseline. Preparation asks the same
+- Cloudflare still serves all traffic from the approved version, that version still names the
+  baseline commit, and the pull requests are exactly the approved ones. Preparation asks the same
+- `/readyz`, when it answers, names that commit too. With migrations it has to answer
 - CI on the commit, the variables, and the gate and production workflows have not changed since. A
   drain skips the CI part only
 - every payload file matches its digest
@@ -91,17 +100,20 @@ could report. A rerun does not replace it.
   without a touch, so the gate reads the flag itself, from the same signature that `ssh-keygen`
   verified. The key signs that flag, so nobody can add it later
 
-A job can wait hours for a reviewer, for the queue or for a staging player. So each job compares the
-expiry with the clock again, right before it changes something. Only the rollback of a failed deploy
-ignores it. When a candidate expires between its migrations and its Worker, the migrations stay.
+A job can wait hours for a reviewer, for the queue or for a staging player. So right before it changes
+something, each job compares the live version with the approved one and the expiry with the clock
+again. The Worker and Music jobs ask Cloudflare. The migration job has no Cloudflare token, so it reads
+the version and the commit from `/readyz`. A publication replaces nothing, so it checks only the expiry.
+Only the rollback of a failed deploy ignores both. When a candidate expires between its migrations and its Worker, the migrations stay.
 They are safe for the release that is live.
 
 A dispatch input, a comment, a green check, `PRODUCTION_AUTO_APPROVE` or the GitHub login of the
 person who dispatched is never an approval. Agents share that login. Urgent and recovery
 candidates pass the same gate.
 
-A later merge does not change a candidate or make it stale. Another promotion of the same
-component does. A refusal costs nothing, but a promotion that starts uses up the approval, also
+A later merge does not change a candidate or make it stale, and neither does a promotion of another
+component. Another promotion of the same component does, also when it ships the same commit. If that
+promotion is rolled back, the approved version serves again and the candidate fits again. A refusal costs nothing, but a promotion that starts uses up the approval, also
 when it fails. Prepare a new candidate to try again.
 
 ### Approve
@@ -291,12 +303,20 @@ is a separate change.
 - The candidate does not repeat `pr-verdict`. The branch rules enforce it before a merge.
 - A drain uses Cloudflare's settings patch for a Worker. Cloudflare marks that endpoint as deprecated
   and names no end date. If it goes away, the drain fails and Music keeps running.
-- The Music baseline needs `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN` in the `staging` environment. It
+- The live versions need `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN` in the `staging` environment. It
   exists and reads production Workers today. Nobody has used it yet for deployments and versions, which
   need the same Cloudflare permission.
 - When `/readyz` cannot be read, a candidate with migrations is refused, in preparation and at the gate.
-  Without migrations, the Worker baseline then comes from the newest Deployment record, so a production
-  that is down can still get a fix. That record can be older than what runs. Check it before you sign.
+  Without migrations, Cloudflare alone names the version and its commit, so a production that is down can
+  still get a fix. No Deployment record is read.
+- No Worker or migration candidate is possible while traffic is split over two versions, while the live
+  version does not carry its commit as message, or while `/readyz` names another commit than Cloudflare.
+  A dashboard edit, or a secret changed without that message, causes the second. A half-finished rollback
+  causes the third. The owner repairs that by hand first.
+- Wrangler uploads for a while after the last look. The concurrency groups keep other promotions out in
+  that time. They do not stop a person with a Cloudflare login.
+- The Music version is that of the player Worker. Its Discord delivery Worker always ships in the same
+  promotion and has no version of its own in the manifest.
 - `production-statbot-backfill.yml` changes production data by hand and is not a release. Its required
   reviewer is the shared login, so step 4 covers it too.
 - `catalogue-production` only reads, and stays ungated.

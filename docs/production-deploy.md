@@ -5,30 +5,33 @@ approved [release candidate](release-candidates.md), and refuses everything else
 is enrolled yet, so it refuses every run today.
 
 Concurrency group `two-bot-production` runs one promotion at a time, never cancels a running one,
-and keeps every waiting one in the queue. A waiting run whose baseline moved is refused by the gate.
+and keeps every waiting one in the queue. The gate refuses a waiting run when Cloudflare serves
+another version than the approved one, also of the same commit.
 
 ## How a deploy works
 
-`deploy-production.yml` has five jobs:
+`deploy-production.yml` has six jobs:
 
-1. **`gate`** — accepts the approved candidate, once. Every later job uses only the commit and
+1. **`worker_live`** — reads the version Cloudflare serves and its commit with the read-only probe token
+   (environment `staging`).
+2. **`gate`** — accepts the approved candidate, once. Every later job uses only the commit and
    digests it returns.
-2. **`migrate_apply`** (environment `production-migrate-apply`) — runs
+3. **`migrate_apply`** (environment `production-migrate-apply`) — runs
    `staging-migrate --target production --apply` with exactly the pending
    versions of the approved plan and the plan's manifest hash. It
    refuses unless the downloaded plan and runner match the digest from the gate,
    then takes the host, database and branch from
    that plan. So it applies only to the database the plan verified, and the
-   migrator login must point there. `release-prepare.yml` made the plan, in environment
-   `production-migrate-plan` with the read-only login.
-3. **`deploy`** (environment `production`, 15-minute timeout) — loads the approved image, renders the
-   Wrangler config with `scripts/production_deploy.py render`, uploads the approved Worker bundle
-   without building anything, takes over the gateway with
+   migrator login must point there. It also refuses unless `/readyz` answers as the approved version.
+   `release-prepare.yml` made the plan, in environment `production-migrate-plan` with the read-only login.
+4. **`deploy`** (environment `production`, 15-minute timeout) — loads the approved image, renders the
+   Wrangler config with `scripts/production_deploy.py render`, checks that Cloudflare still serves the
+   approved version, uploads the approved Worker bundle without building anything, takes over the gateway with
    `wrangler/scripts/production-ownership-control.mjs`, then checks `/health`
    and `/readyz` on the new build (see below). It posts the `deploy /
    production` commit status and records a GitHub Deployment.
-4. **`rollback`** — see [Recovery](#recovery).
-5. **`result`** — records what each scope did and what production answered.
+5. **`rollback`** — see [Recovery](#recovery).
+6. **`result`** — records what each scope did and what production answered.
 
 A migration failure blocks the deploy.
 

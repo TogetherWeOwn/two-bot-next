@@ -25,7 +25,7 @@ DIRECTORY = rc.ROOT / "scripts/fixtures/release-candidate"
 SOURCE = "0162cca1a3afd8b82a310aa18e4dd5f06790418f"
 NIGHTLY = "6b2e5923cfb3eda860bd259c91c4ef645dd04751"
 MUSIC = "4afd3763d0d25c3b2211f582d7b1085f27b0febd"
-MUSIC_VERSION = "11111111-2222-4333-8444-555555555555"
+WORKER_VERSION, MUSIC_VERSION = "00000000-2222-4333-8444-555555555555", "11111111-2222-4333-8444-555555555555"
 WORKFLOW_SHA, RUN, ARTIFACT = "f" * 40, 20000000001, 7000000001
 CREATED, EXPIRES = "2026-12-25T00:00:00Z", "2026-12-28T00:00:00Z"
 # main from the source back to the nightly, newest first.
@@ -52,10 +52,11 @@ def draft():
     rows = [{"number": number, "title": title, "commit": commit} for number, title, commit in HISTORY]
     since_music = rows[:[row["commit"] for row in rows].index(MUSIC)]
     components = {
-        "worker": {"baseline": NIGHTLY, "adds": rows, "removes": [], "build_id": f"{RUN}-1",
+        "worker": {"baseline": NIGHTLY, "version": WORKER_VERSION, "adds": rows, "removes": [], "build_id": f"{RUN}-1",
                    "deploy_id": f"2026.12.25.1+{SOURCE[:7]}"},
-        "migrations": {"baseline": NIGHTLY, "adds": rows, "removes": []},
-        "music": {"baseline": MUSIC, "baseline_action": "release", "adds": since_music, "removes": [], "action": "release"},
+        "migrations": {"baseline": NIGHTLY, "version": WORKER_VERSION, "adds": rows, "removes": []},
+        "music": {"baseline": MUSIC, "baseline_action": "release", "version": MUSIC_VERSION, "adds": since_music, "removes": [],
+                  "action": "release"},
         "publication": {"baseline": NIGHTLY, "previous_tag": "v2026.1224.0-nightly.746", "adds": rows, "removes": [],
                         "channel": "nightly", "tag": "v2026.1225.0-nightly.747", "prerelease": True, "make_latest": False,
                         "name": "two-bot-next Nightly 2026.1225.0-nightly.747"},

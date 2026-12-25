@@ -192,7 +192,7 @@ class World(unittest.TestCase):
         music = manifest["components"].get("music", {})
         facts = {
             "component": component, "digest": rc.sha256(raw), "approval": None, "approvers": self.approvers, "payload": payload,
-            "now": rc.moment("2026-12-25T01:00:00Z"), "live": {scope: {"baseline": entry["baseline"]}
+            "now": rc.moment("2026-12-25T01:00:00Z"), "live": {scope: {key: entry[key] for key in ("baseline", "version") if key in entry}
                                                                for scope, entry in manifest["components"].items()},
             "run": fixture.producer() | {"id": RUN}, "ci": CI, "claims": 0, "settings": manifest["settings"],
             "pipeline": "a" * 64, "source": manifest["source_sha"], "action": music.get("action", "")} | changes
@@ -212,7 +212,8 @@ class Gate(World):
             manifest = self.admit(raw, payload, component)
         outputs = rc.gate_outputs(manifest)
         self.assertEqual((outputs["source_sha"], outputs["worker"], outputs["migrations_pending"]), (self.source, True, True))
-        self.assertEqual(outputs["music_baseline"], self.baseline)
+        self.assertEqual((outputs["music_baseline"], outputs["music_version"]), (self.baseline, fixture.MUSIC_VERSION))
+        self.assertEqual((outputs["worker_baseline"], outputs["worker_version"]), (self.baseline, fixture.WORKER_VERSION))
         self.assertEqual(outputs["notes_sha256"], rc.sha256((payload / rc.NOTES).read_bytes()))
         self.assertEqual([row["number"] for row in manifest["components"]["worker"]["adds"]], [2, 1], "#3 merged later")
 
@@ -393,6 +394,16 @@ class Gate(World):
         (payload / "music/index.js").write_text("code")
         self.refuse("extra files", raw, payload, "music", **self.drain_facts())
 
+    def test_everything_that_replaces_something_names_the_version_it_replaces(self):
+        for scope in ("worker", "migrations", "music"):
+            for version in (None, "", "latest", self.baseline, fixture.WORKER_VERSION.upper().replace("0", "A"), f"{fixture.WORKER_VERSION}\n"):
+                draft = self.draft([scope])
+                draft["components"][scope]["version"] = version
+                if version is None:
+                    del draft["components"][scope]["version"]
+                with self.subTest(scope, version=version), self.assertRaises(rc.Refused):
+                    self.seal(draft)
+
     def test_the_manifest_has_one_form_only(self):
         raw, _ = self.seal()
         manifest = json.loads(raw)
@@ -433,16 +444,21 @@ class Command(World):
                                        "status": "completed", "conclusion": "success"}]}
         raise AssertionError(path)
 
-    def resolve(self, source, scopes="worker", action="release", kind="release", present="present", github=None, live=None, recorded="", **env):
+    def resolve(self, source, scopes="worker", action="release", kind="release", present="present", github=None, live=None, **env):
         real = rc.git
         script = {"DEPLOY_ID": f"2026.12.25.1+{source[:7]}"}
         with (mock.patch.object(rc, "github", github or self.github), mock.patch.object(rc, "live_revision", return_value=self.baseline if live is None else live),
-              mock.patch.object(rc, "newest_success_deployment", return_value=recorded), mock.patch.object(rc, "script", return_value=script), mock.patch.object(rc, "pipeline_digest", return_value="a" * 64),
+              self.no_deployment_record(), mock.patch.object(rc, "script", return_value=script), mock.patch.object(rc, "pipeline_digest", return_value="a" * 64),
               mock.patch.object(rc, "git", lambda *args: present if args[0] == "ls-tree" else real(*args))):
             return self.call("resolve", f"--source-sha={source}", f"--scopes={scopes}", f"--kind={kind}", "--urgency=normal",
                              "--risk=r", "--recovery=r", f"--music-action={action}", "--channel=nightly", "--expires-hours=72",
                              "--out", str(Path(self.tmp.name) / "part"),
                              **{"GITHUB_WORKFLOW_REF": f"{rc.REPO}/{rc.PREPARE}@refs/heads/main"} | self.serving() | env)
+
+    @staticmethod
+    def no_deployment_record():
+        """A record of an earlier success does not say what serves now, so reading one is an error."""
+        return mock.patch.object(rc, "newest_success_deployment", create=True, side_effect=AssertionError("a Deployment record was read"))
 
     FIRST_BUILD, SECOND_BUILD = "aaaaaaaa-2222-4333-8444-555555555555", "bbbbbbbb-2222-4333-8444-555555555555"
 
@@ -458,7 +474,7 @@ class Command(World):
         self.assertEqual(code, 0, message)
         return self.seal(self.drafted())
 
-    def gate(self, component, raw, payload, answer=None, recorded="", **serving):
+    def gate(self, component, raw, payload, answer=None, **serving):
         """What the real `admit` says about a signed candidate while production serves `serving`. Empty when it is admitted."""
         (self.repo / rc.APPROVERS).parent.mkdir(exist_ok=True)
         (self.repo / rc.APPROVERS).write_text(self.owner.line())
@@ -468,8 +484,7 @@ class Command(World):
         def github(path):
             return {f"actions/runs/{RUN}": fixture.producer() | {"id": RUN}}.get(path) or ({"total_count": 0} if "artifacts" in path else self.github(path))
         with (mock.patch.object(rc, "github", github), mock.patch.object(rc, "pipeline_digest", return_value="a" * 64),
-              mock.patch.object(rc, "live_revision", return_value=self.baseline if answer is None else answer),
-              mock.patch.object(rc, "newest_success_deployment", return_value=recorded, create=True)):
+              mock.patch.object(rc, "live_revision", return_value=self.baseline if answer is None else answer), self.no_deployment_record()):
             code, message = self.call(
                 "admit", f"--component={component}", f"--candidate-run={RUN}", f"--digest={rc.sha256(raw)}", f"--payload={payload}",
                 *([f"--source-sha={manifest['source_sha']}", f"--music-action={manifest['components']['music']['action']}"] if component == "music" else []),
@@ -496,8 +511,6 @@ class Command(World):
         bot, music = self.candidate(self.source, "worker,migrations"), self.candidate(self.source, "music")
         self.assertEqual(self.gate("bot", *bot, MUSIC_LIVE=other["MUSIC_LIVE"]), "", "another Music release")
         self.assertEqual(self.gate("music", *music, WORKER_LIVE=other["WORKER_LIVE"], answer=self.first), "", "another bot release")
-        for recorded in (self.first, self.later, ""):
-            self.assertEqual(self.gate("bot", *bot, recorded=recorded), "", "a Deployment record proves nothing either way")
         both = self.candidate(self.source, "worker,music")
         self.assertEqual(self.gate("bot", *both, MUSIC_LIVE=other["MUSIC_LIVE"]), "")
         self.assertIn("changed in production", self.gate("music", *both, MUSIC_LIVE=other["MUSIC_LIVE"]))
@@ -510,7 +523,7 @@ class Command(World):
         self.assertIn("changed in production", self.gate("bot", *down, answer="", **self.serving(self.SECOND_BUILD)))
         self.assertIn("changed in production", self.gate("bot", *down, answer="", **self.serving(sha=self.first)))
 
-    def test_a_missing_or_contradicted_identity_is_refused_whatever_is_recorded(self):
+    def test_a_missing_or_contradicted_identity_is_refused(self):
         for scopes in ("worker", "migrations", "worker,migrations"):
             candidate = self.candidate(self.source, scopes)
             self.out.unlink()
@@ -519,11 +532,11 @@ class Command(World):
                     with self.subTest(scopes, reason=reason, answers=answers):
                         shutil.rmtree(Path(self.tmp.name) / "part", ignore_errors=True)
                         asked = {"live": self.baseline if answers == "up" else ""} | facts
-                        code, message = self.resolve(self.source, scopes, recorded=self.baseline, **asked)
+                        code, message = self.resolve(self.source, scopes, **asked)
                         self.assertEqual((code, self.out.exists()), (1, False), message)
                         self.assertIn(reason, message)
                         serving = {key: value for key, value in facts.items() if key != "live"}
-                        self.assertIn(reason, self.gate("bot", *candidate, answer=asked["live"], recorded=self.baseline, **serving))
+                        self.assertIn(reason, self.gate("bot", *candidate, answer=asked["live"], **serving))
 
     def test_resolve_pins_the_exact_pull_requests_between_production_and_the_source(self):
         code, message = self.resolve(self.source)
@@ -541,51 +554,16 @@ class Command(World):
             with self.subTest(bad):
                 self.assertIn("scopes are repeated or unknown", self.resolve(self.source, bad)[1])
 
-    def test_migrations_are_prepared_only_against_the_revision_that_answers(self):
-        """A Worker can serve although recording its Deployment failed. The newest record then names older code."""
+    def test_migrations_need_the_revision_that_answers_and_not_only_the_one_cloudflare_names(self):
         for scopes in ("migrations", "worker,migrations"):
-            for recorded in (self.first, self.baseline, ""):
-                with self.subTest(scopes, recorded=recorded):
-                    code, message = self.resolve(self.source, scopes, live="", recorded=recorded)
-                    self.assertEqual((code, "live production revision is unreadable" in message), (1, True), message)
-                    self.assertFalse(self.out.exists(), "nothing is built or planned")
-        code, message = self.resolve(self.source, "worker,migrations", recorded=self.first)
-        self.assertEqual(code, 0, message)
-        self.assertEqual({entry["baseline"] for entry in self.drafted()["components"].values()}, {self.baseline})
-
-    def test_a_worker_that_does_not_answer_can_still_be_replaced_without_migrations(self):
-        code, message = self.resolve(self.source, "worker", live="", recorded=self.baseline)
-        self.assertEqual(code, 0, message)
-        self.assertEqual(self.drafted()["components"]["worker"]["baseline"], self.baseline)
-        self.out.unlink()
-        self.assertEqual(self.resolve(self.source, "worker", live="", recorded="")[0], 1)
-        self.assertFalse(self.out.exists())
-
-    def test_the_gate_admits_migrations_only_against_the_revision_that_answers(self):
-        (self.repo / rc.APPROVERS).parent.mkdir(exist_ok=True)
-        (self.repo / rc.APPROVERS).write_text(self.owner.line())
-        self.addCleanup((self.repo / rc.APPROVERS).unlink)
-
-        def github(path):
-            return {f"actions/runs/{RUN}": fixture.producer() | {"id": RUN}}.get(path) or ({"total_count": 0} if "artifacts" in path else self.github(path))
-        for scopes, live, recorded, reason in (
-                (["migrations"], "", self.baseline, "live production revision is unreadable"),
-                (["worker", "migrations"], "", self.baseline, "live production revision is unreadable"),
-                (["worker", "migrations"], self.first, self.baseline, "changed in production"),
-                (["worker", "migrations"], self.baseline, self.first, None), (["migrations"], self.baseline, "", None),
-                (["worker"], "", self.baseline, None)):
-            raw, payload = self.seal(self.draft(scopes))
-            self.out.unlink(missing_ok=True)
-            with (self.subTest(scopes, live=live, recorded=recorded), mock.patch.object(rc, "github", github),
-                  mock.patch.object(rc, "pipeline_digest", return_value="a" * 64), mock.patch.object(rc, "live_revision", return_value=live),
-                  mock.patch.object(rc, "newest_success_deployment", return_value=recorded),
-                  mock.patch.object(rc, "current_settings", return_value=json.loads(raw)["settings"]),
-                  mock.patch.object(rc, "datetime", mock.Mock(wraps=rc.datetime, now=lambda _: rc.moment("2026-12-25T01:00:00Z"),
-                                                               strptime=rc.datetime.strptime))):
-                code, message = self.call("admit", "--component=bot", f"--candidate-run={RUN}", f"--digest={rc.sha256(raw)}",
-                                          f"--payload={payload}", RELEASE_APPROVAL=self.owner.sign(raw))
-                self.assertEqual((code, reason is None or reason in message), (0 if reason is None else 1, True), message)
-                self.assertEqual(self.out.exists(), reason is None)
+            candidate = self.candidate(self.source, scopes)
+            self.assertEqual({(entry["baseline"], entry["version"]) for entry in self.drafted()["components"].values()}, {(self.baseline, self.FIRST_BUILD)})
+            self.assertEqual(self.gate("bot", *candidate), "")
+            self.assertIn("live production revision is unreadable", self.gate("bot", *candidate, answer=""))
+            self.out.unlink()
+            code, message = self.resolve(self.source, scopes, live="")
+            self.assertEqual((code, self.out.exists()), (1, False), "nothing is built or planned")
+            self.assertIn("live production revision is unreadable", message)
 
     def drafted(self):
         return json.loads((Path(self.tmp.name) / "part/draft.json").read_text())
@@ -841,11 +819,11 @@ class Results(World):
         sha, image = sha or self.baseline, "sha256:" + "a" * 64
         root = Path(tempfile.mkdtemp(dir=self.tmp.name))
         files = {"snapshot/production-rollback-snapshot.json": {
-                     "has_previous": True, "worker": "w", "application": "a", "serving_version": cloudflare.GOOD_VERSION, "serving_sha": sha,
+                     "has_previous": True, "worker": "w", "application": "a", "serving_version": fixture.WORKER_VERSION, "serving_sha": sha,
                      "serving_image": f"registry.cloudflare.com/acct/a@{image}"} | (snapshot or {}),
                  "production-auto-rollback-evidence.json": {
                      "variant": "production", "worker": "w", "application": "a", "gate": "stable-200-gateway-ready", "provenance": "validated",
-                     "provenance_sha": sha, "restored_version": cloudflare.GOOD_VERSION, "restored_image_digest": image,
+                     "provenance_sha": sha, "restored_version": fixture.WORKER_VERSION, "restored_image_digest": image,
                      "from_version": cloudflare.BAD_VERSION} | (evidence or {})}
         for name, value in files.items():
             (root / name).parent.mkdir(exist_ok=True)
@@ -875,6 +853,7 @@ class Results(World):
             "another image": {"evidence": {"restored_image_digest": "sha256:" + "b" * 64}},
             "another commit": {"evidence": {"provenance_sha": self.source}},
             "not the approved baseline": {"sha": self.first},
+            "not the approved version": {"snapshot": {"serving_version": cloudflare.GOOD_VERSION}, "evidence": {"restored_version": cloudflare.GOOD_VERSION}},
             "another Worker": {"evidence": {"worker": "other"}}, "another application": {"evidence": {"application": "other"}},
             "staging": {"evidence": {"variant": "staging"}}, "no stable answer": {"evidence": {"gate": None}},
             "an unproven commit": {"evidence": {"provenance": "legacy-no-sha"}},
@@ -917,7 +896,7 @@ class Results(World):
                          "--snapshot", str(snapshot), "--actor", "a:b", "--evidence", str(evidence))
         self.assertEqual(state.history[0], cloudflare.GOOD_VERSION)
         again = self.draft(["worker"])
-        again["components"]["worker"] |= {"baseline": sha, "adds": []}
+        again["components"]["worker"] |= {"baseline": sha, "version": cloudflare.GOOD_VERSION, "adds": []}
         self.assertEqual(self.rollbacks(again, sha, root), {"rolled_back"})
         result = json.loads((Path(self.tmp.name) / "result.json").read_text())
         self.assertEqual(result["observed"]["rollback"], {"sha": sha, "version": cloudflare.GOOD_VERSION, "image": "sha256:" + "a" * 64})

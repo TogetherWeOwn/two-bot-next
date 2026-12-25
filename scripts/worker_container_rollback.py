@@ -8,10 +8,12 @@ does both atomically from the operator's point of view, then hands ownership
 to the restored version and requires /readyz 200 with gateway=ready, stable
 for STABLE_PASSES consecutive polls, before reporting success.
 
-Two modes share one code path:
+Three modes share one Cloudflare client:
 - `snapshot` records the pre-deploy serving state (allowlisted IDs only, so
   the file is safe as a workflow artifact on a public repo). The upcoming
   deploy's auto-rollback reads it back.
+- `live` prints the version Cloudflare serves and its commit, and with
+  `--version` refuses any other version. Release candidates name that version.
 - `rollback` restores the previous serving state: fence, Worker deployments
   POST, container rollout POST (image only: the deploy changes nothing else,
   and re-posting a full configuration could revert a rotated secret), variant
@@ -321,6 +323,14 @@ def version_sha(client, worker, version):
     annotations = data.get("annotations")
     message = annotations.get("workers/message") if isinstance(annotations, dict) else None
     return message if isinstance(message, str) and SHA.fullmatch(message) else None
+
+
+def live_worker(client, worker):
+    """The one version that serves all traffic and the commit stamped on it. Neither needs the bot to answer."""
+    version = serving_version(client, worker)
+    sha = version_sha(client, worker, version)
+    require(sha is not None, "live_version_names_no_commit")
+    return {"sha": sha, "version": version}
 
 
 def source_has_attendance_schema(sha):
@@ -759,6 +769,9 @@ def main(argv=None, *, environ=None, client_factory=RollbackClient):
     snap.add_argument("--worker", default=None)
     snap.add_argument("--application", default=None)
     snap.add_argument("--out", required=True)
+    live = commands.add_parser("live", help="print the version Cloudflare serves and its commit, without any change")
+    live.add_argument("--variant", choices=VARIANTS, required=True)
+    live.add_argument("--version", default=None, help="refuse unless exactly this version serves")
     roll = commands.add_parser("rollback", help="restore the Worker version and container image")
     roll.add_argument("--variant", choices=VARIANTS, required=True)
     roll.add_argument("--worker", default=None)
@@ -777,6 +790,16 @@ def main(argv=None, *, environ=None, client_factory=RollbackClient):
     args = parser.parse_args(argv)
     env = os.environ if environ is None else environ
     rollback = None
+    if args.command == "live":
+        try:
+            client = client_factory(env.get("CLOUDFLARE_ACCOUNT_ID"), env.get("CLOUDFLARE_API_TOKEN"))
+            serves = live_worker(client, WORKERS[args.variant])
+            require(args.version is None or serves["version"] == args.version, "another_version_serves")
+        except GateError as error:
+            print(f"::error::the live {args.variant} Worker version is refused: {error}")
+            return 1
+        print(f"live={json.dumps(serves, sort_keys=True)}")
+        return 0
     try:
         worker = args.worker or WORKERS[args.variant]
         application = args.application or APPLICATIONS[args.variant]

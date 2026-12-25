@@ -144,8 +144,9 @@ class Preparation(unittest.TestCase):
     def test_only_resolve_reads_the_dispatch_inputs(self):
         jobs = WORKFLOWS[self.NAME]["jobs"]
         for name, job in jobs.items():
-            if name == "music_live":  # it only asks whether Music is wanted
-                self.assertEqual(job["if"], "contains(inputs.scopes, 'music')")
+            if name in ("music_live", "worker_live"):  # they only ask whether their Worker is wanted
+                self.assertEqual(job["if"], "contains(inputs.scopes, 'music')" if name == "music_live" else
+                                 "contains(inputs.scopes, 'worker') || contains(inputs.scopes, 'migrations')")
                 job = {key: value for key, value in job.items() if key != "if"}
             if name != "resolve":
                 self.assertNotRegex(str(job), r"\binputs\b|github\.event", name)
@@ -166,7 +167,7 @@ class Preparation(unittest.TestCase):
     def test_a_refused_source_builds_plans_and_seals_nothing(self):
         outputs = {"resolve": dict.fromkeys(("worker", "migrations", "music"), "true")}
         done = simulate(self.NAME, {"source_sha": "main", "scopes": "worker"}, {"resolve": "failure"}, outputs)
-        self.assertEqual({done[job] for job in done if job != "resolve"}, {"skipped"})
+        self.assertEqual({done[job] for job in done if job not in ("resolve", "worker_live")}, {"skipped"})
         self.assertEqual(set(simulate(self.NAME, {"source_sha": SHA, "scopes": "worker, migrations, music"}, outputs=outputs).values()), {"success"})
 
     def test_an_unknown_live_music_version_prepares_nothing_and_other_scopes_do_not_need_it(self):
@@ -174,6 +175,8 @@ class Preparation(unittest.TestCase):
         self.assertEqual({done[job] for job in done if job != "music_live"}, {"skipped"})
         done = simulate(self.NAME, {"scopes": "worker"}, outputs={"resolve": {"worker": "true"}})
         self.assertEqual((done["music_live"], done["resolve"], done["candidate"]), ("skipped", "success", "success"))
+        done = simulate(self.NAME, {"scopes": "music"}, outputs={"resolve": {"music": "true"}})
+        self.assertEqual((done["worker_live"], done["resolve"], done["candidate"]), ("skipped", "success", "success"))
 
     def test_a_drain_is_sealed_without_a_build(self):
         done = simulate(self.NAME, {"scopes": "music", "music_action": "drain"}, outputs={"resolve": {"music": "false"}})
@@ -182,15 +185,20 @@ class Preparation(unittest.TestCase):
     BUILDS = {"worker": {"worker"}, "migrations": {"migration_safety", "migrations"}, "music": {"music"}, "publication": set()}
     SCOPES = [*itertools.chain.from_iterable(map(itertools.combinations, [BUILDS] * 4, range(1, 5)))]
 
+    @staticmethod
+    def reads(scopes):
+        """The jobs that ask Cloudflare what the release would replace."""
+        return ({"music_live"} if "music" in scopes else set()) | ({"worker_live"} if {"worker", "migrations"} & set(scopes) else set())
+
     def prepare(self, scopes, results=None, **options):
         """A dispatch for `scopes`, with the outputs that `resolve` writes for them."""
         outputs = {"resolve": {scope: str(scope in scopes).lower() for scope in self.BUILDS}}
         return simulate(self.NAME, {"scopes": ", ".join(scopes)}, results, outputs, **options)
 
     def test_every_choice_of_scopes_runs_its_own_jobs_and_is_sealed(self):
-        """Music's live version is read only when Music is wanted. That skipped job must not stop the others."""
+        """A live version is read only when its Worker is wanted. That skipped job must not stop the others."""
         for scopes in self.SCOPES:
-            ran = {"resolve", "candidate"}.union(*(self.BUILDS[scope] for scope in scopes), {"music_live"} if "music" in scopes else ())
+            ran = {"resolve", "candidate"}.union(*(self.BUILDS[scope] for scope in scopes), self.reads(scopes))
             done = self.prepare(scopes)
             with self.subTest(scopes):
                 self.assertEqual({job for job, result in done.items() if result == "success"}, ran)
@@ -207,12 +215,12 @@ class Preparation(unittest.TestCase):
     def test_a_request_that_was_not_resolved_builds_and_seals_nothing(self):
         """`resolve` writes its outputs before it keeps the draft, so it can fail with every output set."""
         for scopes in self.SCOPES:
-            for job in ("resolve", *(["music_live"] if "music" in scopes else [])):
+            for job in ("resolve", *sorted(self.reads(scopes))):
                 for result in ("failure", "cancelled", "skipped"):
-                    if (job, result) != ("music_live", "skipped"):  # what a dispatch without Music looks like
+                    if job == "resolve" or result != "skipped":  # what a dispatch without that Worker looks like
                         with self.subTest(scopes, job=job, result=result):
                             done = self.prepare(scopes, {job: result})
-                            self.assertEqual({done[name] for name in done if name not in ("music_live", job)}, {"skipped"})
+                            self.assertEqual({done[name] for name in done if name not in ("music_live", "worker_live", job)}, {"skipped"})
 
     def test_a_cancelled_run_builds_and_seals_nothing(self):
         for scopes in self.SCOPES:
@@ -220,7 +228,7 @@ class Preparation(unittest.TestCase):
             with self.subTest(scopes), mock.patch.dict(WORKFLOWS[self.NAME]["jobs"]["resolve"], {"if": "always()"}):
                 done = self.prepare(scopes, cancelled=True)
                 self.assertEqual(done["resolve"], "success")
-                self.assertEqual({done[name] for name in done if name not in ("music_live", "resolve")}, {"skipped"})
+                self.assertEqual({done[name] for name in done if name not in ("music_live", "worker_live", "resolve")}, {"skipped"})
 
     def test_migrations_are_checked_against_production_not_against_the_merge_before(self):
         run = step(self.NAME, "migration_safety", "Check every added migration against the baseline")["run"]
@@ -429,7 +437,7 @@ class OldEntryPoints(unittest.TestCase):
     def test_a_refused_gate_stops_the_worker_its_migrations_and_its_rollback(self):
         done = simulate("deploy-production.yml", CANDIDATE, {"gate": "failure"},
                         {"gate": {"worker": "true", "migrations_pending": "true"}})
-        self.assertEqual({done[job] for job in done if job != "gate"}, {"skipped"})
+        self.assertEqual({done[job] for job in done if job not in ("worker_live", "gate")}, {"skipped"})
 
     def test_a_refused_gate_publishes_and_announces_nothing(self):
         done = simulate("release.yml", CANDIDATE, {"gate": "failure"}, {"gate": {"channel": "nightly"}})
@@ -511,7 +519,7 @@ class Promotion(unittest.TestCase):
     def test_an_approved_worker_release_migrates_then_deploys(self):
         outputs = {"gate": {"worker": "true", "migrations_pending": "true"}}
         done = simulate("deploy-production.yml", CANDIDATE, outputs=outputs)
-        self.assertEqual(done, {"gate": "success", "migrate_apply": "success", "deploy": "success", "rollback": "skipped",
+        self.assertEqual(done, {"worker_live": "success", "gate": "success", "migrate_apply": "success", "deploy": "success", "rollback": "skipped",
                                 "result": "success"})
         failed = simulate("deploy-production.yml", CANDIDATE, {"migrate_apply": "failure"}, outputs)
         self.assertEqual((failed["deploy"], failed["rollback"], failed["result"]), ("skipped", "skipped", "success"))
@@ -561,13 +569,11 @@ class Promotion(unittest.TestCase):
             released = [i for i, s in enumerate(steps) if "secrets." in str(s) and not str(s.get("if")).startswith("startsWith(")]
             self.assertLess(verify, min(released), f"{name}: {job}")
 
-    def test_music_ships_only_over_the_baseline_that_was_approved(self):
+    def test_music_looks_at_production_after_every_wait(self):
         steps = [s.get("name") for s in WORKFLOWS["deploy-music-production.yml"]["jobs"]["production"]["steps"]]
-        self.assertEqual(steps[steps.index("Staging first and single-deployment handoff") + 1:][:3],
-                         ["Require production to still serve the approved baseline",
-                          "Recheck that the admitted CI attempt is still current and green", "Deploy"], "after the wait for staging players")
-        baseline = step("deploy-music-production.yml", "production", "Require production to still serve the approved baseline")
-        self.assertEqual(baseline["if"], "env.ACTION == 'production'", "a recovery proves it too")
+        self.assertEqual(steps[steps.index("Staging first and single-deployment handoff") + 1:][:2],
+                         ["Recheck that the admitted CI attempt is still current and green", "Deploy"], "after the wait for staging players")
+        self.assertEqual(step("deploy-music-production.yml", "production", "Deploy")["if"], "env.ACTION == 'production'", "a recovery proves it too")
 
     def test_a_drain_runs_no_code_of_the_version_it_stops_and_ships_no_file(self):
         job = WORKFLOWS["deploy-music-production.yml"]["jobs"]["drain"]
@@ -724,6 +730,16 @@ print(json.dumps({{"status": "ahead"}} if "/compare/" in path else {{"branch_pol
             self.assertEqual(set(re.findall(r"secrets\.(\w+)", str(job))), {"PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"})
             self.assertEqual((job["environment"], job["permissions"]), ("staging", {"actions": "read", "contents": "read"}))
             self.assertEqual(job["steps"][0]["with"]["ref"], "${{ github.sha }}")
+
+    def test_the_live_worker_is_read_with_that_token_too_and_reaches_the_check(self):
+        for name, reader in ((Path(rc.PREPARE).name, "resolve"), ("deploy-production.yml", "gate")):
+            job = WORKFLOWS[name]["jobs"]["worker_live"]
+            self.assertEqual(set(re.findall(r"secrets\.(\w+)", str(job))), {"PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"})
+            self.assertEqual((job["environment"], job["permissions"], job["steps"][0]["with"]["ref"]), ("staging", {"contents": "read"}, "${{ github.sha }}"))
+            self.assertIn("${{ needs.worker_live.outputs.live }}", str(WORKFLOWS[name]["jobs"][reader]))
+        self.assertEqual(step("release-gate.yml", "admit", "Admit the candidate")["env"]["WORKER_LIVE"], "${{ inputs.worker_live }}")
+        done = simulate("deploy-production.yml", CANDIDATE, {"worker_live": "failure"}, {"gate": {"worker": "true", "migrations_pending": "true"}})
+        self.assertEqual({done[job] for job in done if job != "worker_live"}, {"skipped"})
 
     def test_the_first_attempt_still_recovers_from_a_failed_deploy(self):
         steps = WORKFLOWS["deploy-production.yml"]["jobs"]["rollback"]["steps"]

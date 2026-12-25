@@ -83,10 +83,37 @@ jobs:
           python3 wrangler/scripts/music-deploy.py baseline --repo "$GITHUB_REPOSITORY" | tee "$RUNNER_TEMP/live"
           cat "$RUNNER_TEMP/live" >> "$GITHUB_OUTPUT"
 
+  worker_live:
+    name: live bot Worker
+    if: contains(inputs.scopes, 'worker') || contains(inputs.scopes, 'migrations')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: staging # holds the read-only production probe token
+    permissions:
+      contents: read
+    outputs:
+      live: ${{ steps.live.outputs.live }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the served version and its commit
+        id: live
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          python3 scripts/worker_container_rollback.py live --variant production | tee "$RUNNER_TEMP/live"
+          cat "$RUNNER_TEMP/live" >> "$GITHUB_OUTPUT"
+
   resolve:
     name: Resolve the request
-    needs: music_live
-    if: ${{ !cancelled() && (needs.music_live.result == 'success' || needs.music_live.result == 'skipped') }}
+    needs: [music_live, worker_live]
+    if: >-
+      !cancelled() && (needs.music_live.result == 'success' || needs.music_live.result == 'skipped') &&
+      (needs.worker_live.result == 'success' || needs.worker_live.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -124,6 +151,7 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
           EXPIRES_HOURS: ${{ inputs.expires_hours }}
           MUSIC_LIVE: ${{ needs.music_live.outputs.live }}
+          WORKER_LIVE: ${{ needs.worker_live.outputs.live }}
           PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
           STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
           TWO_MUSIC_LYRICS_ENABLED: ${{ vars.TWO_MUSIC_LYRICS_ENABLED }}
@@ -141,7 +169,7 @@ jobs:
           retention-days: 1
 
   # The four build jobs say when they run in full. A bare condition also needs every job above to have succeeded,
-  # and music_live is skipped when a release leaves Music out.
+  # and the two live jobs are skipped when a release leaves their Worker out.
   worker:
     name: Build and dry-run the bot Worker
     needs: resolve

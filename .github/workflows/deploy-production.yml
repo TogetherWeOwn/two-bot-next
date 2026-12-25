@@ -29,19 +29,46 @@ concurrency:
   queue: max
 
 jobs:
+  # Cloudflare says what production serves, also when the bot does not answer.
+  worker_live:
+    name: live bot Worker
+    if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: staging # holds the read-only production probe token
+    permissions:
+      contents: read
+    outputs:
+      live: ${{ steps.live.outputs.live }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the served version and its commit
+        id: live
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          python3 scripts/worker_container_rollback.py live --variant production | tee "$RUNNER_TEMP/live"
+          cat "$RUNNER_TEMP/live" >> "$GITHUB_OUTPUT"
+
   gate:
     name: Release gate
+    needs: worker_live
     if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
     permissions:
       actions: read
       contents: read
-      deployments: read
     uses: ./.github/workflows/release-gate.yml
     with:
       component: bot
       candidate_run: ${{ inputs.candidate_run }}
       manifest_sha256: ${{ inputs.manifest_sha256 }}
       approval: ${{ inputs.approval }}
+      worker_live: ${{ needs.worker_live.outputs.live }}
 
   migrate_apply:
     name: Apply production migrations
@@ -87,10 +114,13 @@ jobs:
           SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
           CANDIDATE_RUN: ${{ inputs.candidate_run }}
           EXPIRES: ${{ needs.gate.outputs.expires }}
+          BASELINE: ${{ needs.gate.outputs.worker_baseline }}
+          VERSION: ${{ needs.gate.outputs.worker_version }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
         shell: bash
         run: |
           set -o pipefail
-          apt-get update -qq && apt-get install -y -qq --no-install-recommends jq >/dev/null
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends curl jq >/dev/null
           manifest=release/migrations/production-migrate-manifest.json
           runner=release/migrations/target/debug/staging-migrate
           downloaded="$(cd release/migrations && sha256sum production-migrate-manifest.json target/debug/staging-migrate | sha256sum | cut -d' ' -f1)"
@@ -104,6 +134,14 @@ jobs:
           branch_id="$(jq -er .target.branch_id "$manifest")"
           pending="$(jq -r '.pending_before | join(",")' "$manifest")"
           store_pending="$(jq -r '.pending_store_before | join(",")' "$manifest")"
+          # The migrations were checked against the version that served then. The Worker itself writes this header.
+          curl -s --max-time 20 --max-filesize 65536 -A two-bot-next-release/1.0 -D readyz.headers -o readyz.json "${PRODUCTION_WORKER_URL%/}/readyz" || true
+          version="$(tr -d '\r' < readyz.headers | sed -n 's/^x-two-worker-version: //Ip' || true)"
+          revision="$(jq -r .build_revision readyz.json || true)"
+          if [ -z "$VERSION" ] || [ "$version" != "$VERSION" ] || [ "$revision" != "$BASELINE" ]; then
+            echo "::error::production no longer answers as the approved version $VERSION of $BASELINE"
+            exit 1
+          fi
           test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
           "$runner" --target production --apply --source-sha "$SOURCE_SHA" \
             --production-host "$host" \
@@ -220,10 +258,15 @@ jobs:
             --deploy-id "$DEPLOY_ID" --image-context "$RUNNER_TEMP/image"
           echo "PRODUCTION_DEPLOY_CONFIG=$config" >> "$GITHUB_ENV"
 
-      - name: Refuse an expired approval
+      - name: Refuse another live version or an expired approval
         env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          VERSION: ${{ needs.gate.outputs.worker_version }}
           EXPIRES: ${{ needs.gate.outputs.expires }}
-        run: test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
+        run: |
+          python3 ../scripts/worker_container_rollback.py live --variant production --version "$VERSION"
+          test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
 
       - name: Deploy to production
         id: deploy

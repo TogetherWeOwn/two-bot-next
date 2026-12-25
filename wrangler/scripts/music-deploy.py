@@ -6,7 +6,8 @@ local claim:
 
   live      the environment serves exactly one version, at 100%, tagged SHA
             (with --run, uploaded with that message; with --pool, serving that
-            MUSIC_POOL_SIZE or the committed one)
+            MUSIC_POOL_SIZE or the committed one; with --version, exactly that
+            Cloudflare version, because two uploads can share a SHA)
   promote   one staging snapshot: staging serves SHA, uploaded by a successful
             staging run of the workflow on main (the staging-first rule), and a
             committed production pool above zero needs that staging pool at
@@ -906,7 +907,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--repo", default="")
     parser.add_argument("--pool", help="live: also require this served pool size, or the committed one")
     parser.add_argument("--run", help="live: also require this exact upload message; drain: the message to upload with")
-    parser.add_argument("--version", help="drain: the approved Cloudflare version ID, which must still be served")
+    parser.add_argument("--version", help="live and drain: the Cloudflare version ID that must still be served")
     parser.add_argument("--expires", default="", help="drain: when the approval expires, in Unix seconds")
     parser.add_argument("--module", help="deploy-followups: upload this saved module instead of bundling the source")
     parser.add_argument("--production-holds", type=int, choices=range(4), default=0,
@@ -948,6 +949,8 @@ def main(argv: list[str]) -> int:
         elif args.check == "live":
             version = served(args.env)
             message = require_tag(version, args.sha)
+            if args.version is not None and version["id"] != args.version:
+                raise Refused(f"{args.env} serves version {version['id']}, not the approved {args.version}")
             if args.run is not None and message != args.run:
                 raise Refused(f"{args.env} does not serve the version uploaded by {args.run!r}")
             pool = args.pool

@@ -1,6 +1,6 @@
 {
  "artifact": {
-  "digest": "sha256:0abdb4e9281febdc358ac2ffcecbab9fb410f6b595f67aaa4ebe315bae686ba0",
+  "digest": "sha256:a17cb9936db559a5ff9553dfb47bc427c6ad0bf9b49218bb91158b269dd2e9c3",
   "expired": false,
   "id": 7000000001,
   "name": "release-candidate",
@@ -31,7 +31,8 @@
      3486
     ],
     "baseline": "6b2e5923cfb3eda860bd259c91c4ef645dd04751",
-    "removes": []
+    "removes": [],
+    "version": "00000000-2222-4333-8444-555555555555"
    },
    "music": {
     "action": "release",
@@ -46,7 +47,8 @@
      3638
     ],
     "baseline": "4afd3763d0d25c3b2211f582d7b1085f27b0febd",
-    "removes": []
+    "removes": [],
+    "version": "11111111-2222-4333-8444-555555555555"
    },
    "publication": {
     "adds": [
@@ -88,7 +90,8 @@
      3486
     ],
     "baseline": "6b2e5923cfb3eda860bd259c91c4ef645dd04751",
-    "removes": []
+    "removes": [],
+    "version": "00000000-2222-4333-8444-555555555555"
    }
   },
   "created_at": "2026-12-25T00:00:00Z",
@@ -115,7 +118,7 @@
   },
   "expires_at": "2026-12-28T00:00:00Z",
   "kind": "release",
-  "manifest_sha256": "f4c47f72a8f3a0ee9e3bc2582a698b1c5f883e9c37a0a7d75885b484c1531d53",
+  "manifest_sha256": "52f3b9699ba9dd5984b62596b158a070fe4da48e3d2b7b733a7835b7a4dc034f",
   "recovery": "Offline fixture. The run restores the previous Worker; Music needs a recovery candidate.",
   "risk": "Offline fixture. Restarts the gateway and the music player once.",
   "source_sha": "0162cca1a3afd8b82a310aa18e4dd5f06790418f",

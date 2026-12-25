@@ -24,7 +24,7 @@ import tomllib
 import zipfile
 
 from build_identity import is_build_id_shape, is_build_revision_shape, is_deploy_id_shape
-from digest_resolve import live_revision, newest_success_deployment
+from digest_resolve import live_revision
 from script_intake import decode_json
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,9 +80,10 @@ SCOPE_DRY_RUNS = {
     "publication": ("release tag is unused",),
 }
 SCOPE_FIELDS = {
-    "worker": {"build_id", "deploy_id"},
-    "migrations": {"pending", "store_pending"},
-    "music": {"action", "baseline_action"},
+    # `version` is the Cloudflare version that served the baseline. Two builds can share a commit, but not a version.
+    "worker": {"build_id", "deploy_id", "version"},
+    "migrations": {"pending", "store_pending", "version"},
+    "music": {"action", "baseline_action", "version"},
     "publication": {"channel", "tag", "name", "previous_tag", "prerelease", "make_latest"},
 }
 MIGRATION_PATHS = ("crates/cutover/migrations", "crates/store/migrations", "migrations.lock")
@@ -90,7 +91,8 @@ MUSIC_ACTIONS = ("release", "production", "drain")
 FIELDS = {"schema", "repository", "repository_id", "source_sha", "kind", "urgency", "risk", "recovery", "components",
           "files", "settings", "pipeline_sha256", "dry_run", "prepared", "created_at", "expires_at"}
 PIPELINE = (APPROVERS, "scripts/release_candidate.py", "scripts/build_identity.py", "scripts/digest_resolve.py",
-            "scripts/script_intake.py", "wrangler/scripts/music-deploy.py", ".github/workflows/release-gate.yml",
+            "scripts/script_intake.py", "scripts/staging_rollout.py", "scripts/worker_container_rollback.py",
+            "wrangler/scripts/music-deploy.py", ".github/workflows/release-gate.yml",
             *(f".github/workflows/{workflow}" for workflow, _ in COMPONENTS.values()))
 # What the rollback job of deploy-production.yml keeps, once its restore has passed every check.
 RESTORE_SNAPSHOT, RESTORE_EVIDENCE = "snapshot/production-rollback-snapshot.json", "production-auto-rollback-evidence.json"
@@ -157,8 +159,9 @@ def parse(raw):
         drain = is_drain(components)
         require(not drain or set(components) == {"music"}, "a drain cannot share a candidate with a release")
         for scope, component in components.items():
-            require(set(component) == {"baseline", "adds", "removes"} | SCOPE_FIELDS[scope] | ({"version"} if drain else set()),
+            require(set(component) == {"baseline", "adds", "removes"} | SCOPE_FIELDS[scope],
                     f"the {scope} component has missing or unknown fields")
+            require("version" not in component or VERSION_ID.fullmatch(component["version"]), f"the {scope} version is not a Cloudflare version")
             require(component["baseline"] == "" and scope == "publication"
                     or is_build_revision_shape(component["baseline"]), f"the {scope} baseline is not a commit")
             for row in component["adds"] + component["removes"]:
@@ -196,7 +199,7 @@ def check_exemption(manifest):
         return
     music = components["music"]
     require(ci is None and manifest["settings"] == {} and music["baseline"] == manifest["source_sha"]
-            and not music["adds"] + music["removes"] and VERSION_ID.fullmatch(music["version"]),
+            and not music["adds"] + music["removes"],
             "a drain names the live version and nothing to ship")
 
 
@@ -278,20 +281,19 @@ def live_state(components, env):
     """What each scope's production serves now, in the manifest's own fields."""
     state = {}
     if {"worker", "migrations"} & set(components):
-        sha = live_revision(env.get("PRODUCTION_WORKER_URL", ""))
-        # Migrations have to be safe for the code that runs now. A Deployment record can miss the newest deploy, so it
-        # only stands in for a Worker release, which has to stay possible when production does not answer at all.
-        require(sha or "migrations" not in components, "the live production revision is unreadable, so no migration can be checked against it")
-        sha = sha or newest_success_deployment(REPO)
-        require(sha, "the live production revision is unreadable")
-        state |= {scope: {"baseline": sha} for scope in ("worker", "migrations") if scope in components}
+        # The workflow's own read of Cloudflare in this run, by `worker_container_rollback.py live`. It names the version
+        # and its commit also when the bot does not answer, so a Worker release can still end an outage.
+        require(env.get("WORKER_LIVE"), "the live Worker version was not read from Cloudflare")
+        worker = decode_json(env["WORKER_LIVE"].encode())
+        answer = live_revision(env.get("PRODUCTION_WORKER_URL", ""))
+        require(answer or "migrations" not in components, "the live production revision is unreadable, so no migration can be checked against it")
+        require(answer in ("", worker["sha"]), "production answers as another commit than the version that Cloudflare serves")
+        state |= {scope: {"baseline": worker["sha"], "version": worker["version"]} for scope in ("worker", "migrations") if scope in components}
     if "music" in components:
         # The workflow's own read of Cloudflare in this run, by `music-deploy.py baseline`. Without it nothing is known.
         require(env.get("MUSIC_LIVE"), "the live Music version was not read from Cloudflare")
         music = decode_json(env["MUSIC_LIVE"].encode())
-        state["music"] = {"baseline": music["sha"], "baseline_action": music["action"]}
-        if is_drain(components):
-            state["music"]["version"] = music["version"]
+        state["music"] = {"baseline": music["sha"], "baseline_action": music["action"], "version": music["version"]}
     if "publication" in components:
         publication = components["publication"]
         require(not git("tag", "--list", publication["tag"]).strip(), f"{publication['tag']} already exists")
@@ -429,6 +431,9 @@ def gate_outputs(manifest):
     outputs = {"source_sha": manifest["source_sha"], "worker": "worker" in components,
                # Every job that acts compares this with the clock again, right before it acts.
                "expires": int(moment(manifest["expires_at"]).timestamp())}
+    # Each job that replaces something reads production again right before it does, and compares it with these.
+    if serving := components.get("worker") or components.get("migrations"):
+        outputs |= {"worker_baseline": serving["baseline"], "worker_version": serving["version"]}
     if "worker" in components:
         outputs |= {key: components["worker"][key] for key in ("build_id", "deploy_id")}
     if migrations := components.get("migrations"):
@@ -437,7 +442,7 @@ def gate_outputs(manifest):
         outputs["plan_sha256"] = sha256("".join(
             f"{files[name]}  {name.removeprefix('migrations/')}\n" for name in (PLAN, RUNNER)).encode())
     if music := components.get("music"):
-        outputs |= {"music_baseline": music["baseline"], "music_version": music.get("version", "")}
+        outputs |= {"music_baseline": music["baseline"], "music_version": music["version"]}
     if publication := components.get("publication"):
         outputs |= {key: publication[key] for key in ("channel", "tag", "name", "prerelease", "make_latest")}
         outputs["notes_sha256"] = files[NOTES]
@@ -662,8 +667,9 @@ def restored_worker(manifest, directory):
         before, after = (decode_json((Path(directory) / name).read_bytes()) for name in (RESTORE_SNAPSHOT, RESTORE_EVIDENCE))
         previous = {"sha": before["serving_sha"], "version": before["serving_version"], "image": before["serving_image"].partition("@")[2]}
         restored = {"sha": after["provenance_sha"], "version": after["restored_version"], "image": after["restored_image_digest"]}
-        proven = (restored == previous and previous["sha"] == manifest["components"]["worker"]["baseline"]
-                  and VERSION_ID.fullmatch(previous["version"]) and SHA256.fullmatch(previous["image"].removeprefix("sha256:"))
+        approved = manifest["components"]["worker"]
+        proven = (restored == previous and (previous["sha"], previous["version"]) == (approved["baseline"], approved["version"])
+                  and SHA256.fullmatch(previous["image"].removeprefix("sha256:"))
                   and all(before[key] == after[key] for key in ("worker", "application"))
                   and (after["variant"], after["provenance"], after["gate"]) == ("production", "validated", "stable-200-gateway-ready"))
     except (OSError, KeyError, TypeError, AttributeError, ValueError, Refused):

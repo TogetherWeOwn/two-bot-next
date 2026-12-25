@@ -35,7 +35,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-      deployments: read
     uses: ./.github/workflows/release-gate.yml
     with:
       component: publication

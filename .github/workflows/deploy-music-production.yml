@@ -201,7 +201,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-      deployments: read
     uses: ./.github/workflows/release-gate.yml
     with:
       component: music
@@ -431,14 +430,6 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: python3 scripts/music-deploy.py promote --sha "$SHA" --repo "$GITHUB_REPOSITORY"
-      # After every wait, so it is the last look at production before the upload.
-      - name: Require production to still serve the approved baseline
-        if: env.ACTION == 'production'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          BASELINE: ${{ needs.gate.outputs.music_baseline }}
-        run: python3 scripts/music-deploy.py live --env production --sha "$BASELINE"
       - name: Recheck that the admitted CI attempt is still current and green
         if: env.ACTION == 'production'
         env:
@@ -457,13 +448,19 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MUSIC_LYRICS: ${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
           EXPIRES: ${{ needs.gate.outputs.expires }}
+          BASELINE: ${{ needs.gate.outputs.music_baseline }}
+          VERSION: ${{ needs.gate.outputs.music_version }}
         run: |
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
+          # After every wait, and again after the first upload, which takes time too.
+          approved_version_serves() { python3 scripts/music-deploy.py live --env production --sha "$BASELINE" --version "$VERSION"; }
+          approved_version_serves
           test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
           if [ -f music-followups.wrangler.toml ]; then
             python3 scripts/music-deploy.py deploy-followups --env production --sha "$SHA" --run "music production run $GITHUB_RUN_ID" \
               --module "$RUNNER_TEMP/release/music/discord-followups.js"
+            approved_version_serves
           fi
           npx --no-install wrangler deploy "$RUNNER_TEMP/release/music/index.js" --no-bundle --config music.release.json --env production \
             --var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS" \

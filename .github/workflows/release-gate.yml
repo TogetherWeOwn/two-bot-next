@@ -27,6 +27,9 @@ on:
       music_live:
         type: string
         default: ""
+      worker_live:
+        type: string
+        default: ""
     outputs:
       source_sha:
         value: ${{ jobs.admit.outputs.source_sha }}
@@ -38,6 +41,10 @@ on:
         value: ${{ jobs.admit.outputs.build_id }}
       deploy_id:
         value: ${{ jobs.admit.outputs.deploy_id }}
+      worker_baseline:
+        value: ${{ jobs.admit.outputs.worker_baseline }}
+      worker_version:
+        value: ${{ jobs.admit.outputs.worker_version }}
       migrations_pending:
         value: ${{ jobs.admit.outputs.migrations_pending }}
       plan_sha256:
@@ -69,13 +76,14 @@ jobs:
     permissions:
       actions: read
       contents: read
-      deployments: read
     outputs:
       source_sha: ${{ steps.admit.outputs.source_sha }}
       expires: ${{ steps.admit.outputs.expires }}
       worker: ${{ steps.admit.outputs.worker }}
       build_id: ${{ steps.admit.outputs.build_id }}
       deploy_id: ${{ steps.admit.outputs.deploy_id }}
+      worker_baseline: ${{ steps.admit.outputs.worker_baseline }}
+      worker_version: ${{ steps.admit.outputs.worker_version }}
       migrations_pending: ${{ steps.admit.outputs.migrations_pending }}
       plan_sha256: ${{ steps.admit.outputs.plan_sha256 }}
       music_baseline: ${{ steps.admit.outputs.music_baseline }}
@@ -113,6 +121,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           MUSIC_ACTION: ${{ inputs.music_action }}
           MUSIC_LIVE: ${{ inputs.music_live }}
+          WORKER_LIVE: ${{ inputs.worker_live }}
           PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
           STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
           TWO_MUSIC_LYRICS_ENABLED: ${{ vars.TWO_MUSIC_LYRICS_ENABLED }}
