@@ -76,6 +76,8 @@ mod giveaway_admission_edge_acceptance_tests;
 mod giveaway_create_entry_acceptance_tests;
 #[path = "giveaway_list_facts_acceptance_tests.rs"]
 mod giveaway_list_facts_acceptance_tests;
+#[path = "giveaway_slow_read_tests.rs"]
+mod giveaway_slow_read_tests;
 #[path = "home_stats_acceptance_tests.rs"]
 mod home_stats_acceptance_tests;
 #[path = "mod_preflight_acceptance.rs"]
