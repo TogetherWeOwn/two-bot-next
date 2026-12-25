@@ -554,6 +554,56 @@ async fn reroll_reopens_pending_announcement_and_recovers_the_stored_round() {
     fixture.close().await;
 }
 
+/// A saved reroll must never read as a failure: staff who try again would draw
+/// a second replacement for the same prize.
+#[tokio::test]
+async fn reroll_with_a_failed_audit_tells_staff_it_was_saved() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let mock = start_mock(HashMap::new(), live_edits()).await;
+    let gid = create_giveaway(fixture.pool(), &mock, 651, "Reroll Audit Prize", 60, 1).await;
+    enter(fixture.pool(), &mock, 652, ALICE, &gid).await;
+    enter(fixture.pool(), &mock, 653, BOB, &gid).await;
+    let command = |id, sub| {
+        slash(
+            id,
+            MOD,
+            "giveaway",
+            PERM_MANAGE_GUILD,
+            id_options(sub, &gid),
+        )
+    };
+    handled(fixture.pool(), &mock, &command(654, "end"), "end").await;
+    sqlx::query(
+        "ALTER TABLE automation_audit_log ADD CONSTRAINT refuse_reroll_audit \
+         CHECK (action <> 'giveaway.reroll')",
+    )
+    .execute(fixture.pool())
+    .await
+    .expect("refuse the audit row");
+    handled(fixture.pool(), &mock, &command(655, "reroll"), "reroll").await;
+    let requests = mock.requests();
+    let reply: Value = serde_json::from_slice(&requests.last().expect("reply").body).unwrap();
+    assert_eq!(draw_rows(fixture.pool(), &gid).await.len(), 2);
+    assert_eq!(
+        reply["content"],
+        "Giveaway rerolled; its announcement will retry shortly."
+    );
+
+    sqlx::query("ALTER TABLE automation_audit_log DROP CONSTRAINT refuse_reroll_audit")
+        .execute(fixture.pool())
+        .await
+        .expect("audit storage is back");
+    let summary = runtime(fixture.pool(), &mock)
+        .tick_giveaways()
+        .await
+        .expect("the sweep announces the saved round");
+    assert_eq!((summary.drawn, summary.announced), (0, 1));
+    assert_eq!(draw_rows(fixture.pool(), &gid).await.len(), 2);
+    fixture.close().await;
+}
+
 #[tokio::test]
 async fn corrupt_row_holds_its_claim_while_later_rows_draw() {
     let Some(fixture) = pool().await else {
