@@ -1380,9 +1380,10 @@ keepalive sample windows after a baseline. `dispatch_drops:<lane>` is a
 **ticket, not a page**, for each of the fixed `messages`, `interactions`,
 `registry`, `privileged`, `busy` and `reactions` lanes. A large single burst
 stays silent. Dispatch admission refused local work; this is **not proof of
-gateway packet loss** or a sequence gap. The `reactions` counter also includes
-per-member fairness refusals while lane slots remain free, so it can point at
-a hot member rather than an undersized lane.
+gateway packet loss** or a sequence gap. Role-menu reactions wait for a free
+slot, so the `reactions` counter counts only refusals at the limits of that
+queue (20 waiting for one member, 256 in total). It can point at a hot member
+rather than an undersized lane.
 
 First response: triage within the watch shift. Read the affected lane's counter
 through the existing authorized `/ops/metrics` path, correlate the window with

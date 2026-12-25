@@ -123,6 +123,7 @@ use crate::db_log::{
 use crate::interaction_admission::{
     accepts_busy_reply, is_privileged, UserSlots, BUSY_REPLY, PER_USER_IN_FLIGHT,
 };
+use crate::reaction_queue::{Reaction, ReactionQueue, RETRY_EVERY};
 
 /// Audit-log reason for retiring the previous sticky (legacy audits carry a
 /// free-text reason; kept short — `audit_reason` caps at 512 chars).
@@ -184,9 +185,10 @@ pub type VoiceKickVote =
 pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 
 /// Separate admission budgets prevent message bursts or registry pacing from
-/// consuming interaction acknowledgement capacity. No queued/spawned waiters, except
-/// one in the registry lane: a publication for a return to the configured server waits
-/// for the one that Discord may still be refusing. `registry_synced` puts them in order.
+/// consuming interaction acknowledgement capacity. No queued/spawned waiters, with two
+/// exceptions. In the registry lane a publication for a return to the configured server
+/// waits for the one that Discord may still be refusing; `registry_synced` puts them in
+/// order. Role-menu reactions wait in a bounded [`ReactionQueue`].
 /// `PRIVILEGED` is reserved for permission-gated slash commands from members who
 /// hold the permission; open interactions never enter it, so a burst of them
 /// cannot starve moderation. `BUSY` carries the one-call "busy" replies.
@@ -325,6 +327,9 @@ pub struct CommandRuntime {
     giveaways: crate::giveaway_runtime::GiveawayRuntime,
     /// Interactions admitted per member; see [`crate::interaction_admission`].
     user_slots: UserSlots,
+    /// Role-menu reactions waiting for a member slot, a lane slot or an earlier
+    /// action on the same role. Locked before `tasks`, never after.
+    reactions: Mutex<ReactionQueue>,
     /// Shared self-role surface; production boot stays parked pending acceptance.
     self_roles: Option<Arc<SelfRoleService>>,
     leveling: LevelingRuntime,
@@ -446,6 +451,7 @@ impl CommandRuntime {
             preview_deployment: OnceLock::new(),
             tasks: Mutex::new(DispatchTasks::default()),
             user_slots: UserSlots::default(),
+            reactions: Mutex::default(),
             self_roles,
             leveling,
             guild_id,
@@ -1454,34 +1460,83 @@ impl CommandRuntime {
 
     /// Reactions run on their own lane: a reaction burst must consume neither
     /// message automation capacity nor interaction acknowledgement capacity.
-    /// Per-member fairness mirrors the interaction lane: one member holds at
-    /// most [`PER_USER_IN_FLIGHT`] reaction slots, so a single-member burst
-    /// cannot fill `LANE_REACTIONS` and starve other members. Excess reactions
-    /// drop (`false`) through the same counted, log-sampled path as saturated
-    /// lanes; no busy reply exists on the reaction path, which carries no
-    /// interaction token.
-    fn dispatch_self_role_reaction(&self, reaction: &GatewayReaction, remove: bool) -> bool {
+    /// One member runs at most
+    /// [`RUNNING_PER_MEMBER`](crate::reaction_queue::RUNNING_PER_MEMBER)
+    /// reactions, counted against the same slots as their interactions, so a
+    /// single-member burst cannot fill `LANE_REACTIONS` and starve other members.
+    /// A reaction that cannot start yet waits in the [`ReactionQueue`], because
+    /// no busy reply exists on this path. One refused at the queue's limits is counted and log-sampled like a
+    /// saturated lane.
+    fn dispatch_self_role_reaction(
+        self: &Arc<Self>,
+        reaction: &GatewayReaction,
+        remove: bool,
+    ) -> bool {
         if !self.interactions.router.gates().self_roles {
             return true;
         }
-        let Some(service) = self.self_roles.as_ref().cloned() else {
+        let Some(service) = &self.self_roles else {
             return true;
         };
         let Some(input) = service.reaction_input(reaction, remove) else {
             return true;
         };
-        let Some(slot) = self.user_slots.acquire(reaction.user_id.get()) else {
+        let user = reaction.user_id.get();
+        let mut queue = self.reactions.lock().expect("reaction queue");
+        let dropped = queue.push(Reaction { user, input });
+        if dropped.is_some() {
             self.tasks.lock().expect("command task scope").record_drop(
                 &[LANE_REACTIONS],
-                "reaction per-member cap reached",
+                "too many reactions waiting",
                 "command dispatch fairness drop; event not admitted (sampled; see two_bot_dispatch_drops_total)",
             );
-            return false;
+        }
+        self.start_reactions(&mut queue);
+        if !queue.is_empty() && !queue.retrying {
+            queue.retrying = true;
+            tokio::spawn(Arc::clone(self).retry_reactions());
+        }
+        dropped.is_none()
+    }
+
+    /// Start every waiting reaction that may run now. A stopped runtime starts
+    /// nothing more and forgets the rest.
+    fn start_reactions(&self, queue: &mut ReactionQueue) {
+        let Some(service) = &self.self_roles else {
+            return;
         };
-        self.spawn(LANE_REACTIONS, async move {
-            let _slot = slot;
-            let _ = service.handle(&input).await;
-        })
+        loop {
+            let mut tasks = self.tasks.lock().expect("command task scope");
+            if tasks.stopped {
+                return queue.clear();
+            }
+            let running = &mut tasks.lanes[LANE_REACTIONS];
+            running.retain(|handle| !handle.is_finished());
+            if running.len() >= DISPATCH_LIMITS[LANE_REACTIONS] {
+                return;
+            }
+            drop(tasks);
+            let Some(turn) = queue.start_next(&self.user_slots) else {
+                return;
+            };
+            let service = Arc::clone(service);
+            self.spawn(LANE_REACTIONS, async move {
+                let _ = service.handle(&turn.reaction.input).await;
+            });
+        }
+    }
+
+    /// Runs while reactions wait, at most once per runtime.
+    async fn retry_reactions(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(RETRY_EVERY).await;
+            let mut queue = self.reactions.lock().expect("reaction queue");
+            self.start_reactions(&mut queue);
+            if queue.is_empty() {
+                queue.retrying = false;
+                return;
+            }
+        }
     }
 
     async fn self_role_component(&self, interaction: &Interaction) {
