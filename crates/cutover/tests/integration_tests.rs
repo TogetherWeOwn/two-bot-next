@@ -28,6 +28,7 @@ mod retention_fk_fences;
 mod retention_guild_purge_guard;
 mod retention_rejoin;
 mod retention_schema_gap_acceptance;
+mod retention_unqueued;
 mod retention_windows;
 mod role_rewards_cli;
 mod rollback_delta_dispositions_acceptance;

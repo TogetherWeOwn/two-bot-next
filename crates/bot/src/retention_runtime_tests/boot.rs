@@ -158,6 +158,7 @@ async fn isolated_boot_probe() {
             let response = readiness(address).await;
             let jobs = &response["jobs"];
             assert_eq!(jobs["voice_heat"]["parked"], mode != "execute");
+            assert_eq!(jobs["retention_unqueued"].is_object(), mode == "execute");
             assert_eq!(jobs["rank"]["parked"], true, "malformed REST");
             let entry = &jobs["retention"];
             assert!(

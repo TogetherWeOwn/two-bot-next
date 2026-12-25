@@ -1258,3 +1258,68 @@ async fn game_aggregate_expiry_failure_still_expires_voice_heat_and_returns_err(
     sqlx::raw_sql("DROP TRIGGER aggregate_expiry_refuse ON game_activity_guild_aggregates; DROP FUNCTION aggregate_expiry_refuse();").execute(pool).await.unwrap();
     db.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stuck_count_of_unqueued_servers_holds_up_no_run_and_is_unknown() {
+    let Some(db) = database().await else { return };
+    let _serial = RUNTIME_LOCK.lock().await;
+    let pool = db.pool();
+    seed_expired_attendance(pool).await;
+    sqlx::raw_sql(
+        "ALTER TABLE scheduled_events RENAME TO scheduled_events_kept;
+         CREATE VIEW scheduled_events AS SELECT '1' AS guild_id, '1' AS event_id FROM pg_sleep(60);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let metrics = two_bot_core::metrics::global();
+    metrics.set_retention_unqueued_servers(Some(0));
+    let membership = Arc::new(Membership::outside_every_server());
+    let own_pool = db.independent_pool().await.unwrap();
+    let count = crate::retention_unqueued::job(own_pool, Arc::clone(&membership));
+    let count = tokio::spawn((count.action)());
+    let stuck = "SELECT EXISTS (SELECT FROM pg_stat_activity
+                     WHERE datname = current_database() AND wait_event = 'PgSleep')";
+    while !sqlx::query_scalar::<_, bool>(stuck)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    {
+        assert!(!count.is_finished(), "the count did not get stuck");
+    }
+
+    let run = crate::retention_jobs::job_with_cutover(
+        pool.clone(),
+        RetentionMode::Execute,
+        V12Cutover::default(),
+        membership,
+    );
+    (run.action)().await.unwrap();
+    assert!(!count.is_finished(), "the run waited for the count");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM event_voice_sessions")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+    assert_eq!(count.await.unwrap(), Err(ErrorClass::Database));
+    assert!(!metrics
+        .render(None)
+        .contains("two_bot_retention_unqueued_servers"));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_count_of_unqueued_servers_starts_between_two_retention_runs() {
+    let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+    let run = crate::retention_jobs::job_with_cutover(
+        pool.clone(),
+        RetentionMode::Execute,
+        V12Cutover::default(),
+        Arc::default(),
+    );
+    let count = crate::retention_unqueued::job(pool, Arc::default());
+    assert_eq!(count.cadence, run.cadence);
+    let after = count.startup_jitter.saturating_sub(run.startup_jitter);
+    assert!(after > run.timeout, "{after:?}");
+    assert!(after + count.timeout < run.cadence, "{after:?}");
+}

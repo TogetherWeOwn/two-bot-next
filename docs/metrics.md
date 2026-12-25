@@ -105,6 +105,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_retention_guild_purges_overdue` | Server purges that passed their 72 hours before the last retention run committed its deletions, even if it finished them. One that waits because the bot is known to be in the server does not count. A server that comes back in time in the same run in which its deadline passes can count until the next run. The stored alert does not count it. Label-free gauge, set and absent like its unconfirmed sibling. The `retention_purge_overdue` rule pages while it is above 0 |
 | `two_bot_retention_deletions_overdue` | Member deletion requests that passed their 72 hours before the last retention run committed its deletions, even if it completed them. If 26 or more deadlines pass during the run and the database cannot count them after the commit, it shows 26 of them. Label-free gauge, set and absent like its siblings. The `retention_deletion_overdue` rule pages while it is above 0 |
 | `two_bot_retention_deletions_missed` | Member deletion requests that ever missed their 72 hours or may have, as the database has them. It includes those that still wait. Label-free gauge, read by every execute run that gets that far, also one that fails. If the query fails, the last count stays, so look at the log for `retention alert not recorded` before you take it for a new one. The Worker's read of the review list sets it too. Absent until the first query succeeds. A restore can swap two of them and leave the count as it was, so no rule reads a change. The `retention_deletion_missed` rule reads the list |
+| `two_bot_retention_unqueued_servers` | At least this many servers have data that a purge would delete, no queued purge, and no bot in them, on two checks that could tell. Label-free gauge without any server ID. `0` means that every table was read. Without a usable [server index](event-store.md#server-index) of `event_store` it is absent or above 0. Absent means unknown, never 0. The `retention_unqueued_servers` rule logs an alert while it is above 0. Nobody is paged, because forwarding is off |
 | `two_bot_configured_guild_absent` | `1` if the bot is connected and Discord does not list the configured server for it, `0` if it does. An outage is `0`. Label-free gauge, set when READY lists the servers and when one comes or goes. Absent until the first READY. The `configured_guild_absent` rule pages while it is above 0 |
 | `two_bot_retention_alert_unrecorded` | `1` if the last retention run could not store what needs a review, or a server came back late since that run began and nothing took that down. `0` if the last run stored everything. Label-free gauge from the bot's memory, so it does not need the database. Set after every execute run, also one that failed or timed out, and by such a return. Absent until the first of them. The `retention_alert_unrecorded` rule pages while it is above 0 |
 | `two_bot_ticket_component_drops_total` | Ticket component interactions refused before spawning because the runtime held `MAX_TICKET_COMPONENT_IN_FLIGHT` (16) executions or the member held the per-member cap (3). One increment per refusal; admitted work never increments it. The refused interaction gets one ephemeral busy acknowledgement on the shared busy lane (or silence when that lane is also full); no ticket row, Discord effect beyond that callback, or recovery promise is produced for work never admitted. Label-free counter; resets on process restart, so pair it with the sampled `ticket_component_admission_saturated` warn line. No member id, token or interaction id ever becomes a label. Consumed by no alert rule; steady growth under load is expected backpressure, not paging |
@@ -195,7 +196,7 @@ attempt. Individual periodic jobs need no instrumentation. The current scheduled
 labels are `counter`, `rank`, `scheduled_events`, `presence_probe`,
 `community_scorecard`, `inactivity`, `audit_retry`, `self_role_recovery`, `feeds`,
 `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `retention`,
-`event_social`, `retention_alerts`, `member_count`, `giveaway_countdown`, `giveaway_draw`, `settings` and `scheduled_messages`
+`event_social`, `retention_alerts`, `member_count`, `retention_unqueued`, `giveaway_countdown`, `giveaway_draw`, `settings` and `scheduled_messages`
 (the two 15 s tickers). The community, audit, recovery, feed, unban-sweep,
 automod-expiry, LFG lifecycle and ticker names may be parked by configuration.
 All allowlisted series are exposed from process startup at zero, even before the
@@ -222,10 +223,10 @@ job names share the `other` counters, timestamp and failure streak; an unknown
 success resets that shared streak, and `other` is now an unknown-name-only
 fallback: every registered producer has its own label.
 `feeds`, `self_role_recovery`, `member_unban_sweep`, `automod_expiry`, `lfg_sweep`,
-`retention`, `event_social`, `retention_alerts`, `member_count`, `giveaway_countdown` and `giveaway_draw` have
+`retention`, `event_social`, `retention_alerts`, `member_count`, `retention_unqueued`, `giveaway_countdown` and `giveaway_draw` have
 independent counters, timestamps and streaks: success in any one cannot clear
 failures or change last-success in another or in `other`. The Worker also accepts a
-scrape without any `voice_heat`, `retention_alerts` or `member_count` series, so its other alerts keep
+scrape without any `voice_heat`, `retention_alerts`, `member_count` or `retention_unqueued` series, so its other alerts keep
 working beside an older container.
 
 No scheduler or registration gate changes are implied by these labels. Feed
@@ -363,7 +364,7 @@ as dynamic labels.
   `scheduled_events`, `settings`, `presence_probe`, `community_scorecard`,
   `inactivity`, `audit_retry`, `scheduled_messages`, `feeds`, `self_role_recovery`,
   `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `retention`,
-  `event_social`, `retention_alerts`, `member_count`, `giveaway_countdown`, `giveaway_draw`, `other`; `outcome` is `success` or `failure`.
+  `event_social`, `retention_alerts`, `member_count`, `retention_unqueued`, `giveaway_countdown`, `giveaway_draw`, `other`; `outcome` is `success` or `failure`.
   `session_checkpoint` records successful durable gateway commits; zero means
   never run. `audit_retry` is the audit supervisor's 30 s retry sweep.
   `member_unban_sweep` is the 30 s unban sweep. `automod_expiry` is the 60 s
@@ -889,6 +890,7 @@ exposition proxy, and ownership and bearer controls are unchanged.
 | `retention_deletion_overdue` | `two_bot_retention_deletions_overdue` above 0 on any valid sample; a valid 0 clears, missing/invalid holds | [retention deletion overdue](runbook.md#alert-retention-deletion-overdue) |
 | `retention_deletion_missed:<review IDs>` | The bot's private list `/ops/deletion-reviews` has a review that the Worker does not know. The Worker keeps each until a person closes it, repeats the notice until Discord has it, and logs each once. It is an event, so no RESOLVED follows | [retention deletion missed](runbook.md#alert-retention-deletion-missed) |
 | `retention_deletion_reviews_unread` | `two_bot_retention_deletions_missed` above 0 while that list could not be read for 3 turns in a row; the next read clears | [retention deletion reviews unread](runbook.md#alert-retention-deletion-reviews-unread) |
+| `retention_unqueued_servers` | `two_bot_retention_unqueued_servers` above 0 on any valid sample; a valid 0 clears, missing/invalid holds. Without the server index of `event_store` there is no 0, so it does not clear | [retention unqueued servers](runbook.md#alert-retention-unqueued-servers) |
 | `configured_guild_absent` | `two_bot_configured_guild_absent` above 0 on any valid sample; a valid 0 clears, missing/invalid holds | [configured guild absent](runbook.md#alert-configured-guild-absent) |
 | `retention_alert_unrecorded` | `two_bot_retention_alert_unrecorded` above 0 on any valid sample; a valid 0 clears, missing/invalid holds | [retention alert unrecorded](runbook.md#alert-retention-alert-unrecorded) |
 | `voice_dispatch_timeouts` | **ticket**, not page: any increase of `two_bot_voice_dispatch_timeouts_total` between samples (first sample is baseline-only, restarts re-baseline, missing family is no window) | [voice dispatch timeouts](runbook.md#alert-voice-dispatch-timeouts) |

@@ -211,6 +211,44 @@ The replay covers the message, edit and delete, voice, presence, member-update a
 The backup restorer refuses archives whose analytics rows conflict with
 their own suppression entries. It rolls back the restore.
 
+## Server index
+
+The count of [servers whose removal was missed](runbook.md#alert-retention-unqueued-servers)
+reads this table only with a usable
+[server index](../crates/cutover/migration-candidates/event_store_guild_index.sql). It must
+be valid, cover every row, and be a B-tree that starts with `guild_id` in its default order.
+An index that only has the name does not count. No migration builds it. Without it the count
+is unknown or at least N, never 0.
+
+| Measured on 43 million synthetic rows, 10 GB | Result |
+| --- | --- |
+| Read without the index | 13.3 s cold, 6.8 s warm. The limit is 5 s. |
+| Read with the index | 8 ms cold, 0.4 ms warm |
+| Index size and WAL of the build | 292 MB and 266 MB |
+| `CREATE INDEX CONCURRENTLY` beside 100 captures per second | 20 s. The slowest capture took 0.24 s. |
+| `CREATE INDEX` | 15 s, and no capture is written meanwhile |
+
+Build it as a standalone operation under the protected release procedure:
+
+1. Wait for a `retention_run` line in the log, then start at once. A retention run that
+   starts during the build gives up after 5 seconds. Captures wait behind it for as long,
+   and the voice and presence writer drops what it cannot store within 3 seconds.
+2. Make sure that no long transaction is open, such as a backup. The build waits for it.
+3. Run the query below. It is the check that the bot makes before each count. `false` means
+   that the bot does not read this table. Follow the
+   [interrupted index recovery procedure](migrations.md#risky-statement-lint-required-with-one-advisory-rule).
+
+```sql
+SELECT EXISTS (SELECT FROM pg_index
+    WHERE indexrelid = to_regclass('idx_event_store_guild_id')
+      AND indrelid = to_regclass('event_store') AND indisvalid AND indpred IS NULL
+      AND pg_get_indexdef(indexrelid) ~ ' USING btree [(]guild_id[,)]');
+```
+
+`true` means that PostgreSQL can use the index, not that it always does. If it scans the
+table instead, the count is slower but right. A read that takes over 5 seconds fails, and
+the count is unknown.
+
 ## Daily channel counts
 
 The rollup reads one guild, channel and UTC day when the channel-activity flag
