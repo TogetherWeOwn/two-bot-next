@@ -26,10 +26,7 @@ use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
-use twilight_model::{
-    gateway::payload::outgoing::RequestGuildMembers,
-    id::{marker::GuildMarker, Id},
-};
+use twilight_model::id::{marker::GuildMarker, Id};
 use two_bot::live_gateway::LiveGateway;
 use two_bot::voice_rooms::{build_production_runtime, VoiceEventSink};
 use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
@@ -360,8 +357,10 @@ struct Header {
     t: Option<String>,
 }
 
-pub(crate) const TYPED_DISPATCHES: EventTypeFlags =
-    EventTypeFlags::all().difference(EventTypeFlags::AUTO_MODERATION_ACTION_EXECUTION);
+pub(crate) const TYPED_DISPATCHES: EventTypeFlags = EventTypeFlags::all()
+    .difference(EventTypeFlags::AUTO_MODERATION_ACTION_EXECUTION)
+    // `member_list::refused` reads it. Twilight cannot, and would fail.
+    .difference(EventTypeFlags::RATE_LIMITED);
 
 #[derive(serde::Deserialize)]
 struct HelloPacket {
@@ -2192,6 +2191,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             live,
             seeding_tick,
             activity_tick,
+            None::<crate::member_list::Retry>,
             Vec::new(),
             limited_replay,
         ),
@@ -2205,6 +2205,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             live,
             mut seeding_tick,
             mut activity_tick,
+            mut member_list_retry,
             mut activity,
             mut limited_replay,
         )| {
@@ -2252,6 +2253,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 if let Some(cursor) = received.clone() {
                                     let unverified = liveness.covered();
                                     return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity), unverified, None)));
+                                }
+                                continue;
+                            }
+                            // While the connection is down, this waits for the next one.
+                            () = tokio::time::sleep_until(
+                                member_list_retry.as_ref().map_or_else(tokio::time::Instant::now, |retry| retry.at),
+                            ), if member_list_retry.is_some() && shard.state() == twilight_gateway::ShardState::Active => {
+                                if let Some(retry) = member_list_retry.take() {
+                                    crate::member_list::ask(&shard.sender(), &retry.request);
                                 }
                                 continue;
                             }
@@ -2414,6 +2424,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         // again, and then more from before the change.
                         if !same_session {
                             limited_replay = None;
+                            // The new session's GUILD_CREATE asks afresh.
+                            member_list_retry = None;
                         }
                         if let Some(replay) = limited_replay.as_mut().filter(|replay| !replay.takes(&text)) {
                             crate::roster_watch::RosterWatch::global().mark_dirty();
@@ -2454,6 +2466,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         } else {
                             None
                         };
+                        if header.t.as_deref() == Some("RATE_LIMITED") {
+                            let wanted = feeds_site || live.is_some();
+                            if let Some(retry) = crate::member_list::refused(&text, refresh_store.guild_id(), wanted) {
+                                if let (Some(live), Some(nonce)) = (&live, &retry.request.d.nonce) {
+                                    live.write().await.postpone_member_list(nonce, retry.at);
+                                }
+                                member_list_retry = Some(retry);
+                            }
+                        }
                         let live_raw = live.as_ref().map(|live| (live, text.clone()));
                         let activity_kind = header.t.as_deref().map(two_bot::channel_activity::Kind::from_dispatch);
                         let lifecycle_message = lifecycle_guild.zip(activity_kind)
@@ -2482,10 +2503,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 Err(_) => return Err(sqlx::Error::InvalidArgument("gateway dispatch parse failed".into())),
                             }
                         };
+                        let mut requested = false;
                         if let Some((live, packet)) = live_raw {
                             let at = two_bot_core::realtime_wire::WireTime(time::OffsetDateTime::now_utc());
                             let sender = shard.sender();
-                            live.write().await.receive(&packet, at, |request| sender.command(request).is_ok()).await;
+                            live.write().await.receive(&packet, at, |request| {
+                                requested = sender.command(request).is_ok();
+                                requested
+                            }).await;
                         }
                         received = Some(checkpoint.clone());
                         let parsed = parsed.map(Event::from);
@@ -2503,6 +2528,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             parsed => (parsed, None),
                         };
+                        let created_here = parsed.as_ref().and_then(written_return).is_some();
+                        if created_here {
+                            member_list_retry = None;
+                        }
                         let event = parsed.filter(|event| {
                             let Some(guild) = event.guild_id() else {
                                 return true;
@@ -2538,9 +2567,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         });
                         if let (true, Some(Event::GuildCreate(created))) = (feeds_site, &event) {
                             // This frame lists only the bot and the members in voice.
-                            let everyone = RequestGuildMembers::builder(created.id()).query("", None);
-                            if shard.sender().command(&everyone).is_err() {
-                                warn!(msg = "member_list_request_failed", "member list request failed");
+                            // An outage has nobody to list. One list serves the feed and
+                            // the snapshot, and Discord may refuse a second.
+                            if created_here && !requested {
+                                crate::member_list::ask(&shard.sender(), &crate::member_list::everyone(created.id()));
                             }
                         }
                         let mut dispatch = event.map(|event| {
@@ -2683,6 +2713,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     live,
                     seeding_tick,
                     activity_tick,
+                    member_list_retry,
                     activity,
                     limited_replay,
                 );
