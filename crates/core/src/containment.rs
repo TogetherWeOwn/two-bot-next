@@ -208,8 +208,39 @@ impl ContainmentPolicy {
     }
 
     #[must_use]
+    pub fn max_age_ms(&self) -> i64 {
+        self.max_age_ms
+    }
+
+    #[must_use]
     pub fn heat_threshold(&self) -> u64 {
         self.heat_threshold
+    }
+
+    /// How long an observed event can still affect a non-stale trigger's
+    /// [`Self::occurrence_heat`]: maximum event age plus one window.
+    #[must_use]
+    pub fn evidence_retention_ms(&self) -> i128 {
+        -self.evidence_cutoff_exclusive(0)
+    }
+
+    fn oldest_fresh_at(&self, now_ms: i64) -> i128 {
+        i128::from(now_ms) - i128::from(self.max_age_ms)
+    }
+
+    fn heat_lower_exclusive(&self, trigger_at_ms: i128) -> i128 {
+        trigger_at_ms - i128::from(self.window_ms)
+    }
+
+    fn evidence_cutoff_exclusive(&self, now_ms: i64) -> i128 {
+        self.heat_lower_exclusive(self.oldest_fresh_at(now_ms))
+    }
+
+    /// Whether an observed event at `occurred_at_ms` can still contribute to
+    /// [`Self::occurrence_heat`] for a non-stale trigger at `now_ms` or later.
+    #[must_use]
+    pub fn retains_evidence(&self, occurred_at_ms: i64, now_ms: i64) -> bool {
+        i128::from(occurred_at_ms) > self.evidence_cutoff_exclusive(now_ms)
     }
 
     #[must_use]
@@ -221,9 +252,7 @@ impl ContainmentPolicy {
         use ContainmentReason as Reason;
         let reason = match event.occurred_at_ms {
             None => Reason::Stale,
-            Some(at) if i128::from(now_ms) - i128::from(at) > i128::from(self.max_age_ms) => {
-                Reason::Stale
-            }
+            Some(at) if i128::from(at) < self.oldest_fresh_at(now_ms) => Reason::Stale,
             Some(_) => match event.executor_id.as_deref() {
                 None => Reason::MissingExecutor,
                 Some(id) if self.trusted_user_ids.contains(id) => Reason::TrustedExecutor,
@@ -274,6 +303,7 @@ impl ContainmentPolicy {
         };
         let at = i128::from(at);
         let window = i128::from(self.window_ms);
+        let lower = self.heat_lower_exclusive(at);
         let upper = (at + window).min(i128::from(now_ms) + i128::from(CONTAINMENT_FUTURE_SKEW_MS));
         let mut seen = HashSet::new();
         let mut events: Vec<_> = evidence
@@ -287,7 +317,7 @@ impl ContainmentPolicy {
             })
             .filter_map(|row| {
                 let occurred = i128::from(row.event.occurred_at_ms?);
-                (occurred > at - window
+                (occurred > lower
                     && occurred <= upper
                     && seen.insert(row.event.audit_entry_id.as_str()))
                 .then_some((
@@ -414,11 +444,116 @@ impl ContainmentIncidentState {
 
 impl ContainmentIncident {
     #[must_use]
+    pub fn is_active(&self, now_ms: i64) -> bool {
+        self.state == ContainmentIncidentState::Uncertain || self.cooldown_until_ms > now_ms
+    }
+
+    #[must_use]
     pub fn blocks(&self, guild_id: &str, executor_id: &str, now_ms: i64) -> bool {
-        self.guild_id == guild_id
-            && self.executor_id == executor_id
-            && (self.state == ContainmentIncidentState::Uncertain
-                || self.cooldown_until_ms > now_ms)
+        self.guild_id == guild_id && self.executor_id == executor_id && self.is_active(now_ms)
+    }
+}
+
+/// Result of recording an unrecorded audit entry in [`UnrecordedContainment`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnrecordedObservation {
+    Observed(ClaimedContainmentEvent),
+    Rejected(ContainmentDisposition),
+    Duplicate,
+}
+
+/// In-memory containment evidence and incidents for audit entries that must not
+/// be persisted.
+///
+/// Retention derives from [`ContainmentPolicy::retains_evidence`] so no
+/// observed entry is evicted while a non-stale late entry can still count it in
+/// [`ContainmentPolicy::occurrence_heat`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UnrecordedContainment {
+    events: Vec<ClaimedContainmentEvent>,
+    incidents: Vec<ContainmentIncident>,
+}
+
+impl UnrecordedContainment {
+    pub fn prune(&mut self, policy: &ContainmentPolicy, now_ms: i64) {
+        self.events.retain(|row| {
+            row.event
+                .occurred_at_ms
+                .is_some_and(|at| policy.retains_evidence(at, now_ms))
+        });
+        self.incidents.retain(|incident| incident.is_active(now_ms));
+    }
+
+    pub fn observe(
+        &mut self,
+        policy: &ContainmentPolicy,
+        event: DestructiveAuditEvent,
+        now_ms: i64,
+    ) -> UnrecordedObservation {
+        self.prune(policy, now_ms);
+        let disposition = policy.disposition(&event, now_ms);
+        if disposition.state != ContainmentEventState::Observe {
+            return UnrecordedObservation::Rejected(disposition);
+        }
+        if self
+            .events
+            .iter()
+            .any(|row| row.event.audit_entry_id == event.audit_entry_id)
+        {
+            return UnrecordedObservation::Duplicate;
+        }
+        let claimed = ClaimedContainmentEvent {
+            event,
+            state: disposition.state,
+        };
+        self.events.push(claimed.clone());
+        UnrecordedObservation::Observed(claimed)
+    }
+
+    pub fn record_incident(&mut self, incident: ContainmentIncident, now_ms: i64) {
+        self.incidents.retain(|row| row.is_active(now_ms));
+        if incident.is_active(now_ms) {
+            self.incidents.push(incident);
+        }
+    }
+
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    #[must_use]
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    #[must_use]
+    pub fn incident_count(&self) -> usize {
+        self.incidents.len()
+    }
+
+    #[must_use]
+    pub fn occurrence_heat(
+        &self,
+        policy: &ContainmentPolicy,
+        trigger: &ClaimedContainmentEvent,
+        stored_evidence: &[ClaimedContainmentEvent],
+        now_ms: i64,
+    ) -> u64 {
+        if stored_evidence.is_empty() {
+            return policy.occurrence_heat(trigger, &self.events, now_ms);
+        }
+        let mut combined = Vec::with_capacity(stored_evidence.len() + self.events.len());
+        combined.extend_from_slice(stored_evidence);
+        combined.extend_from_slice(&self.events);
+        policy.occurrence_heat(trigger, &combined, now_ms)
+    }
+
+    #[must_use]
+    pub fn blocks(&self, guild_id: &str, executor_id: &str, now_ms: i64) -> bool {
+        self.incidents
+            .iter()
+            .any(|incident| incident.blocks(guild_id, executor_id, now_ms))
     }
 }
 
@@ -1028,6 +1163,339 @@ mod tests {
                 quarantine_outcome(&ids(&["confirmed"]), Some(error)),
                 ContainmentIncidentState::Uncertain
             );
+        }
+    }
+
+    #[test]
+    fn unrecorded_retention_derives_from_policy_and_bounds_memory() {
+        let policy = ContainmentPolicy::default();
+        assert_eq!(
+            policy.evidence_retention_ms(),
+            i128::from(policy.max_age_ms()) + i128::from(policy.window_ms())
+        );
+        let extreme = ContainmentPolicy::new(i64::MAX, i64::MAX, 1).unwrap();
+        assert_eq!(
+            extreme.evidence_retention_ms(),
+            i128::from(i64::MAX) + i128::from(i64::MAX)
+        );
+        assert!(extreme.retains_evidence(i64::MIN, i64::MAX));
+
+        let mut memory = UnrecordedContainment::default();
+        let early = event("e1", DestructiveAction::MemberBan, 850_000);
+        assert!(matches!(
+            memory.observe(&policy, early.clone(), 950_000),
+            UnrecordedObservation::Observed(_)
+        ));
+        assert_eq!(
+            memory.observe(&policy, early, 950_000),
+            UnrecordedObservation::Duplicate
+        );
+        assert_eq!(memory.event_count(), 1);
+
+        let mut ignored = event("future", DestructiveAction::MemberBan, 10_000_000);
+        assert!(matches!(
+            memory.observe(&policy, ignored.clone(), 1_029_999),
+            UnrecordedObservation::Rejected(ContainmentDisposition {
+                state: ContainmentEventState::Ignored,
+                reason: ContainmentReason::Future,
+            })
+        ));
+        ignored.audit_entry_id = "stale".into();
+        ignored.occurred_at_ms = Some(1_029_999 - policy.max_age_ms() - 1);
+        assert!(matches!(
+            memory.observe(&policy, ignored, 1_029_999),
+            UnrecordedObservation::Rejected(ContainmentDisposition {
+                state: ContainmentEventState::Stale,
+                reason: ContainmentReason::Stale,
+            })
+        ));
+        assert_eq!(memory.event_count(), 1);
+
+        let mut other = event("other", DestructiveAction::MemberBan, 1_029_999);
+        other.executor_id = Some("other-mod".into());
+        assert!(matches!(
+            memory.observe(&policy, other, 1_029_999),
+            UnrecordedObservation::Observed(_)
+        ));
+        let late_at_edge = event("late-edge", DestructiveAction::MemberBan, 909_999);
+        let UnrecordedObservation::Observed(claimed_edge) =
+            memory.observe(&policy, late_at_edge, 1_029_999)
+        else {
+            panic!("late entry at exact max_age boundary must be observed");
+        };
+        assert_eq!(
+            memory.occurrence_heat(&policy, &claimed_edge, &[], 1_029_999),
+            2
+        );
+
+        let outside_window = event("outside", DestructiveAction::MemberBan, 909_999 + 60_000);
+        let UnrecordedObservation::Observed(claimed_outside) =
+            memory.observe(&policy, outside_window, 1_029_999)
+        else {
+            panic!("entry within max_age must be observed");
+        };
+        assert_eq!(
+            memory.occurrence_heat(&policy, &claimed_outside, &[], 1_029_999),
+            1
+        );
+
+        assert!(policy.retains_evidence(850_000, 1_029_999));
+        assert!(!policy.retains_evidence(850_000, 1_030_000));
+        memory.prune(&policy, 1_030_000);
+        assert_eq!(memory.event_count(), 3);
+        let past_edge = event("past-edge", DestructiveAction::MemberBan, 910_000);
+        let UnrecordedObservation::Observed(claimed_past) =
+            memory.observe(&policy, past_edge, 1_030_000)
+        else {
+            panic!("late entry at exact max_age boundary must be observed");
+        };
+        assert_eq!(
+            memory.occurrence_heat(&policy, &claimed_past, &[], 1_030_000),
+            2
+        );
+
+        memory.prune(
+            &policy,
+            1_030_000 + policy.max_age_ms() + policy.window_ms(),
+        );
+        assert_eq!(memory.event_count(), 0);
+
+        memory.record_incident(
+            ContainmentIncident {
+                id: "contained".into(),
+                guild_id: "guild".into(),
+                executor_id: "exec-a".into(),
+                heat: 5,
+                state: ContainmentIncidentState::Contained,
+                cooldown_until_ms: NOW + 60_000,
+            },
+            NOW,
+        );
+        memory.record_incident(
+            ContainmentIncident {
+                id: "uncertain".into(),
+                guild_id: "guild".into(),
+                executor_id: "exec-b".into(),
+                heat: 5,
+                state: ContainmentIncidentState::Uncertain,
+                cooldown_until_ms: NOW + 60_000,
+            },
+            NOW,
+        );
+        assert_eq!(memory.incident_count(), 2);
+        memory.prune(&policy, NOW + 60_000);
+        assert_eq!(memory.incident_count(), 1);
+        assert!(!memory.blocks("guild", "exec-a", NOW + 60_000));
+        assert!(memory.blocks("guild", "exec-b", NOW + 60_000));
+    }
+
+    mod proptest_unrecorded {
+        use std::cmp::Reverse;
+        use std::collections::HashMap;
+
+        use proptest::prelude::*;
+
+        use super::*;
+
+        fn action_from(kind: u8) -> DestructiveAction {
+            match kind % 3 {
+                0 => DestructiveAction::MemberBan,
+                1 => DestructiveAction::MemberKick,
+                _ => DestructiveAction::ChannelDelete,
+            }
+        }
+
+        fn executor_from(kind: u8) -> Option<String> {
+            match kind % 4 {
+                0 => Some("exec-a".into()),
+                1 => Some("exec-b".into()),
+                2 => Some("exec-c".into()),
+                _ => None,
+            }
+        }
+
+        fn replay_peak_heat(
+            policy: &ContainmentPolicy,
+            ordered: &[DestructiveAuditEvent],
+            now_ms: i64,
+        ) -> (HashMap<String, u64>, UnrecordedContainment) {
+            let mut memory = UnrecordedContainment::default();
+            let mut peaks: HashMap<String, u64> = HashMap::new();
+            for item in ordered {
+                if let UnrecordedObservation::Observed(claimed) =
+                    memory.observe(policy, item.clone(), now_ms)
+                {
+                    let heat = memory.occurrence_heat(policy, &claimed, &[], now_ms);
+                    if let Some(executor) = claimed.event.executor_id.as_deref() {
+                        peaks
+                            .entry(executor.to_owned())
+                            .and_modify(|peak| *peak = (*peak).max(heat))
+                            .or_insert(heat);
+                    }
+                }
+            }
+            (peaks, memory)
+        }
+
+        fn reference_peak_heat(
+            policy: &ContainmentPolicy,
+            items: &[DestructiveAuditEvent],
+            now_ms: i64,
+        ) -> (HashMap<String, u64>, usize) {
+            let mut per_executor: HashMap<String, Vec<(i64, u64)>> = HashMap::new();
+            let mut observed_count = 0usize;
+            for item in items {
+                if policy.disposition(item, now_ms).state != ContainmentEventState::Observe {
+                    continue;
+                }
+                let (Some(at), Some(executor)) = (item.occurred_at_ms, item.executor_id.as_deref())
+                else {
+                    continue;
+                };
+                observed_count += 1;
+                per_executor
+                    .entry(executor.to_owned())
+                    .or_default()
+                    .push((at, item.action.weight()));
+            }
+            let mut peaks = HashMap::new();
+            let window = i128::from(policy.window_ms());
+            for (executor, mut rows) in per_executor {
+                rows.sort_unstable_by_key(|&(at, _)| at);
+                let mut best = 0u64;
+                for (left, &(start, _)) in rows.iter().enumerate() {
+                    let mut sum = 0u64;
+                    for &(at, weight) in &rows[left..] {
+                        if i128::from(at) - i128::from(start) < window {
+                            sum += weight;
+                        } else {
+                            break;
+                        }
+                    }
+                    best = best.max(sum);
+                }
+                peaks.insert(executor, best);
+            }
+            (peaks, observed_count)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn property_unrecorded_delivery_order_gives_same_peak_heat(
+                window_ms in 1_000i64..120_000,
+                max_age_ms in 1_000i64..240_000,
+                specs in proptest::collection::vec(
+                    (-(300_000i64)..20_000i64, 0u8..4, 0u8..3, any::<u64>(), any::<u64>()),
+                    1..16
+                ),
+            ) {
+                let policy = ContainmentPolicy::new(window_ms, max_age_ms, 5).unwrap();
+                let base: Vec<(DestructiveAuditEvent, u64, u64)> = specs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (offset, exec_kind, act_kind, key_a, key_b))| {
+                        let ev = DestructiveAuditEvent {
+                            audit_entry_id: format!("e-{index}"),
+                            guild_id: "guild".into(),
+                            executor_id: executor_from(exec_kind),
+                            action: action_from(act_kind),
+                            target_id: Some(format!("t-{index}")),
+                            occurred_at_ms: Some(NOW + offset),
+                        };
+                        (ev, key_a, key_b)
+                    })
+                    .collect();
+
+                let raw_events: Vec<_> = base.iter().map(|(ev, _, _)| ev.clone()).collect();
+                let (expected_peaks, expected_observed) =
+                    reference_peak_heat(&policy, &raw_events, NOW);
+
+                let mut chronological = raw_events.clone();
+                chronological.sort_by_key(|ev| (ev.occurred_at_ms, ev.audit_entry_id.clone()));
+
+                let mut reverse_chronological = raw_events.clone();
+                reverse_chronological
+                    .sort_by_key(|ev| (Reverse(ev.occurred_at_ms), ev.audit_entry_id.clone()));
+
+                let mut order_a = base.clone();
+                order_a.sort_by_key(|(ev, key_a, _)| (*key_a, ev.audit_entry_id.clone()));
+                let order_a: Vec<_> = order_a.into_iter().map(|(ev, _, _)| ev).collect();
+
+                let mut order_b = base;
+                order_b.sort_by_key(|(ev, _, key_b)| (*key_b, ev.audit_entry_id.clone()));
+                let order_b: Vec<_> = order_b.into_iter().map(|(ev, _, _)| ev).collect();
+
+                for ordered in [chronological, reverse_chronological, order_a, order_b] {
+                    let (peaks, mut memory) = replay_peak_heat(&policy, &ordered, NOW);
+                    prop_assert_eq!(&peaks, &expected_peaks);
+                    prop_assert_eq!(memory.event_count(), expected_observed);
+
+                    let expired_now =
+                        NOW + max_age_ms + window_ms + CONTAINMENT_FUTURE_SKEW_MS;
+                    memory.prune(&policy, expired_now);
+                    prop_assert_eq!(memory.event_count(), 0);
+                }
+            }
+
+            #[test]
+            fn property_unrecorded_retention_matches_unpruned_oracle_across_clock_advance(
+                window_ms in 1_000i64..120_000,
+                max_age_ms in 1_000i64..240_000,
+                initial_offsets in proptest::collection::vec(-(180_000i64)..10_000i64, 1..10),
+                advance_ms in 0i64..400_000,
+                interrupter_offset in -(300_000i64)..100_000i64,
+                late_offset in -(200_000i64)..10_000i64,
+            ) {
+                let policy = ContainmentPolicy::new(window_ms, max_age_ms, 5).unwrap();
+                let mut memory = UnrecordedContainment::default();
+                let mut oracle = Vec::new();
+
+                for (index, offset) in initial_offsets.into_iter().enumerate() {
+                    let ev = event(
+                        &format!("init-{index}"),
+                        DestructiveAction::MemberBan,
+                        NOW + offset,
+                    );
+                    let _ = memory.observe(&policy, ev.clone(), NOW);
+                    let state = policy.disposition(&ev, NOW).state;
+                    oracle.push(ClaimedContainmentEvent { event: ev, state });
+                }
+
+                let t1 = NOW + advance_ms;
+                let mut interrupter = event(
+                    "interrupter",
+                    DestructiveAction::MemberBan,
+                    t1 + interrupter_offset,
+                );
+                interrupter.executor_id = Some("other-mod".into());
+                let _ = memory.observe(&policy, interrupter.clone(), t1);
+                let interrupter_state = policy.disposition(&interrupter, t1).state;
+                oracle.push(ClaimedContainmentEvent {
+                    event: interrupter,
+                    state: interrupter_state,
+                });
+
+                let late = event("late", DestructiveAction::MemberBan, t1 + late_offset);
+                let actual_heat = match memory.observe(&policy, late.clone(), t1) {
+                    UnrecordedObservation::Observed(claimed) => {
+                        memory.occurrence_heat(&policy, &claimed, &[], t1)
+                    }
+                    UnrecordedObservation::Rejected(_) | UnrecordedObservation::Duplicate => 0,
+                };
+                let late_claimed = ClaimedContainmentEvent {
+                    state: policy.disposition(&late, t1).state,
+                    event: late,
+                };
+                oracle.push(late_claimed.clone());
+                let oracle_heat = policy.occurrence_heat(&late_claimed, &oracle, t1);
+                prop_assert_eq!(actual_heat, oracle_heat);
+
+                let t2 = t1 + max_age_ms + window_ms + CONTAINMENT_FUTURE_SKEW_MS;
+                memory.prune(&policy, t2);
+                prop_assert_eq!(memory.event_count(), 0);
+            }
         }
     }
 }

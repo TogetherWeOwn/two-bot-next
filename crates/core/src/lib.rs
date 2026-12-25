@@ -270,8 +270,9 @@ pub use containment::{
     ContainmentAlert, ContainmentDisposition, ContainmentEventState, ContainmentIncident,
     ContainmentIncidentState, ContainmentPolicy, ContainmentPolicyError, ContainmentReason,
     ContainmentRole, ContainmentSignal, DestructiveAction, DestructiveAuditEvent,
-    QuarantineFailure, QuarantinePlan, QuarantineRefusal, CONTAINMENT_ALERT_EVENT,
-    CONTAINMENT_ALERT_MAX_IDS, CONTAINMENT_SUPPRESSED_EVENT,
+    QuarantineFailure, QuarantinePlan, QuarantineRefusal, UnrecordedContainment,
+    UnrecordedObservation, CONTAINMENT_ALERT_EVENT, CONTAINMENT_ALERT_MAX_IDS,
+    CONTAINMENT_SUPPRESSED_EVENT,
 };
 #[cfg(feature = "db")]
 pub use custom_command_store::{

@@ -682,3 +682,108 @@ async fn containment_worker_counts_late_unrecorded_bans_after_newer_entry() {
         db.close().await;
     }
 }
+
+#[tokio::test]
+async fn containment_worker_excludes_retained_unrecorded_bans_outside_window() {
+    let base = now_ms();
+    let older_half = (0_u32..3).map(|i| DeliveryEntry::Unrecorded {
+        observation: ban_entry(
+            entry_id_at(base - 110_000 + i64::from(i) * 400),
+            EXECUTOR,
+            6300 + u64::from(i),
+        ),
+        executor_on_record: false,
+    });
+    let newer_half = (0_u32..3).map(|i| DeliveryEntry::Unrecorded {
+        observation: ban_entry(
+            entry_id_at(base - 40_000 + i64::from(i) * 400),
+            EXECUTOR,
+            6310 + u64::from(i),
+        ),
+        executor_on_record: false,
+    });
+    let db = TestSchema::new().await;
+    let store = ContainmentStore::from_pool(db.pool.clone());
+    let mock = discord(Fixture::Open).await;
+    run_mixed(
+        Scripted(ContainmentSettings {
+            window_ms: 60_000,
+            max_age_ms: 120_000,
+            heat_threshold: 5,
+            staff_channel: Some(CHANNEL.to_owned()),
+        }),
+        store,
+        &mock,
+        older_half.chain(newer_half),
+        true,
+    )
+    .await;
+    assert!(
+        deletes(&mock).is_empty(),
+        "bans 70s apart must not count in a 60s window"
+    );
+    assert!(
+        posts(&mock).is_empty(),
+        "bans outside window must not alert"
+    );
+    mock.shutdown().await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn containment_worker_counts_late_recorded_bans_with_retained_unrecorded_bans() {
+    const OTHER_MODERATOR: u64 = EXECUTOR + 1;
+    let base = now_ms();
+    let first_three = (0_u32..3).map(|i| DeliveryEntry::Unrecorded {
+        observation: ban_entry(
+            entry_id_at(base - 90_000 + i64::from(i) * 400),
+            EXECUTOR,
+            6400 + u64::from(i),
+        ),
+        executor_on_record: true,
+    });
+    let newer =
+        DeliveryEntry::Recorded(ban_entry(entry_id_at(base - 20_000), OTHER_MODERATOR, 6410));
+    let last_three = (3_u32..6).map(|i| {
+        DeliveryEntry::Recorded(ban_entry(
+            entry_id_at(base - 90_000 + i64::from(i) * 400),
+            EXECUTOR,
+            6400 + u64::from(i),
+        ))
+    });
+    let db = TestSchema::new().await;
+    let store = ContainmentStore::from_pool(db.pool.clone());
+    let mock = discord(Fixture::Open).await;
+    run_mixed(
+        Scripted(ContainmentSettings {
+            window_ms: 60_000,
+            max_age_ms: 120_000,
+            heat_threshold: 6,
+            staff_channel: Some(CHANNEL.to_owned()),
+        }),
+        store,
+        &mock,
+        first_three.chain(std::iter::once(newer)).chain(last_three),
+        true,
+    )
+    .await;
+    let removed = deletes(&mock);
+    assert_eq!(removed.len(), 1, "mixed late burst removes dangerous role");
+    let bodies = posted_contents(&mock);
+    assert_eq!(bodies.len(), 1, "one contained staff post");
+    assert!(bodies[0].contains("contained"), "{bodies:?}");
+    assert!(bodies[0].contains("heat 6/6"), "{bodies:?}");
+    assert!(
+        bodies[0].contains(&format!("Executor: `{EXECUTOR}`")),
+        "{bodies:?}"
+    );
+    let stored_for_bot: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM containment_events WHERE executor_id = $1")
+            .bind(EXECUTOR.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_for_bot, 3, "only the three recorded bans are stored");
+    mock.shutdown().await;
+    db.close().await;
+}
