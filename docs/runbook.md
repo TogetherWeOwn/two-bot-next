@@ -3502,8 +3502,9 @@ What closes the boards depends on the kind of backup:
    tickets here either.
    - If the restored database ran a release before this one, do the `joined_at` check in
      [Confirm support coverage](#confirm-support-coverage) first.
-   - [Record](#hide-a-member-from-leaderboards) every request that reached staff after
-     step 1.
+   - [Record](#hide-a-member-from-leaderboards) every request that reached staff since you
+     first stopped the bot in step 1. If you started again, record those from the earlier
+     tries again too, because step 2 replaced them.
    - Do steps 3 to 6 of [Confirm support coverage](#confirm-support-coverage). The count
      must equal this server's support hides in the old database, changed only by the
      requests you just recorded. If it does not, leave coverage unconfirmed, stop the bot
