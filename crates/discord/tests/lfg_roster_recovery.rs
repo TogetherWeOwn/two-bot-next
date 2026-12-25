@@ -2,7 +2,8 @@
 //! What a member sees on an open LFG post when the bot stops between saving a
 //! join or leave and showing it. The two sweeps kill a real process at every
 //! save and every Discord change (`support/crash.rs`). The other tests start
-//! from the saved state such a kill leaves. Discord is always a fake.
+//! from the saved state such a kill leaves. The last two are about members who
+//! leave the server. Discord is always a fake.
 
 use std::sync::{
     atomic::{AtomicU16, Ordering},
@@ -17,6 +18,7 @@ use two_bot_core::{
     lfg_store as store,
     send_admission::{PgSendAdmission, SendAdmission},
 };
+use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
 use two_bot_discord::{
     lfg_interactions::{LfgInteractions, LfgRequest},
     ActionExecutor,
@@ -449,4 +451,85 @@ async fn a_join_on_an_unrecorded_post_waits_for_its_message() {
     assert_open_with_member(&bot.restart(Duration::minutes(6)).await);
     assert!(bot.restart(Duration::minutes(7)).await.is_empty());
     bot.finish().await;
+}
+
+/// Record a member event the way the gateway does.
+async fn server_event(pool: &PgPool, guild: &str, event: &str, member: &str, at: &str) {
+    let event = FunnelWrite {
+        member_id: Some(member.into()),
+        guild_id: guild.into(),
+        event_type: event.into(),
+        occurred_at: at.into(),
+        source: "gateway".into(),
+        metadata: None,
+    };
+    let (saved, _) = record_event(&CutoverDb::from_pool(pool.clone()), &event)
+        .await
+        .unwrap();
+    assert!(saved);
+}
+
+const LEFT: &str = "2026-12-23T00:00:00.000Z";
+const BACK: &str = "2026-12-24T00:00:00.000Z";
+
+/// The leader takes the last seat of a full group and leaves the server.
+#[tokio::test]
+async fn a_member_who_left_the_server_frees_their_seat() {
+    let bot = Fixture::new(Some(CARD)).await;
+    let pool = bot.db.pool();
+    save_join(pool).await;
+    let seat = |member| store::signup_lfg(pool, GUILD, POST, "tank", member, JOINED);
+    assert_eq!(seat(STAFF).await.unwrap(), SignupOutcome::Joined);
+    bot.restart(NOW).await;
+    server_event(pool, GUILD, "member_leave", STAFF, LEFT).await;
+    assert_eq!(seat("newcomer").await.unwrap(), SignupOutcome::Full);
+
+    let edits = bot.restart(NOW).await;
+    assert_open_with_member(&edits);
+    assert!(!edits[0]["content"].as_str().unwrap().contains(STAFF));
+    let menu = &edits[0]["components"][0]["components"][0]["options"];
+    assert_eq!(menu[0]["label"], "Tank (1/2)");
+    assert!(bot.restart(Duration::days(1)).await.is_empty());
+    assert_eq!(seat("newcomer").await.unwrap(), SignupOutcome::Joined);
+    bot.finish().await;
+}
+
+#[tokio::test]
+async fn everyone_else_keeps_their_seat() {
+    const OTHER: &str = "1550102030405060999";
+    for case in [
+        "came back",
+        "signed up after",
+        "started",
+        "closed",
+        "other server",
+    ] {
+        let bot = Fixture::new(Some(CARD)).await;
+        let pool = bot.db.pool();
+        save_join(pool).await;
+        let left = if case == "other server" { OTHER } else { GUILD };
+        // The bot can miss a return. A later sign-up still proves it.
+        let at = if case == "signed up after" {
+            "2026-12-21T00:00:00.000Z"
+        } else {
+            LEFT
+        };
+        server_event(pool, left, "member_leave", MEMBER, at).await;
+        match case {
+            "came back" => server_event(pool, GUILD, "member_join", MEMBER, BACK).await,
+            "started" => {
+                sqlx::query("UPDATE lfg_posts SET starts_at = now() - interval '1 minute'")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            "closed" => assert!(store::close_lfg(pool, GUILD, POST, BACK).await.unwrap()),
+            _ => {}
+        }
+        bot.restart(NOW).await;
+        let seats = store::list_lfg_signups(pool, POST).await.unwrap();
+        assert_eq!(seats.len(), 1, "{case}");
+        assert!(bot.restart(NOW).await.is_empty(), "{case}");
+        bot.finish().await;
+    }
 }

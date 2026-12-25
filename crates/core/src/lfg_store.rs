@@ -609,6 +609,36 @@ async fn arm_lfg_message_refresh(tx: &mut sqlx::PgConnection, id: &str) -> Resul
     Ok(())
 }
 
+/// Free the seats that people who have left the server still hold on an open
+/// post that has not started. Whoever signed up after that leave is back, so
+/// their seat stays. Call this under the post's runtime lock: a refresh that
+/// already read the old roster would otherwise settle this edit.
+pub async fn free_departed_lfg_seats(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    id: &str,
+    now: time::OffsetDateTime,
+) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let freed = sqlx::query(
+        "DELETE FROM lfg_signups s USING lfg_posts p, members m
+         WHERE p.guild_id = $1 AND p.id = $2 AND p.status = 'open' AND p.starts_at > $3
+           AND s.lfg_id = p.id AND m.guild_id = p.guild_id AND m.member_id = s.user_id
+           AND m.left_at >= s.joined_at",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if freed > 0 {
+        arm_lfg_message_refresh(&mut tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(freed)
+}
+
 /// Close a post (legacy `closeLfg`): open-only update, so a second close
 /// reports `false` (`already_closed_or_missing`). A successful transition
 /// also arms the close-refresh retry state in the same statement, so a later
