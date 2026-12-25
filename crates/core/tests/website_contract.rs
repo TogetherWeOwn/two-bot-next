@@ -41,6 +41,9 @@ mod voice_heat;
 #[path = "website_contract/voice_seeding.rs"]
 mod voice_seeding;
 
+#[path = "website_contract/rank_order.rs"]
+mod rank_order;
+
 const GUILD: &str = "326474832151838730";
 const OBSERVED_AT: &str = "2026-08-25T20:00:00.000Z";
 
