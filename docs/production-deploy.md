@@ -119,11 +119,17 @@ If somebody starts a second bot by hand, it depends on Discord what happens:
 - If the older of two such bots ends before it has saved everything, start it again within
   15 minutes. That start goes on with its own session, and Discord sends the rest again. To
   see whether the newer bot still runs, a start can wait up to 15 seconds here.
+- If both end, the first start can take over the newer session. The older bot's unsaved
+  messages then arrive about a minute later, and only if both bots start again within the 15
+  minutes.
 
 While both go on, the older bot has its position in a second row of `gateway_sessions`, with a
-`shard_id` of 1000000 or a multiple. That row has the same columns as the other one. It goes 15
-minutes after the older bot saved last, or after the second bot started if that was later. It is
-there too if the older bot has ended. An erasure, a restore and an import stop both bots.
+`shard_id` of 1000000 or a multiple. That row has the same columns as the other one. A running
+bot of this version removes it 15 minutes after the older bot saved last, or after the second bot
+started if that was later. If both bots end, or an older version runs, the row stays until this
+version runs again. An erasure, a restore and an import stop both bots. After an erasure no start
+uses that row, so messages that only the older bot had, and had not saved, are lost, also those of
+other members.
 
 So bots from #3507 on keep the first three messages of a member in the order they were sent, also
 when two run at once.
