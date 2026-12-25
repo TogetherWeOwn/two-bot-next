@@ -79,6 +79,9 @@ const NO_MEMBER_REPLY: &str = "That member is not in this server.";
 /// Reply when Discord left the outcome unknowable: the claim stays fenced,
 /// so a blind retry could double-moderate. Reconciliation owns the next step.
 const UNCERTAIN_REPLY: &str = "Discord did not confirm the action. It may still land; ask an operator to reconcile before retrying.";
+/// Reply when an earlier ban or unban of the member is still unconfirmed. The
+/// store refuses every new ban until an operator has checked that one.
+const UNRESOLVED_REPLY: &str = "An earlier ban or unban of this member is still unconfirmed, so this ban was not sent. They may still be in the server. Ask an operator to check the earlier one before you try again.";
 /// Fixed reply when Discord refuses the request: identical for every detail,
 /// naming Discord with a next action. The full detail goes to the server log
 /// with the interaction/request ids, never to the reply.
@@ -921,6 +924,7 @@ fn error_text(err: MemberError) -> String {
         }
         MemberError::Discord(_) => UNCERTAIN_REPLY.to_owned(),
         MemberError::TargetNotMember => NO_MEMBER_REPLY.to_owned(),
+        MemberError::Store(err) if err.is_unresolved_effect() => UNRESOLVED_REPLY.to_owned(),
         MemberError::Store(err) if err.is_possibly_applied() => UNRECORDED_REPLY.to_owned(),
         MemberError::Store(_)
         | MemberError::BotIdentityUnknown
