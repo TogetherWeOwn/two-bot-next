@@ -1,0 +1,27 @@
+name: Check out a main commit
+description: >-
+  Switch a full checkout of main to one of its commits. actions/checkout fetches any object that
+  GitHub stores for an ID, also one from a fork's pull request. This uses only what was fetched
+  from this repository's branches, and proves the commit is on main before its code can run.
+
+inputs:
+  sha:
+    description: Full 40-hex commit on main
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SHA: ${{ inputs.sha }}
+      run: |
+        set -euo pipefail
+        # A container job runs as another user than the checkout, so git needs to be told to trust it.
+        trusted() { git -c "safe.directory=$GITHUB_WORKSPACE" "$@"; }
+        if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$(trusted rev-parse --verify --quiet "$SHA^{commit}")" != "$SHA" ] ||
+          ! trusted merge-base --is-ancestor "$SHA" origin/main; then
+          echo "::error::the source is not the full ID of a commit on main"
+          exit 1
+        fi
+        trusted -c advice.detachedHead=false checkout --quiet --detach "$SHA"

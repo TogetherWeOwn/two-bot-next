@@ -167,6 +167,16 @@ def is_ancestor(old, new):
     return code == 0
 
 
+def main_commit(sha):
+    """`sha` itself, once it is the full ID of a commit on main. A tag object or a branch name is not."""
+    require(is_build_revision_shape(sha), "the source must be a full commit SHA")
+    found = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{sha}^{{commit}}"],
+                           cwd=ROOT, capture_output=True, text=True, timeout=60)
+    require(found.returncode == 0 and found.stdout.strip() == sha, "the source is not the ID of a known commit")
+    require(is_ancestor(sha, "origin/main"), "the source commit is not on main")
+    return sha
+
+
 def commits(baseline, source):
     return git("rev-list", f"{baseline}..{source}").split() if baseline else []
 
@@ -303,7 +313,7 @@ def admit(raw, *, component, digest, approval, approvers, payload, now, live, ru
     require(manifest["pipeline_sha256"] == pipeline, "the release workflow changed after this candidate was prepared")
     require(manifest["settings"] == settings, "a repository variable changed after this candidate was prepared")
     require(manifest["dry_run"]["ci"] == ci, "CI ran again after this candidate was prepared")
-    require(is_ancestor(manifest["source_sha"], "origin/main"), "the source commit is not on main")
+    main_commit(manifest["source_sha"])
     for scope in covered:
         entry = components[scope]
         require(live[scope].items() <= entry.items(), f"{scope} changed in production after this candidate was prepared")
@@ -390,10 +400,8 @@ def publication_entry(channel, sha, env):
 def command_resolve(args, env):
     """Turn a request into the manifest's fixed half, before anything is built."""
     check_dispatch(env, PREPARE)
-    sha, scopes = args.source_sha, args.scopes.split(",")
-    require(is_build_revision_shape(sha), "the source must be a full commit SHA")
+    sha, scopes = main_commit(args.source_sha), args.scopes.split(",")
     require(len(set(scopes)) == len(scopes) and set(scopes) <= set(SCOPE_FILES), "the scopes are repeated or unknown")
-    require(is_ancestor(sha, "origin/main"), f"{sha} is not on main")
     require(git("ls-tree", "--name-only", sha, "--", "scripts/release_candidate.py").strip(),
             f"{sha} predates release candidates; merge a revert instead")
     entries = {scope: {} for scope in scopes}
@@ -437,7 +445,8 @@ def command_resolve(args, env):
         rows = entries["publication"]["adds"]
         notes.write_text("\n".join(["## What's changed", "", *(f"- {row['title']} (#{row['number']})" for row in rows)]
                                    if rows else [f"Release of `{sha}`."]) + "\n")
-    write_outputs(env, {scope: scope in entries for scope in SCOPE_FILES}
+    # The build jobs check out this output, never the dispatch input. It exists only when nothing above refused.
+    write_outputs(env, {"source_sha": sha} | {scope: scope in entries for scope in SCOPE_FILES}
                   | {key: entries.get("worker", {}).get(key, "") for key in ("build_id", "deploy_id")})
     print(f"resolved {','.join(entries)} at {sha}")
 

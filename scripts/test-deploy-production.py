@@ -303,7 +303,7 @@ class MigrationStepsRun(unittest.TestCase):
         runner = work / "target/debug/staging-migrate"
         runner.write_text(FAKE_RUNNER)
         runner.chmod(0o755)
-        code, _ = self.run_step("migrations", "Plan (read-only)", work, PLAN_VARS | {"inputs.source_sha": "c" * 40})
+        code, _ = self.run_step("migrations", "Plan (read-only)", work, PLAN_VARS | {"needs.resolve.outputs.source_sha": "c" * 40})
         self.assertEqual(code, 0)
         files = {name: hashlib.sha256((work / "part" / name).read_bytes()).hexdigest()
                  for name in release_candidate.SCOPE_FILES["migrations"]}

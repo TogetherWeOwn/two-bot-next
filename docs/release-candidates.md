@@ -19,7 +19,10 @@ commit, the pull requests it adds, and the exact files that ship.
 | Promote | `deploy-production.yml`, `deploy-music-production.yml` or `release.yml` | Yes, after `release-gate.yml` accepts the candidate |
 | Check | The `release-result-<component>-<digest>` artifact of that run | No |
 
-Give prepare a full commit with green CI, the scopes, a risk note and a recovery note.
+Give prepare a full commit with green CI, the scopes, a risk note and a recovery note. It runs none
+of that commit's code until it has proved that the ID is a commit on `main`. A branch or tag name, a
+tag object, a branch commit and a fork's commit are refused. Each build job starts from `main` and
+proves it again (`.github/actions/checkout-main-commit`).
 
 | Scope | Ships through | Files |
 | --- | --- | --- |

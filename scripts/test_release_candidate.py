@@ -211,6 +211,10 @@ class Gate(World):
         draft["components"]["worker"]["adds"].insert(0, {"number": 4, "title": "fix: hot", "commit": self.side})
         self.refuse("not on main", *self.seal(draft))
 
+    def test_the_gate_refuses_a_tag_object_that_names_an_approved_commit(self):
+        self.git("tag", "-f", "-a", "-m", "annotated", "gate", self.source)
+        self.refuse("not the ID of a known commit", *self.seal(self.draft(["worker"], source_sha=self.git("rev-parse", "gate"))))
+
     def test_only_a_recovery_can_take_music_back_or_drain_it(self):
         back = self.draft(["music"], source_sha=self.baseline)
         rows = back["components"]["music"].pop("adds")
@@ -286,6 +290,21 @@ class Command(World):
         draft = json.loads((Path(self.tmp.name) / "part/draft.json").read_text())
         self.assertEqual([row["number"] for row in draft["components"]["worker"]["adds"]], [2, 1])
         self.assertEqual((draft["source_sha"], draft["dry_run"]["ci"]), (self.source, CI))
+        self.assertIn(f"source_sha={self.source}\n", self.out.read_text())
+
+    def test_only_the_full_id_of_a_commit_on_main_reaches_the_build_jobs(self):
+        self.git("tag", "-f", "-a", "-m", "annotated", "marked", self.source)
+        tag, tree = self.git("rev-parse", "marked"), self.git("rev-parse", f"{self.source}^{{tree}}")
+        for name, source in {"a tag object of a commit on main": tag, "a tree": tree, "a branch commit": self.side, "an unknown commit": "e" * 40,
+                             "a branch": "main", "a tag": "marked", "a pull request": "refs/pull/1/head", "HEAD": "HEAD", "nothing": "",
+                             "a short ID": self.source[:12], "upper case": "ABCDEF" * 6 + "ABCD", "an ancestor": f"{self.source}~1",
+                             "a second line": f"{self.source}\nworker=true", "a trailing newline": f"{self.source}\n",
+                             "an option": "--output=/tmp/x", "a command": f"{self.source}; id"}.items():
+            with self.subTest(name):
+                code, message = self.resolve(source)
+                self.assertEqual(code, 1, message)
+                self.assertIn("the source", message)
+                self.assertFalse(self.out.exists(), "a refused source must leave every output unset")
 
     def test_resolve_refuses_a_commit_off_main_a_branch_run_and_a_rerun(self):
         for reason, source, env in (("not on main", self.side, {}), ("protected main", self.source, {"GITHUB_REF": "refs/heads/x"}),

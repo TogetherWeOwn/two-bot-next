@@ -108,6 +108,116 @@ class Merges(unittest.TestCase):
                                 "result": "skipped"})
 
 
+class Preparation(unittest.TestCase):
+    """The build jobs run the source's own code, so they may only see a commit that `resolve` accepted."""
+
+    NAME = Path(rc.PREPARE).name
+
+    def test_only_resolve_reads_the_dispatch_inputs(self):
+        jobs = WORKFLOWS[self.NAME]["jobs"]
+        for name, job in jobs.items():
+            if name != "resolve":
+                self.assertNotRegex(str(job), r"\binputs\b|github\.event", name)
+        self.assertEqual(jobs["resolve"]["outputs"]["source_sha"], "${{ steps.resolve.outputs.source_sha }}")
+        self.assertEqual(jobs["resolve"]["steps"][0]["with"]["ref"], "${{ github.sha }}", "validation runs main's own code")
+
+    def test_every_build_proves_its_commit_is_on_main_before_it_runs_any_of_it(self):
+        builds = [(self.NAME, name, "${{ needs.resolve.outputs.source_sha }}") for name in ("worker", "migrations", "music")]
+        for workflow, name, sha in [*builds, ("release.yml", "quality", "${{ needs.gate.outputs.source_sha }}")]:
+            job = WORKFLOWS[workflow]["jobs"][name]
+            main, switch = job["steps"][:2]
+            self.assertEqual((main["with"]["ref"], main["with"]["fetch-depth"]), ("${{ github.sha }}", 0), name)
+            self.assertEqual((switch["uses"], switch["with"]), ("./.github/actions/checkout-main-commit", {"sha": sha}), name)
+            self.assertNotIn("checkout@", str(job["steps"][2:]), name)
+            environments = [job.get("env", {}), *(s.get("env", {}) for s in job["steps"])]
+            self.assertLessEqual({env["SHA"] for env in environments if "SHA" in env}, {sha}, name)
+
+    def test_a_refused_source_builds_plans_and_seals_nothing(self):
+        outputs = {"resolve": dict.fromkeys(("worker", "migrations", "music"), "true")}
+        done = simulate(self.NAME, {"source_sha": "main"}, {"resolve": "failure"}, outputs)
+        self.assertEqual({done[job] for job in done if job != "resolve"}, {"skipped"})
+        self.assertEqual(set(simulate(self.NAME, {"source_sha": SHA}, outputs=outputs).values()), {"success"})
+
+    def test_builds_hold_no_write_permission_and_no_cache(self):
+        workflow = WORKFLOWS[self.NAME]
+        self.assertEqual(workflow["permissions"], {})
+        for name in ("worker", "migrations", "music"):
+            job = workflow["jobs"][name]
+            self.assertEqual(job["permissions"], {"contents": "read"}, name)
+            for s in job["steps"]:
+                self.assertNotRegex(str(s.get("uses", "")), "cache", name)
+                if "checkout@" in str(s.get("uses")):
+                    self.assertIs(s["with"]["persist-credentials"], False, name)
+                if "setup-node" in str(s.get("uses")):
+                    self.assertIs(s["with"]["package-manager-cache"], False, name)
+
+    def test_no_release_workflow_checks_out_a_raw_input(self):
+        for name in (self.NAME, "release-gate.yml", *(workflow for workflow, _ in rc.COMPONENTS.values())):
+            for job_name, job in WORKFLOWS[name]["jobs"].items():
+                for s in job.get("steps", []):
+                    if "checkout" in str(s.get("uses")):
+                        self.assertNotRegex(str(s.get("with", {}).get("ref")), r"\binputs\.", f"{name}: {job_name}")
+
+
+class SwitchToMainCommit(unittest.TestCase):
+    """Runs the action's real script in a clone of a small repository, set up as actions/checkout leaves it."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tmp = Path(directory.name)
+        self.origin, self.clone = self.tmp / "origin", self.tmp / "clone"
+        self.git(self.tmp, "init", "-q", "-b", "main", str(self.origin))
+        self.old, self.head = self.commit("old"), self.commit("head")
+        self.git(self.origin, "tag", "-a", "-m", "annotated", "marked", self.old)
+        self.git(self.origin, "switch", "-q", "-c", "side", self.old)
+        self.side = self.commit("side")
+        self.git(self.origin, "switch", "-q", "--detach", self.old)
+        self.fork = self.commit("fork")
+        self.git(self.origin, "update-ref", "refs/pull/1/head", self.fork)
+        self.git(self.origin, "switch", "-q", "main")
+        self.git(self.tmp, "clone", "-q", self.origin.as_uri(), str(self.clone))
+
+    def git(self, cwd, *args):
+        identity = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
+                    for key, value in (("NAME", "t"), ("EMAIL", "t@example.test"))}
+        return subprocess.run(["git", *args], cwd=cwd, env=os.environ | identity | {"GIT_CONFIG_GLOBAL": "/dev/null"}, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, content):
+        (self.origin / "code").write_text(content)
+        self.git(self.origin, "add", "code")
+        self.git(self.origin, "commit", "-q", "-m", content)
+        return self.git(self.origin, "rev-parse", "HEAD")
+
+    def switch(self, sha, **env):
+        (only,) = yaml.safe_load((ROOT / ".github/actions/checkout-main-commit/action.yml").read_text())["runs"]["steps"]
+        self.assertEqual(only["env"], {"SHA": "${{ inputs.sha }}"}, "the value is data, never part of the script")
+        done = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", only["run"]], cwd=self.clone,
+                              env={"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": "/dev/null", "GITHUB_WORKSPACE": str(self.clone),
+                                   "SHA": sha} | env, capture_output=True, text=True)
+        return done.returncode, (self.clone / "code").read_text(), done.stdout + done.stderr
+
+    def test_it_switches_to_a_commit_on_main(self):
+        self.assertEqual(self.switch(self.old), (0, "old", ""))
+        self.assertEqual(self.switch(self.head), (0, "head", ""))
+
+    def test_it_works_when_another_user_owns_the_checkout(self):
+        self.assertEqual(self.switch(self.old, GIT_TEST_ASSUME_DIFFERENT_OWNER="1"), (0, "old", ""))
+
+    def test_anything_else_is_refused_with_main_still_checked_out(self):
+        marker = self.tmp / "ran"
+        for name, sha in {"a fork commit": self.fork, "a branch commit": self.side, "a tag object": self.git(self.origin, "rev-parse", "marked"),
+                          "an unknown commit": "e" * 40, "a branch": "main", "a remote branch": "origin/side", "a tag": "marked",
+                          "a pull request": "refs/pull/1/head", "a short ID": self.old[:12], "upper case": "ABCDEF" * 6 + "ABCD", "nothing": "",
+                          "a second line": f"{self.old}\n{self.side}", "an option": "--orphan=x", "a command": f"$(touch {marker})"}.items():
+            with self.subTest(name):
+                code, content, output = self.switch(sha)
+                self.assertEqual((code, content), (1, "head"), output)
+                self.assertIn("not the full ID of a commit on main", output)
+        self.assertFalse(marker.exists())
+
+
 class OldEntryPoints(unittest.TestCase):
     """Runs from before the cutover can still dispatch today's files with yesterday's inputs."""
 
@@ -204,7 +314,7 @@ class Promotion(unittest.TestCase):
                     if str(s.get("uses", "")).startswith("actions/checkout@"):
                         allowed = {"${{ needs.gate.outputs.source_sha }}", "${{ needs.guard.outputs.sha }}", "${{ github.sha }}"}
                         self.assertIn(s["with"].get("ref"), allowed, f"{name}: {job_name}")
-                        if s["with"]["ref"] == "${{ github.sha }}":  # the gate's own tooling
+                        if s["with"]["ref"] == "${{ github.sha }}":  # main's own tooling, or a build that switches
                             self.assertFalse(changes_production(WORKFLOWS[name], job), f"{name}: {job_name}")
         deploy = step("deploy-production.yml", "deploy", "Deploy to production")["with"]["command"]
         self.assertIn("release/worker/index.js --no-bundle", deploy)

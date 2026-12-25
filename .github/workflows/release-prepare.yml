@@ -65,6 +65,7 @@ jobs:
       deployments: read
       pull-requests: read
     outputs:
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
       worker: ${{ steps.resolve.outputs.worker }}
       migrations: ${{ steps.resolve.outputs.migrations }}
       music: ${{ steps.resolve.outputs.music }}
@@ -116,15 +117,21 @@ jobs:
     permissions:
       contents: read
     env:
-      SHA: ${{ inputs.source_sha }}
+      SHA: ${{ needs.resolve.outputs.source_sha }}
       BUILD_ID: ${{ needs.resolve.outputs.build_id }}
       DEPLOY_ID: ${{ needs.resolve.outputs.deploy_id }}
     steps:
-      - name: Checkout the pinned source
+      - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Switch to the resolved commit
+        uses: ./.github/actions/checkout-main-commit
+        with:
+          sha: ${{ needs.resolve.outputs.source_sha }}
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -184,11 +191,17 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Checkout the pinned source
+      - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Switch to the resolved commit
+        uses: ./.github/actions/checkout-main-commit
+        with:
+          sha: ${{ needs.resolve.outputs.source_sha }}
 
       - name: Build the migration runner
         run: cargo build -p two-bot-cutover --bin staging-migrate --locked
@@ -199,7 +212,7 @@ jobs:
           PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
           PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
           PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
-          SHA: ${{ inputs.source_sha }}
+          SHA: ${{ needs.resolve.outputs.source_sha }}
         shell: bash
         run: |
           set -o pipefail
@@ -229,13 +242,19 @@ jobs:
     permissions:
       contents: read
     env:
-      SHA: ${{ inputs.source_sha }}
+      SHA: ${{ needs.resolve.outputs.source_sha }}
     steps:
-      - name: Checkout the pinned source
+      - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Switch to the resolved commit
+        uses: ./.github/actions/checkout-main-commit
+        with:
+          sha: ${{ needs.resolve.outputs.source_sha }}
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
