@@ -315,13 +315,12 @@ async fn lifecycle_capture_persists_metadata_and_blanks_invites() {
     let stored = rows().await.expect("lifecycle rows");
     assert_eq!(stored.len(), 12);
     assert!(!json!(stored).to_string().contains("_sentinel"));
+    // Two more parts in a key are hashes, and one of them is made from the code.
     let key_parts = |row: &Value| row["dedup_key"].as_str().map(|key| key.split(':').count());
-    assert_eq!(
-        before.iter().map(key_parts).collect::<Vec<_>>(),
-        [Some(6), Some(6), Some(4)]
-    );
+    let parts: Vec<_> = stored[..3].iter().map(key_parts).collect();
+    assert_eq!(parts, [Some(4); 3], "keys of invites without an inviter");
+    assert_eq!(key_parts(&before[0]), Some(6));
     for invite in &stored[..3] {
-        assert_eq!(key_parts(invite), Some(4), "no hash of the code: {invite}");
         assert!(invite["invite_code_hash"].is_null());
         assert!(invite["inviter_id"].is_null());
     }

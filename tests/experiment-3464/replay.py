@@ -204,7 +204,8 @@ class Replay:
             raise RuntimeError("the bot did not stop in 40 s") from None
 
     def saved(self):
-        row = self.db.psql("SELECT session_id, seq FROM gateway_sessions", self.name).strip()
+        # The newest bot has the lowest shard_id. A bot from before it can have a row too, also after it stopped.
+        row = self.db.psql("SELECT session_id, seq FROM gateway_sessions ORDER BY shard_id LIMIT 1", self.name).strip()
         return tuple(row.split("|")) if row else (None, "0")
 
     def settle(self, connections, timeout=15):
