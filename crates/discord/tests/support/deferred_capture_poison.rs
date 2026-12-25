@@ -145,6 +145,7 @@ fn voice_start() -> VoiceStartedFact<'static> {
         is_bot: false,
         channel_id: CHANNEL,
         occurred_at: AT,
+        seen: two_bot_core::voice_visits::Seen::default(),
     }
 }
 fn voice_end() -> VoiceEndedFact<'static> {
@@ -157,6 +158,7 @@ fn voice_end() -> VoiceEndedFact<'static> {
         occurred_at: AT,
         started_at: None,
         duration_seconds: None,
+        seen: two_bot_core::voice_visits::Seen::default(),
     }
 }
 fn message_event() -> Event {
