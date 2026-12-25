@@ -1,7 +1,7 @@
 //! Bounded event reminder reads and a durable pre-wire delivery fence.
 //!
 //! The existing scheduler supplies timing and confirmed channel transport. As
-//! with its uncertainty fence and `claim_text_attempt`, admission commits BEFORE
+//! with its uncertainty fence and `start_text_attempt`, admission commits BEFORE
 //! one POST; a crash or lost database/Discord reply never grants another send.
 //! The immutable system-actor audit fact survives mirror replacement, member
 //! erasure and backup/restore. Never prune these facts: they are replay guards,
@@ -77,29 +77,6 @@ pub async fn due_event_reminders_before(
     .bind(EVENT_REMINDER_BATCH_LIMIT)
     .bind(MAX_RSVPS_PER_EVENT + 1)
     .fetch_all(pool)
-    .await
-}
-
-/// Whether an unfenced event can still receive its first RSVP before the next
-/// ordinary tick. This does not require or read attendee rosters.
-pub async fn has_pending_event_reminders_before(
-    pool: &PgPool,
-    guild: &str,
-    now: u64,
-    latest_start: u64,
-) -> Result<bool, sqlx::Error> {
-    let lead_ms = reminder_lead_ms(pool, guild).await?;
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM scheduled_events e
-          WHERE e.guild_id = $1 AND e.status = 'scheduled'
-            AND e.channel_id IS NOT NULL AND e.starts_at > $2 AND e.starts_at <= $3
-            AND NOT EXISTS (SELECT 1 FROM automation_audit_log d
-                             WHERE d.id = 'event:reminder:' || e.guild_id || ':' || e.event_id))",
-    )
-    .bind(guild)
-    .bind(format_iso_ms(now))
-    .bind(format_iso_ms(latest_start.min(now.saturating_add(lead_ms))))
-    .fetch_one(pool)
     .await
 }
 

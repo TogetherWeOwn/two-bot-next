@@ -41,15 +41,21 @@ mod member_dispatch_authority_acceptance;
 mod member_strict_decode_acceptance;
 #[path = "moderation_recent_acceptance.rs"]
 mod moderation_recent_acceptance;
+#[path = "sticky_lane_tests.rs"]
+mod sticky_lane_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
 #[path = "sticky_unsaved_preview_acceptance_tests.rs"]
 mod sticky_unsaved_preview_acceptance_tests;
 #[path = "tempban_inventory_acceptance_tests.rs"]
 mod tempban_inventory_acceptance_tests;
+#[path = "text_command_burst_tests.rs"]
+mod text_command_burst_tests;
 
 #[path = "custom_command_list_pages_acceptance.rs"]
 mod custom_command_list_pages_acceptance;
+#[path = "help_delivery_lane_tests.rs"]
+mod help_delivery_lane_tests;
 #[path = "help_detail_acceptance.rs"]
 mod help_detail_acceptance;
 #[path = "help_focus_acceptance.rs"]
@@ -76,6 +82,8 @@ mod home_stats_acceptance_tests;
 mod mod_preflight_acceptance;
 #[path = "privacy_action_scope_acceptance_tests.rs"]
 mod privacy_action_scope_acceptance_tests;
+#[path = "privacy_opt_out_question_tests.rs"]
+mod privacy_opt_out_question_tests;
 #[path = "schedule_absolute_acceptance_tests.rs"]
 mod schedule_absolute_acceptance;
 #[path = "schedule_absolute_correction_tests.rs"]
@@ -5621,7 +5629,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     use two_bot_core::custom_commands::PutCommandInput;
 
     use crate::automod_gateway::WorkerVerdict;
-    use crate::command_runtime::LANE_MESSAGES;
+    use crate::command_runtime::LANE_TEXT_COMMANDS;
     use crate::gateway::worker_prefix_trigger;
     use crate::gateway_commands::GatewayCommandConfig;
 
@@ -5726,7 +5734,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     );
     assert!(
         runtime.dispatch_with_verdict(&accept_event, accept_trigger.expect("accept dispatches")),
-        "accept admits on the message lane"
+        "accept admits on the text command lane"
     );
     assert!(
         runtime.dispatch_with_verdict(
@@ -5736,7 +5744,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
         "unscreened create still admits; the missing verdict refuses it"
     );
     wait_for(
-        || runtime.lane_in_flight(LANE_MESSAGES) == 0,
+        || runtime.lane_in_flight(LANE_TEXT_COMMANDS) == 0,
         "verdict prefix work settles",
     )
     .await;
@@ -6548,6 +6556,94 @@ async fn voice_ballot_and_beacon_buttons_stay_silent() {
     mock.shutdown().await;
 }
 
+/// The voice sink answers these, so a burst must not take this member's
+/// command slots or draw a second, busy reply.
+#[tokio::test]
+async fn voice_button_bursts_never_enter_the_command_lane() {
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let mut voice_gates = gates(true, true);
+    voice_gates.voice = true;
+    let runtime = runtime_without_db(voice_gates, true, origin);
+    runtime.enable_lobby_beacon();
+    for custom_id in ["votekick:7000000111222333444:yes", "two:beacon:role:4"] {
+        let button = stale_unknown_component(custom_id, ComponentType::Button, Vec::new());
+        let event = Event::InteractionCreate(Box::new(InteractionCreate(button)));
+        for press in 0..=crate::interaction_admission::PER_USER_IN_FLIGHT {
+            assert!(runtime.dispatch(&event), "{custom_id} press {press}");
+        }
+    }
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+}
+
+/// The lobby service runs its own flow for these, so a second flow here would
+/// count one use twice.
+#[tokio::test]
+async fn only_lobby_controls_the_lobby_service_owns_skip_the_command_lane() {
+    let press = || stale_unknown_component("two:beacon:role:4", ComponentType::Button, Vec::new());
+    let lobby = || {
+        [
+            slash("quiet", Some(CHANNEL), Vec::new()),
+            slash("lobby-note", Some(CHANNEL), Vec::new()),
+            press(),
+        ]
+    };
+    let foreign_app = lobby().map(|mut interaction| {
+        interaction.application_id = Id::new(9999);
+        interaction
+    });
+    let foreign_guild = lobby().map(|mut interaction| {
+        interaction.guild_id = Some(Id::new(3333));
+        if let Some(InteractionData::ApplicationCommand(command)) = &mut interaction.data {
+            command.guild_id = Some(Id::new(3333));
+        }
+        interaction
+    });
+    for (case, enabled, interactions, expected) in [
+        ("owned", true, lobby(), 0),
+        ("lobby controls off", false, lobby(), 3),
+        ("another application", true, foreign_app, 3),
+        ("another server", true, foreign_guild, 3),
+    ] {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let mut voice_gates = gates(true, true);
+        voice_gates.voice = true;
+        let pool_wait = Duration::from_millis(50);
+        let runtime = runtime_with_refused_pool(voice_gates, true, origin, pool_wait);
+        runtime.set_identity(1111, 1111);
+        if enabled {
+            runtime.enable_lobby_beacon();
+        }
+        let capture = crate::logging::Capture::default();
+        let _default =
+            tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+        let completed = || {
+            let lines = capture.lines();
+            let done = lines
+                .iter()
+                .filter(|line| line["msg"] == "interaction_completed");
+            done.count()
+        };
+        // Another member's command, admitted last, so its completion ends the wait.
+        let mut last = slash("no-such-command", Some(CHANNEL), Vec::new());
+        last.member.as_mut().expect("guild member").user = Some(user(89, false));
+        for interaction in interactions.into_iter().chain([last]) {
+            let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+            assert!(runtime.dispatch(&event), "{case}");
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while completed() <= expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: {} completions", completed()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(completed(), expected + 1, "{case}");
+        mock.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn bot_only_on_member_user_stays_silent() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
@@ -7065,6 +7161,43 @@ async fn moderation_recent_unavailable_shows_its_reference_and_a_refusal_does_no
     assert_eq!(completed["outcome"], "ok");
 }
 
+/// Verified staff whose `/moderation-recent` ledger read fails see the flow's
+/// exact `Ref:` and the flow completes `failed`. A live permission refusal over
+/// the same broken ledger stays plain.
+#[tokio::test]
+async fn moderation_recent_ledger_failure_shows_its_reference_and_a_refusal_does_not() {
+    let run = |actor_roles: serde_json::Value| async move {
+        let mut script = vec![RestResponse::status(200)];
+        script.extend(authority_reads(false));
+        script.pop();
+        script.push(scripted_json(
+            serde_json::json!({"user": {"id": "88", "bot": false}, "roles": actor_roles}),
+        ));
+        let (mock, origin) = MockRest::start_script(script).await;
+        let pool = lazy_pool();
+        pool.close().await;
+        let runtime = runtime_with_member(member_gates(), origin, pool);
+        let mut interaction = slash("moderation-recent", Some(CHANNEL), Vec::new());
+        interaction.member.as_mut().unwrap().permissions = Some(Permissions::MODERATE_MEMBERS);
+        let result = flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+        mock.shutdown().await;
+        (interaction.id.get(), result)
+    };
+
+    let (id, (reply, completed)) = run(serde_json::json!(["101"])).await;
+    let reference = two_bot_core::reference::Reference::from_snowflake(id);
+    assert_eq!(
+        reply,
+        format!("Recent moderation actions are not available right now. Please try again shortly.\n-# Ref: {reference}")
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["ref"], reference.to_string());
+
+    let (_, (reply, completed)) = run(serde_json::json!([])).await;
+    assert_eq!(reply, RouterRefusal::ModerationRecentPermission.message());
+    assert_eq!(completed["outcome"], "ok");
+}
+
 /// `/game-price` over the shared TWO examples (test/fixtures/two, consumed unchanged).
 mod game_price_two_examples {
     use super::*;
@@ -7331,4 +7464,73 @@ mod game_price_two_examples {
             );
         }
     }
+}
+
+/// A `Ref:` would set a failed check-in apart from an opted-out one.
+#[tokio::test]
+async fn checkin_write_failure_adds_no_reference_to_the_shared_no_write_reply() {
+    const EVENT: u64 = 555_555_555_555_555_555;
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let json = |body: serde_json::Value| RestResponse {
+        body: Some(body.to_string()),
+        ..RestResponse::status(200)
+    };
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse::status(204),
+        json(serde_json::json!({"id": EVENT.to_string(), "guild_id": GUILD_S, "status": 1})),
+        json(serde_json::json!({"user": {"id": "88"}, "roles": []})),
+    ])
+    .await;
+    let mut interaction = slash(
+        "attendance",
+        Some(CHANNEL),
+        vec![
+            option(
+                "event-occurrence",
+                CommandOptionValue::String(EVENT.to_string()),
+            ),
+            option("member", CommandOptionValue::User(Id::new(88))),
+        ],
+    );
+    interaction.member.as_mut().unwrap().permissions = Some(Permissions::MANAGE_EVENTS);
+    let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_mut() else {
+        unreachable!("slash fixture");
+    };
+    data.resolved = Some(
+        serde_json::from_value(serde_json::json!({
+            "users": {"88": {"id": "88", "username": "host", "discriminator": "0"}}
+        }))
+        .expect("resolved fixture"),
+    );
+    let router = two_bot_core::InteractionRouter::new(RouterGates {
+        configured_guild: Some(GUILD),
+        scorecard: true,
+        ..gates(false, false)
+    });
+    let executor = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
+    let pool = crate::tuning_test_support::closed_pool().await;
+    let classifier = two_bot_core::ClassifierConfig::default();
+    let work = async {
+        two_bot_discord::rsvp::handle_rsvp_interaction(
+            &router,
+            &pool,
+            &executor,
+            &classifier,
+            &interaction,
+        )
+        .await
+        .expect("check-in reply");
+    };
+    let (content, completed) = flow_edit(&mock, &interaction, work).await;
+    let edit: serde_json::Value =
+        serde_json::from_slice(&mock.requests().last().unwrap().body).unwrap();
+    assert_eq!(content, "", "no `Ref:` beside the embed");
+    assert_eq!(
+        edit["embeds"][0]["description"],
+        two_bot_core::checkin_not_recorded_text("88", &EVENT.to_string())
+    );
+    assert_eq!(completed["outcome"], "ok");
+    mock.shutdown().await;
 }

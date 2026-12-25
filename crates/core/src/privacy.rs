@@ -57,6 +57,44 @@ pub async fn suppressed(
     suppressed_in(&mut *pool.acquire().await?, guild_id, member_id).await
 }
 
+/// Order a write with this pair's opt-out and opt-in until the transaction
+/// ends. Take it before any table lock, as the opt-out does.
+pub async fn lock_member_change(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("privacy:{guild_id}:{member_id}"))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Take the pair lock, then report whether activity that began at
+/// `began_at_ms` must not be stored: the member is opted out, or it began
+/// before their last opt-out and would bring deleted data back.
+pub async fn analytics_refused_in(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+    began_at_ms: i64,
+) -> Result<bool, sqlx::Error> {
+    lock_member_change(connection, guild_id, member_id).await?;
+    // A separate statement, so it sees an opt-out that held the lock.
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
+             OR EXISTS (SELECT FROM privacy_opt_out_audit
+                        WHERE guild_id = $1 AND member_id = $2
+                          AND opted_out_at >= to_timestamp($3::double precision / 1000))",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(began_at_ms)
+    .fetch_one(connection)
+    .await
+}
+
 /// True when the event's family is disabled for the guild. Events outside
 /// every family are never disabled. A missing settings row means enabled.
 pub async fn category_disabled_in(
@@ -126,15 +164,6 @@ pub fn scrubbed_member_join_metadata(metadata: Option<&str>, inviter: &str) -> O
     } else {
         Some(value.to_string())
     }
-}
-
-/// [`category_disabled_in`] over a pool for call sites with no open transaction.
-pub async fn category_disabled(
-    pool: &Pool<Postgres>,
-    guild_id: &str,
-    event_type: &str,
-) -> Result<bool, sqlx::Error> {
-    category_disabled_in(&mut *pool.acquire().await?, guild_id, event_type).await
 }
 
 /// True when a per-user write for this pair must be dropped: the member is

@@ -31,6 +31,7 @@ by repository-relative filename. Every migration has exactly one entry:
    bytes, e.g. `sha256sum crates/cutover/migrations/NNNN_name.sql`.
 3. Write a nonempty, one-line `justification` explaining why the migration exists.
 4. Run both checks below and include the SQL/lock changes in the same PR.
+   `make staged-migrations` checks the lock against the staged files, without the baseline.
 
 An unlisted new migration fails, as does a stale lock entry, invalid/duplicate
 JSON key, malformed filename, duplicate number or checksum mismatch. Byte changes
@@ -109,6 +110,16 @@ column without a default. Ship expand first, contract later. When the check
 matches an unrelated use of a generic name, acknowledge it in the migration with
 `-- rollback-safe-drop: <name>`. The check reads only this repository; a column
 two-web-next still reads needs the same care.
+
+## Website views
+
+`sql/web_v1.sql` and its copy in `crates/store/sql` define the views the website
+reads, but no deploy runs either file on an existing database. A pull request that
+edits a view there also needs a migration that replaces the view, or production
+keeps the old one. `0515_two_rank_web_views.sql` is the pattern: `CREATE OR REPLACE
+VIEW`, only where the view exists, so owner, grants and columns stay. A test in
+`crates/cutover/tests/support/two_rank_web_views.rs` compares its three views with
+both files.
 
 ## Existing migration changes
 

@@ -58,9 +58,6 @@ struct ConnectPlan {
     everyone: PermissionOverwrite,
 }
 
-const PAUSED: &str = "Voice rooms are paused: Discord refused the bot credential. \
-                      Fix the token, then restart the bot.";
-const WARMING: &str = "The voice worker isn't warmed up yet — try again in a moment.";
 const NEEDS_MANAGE_ROLES: &str = "I can't change who can join this room: I need the Manage Roles \
                                   permission on it. Ask an admin to check my permissions.";
 
@@ -181,8 +178,7 @@ fn owner_gate_refusal(error: OwnershipError, name: &str) -> String {
         OwnershipError::ActorNotInRoom => {
             format!("You need to be in the room to use /{name}.")
         }
-        _ => "Something's off with this room's membership data — leave and rejoin, then try again."
-            .to_owned(),
+        _ => MEMBERSHIP_REPLY.to_owned(),
     }
 }
 
@@ -291,7 +287,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let (channel, room, members, bot_permissions) = {
             let live = self.live.read_state();
             if !live.ready {
-                return Err((WARMING.to_owned(), EmbedKind::Warn));
+                return Err((NOT_WARM_REPLY.to_owned(), EmbedKind::Warn));
             }
             let Some(channel) = live
                 .members
@@ -358,7 +354,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         command: PrivacyCommand,
     ) -> (String, EmbedKind) {
         if self.halted {
-            return (PAUSED.to_owned(), EmbedKind::Danger);
+            return (PAUSED_REPLY.to_owned(), EmbedKind::Danger);
         }
         let (channel, room, bot_permissions) =
             match self.owned_room(actor_id, is_admin, command.name()) {
@@ -366,11 +362,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 Err(refusal) => return refusal,
             };
         let Ok(state) = self.privacy_state(&room, actor_id, actor_display) else {
-            return (
-                "This room's privacy settings look corrupt. Ask an admin to check /setup."
-                    .to_owned(),
-                EmbedKind::Danger,
-            );
+            return (PRIVACY_CORRUPT_REPLY.to_owned(), EmbedKind::Danger);
         };
         match command {
             PrivacyCommand::Private => self.apply_private(channel, state, bot_permissions),
@@ -385,11 +377,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         bot_permissions: Option<Permissions>,
     ) -> (String, EmbedKind) {
         let Ok(plan) = state.make_private() else {
-            return (
-                "This room's privacy settings look corrupt. Ask an admin to check /setup."
-                    .to_owned(),
-                EmbedKind::Danger,
-            );
+            return (PRIVACY_CORRUPT_REPLY.to_owned(), EmbedKind::Danger);
         };
         // A private room whose Discord overwrite no longer denies Connect
         // (edited by hand, or a crash between the write and its record) is

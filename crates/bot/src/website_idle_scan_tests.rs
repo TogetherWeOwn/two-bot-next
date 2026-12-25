@@ -32,7 +32,7 @@ async fn discord(truth: &Truth) -> MockRest {
             return ScriptedResponse::json(200, json!(page));
         }
         if request.path.ends_with("/guilds/2222") {
-            let rungs = ["Bot", "Prospect", "Member", "Soldier", "Veteran", "Legend"];
+            let rungs = ["Bot", "Prospect", "Member"];
             let roles: Vec<_> = rungs
                 .iter()
                 .enumerate()
@@ -77,7 +77,7 @@ async fn database() -> Option<TestDatabase> {
 
 async fn tick(kind: Kind, db: &TestDatabase, rest: &ActionExecutor, lane: &ObservationLane) {
     let (_stop, shutdown) = watch::channel(false);
-    run_once(kind, db.pool(), rest, GUILD, lane, &shutdown, true)
+    run_once(kind, db.pool(), rest, GUILD, lane, &shutdown)
         .await
         .unwrap();
 }
@@ -137,29 +137,3 @@ async fn idle_counter_replay_matches_a_scan_every_tick() {
 }
 
 const _: () = assert!(24 * 60 * 60 / ROSTER_RECONCILE_INTERVAL.as_secs() <= 96);
-
-/// Freshness before grants: a stale roster that looks non-nested is rescanned
-/// first; Discord has since fixed the member, so nothing is granted.
-#[tokio::test]
-async fn rank_rescans_a_stale_roster_before_deciding_to_grant() {
-    let Some(db) = database().await else { return };
-    let truth = truth();
-    truth.lock().unwrap()[2].2 = vec!["11", "12"];
-    let mock = discord(&truth).await;
-    let stale = RosterMember {
-        user_id: "3".into(),
-        is_bot: false,
-        roles: vec!["12".into()],
-    };
-    let seeded = CounterRoster {
-        guild: GUILD.to_owned(),
-        started_at: Instant::now() - MAX_SHARED_ROSTER_AGE - Duration::from_secs(1),
-        generation: 0,
-        members: vec![stale],
-    };
-    let lane = ObservationLane::with_watch(Some(seeded), Box::leak(Box::default()));
-    tick(Kind::Rank, &db, &rest(&mock), &lane).await;
-    assert_eq!(scans(&mock), 1);
-    assert!(mock.requests().iter().all(|r| r.method == "GET"));
-    db.close().await.unwrap();
-}

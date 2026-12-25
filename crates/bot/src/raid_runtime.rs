@@ -49,10 +49,10 @@ const SETTINGS_READ_MAX: Duration = Duration::from_millis(1500);
 
 const THRESHOLD_KEY: &str = "TWO_RAID_JOIN_THRESHOLD";
 const WINDOW_KEY: &str = "TWO_RAID_WINDOW_SECONDS";
-const CHANNEL_KEY: &str = "DISCORD_STAFF_ALERT_CHANNEL_ID";
+pub(crate) const CHANNEL_KEY: &str = "DISCORD_STAFF_ALERT_CHANNEL_ID";
 const SETTING_KEYS: [&str; 3] = [THRESHOLD_KEY, WINDOW_KEY, CHANNEL_KEY];
 
-fn is_snowflake(value: &str) -> bool {
+pub(crate) fn is_snowflake(value: &str) -> bool {
     (17..=20).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -324,6 +324,7 @@ impl RaidDelivery {
             repeat = alert.repeat,
             member_ids = ?alert.member_ids,
             truncated = alert.truncated,
+            count_only = alert.count_only,
             "raid_alert"
         );
         let Some(channel) = channel else {
@@ -533,12 +534,20 @@ pub(crate) fn join_on_shutdown(
     })
 }
 
+/// One queued join. The bot must not record who joined in an [`Self::Unrecorded`]
+/// one, so the queue does not know it either.
+#[derive(Debug)]
+enum Joined {
+    Recorded(JoinObservation),
+    Unrecorded { guild_id: u64, joined_at_ms: i64 },
+}
+
 struct RaidWorker<S> {
     guild_id: u64,
     settings: S,
     delivery: RaidDelivery,
     watch: RaidWatch,
-    joins: mpsc::Receiver<JoinObservation>,
+    joins: mpsc::Receiver<Joined>,
     shutdown: Arc<WorkerShutdown>,
 }
 
@@ -573,21 +582,31 @@ impl<S: CheckedSettingsSource> RaidWorker<S> {
         }
     }
 
-    async fn handle(&mut self, join: JoinObservation) {
-        if join.guild_id != self.guild_id {
+    async fn handle(&mut self, join: Joined) {
+        let (Joined::Recorded(JoinObservation { guild_id, .. })
+        | Joined::Unrecorded { guild_id, .. }) = join;
+        if guild_id != self.guild_id {
             return;
         }
+        let guild = guild_id.to_string();
         // The source logs state changes. Drop before updating the watch, so a
         // refused join cannot contribute to a later alert or consume cooldown.
         let Ok(settings) = self.settings.try_current().await else {
             return;
         };
-        let Some(alert) = self.watch.observe(
-            &join.guild_id.to_string(),
-            &join.member_id.to_string(),
-            join.joined_at_ms,
-            settings.tuning,
-        ) else {
+        let alert = match join {
+            Joined::Recorded(join) => self.watch.observe(
+                &guild,
+                &join.member_id.to_string(),
+                join.joined_at_ms,
+                settings.tuning,
+            ),
+            Joined::Unrecorded { joined_at_ms, .. } => {
+                self.watch
+                    .observe_unrecorded(&guild, joined_at_ms, settings.tuning)
+            }
+        };
+        let Some(alert) = alert else {
             return;
         };
         self.delivery
@@ -598,7 +617,7 @@ impl<S: CheckedSettingsSource> RaidWorker<S> {
 
 /// The pipeline-facing half: queue only, never block.
 pub struct RaidRuntime {
-    joins: mpsc::Sender<JoinObservation>,
+    joins: mpsc::Sender<Joined>,
     shutdown: Arc<WorkerShutdown>,
 }
 
@@ -625,14 +644,28 @@ impl RaidRuntime {
 
 impl JoinObserver for RaidRuntime {
     fn observe_join(&self, join: JoinObservation) {
+        self.queue(Joined::Recorded(join));
+    }
+
+    fn observe_unrecorded_join(&self, guild_id: u64, joined_at_ms: i64) {
+        self.queue(Joined::Unrecorded {
+            guild_id,
+            joined_at_ms,
+        });
+    }
+}
+
+impl RaidRuntime {
+    fn queue(&self, join: Joined) {
         match self.joins.try_send(join) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(join)) => {
                 metrics::global().raid_dropped_join(JoinQueueDropReason::QueueFull);
-                warn!(
-                    member_id = join.member_id,
-                    "raid watch queue full; join not observed"
-                );
+                let member_id = match join {
+                    Joined::Recorded(join) => Some(join.member_id),
+                    Joined::Unrecorded { .. } => None,
+                };
+                warn!(member_id, "raid watch queue full; join not observed");
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 metrics::global().raid_dropped_join(JoinQueueDropReason::QueueClosed);

@@ -1164,6 +1164,15 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         }
     }
 
+    /// See [`Pipeline::restore_voice_rooms`].
+    pub fn restore_voice_rooms(
+        &self,
+        guild_id: Snowflake,
+        rooms: impl IntoIterator<Item = (Snowflake, Snowflake)>,
+    ) {
+        self.pipeline.restore_voice_rooms(guild_id, rooms);
+    }
+
     /// Declare whether the shard feeding this pipeline subscribed
     /// `MESSAGE_CONTENT`; message lengths are measured only when it did.
     pub fn set_message_content_delivered(&self, delivered: bool) {
@@ -1204,6 +1213,13 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.facts.drain().await
     }
 
+    /// Facts lost to a full queue so far, per family. `None` when the queue
+    /// is poisoned. See [`DeferredCommunityFacts::dropped_counts`].
+    #[must_use]
+    pub fn dropped_facts(&self) -> Option<(u64, u64, u64)> {
+        self.facts.dropped_counts().ok()
+    }
+
     /// Whether a dispatch can write community facts or awards outside the
     /// funnel transaction. Treat an unreadable facts state as armed.
     #[must_use]
@@ -1231,6 +1247,22 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
     /// Register the post-funnel join observer (raid watch). First wins.
     pub fn set_join_observer(&self, observer: std::sync::Arc<dyn crate::pipeline::JoinObserver>) {
         self.pipeline.set_join_observer(observer);
+    }
+
+    /// See [`crate::pipeline::JoinObserver::observe_unrecorded_join`].
+    pub fn observe_unrecorded_join(&self, guild_id: u64, joined_at_ms: i64) {
+        self.pipeline
+            .observe_unrecorded_join(guild_id, joined_at_ms);
+    }
+
+    /// See [`crate::pipeline::AuditEntryObserver::observe_unrecorded_audit_entry`].
+    pub fn observe_unrecorded_audit_entry(
+        &self,
+        entry: crate::pipeline::AuditLogObservation,
+        executor_on_record: bool,
+    ) {
+        self.pipeline
+            .observe_unrecorded_audit_entry(entry, executor_on_record);
     }
 
     /// Register the audit-entry observer (containment watch). First wins.

@@ -1,6 +1,7 @@
 //! Atomic beacon creation budget across gateway workers and process restarts.
 
 use crate::lobby_beacon::{Timing, BEACON_MEMBER_COOLDOWN_SECONDS};
+use crate::privacy::lock_member_change;
 use sqlx::PgPool;
 
 pub struct BeaconSettings {
@@ -78,6 +79,20 @@ pub async fn load_open(pool: &PgPool, guild: u64) -> Result<Vec<StoredBeacon>, s
         .collect())
 }
 
+/// Starters of open cards who opted out after the card was created. Their
+/// opt-out may have come from another process, such as the operator tool.
+pub async fn opted_out_starters(pool: &PgPool, guild: u64) -> Result<Vec<u64>, sqlx::Error> {
+    let starters: Vec<String> = sqlx::query_scalar(
+        "SELECT starter_id FROM lobby_beacons b WHERE guild_id=$1 AND status='open'
+         AND EXISTS (SELECT FROM privacy_opt_out_audit a WHERE a.guild_id=$1
+                     AND a.member_id=b.starter_id AND a.opted_out_at >= b.created_at)",
+    )
+    .bind(guild.to_string())
+    .fetch_all(pool)
+    .await?;
+    Ok(starters.iter().filter_map(|id| snowflake(id)).collect())
+}
+
 fn snowflake(value: &str) -> Option<u64> {
     value.parse().ok().filter(|&id| id != 0)
 }
@@ -90,7 +105,8 @@ pub struct Scope {
 }
 
 /// Reserve one channel/starter pair. A successful result's boolean indicates
-/// whether this creation owns the guild's role notification budget.
+/// whether this creation owns the guild's role notification budget. A starter
+/// who opted out of analytics gets no card, because a card needs a stored row.
 pub async fn reserve(
     pool: &PgPool,
     scope: &Scope,
@@ -99,6 +115,7 @@ pub async fn reserve(
     starter: u64,
 ) -> Result<Option<bool>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    lock_member_change(&mut tx, &scope.guild.to_string(), &starter.to_string()).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("lobby-beacon:{}", scope.guild))
         .execute(&mut *tx)
@@ -111,6 +128,7 @@ pub async fn reserve(
              WHERE EXISTS (SELECT FROM lobby_beacon_settings WHERE guild_id=$2 AND beacon_channel_id=$5
                            AND opt_in_role_id=$8 AND auto_beacon_enabled AND NOT ($3=ANY(excluded_channel_ids)))
              AND NOT EXISTS (SELECT FROM member_beacon_opt_outs WHERE guild_id=$2 AND member_id=$4)
+             AND NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id=$2 AND member_id=$4)
              AND NOT EXISTS (SELECT FROM retention_deletion_requests
                              WHERE guild_id=$2 AND user_id=$4 AND status='pending')
              AND NOT EXISTS (SELECT FROM lobby_beacons WHERE guild_id=$2 AND starter_id=$4 AND created_at > now()-make_interval(secs => $7))
@@ -150,6 +168,8 @@ pub async fn cancel(pool: &PgPool, guild: u64, id: u64) -> Result<(), sqlx::Erro
     Ok(())
 }
 
+/// Save a card's progress. Closing it deletes the row if the starter opted
+/// out while it was open: the opt-out left it so the card could be closed.
 pub async fn record_progress(
     pool: &PgPool,
     guild: u64,
@@ -158,6 +178,11 @@ pub async fn record_progress(
     sparked: bool,
     closed: bool,
 ) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // Wait for a running opt-out before the statements below read its receipt.
+    sqlx::query("LOCK TABLE lobby_beacons IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "UPDATE lobby_beacons SET peak_humans=$3, sparked=$4,
            status=CASE WHEN $5 THEN 'closed' ELSE status END,
@@ -169,8 +194,20 @@ pub async fn record_progress(
     .bind(i32::try_from(peak).unwrap_or(i32::MAX))
     .bind(sparked)
     .bind(closed)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    if closed {
+        sqlx::query(
+            "DELETE FROM lobby_beacons b WHERE guild_id=$1 AND id=$2 AND status='closed'
+             AND EXISTS (SELECT FROM privacy_opt_out_audit a WHERE a.guild_id=$1
+                         AND a.member_id=b.starter_id AND a.opted_out_at >= b.created_at)",
+        )
+        .bind(guild.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

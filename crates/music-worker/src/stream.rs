@@ -153,7 +153,16 @@ pub fn track(
     let result = if output.is_closed() { Ok(()) } else { result };
     let mut play = playback.blocking_lock();
     let ended = runtime.block_on(play.stop()).map_err(|_| Failure::Audio);
-    match (result.and(ended), client.refused()) {
+    let result = result.and(ended);
+    if result.is_err() && client.needs_session_id() {
+        tracing::error!(
+            event = "music_app_id_unusable",
+            slot = std::env::var("MUSIC_IDENTITY").ok(),
+            "NNTune gave a fixed grant, but this slot's MUSIC_BOT_APP_<slot> is missing or malformed"
+        );
+        return Err(Failure::Config);
+    }
+    match (result, client.refused()) {
         (Err(_), Some(status)) => {
             tracing::warn!(event = "music_nntune_refused", status = status.as_u16());
             Err(Failure::Refused)
@@ -216,13 +225,10 @@ async fn cancelling_the_first_range_retry_releases_the_active_grant() {
     );
 }
 
+/// Plays the fixture track without reading its audio, for the result and the log.
 #[cfg(test)]
-#[tokio::test]
-async fn account_refusal_ends_the_track_once_with_one_bounded_log() {
-    use std::{
-        io::Write,
-        sync::{atomic::Ordering, Mutex as Shared},
-    };
+async fn logged(client: Arc<Client>) -> (String, Vec<serde_json::Value>, String) {
+    use std::{io::Write, sync::Mutex as Shared};
 
     struct Capture(Arc<Shared<Vec<u8>>>);
 
@@ -236,6 +242,33 @@ async fn account_refusal_ends_the_track_once_with_one_bounded_log() {
         }
     }
 
+    let (send, _receive) = tokio::sync::mpsc::channel(1);
+    let output = Arc::new(Shared::new(Vec::new()));
+    let capture = output.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || Capture(capture.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            track(client, &fixture::track(), Duration::ZERO, send, |_| {})
+        })
+    })
+    .await
+    .unwrap();
+    let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    let events = output
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+        .collect();
+    (format!("{result:?}"), events, output)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn account_refusal_ends_the_track_once_with_one_bounded_log() {
+    use std::sync::atomic::Ordering;
+
     for (start, heartbeat, refusal) in [
         (Some(401), None, Some(401)),
         (Some(403), None, Some(403)),
@@ -247,36 +280,61 @@ async fn account_refusal_ends_the_track_once_with_one_bounded_log() {
         let refused = refusal.is_some();
         let audio = fixture::Audio::new(None);
         let (client, _, _, plays) = fixture::refusing(audio, start, heartbeat);
-        let (send, _receive) = tokio::sync::mpsc::channel(1);
-        let output = Arc::new(Shared::new(Vec::new()));
-        let capture = output.clone();
-        let player = client.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let subscriber = tracing_subscriber::fmt()
-                .json()
-                .with_writer(move || Capture(capture.clone()))
-                .finish();
-            tracing::subscriber::with_default(subscriber, || {
-                track(player, &fixture::track(), Duration::ZERO, send, |_| {})
-            })
-        })
-        .await
-        .unwrap();
+        let (result, events, output) = logged(client.clone()).await;
         let expected = if refused { "Refused" } else { "Audio" };
-        assert_eq!(format!("{result:?}"), format!("Err({expected})"));
+        assert_eq!(result, format!("Err({expected})"));
         let case = (start, heartbeat);
         assert_eq!(plays.load(Ordering::Relaxed), 1, "{case:?}");
         let status = refusal.map(|code| axum::http::StatusCode::from_u16(code).unwrap());
         assert_eq!(client.refused(), status, "{case:?}");
-        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        let events: Vec<serde_json::Value> = output
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
-            .collect();
-        let logged = refusal
+        let expected = refusal
             .map(|status| serde_json::json!({"event": "music_nntune_refused", "status": status}));
-        assert_eq!(events, Vec::from_iter(logged), "{case:?}");
+        assert_eq!(events, Vec::from_iter(expected), "{case:?}");
         for secret in ["ntk_", "fixture", "10000000-"] {
+            assert!(!output.contains(secret), "{output}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_fixed_grant_without_an_app_id_reports_the_setting_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The grant is unusable in both cases, but only the first lacks the app ID.
+    for (session, failure) in [
+        (None, "Config"),
+        (Some("0123456789abcdef0123456789abcdef"), "Audio"),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut client = Client::new("https://api.nntune.com", "ntk_fixture").unwrap();
+        if let Some(id) = session {
+            client = client.with_session_id(id).unwrap();
+        }
+        let client = client.with_fixture(move |request| {
+            assert_eq!(request.url().path(), "/v1/plays");
+            seen.fetch_add(1, Ordering::Relaxed);
+            let grant = serde_json::json!({
+                "grant": "fixture-grant", "play_id": "fixture-play", "lease_epoch": 1,
+                "expires_at": 0, "lease_expires_at": 0, "heartbeat_interval_secs": null,
+                "stream_url": format!("https://stream.nntune.com/play/{}", fixture::track().recording_mbid),
+            });
+            Ok(axum::http::Response::new(grant.to_string()).into())
+        });
+        let (result, events, output) = logged(Arc::new(client)).await;
+        assert_eq!(result, format!("Err({failure})"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let mut report = serde_json::json!({
+            "event": "music_app_id_unusable",
+            "message": "NNTune gave a fixed grant, but this slot's MUSIC_BOT_APP_<slot> is missing or malformed",
+        });
+        if let Ok(slot) = std::env::var("MUSIC_IDENTITY") {
+            report["slot"] = slot.into();
+        }
+        let expected = session.is_none().then_some(report);
+        assert_eq!(events, Vec::from_iter(expected));
+        for secret in ["ntk_", "fixture", "10000000-", "nntune.com"] {
             assert!(!output.contains(secret), "{output}");
         }
     }

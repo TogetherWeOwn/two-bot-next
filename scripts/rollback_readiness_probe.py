@@ -53,8 +53,14 @@ READYZ_STATES = ("ready", "starting", "down")
 READYZ_REQUIRED = ("process", "gateway", "database", "token_invalid")
 READYZ_ALLOWED = frozenset({"process", "gateway", "database", "token_invalid"})
 READYZ_PARKED = {"gateway": ("down", "starting")}
+# Sequences of tables that backups exclude. A fresh restore target restarts them.
+EXCLUDED_ID_USED_OUTSIDE_DATABASE = {
+    ("gateway_onboarding_jobs", "id"): False,
+    ("music_favorites", "id"): True,
+    ("music_playlists", "id"): True,
+}
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
-# guild_settings_version_seq (guarded by to_regclass), mirroring the restore
+# allocators that exist, mirroring STANDALONE_SEQUENCES of the restore
 # (crates/core/src/backup/dump.rs). Also reports whether last_value is readable:
 # pg_sequences reports NULL both for "never called" and "no privilege".
 SEQUENCES_QUERY = """\
@@ -69,9 +75,11 @@ FROM (SELECT table_name, column_name,
       FROM information_schema.columns
       WHERE table_schema = current_schema()
       UNION ALL
-      SELECT 'guild_settings' AS table_name, 'version' AS column_name,
-             format('%I.%I', current_schema(), 'guild_settings_version_seq') AS seq
-      WHERE to_regclass('guild_settings_version_seq') IS NOT NULL) t
+      SELECT table_name, column_name, format('%I.%I', current_schema(), seq)
+      FROM (VALUES ('guild_settings', 'version', 'guild_settings_version_seq'),
+                   ('guild_settings', 'cas_version', 'guild_settings_cas_seq'))
+           AS standalone (table_name, column_name, seq)
+      WHERE to_regclass(seq) IS NOT NULL) t
 JOIN pg_sequences s ON format('%I.%I', s.schemaname, s.sequencename) = t.seq
 WHERE t.seq IS NOT NULL;
 """
@@ -276,7 +284,8 @@ def load_live_sequences(path):
         if (not isinstance(row, dict)
                 or not all(isinstance(row.get(k), str) for k in ("table", "column", "sequence"))
                 or not isinstance(row.get("readable"), bool)
-                or not (row.get("last_value") is None or is_int(row["last_value"], low=-I64_MAX - 1))):
+                or "last_value" not in row
+                or not (row["last_value"] is None or is_int(row["last_value"], low=-I64_MAX - 1))):
             raise ProbeError(f"{path} row {row!r:.80} does not match the SEQUENCES_QUERY shape")
     if not rows:
         raise ProbeError("live query returned no sequences: wrong database, schema or role")
@@ -306,27 +315,34 @@ def check_sequences(manifest, rows):
     modern = "sequenceMarks" in manifest
     marks = sequence_positions(manifest.get("sequenceMarks", []), tables)
     legacy = manifest.get("sequences", {})
-    problems = []
+    problems, exempt = [], []
     for row in rows:
         key = (row["table"], row["column"])
         where = ".".join(key)
         mark, called, increment = marks.get(key, (None, True, 1))
-        if not modern:
+        # Legacy marks never go below zero, and the CAS allocator counts down from -1.
+        if not modern and key != ("guild_settings", "cas_version"):
             mark = legacy.get(key[0], manifest["eventsSequence"] if key == ("events", "id") else None)
-        if row["table"] not in tables:
+        excluded = row["table"] not in tables
+        if excluded and key not in EXCLUDED_ID_USED_OUTSIDE_DATABASE:
             problems.append(f"{where} (table not in the backup)")
         elif not row["readable"]:
             problems.append(f"{where} (no SELECT/USAGE on {row['sequence']})")
+        elif excluded and EXCLUDED_ID_USED_OUTSIDE_DATABASE[key] and row["last_value"] is not None:
+            problems.append(f"{where} (live {row['last_value']}, not in the backup, a fresh target would reuse ids)")
+        elif excluded:
+            exempt.append(where)
         elif mark is None:
             problems.append(f"{where} (no manifest high-water)")
         elif (live := row["last_value"]) is not None and (
                 (live - mark) * increment > 0 or (live == mark and not called)):
             direction = "=" if live == mark else (">" if increment > 0 else "<")
-            problems.append(f"{where} (live {row['last_value']} {direction} manifest {mark}, would rewind)")
+            problems.append(f"{where} (live {row['last_value']} {direction} manifest {mark}, would rewind, take a new backup)")
     if problems:
         shown = ", ".join(problems[:3]) + (f", +{len(problems) - 3} more" if len(problems) > 3 else "")
         raise ProbeError(f"{len(problems)} of {len(rows)} live sequences not covered: {shown}")
-    return f"manifest covers all {len(rows)} live sequences"
+    covered = f"manifest covers all {len(rows) - len(exempt)} live sequences"
+    return covered + (f", excluded and safe to restart: {', '.join(exempt)}" if exempt else "")
 
 
 def staging_readyz_url(url):

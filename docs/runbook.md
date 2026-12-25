@@ -2259,6 +2259,20 @@ output private.
 | `unknown` | The table is empty. Erasure deletes choices, so this does not show that nobody chose. Treat it as ruling out rollback unless the release record shows that no build that lets members choose ever served. |
 | `unavailable` | The table exists but the plan login cannot read it. Treat it as ruling out rollback. |
 
+##### Community activity records before their first expiry
+
+`community_facts` has no age limit until the release that adds one, and the first run after that deploy deletes old rows
+for good. This counts them first, through the same private path:
+
+```sh
+python3 scripts/deletion_status.py production --report community-facts
+```
+
+Each class shows `total`, `eligible` (what a run at `as_of` would delete) and `unreadable` (dates that cannot be read, which
+are kept). `eligible` changes daily, so read it close to the deploy. `provisional` names the class whose retention
+period Privacy is still reviewing. The v12 date is fixed in the code, and a difference from `wrangler/wrangler.toml`
+shows `unavailable`. Staging has no v12 date, so a Staging reading uses the earlier limits only.
+
 #### Staging check for servers the bot left
 
 A queue count misses a server that removed the bot while it was down. `staging-absence-check.yml` runs
@@ -2998,11 +3012,15 @@ Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A n
 
 No one needs to read a ticket to settle its period, and neither does the bot. If an opening is interrupted, recovery looks at the channel's `last_message_id` after 15 minutes. If the channel never held a message, the notice did not arrive, and recovery deletes the channel. Otherwise the notice may have arrived, so recovery posts the same notice again and waits for Discord's receipt.
 
+If another call of the bot has the send lane, an opening waits up to 6 seconds before each of its calls. It sends nothing after that. Without a channel it gives its reservation up. With a channel it deletes the channel as soon as the lane is free. An opening that was undone starts no cooldown, so the member can press again at once.
+
 ### Before migration 0514 and any rollback past it
 
 A build without migration `0514`, called an old build here, does not know where an open two-year ticket keeps its channel. If a production deploy fails, the [rollback job](production-deploy.md#recovery) can put back the Worker version and the container image that served before, without asking anyone. That is an old build, and the migration stays. The job does not recover from every failure, so check what production serves after a failed deploy. A release that adds `0514` may therefore go out only while a rollback would be safe.
 
 Do steps 1 to 3 before you merge that release, and again before any rollback by hand. If one of them fails, do not merge and do not roll back. Use [the recovery path](#if-the-rollback-is-not-allowed) instead.
+
+[#3489](https://github.com/TogetherWeOwn/two-bot-next/pull/3489) was that release. It merged on 23 December 2026, was deployed the same day and passed the checks in step 4. What this section says about the merge is its record now. Two rules were different for it, and part of step 1 [is still owed before Tickets goes live](#what-may-wait-until-tickets-goes-live). A rollback by hand still needs all of steps 1 to 3.
 
 The merge also waits for [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482). In a build without it, a server's return cancels its cleanup only for the configured server, so another server can lose its data after it came back. Before the merge, the release record has to show all three of these:
 
@@ -3067,6 +3085,36 @@ History is suspended only if all of this is true. Any other output, an error or 
 
 If one of these is missing, the suspension is not assured and the rollback is not allowed.
 
+#### What may wait until Tickets goes live
+
+[#3489](https://github.com/TogetherWeOwn/two-bot-next/pull/3489) merged without three things from step 1: the list of machines and people with its second reader, the written confirmations, and the `pgrep` check on that list. The [Release Reviewer](https://github.com/TogetherWeOwn/two-bot-next/pull/3489#issuecomment-8008569212) and Privacy & Legal agreed to that. Production refused Tickets and both ticket tables were empty, so there was no ticket channel that a history command could read.
+
+**These three things are still owed.** An old build can read an open two-year ticket, no matter how long ago the release was. So all of this has to be done before a change adds `Tickets` to `LIVE_CLEARED_CAPABILITIES`:
+
+- All of step 1, with the list, its second reader, every confirmation and the `pgrep` check.
+- Each person on the list also confirms the limits in step 4 that go on afterwards. They never run an older build or checkout of `backfill-metadata` again, and they keep `backfill` and `backfill-messages` off on every server with tickets.
+- The release record shows that the fix for [#3557](https://github.com/TogetherWeOwn/two-bot-next/issues/3557) is on `main` and verified.
+
+After that change is deployed, history starts again only as in step 4.
+
+Do all of step 1 also before an import, a restore or SQL brings a ticket or a transcript to production, and before the bot application or the server ID of production changes. With the staging pair, the bot allows every feature, Tickets too.
+
+This command shows whether production still has no ticket. It is the preflight of step 2 with the totals of both tables, read in the same read-only snapshot. If `all_tickets` or `all_transcripts` is not 0 before Tickets goes live, do all of step 1 at once.
+
+```sh
+awk '/^ROLLBACK;$/ { print "SELECT (SELECT count(*) FROM public.tickets) AS all_tickets, (SELECT count(*) FROM public.ticket_transcripts) AS all_transcripts;" } { print }' sql/ticket_transcript_preflight.sql |
+  PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -h <host> -p 5432 -U <login> -d <database> -v v12_effective_at=2026-12-02T10:21:42Z -f -
+```
+
+**How #3489 merged.** The 10-minute limit in step 2 did not apply to that merge. The release record had to show these two things instead:
+
+- **A fresh count right before the merge.** A read-only preflight with both totals showed 0 tickets and 0 transcripts.
+- **Evidence that no ticket could be written from that count until `0514` was applied.** The serving build and the merged build both refuse Tickets for the live bot application and server ID, and those had to stay the same. In the bot, only the Tickets feature adds rows to these tables. The deploy imports no data and restores no backup, and `0514` changes only the schema. The history workflow was disabled and drained. No `rollback-delta import`, restore or other manual write was running, and none was allowed. No session held a write lock on either table. This is no lock against someone whose login can write. So the count was repeated after the deploy, and both totals were still 0.
+
+Everything else in steps 1 to 3 applied in full, also every retention deadline and the 2 hours in step 3. `V12_EFFECTIVE_AT` stayed set. With a proof missing or a total above 0, all of step 1 would have applied before the merge.
+
+This exception is used up. A rollback by hand needs all of step 1 and a preflight that is less than 10 minutes old.
+
 #### 2. Take a fresh preflight
 
 Use a login that belongs only to `two_bot_migrator_ro`. The query runs in a read-only transaction and prints counts and times only. It names no server, ticket or member, and it reads no message or transcript text:
@@ -3077,7 +3125,7 @@ PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -h <host> -p 5432 -U <login> 
 
 The reading allows a release or a rollback only if all of this is true:
 
-- `as_of` is less than 10 minutes old when you decide.
+- `as_of` is less than 10 minutes old when you decide. Only the merge of #3489 had [another rule](#what-may-wait-until-tickets-goes-live) for this.
 - `unresolved` is 0 in every row. It counts openings whose notice is not settled, with or without a transcript. One that has just started settles within seconds, so read again. `interrupted` ones are 15 minutes or older. The bot recovers them by itself, usually within 5 minutes, and waits up to an hour between tries after repeated failures. If one stays, find out why before you go on. Do not edit the row.
 - `undecided` is 0. Cleanup never deletes these transcripts.
 - `ticket_channels_read` is 0. Any other number means that a history command has read a ticket channel. Stop and tell Privacy & Legal.
@@ -3178,6 +3226,66 @@ An old build posts its own 90-day notice in any open ticket whose channel is in 
 - Do not go back to the legacy bot while two-year tickets exist. Its cleanup deletes transcripts at 90 days.
 
 TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
+
+## Opt-out requests
+
+[`/privacy opt-out` asks for a review](privacy.md#privacy-opt-out-asks-for-a-review) in
+production. The bot posts each request to `DISCORD_STAFF_ALERT_CHANNEL_ID` with the member's
+name and ID. The bot stores nothing about it, so the post is the only record. The member's
+activity keeps counting until the server owner decides.
+
+1. The server owner asks the member privately which right they mean. Do not ask where they
+   live. Keep the details out of the channel, logs and the `--actor` label.
+2. If the request is declined, tell the member the reason and that they can reply for another
+   review or email legal@two.gg. Change nothing in the bot. Their activity keeps counting.
+3. If it is approved, opt the member out. This deletes their stored analytics and
+   stops new ones. Without `--actor` and `--execute` it only shows the state.
+
+   ```sh
+   cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
+     --allow-live-guild
+   cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
+     --actor operator:owner-approved --execute --allow-live-guild
+   ```
+
+4. Tell the member. `/privacy status` then shows them as opted out.
+
+### If staff learn that a member lives in the EU, EEA or UK
+
+This applies however staff learn it. Do not ask for it, work it out from other data or write
+it down. Tell the server owner privately, who handles the membership. If the owner decides to
+erase the member's data, an operator uses the two existing tools:
+
+- For the bot, the [erasure procedure](privacy.md#procedure) with `two-bot erase-member`.
+- For the website, `bin/erase-member.mjs` in the two-web-next repository. It is a dry run
+  unless `--apply` is given.
+
+Nothing in the bot does any of this automatically.
+
+### After the opt-out policy release
+
+Production sets `OPT_OUT_POLICY_EFFECTIVE_AT` to `2026-12-23T23:18:33Z` in `wrangler/wrangler.toml`.
+Version 16 of the Privacy Policy, the updated Terms and the note on what changed were live
+before that time.
+
+Before the release, confirm that `DISCORD_STAFF_ALERT_CHANNEL_ID` names a channel that the
+server owner reads and the bot can post in. Without one, members are told that nobody has
+their request. After the release:
+
+1. Check that the new process logged `command_registry_published`. The bot publishes all
+   commands when it starts, so the new `opt-out` description needs no separate step.
+2. Check both choices with a staff account that is not opted out. Neither writes anything, so
+   no member data changes. Run `/privacy status` before and after each one. It has to say
+   the same.
+   - `/privacy opt-out`, then **Keep counting**. The reply says that nothing changed.
+   - `/privacy opt-out`, then **Ask for a review**. The reply says that the server owner has
+     it, and the post is in the staff channel. Delete the post afterwards.
+3. Check with an account that was already opted out that `/privacy opt-out` still says so.
+
+To turn it off, revert the release that set the variable, so that the command description
+changes back too. `/privacy opt-out` then opts members out at once again, and choices that
+are still open do nothing. The published policy describes the review, so change the policy
+first.
 
 ## Persisted ownership control
 
@@ -3285,7 +3393,7 @@ previously healthy version from your deployment record; never silently choose
 
 `.github/workflows/staging-migrate.yml` (manual, staging-only, no production
 path) runs `staging-migrate --plan|--apply` from `crates/cutover/src/bin/staging_migrate.rs`.
-It embeds two migration chains through the SQLx **0.9.0 library** (no
+It embeds two migration chains through the SQLx **0.9.1 library** (no
 `sqlx-cli`; the pin is asserted against `Cargo.lock`): this crate's
 migrations (ledger `public._sqlx_migrations`) and the store migrations from
 `two-bot-store` (ledger `public._two_bot_migrations`, the chain the DML-only
@@ -3519,6 +3627,29 @@ in one transaction. Same-session sequences at/below the committed sequence are
 duplicates, not replayed effects. Checkpoint I/O is bounded by the smaller of
 5 seconds and one-quarter of the HELLO heartbeat interval, with readiness
 `starting` while it runs. Initialization/hydration has a different budget.
+
+A burst that fills the 64-event dispatch queue pauses reading
+(`gateway_backlog_full`). The full queue alone does not restart the bot. A
+handler that makes no progress for 20 seconds does: `gateway_failed` gives the
+reason `dispatch I/O deadline exceeded`. What happens to member presses:
+
+- **Queue full, connection kept:** presses run in order. One that waits past
+  Discord's 3-second reply limit can go unanswered.
+- **RESUME accepted:** Discord replays what came after the last event the bot
+  read or, after a restart, the last one it saved. If the bot stopped after an
+  action ran but before its sequence was saved, that action can run twice.
+- **Session replaced:** events the bot had not read can be lost. After a restart,
+  so can events it had read but not saved. This happens when Discord refuses
+  RESUME. The bot can also ask for a new session after an accepted RESUME
+  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)).
+
+No counter reports that last loss. `two_bot_gateway_missed_events_total` finds
+gaps only inside one session, so it stays flat when the session is replaced.
+`two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
+`two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
+loss possible but does not prove it. A restart resets all three. Report possible
+loss without a number. [#3629](https://github.com/TogetherWeOwn/two-bot-next/issues/3629)
+tracks a dedicated signal.
 
 Close codes **4007/4009** discard the checkpoint and construct a fresh shard;
 opcode 9 `d:false` also clears durable state. Twilight owns transport fallback.
@@ -4079,7 +4210,9 @@ only when they use the same authoritative database. A held durable lane does
 not expire or clear on process restart.
 The paced floor is 110 ms (kick floor 350 ms). Sticky message POST and interaction
 callback/edit use single five-second attempts without that pacing path; a sticky
-POST failure releases its claim so later message activity can try again.
+POST that provably left nothing in the channel releases its claim so later message
+activity can try again. A lane refusal is such a proof, and the sticky first waits up
+to 2.5 seconds for the lane.
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 
@@ -4628,7 +4761,7 @@ database error belongs in these facts or command logs.
 
 Pause still requires an unclaimed open row. Resume locks the paused row and
 adds the nonnegative paused span before reopening entries. Extend locks an
-open or paused row, adds the validated duration and preserves its status.
+unclaimed open or paused row, adds the validated duration and preserves its status.
 Unknown/foreign targets, wrong states and invalid deadlines create neither a
 transition nor a success fact. Audit insertion failure rolls back the change
 and returns `Giveaway unavailable; try again later.` without a message refresh.

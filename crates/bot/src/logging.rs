@@ -594,4 +594,32 @@ mod tests {
         assert!(!capture.text().contains("do-not-log-this-query"));
         assert!(!capture.text().contains("access_token"));
     }
+
+    /// Regression for #625: every line from a library named the target `log`.
+    #[test]
+    fn a_library_line_names_the_library_that_wrote_it() {
+        use tracing_log::log::{Level, Record};
+
+        let capture = Capture::default();
+        tracing::subscriber::with_default(capture_subscriber(capture.clone()), || {
+            for target in ["sqlx::query", "hyper::client"] {
+                let record = Record::builder()
+                    .target(target)
+                    .level(Level::Error)
+                    .module_path(Some(target))
+                    .line(Some(7))
+                    .args(format_args!("library line"))
+                    .build();
+                tracing_log::format_trace(&record).unwrap();
+            }
+            tracing::error!(target: "two_bot::jobs", "own line");
+        });
+        let lines = capture.lines();
+        let targets: Vec<_> = lines.iter().map(|line| &line["target"]).collect();
+        assert_eq!(targets, ["sqlx::query", "hyper::client", "two_bot::jobs"]);
+        for line in &lines {
+            let fields = line.as_object().unwrap();
+            assert!(fields.keys().all(|key| !key.starts_with("log.")), "{line}");
+        }
+    }
 }

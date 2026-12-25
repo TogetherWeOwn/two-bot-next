@@ -944,6 +944,35 @@ async fn each_search_waits_only_as_long_as_its_caller() {
     assert_eq!(waits[2], TIMEOUT);
 }
 
+/// Finds one song after this long.
+struct Slow(Duration);
+
+impl MusicControl for Slow {
+    fn search<'a>(&'a self, _: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
+        Box::pin(async {
+            tokio::time::sleep(self.0).await;
+            Ok(vec![song(MBID, "Rain")])
+        })
+    }
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        Box::pin(async { Err(ControlError::Unavailable) })
+    }
+}
+
+/// Regression for #3409: NNTune's live search takes 0.7 to 1.4 seconds, and suggestions gave up
+/// after one. Discord waits three seconds.
+#[tokio::test(start_paused = true)]
+async fn suggestions_wait_for_a_live_search_but_not_past_discords_window() {
+    for (search_ms, songs) in [(700, 1), (1_400, 1), (60_000, 0)] {
+        let start = tokio::time::Instant::now();
+        let search = Arc::new(Slow(Duration::from_millis(search_ms)));
+        let sent = said_to(search, 4, "play", "x").await;
+        let choices = sent.data.unwrap().choices.unwrap();
+        assert_eq!(choices.len(), songs, "after a {search_ms} ms search");
+        assert!(start.elapsed() < Duration::from_secs(3), "{search_ms} ms");
+    }
+}
+
 async fn said(name: &str, option: Json, answer: Option<Reply>) -> String {
     let options: Vec<Json> = option.is_object().then_some(option).into_iter().collect();
     let sub = json!({"name": name, "type": 1, "options": options});

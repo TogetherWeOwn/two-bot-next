@@ -95,6 +95,9 @@ pub const TICKET_OPEN_ID: &str = "two:tickets:open";
 pub const TICKET_CLAIM_ID: &str = "two:tickets:claim";
 /// Ticket close button.
 pub const TICKET_CLOSE_ID: &str = "two:tickets:close";
+/// The two choices that `/privacy opt-out` offers under the opt-out policy.
+pub const PRIVACY_OPT_OUT_KEEP_ID: &str = "two:privacy:opt-out:keep";
+pub const PRIVACY_OPT_OUT_REVIEW_ID: &str = "two:privacy:opt-out:review";
 /// LFG signup select prefix (`src/announcements/discord.ts`).
 pub const LFG_PREFIX: &str = "two:lfg:";
 /// Self-role button/select prefix (`src/selfRoles/plan.ts`).
@@ -200,6 +203,7 @@ pub enum ComponentHandler {
     /// the moderator gate runs in the channel slice, which re-runs the slash
     /// adjudication on the pressing member before any read.
     LockdownPreview,
+    PrivacyOptOut,
     HelpPage,
 }
 
@@ -785,6 +789,12 @@ impl InteractionRouter {
             && self.route_builtin(name, None, None).is_none()
     }
 
+    /// Whether the voice sink's lobby controls are on.
+    #[must_use]
+    pub fn lobby_beacon_enabled(&self) -> bool {
+        self.lobby_beacon.get().is_some()
+    }
+
     fn guild_ok(&self, guild_id: Option<u64>) -> bool {
         guild_id.is_some_and(|g| Some(g) == self.gates.configured_guild)
     }
@@ -1175,6 +1185,11 @@ impl InteractionRouter {
                 return ComponentOutcome::Ignore;
             }
             ComponentHandler::Tickets
+        } else if [PRIVACY_OPT_OUT_KEEP_ID, PRIVACY_OPT_OUT_REVIEW_ID].contains(&custom_id) {
+            if !self.guild_ok(guild_id) {
+                return ComponentOutcome::Ignore;
+            }
+            ComponentHandler::PrivacyOptOut
         } else if let Some(_suffix) = custom_id.strip_prefix(LFG_PREFIX) {
             if !(self.gates.announcements || self.lfg_pilot.is_some()) || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
@@ -2259,6 +2274,34 @@ mod tests {
                 SlashOutcome::Unknown,
                 "voice={voice} voice_assistant={voice_assistant}"
             );
+        }
+    }
+
+    /// Regression for #3224: preparing a list changed who answers `/music`, so a list that
+    /// Discord refused left the command unanswered.
+    #[test]
+    fn only_a_command_list_discord_accepted_changes_who_answers_music() {
+        let saved = |name: &str| CustomCommand {
+            name: name.to_owned(),
+            description: "Stored custom row".to_owned(),
+            enabled: true,
+        };
+        for lyrics in [false, true] {
+            let router = router();
+            router.enable_music(lyrics);
+            let built_in = router.publish_set(&[]).unwrap();
+            assert!(!router.music_owns_command("music"), "nothing accepted yet");
+            router.confirm_music_publication(&built_in);
+            assert!(router.music_owns_command("music"));
+
+            let other = router.publish_set(&[saved("faq")]).unwrap();
+            router.confirm_music_publication(&other);
+            assert!(router.music_owns_command("music"), "/faq is not /music");
+
+            let custom = router.publish_set(&[saved("music")]).unwrap();
+            assert!(router.music_owns_command("music"), "only prepared");
+            router.confirm_music_publication(&custom);
+            assert!(!router.music_owns_command("music"));
         }
     }
 }

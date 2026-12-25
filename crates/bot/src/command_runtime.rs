@@ -192,13 +192,16 @@ pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 /// cannot starve moderation. `BUSY` carries the one-call "busy" replies.
 /// `REACTIONS` keeps self-role reaction bursts off the message lane, so neither
 /// burst can discard the other's automations.
-pub(crate) const DISPATCH_LIMITS: [usize; 6] = [16, 16, 2, 8, 8, 8];
+/// `TEXT_COMMANDS` takes every `!word` message. An answer keeps its slot while it
+/// waits for the send lane, so a burst of them must not use up `MESSAGES`.
+pub(crate) const DISPATCH_LIMITS: [usize; 7] = [16, 16, 2, 8, 8, 8, 64];
 pub(crate) const LANE_MESSAGES: usize = 0;
 pub(crate) const LANE_INTERACTIONS: usize = 1;
 const LANE_REGISTRY: usize = 2;
 pub(crate) const LANE_PRIVILEGED: usize = 3;
 pub(crate) const LANE_BUSY: usize = 4;
 pub(crate) const LANE_REACTIONS: usize = 5;
+pub(crate) const LANE_TEXT_COMMANDS: usize = 6;
 
 const _: () = assert!(
     PER_USER_IN_FLIGHT < DISPATCH_LIMITS[LANE_REACTIONS],
@@ -233,8 +236,13 @@ impl DispatchTasks {
     fn record_drop(&mut self, lanes: &[usize], reason: &'static str, message: &'static str) {
         for &lane in lanes {
             self.drops[lane] = self.drops[lane].saturating_add(1);
+            let label = if lane == LANE_TEXT_COMMANDS {
+                LANE_MESSAGES
+            } else {
+                lane
+            };
             two_bot_core::metrics::global()
-                .dispatch_drop(two_bot_core::metrics::DISPATCH_LANES[lane]);
+                .dispatch_drop(two_bot_core::metrics::DISPATCH_LANES[label]);
         }
         let now = std::time::Instant::now();
         let due = self
@@ -247,7 +255,12 @@ impl DispatchTasks {
     }
 }
 
-const _: () = assert!(two_bot_core::metrics::DISPATCH_LANES.len() == DISPATCH_LIMITS.len());
+/// Every lane has its own drop label, except that a refused text command counts
+/// as a refused message.
+const _: () = assert!(
+    two_bot_core::metrics::DISPATCH_LANES.len() == LANE_TEXT_COMMANDS
+        && DISPATCH_LIMITS.len() == LANE_TEXT_COMMANDS + 1
+);
 
 /// Cancels admitted work on gateway exit, including supervisor cancellation.
 /// Interrupted channel effects retain their durable claims for reconciliation.
@@ -339,6 +352,8 @@ pub struct CommandRuntime {
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
     voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
     game_price: OnceLock<two_bot::game_price::PriceLookup>,
+    /// When the opt-out policy starts; read from the environment on first use.
+    pub(crate) opt_out_policy: OnceLock<crate::privacy_opt_out_question::OptOutPolicy>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -442,6 +457,7 @@ impl CommandRuntime {
             voice_kick_vote: Mutex::new(None),
             voice_beacons: Mutex::new(None),
             game_price: OnceLock::new(),
+            opt_out_policy: OnceLock::new(),
             live_override: Mutex::new(None),
             music_yielded: Mutex::new(VecDeque::new()),
         })
@@ -491,6 +507,24 @@ impl CommandRuntime {
             .expect("command live override")
             .clone()
             .or_else(crate::settings_jobs::live)
+    }
+
+    fn opt_out_policy(&self) -> crate::privacy_opt_out_question::OptOutPolicy {
+        *self
+            .opt_out_policy
+            .get_or_init(crate::privacy_opt_out_question::OptOutPolicy::from_env)
+    }
+
+    /// The staff alert channel: a stored setting wins over the deployment's.
+    fn staff_alert_channel(&self, live: Option<&LiveSettings>) -> Option<String> {
+        use crate::raid_runtime::{is_snowflake, CHANNEL_KEY};
+        live.and_then(|live| {
+            live.env_snapshot(Some(&self.guild_id.to_string()))
+                .remove(CHANNEL_KEY)
+        })
+        .or_else(|| std::env::var(CHANNEL_KEY).ok())
+        .map(|channel| channel.trim().to_owned())
+        .filter(|channel| is_snowflake(channel))
     }
 
     pub(crate) fn published_commands(&self) -> Option<Arc<[two_bot_core::CommandDefinition]>> {
@@ -1043,8 +1077,12 @@ impl CommandRuntime {
             LANE_BUSY,
             two_bot_discord::flow::in_flow(flow.clone(), InteractionAck::track(ack, work)),
         ) {
-            if let (Some(ack), Some(flow)) = (ack, flow) {
-                ack.record_unanswered(&flow);
+            match (ack, flow) {
+                (ack, Some(flow)) if flow.command_static == Some("help") => {
+                    help_ingress::finish_dropped(ack, Some(flow));
+                }
+                (Some(ack), Some(flow)) => ack.record_unanswered(&flow),
+                _ => {}
             }
         }
     }
@@ -1151,15 +1189,46 @@ impl CommandRuntime {
         self.tickets.as_ref().and_then(|tickets| tickets.start())
     }
 
-    fn voice_command_owned(&self, interaction: &Interaction) -> bool {
+    fn is_foreign_application(&self, interaction: &Interaction) -> bool {
         let application_id = self.application_id.load(Ordering::Relaxed);
-        if application_id != 0 && interaction.application_id.get() != application_id {
+        application_id != 0 && interaction.application_id.get() != application_id
+    }
+
+    fn voice_command_owned(&self, interaction: &Interaction) -> bool {
+        if self.is_foreign_application(interaction) {
             return false;
         }
         self.executor
             .command_identities()
             .slash_name(interaction)
             .is_some_and(|name| self.interactions.router.voice_owns_command(&name))
+    }
+
+    /// Room buttons and modals the voice sink answers, exactly once.
+    fn voice_control_owned(interaction: &Interaction) -> bool {
+        use twilight_model::application::interaction::InteractionData;
+
+        match interaction.data.as_ref() {
+            Some(InteractionData::MessageComponent(data)) => {
+                voice_claims_custom_id(&data.custom_id)
+            }
+            Some(InteractionData::ModalSubmit(data)) => voice_claims_custom_id(&data.custom_id),
+            _ => false,
+        }
+    }
+
+    /// `/quiet`, `/lobby-note` and lobby card controls: only the running lobby
+    /// service answers them, and only for this bot in this server.
+    fn lobby_control_owned(&self, interaction: &Interaction) -> bool {
+        self.interactions.router.lobby_beacon_enabled()
+            && !self.is_foreign_application(interaction)
+            && interaction.guild_id.map(|id| id.get()) == Some(self.guild_id)
+            && self.is_lobby_control(interaction)
+    }
+
+    fn is_lobby_control(&self, interaction: &Interaction) -> bool {
+        two_bot_discord::lobby_beacon::decode(interaction, &self.executor.command_identities())
+            .is_some()
     }
 
     /// Yields `/music` only by an ID confirmed in this guild's receipt, never a name.
@@ -1248,7 +1317,11 @@ impl CommandRuntime {
                 }
                 let runtime = Arc::clone(self);
                 let message = Message::clone(Deref::deref(message.as_ref()));
-                self.spawn(LANE_MESSAGES, async move {
+                let lane = match two_bot_core::trigger_word(&message.content) {
+                    Some(_) => LANE_TEXT_COMMANDS,
+                    None => LANE_MESSAGES,
+                };
+                self.spawn(lane, async move {
                     two_bot_discord::flow::in_message_flow(&message, async {
                         if let Some(custom) = runtime.gateway_commands.get() {
                             custom.handle_message(&message, verdict).await;
@@ -1268,6 +1341,8 @@ impl CommandRuntime {
                 };
                 if self.yield_to_music(&interaction)
                     || self.voice_command_owned(&interaction)
+                    || Self::voice_control_owned(&interaction)
+                    || self.lobby_control_owned(&interaction)
                     || crate::onboarding::owns_welcome_preview(&interaction)
                     || crate::onboarding::is_preview_control(&interaction)
                     || crate::onboarding::is_start_control(&interaction)
@@ -1439,27 +1514,19 @@ impl CommandRuntime {
     /// not merely unserved. Voice-owned controls belong to the voice sink,
     /// which answers each exactly once; bot authors stay silent.
     async fn answer_stale_control(&self, interaction: &Interaction, routed: &RoutedInteraction) {
-        use two_bot_discord::lobby_beacon::decode;
-
-        let custom_id = match routed {
+        let unowned = matches!(
+            routed,
             RoutedInteraction::Component {
-                custom_id,
+                outcome: ComponentOutcome::Unknown,
+                ..
+            } | RoutedInteraction::Modal {
                 outcome: ComponentOutcome::Unknown,
                 ..
             }
-            | RoutedInteraction::Modal {
-                custom_id,
-                outcome: ComponentOutcome::Unknown,
-            } => custom_id,
-            _ => return,
-        };
-        if voice_claims_custom_id(custom_id)
-            || (self.interactions.router.gates().voice
-                && decode(interaction, &self.executor.command_identities()).is_some())
-        {
-            return;
-        }
-        if author_is_bot(interaction) {
+        );
+        let voice_owned = Self::voice_control_owned(interaction)
+            || (self.interactions.router.gates().voice && self.is_lobby_control(interaction));
+        if !unowned || voice_owned || author_is_bot(interaction) {
             return;
         }
         self.answer(
@@ -1740,6 +1807,16 @@ impl CommandRuntime {
                             .await;
                     }
                 }
+                ComponentHandler::PrivacyOptOut => {
+                    crate::privacy_opt_out_question::answer(
+                        &self.pool,
+                        &self.executor,
+                        interaction,
+                        self.opt_out_policy(),
+                        self.staff_alert_channel(live).as_deref(),
+                    )
+                    .await;
+                }
                 _ => {}
             }
             return;
@@ -1884,7 +1961,9 @@ impl CommandRuntime {
                     ephemeral("The command list is still refreshing. Try /help again shortly.")
                 }
             };
-            self.answer(interaction, response, None).await;
+            if let Err(error) = self.send_callback(interaction, &response, None).await {
+                help_ingress::record_undelivered(interaction.id.get(), &error);
+            }
             return;
         }
         if owner != Some(handler) {
@@ -1912,6 +1991,9 @@ impl CommandRuntime {
                 let reply =
                     crate::next_event_command::reply(&self.pool, &self.executor, interaction).await;
                 self.finish(interaction, reply).await;
+            }
+            "privacy" if self.opt_out_policy().asks(interaction) => {
+                crate::privacy_opt_out_question::ask(&self.pool, &self.executor, interaction).await;
             }
             "privacy" => {
                 let voice = self
@@ -2276,8 +2358,11 @@ impl CommandRuntime {
                 {
                     Ok(true) => {
                         if let Some(previous) = grant.previous_message_id {
-                            self.delete_quiet(&channel_id, &previous, RETIRE_REASON)
-                                .await;
+                            Self::log_failed_cleanup(
+                                self.executor
+                                    .delete_replaced_sticky(&channel_id, &previous, RETIRE_REASON)
+                                    .await,
+                            );
                         }
                         self.audit(
                             &guild_id,
@@ -3050,19 +3135,23 @@ impl CommandRuntime {
         }
     }
 
-    /// Best-effort message delete: cleanup failures are logged, never fatal
-    /// (legacy swallows them the same way).
-    async fn delete_quiet(&self, channel_id: &str, message_id: &str, reason: &str) {
-        if let Err(err) = self
-            .executor
-            .delete_message(channel_id, message_id, reason)
-            .await
-        {
+    /// Cleanup failures are logged, never fatal (legacy swallows them the same way).
+    fn log_failed_cleanup(deleted: Result<(), DiscordError>) {
+        if let Err(err) = deleted {
             warn!(
                 reason = discord_class(&err),
                 "sticky cleanup delete failed; continuing"
             );
         }
+    }
+
+    /// Best-effort message delete in one attempt.
+    async fn delete_quiet(&self, channel_id: &str, message_id: &str, reason: &str) {
+        Self::log_failed_cleanup(
+            self.executor
+                .delete_message(channel_id, message_id, reason)
+                .await,
+        );
     }
 
     /// Release this attempt's claim after a definitive outcome; failure

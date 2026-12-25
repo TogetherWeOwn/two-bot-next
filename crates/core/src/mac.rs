@@ -30,8 +30,6 @@ pub const UNBAN_SCHEDULED_ACTION: &str = "moderation.unban_scheduled";
 
 /// Marker prefix (legacy `[two-audit:v1:`).
 pub const MARKER_PREFIX: &str = "[two-audit:v1:";
-/// Marker version tag.
-pub const MARKER_VERSION: &str = "v1";
 
 /// One-way token binding a moderation attempt to its audit row (legacy
 /// `moderationAuditToken`): first 32 hex chars of

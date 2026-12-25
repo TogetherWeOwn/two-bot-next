@@ -252,10 +252,11 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
     .execute(pool)
     .await?;
 
-    for (member, rank) in [(A, 1), (B, 2)] {
+    // A's stored XP predates their opt-out: it is neither shown nor counted.
+    for (member, rank) in [(A, None), (B, Some(1))] {
         assert_eq!(
             store::visible_rank(pool, GUILD, member, now).await?,
-            Some((0, Some(rank), 2, VoiceSeedingRank::default()))
+            Some((0, rank, 1, VoiceSeedingRank::default()))
         );
     }
     assert_eq!(store::visible_rank(pool, GUILD, higher, now).await?, None);
