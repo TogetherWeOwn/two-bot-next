@@ -227,13 +227,12 @@ test("a failed Start Autoplay keeps the autoplay choice staff made while its pla
 
 test("a failed Start Autoplay leaves autoplay on for another room whose start succeeded meanwhile", async (t) => {
   const { start, mode, started } = await autoplayStarts(t);
-  // Asserted out here: a throw inside `join` is caught and answered with the same UNAVAILABLE.
-  let other: Awaited<ReturnType<typeof start>> | undefined;
+  let otherRoomReply: Awaited<ReturnType<typeof start>> | undefined;
   const failed = await start(0, async () => {
-    other = await start(1, async () => 204);
+    otherRoomReply = await start(1, async () => 204);
     return 403;
   });
-  assert.deepEqual([other, failed], [started(1), UNAVAILABLE]);
+  assert.deepEqual([otherRoomReply, failed], [started(1), UNAVAILABLE]);
   assert.equal(await mode(), "radio");
 });
 

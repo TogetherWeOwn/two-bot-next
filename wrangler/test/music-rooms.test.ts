@@ -87,6 +87,26 @@ test("two rooms keep their own audio, controls and players, and a full pool move
   assert.deepEqual(sim.leases(), [TEMPORARY]);
 });
 
+test("the player that would serve the room answers for it, and its refusal takes no player", async (t) => {
+  // Player 1 plays elsewhere, so player 2 would serve LOUNGE. `blocked` is the one Discord shows nothing of LOUNGE.
+  for (const [blocked, status, expected] of [[1, 403, 204], [2, 403, 503], [2, 429, 503], [2, 500, 503]] as const) {
+    await t.test(`player ${blocked} gets ${status}`, async (t) => {
+      const sim = musicRooms(t, server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY }), SAMPLES);
+      assert.equal(await sim.play(OTHER, TEMPORARY, ONE), 204);
+      const before = sim.rooms(), fixture = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+        const hidden = String(input).endsWith(`/channels/${LOUNGE}`) || String(input).endsWith(`/voice-states/${MEMBER}`);
+        return hidden && new Headers(init?.headers).get("authorization") === `Bot token-${blocked}`
+          ? new Response(null, { status }) : fixture(input, init);
+      }) as typeof fetch;
+      assert.equal(await sim.play(MEMBER, LOUNGE, TWO), expected);
+      const served = expected === 204;
+      assert.deepEqual(sim.rooms(), served ? { ...before, [LOUNGE]: { identity: 2, epoch: 1, queue: [TWO], paused: false } } : before);
+      assert.deepEqual([sim.launches, sim.leases()], served ? [[TEMPORARY, LOUNGE], [TEMPORARY, LOUNGE]] : [[TEMPORARY], [TEMPORARY]]);
+    });
+  }
+});
+
 test("a missing track, a disconnect and an old command stay in their own room", async (t) => {
   const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY, [THIRD]: RESTRICTED });
   discord.roles = { [THIRD]: [REGULAR] };
