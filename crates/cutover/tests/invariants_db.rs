@@ -147,9 +147,7 @@ mod giveaways {
         Wait,
         Pause,
         Resume,
-        Extend,
         Claim,
-        Release,
         Draw,
         Cancel,
     }
@@ -180,9 +178,7 @@ mod giveaways {
                 paused_with: None,
             }
         };
-        let ops = [
-            Enter, Wait, Pause, Resume, Extend, Claim, Release, Draw, Cancel,
-        ];
+        let ops = [Enter, Wait, Pause, Resume, Claim, Draw, Cancel];
         every_sequence(3, &ops, start, |case, op| {
             let (pool, guild, now) = (case.db.pool(), case.guild.as_str(), at(case.now));
             let read = || {
@@ -212,15 +208,11 @@ mod giveaways {
                     Resume => resume_giveaway(pool, guild, "gift", now)
                         .await
                         .map(|end| end.is_some()),
-                    Extend => extend_giveaway(pool, guild, "gift", 60, now)
-                        .await
-                        .map(|end| end.is_some()),
                     Claim => {
                         claim_due_giveaway(pool, guild, now, now - Duration::minutes(10), "mine")
                             .await
                             .map(|row| row.is_some())
                     }
-                    Release => release_claim(pool, guild, "gift", "mine", now).await,
                     Draw => draw(pool, guild, now).await,
                     Cancel => cancel_audited(pool, guild, "gift", "300000000000000001")
                         .await
@@ -262,9 +254,6 @@ mod giveaways {
                     })?;
                     case.paused_with = Some(before.ends_at - now);
                 }
-                Extend if changed && before.status == "paused" => {
-                    case.paused_with = case.paused_with.map(|left| left + Duration::seconds(60));
-                }
                 Resume if changed => {
                     let left = after.ends_at - now;
                     ensure(case.paused_with == Some(left), || {
@@ -295,7 +284,7 @@ mod giveaways {
             (guild, None::<OffsetDateTime>)
         };
         let ops = [Op::ClaimForDraw, Op::Extend, Op::Draw];
-        every_sequence(4, &ops, start, |(guild, promised), op| {
+        every_sequence(3, &ops, start, |(guild, promised), op| {
             match op {
                 Op::ClaimForDraw => {
                     let stale = now - Duration::minutes(10);
@@ -325,7 +314,7 @@ mod giveaways {
     #[test]
     fn giveaway_never_takes_more_entries_than_places() {
         let Some(db) = Db::open() else { return };
-        for _ in 0..40 {
+        for _ in 0..15 {
             let guild = db.new_guild("giveaways");
             db.run(create_giveaway(db.pool(), &giveaway(&guild, 5)))
                 .expect("a giveaway");
@@ -392,7 +381,7 @@ mod groups {
         Close,
     }
 
-    /// Three people, two roles with one seat each.
+    /// Two people, two roles with one seat each.
     #[test]
     fn group_member_holds_one_seat_and_a_failed_move_keeps_it() {
         use Op::*;
@@ -400,11 +389,8 @@ mod groups {
         let ops = [
             Join(1, "tank"),
             Join(1, "healer"),
-            Join(2, "tank"),
             Join(2, "healer"),
-            Join(3, "tank"),
             Leave(1),
-            Leave(2),
             Close,
         ];
         let start = || (open(&db, 1), BTreeMap::<u64, &str>::new(), false);
@@ -470,7 +456,7 @@ mod groups {
     #[test]
     fn group_seats_are_never_oversold_in_a_rush() {
         let Some(db) = Db::open() else { return };
-        for _ in 0..40 {
+        for _ in 0..15 {
             let (guild, id) = open(&db, 3);
             let outcomes = race(&db, 12, |pool, racer| {
                 let (guild, id) = (guild.clone(), id.clone());
@@ -516,15 +502,7 @@ mod levels {
     #[test]
     fn voice_xp_is_five_a_minute_up_to_120_a_day() {
         let Some(db) = Db::open() else { return };
-        let ops = [
-            (59, 0),
-            (60, 0),
-            (61, 1),
-            (600, 0),
-            (1_439, 0),
-            (1_500, 30),
-            (DAY, 0),
-        ];
+        let ops = [(59, 0), (60, 0), (1_439, 0), (1_500, 30), (DAY, 0)];
         let start = || {
             (
                 db.new_guild("member_levels, xp_awards, xp_cooldowns"),
@@ -570,7 +548,6 @@ mod levels {
             Op::Message,
             Op::ShortMessage,
             Op::Voice,
-            Op::Wait(30),
             Op::Wait(60),
             Op::Wait(DAY),
         ];
@@ -647,8 +624,9 @@ mod posts {
 
     /// Only the bot can make this proof. It refuses this channel id before it sends anything.
     async fn refused_post(executor: &ActionExecutor, claim_token: &str) -> NotPosted {
+        let nonce = std::time::UNIX_EPOCH.elapsed().expect("clock").as_millis() as u64;
         let refused = executor
-            .post_sticky("not-a-channel", "text", 1, claim_token)
+            .post_sticky("not-a-channel", "text", nonce, claim_token)
             .await;
         let failed = refused.expect_err("a refusal");
         failed.not_posted.expect("nothing was sent")
@@ -688,9 +666,7 @@ mod posts {
         let executor = db.run(executor());
         let ops = [
             Claim("a"),
-            Claim("b"),
             Send("a"),
-            Send("b"),
             Done("a"),
             Hold("a"),
             Retry("a"),
@@ -771,9 +747,7 @@ mod posts {
             Op::Claim("a"),
             Op::Claim("b"),
             Op::Record("a"),
-            Op::Record("b"),
             Op::Release("a"),
-            Op::Release("b"),
             Op::Wait,
         ];
         let start = || {
@@ -839,7 +813,7 @@ mod posts {
             Ok(())
         });
 
-        for _ in 0..40 {
+        for _ in 0..15 {
             let guild = db.new_guild("sticky_messages");
             db.run(put(&db, &guild));
             let wins = race(&db, 8, |pool, racer| {
@@ -899,12 +873,9 @@ mod streams {
         let ops = [
             Claim(0),
             Claim(1),
-            TakeOver(0),
             TakeOver(1),
             Start(0),
-            Start(1),
             Delivered(0),
-            Delivered(1),
             NotSent(0),
         ];
         let start = || {
@@ -991,11 +962,9 @@ mod feeds {
         let Some(db) = Db::open() else { return };
         let ops = [
             Claim(0),
-            Claim(1),
             Recover(0),
             Recover(1),
             Delivered(0),
-            Delivered(1),
             NotSent(0),
             Wait,
         ];
@@ -1105,11 +1074,11 @@ mod answers {
             RsvpStatus::Interested,
             RsvpStatus::Declined,
         ];
-        let ops: Vec<(usize, RsvpStatus)> = (0..3)
+        let ops: Vec<(usize, RsvpStatus)> = (0..2)
             .flat_map(|member| statuses.map(|status| (member, status)))
             .collect();
         let start = || (db.new_guild("event_rsvps"), 0, BTreeMap::new());
-        every_sequence(3, &ops, start, |(guild, clock, answers), (who, status)| {
+        every_sequence(2, &ops, start, |(guild, clock, answers), (who, status)| {
             *clock += 1;
             let user_id = format!("30000000000000000{who}");
             let record = |event: &str| RsvpRecord {

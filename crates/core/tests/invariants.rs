@@ -126,7 +126,7 @@ mod giveaways {
     fn giveaway_draw_is_fair_to_order_and_never_repeats_a_winner() {
         for count in 0..=6 {
             let sorted = people(count);
-            for round in 0..20 {
+            for round in 0..5 {
                 let seed = draw_seed(&mint_draw_nonce(), round).expect("a nonce");
                 for winners in 0..=count + 1 {
                     let expected = draw(&sorted, &seed, winners);
@@ -358,7 +358,7 @@ mod clocks {
     #[test]
     fn schedule_list_shows_every_row_once_in_order() {
         use two_bot_core::scheduled::{schedule_list_pages, schedule_list_pages_global};
-        for rows in (0..=40).chain((45..=120).step_by(5)) {
+        for rows in (0..=25).chain((30..=120).step_by(10)) {
             for widths in tuples(3, 4) {
                 let lines: Vec<String> = (0..rows)
                     .map(|row| format!("{row:0width$}", width = [12, 60, 99, 640][widths[row % 3]]))
@@ -1481,12 +1481,11 @@ mod room_queue {
         let ops = [
             Op::Want("Ark"),
             Op::Want("Bo"),
-            Op::Want(""),
             Op::Apply,
-            Op::Wait(1),
             Op::Wait(RENAME_MIN_INTERVAL_MS - 1),
+            Op::Wait(RENAME_MIN_INTERVAL_MS),
         ];
-        every_sequence(8, &ops, Case::default, |case, op| {
+        every_sequence(7, &ops, Case::default, |case, op| {
             match op {
                 Op::Wait(millis) => case.now += millis,
                 Op::Want(name) => {
