@@ -88,9 +88,10 @@ fn match_rows(
     }
     free.extend(rows);
 
-    // During a deploy, another process can have saved a boundary with its own stamp, in any
-    // order. Each boundary takes the first row that is near enough. That one is the least use
-    // to a later boundary, so as few as possible are left without a row.
+    // If somebody starts a second bot by hand, that one can have saved a boundary with its own
+    // stamp, in any order. A deploy never runs two. Each boundary takes the first row that is
+    // near enough. That one is the least use to a later boundary, so as few as possible are
+    // left without a row.
     let mut matched = Vec::new();
     let mut next = 0;
     for index in left {
