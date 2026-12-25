@@ -120,15 +120,19 @@ fn match_rows(
         end = nearest;
     }
 
-    // Nobody knows which room these left, so a leave from any room can be the row.
-    for (index, ((member, .., at), doubt)) in received.iter().enumerate() {
-        if *doubt != Some(Doubt::Room) || found[index].is_some() {
-            continue;
-        }
-        let from = free.partition_point(|(row, _)| *row < (*member, false, None, i64::MIN));
+    // Nobody knows which room these left, so a leave from any room can be the row. The first
+    // leave takes the first row, for the same reason as above.
+    let mut unsure: Vec<usize> = (0..received.len())
+        .filter(|index| received[*index].1 == Some(Doubt::Room) && found[*index].is_none())
+        .collect();
+    unsure.sort_by_key(|index| received[*index].0 .3);
+    for index in unsure {
+        let (member, .., at) = received[index].0;
+        let from = free.partition_point(|(row, _)| *row < (member, false, None, i64::MIN));
         let row = (from..free.len())
-            .take_while(|row| (free[*row].0 .0, free[*row].0 .1) == (*member, false))
-            .find(|row| !is_used[*row] && (free[*row].0 .3 - at).abs() <= RECEIPT_SKEW_MS);
+            .take_while(|row| (free[*row].0 .0, free[*row].0 .1) == (member, false))
+            .filter(|row| !is_used[*row] && (free[*row].0 .3 - at).abs() <= RECEIPT_SKEW_MS)
+            .min_by_key(|row| free[*row].0 .3);
         if let Some(row) = row {
             found[index] = Some(free[row].1);
             is_used[row] = true;
@@ -590,6 +594,16 @@ mod tests {
                 vec![unsure(0), unsure(900)],
                 vec![(8, 300)],
                 vec![true, false],
+            ),
+            (
+                vec![unsure(0), unsure(900)],
+                vec![(7, 1_500 - FAR), (8, 500 - FAR)],
+                vec![true, true],
+            ),
+            (
+                vec![unsure(900), inferred(0)],
+                vec![(8, 300), (8, FAR + 500)],
+                vec![true, true],
             ),
         ] {
             let mut saved = vec![
