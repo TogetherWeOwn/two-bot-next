@@ -42,6 +42,22 @@ fn event(event_type: EventType, at: String) -> FunnelEvent {
     }
 }
 
+/// The ways to save the position that do not end or begin a stay.
+#[derive(Clone, Copy, Debug)]
+enum Save {
+    Nothing,
+    EmptyGroup,
+    Advance,
+    FirstMessage,
+}
+
+const SAVES: [Save; 4] = [
+    Save::Nothing,
+    Save::EmptyGroup,
+    Save::Advance,
+    Save::FirstMessage,
+];
+
 struct Gateway {
     test_db: TestDatabase,
     store: GatewaySessionStore,
@@ -161,6 +177,27 @@ impl Gateway {
             ..Default::default()
         };
         assert_eq!(self.commit(batch, None).await, None);
+    }
+
+    /// A version that does not know the mark saves its position in the same session.
+    async fn moved_by_an_earlier_version(&mut self) {
+        self.sql("UPDATE gateway_sessions SET seq = seq + 1").await;
+        self.sequence += 1;
+    }
+
+    async fn save(&mut self, save: Save, minute: u32) {
+        match save {
+            Save::Nothing => {}
+            Save::EmptyGroup => assert_eq!(self.commit(FunnelBatch::default(), None).await, None),
+            Save::Advance => {
+                let session = self.next();
+                assert!(self.store.advance(&session).await.unwrap());
+            }
+            Save::FirstMessage => {
+                self.through_the_function(EventType::FirstMessage, minute)
+                    .await;
+            }
+        }
     }
 
     async fn sql(&self, statement: &'static str) {
@@ -323,10 +360,7 @@ async fn a_proof_lasts_only_while_no_member_event_is_missed() {
     assert_eq!(joined_at, Value::Null, "later checkpoints do not hide it");
 
     gateway.dated_join(9).await;
-    gateway
-        .sql("UPDATE gateway_sessions SET seq = seq + 1")
-        .await;
-    gateway.sequence += 1;
+    gateway.moved_by_an_earlier_version().await;
     let (_, joined_at) = gateway.leave(10).await;
     assert_eq!(joined_at, Value::Null, "an earlier version saved this one");
 
@@ -348,6 +382,58 @@ async fn a_proof_lasts_only_while_no_member_event_is_missed() {
     assert_eq!(joined_at, millis(16), "a new join has a new proof");
 
     gateway.test_db.close().await.expect("drop the database");
+}
+
+/// What the earlier version got is missing here, also when this one has saved since.
+#[tokio::test]
+async fn no_save_hides_that_an_earlier_version_moved_the_position() {
+    let mut gateway = Gateway::new().await;
+    let mut wrong = Vec::new();
+    let mut minute = 1;
+    for moved in [false, true] {
+        for save in SAVES {
+            gateway.dated_join(minute).await;
+            if moved {
+                gateway.moved_by_an_earlier_version().await;
+            }
+            gateway.save(save, minute + 1).await;
+            let (_, joined_at) = gateway.leave(minute + 2).await;
+            if joined_at.is_null() != moved {
+                wrong.push(format!("moved: {moved}, then {save:?}: {joined_at}"));
+            }
+            minute += 3;
+        }
+    }
+    gateway.test_db.close().await.expect("drop the database");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// After a restore, Discord can still send events from before it. That does not end when
+/// an earlier version moves the position.
+#[tokio::test]
+async fn an_earlier_version_does_not_end_the_limit_after_a_restore() {
+    let mut gateway = Gateway::new().await;
+    let mut wrong = Vec::new();
+    let sessions = ["first", "second", "third", "fourth"];
+    for (minute, (save, session)) in (1..).step_by(3).zip(SAVES.into_iter().zip(sessions)) {
+        (gateway.session, gateway.sequence) = (session, 0);
+        gateway.dated_join(minute).await;
+        let mut tx = gateway.test_db.pool().begin().await.unwrap();
+        end_stay_proofs(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        gateway.store.load_for_boot().await.unwrap();
+
+        gateway.moved_by_an_earlier_version().await;
+        gateway.save(save, minute + 1).await;
+        let replayed = Some((MEMBER, at(minute + 2)));
+        gateway.join(at(minute + 2), replayed).await;
+        let limited = gateway.store.limits_replay_to().await.unwrap().is_some();
+        if gateway.proven().await || !limited {
+            wrong.push(format!("{save:?}: limited: {limited}"));
+        }
+    }
+    gateway.test_db.close().await.expect("drop the database");
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// What Discord sends again after a restore proves nothing, until it begins a new
