@@ -28,7 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use two_bot_core::sticky::store::{
     audit_sticky, claim_sticky_post, delete_sticky, get_sticky, mark_sticky_delivery_uncertain,
-    put_sticky, record_sticky_post, settle_sticky_post,
+    put_sticky, record_sticky_post, settle_sticky_post, start_sticky_post,
 };
 use two_bot_core::sticky::{
     decide_activity, ActivityDecision, PutSticky, RemoveOutcome, StickyAudit, StickyAuditAction,
@@ -515,6 +515,41 @@ async fn sticky_live_uncertainty_fence() {
         .await
         .expect("first claim")
         .is_some());
+    let start = async |token: &str, lock: &str| {
+        start_sticky_post(&pool, guild, channel, token, lock)
+            .await
+            .expect("start the post")
+    };
+    let mut change = pool.begin().await.expect("change");
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('change', 0))")
+        .execute(&mut *change)
+        .await
+        .expect("lock");
+    assert!(
+        !start("first", "change").await,
+        "someone changes the sticky"
+    );
+    change.commit().await.expect("end the change");
+    assert!(
+        claim_sticky_post(&pool, guild, channel, "early", now + 9_999)
+            .await
+            .expect("probe during the wait")
+            .is_none(),
+        "the first attempt can still wait for the send lane"
+    );
+    assert!(
+        claim_sticky_post(&pool, guild, channel, "second", now + 10_000)
+            .await
+            .expect("probe after the wait")
+            .is_some(),
+        "a claim whose post never left ends"
+    );
+    assert!(!start("first", "change").await, "the claim has moved on");
+    assert!(start("second", "change").await);
+    assert!(
+        !start("second", "change").await,
+        "a fenced claim does not start twice"
+    );
     assert!(
         claim_sticky_post(&pool, guild, channel, "lease-probe", now + 120_000)
             .await
@@ -523,7 +558,7 @@ async fn sticky_live_uncertainty_fence() {
         "uncertainty survives lease expiry"
     );
 
-    release_sticky_post(&pool, guild, channel, refused_post("first").await)
+    release_sticky_post(&pool, guild, channel, refused_post("second").await)
         .await
         .expect("release");
     assert!(claim_sticky_post(&pool, guild, channel, "retry", now)

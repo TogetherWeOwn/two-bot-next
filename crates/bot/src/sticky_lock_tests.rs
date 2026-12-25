@@ -40,6 +40,9 @@ pub(super) async fn take(step: Step, pool: &PgPool) {
                 .await
                 .unwrap()
                 .expect("the sticky is free");
+            store::mark_sticky_delivery_uncertain(pool, GUILD_S, CHANNEL_S, "newer")
+                .await
+                .unwrap();
         }
         Unknown => store::mark_sticky_delivery_uncertain(pool, GUILD_S, CHANNEL_S, "older")
             .await

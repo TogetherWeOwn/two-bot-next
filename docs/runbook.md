@@ -4256,11 +4256,17 @@ newer post is the sticky already, the bot only deletes the old one. Otherwise
 | `claim_token` | What the bot waits for |
 |---|---|
 | `orphans` and message IDs | The delete of these messages. The last one lifts the lock, also after a restart. After a 403, delete them by hand and run `/sticky` |
-| Empty, or anything else for more than a minute | An administrator. A post may be in the channel that the bot does not know, because it got no clear answer or stopped before it could save the post. Delete the newer copy by hand and run `/sticky` again |
+| Empty, or anything else for more than a minute | An administrator, because the request may have left. A post may be in the channel that the bot does not know, because it got no clear answer or stopped before it could save the post. Delete the newer copy by hand and run `/sticky` again |
+
+A repost takes the claim first, and then waits for the send lane. `delivery_uncertain` becomes
+true only once it has the lane, right before the request leaves. So a `claim_token` with
+`delivery_uncertain` false is a repost that waits, and nothing was sent. If the bot stops then,
+another attempt can take the claim after ten seconds. A bot that finds such a claim looks again
+every five seconds. If the first process still waits, it sends nothing once its claim is gone.
+Builds from before this change take such a claim after a minute.
 
 If the database does not say whether it gave the bot a claim, nothing was posted under it.
-The bot gives that claim back once the database answers, and then posts the sticky. Only a
-stop of the bot before that leaves the claim to an administrator.
+The bot gives that claim back once the database answers, and then posts the sticky.
 
 `/sticky` lifts both locks at once. Builds from before this lock do not know `orphans`: they
 keep the sticky locked until `/sticky`.

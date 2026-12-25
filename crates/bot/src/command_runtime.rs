@@ -2585,7 +2585,12 @@ impl CommandRuntime {
                 }
             })
         else {
-            if matches!(look, StickyLook::First) {
+            // The process of a claim that waits for the send lane may have stopped. Then only
+            // this one still knows about the message.
+            let waits = store::has_waiting_claim(&self.pool, &guild_id, &channel_id).await;
+            if waits.unwrap_or(true) {
+                self.repost_sticky_later(channel, message, POST_TIMEOUT);
+            } else if matches!(look, StickyLook::First) {
                 self.repost_sticky_later(channel, message, next_look);
             }
             return ActivityOutcome::Held;
@@ -3443,8 +3448,8 @@ impl CommandRuntime {
         tried
     }
 
-    /// Release this attempt's claim after a definitive outcome. The delivery fence stays
-    /// armed until the database has taken that.
+    /// Release this attempt's claim after a definitive outcome. A delivery fence that is armed
+    /// stays so until the database has taken that.
     async fn release(&self, channel: u64, not_posted: NotPosted, waits: Option<u64>) {
         let (guild_id, channel_id) = (self.guild_id.to_string(), channel.to_string());
         let released =
