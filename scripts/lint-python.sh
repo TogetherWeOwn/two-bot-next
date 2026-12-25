@@ -263,13 +263,13 @@ run_checks() {
     (
       cd "$workdir"
       "$ruff_bin" check --no-cache -- .
-      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --baselinemode=discard
     )
     if [[ "$has_gh_py" -eq 1 ]]; then
       [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]] || { echo "lint-python: missing .github/scripts/pyrightconfig.json" >&2; return 1; }
       (
         cd "$workdir/.github/scripts"
-        env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
+        env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --baselinemode=discard
       )
     fi
     if [[ "$has_any_py" -eq 1 ]]; then
@@ -303,13 +303,13 @@ run_checks() {
     cd "$workdir"
     "$ruff_bin" check --no-cache -- "$@"
     if [[ "${#other_py[@]}" -gt 0 ]]; then
-      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" "${other_py[@]}"
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --baselinemode=discard "${other_py[@]}"
     fi
   )
   if [[ "${#gh_py[@]}" -gt 0 && -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
     (
       cd "$workdir/.github/scripts"
-      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" "${gh_py[@]}"
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --baselinemode=discard "${gh_py[@]}"
     )
   fi
   (

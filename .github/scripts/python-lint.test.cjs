@@ -1907,3 +1907,321 @@ def _zz_read(path: str) -> int:
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("forwarding helpers, comprehensions, map/literals/methods, valid guards, stale baselines, immutable baseline.json, and version-stable f-string keys", () => {
+  const stagingSrc = readFileSync(join(ROOT, "scripts", "staging_rollout.py"), "utf8");
+  const musicGateSrc = readFileSync(join(ROOT, "scripts", "ci", "music_gate.py"), "utf8");
+  const sbomSrc = readFileSync(join(ROOT, "scripts", "release-sbom-target.py"), "utf8");
+  const cargoCacheSrc = readFileSync(join(ROOT, "scripts", "cargo_cache.py"), "utf8");
+
+  const customPyright = JSON.stringify(
+    {
+      pythonVersion: "3.11",
+      pythonPlatform: "Linux",
+      typeCheckingMode: "basic",
+      extraPaths: ["scripts", "scripts/ci"],
+      reportAny: "error",
+      reportUnknownVariableType: "error",
+      reportUnknownArgumentType: "error",
+      reportUnknownMemberType: "error",
+      reportUnnecessaryComparison: "error",
+      reportUnreachable: "error",
+      baselineFile: ".basedpyright/baseline.json",
+      executionEnvironments: [
+        {
+          root: "scripts/script_intake.py",
+          reportAny: "none",
+          reportUnknownVariableType: "none",
+          reportUnknownArgumentType: "none",
+          reportUnknownMemberType: "none",
+        },
+      ],
+    },
+    null,
+    2,
+  );
+
+  const dir = makeSyntheticRepo(
+    {
+      "scripts/staging_rollout.py": stagingSrc,
+      "scripts/ci/music_gate.py": musicGateSrc,
+      "scripts/release-sbom-target.py": sbomSrc,
+      "scripts/cargo_cache.py": cargoCacheSrc,
+      "scripts/baselined_fix.py": "def bad() -> int:\n    return 'not_an_int'\n",
+    },
+    { includeBaseline: true, customPyright },
+  );
+  try {
+    // 1. Canonical f-string baseline key is quote-style and Python-version independent.
+    const baselineJson = JSON.parse(
+      readFileSync(join(dir, ".basedpyright", "json-reads-baseline.json"), "utf8"),
+    );
+    const sbomEntry = baselineJson.entries.find(
+      (e) =>
+        e.path === "scripts/release-sbom-target.py" &&
+        e.scope === "resolve_tag" &&
+        e.target.includes('"tags/"'),
+    );
+    assert.ok(sbomEntry, "expected release-sbom-target.py resolve_tag tags/ entry in baseline");
+    assert.equal(
+      sbomEntry.target,
+      'github_object(f("tags/"+{obj["sha"]}))',
+      `expected version-independent canonical f-string target, got ${sbomEntry.target}`,
+    );
+
+    // Comment-editing release-sbom-target.py or swapping quote style inside the f-string stays green.
+    writeFileSync(join(dir, "scripts", "release-sbom-target.py"), `${sbomSrc}\n# harmless comment\n`, "utf8");
+    git(dir, ["add", "scripts/release-sbom-target.py"]);
+    const sbomCommentCommit = gitCommit(dir, "valid: comment in release-sbom-target");
+    assert.equal(sbomCommentCommit.status, 0, `${sbomCommentCommit.stdout}\n${sbomCommentCommit.stderr}`);
+    assert.equal(runLint(dir).status, 0);
+
+    const swappedQuote = sbomSrc.replace('f"tags/{obj[\'sha\']}"', 'f\'tags/{obj["sha"]}\'');
+    assert.notEqual(swappedQuote, sbomSrc, "expected f-string with nested single quotes in release-sbom-target.py");
+    writeFileSync(join(dir, "scripts", "release-sbom-target.py"), swappedQuote, "utf8");
+    git(dir, ["add", "scripts/release-sbom-target.py"]);
+    const sbomSwapCommit = gitCommit(dir, "valid: alternate quote style in f-string");
+    assert.equal(sbomSwapCommit.status, 0, `${sbomSwapCommit.stdout}\n${sbomSwapCommit.stderr}`);
+    writeFileSync(join(dir, "scripts", "release-sbom-target.py"), sbomSrc, "utf8");
+    git(dir, ["add", "scripts/release-sbom-target.py"]);
+    assert.equal(gitCommit(dir, "restore release-sbom-target").status, 0);
+
+    // 2. staging_rollout.py forwarding helpers (mapping, validate_baseline) and read_records comprehension.
+    const stagingCases = [
+      [
+        "runtime_ready mapping(decode(body))",
+        "    report = mapping(decode(body))\n",
+        '    report = mapping(decode(body))\n    if isinstance(report, dict) and report["status"] is None:\n        return False\n',
+        true,
+      ],
+      [
+        "docker_image mapping(decode(...))",
+        '    details = mapping(decode(docker("image", "inspect", matches[0], "--format", format_string)))\n',
+        '    details = mapping(decode(docker("image", "inspect", matches[0], "--format", format_string)))\n    if isinstance(details, dict) and details["status"] is None:\n        return ""\n',
+        false,
+      ],
+      [
+        "save_forward_mismatch mapping(decode(body))",
+        '    try:\n        report = mapping(decode(body))\n    except GateError:\n        report = dict.fromkeys(("build_revision", "build_id", "deploy_id"), None)\n',
+        '    try:\n        report = mapping(decode(body))\n    except GateError:\n        report = dict.fromkeys(("build_revision", "build_id", "deploy_id"), None)\n    if isinstance(report, dict) and report["build_revision"] is None:\n        return\n',
+        false,
+      ],
+      [
+        "runtime_observation mapping(decode(body))",
+        '    failure = gateway_failure(report)\n    if failure:\n        parts.append("gateway_failure=" + failure)\n    return " ".join(parts)\n',
+        '    failure = gateway_failure(report)\n    if failure:\n        parts.append("gateway_failure=" + failure)\n    if isinstance(report, dict) and report["status"] is None:\n        return ""\n    return " ".join(parts)\n',
+        false,
+      ],
+      [
+        "unconverged_readiness mapping(decode(body))",
+        "    try:\n        report = mapping(decode(body))\n    except GateError:\n        report = None\n",
+        '    try:\n        report = mapping(decode(body))\n    except GateError:\n        report = None\n    if isinstance(report, dict) and report["status"] is None:\n        return None, None\n',
+        false,
+      ],
+      [
+        "read_records [mapping(decode(line)) ...]",
+        "def read_records(path):\n    return [mapping(decode(line)) for line in Path(path).read_bytes().splitlines() if line.strip()]\n",
+        'def read_records(path):\n    rows = [mapping(decode(line)) for line in Path(path).read_bytes().splitlines() if line.strip()]\n    for row in rows:\n        if isinstance(row, dict) and row["status"] is None:\n            raise GateError("bad")\n    return rows\n',
+        true,
+      ],
+      [
+        "receipt validate_baseline(decode(...))",
+        "def receipt(args, client=None):\n    baseline = validate_baseline(decode(Path(args.receipt).read_bytes()))\n",
+        'def receipt(args, client=None):\n    baseline = validate_baseline(decode(Path(args.receipt).read_bytes()))\n    if isinstance(baseline, dict) and baseline["status"] is None:\n        return\n',
+        true,
+      ],
+      [
+        "verify validate_baseline(decode(...))",
+        "def verify(args, client):\n    verification_started = time.monotonic()\n    baseline = validate_baseline(decode(Path(args.receipt).read_bytes()))\n",
+        'def verify(args, client):\n    verification_started = time.monotonic()\n    baseline = validate_baseline(decode(Path(args.receipt).read_bytes()))\n    if isinstance(baseline, dict) and baseline["status"] is None:\n        return\n',
+        false,
+      ],
+    ];
+    for (const [label, anchor, replacement, checkFull] of stagingCases) {
+      assert.ok(stagingSrc.includes(anchor), `missing anchor for ${label}`);
+      writeFileSync(join(dir, "scripts", "staging_rollout.py"), stagingSrc.replace(anchor, replacement), "utf8");
+      git(dir, ["add", "scripts/staging_rollout.py"]);
+      const cRes = gitCommit(dir, `bad: staging_rollout ${label}`);
+      assert.notEqual(cRes.status, 0, `${label} must fail real commit`);
+      assert.match(cRes.stdout + cRes.stderr, /unsafe-json-read/, label);
+      if (checkFull) {
+        const fRes = runLint(dir);
+        assert.notEqual(fRes.status, 0, `${label} must fail full lint`);
+        assert.match(fRes.stdout + fRes.stderr, /unsafe-json-read/, label);
+      }
+    }
+
+    // Valid guarded control in staging_rollout.py runtime_ready passes commit and full lint.
+    writeFileSync(
+      join(dir, "scripts", "staging_rollout.py"),
+      stagingSrc.replace(
+        "    report = mapping(decode(body))\n",
+        '    report = mapping(decode(body))\n    if isinstance(report, dict) and "status" in report and report["status"] is None:\n        return False\n',
+      ),
+      "utf8",
+    );
+    git(dir, ["add", "scripts/staging_rollout.py"]);
+    const stagingGood = gitCommit(dir, "valid: guarded staging_rollout runtime_ready");
+    assert.equal(stagingGood.status, 0, `${stagingGood.stdout}\n${stagingGood.stderr}`);
+    assert.equal(runLint(dir).status, 0);
+    writeFileSync(join(dir, "scripts", "staging_rollout.py"), stagingSrc, "utf8");
+    git(dir, ["add", "scripts/staging_rollout.py"]);
+    assert.equal(gitCommit(dir, "restore staging_rollout").status, 0);
+
+    // 3. music_gate.py:195 list comprehension + map, list/dict literals, dict comprehension, class method param.
+    const mgAnchor = "    lines = [decode_json(line) for line in sys.stdin if line.strip()]\n";
+    assert.ok(musicGateSrc.includes(mgAnchor), "expected lines comprehension in music_gate.py");
+    const mgBadCases = [
+      [
+        "list comprehension (exact #8065126783 repro)",
+        `${mgAnchor}    for line in lines:\n        if isinstance(line, dict) and line["join"] is None:\n            sys.exit(1)\n`,
+        true,
+      ],
+      [
+        "map(decode_json, ...)",
+        '    lines = list(map(decode_json, (line for line in sys.stdin if line.strip())))\n    for line in lines:\n        if isinstance(line, dict) and line["join"] is None:\n            sys.exit(1)\n',
+        false,
+      ],
+      [
+        "list literal",
+        `${mgAnchor}    for item in [decode_json("{}")]:\n        if isinstance(item, dict) and item["join"] is None:\n            sys.exit(1)\n`,
+        false,
+      ],
+      [
+        "dict literal",
+        `${mgAnchor}    bag = {"a": decode_json("{}")}\n    if isinstance(bag["a"], dict) and bag["a"]["join"] is None:\n        sys.exit(1)\n`,
+        false,
+      ],
+      [
+        "dict comprehension",
+        `${mgAnchor}    by_i = {i: decode_json("{}") for i in range(1)}\n    for v in by_i.values():\n        if isinstance(v, dict) and v["join"] is None:\n            sys.exit(1)\n`,
+        false,
+      ],
+      [
+        "class method parameter",
+        `${mgAnchor}    class Helper:\n        def read(self, row: object) -> bool:\n            return isinstance(row, dict) and row["join"] is None\n    if Helper().read(decode_json("{}")):\n        sys.exit(1)\n`,
+        false,
+      ],
+    ];
+    for (const [label, replacement, checkFull] of mgBadCases) {
+      writeFileSync(join(dir, "scripts", "ci", "music_gate.py"), musicGateSrc.replace(mgAnchor, replacement), "utf8");
+      git(dir, ["add", "scripts/ci/music_gate.py"]);
+      const cRes = gitCommit(dir, `bad: music_gate ${label}`);
+      assert.notEqual(cRes.status, 0, `music_gate ${label} must fail commit`);
+      assert.match(cRes.stdout + cRes.stderr, /unsafe-json-read/, label);
+      if (checkFull) {
+        const fRes = runLint(dir);
+        assert.notEqual(fRes.status, 0, `music_gate ${label} must fail full lint`);
+        assert.match(fRes.stdout + fRes.stderr, /unsafe-json-read/, label);
+      }
+    }
+
+    // 4. Valid guard styles accepted in exempt scripts without false positives.
+    const validCommitGuardCases = [
+      [
+        "focused try/except KeyError",
+        `${mgAnchor}    for row in lines:\n        if isinstance(row, dict):\n            try:\n                if row["join"] is None:\n                    sys.exit(1)\n            except KeyError:\n                pass\n`,
+      ],
+      [
+        "row.keys() >= set",
+        `${mgAnchor}    for row in lines:\n        if isinstance(row, dict) and row.keys() >= {"join"} and row["join"] is None:\n            sys.exit(1)\n`,
+      ],
+      [
+        "key in row.keys()",
+        `${mgAnchor}    for row in lines:\n        if isinstance(row, dict) and "join" in row.keys() and row["join"] is None:\n            sys.exit(1)\n`,
+      ],
+      [
+        "any(k not in row for k in ...)",
+        `${mgAnchor}    for row in lines:\n        if isinstance(row, dict):\n            if any(k not in row for k in ("join", "play")):\n                continue\n            if row["join"] is None:\n                sys.exit(1)\n`,
+      ],
+    ];
+    for (const [label, replacement] of validCommitGuardCases) {
+      writeFileSync(join(dir, "scripts", "ci", "music_gate.py"), musicGateSrc.replace(mgAnchor, replacement), "utf8");
+      git(dir, ["add", "scripts/ci/music_gate.py"]);
+      const cRes = gitCommit(dir, `valid guard: ${label}`);
+      assert.equal(cRes.status, 0, `${label} must pass commit: ${cRes.stdout}\n${cRes.stderr}`);
+    }
+    // Guards whose argument/member types basedpyright flags on dict[Unknown, Unknown] still produce zero check_json_reads findings.
+    const validCheckerGuardCases = [
+      [
+        "set.issubset(row)",
+        `${mgAnchor}    for row in lines:\n        if isinstance(row, dict) and {"join"}.issubset(row) and row["join"] is None:\n            sys.exit(1)\n`,
+      ],
+      [
+        "truthy row.get(key)",
+        `${mgAnchor}    for row in lines:\n        if isinstance(row, dict) and row.get("join") and row["join"] == 1:\n            sys.exit(1)\n`,
+      ],
+      [
+        "flipped None is not row.get(key)",
+        `${mgAnchor}    for row in lines:\n        if isinstance(row, dict) and None is not row.get("join") and row["join"] == 1:\n            sys.exit(1)\n`,
+      ],
+      [
+        "for k, v in row.items()",
+        `${mgAnchor}    for row in lines:\n        if isinstance(row, dict):\n            for k, _v in row.items():\n                if row[k] is None:\n                    sys.exit(1)\n`,
+      ],
+    ];
+    for (const [label, replacement] of validCheckerGuardCases) {
+      writeFileSync(join(dir, "scripts", "ci", "music_gate.py"), musicGateSrc.replace(mgAnchor, replacement), "utf8");
+      const jRes = spawnSync(
+        "python3",
+        ["-I", "-B", "scripts/ci/check_json_reads.py", "scripts/ci/music_gate.py"],
+        { cwd: dir, env: fixtureGitEnv(), encoding: "utf8" },
+      );
+      assert.equal(jRes.status, 0, `${label} must pass check_json_reads: ${jRes.stdout}\n${jRes.stderr}`);
+    }
+    writeFileSync(join(dir, "scripts", "ci", "music_gate.py"), musicGateSrc, "utf8");
+    git(dir, ["add", "scripts/ci/music_gate.py"]);
+    assert.equal(gitCommit(dir, "restore music_gate").status, 0);
+
+    // Broad try/except wrapping a decoder call in cargo_cache.py still refuses new unchecked reads.
+    const ccAnchor = "            inventory = json.loads(args.inventory.read_text())\n";
+    assert.ok(cargoCacheSrc.includes(ccAnchor), "expected inventory = json.loads(...) in cargo_cache.py");
+    writeFileSync(
+      join(dir, "scripts", "cargo_cache.py"),
+      cargoCacheSrc.replace(
+        ccAnchor,
+        `${ccAnchor}            if isinstance(inventory, dict) and inventory["probe_missing"] is None:\n                return 1\n`,
+      ),
+      "utf8",
+    );
+    git(dir, ["add", "scripts/cargo_cache.py"]);
+    const ccBad = gitCommit(dir, "bad: broad try in cargo_cache");
+    assert.notEqual(ccBad.status, 0, "broad try wrapping decoder must still refuse new unchecked reads");
+    assert.match(ccBad.stdout + ccBad.stderr, /unsafe-json-read/);
+    writeFileSync(join(dir, "scripts", "cargo_cache.py"), cargoCacheSrc, "utf8");
+    git(dir, ["add", "scripts/cargo_cache.py"]);
+
+    // 5. Stale json-reads baseline entries fail both real commit and full lint.
+    const staleAnchor = '    version = deploy_version(read_records(args.output), baseline["started"])\n';
+    assert.ok(stagingSrc.includes(staleAnchor), "expected baseline['started'] in staging_rollout.py");
+    writeFileSync(
+      join(dir, "scripts", "staging_rollout.py"),
+      stagingSrc.replace(
+        staleAnchor,
+        `    if "started" not in baseline:\n        raise GateError("missing_started")\n${staleAnchor}`,
+      ),
+      "utf8",
+    );
+    git(dir, ["add", "scripts/staging_rollout.py"]);
+    const staleCommit = gitCommit(dir, "bad: stale json-reads baseline");
+    assert.notEqual(staleCommit.status, 0, "fixing a baselined read without shrinking baseline must fail commit");
+    assert.match(staleCommit.stdout + staleCommit.stderr, /stale-json-read-baseline/);
+    const staleFull = runLint(dir);
+    assert.notEqual(staleFull.status, 0, "fixing a baselined read without shrinking baseline must fail full lint");
+    assert.match(staleFull.stdout + staleFull.stderr, /stale-json-read-baseline/);
+    writeFileSync(join(dir, "scripts", "staging_rollout.py"), stagingSrc, "utf8");
+    git(dir, ["add", "scripts/staging_rollout.py"]);
+
+    // 6. Local full lint never rewrites .basedpyright/baseline.json when a baselined type error is fixed.
+    const baselinePath = join(dir, ".basedpyright", "baseline.json");
+    const baselineBefore = readFileSync(baselinePath, "utf8");
+    assert.ok(baselineBefore.includes("baselined_fix.py"), "expected baselined_fix.py in baseline.json");
+    writeFileSync(join(dir, "scripts", "baselined_fix.py"), "def bad() -> int:\n    return 1\n", "utf8");
+    const localFull = runLint(dir);
+    assert.equal(localFull.status, 0, `local full lint failed after fixing type error: ${localFull.stdout}\n${localFull.stderr}`);
+    const baselineAfter = readFileSync(baselinePath, "utf8");
+    assert.equal(baselineAfter, baselineBefore, "local lint-python.sh must not mutate .basedpyright/baseline.json");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
