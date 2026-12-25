@@ -806,6 +806,37 @@ class PrepushTreeSemanticsTests(unittest.TestCase):
         write_exec(bin_dir / "cargo", script_body)
         return bin_dir
 
+    def set_machine_memory(self, repo, gib):
+        """Make this repository's copy of the check see a machine with this much memory."""
+        meminfo = repo.parent / "meminfo"
+        meminfo.write_text(f"MemTotal: {gib * 1024 * 1024} kB\n", encoding="utf-8")
+        script = repo / ".config/rust-checks.sh"
+        text = script.read_text(encoding="utf-8")
+        self.assertIn("/proc/meminfo", text)
+        script.write_text(text.replace("/proc/meminfo", str(meminfo)), encoding="utf-8")
+
+    def make_fake_boat(self, td, bin_dir):
+        """Install a `boat` that runs each remote command here, with /home/user inside td."""
+        home = Path(td) / "boat-home"
+        home.mkdir()
+        write_exec(
+            bin_dir / "boat",
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+shift 2
+cwd=.
+while [ "$#" -gt 1 ]; do
+  case "$1" in
+    --cwd) cwd="${{2/\\/home\\/user/{home}}}" ;;
+  esac
+  shift 2
+done
+cd "$cwd"
+exec bash -c "${{1//\\/home\\/user/{home}}}"
+""",
+        )
+        return home
+
     def test_prepush_skips_non_rust_prunes_not_rust_merges_base_and_preserves_mtimes(self):
         with tempfile.TemporaryDirectory() as td:
             repo, remote = self.make_synthetic_repo(td)
@@ -1033,6 +1064,7 @@ printf '%s\\n' "$*" >> {invocations}
     def test_parallel_lanes_retries_sequentially_on_single_slot_exit_75(self):
         with tempfile.TemporaryDirectory() as td:
             repo, _ = self.make_synthetic_repo(td)
+            self.set_machine_memory(repo, 64)
             slot_lock = Path(td) / "slot.lock"
             runs_log = Path(td) / "slot-runs.log"
             bin_dir = self.make_stub_bin(
@@ -1187,6 +1219,7 @@ exit 2
     def test_sequential_exit_75_retry_propagates_first_command_failure(self):
         with tempfile.TemporaryDirectory() as td:
             repo, _ = self.make_synthetic_repo(td)
+            self.set_machine_memory(repo, 64)
             slot_lock = Path(td) / "slot.lock"
             retried_cmd = Path(td) / "retried.txt"
             second_ran = Path(td) / "second.log"
@@ -1631,6 +1664,109 @@ exit 2
             self.assertNotIn('"type":"attached"', res.stderr)
             self.assertNotIn('"type":"stderr"', res.stderr)
             self.assertEqual(git(remote, "branch", "--list", "feat/boat-json").stdout.strip(), "")
+
+    def test_small_machine_checks_one_lane_at_a_time_with_warm_targets(self):
+        for gib, together in ((8, False), (64, True)):
+            with self.subTest(gib=gib), tempfile.TemporaryDirectory() as td:
+                repo, _ = self.make_synthetic_repo(td)
+                self.set_machine_memory(repo, gib)
+                log = Path(td) / "lanes.log"
+                # The first step of each lane waits for the other lane's first step.
+                bin_dir = self.make_stub_bin(
+                    td,
+                    f"""#!/usr/bin/env bash
+case "$1" in --version|metadata|fmt) exit 0 ;; esac
+lane="$(basename "$CARGO_TARGET_DIR")"
+echo "$lane $1" >> "{log}"
+case "$*" in
+  "clippy --workspace "*) other=check ;;
+  "check "*) other=clippy ;;
+  *) exit 0 ;;
+esac
+touch "{td}/$lane.running"
+for _ in $(seq {200 if together else 10}); do
+  if [ -e "{td}/$other.running" ]; then
+    echo together >> "{log}"
+    sleep 0.3
+    break
+  fi
+  sleep 0.1
+done
+rm "{td}/$lane.running"
+""",
+                )
+                for lane in ("clippy", "check"):
+                    (repo / f"target/{lane}/build").mkdir(parents=True)
+                proc = subprocess.run(
+                    ["bash", ".config/rust-checks.sh", "all"],
+                    cwd=repo,
+                    env=clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"}),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                ran = log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual("together" in ran, together, ran)
+                steps = [step for step in ran if step != "together"]
+                expected = ["clippy clippy", "clippy clippy", "check check", "check doc"]
+                self.assertEqual(sorted(steps), sorted(expected))
+                if not together:
+                    self.assertEqual(steps, expected)
+
+    def test_push_refused_after_a_killed_compiler_blames_memory_last(self):
+        killed = (
+            "A compiler was killed (signal 9): the machine probably ran out of memory. The code may be fine."
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo, remote = self.make_synthetic_repo(td)
+            bin_dir = self.make_stub_bin(
+                td,
+                r"""#!/usr/bin/env bash
+case "$1" in --version|metadata|fmt) exit 0 ;; esac
+if [ "$1" = "${KILLED:-}" ]; then
+  printf 'error: could not compile `demo` (bin "demo" test)\n\nCaused by:\n' >&2
+  printf "  process didn't exit successfully: \`rustc %030000d\` (signal: 9, SIGKILL: kill)\n" 0 >&2
+  exit 101
+fi
+if [ "$1" = "${BROKEN:-}" ]; then
+  printf 'error[E0061]: this function takes 1 argument\n' >&2
+  printf "3 |   process didn't exit successfully: (signal: 9, SIGKILL: kill)\n" >&2
+  exit 101
+fi
+""",
+            )
+            self.make_fake_boat(td, bin_dir)
+            base_env = {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            env = clean_git_env(base_env)
+            git(repo, "config", "core.hooksPath", ".githooks", env=env)
+            boat = {"TWO_BOT_PREPUSH_BOAT_ID": "bx_test"}
+            for gib, stub, memory_blamed in (
+                (8, {"KILLED": "clippy"}, True),
+                (8, {"KILLED": "check"}, True),
+                (8, {"KILLED": "doc"}, True),
+                (8, {"KILLED": "check", **boat}, True),
+                (64, {"KILLED": "clippy"}, True),
+                (64, {"KILLED": "check"}, True),
+                (64, {"KILLED": "check", "BROKEN": "clippy"}, True),
+                (8, {"BROKEN": "clippy"}, False),
+                (64, {"BROKEN": "doc"}, False),
+            ):
+                with self.subTest(gib=gib, **stub):
+                    git(repo, "checkout", "-q", "-B", "feat/killed", "main", env=env)
+                    self.set_machine_memory(repo, gib)
+                    git(repo, "commit", "-q", "--no-verify", "-am", "rust input", env=env)
+                    res = git(
+                        repo, "push", "origin", "feat/killed", env=clean_git_env({**base_env, **stub}), check=False
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertEqual(git(remote, "branch", "--list", "feat/killed").stdout.strip(), "")
+                    self.assertIn("Push refused: shared Rust checks failed", res.stderr)
+                    hook_output = res.stderr.split("error: failed to push some refs")[0].rstrip()
+                    if memory_blamed:
+                        self.assertEqual(hook_output.splitlines()[-1], killed)
+                    else:
+                        self.assertNotIn(killed, hook_output)
 
 
 if __name__ == "__main__":

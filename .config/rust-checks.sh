@@ -108,14 +108,20 @@ run_rustdoc() {
 run_lane_step() {
   local target_dir="$1"
   local subcmd="$2"
-  local jobs="$3"
-  if [ -n "$jobs" ]; then
-    env CARGO_BUILD_JOBS="$jobs" CARGO_TARGET_DIR="$target_dir" CARGO_BUILD_BUILD_DIR="$target_dir/build" \
-      bash "$SELF_PATH" "$subcmd"
-  else
-    env CARGO_TARGET_DIR="$target_dir" CARGO_BUILD_BUILD_DIR="$target_dir/build" \
-      bash "$SELF_PATH" "$subcmd"
+  env CARGO_TARGET_DIR="$target_dir" CARGO_BUILD_BUILD_DIR="$target_dir/build" \
+    bash "$SELF_PATH" "$subcmd"
+}
+
+# Cargo names the signal at the end of a line that also holds the whole compiler command, so it
+# is easy to miss. Exit 137 (128 + SIGKILL) passes it on to the refusal, also through Boat.
+lane_status() {
+  local rc="$1"
+  local log="$2"
+  if [ "$rc" -ne 0 ] \
+    && LC_ALL=C grep -aq "^ *process didn't exit successfully: .*(signal: 9, SIGKILL: kill)\$" "$log"; then
+    rc=137
   fi
+  printf '%s\n' "$rc"
 }
 
 run_parallel_lanes() {
@@ -126,28 +132,14 @@ run_parallel_lanes() {
 
   ensure_rust_toolchain
 
+  # Both lanes compile the large two-bot test target. Two at once can use up 12 GiB or less.
   local low_mem=0
-  local lane_jobs="${CARGO_BUILD_JOBS:-}"
   if [ -r /proc/meminfo ]; then
     local mem_kb=""
     mem_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
     if [ -n "$mem_kb" ] && [ "$mem_kb" -le 12582912 ]; then
       low_mem=1
-      if [ -z "$lane_jobs" ]; then
-        local cpus
-        cpus="$(nproc 2>/dev/null || echo 4)"
-        if [ "$cpus" -gt 1 ]; then
-          lane_jobs=$(( cpus / 2 ))
-        else
-          lane_jobs=1
-        fi
-      fi
     fi
-  fi
-
-  local stagger_cold=0
-  if [ "$low_mem" -eq 1 ] && { [ ! -d "$clippy_dir/build" ] || [ ! -d "$check_dir/build" ]; }; then
-    stagger_cold=1
   fi
 
   export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-none}"
@@ -171,11 +163,12 @@ run_parallel_lanes() {
     local rc_clippy=0
     local rc_check=0
 
-    if [ "$stagger_cold" -eq 1 ]; then
+    if [ "$low_mem" -eq 1 ]; then
       (
-        run_lane_step "$clippy_dir" clippy-workspace "" && \
-        run_lane_step "$clippy_dir" clippy-core-db ""
+        run_lane_step "$clippy_dir" clippy-workspace && \
+        run_lane_step "$clippy_dir" clippy-core-db
       ) >"$tmpdir/clippy.log" 2>&1 || rc_clippy=$?
+      rc_clippy="$(lane_status "$rc_clippy" "$tmpdir/clippy.log")"
 
       if [ -n "$pid_fmt" ]; then
         wait "$pid_fmt" || rc_fmt=$?
@@ -194,12 +187,13 @@ run_parallel_lanes() {
       fi
 
       (
-        run_lane_step "$check_dir" check-bot-test "" && \
-        run_lane_step "$check_dir" rustdoc ""
+        run_lane_step "$check_dir" check-bot-test && \
+        run_lane_step "$check_dir" rustdoc
       ) >"$tmpdir/check.log" 2>&1 || rc_check=$?
+      rc_check="$(lane_status "$rc_check" "$tmpdir/check.log")"
 
       if [ "$rc_check" -ne 0 ]; then
-        if [ "$failed" -eq 0 ] || [ "$rc_check" -eq 75 ]; then
+        if [ "$failed" -eq 0 ] || [ "$rc_check" -eq 75 ] || [ "$rc_check" -eq 137 ]; then
           failed="$rc_check"
         fi
         printf '=== Check two-bot tests / rustdoc failed (exit %s) ===\n' "$rc_check" >&2
@@ -209,14 +203,14 @@ run_parallel_lanes() {
     fi
 
     (
-      run_lane_step "$clippy_dir" clippy-workspace "$lane_jobs"
-      run_lane_step "$clippy_dir" clippy-core-db "$lane_jobs"
+      run_lane_step "$clippy_dir" clippy-workspace
+      run_lane_step "$clippy_dir" clippy-core-db
     ) >"$tmpdir/clippy.log" 2>&1 &
     local pid_clippy=$!
 
     (
-      run_lane_step "$check_dir" check-bot-test "$lane_jobs"
-      run_lane_step "$check_dir" rustdoc "$lane_jobs"
+      run_lane_step "$check_dir" check-bot-test
+      run_lane_step "$check_dir" rustdoc
     ) >"$tmpdir/check.log" 2>&1 &
     local pid_check=$!
 
@@ -235,16 +229,18 @@ run_parallel_lanes() {
     if [ "$rc_clippy" -eq 75 ] && [ "$rc_check" -ne 75 ]; then
       rc_clippy=0
       (
-        run_lane_step "$clippy_dir" clippy-workspace "" && \
-        run_lane_step "$clippy_dir" clippy-core-db ""
+        run_lane_step "$clippy_dir" clippy-workspace && \
+        run_lane_step "$clippy_dir" clippy-core-db
       ) >"$tmpdir/clippy.log" 2>&1 || rc_clippy=$?
     elif [ "$rc_check" -eq 75 ] && [ "$rc_clippy" -ne 75 ]; then
       rc_check=0
       (
-        run_lane_step "$check_dir" check-bot-test "" && \
-        run_lane_step "$check_dir" rustdoc ""
+        run_lane_step "$check_dir" check-bot-test && \
+        run_lane_step "$check_dir" rustdoc
       ) >"$tmpdir/check.log" 2>&1 || rc_check=$?
     fi
+    rc_clippy="$(lane_status "$rc_clippy" "$tmpdir/clippy.log")"
+    rc_check="$(lane_status "$rc_check" "$tmpdir/check.log")"
 
     if [ "$rc_clippy" -ne 0 ]; then
       failed="$rc_clippy"
@@ -253,7 +249,7 @@ run_parallel_lanes() {
     fi
 
     if [ "$rc_check" -ne 0 ]; then
-      if [ "$failed" -eq 0 ] || [ "$rc_check" -eq 75 ]; then
+      if [ "$failed" -eq 0 ] || [ "$rc_check" -eq 75 ] || [ "$rc_check" -eq 137 ]; then
         failed="$rc_check"
       fi
       printf '=== Check two-bot tests / rustdoc failed (exit %s) ===\n' "$rc_check" >&2
@@ -794,6 +790,9 @@ check_one_commit() {
       printf ' (merged with base %s, pruned with keep-only rust)' "${base_oid:0:10}" >&2
     fi
     printf '.\n' >&2
+    if [ "$check_rc" -eq 137 ]; then
+      printf 'A compiler was killed (signal 9): the machine probably ran out of memory. The code may be fine.\n' >&2
+    fi
     return "$check_rc"
   fi
   return 0
