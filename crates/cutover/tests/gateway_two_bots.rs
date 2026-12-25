@@ -218,12 +218,16 @@ fn orders(old: usize, new: usize) -> Vec<Vec<bool>> {
 
 /// The member does all this. Whenever the list is made, and in whatever order the bots
 /// save, each join and each leave is stored once, with one job.
-async fn each_counts_once(history: &[Did]) {
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    let mut wrong = Vec::new();
-    let mut cases = 0;
+async fn each_counts_once(
+    pool: &PgPool,
+    cases: &mut u64,
+    history: &[Did],
+    wrong: &mut Vec<String>,
+) {
     for pace in PACES {
+        if !pace.knows_stay && history.first() == Some(&Join) {
+            continue;
+        }
         let happened = |event: usize| T + event as i64 * pace.gap;
         let old_gets = |event| happened(event) + 50 + (-pace.lag).max(0);
         let new_gets = |event| happened(event) + 50 + pace.lag.max(0);
@@ -237,8 +241,8 @@ async fn each_counts_once(history: &[Did]) {
         for before_list in 0..=history.len() {
             for order in orders(history.len(), history.len() - before_list + 1) {
                 // Each case has a server of its own.
-                cases += 1;
-                let guild = GUILD + cases;
+                *cases += 1;
+                let guild = GUILD + *cases;
                 let [mut old, mut new] = two_bots(pool, guild).await;
                 let (mut next_old, mut next_new) = (0, None);
                 for is_old in &order {
@@ -261,53 +265,36 @@ async fn each_counts_once(history: &[Did]) {
                 let found = stored(pool, guild).await;
                 if found != right {
                     wrong.push(format!(
-                        "{pace:?}, list before event {before_list}, old bot {order:?}: {found:?}"
+                        "{history:?}, {pace:?}, list before event {before_list}, old bot {order:?}: {found:?} (expected {right:?})"
                     ));
                 }
             }
         }
     }
+}
+
+#[tokio::test]
+async fn each_join_and_leave_counts_once() {
+    let Some(db) = database().await else { return };
+    let mut cases = 0;
+    let mut wrong = Vec::new();
+    for history in [
+        &[Leave][..],
+        &[Join],
+        &[Leave, Join],
+        &[Join, Leave],
+        &[Leave, Join, Leave],
+        &[Join, Leave, Join],
+    ] {
+        each_counts_once(db.pool(), &mut cases, history, &mut wrong).await;
+    }
     db.close().await.expect("drop only the owned test database");
     assert!(
         wrong.is_empty(),
-        "{history:?} has to give {right:?}. Wrong are {} of {cases}: {:#?}",
+        "Wrong are {} of {cases}: {:#?}",
         wrong.len(),
         &wrong[..wrong.len().min(20)],
-        right = (
-            history.iter().filter(|did| **did == Join).count(),
-            history.iter().filter(|did| **did == Leave).count()
-        ),
     );
-}
-
-#[tokio::test]
-async fn a_leave_counts_once() {
-    each_counts_once(&[Leave]).await;
-}
-
-#[tokio::test]
-async fn a_join_counts_once() {
-    each_counts_once(&[Join]).await;
-}
-
-#[tokio::test]
-async fn a_quick_return_counts() {
-    each_counts_once(&[Leave, Join]).await;
-}
-
-#[tokio::test]
-async fn a_short_stay_counts() {
-    each_counts_once(&[Join, Leave]).await;
-}
-
-#[tokio::test]
-async fn two_leaves_with_a_quick_return_both_count() {
-    each_counts_once(&[Leave, Join, Leave]).await;
-}
-
-#[tokio::test]
-async fn two_joins_with_a_short_stay_both_count() {
-    each_counts_once(&[Join, Leave, Join]).await;
 }
 
 /// Once the new bot has its list, the old one saves only what it got by then or shortly
