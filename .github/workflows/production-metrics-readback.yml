@@ -1,0 +1,37 @@
+name: production-metrics-readback
+
+# Reads both production /ops/metrics views once. See docs/metrics.md, "Off-container scrape and alert rules".
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: production-metrics-readback
+  cancel-in-progress: false
+
+jobs:
+  readback:
+    environment:
+      name: production
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Require current main and a main-only Environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_APPROVE: ${{ vars.PRODUCTION_AUTO_APPROVE }}
+        run: python3 scripts/production_ownership_status.py guard
+      - name: Read both metrics views
+        env:
+          PRODUCTION_METRICS_SCRAPE_TOKEN: ${{ secrets.PRODUCTION_METRICS_SCRAPE_TOKEN }}
+        run: python3 scripts/production_metrics_readback.py

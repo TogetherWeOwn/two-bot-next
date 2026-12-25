@@ -682,7 +682,7 @@ async fn http_shutdown_stops_the_real_gateway_runner_and_preserves_checkpoint() 
     .await;
     assert_eq!(mock.authentication().await["op"], 2);
     wait_sequence(&db.store, 2).await;
-    assert_eq!(*state.read().await, GatewayState::Connected);
+    wait_connected(&state).await;
     tokio::time::timeout(
         Duration::from_secs(2),
         crate::supervise_gateway(runner, async { Ok(()) }, state.clone(), shutdown),
