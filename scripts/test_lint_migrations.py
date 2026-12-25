@@ -62,6 +62,11 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def setUpModule():
+    # A cold cache downloads squawk here, so the download never counts against a test's time limit.
+    linter.resolve_squawk()
+
+
 class PlantedRulesTests(unittest.TestCase):
     def test_every_kept_squawk_rule_refuses_its_planted_case_under_five_seconds(self):
         with tempfile.TemporaryDirectory() as tmp:
