@@ -369,8 +369,8 @@ as dynamic labels.
   `member_unban_sweep` is the 30 s unban sweep. `automod_expiry` is the 60 s
   repeat-history expiry tick (real work only when `TWO_AUTOMOD=1`).
   `lfg_sweep` is the 60 s bounded LFG lifecycle pass (at most 20 candidates,
-  announcements and boot identity gates required); row failures continue the
-  batch with a warning.
+  announcements or the LFG pilot, and a cleared boot identity, required); row
+  failures continue the batch with a warning.
   `settings` is the DB-only 15 s `guild_settings` version poll.
 - `two_bot_job_last_error_class{job,class}` — `job` uses the list above;
   `class` is one of `database`, `rest`, `configuration`, `timeout`, `panic`,
