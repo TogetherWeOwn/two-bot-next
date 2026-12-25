@@ -179,6 +179,73 @@ The [projection test](../crates/cutover/tests/guild_dispatch_capture.rs) and
 [gateway fixture](../crates/bot/src/gateway_tests/guild_dispatch_capture.rs)
 pin these rows and the cursor effects.
 
+### What vote and reaction-clear rows can show
+
+A vote or reaction clear must name its message to be stored, but the message ID
+itself is not kept. `message_id` and `dispatch_ids` stay null on these rows.
+
+| `event_type` | Columns set besides `id`, `guild_id`, `event_time`, `received_at` and `dedup_key` |
+| --- | --- |
+| `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE` | `channel_id`, `user_id` (the voter), `dispatch_answer_id` |
+| `MESSAGE_REACTION_REMOVE_ALL`, `MESSAGE_REACTION_REMOVE_EMOJI` | `channel_id` |
+
+`event_time` is when the bot received the event, not when the member acted. `roles`
+is `[]` by default and says nothing about the member.
+
+These rows can show how many votes were added or removed per channel, member and
+period, how many different members voted in a channel, and how often reactions
+were cleared there. Opted-out and erased members are missing from the votes.
+
+They cannot show:
+
+- **Results, turnout or the leading answer of a poll.** `dispatch_answer_id` is only
+  the answer's number within its poll, so votes from different polls share the same
+  numbers. `MESSAGE_POLL_CREATE` keeps its message ID in `dispatch_ids` and its number
+  of answers in `dispatch_count`, but a vote has nothing to join to them.
+- **Which vote a removal takes back.** The same member can pick the same answer number
+  in two polls of one channel.
+- **Which message lost its reactions, which emoji, how many, or who cleared them.**
+  Live reaction rows have no message ID either, so a clear cannot be subtracted from them.
+
+For one known poll, the [`poll-voters` snapshot](backfill-runbook.md) reads the current
+voters of one answer from Discord. Its `SNAPSHOT_POLL_VOTER` rows keep the poll's
+`message_id` and the answer number in `entity_type`. They leave out members who
+ever opted out or asked for deletion.
+
+### Poll votes waiting when the bot stops
+
+Votes wait in memory for the next ordinary checkpoint, for five seconds after the
+first one, or until 128 wait. A presence update does not save them. Rows and resume
+cursor commit together, so the saved cursor never passes a vote that still waits.
+
+Stopping does not save the votes that still wait. A clean stop only finishes the
+saves already queued, for up to 30 seconds. The next start decides what happens
+to the rest:
+
+| Next start | Votes that were not saved |
+| --- | --- |
+| Discord accepts the RESUME | Discord sends them again and each is stored once. `event_time` is then the time of the replay. |
+| Fresh IDENTIFY | **Lost.** The new session does not replay the old one, and `two_bot_gateway_missed_events_total` does not count them. |
+
+The bot starts with a fresh IDENTIFY when it has no usable checkpoint, when the
+checkpoint was last refreshed more than 15 minutes ago, or when the one-shot
+directive is armed. It also does so when Discord refuses the RESUME.
+
+One case loses votes even after an accepted RESUME. If an erasure, a restore or an
+import changed the record, the bot passes over replayed events that name anyone
+without a `members` row, and the cursor moves past them.
+
+A fresh IDENTIFY loses three groups of votes:
+
+- **Waiting in memory:** at most 127, normally from the last five seconds.
+- **Queued but not committed:** normally one save or none. With a slow database, the queue
+  holds up to 64 entries of at most 128 votes each. Reading pauses when it is full.
+- **Cast while the bot had no session:** these never arrived. Only the length of the
+  outage limits them.
+
+If Discord ends the session while the bot runs, the waiting votes are saved before
+the session is cleared.
+
 ## Retention and erasure wiring
 
 The supervised retention job uses `event_time` for every family.
