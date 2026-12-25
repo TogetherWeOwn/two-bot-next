@@ -156,6 +156,8 @@ OPT_OUT_POLICY_EFFECTIVE_AT = "2026-12-23T23:18:33Z"
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-production-v1"
 TWO_LIVE_SITE_ORIGIN = "https://togetherweown.com"
 TWO_MUSIC_ENABLED = "1"
+# Boot publishes /attendance and message, voice, join and rules facts start to be stored.
+TWO_COMMUNITY_SCORECARD = "1"
 
 [env.production.observability]
 enabled = true

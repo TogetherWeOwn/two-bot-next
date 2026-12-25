@@ -1,11 +1,11 @@
 //! Home gate matrix drift: `docs/home-gate-matrix.md` against the code that gates
 //! each job and command. A moved gate, fence or unlisted command fails here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use two_bot_core::{
     activation::{LiveCapability, LIVE_CLEARED_CAPABILITIES},
-    InteractionRouter, RouterGates,
+    FeatureGates, InteractionRouter, ModerationGates, RouterGates, SurfaceFlags,
 };
 
 use crate::activation::fixtures::{self, live};
@@ -17,6 +17,7 @@ use crate::{
 
 const DOC: &str = include_str!("../../../docs/home-gate-matrix.md");
 const FORWARDED: &str = include_str!("../../../wrangler/src/container-env.ts");
+const WRANGLER: &str = include_str!("../../../wrangler/wrangler.toml");
 
 const FEAT: &str = include_str!("../../core/src/feature_commands.rs");
 const MOD: &str = include_str!("../../core/src/moderation.rs");
@@ -285,4 +286,45 @@ fn live_pair_optional_commands_match_the_doc() {
             assert!(known.contains(&format!("\"{name}\"")), "{name} is not read");
         }
     }
+}
+
+/// Commands the live pair publishes with these container variables.
+fn live_commands(vars: &HashMap<String, String>) -> BTreeSet<String> {
+    let gates = RouterGates::from_slices(
+        Some(fixtures::LIVE_GUILD),
+        &FeatureGates::from_map(vars).expect("feature gates"),
+        &ModerationGates::from_map(vars).expect("moderation gates"),
+        SurfaceFlags {
+            scorecard: vars
+                .get("TWO_COMMUNITY_SCORECARD")
+                .is_some_and(|v| v == "1"),
+            ..SurfaceFlags::default()
+        },
+    );
+    published(&InteractionRouter::new(live().constrain_router(gates)))
+}
+
+/// Setting the variable adds `/attendance` and nothing else; removing it, which is
+/// the rollback, withdraws `/attendance` and nothing else.
+#[test]
+fn production_scorecard_gate_adds_only_attendance() {
+    let (_, production) = WRANGLER
+        .split_once("[env.production.vars]\n")
+        .expect("production vars");
+    let mut vars: HashMap<String, String> = production
+        .lines()
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once(" = "))
+        .filter(|(name, _)| FORWARDED.contains(&format!("\"{name}\"")))
+        .map(|(name, value)| (name.to_owned(), value.trim_matches('"').to_owned()))
+        .collect();
+    let on = live_commands(&vars);
+    assert_eq!(
+        vars.remove("TWO_COMMUNITY_SCORECARD").as_deref(),
+        Some("1"),
+        "production sets and the Worker forwards the gate"
+    );
+    let off = live_commands(&vars);
+    assert!(off.is_subset(&on));
+    assert_eq!(&on - &off, BTreeSet::from(["attendance".to_owned()]));
 }

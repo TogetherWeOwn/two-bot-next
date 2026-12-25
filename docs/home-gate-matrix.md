@@ -17,9 +17,9 @@ A feature turns on only when every layer agrees. Each layer can only narrow.
 
 1. **Env gate.** Set in the Worker env and forwarded by
    [`container-env.ts`](../wrangler/src/container-env.ts) (a few flags only with
-   their secret). Production `[env.production.vars]` sets only `TWO_RETENTION_MODE`
-   and `TWO_MUSIC_ENABLED` of the variables below; `/readyz` shows no secret or
-   dashboard var enables a parked job.
+   their secret). Production `[env.production.vars]` sets only `TWO_RETENTION_MODE`,
+   `TWO_MUSIC_ENABLED` and `TWO_COMMUNITY_SCORECARD` of the variables below;
+   `/readyz` shows no secret or dashboard var enables a parked job.
 2. **Identity fence** ([`activation.rs`](../crates/core/src/activation.rs)). The live
    guild/application pair may activate only `LIVE_CLEARED_CAPABILITIES`.
 3. **Staging-guild allowlist.** `SelfRoleService::boot`, `MemberRuntime::from_env`
@@ -43,7 +43,7 @@ two jobs are conditional and absent from `/readyz` until their gate is set.
 | `scheduled_events` | gateway prerequisites (token, database, guild id) | none | running | Guild events mirrored to the website. |
 | `settings` | database only | none | running | Dashboard setting changes apply within 15 s, no restart. |
 | `presence_probe` | on unless `TWO_PRESENCE_PROBE=0` | none | running | Online-presence series behind community stats. |
-| `community_scorecard` | `TWO_COMMUNITY_SCORECARD` | none | **parked** (gate unset) | Weekly scorecard and `/attendance`. |
+| `community_scorecard` | `TWO_COMMUNITY_SCORECARD` | none | gate set after the measurement above; runs from the next deploy | Weekly scorecard and `/attendance`. |
 | `inactivity` | `TWO_INACTIVITY_DAYS` (default valid) | none | running | Inactivity sweep for the community. |
 | `audit_retry` | `DISCORD_AUDIT_LOG_CHANNEL_ID`, `DISCORD_VOICE_LOG_CHANNEL_ID`, `DISCORD_MODERATION_LOG_CHANNEL_ID` (any one) | none | **parked** (no destination at boot) | Staff audit mirror retry. No member-facing effect. |
 | `scheduled_messages` | `TWO_AUTOMATIONS` | automations | **parked** (gate unset, fence refuses) | `/schedule` posts fire on time. |
@@ -91,10 +91,13 @@ Optional commands, published only after boot enables them:
 
 ## Activation order for the owner
 
-Nothing here is changed. Each step is its own reviewed change.
+Each step is its own reviewed change. Only step 1 is made.
 
-1. **`community_scorecard`.** Set `TWO_COMMUNITY_SCORECARD=1`. Unfenced, posts
-   nothing, also publishes `/attendance`. A mid-week start fails closed.
+1. **`community_scorecard`.** `TWO_COMMUNITY_SCORECARD=1` is set in production.
+   Unfenced, posts nothing. Boot also publishes `/attendance`; no second switch is
+   needed. It starts storing message, voice, join and rules facts per member. Any
+   restart inside a week makes that week's scorecard `INGESTION_INCOMPLETE`. To turn
+   it off, revert the variable: a dashboard `0` stops only the weekly job.
 2. **`audit_retry`.** Set one `DISCORD_*_LOG_CHANNEL_ID`. Unfenced, staff-facing.
 3. **`feeds`, `lfg_sweep`.** Add `announcements` to `LIVE_CLEARED_CAPABILITIES`,
    then set `TWO_ANNOUNCEMENTS=1`. Also opens `/rsvp`, `/lfg*` and `/feed-*`.
