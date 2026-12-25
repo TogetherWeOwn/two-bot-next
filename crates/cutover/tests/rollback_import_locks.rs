@@ -193,11 +193,17 @@ async fn a_removal_during_an_import_succeeds_and_leaves_nothing() {
                         .per_table
                         .iter()
                         .filter(|entry| ACTIVITY.contains(&&*entry.table));
-                    let inserted = of_member.map(|entry| entry.inserted).sum::<u64>();
+                    let found = of_member.fold((0, 0, 0), |(inserted, left_out, other), entry| {
+                        (
+                            inserted + entry.inserted,
+                            left_out + entry.left_out,
+                            other + entry.skipped + entry.divergent,
+                        )
+                    });
                     // Whichever got the tables first. The other one saw all that it did.
-                    if ![(0, 0), (3, 3)].contains(&(deleted, inserted)) {
+                    if ![(0, (0, 3, 0)), (3, (3, 0, 0))].contains(&(deleted, found)) {
                         problems.push(format!(
-                            "{case}: {deleted} rows deleted, {inserted} inserted"
+                            "{case}: {deleted} rows deleted; inserted, left out and other rows are {found:?}"
                         ));
                     }
                     winners.insert(deleted);

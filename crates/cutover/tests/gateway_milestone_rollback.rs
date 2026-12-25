@@ -204,8 +204,8 @@ async fn marked(pool: &PgPool) -> Vec<i64> {
 struct Imported {
     exit: i32,
     moved: u64,
-    /// Per table: inserted, already present, divergent.
-    tables: BTreeMap<String, [u64; 3]>,
+    /// Per table: inserted, already present, left out, divergent.
+    tables: BTreeMap<String, [u64; 4]>,
 }
 
 /// Run `action` whenever a move wants its entry in the journal.
@@ -656,8 +656,8 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
         first
             .tables
             .iter()
-            .filter(|(_, counts)| counts[2] > 0)
-            .map(|(table, counts)| format!("{table} {}", counts[2]))
+            .filter(|(_, counts)| counts[3] > 0)
+            .map(|(table, counts)| format!("{table} {}", counts[3]))
             .collect::<Vec<_>>(),
     );
     run.close().await;
@@ -1189,8 +1189,8 @@ async fn a_waiting_message_goes_only_to_its_own_row() {
             let result = run.import(&file).await;
             let notes = noted(target).await.len();
             let counts = result.tables.get("backfill_cursors").copied();
-            if (result.exit, counts, notes) != (3, Some([0, 1, 1]), 0) {
-                wrong.push(format!("{case}, import {import}: exit {}, inserted/present/divergent {counts:?}, notes {notes}", result.exit));
+            if (result.exit, counts, notes) != (3, Some([0, 1, 0, 1]), 0) {
+                wrong.push(format!("{case}, import {import}: exit {}, inserted/present/left out/divergent {counts:?}, notes {notes}", result.exit));
             }
         }
         let restored = Process::start(target, "restored").await;
@@ -1758,7 +1758,9 @@ async fn only_the_new_rows_of_a_returned_member_are_restored() {
                 let imported = run.import(&file).await;
                 assert_eq!(imported.moved, 0, "{case}");
                 if erased_there {
-                    assert_eq!(imported.exit, 3, "{case}");
+                    // Three events that nobody has to look at.
+                    let events = imported.tables["events"];
+                    assert_eq!((imported.exit, events), (0, [0, 0, 3, 0]), "{case}");
                     assert!(rows(target).await.is_empty(), "{case}");
                     assert!(member_rows(target).await.is_empty(), "{case}");
                     assert!(noted(target).await.is_empty(), "{case}");

@@ -40,7 +40,8 @@
 //! delete rows of the target, leave rows of the file out or refuse the import, and
 //! an older erasure fence takes the later time. It also ends the opt-out of a member
 //! who opted in again after the backup, and stores what a receipt shows although the
-//! file lacks its row. Divergent rows are reported per table with
+//! file lacks its row. Rows that it leaves out are counted apart from divergent ones.
+//! Divergent rows are reported per table with
 //! their keys and fail the CLI (exit 3) unless `--acknowledge-divergent` is passed.
 //! `lfg_roles` has no timestamp column but round-trips as a parent join: the
 //! exporter emits the roles of every exported `lfg_posts` row, so a post-freeze
@@ -49,7 +50,7 @@
 
 use std::collections::BTreeMap;
 
-use sqlx::{Executor, PgPool};
+use sqlx::{Executor, PgConnection, PgPool};
 use thiserror::Error;
 use two_bot_core::backup::dump::{end_stay_proofs, ERASURE_FENCES, WAITING_FOR_ROW};
 use two_bot_core::backup::dump_file::{
@@ -57,11 +58,13 @@ use two_bot_core::backup::dump_file::{
 };
 use two_bot_core::backup::DUMP_TABLES;
 
+use crate::member_erasure::plan;
+use crate::privacy::{lock_tables, CHOICE_TABLES};
 use crate::rollback_delta::{
     TableMeasure, MAX_EXPORT_ROWS_PER_TABLE, PARENT_JOINED_TABLES, TABLE_SPECS,
 };
 use crate::rollback_erasures::{
-    receipt_row, rows_of_notes, Erasures, LeftOut, INSERT_OPT_OUT_RECEIPT, NOTES,
+    receipt_row, rows_of_notes, tables, Erasures, INSERT_OPT_OUT_RECEIPT, NOTES,
     OPT_OUT_RECEIPT_KEY,
 };
 
@@ -263,12 +266,13 @@ pub struct TableOutcome {
     pub table: String,
     pub inserted: u64,
     pub skipped: u64,
+    pub left_out: u64,
     pub divergent: u64,
 }
 
 /// Outcome of [`apply_import`]: rows actually inserted vs rows skipped as
 /// already present (keyed `ON CONFLICT DO NOTHING`, keyless `WHERE NOT EXISTS`
-/// on the identical row). `inserted + skipped` is always
+/// on the identical row). `inserted + skipped + left_out` is always
 /// the number of import rows processed. `divergent` is the subset of skipped
 /// rows with no identical match in the target (`target @> incoming` fails,
 /// destination-owned columns excluded):
@@ -280,6 +284,9 @@ pub struct TableOutcome {
 pub struct ApplyOutcome {
     pub inserted: u64,
     pub skipped: u64,
+    /// Rows that were not taken, because their member was erased or opted out here since
+    /// the file, or took that opt-out back here. Nobody has to reconcile them.
+    pub left_out: u64,
     pub divergent: u64,
     /// Stored milestones that moved to the earlier message of the live row. A
     /// subset of `skipped`.
@@ -311,7 +318,7 @@ impl ApplyOutcome {
     /// Total rows processed.
     #[must_use]
     pub fn total(&self) -> u64 {
-        self.inserted + self.skipped
+        self.inserted + self.skipped + self.left_out
     }
 }
 
@@ -675,6 +682,24 @@ async fn settle_milestones(
     Ok(moved)
 }
 
+/// Take every table that the import can write or delete from, before it reads anything.
+///
+/// An opt-out, an erasure, a retention run or a bot that saves takes its tables in the same
+/// order. So it waits for the whole import, or the import waits for it and sees what it did.
+/// This also keeps the numbers of new rows still until `advance_owned_sequences` is done.
+async fn lock_all(conn: &mut PgConnection, rows: &[ImportRow]) -> Result<(), sqlx::Error> {
+    let there = tables(conn).await?;
+    let has = |table: &&str| there.iter().any(|name| name == table);
+    let removed = plan().tables;
+    let removed = removed.iter().map(|entry| entry.table.as_str());
+    let in_file = rows.iter().map(|row| row.table.as_str());
+    let locked = removed.chain(in_file).chain(CHOICE_TABLES).filter(has);
+    // A bot writes these two after the tables of its rows.
+    let last = ["backfill_cursors", "gateway_sessions"];
+    let last: Vec<&str> = last.into_iter().filter(has).collect();
+    lock_tables(conn, locked, &last).await
+}
+
 /// Replay validated rows into the target inside one transaction. Each row is
 /// mapped back onto its table's columns with `jsonb_populate_record`: keyed
 /// tables insert with bare `ON CONFLICT DO NOTHING`, while the keyless
@@ -704,27 +729,18 @@ pub async fn apply_import(
     let rows = &[rows, &rows_of_notes(rows)].concat();
     let ordered = ordered_rows(rows);
     let mut tx = pool.begin().await?;
+    // The import must see what was stored while it waited for its tables.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
     sqlx::query("SET LOCAL DateStyle TO 'ISO, YMD'")
         .execute(&mut *tx)
         .await?;
-    // Serial writers behind this import read `events_id_seq`; hold the table
-    // while its rows land so the post-insert reconciliation sees a stable
-    // maximum. Only when the file carries events rows and the target has the
-    // table (partially migrated targets may not).
-    if rows.iter().any(|row| row.table == "events") {
-        let events_exists: bool = sqlx::query_scalar("SELECT to_regclass('events') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
-        if events_exists {
-            sqlx::query("LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE")
-                .execute(&mut *tx)
-                .await?;
-        }
-    }
-    let erasures = Erasures::compare(&mut tx, rows).await?;
+    lock_all(&mut tx, rows).await?;
+    let mut erasures = Erasures::compare(&mut tx, rows).await?;
     let erased = erasures.repeat(&mut tx).await?;
     let opted_in = erasures.let_back_in(&mut tx).await?;
     let mut inserted: u64 = 0;
@@ -783,6 +799,7 @@ pub async fn apply_import(
                     table: row.table.clone(),
                     inserted: 0,
                     skipped: 0,
+                    left_out: 0,
                     divergent: 0,
                 });
                 per_table.last_mut().expect("just pushed")
@@ -798,21 +815,15 @@ pub async fn apply_import(
     }
     // What the target has removed since this file was made.
     let mut left_out: u64 = 0;
-    let LeftOut {
-        rows: taken_back,
-        kept_out,
-    } = erasures.take_back(&mut tx, rows).await?;
-    for (table, rows) in taken_back {
+    for (table, rows) in erasures.take_back(&mut tx, rows).await? {
         let entry = per_table.iter_mut().find(|entry| entry.table == table);
         let entry = entry.expect("only rows of this import are taken back");
         entry.inserted -= rows;
-        entry.skipped += rows;
-        entry.divergent += rows;
+        entry.left_out += rows;
+        inserted -= rows;
         left_out += rows;
-        divergent_keys.push(format!("{table}:{rows} rows removed here since"));
     }
-    inserted -= left_out;
-    divergent += left_out;
+    let kept_out = &erasures.kept_out;
     if !kept_out.is_empty() {
         divergent += kept_out.len() as u64;
         divergent_keys.push(format!(
@@ -822,6 +833,7 @@ pub async fn apply_import(
         ));
     }
     let moved = settle_milestones(&mut tx, rows).await?;
+    let mut skipped = skipped_rows.len() as u64;
     for row in &skipped_rows {
         let identical_sql = if is_waiting_message(row) {
             &waiting_check_sql
@@ -849,10 +861,17 @@ pub async fn apply_import(
             .fetch_one(&mut *tx)
             .await?;
         if !identical {
-            divergent += 1;
-            if let Some(entry) = per_table.iter_mut().find(|e| e.table == row.table) {
-                entry.divergent += 1;
+            let entry = per_table.iter_mut().find(|entry| entry.table == row.table);
+            let entry = entry.expect("counted at its insert");
+            if erasures.is_left_out(&mut tx, row).await? {
+                skipped -= 1;
+                left_out += 1;
+                entry.skipped -= 1;
+                entry.left_out += 1;
+                continue;
             }
+            divergent += 1;
+            entry.divergent += 1;
             if divergent_keys.len() < MAX_DIVERGENT_KEYS {
                 divergent_keys.push(format!("{}:{}", row.table, row_key_hint(&row.row)));
             }
@@ -869,7 +888,8 @@ pub async fn apply_import(
     tx.commit().await?;
     Ok(ApplyOutcome {
         inserted,
-        skipped: skipped_rows.len() as u64 + left_out,
+        skipped,
+        left_out,
         divergent,
         moved,
         erased,

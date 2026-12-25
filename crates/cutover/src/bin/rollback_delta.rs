@@ -31,7 +31,8 @@ out, and the target was restored from before that, the member's older rows are
 deleted from the target. If the bot already ran there and has rows of such a
 member, nothing is imported, and the message (exit 1) says what to do. If the
 target shows a newer removal than the file, the member's rows of the file are
-left out and count as divergent. If the file shows that a member opted in again,
+left out. They have a count of their own for each table, without the member, and
+do not change the exit code. If the file shows that a member opted in again,
 the opt-out in the target ends, unless somebody asked for it again there. If the
 bot already ran there, nothing is imported (exit 1). An older version of the bot or
 of privacy-opt-out does not store that somebody asked again. So repeat such a request
@@ -223,16 +224,23 @@ async fn run_import(args: Args) -> i32 {
     let outcome = match apply_import(db.pool(), &rows).await {
         Ok(outcome) => {
             eprintln!(
-                "rollback-delta import: applied {} of {} rows ({} already present, {} divergent)",
+                "rollback-delta import: applied {} of {} rows ({} already present, {} left out, {} divergent)",
                 outcome.inserted,
                 outcome.total(),
                 outcome.skipped,
+                outcome.left_out,
                 outcome.divergent
             );
             for table in &outcome.per_table {
                 eprintln!(
-                    "rollback-delta import: table {}: inserted {} already present {} divergent {}",
-                    table.table, table.inserted, table.skipped, table.divergent
+                    "rollback-delta import: table {}: inserted {} already present {} left out {} divergent {}",
+                    table.table, table.inserted, table.skipped, table.left_out, table.divergent
+                );
+            }
+            if outcome.left_out > 0 {
+                eprintln!(
+                    "rollback-delta import: left out {} rows of members who were erased or opted out here after the export, or took their opt-out back. Do not add them",
+                    outcome.left_out
                 );
             }
             if outcome.erased > 0 {

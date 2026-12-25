@@ -560,6 +560,32 @@ async fn an_opt_in_after_the_repeat_counts() {
     }
 }
 
+/// The import writes a receipt for an opt-out that lacks one. The check that comes
+/// after it must not take that for a later choice in the older database.
+#[tokio::test]
+async fn an_imported_opt_out_without_a_receipt_passes_the_check_after_it() {
+    let (older, newer) = (Database::new().await, Database::new().await);
+    let member = OPTED_OUT.member;
+    older.joins(GUILD, member).await;
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD)
+        .bind(member)
+        .execute(newer.pool())
+        .await
+        .unwrap();
+    let archive = Archive::of(&older).await;
+    let lines = newer.export("2026-01-01T00:00:00Z", &archive).await;
+    apply_import(older.pool(), &parse_import(&lines).unwrap())
+        .await
+        .unwrap();
+    assert!(older.joined(GUILD, member).await.is_empty());
+
+    let then = repeat_after_restore(&older.db, &newer.db, ErasureMode::DryRun).await;
+    assert_eq!(then.unwrap(), Repeated::default());
+    older.close().await;
+    newer.close().await;
+}
+
 #[tokio::test]
 async fn the_wrong_databases_are_refused_and_change_nothing() {
     let (restored, previous) = restored_and_previous().await;
