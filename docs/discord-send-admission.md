@@ -100,6 +100,18 @@ until the durable hold allows it.
   replaces. If the lane stays busy during the post, the sticky stays where it is, and
   the next message in the channel can move it.
 
+  A press on a lobby control tries for the lane until the press is 2.3 seconds old, or 2
+  seconds if at least eight others already hold lobby places. If the lane is still busy or
+  that time has already passed, Discord has received nothing, and the control does not run.
+  The bot then attempts at most one busy reply through the voice client, which does not use
+  the lane. It makes that attempt only if a busy place is available before the press is 2.5
+  seconds old, and records `lobby_late`. Otherwise it sends nothing and records
+  `lobby_unsent`. An attempt does not guarantee delivery, and the bot never retries it.
+  Any other failure of the callback is recorded as `lobby_delivery`. The control does not
+  run, and the bot neither tries again nor sends a busy reply. For example, if the
+  admission storage fails, the callback is not sent. If a callback gets the lane and its
+  outcome is unknown, Discord may already have it.
+
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An
   answer that is still in line after 5 seconds is not sent and gets the same audit row.
