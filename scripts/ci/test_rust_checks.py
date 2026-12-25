@@ -1768,6 +1768,51 @@ fi
                     else:
                         self.assertNotIn(killed, hook_output)
 
+    def test_boat_offload_copies_hard_linked_files_and_refuses_other_file_types(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, remote = self.make_synthetic_repo(td)
+            bin_dir = self.make_stub_bin(td, "#!/usr/bin/env bash\nexit 0\n")
+            boat_home = self.make_fake_boat(td, bin_dir)
+            env = clean_git_env({
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "TWO_BOT_PREPUSH_BOAT_ID": "bx_test",
+            })
+            git(repo, "config", "core.hooksPath", ".githooks", env=env)
+            git(repo, "checkout", "-q", "-b", "feat/links", "main", env=env)
+
+            def push(content):
+                (repo / "src/lib.rs").write_text(content, encoding="utf-8")
+                git(repo, "add", "src", env=env)
+                git(repo, "commit", "-q", "--no-verify", "-m", "rust edit", env=env)
+                return git(repo, "push", "origin", "feat/links", env=env, check=False)
+
+            for name in ("one.sh", "two.sh"):
+                write_exec(repo / "src" / name, "same content\n")
+            first = push("pub fn a() {}\n")
+            self.assertEqual(first.returncode, 0, first.stderr)
+
+            # Another program can replace equal files in the local tree with hard links.
+            local = repo / "target/prepush/tree/src"
+            (local / "two.sh").unlink()
+            os.link(local / "one.sh", local / "two.sh")
+            linked = push("pub fn b() {}\n")
+            self.assertEqual(linked.returncode, 0, linked.stderr)
+            self.assertTrue(os.path.samefile(local / "one.sh", local / "two.sh"))
+            copied = next(boat_home.glob("two-bot-prepush/*/tree/src"))
+            for name in ("one.sh", "two.sh"):
+                self.assertTrue((copied / name).is_file(), name)
+                self.assertEqual((copied / name).read_text(encoding="utf-8"), "same content\n")
+                self.assertTrue((copied / name).stat().st_mode & stat.S_IXUSR, name)
+            self.assertEqual((copied / "lib.rs").read_text(encoding="utf-8"), "pub fn b() {}\n")
+
+            os.mkfifo(local / "pipe")
+            refused = push("pub fn c() {}\n")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("cannot copy ./src/pipe to Boat", refused.stderr)
+            self.assertNotEqual(
+                git(remote, "rev-parse", "refs/heads/feat/links").stdout, git(repo, "rev-parse", "HEAD").stdout
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

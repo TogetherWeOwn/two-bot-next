@@ -609,7 +609,8 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
                 dest.unlink(missing_ok=True)
                 os.symlink(member.linkname, dest)
             seen_files.add(dest)
-        elif member.isfile():
+        elif member.isfile() or member.islnk():
+            # tar stores the second of two hard-linked files as a link. extractfile follows it.
             payload = tf.extractfile(member).read()
             mode = member.mode & 0o777
             ensure_dir_chain(dest.parent)
@@ -629,6 +630,8 @@ with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
             if (dest.stat().st_mode & 0o777) != mode:
                 dest.chmod(mode)
             seen_files.add(dest)
+        else:
+            raise SystemExit(f"cannot copy {member.name} to Boat: not a file, folder or link")
 
 for cur_dir, dirs, files in os.walk(resolved_tree, topdown=False):
     cur_path = Path(cur_dir)
