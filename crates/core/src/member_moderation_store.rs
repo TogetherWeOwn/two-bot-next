@@ -138,9 +138,7 @@ impl PgMemberModerationStore {
         .await
         .map_err(rolled_back_error)?;
         if uncertain {
-            return Err(StoreError::rolled_back(
-                "member has an uncertain ban or unban; resolve it before banning",
-            ));
+            return Err(StoreError::unresolved_effect());
         }
         Ok(())
     }

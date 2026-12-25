@@ -1759,6 +1759,59 @@ async fn a_saved_warning_with_a_failed_completion_does_not_ask_for_a_retry() {
     );
 }
 
+/// Discord answers the first ban with 500, so its outcome is unknown and the
+/// store refuses every later ban. Those replies must name that cause: a retry
+/// can never work, and a second moderator did not see the first reply.
+#[tokio::test]
+async fn a_ban_after_an_unconfirmed_ban_names_the_earlier_one() {
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    let mut replies = Vec::new();
+    let mut bans_sent = Vec::new();
+    for (id, name) in [(9001, "ban"), (9002, "ban"), (9003, "tempban")] {
+        let mut script = vec![RestResponse::status(200)];
+        script.extend(authority_reads(true));
+        script.push(scripted_json(serde_json::json!(
+            {"user": {"id": "3333", "bot": false}, "roles": []}
+        )));
+        script.push(scripted_json(
+            serde_json::json!({"user": {"id": "4444", "bot": true}, "roles": ["103"]}),
+        ));
+        if id == 9001 {
+            script.push(RestResponse::status(500));
+        }
+        script.push(RestResponse::status(200));
+        let (mock, origin) = MockRest::start_script(script).await;
+        // A new runtime per command keeps the actor cooldown out of the test.
+        let runtime = runtime_with_member(member_gates(), origin, db.pool().clone());
+        let mut interaction = timed_member_slash(name);
+        interaction.id = Id::new(id);
+        runtime.on_interaction(&interaction).await;
+        bans_sent.push(
+            mock.requests()
+                .iter()
+                .filter(|r| r.method == "PUT" && r.path.contains("/bans/"))
+                .count(),
+        );
+        replies.push(mock.deferred_reply()["content"].to_string());
+        mock.shutdown().await;
+    }
+    db.close().await.expect("dispose fixture");
+    assert_eq!(bans_sent, [1, 0, 0], "only the first ban reaches Discord");
+    assert!(
+        replies[0].contains("Discord did not confirm the action."),
+        "{replies:?}"
+    );
+    for reply in &replies[1..] {
+        assert!(
+            reply.contains("An earlier ban or unban of this member is still unconfirmed")
+                && reply.contains("Ask an operator")
+                && !reply.contains("failed; try again"),
+            "{replies:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_completed_kick_replays_after_its_target_left_without_a_denial() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;

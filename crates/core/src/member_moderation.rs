@@ -270,6 +270,9 @@ pub struct StoreError {
     rolled_back: bool,
     /// The store failed during or after the action, so it may already count.
     possibly_applied: bool,
+    /// The store refused because an earlier ban or unban of the member has no
+    /// confirmed outcome. Only an operator can clear that.
+    unresolved_effect: bool,
 }
 
 impl StoreError {
@@ -279,6 +282,7 @@ impl StoreError {
             message: message.into(),
             rolled_back: false,
             possibly_applied: false,
+            unresolved_effect: false,
         }
     }
 
@@ -292,6 +296,17 @@ impl StoreError {
             message: message.into(),
             rolled_back: true,
             possibly_applied: false,
+            unresolved_effect: false,
+        }
+    }
+
+    /// The refusal of a new ban while an earlier ban or unban of the same
+    /// member is unconfirmed. This request wrote nothing.
+    #[must_use]
+    pub fn unresolved_effect() -> Self {
+        Self {
+            unresolved_effect: true,
+            ..Self::rolled_back("member has an uncertain ban or unban; resolve it before banning")
         }
     }
 
@@ -308,6 +323,13 @@ impl StoreError {
     #[must_use]
     pub fn is_possibly_applied(&self) -> bool {
         self.possibly_applied
+    }
+
+    /// True when an earlier ban or unban of the member must be checked first,
+    /// so a retry is refused again until an operator has done that.
+    #[must_use]
+    pub fn is_unresolved_effect(&self) -> bool {
+        self.unresolved_effect
     }
 
     fn after_claim(mut self) -> Self {
@@ -1714,9 +1736,7 @@ impl MemInner {
         }) || self.bans.values().any(|row| {
             row.guild_id == guild && row.user_id == user && row.state == BanState::Prepared
         }) {
-            return Err(StoreError::rolled_back(
-                "member has an uncertain ban or unban; resolve it before banning",
-            ));
+            return Err(StoreError::unresolved_effect());
         }
         Ok(())
     }
