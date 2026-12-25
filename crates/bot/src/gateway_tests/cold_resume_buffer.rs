@@ -1746,6 +1746,44 @@ async fn new_presses_outlive_a_crash_behind_six_old_presses_and_a_stuck_one() {
     new_presses_outlive_a_crash(6, true).await;
 }
 
+/// The bot's calls share one lane, and Discord is slow. Old presses that still wait for
+/// their acknowledgement let a new one go first, and still get theirs in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_press_goes_before_old_acknowledgements() {
+    let down = Down::alone().await;
+    down.only_these_presses();
+    down.discord.change(|world| {
+        world.one_lane = true;
+        world.slow_acks = Duration::from_millis(150);
+    });
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.discord.change(|world| world.press(0, 311..=316));
+    hold.rollback().await.unwrap();
+    until("the new session", || down.discord.identifies() == 2).await;
+    down.discord.change(|world| world.press(1, 302..=302));
+    down.answered(302..=302).await;
+    down.answered(311..=316).await;
+    down.acknowledged_in_time();
+    let pressed = down.discord.see(|world| world.offered_at[&302]);
+    let sent = answering(&down.rest);
+    let is_ack = |request: &RestRequest| request.path.ends_with("/callback");
+    let (_, reply) = sent
+        .iter()
+        .find(|(id, r)| *id == 302 && !is_ack(r))
+        .unwrap();
+    let between = sent.iter().filter(|(id, request)| {
+        *id != 302
+            && is_ack(request)
+            && request.received_at > pressed
+            && request.received_at < reply.received_at
+    });
+    // One can already be on its way when the new press arrives.
+    assert!(between.count() <= 1);
+    bot.stop().await;
+    down.close().await;
+}
+
 /// One member answers on the old session and changes the answer on the new one. The
 /// old answer must not come second, however many old presses are in front of it, and
 /// the new one is not acknowledged while a crash could still lose it to the old one.
