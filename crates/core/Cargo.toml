@@ -40,6 +40,7 @@ test = [
     { name = "game_activity_browse_render", path = "tests/game_activity_browse_render.rs" },
     { name = "game_activity_report_render", path = "tests/game_activity_report_render.rs" },
     { name = "giveaway_domain_store_acceptance", path = "tests/giveaway_domain_store_acceptance.rs" },
+    { name = "giveaway_extend_claim_model", path = "tests/giveaway_extend_claim_model.rs" },
     { name = "giveaway_store", path = "tests/giveaway_store.rs" },
     { name = "giveaway_system_audit_acceptance", path = "tests/giveaway_system_audit_acceptance.rs" },
     { name = "guild_config_regressions", path = "tests/guild_config_regressions.rs" },
