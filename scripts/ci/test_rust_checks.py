@@ -308,7 +308,7 @@ fi
             "failure ignored": "scripts/prepush --push || true\nexit 0",
             "checked twice": '.githooks/pre-push "$@" || true\nscripts/prepush --push || true',
             "updates already read": 'while read -r _; do :; done\n.githooks/pre-push "$@"\necho done',
-            "check killed": 'timeout -s KILL 0.2 env SLOW_CHECK=1 .githooks/pre-push "$@"\necho done',
+            "check killed": 'setsid -w env KILL_CHECK=1 .githooks/pre-push "$@"\necho done',
             "nested push": '[ "$1" = mirror ] || git push -q mirror HEAD:refs/heads/mirrored\necho done',
             "not delegated": "echo done",
         }
@@ -319,7 +319,7 @@ fi
                 log = base / "checked.log"
                 stub = f"""#!/usr/bin/env bash
 set -euo pipefail
-if [ "${{SLOW_CHECK:-0}}" = 1 ]; then sleep 5; fi
+if [ "${{KILL_CHECK:-0}}" = 1 ]; then kill -KILL 0; fi
 while read -r _ _ remote_ref _; do
   echo "$remote_ref" >> {log}
   if [ "$remote_ref" = "${{FAIL_REF:-}}" ]; then exit 17; fi
