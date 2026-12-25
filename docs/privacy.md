@@ -301,7 +301,8 @@ calls remain exempt from the member cooldown.
 
 An opt-out made before XP, streaks, badges, Sparks and lobby cards joined the
 purge stays in force and keeps its rows until normal retention or
-`/privacy delete` removes them. They are hidden from `/rank` and the
+`/privacy delete` removes them. A [rollback import](rollback-delta.md#privacy-during-import)
+that brings the opt-out removes them too. They are hidden from `/rank` and the
 leaderboards while the member stays opted out.
 
 ### `/privacy opt-out` asks for a review
