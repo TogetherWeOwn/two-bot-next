@@ -52,7 +52,6 @@ async fn reached_wire(mock: &MockDiscord) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_success_releases_lane_for_another_transport() {
     let db = database().await;
     let mock = MockDiscord::start(Reply::success()).await;
@@ -77,7 +76,6 @@ async fn admission_success_releases_lane_for_another_transport() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_announcement_429_blocks_action_backup_and_restart_cross_pool() {
     let db = database().await;
     let second = db.independent_pool().await.unwrap();
@@ -130,7 +128,6 @@ async fn admission_announcement_429_blocks_action_backup_and_restart_cross_pool(
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_action_429_without_timing_installs_indefinite_global_hold() {
     let db = database().await;
     let mock = MockDiscord::start(Reply::new(429, "broken provider body")).await;
@@ -159,7 +156,6 @@ async fn admission_action_429_without_timing_installs_indefinite_global_hold() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_cancellation_after_wire_keeps_restart_and_other_transport_blocked() {
     let db = database().await;
     let mut reply = Reply::success();
@@ -192,7 +188,6 @@ async fn admission_cancellation_after_wire_keeps_restart_and_other_transport_blo
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_completion_storage_failure_preserves_definitive_429_no_resend() {
     let db = database().await;
     let second = db.independent_pool().await.unwrap();
@@ -226,7 +221,6 @@ async fn admission_completion_storage_failure_preserves_definitive_429_no_resend
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_storage_failure_before_send_and_token_mismatch_refuse_locally() {
     let db = database().await;
     let second = db.independent_pool().await.unwrap();

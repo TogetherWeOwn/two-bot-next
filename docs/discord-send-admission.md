@@ -79,6 +79,50 @@ until the durable hold allows it.
   bounded response cap is 8 MiB for list/history responses. Local legacy pacing
   is additional, never the authority. Ungoverned constructor paths accept only
   explicit loopback HTTP fixtures; real Discord is refused.
+  One exception to the immediate refusal: before a retention run the bot asks which
+  servers it is in, and Discord may take up to five seconds per answer. If such a lookup
+  keeps another `ActionExecutor` call of the same process from the lane, that call waits
+  for its turn and is tried once more. The refused attempt never reached Discord. The
+  wait ends after ten seconds, for a read with a deadline at that deadline, and for an
+  interaction callback after 2.5 seconds. The reads of a start have the
+  [boot window](#boot-window) for it. Calls that waited go one after another, before
+  the next lookup. Each starts once the one before it has given the lane back. A self-role
+  call takes its turn first, before the last check that the change is still wanted.
+  Any other holder of the lane still refuses a call at once. A ticket opening then tries
+  the call again for up to six seconds. An attempt that gets the lane after that gives it
+  back unused. Interaction callbacks, interaction edits and answers to text commands such
+  as `!faq` try again for up to 2.5 seconds. If the lane stays busy, a text command writes
+  a `failed` audit row with the reason `not_sent`. A callback that gets the lane in that
+  time keeps its full five seconds for the answer: one cut off on the wire would hold the
+  lane until its lease ends. A lobby card's role change tries again for up to five
+  seconds, and reads the role policy again before each attempt. A sticky repost tries
+  again for up to 2.5 seconds too, for its post and for the delete of the copy it
+  replaces. If the lane stays busy during the post, the sticky stays where it is, and
+  the next message in the channel can move it.
+
+  Answers to text commands go one at a time and leave the lane free for 25 ms in between,
+  so a slash command or a sticky does not have to wait for a whole burst of them. An
+  answer that is still in line after 5 seconds is not sent and gets the same audit row.
+
+  The attempt row of a text command says how far it got:
+
+  - `queued`: the bot did not try to send an answer. The bot never picks up such a row by
+    itself. A restart usually resumes after the saved gateway position, so Discord does not
+    repeat most of these messages and they stay `queued`. If Discord does repeat one, the
+    command may wait for its turn again. The repeat counts for the member's cooldown from
+    that moment, in every process. It can be refused by the cooldown or end as `not_sent`.
+  - `delivery_pending`: the command left the line. This is set once, before every outcome,
+    also for an answer that is refused or waited too long. The result row has the outcome.
+    Without a result row the outcome is unknown. The bot never tries such a command again.
+
+  Some calls never wait for a lookup:
+
+  - A staff audit post, because it goes out right after its permission. A refusal by the
+    lane proves that nothing was sent, so the post stays queued. The next sweep asks for
+    permission again and sends it with the same nonce. Only a post that may have reached
+    Discord is looked up instead of sent again.
+  - A paced kick and the registry publish at boot, which repeat on their own.
+  - Member actions and voice moves from the website, which fail at once.
 - **Website-contract jobs (added to main during this change):** the supervised
   counter/rank/events adapters construct a governed ActionExecutor from the same
   gateway `DATABASE_URL`. Community presence probes reuse that same executor for
@@ -215,6 +259,8 @@ re-attempt **only** a pre-wire `Blocked` refusal (the publish only on its first
 send: a retry after its own 429/5xx re-checks admission once and refuses), polling every
 `BOOT_BLOCKED_RETRY_SLEEP_MS` (250 ms) for up to `BOOT_ADMISSION_BUDGET_MS`
 (65 s, just above the 60 s lease so a dead holder always clears inside the wait).
+If a lookup about the bot's servers has the lane, the two reads queue behind it instead of
+polling. That wait counts toward the 65 s and not toward the 5 s of the read.
 A `Blocked` attempt never reached the wire, so nothing is resent and the lease
 argument above is untouched; every other error returns at once, and past the
 window every caller gets the single bounded attempt as before. An indefinite
@@ -245,12 +291,12 @@ Only generated fake tokens and loopback mock HTTP are used.
 
 ```sh
 # Controller compiling commands MUST use the approved cache wrapper.
-python3 scripts/cargo_cache.py run -- test -p two-bot-core --features db --test send_admission -- --ignored
-python3 scripts/cargo_cache.py run -- test -p two-bot-discord --features db-tests --lib admission_ -- --ignored
-python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --test send_admission -- --ignored
+python3 scripts/cargo_cache.py run -- test -p two-bot-core --features db --test send_admission
+python3 scripts/cargo_cache.py run -- test -p two-bot-discord --features db --lib admission_
+python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --test send_admission
 ```
 
-The existing hosted `check` service lane runs these explicitly. The core cases
+The CI `Test` job runs these. The core cases
 cover atomic cross-pool admission, restart/claim persistence, monotonic finite
 extension, indefinite/overflow holds, storage failures, cancellation, stale
 completion and finite expiry. Mock transport cases cover successful release,

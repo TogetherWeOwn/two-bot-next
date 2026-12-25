@@ -252,10 +252,11 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
     .execute(pool)
     .await?;
 
-    for (member, rank) in [(A, 1), (B, 2)] {
+    // A's stored XP predates their opt-out: it is neither shown nor counted.
+    for (member, rank) in [(A, None), (B, Some(1))] {
         assert_eq!(
             store::visible_rank(pool, GUILD, member, now).await?,
-            Some((0, Some(rank), 2, VoiceSeedingRank::default()))
+            Some((0, rank, 1, VoiceSeedingRank::default()))
         );
     }
     assert_eq!(store::visible_rank(pool, GUILD, higher, now).await?, None);
@@ -289,6 +290,61 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
     );
     fixture.close().await.expect("drop test database");
     Ok(())
+}
+
+#[tokio::test]
+async fn awards_and_retention_cleanup_never_deadlock(
+) -> Result<(), two_bot_core::LevelingStoreError> {
+    let fixture = database().await;
+    let pool = fixture.pool();
+    for voice in [false, true] {
+        let mut gate = pool.begin().await?;
+        sqlx::raw_sql("LOCK TABLE member_levels IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *gate)
+            .await?;
+        let cleaner = pool.clone();
+        let cleanup = tokio::spawn(async move {
+            let mut tx = cleaner.begin().await?;
+            sqlx::raw_sql(
+                "LOCK TABLE member_levels, member_season_xp, xp_awards, xp_cooldowns
+                 IN SHARE ROW EXCLUSIVE MODE",
+            )
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        });
+        wait_for_member_levels_queue(pool, 1).await?;
+        let writer = pool.clone();
+        let award = tokio::spawn(async move {
+            if voice {
+                store::award_voice(&writer, GUILD, B, 60, &at(0), None).await
+            } else {
+                store::award_message(&writer, GUILD, A, &at(0), None, None, false).await
+            }
+        });
+        wait_for_member_levels_queue(pool, 2).await?;
+        gate.commit().await?;
+        cleanup.await.expect("cleanup task")?;
+        assert!(award.await.expect("award task")?.awarded > 0);
+    }
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+async fn wait_for_member_levels_queue(pool: &sqlx::PgPool, length: i64) -> Result<(), sqlx::Error> {
+    for _ in 0..400 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks
+             WHERE NOT granted AND relation = 'member_levels'::regclass",
+        )
+        .fetch_one(pool)
+        .await?;
+        if waiting == length {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{length} sessions never queued on member_levels");
 }
 
 #[tokio::test]

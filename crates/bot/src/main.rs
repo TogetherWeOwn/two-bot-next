@@ -62,6 +62,7 @@ mod gateway_backoff;
 mod gateway_commands;
 mod gateway_failure;
 mod gateway_metrics;
+mod gateway_replay;
 mod gateway_restart;
 #[cfg(test)]
 mod gateway_tests;
@@ -91,9 +92,12 @@ mod lfg_jobs_tests;
 mod lfg_lifecycle_jobs_acceptance;
 #[cfg(test)]
 mod lifecycle_tests;
+mod live_feed;
 mod logging;
 mod member_cli;
+mod member_count;
 mod member_runtime;
+mod membership;
 mod metrics_http;
 mod moderation_cli;
 mod moderation_recent_command;
@@ -119,10 +123,13 @@ mod ops_backfill;
 mod ops_http;
 mod preflight;
 mod privacy_command;
+mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
+mod repeat_privacy_cli;
 mod restore_drill;
+mod retention_alerts;
 #[cfg(test)]
 mod retention_error_chain_acceptance_tests;
 mod retention_jobs;
@@ -155,6 +162,7 @@ mod tracing_capture;
 
 #[cfg(test)]
 mod tuning_test_support;
+mod voice_receipts;
 mod voice_snapshot;
 mod website_jobs;
 #[cfg(test)]
@@ -482,6 +490,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
     }
 
     let voice_cache = voice_snapshot::new_shared_cache();
+    let membership = Arc::<membership::Membership>::default();
     let voice_clock = voice_snapshot::VoiceOccupancyClock::new();
     let state = state
         .with_event_permission_readback(event_permission_readback::Readback::from_env(
@@ -660,6 +669,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let state = Arc::clone(&gateway);
         let slot = Arc::clone(&automod_slot);
         let voice_cache = Arc::clone(&voice_cache);
+        let site_cache = Arc::clone(&voice_cache);
+        let gateway_membership = Arc::clone(&membership);
         let self_roles = self_roles.clone();
         let member = member.clone();
         let linger_stop = stopping.clone();
@@ -870,6 +881,20 @@ async fn run(cli_args: &[String], row_staging: bool) {
                             )
                         })?,
                     };
+                    let live_feed = live_feed::LiveFeed::from_env(
+                        guild_id,
+                        site_cache,
+                        Arc::clone(&voice_clock),
+                        Arc::clone(&state),
+                        raid_executor.clone(),
+                        pool.clone(),
+                    )
+                    .map(|feed| feed.start(worker_shutdown.subscribe()));
+                    let feeds_site = live_feed.is_some();
+                    worker_supervisors_task
+                        .lock()
+                        .expect("worker supervisors")
+                        .extend(live_feed);
                     let (raid, raid_supervisor) = raid_runtime::start_from_env(
                         pool.clone(),
                         raid_executor.clone(),
@@ -992,6 +1017,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     let shard_state = ShardState {
                         readiness: Arc::clone(&state),
                         snapshot_owner: live_snapshot_owner,
+                        feeds_site,
                         capture,
                         capture_guild: gateway_capture::deployment_guild(
                             guild_id,
@@ -1005,6 +1031,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         ),
                         channel_activity,
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
+                        membership: Some(gateway_membership),
+                        fact_capture: community_jobs::CaptureSpan::global(),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {
@@ -1111,6 +1139,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         eventsub_receiver,
         member,
         voice_cache,
+        membership,
     );
     let result = match gateway_task {
         Some(task) => supervise_gateway(task, http, gateway, shutdown).await,

@@ -126,7 +126,7 @@ enum SendStop {
     Store(AuditStoreError),
 }
 
-/// Per-entry result of one `drain_pending` sweep.
+/// Per-entry result of one [`AuditMirrorService::drain_pending_until`] sweep.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DrainReport {
     /// `(entry_id, outcome)` for every claimed row, in claim order.
@@ -295,12 +295,6 @@ impl<M: AuditMirror> AuditMirrorService<M> {
             DeliveryIntent::Send => self.deliver_send(claim).await,
             DeliveryIntent::Reconcile => self.deliver_reconcile(claim, deadline).await,
         }
-    }
-
-    /// Claim and deliver every row `pending_ids` surfaces (bounded batch);
-    /// per-row store errors are collected, never fatal to the sweep.
-    pub async fn drain_pending(&self) -> Result<DrainReport, AuditStoreError> {
-        self.drain_pending_before(None).await
     }
 
     /// Drain within one caller's remaining sweep budget. Stop claiming rows at

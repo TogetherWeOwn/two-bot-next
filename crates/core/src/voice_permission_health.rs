@@ -364,9 +364,7 @@ struct ThrottleEntry {
 /// check it [`observe`](Self::observe)s every detected failure, so `/setup`
 /// lists it even when no notice target is available or the send fails;
 /// records each actual send; and resolves failures the check no longer
-/// reports, so a recurrence starts a fresh budget. `current_failures` backs
-/// the `/setup` failure list in deterministic (guild, location, diagnostic)
-/// order.
+/// reports, so a recurrence starts a fresh budget.
 #[derive(Debug, Clone, Default)]
 pub struct NoticeThrottle {
     entries: BTreeMap<TrackedFailure, ThrottleEntry>,
@@ -393,21 +391,6 @@ impl NoticeThrottle {
                 true
             }
         }
-    }
-
-    /// True when a notice for `failure` may be sent at `now_ms`: fewer than
-    /// [`NOTICE_MAX_SENDS`] sends so far and the backoff since the previous
-    /// send elapsed. Unknown and observed-but-unsent failures are due.
-    #[must_use]
-    pub fn should_notify(&self, failure: TrackedFailure, now_ms: u64) -> bool {
-        let Some(entry) = self.entries.get(&failure) else {
-            return true;
-        };
-        if entry.sends >= NOTICE_MAX_SENDS {
-            return false;
-        }
-        let delay = NOTICE_BACKOFF_MS[entry.sends as usize];
-        now_ms.saturating_sub(entry.last_sent_ms) >= delay
     }
 
     /// Record one sent notice, tracking the failure if it was not observed
@@ -438,11 +421,5 @@ impl NoticeThrottle {
         self.entries
             .retain(|failure, _| failure.guild_id != guild_id);
         before - self.entries.len()
-    }
-
-    /// Currently failing entries for `/setup`, in deterministic order.
-    #[must_use]
-    pub fn current_failures(&self) -> Vec<TrackedFailure> {
-        self.entries.keys().copied().collect()
     }
 }

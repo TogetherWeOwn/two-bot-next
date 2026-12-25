@@ -182,22 +182,18 @@ has a same-named table.
 
 ## Verification
 
-These commands describe hosted-CI coverage, not a local checklist. Push the PR
-branch and use exact-head Actions run/job links as evidence. Local execution is
-only for one failing test or crate under the
-[focused reproduction policy](operations/00_development.md#verification-github-actions-first);
-run heavy focused builds with the official `boat run --push . -- <command>`
+Run heavy focused builds with the official `boat run --push . -- <command>`
 from a clean source-only checkout. Never fall back to a heavy host build.
 
 ```sh
 # Ephemeral hosted CI only.
 cargo test -p two-bot-cutover --lib --bins --locked
-cargo test -p two-bot-cutover --test legacy_copy_db --locked -- --ignored
+cargo test -p two-bot-cutover --test legacy_copy_db --locked
 cargo clippy -p two-bot-cutover --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The ignored acceptance test uses the **existing fail-closed test-database guard**
+The acceptance test uses the **existing fail-closed test-database guard**
 and fixed `agent-testdb:5432`, `agent_test`, empty password. CI maps that hostname
 to its disposable Postgres service. It never consults application/staging/production
 URLs. It creates two uniquely named `two_bot_test_copy_*` databases, applies all
@@ -207,8 +203,8 @@ native numeric pagination, actual failure after a committed batch and recovery,
 no-op replay (including settings revision), sequence preservation, append-only
 refusal, all-selected schema/delivery preflight, ordinary updates, alternate-key
 collision refusal, target-only defaults and preserved audit halt evidence.
-Scenario assertion panics still run owned-database cleanup. The CI `check` job
-runs this suite explicitly. Scratch databases and run-owned build scratch are
+Scenario assertion panics still run owned-database cleanup. The CI `Test` job
+runs this suite. Scratch databases and run-owned build scratch are
 cleaned after tests; no real database, deployment or Discord journey is involved.
 
 ### Rehearsal test
@@ -219,8 +215,7 @@ schema, `legacy_copy` dry-run plan then apply, `legacy_verify`, a MEE6 import
 from `fixtures/mee6_rehearsal_export.json`, then a full rerun. It asserts
 planned, applied and verified counts agree per group, the rerun changes zero
 rows, a one-row drift fails verification naming `events`, and pending groups
-refuse loudly in both copy and verify instead of being omitted. Unlike the
-ignored suites above it is **not** ignored: the CI `check` job's
+refuse loudly in both copy and verify instead of being omitted. The CI `Test` job's
 `cargo test --workspace --test '*'` step runs it against the disposable
 Postgres service, and missing/refused database access fails rather than
 skipping. No network, no staging, no workflow change.

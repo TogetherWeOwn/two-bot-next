@@ -17,7 +17,7 @@ use std::sync::{atomic::AtomicUsize, Arc};
 
 /// The choice table's migration, by its ledger description.
 const CHOICES_MIGRATION: &str = "member level role choices";
-const MAX_CLOCK_SKEW_SECS: f64 = 60.0;
+pub(super) const MAX_CLOCK_SKEW_SECS: f64 = 60.0;
 
 /// Both queues and the migration ledger in one statement. It is the first query
 /// of the transaction, so it also fixes the snapshot, and `as_of` is read after
@@ -31,7 +31,7 @@ deletions AS (
 ),
 purges AS (
     SELECT count(*) AS pending, min(enqueued_at) AS oldest, max(enqueued_at) AS newest
-    FROM public.retention_guild_purge_queue
+    FROM public.retention_guild_purge_queue WHERE NOT starts_with(guild_id, 'returned:')
 )
 SELECT to_char(as_of AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS as_of,
     abs(extract(epoch FROM as_of - $1))::float8 AS clock_skew_secs,

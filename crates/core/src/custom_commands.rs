@@ -1053,11 +1053,6 @@ pub const ARGS_TOO_LONG_REPLY: &str =
 /// sends nothing. Content-free: names no member text and no measurement.
 pub const ARGS_TOO_LONG_REASON: &str = "args_too_long";
 
-/// Closed vocabulary for the slash malformed class: slash refusals carry no
-/// audit row, so this names the contract case (agent fixtures `ARG-03`), not
-/// a persisted field.
-pub const ARGS_MALFORMED_REASON: &str = "args_malformed";
-
 /// Remainder after the first `!`-trigger token: skip the token, then one run
 /// of leading ASCII whitespace, and keep the rest verbatim (interior spacing,
 /// newlines and casing preserved). No remainder (or only whitespace after
@@ -1313,13 +1308,6 @@ fn text_eligibility_lines(row: &StoredCommand, gate: Option<bool>) -> String {
         }
     }
     out
-}
-
-/// Private definition summary with the current text-trigger eligibility
-/// unknown: the caller has no effective text-command gate to report.
-#[must_use]
-pub fn format_inspect_summary(row: &StoredCommand) -> String {
-    format_inspect_summary_with_gate(row, None)
 }
 
 /// Private definition summary: saved description, saved enabled state (kept

@@ -411,6 +411,10 @@ async fn read(pool: &PgPool) -> Result<Database, RunError> {
     let mut malformed = false;
     let mut found: BTreeMap<u64, Held> = BTreeMap::new();
     for (relation, guild) in rows {
+        // The server was kept, and the next run deletes this row.
+        if relation == QUEUE && guild.starts_with("returned:") {
+            continue;
+        }
         let Some(server) = server_id(&guild) else {
             malformed = true;
             continue;

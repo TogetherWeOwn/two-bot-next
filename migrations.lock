@@ -233,6 +233,10 @@
       "justification": "Correct unmerged TOG-10088 ticket migration to clamp populated legacy expiry to 2160 elapsed UTC hours without extending shorter deadlines; transcript bodies remain unchanged.",
       "sha256": "950da1329b8943173ef0472681fd104049a622d2bacaf88d7afd31d242ca1a08"
     },
+    "crates/cutover/migrations/0514_ticket_transcript_notice.sql": {
+      "sha256": "dba9d1a87e86d98d42eb88f5997d0fc39337777ae12120b2d086a6a8702e4bf3",
+      "justification": "Record the retention period each ticket's opening notice stated and Discord's receipt for it, so cleanup honors the promise (#3487). The columns are additive and nullable. Existing rows stay NULL, which means the 90 days that every earlier release stated. An open two-year ticket keeps its channel in a column that earlier releases do not read, so they cannot post their 90-day notice there. They cannot undo an opening whose notice may have arrived. A trigger refuses a two-year ticket's transcript from a release that cannot present the receipt. No rule reads message or transcript text."
+    },
     "crates/cutover/migrations/0220_automod.sql": {
       "sha256": "c06f98968464e589f937436cf208830efeee2685fcc76a312a70935d1730d2cb",
       "justification": "Add reserved automod legacy-compatible ledger migration for TOG-10089; no change to historical SQL."
@@ -644,6 +648,18 @@
     "crates/cutover/migrations/0507_music_play_history.sql": {
       "sha256": "1c68cc65680dff19326bc8ce9b09d632e5efc607470707058a88ed08766a8d67",
       "justification": "Add bounded per-guild music playback history with member erasure coverage."
+    },
+    "crates/cutover/migrations/0509_member_stay_proof.sql": {
+      "sha256": "972d888b96fce9cc818a8c900d06d81425e286ac245152ebc42acc21f3350851",
+      "justification": "Note on the member row whether the bot saw the whole current stay, and on the gateway checkpoint whether it missed member events, so a goodbye after a completed deletion can prove its stay (#3485)."
+    },
+    "crates/cutover/migrations/0513_retention_alerts.sql": {
+      "sha256": "f150878f1267ab505bf5549b7d692b1036d35a0505f7e87cf6b47293d55ea6fd",
+      "justification": "Creates empty retention_alerts and retention_purge_checks; adds three defaulted columns that older builds ignore and clears one of them on requests that were completed with time to spare. Grants both tables to the runtime role only, so the bot can use them before the role plan is applied again (#3310)."
+    },
+    "crates/cutover/migrations/0515_two_rank_web_views.sql": {
+      "sha256": "c19862eb30f5689578a1a898d506de66cc055b40c863d28e9d34705be6b6544e",
+      "justification": "Replaces web_v1.rank_counts, rank_ladder and members in place so existing databases publish Prospect and Member only (#3581). No table, stored row, owner or grant changes, and it does nothing where the views do not exist yet."
     }
   }
 }

@@ -52,7 +52,7 @@ pub fn plan_for_phase(phase: Phase) -> String {
         Phase::Bootstrap => {
             let matrix = format!(
                 "SELECT * FROM ({MATRIX}) AS matrix
-                 WHERE CASE WHEN name IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()', 'gateway_apply_funnel()', 'gateway_lock_funnel_tables()')
+                 WHERE CASE WHEN name IN ('event_store_check_opt_out()', 'refuse_runtime_history_write()', 'gateway_apply_funnel()', 'gateway_lock_funnel_tables()', 'members_unset_stay_proof()', 'ticket_transcript_keep_promise()')
                          THEN to_regprocedure(format('%I.%s', schema_name, name)) IS NOT NULL
                          ELSE true END"
             );

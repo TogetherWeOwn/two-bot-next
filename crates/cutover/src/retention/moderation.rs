@@ -57,7 +57,7 @@ const EXPIRIES: &[SafetyExpiry] = &[
         settled: "state IN ('done', 'cancelled', 'superseded') AND NOT dispatch_uncertain",
     },
     SafetyExpiry {
-        table: "moderation_member_bans", time: "created_at", valid: "TRUE",
+        table: "moderation_member_bans", time: "GREATEST(created_at, completed_at)", valid: "TRUE",
         settled: "state IN ('accepted', 'rejected')
             AND NOT EXISTS (SELECT 1 FROM moderation_scheduled_unbans AS job
                 WHERE job.guild_id = r.guild_id AND job.user_id = r.user_id
@@ -66,7 +66,7 @@ const EXPIRIES: &[SafetyExpiry] = &[
                 WHERE intent.guild_id = r.guild_id AND intent.user_id = r.user_id AND intent.state = 'prepared')",
     },
     SafetyExpiry {
-        table: "automod_delivery_claims", time: "claimed_at", valid: "TRUE",
+        table: "automod_delivery_claims", time: "GREATEST(claimed_at, completed_at)", valid: "TRUE",
         settled: "result_json IS NOT NULL",
     },
     SafetyExpiry {

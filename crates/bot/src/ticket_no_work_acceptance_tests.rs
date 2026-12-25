@@ -11,8 +11,8 @@
 //! guidance. These tests pin that distinction at the member-visible surface
 //! (`execute` -> reply) and prove the pre-reservation paths write nothing.
 //!
-//! Uses ONLY agent-testdb and the shared Discord double. Ignored locally
-//! without the test service; explicitly enabled in tickets CI.
+//! Uses ONLY agent-testdb and the shared Discord double. It needs the test
+//! service, which the CI `Test` job starts.
 use super::*;
 use crate::discord_test_common::{MockRest, ScriptedResponse};
 use serde_json::json;
@@ -61,10 +61,13 @@ impl TestDb {
             .connect_with(options.options([("search_path", schema.clone())]))
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../cutover/migrations/0210_tickets.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(concat!(
+            include_str!("../../cutover/migrations/0210_tickets.sql"),
+            include_str!("../../cutover/migrations/0514_ticket_transcript_notice.sql")
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         Self {
             pool,
             admin,
@@ -174,7 +177,6 @@ fn assert_no_storage_details(reply: &str) {
 /// `closing` lifecycle state that recovery planning really does act on, so
 /// the existing recovery guidance stays accurate and must be preserved.
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn interrupted_close_keeps_recovery_guidance_and_stored_state() {
     let db = TestDb::new().await;
     let mock = MockRest::start(

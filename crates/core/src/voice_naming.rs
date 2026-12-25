@@ -54,7 +54,7 @@
 //! leaves them as literal text; [`crate::voice_template::TemplateExtensions`]
 //! implements the trait with the real V6 conditional and styling passes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
 /// Maximum channel name length enforced by the evaluator.
@@ -1292,20 +1292,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
     let end = s.char_indices().nth(max_chars).map_or(s.len(), |(i, _)| i);
     s[..end].to_string()
-}
-
-/// Lowest free room number at or above `start`, given the numbers already
-/// in use. The caller passes the creator channel's numbers, or the
-/// category's numbers when grouping is on. Returns `None` when every number
-/// from `start` through `u32::MAX` is occupied; never returns a duplicate.
-#[must_use]
-pub fn allocate_room_number(used: &[u32], start: u32) -> Option<u32> {
-    let taken: HashSet<u32> = used.iter().copied().collect();
-    let mut candidate = start;
-    while taken.contains(&candidate) {
-        candidate = candidate.checked_add(1)?;
-    }
-    Some(candidate)
 }
 
 /// Resolve the majority game title from one entry per member (`None` = no

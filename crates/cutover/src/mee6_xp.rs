@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 use two_bot_core::leveling::{level_for_xp, MAX_STORED_XP};
 
@@ -34,6 +34,9 @@ pub enum SkipReason {
     DuplicateRow,
     WouldLowerImportedXp,
     ExceedsXpCeiling,
+    /// Opted out of analytics now or earlier. The export has no dates, so it
+    /// could bring back XP that an opt-out deleted.
+    OptedOut,
 }
 
 /// One skipped row, always naming the number that lost (legacy `SkippedRow`).
@@ -321,6 +324,7 @@ pub async fn plan_mee6_import(
     let inventory_before = mee6_xp_inventory(db, guild_id).await?;
     let member_ids: Vec<&str> = winner.keys().copied().collect();
     let existing = existing_levels(db, guild_id, &member_ids).await?;
+    let opted_out = opted_out_members(db.pool(), guild_id).await?;
 
     let mut declined: Vec<String> = Vec::new();
     let (mut inserted, mut updated, mut unchanged) = (0usize, 0usize, 0usize);
@@ -332,6 +336,16 @@ pub async fn plan_mee6_import(
     ordered.sort_by(|a, b| a.0.cmp(b.0));
     for (member_id, xp) in ordered {
         unique_xp_in = unique_xp_in.saturating_add(xp);
+        if opted_out.contains(member_id) {
+            declined.push(member_id.to_owned());
+            skipped.push(SkippedRow {
+                member_id: member_id.to_owned(),
+                xp,
+                reason: SkipReason::OptedOut,
+                detail: "member opted out of analytics in this server".to_owned(),
+            });
+            continue;
+        }
         match existing.get(member_id) {
             None => {
                 inserted += 1;
@@ -381,8 +395,7 @@ pub async fn plan_mee6_import(
     let balances = rows.len() == duplicate_rows + unique_members_in
         && unique_members_in == inserted + updated + unchanged + skipped_members;
 
-    let declined_set: std::collections::HashSet<&str> =
-        declined.iter().map(String::as_str).collect();
+    let declined_set: HashSet<&str> = declined.iter().map(String::as_str).collect();
     let apply: Vec<Mee6ImportRow> = rows
         .iter()
         .filter(|r| !declined_set.contains(r.member_id.as_str()))
@@ -469,11 +482,26 @@ async fn existing_levels(
     Ok(out)
 }
 
+async fn opted_out_members(
+    executor: impl sqlx::PgExecutor<'_>,
+    guild_id: &str,
+) -> Result<HashSet<String>, sqlx::Error> {
+    let members: Vec<String> = sqlx::query_scalar(
+        "SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
+         UNION SELECT member_id FROM privacy_opt_out_audit WHERE guild_id = $1",
+    )
+    .bind(guild_id)
+    .fetch_all(executor)
+    .await?;
+    Ok(members.into_iter().collect())
+}
+
 fn tally(skipped: &[SkippedRow]) -> BTreeMap<String, usize> {
     let mut counts: BTreeMap<String, usize> = [
         ("duplicate_row", 0),
         ("would_lower_imported_xp", 0),
         ("exceeds_xp_ceiling", 0),
+        ("opted_out", 0),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -483,6 +511,7 @@ fn tally(skipped: &[SkippedRow]) -> BTreeMap<String, usize> {
             SkipReason::DuplicateRow => "duplicate_row",
             SkipReason::WouldLowerImportedXp => "would_lower_imported_xp",
             SkipReason::ExceedsXpCeiling => "exceeds_xp_ceiling",
+            SkipReason::OptedOut => "opted_out",
         };
         *counts.get_mut(key).expect("keys fixed") += 1;
     }
@@ -629,6 +658,13 @@ pub async fn apply_mee6_import(
     }
 
     let mut tx = db.pool().begin().await?;
+    // Wait for a running opt-out, then leave out members who opted out after
+    // the plan was made. The caller reports that difference from the plan.
+    sqlx::query("LOCK TABLE member_levels IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    let opted_out = opted_out_members(&mut *tx, guild_id).await?;
+    by_member.retain(|member_id, _| !opted_out.contains(*member_id));
     let (mut inserted, mut updated, mut unchanged) = (0usize, 0usize, 0usize);
     let mut total_imported_xp: u64 = 0;
 

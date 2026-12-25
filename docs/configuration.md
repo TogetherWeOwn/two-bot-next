@@ -215,7 +215,7 @@ gates (`feature_commands.rs`), moderation (`moderation.rs`), onboarding
 (`onboarding.rs`), automod (`automod.rs`), scorecard and classifier
 (`community.rs`). An empty ID list never contains a live ID.
 
-Catalog entries: 148.
+Catalog entries: 150.
 
 | Key | Class | Parsed default | Application | Description |
 | --- | --- | --- | --- | --- |
@@ -342,6 +342,8 @@ Catalog entries: 148.
 | `TWO_REDIRECT_FALLBACK_CODE` | hot | Not specified in Next | stored unwired | Fallback code for redirect routing. |
 | `TWO_REDIRECT_PORT` | env_only | Not specified in Next | environment only | Legacy redirect listener port; environment-only network bind. |
 | `TWO_REDIRECT_TRUSTED_PROXIES` | env_only | Not specified in Next | environment only | Trusted proxy boundaries for redirect request attribution. |
+| `TWO_RETENTION_ALERT_WEBHOOK_SECRET` | env_only | Not rendered (secret) | environment only | Dedicated signing secret for retention alert webhooks. |
+| `TWO_RETENTION_ALERT_WEBHOOK_URL` | env_only | Not specified in Next | environment only | Private HTTPS destination for retention alert webhooks. |
 | `TWO_SELF_ROLE_DRY_RUN` | hot | Not specified in Next | stored unwired | Observe self-role plans without writing roles. |
 | `TWO_SELF_ROLE_PANELS` | hot | Not specified in Next | stored, applied live by runtime refresh (reload-report hot) | Self-role panel catalog; preflight runs the same strict parser as gateway boot, which parks self-roles on invalid catalogues. |
 | `TWO_STAGING_DATABASE_URL` | env_only | Not rendered (secret) | environment only | Staging database connection secret; never rendered. |

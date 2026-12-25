@@ -4,10 +4,11 @@
 //! sqlx 0.9 transaction executor: <https://docs.rs/sqlx/0.9.0/sqlx/struct.Transaction.html>
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use twilight_model::id::{
     marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
     Id,
@@ -15,6 +16,7 @@ use twilight_model::id::{
 use two_bot_core::analytics_family::{category_of_event, AnalyticsCategory};
 use two_bot_core::gateway_funnel::{FunnelBatch, SnapshotWrite};
 use two_bot_core::gateway_session::{BootDirective, DispatchAction, GatewaySession, ResumePolicy};
+use two_bot_core::onboarding_store::record_unconfirmed;
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
@@ -31,6 +33,221 @@ pub use funnel_commit::FunnelDispatch;
 pub struct GatewayJob {
     pub payload: String,
     pub occurred_at_ms: i64,
+}
+
+const QUEUE_FULL: &str = "onboarding durable queue capacity exceeded; checkpoint unchanged";
+
+/// An erasure, a restore or an import changed the record while the bot ran, or
+/// another process saved events. What this one has received may be older than that,
+/// so it has to start again.
+fn record_changed() -> sqlx::Error {
+    sqlx::Error::InvalidArgument("record changed from outside; checkpoint unchanged".into())
+}
+
+/// How far a saved checkpoint can be trusted. `gateway_sessions.verified_checkpoint`
+/// holds the position of the checkpoint and one of these. An erasure, a restore or an
+/// import sets it back to NULL. An earlier version moves the checkpoint without it, so
+/// its position no longer matches. The next start takes both for [`Trust::Replay`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trust {
+    /// The bot missed no member event since the oldest proof of a stay.
+    Whole,
+    /// It may have missed some. The next full commit ends the proofs from before.
+    Gap,
+    /// The record may have changed without the bot. What Discord sends in this session
+    /// may be older than that change, so only a new session ends it. Each start has a
+    /// random number of its own here, so that an earlier one that still runs can no
+    /// longer save.
+    Replay(u64),
+}
+
+/// What this process last read or wrote in the checkpoint row.
+#[derive(Clone, Debug)]
+struct Held {
+    session_id: String,
+    trust: Trust,
+    /// As stored, to notice a change from outside.
+    stored: Option<String>,
+}
+
+impl Held {
+    fn new(session_id: &str, sequence: i64, trust: Trust) -> Self {
+        let trusted = match trust {
+            Trust::Whole => String::new(),
+            Trust::Gap => " gap".to_owned(),
+            Trust::Replay(start) => format!(" replay {start}"),
+        };
+        Self {
+            session_id: session_id.to_owned(),
+            trust,
+            stored: Some(format!("{session_id}:{sequence}{trusted}")),
+        }
+    }
+
+    fn read(session_id: &str, sequence: i64, stored: Option<String>, otherwise: Trust) -> Self {
+        let start = stored
+            .as_deref()
+            .and_then(|stored| stored.rsplit_once(" replay ")?.1.parse().ok());
+        let trust = [Trust::Whole, Trust::Gap]
+            .into_iter()
+            .chain(start.map(Trust::Replay))
+            .find(|trust| Self::new(session_id, sequence, *trust).stored == stored)
+            .unwrap_or(otherwise);
+        Self {
+            session_id: session_id.to_owned(),
+            trust,
+            stored,
+        }
+    }
+
+    /// A new session does not end the proofs from the one before by itself.
+    fn trust_in(held: Option<&Self>, session_id: &str) -> Trust {
+        held.filter(|held| held.session_id == session_id)
+            .map_or(Trust::Gap, |held| held.trust)
+    }
+
+    fn replays(held: Option<&Self>) -> bool {
+        held.is_some_and(|held| matches!(held.trust, Trust::Replay(_)))
+    }
+}
+
+/// The refused dispatch stays with Discord until accepted jobs make room.
+pub fn is_onboarding_queue_full(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::InvalidArgument(reason) if reason == QUEUE_FULL)
+}
+
+/// Opens the payload of a job whose message is on its way to Discord. Every
+/// version treats a payload with this key as interrupted and never runs it.
+const SENDING: &str = r#"{"interrupted_interaction":"send","#;
+
+/// Record that the message of a running job is about to leave. False when the
+/// job was deleted with its member: send nothing.
+pub async fn mark_onboarding_send(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    let marked = sqlx::query(
+        "UPDATE gateway_onboarding_jobs SET payload = $2 || substr(payload, 2)
+         WHERE id = $1 AND state = 'running'",
+    )
+    .bind(id)
+    .bind(SENDING)
+    .execute(pool)
+    .await?;
+    Ok(marked.rows_affected() == 1)
+}
+
+/// Take the mark back after proof that Discord did not act on the message.
+pub async fn unmark_onboarding_send(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE gateway_onboarding_jobs SET payload = '{' || substr(payload, length($2) + 1)
+         WHERE id = $1 AND state = 'running' AND starts_with(payload, $2)",
+    )
+    .bind(id)
+    .bind(SENDING)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What the database knows about the member of a queued welcome or goodbye.
+#[derive(Clone, Copy, Debug, Default, sqlx::FromRow)]
+pub struct QueuedMember {
+    /// When the last stay began, if the bot saw that join itself. An import from
+    /// the member list or from old logs does not count. Every erasure and every
+    /// opt-out deletes it, so a join that is here came after them.
+    pub joined_at_ms: Option<i64>,
+    pub left_at_ms: Option<i64>,
+    /// A goodbye for the same member waits behind the job.
+    pub leaves_later: bool,
+    /// When the bot last carried out a deletion they requested.
+    pub deleted_at_ms: Option<i64>,
+}
+
+pub async fn queued_member(
+    executor: impl PgExecutor<'_>,
+    job_id: i64,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<QueuedMember, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT CASE WHEN starts_with(join_source, 'backfill:') IS FALSE
+                     THEN (extract(epoch FROM joined_at) * 1000)::bigint
+                END AS joined_at_ms,
+                (extract(epoch FROM left_at) * 1000)::bigint AS left_at_ms,
+                EXISTS (
+                    SELECT FROM gateway_onboarding_jobs
+                    WHERE guild_id = $2 AND id > $1 AND state IN ('pending', 'running', 'failed')
+                      AND starts_with(payload, '{\"Goodbye\":')
+                      AND substring(payload FROM '\"member_id\":([0-9]+)') = $3
+                ) AS leaves_later,
+                (SELECT (extract(epoch FROM max(completed_at)) * 1000)::bigint
+                 FROM retention_deletion_requests
+                 WHERE guild_id = $2 AND user_id = $3) AS deleted_at_ms
+         FROM (SELECT) AS one
+         LEFT JOIN members ON guild_id = $2 AND member_id = $3",
+    )
+    .bind(job_id)
+    .bind(guild_id)
+    .bind(member_id)
+    .fetch_one(executor)
+    .await
+}
+
+/// End the recorded stay of the member who left. Returns when they left and, if
+/// it is proven, when that stay began.
+async fn end_stay(
+    tx: &mut PgConnection,
+    guild_id: &str,
+    leave: &FunnelEvent,
+) -> Result<(i64, Option<i64>), sqlx::Error> {
+    sqlx::query_as(
+        "WITH ended AS (
+             UPDATE members SET stay_proven = NULL
+             WHERE guild_id = $1 AND member_id = $2 AND stay_proven
+             RETURNING joined_at
+         )
+         SELECT (extract(epoch FROM $3::timestamptz) * 1000)::bigint,
+                (SELECT (extract(epoch FROM joined_at) * 1000)::bigint FROM ended
+                 WHERE joined_at < $3::timestamptz)",
+    )
+    .bind(guild_id)
+    .bind(leave.member_id.map(|id| id.to_string()))
+    .bind(&leave.occurred_at)
+    .fetch_one(tx)
+    .await
+}
+
+/// Note in a queued welcome or goodbye when the stay it is for began, if that is
+/// proven, and in a goodbye also which leave it is for. Versions that do not know
+/// the fields ignore them. The events of the dispatch have to be stored before.
+async fn with_proof(
+    tx: &mut PgConnection,
+    guild_id: &str,
+    payload: String,
+    ended: Option<(i64, Option<i64>)>,
+) -> Result<String, sqlx::Error> {
+    let mut job: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
+    if let Some(member_id) = job["Welcome"]["member_id"].as_u64() {
+        let proven_join_ms: Option<i64> = sqlx::query_scalar(
+            "SELECT (extract(epoch FROM joined_at) * 1000)::bigint FROM members
+             WHERE guild_id = $1 AND member_id = $2 AND stay_proven",
+        )
+        .bind(guild_id)
+        .bind(member_id.to_string())
+        .fetch_optional(tx)
+        .await?;
+        let Some(proven_join_ms) = proven_join_ms else {
+            return Ok(payload);
+        };
+        job["Welcome"]["proven_join_ms"] = proven_join_ms.into();
+    } else if let Some((left_at_ms, proven_join_ms)) = ended.filter(|_| job["Goodbye"].is_object())
+    {
+        job["Goodbye"]["left_at_ms"] = left_at_ms.into();
+        if let Some(proven_join_ms) = proven_join_ms {
+            job["Goodbye"]["proven_join_ms"] = proven_join_ms.into();
+        }
+    } else {
+        return Ok(payload);
+    }
+    Ok(job.to_string())
 }
 
 /// Music cleanup carried by a human member's gateway removal dispatch.
@@ -194,6 +411,18 @@ pub struct ClaimedGatewayJob {
     pub occurred_at_ms: i64,
 }
 
+/// Whom an event may name while the bot catches up after a change to the record.
+/// Neither set has somebody who only has an opt-out. It outlives an erasure, so it
+/// does not say that the bot may record them.
+pub struct ReplayLimit {
+    /// Members on record. The bot may record more about them. An opt-out and an
+    /// erasure delete that record.
+    pub on_record: HashSet<String>,
+    /// Their music is deleted when they leave, also after an opt-out. Only a leave may
+    /// be processed for that.
+    pub music_owners: HashSet<String>,
+}
+
 /// Operator view of the one-shot force-fresh directive for this key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForceIdentifyStatus {
@@ -259,7 +488,9 @@ pub struct GatewaySessionStore {
     guild_id: String,
     shard_id: i32,
     resume_policy: ResumePolicy,
-    writer: Arc<tokio::sync::Mutex<()>>,
+    /// Allows one write at a time. If the row is not as this process left it, see
+    /// [`record_changed`].
+    writer: Arc<tokio::sync::Mutex<Option<Held>>>,
     /// Pool for [`Self::touch`]; never the writer's single connection.
     refresh_pool: Option<PgPool>,
 }
@@ -314,26 +545,99 @@ impl GatewaySessionStore {
     pub async fn advance(&self, session: &GatewaySession) -> Result<bool, sqlx::Error> {
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        let _turn = self.writer.lock().await;
+        let mut held = self.writer.lock().await;
         // In a transaction, like every checkpoint write: if the caller's
         // deadline drops this future while the UPDATE waits on a row lock,
         // no COMMIT is ever sent, so it cannot land after the runner failed.
         let mut tx = self.pool.begin().await?;
+        self.hold(&mut held, &mut tx).await?;
+        let trust = Held::trust_in(held.as_ref(), &session.session_id);
+        let next = Held::new(&session.session_id, sequence, trust);
         let advanced = sqlx::query(
             "UPDATE gateway_sessions
-             SET seq = $4, updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000))
-             WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq < $4",
+             SET seq = $4, updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000)),
+                 verified_checkpoint = $6
+             WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq < $4
+               AND verified_checkpoint IS NOT DISTINCT FROM $7",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)
         .bind(&session.session_id)
         .bind(sequence)
         .bind(session.updated_at_ms)
+        .bind(&next.stored)
+        .bind(held.as_ref().and_then(|held| held.stored.as_deref()))
         .execute(&mut *tx)
         .await?
         .rows_affected();
         tx.commit().await?;
+        if advanced == 1 {
+            *held = Some(next);
+        }
         Ok(advanced == 1)
+    }
+
+    /// The bot may have missed member events. The next commit ends the proof of
+    /// every stay that it recorded before.
+    pub async fn unverify(&self) -> Result<(), sqlx::Error> {
+        let mut held = self.writer.lock().await;
+        if held.as_ref().is_some_and(|held| held.trust != Trust::Whole) {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        let row = self.checkpoint(&mut tx).await?;
+        let Some((session_id, sequence, stored)) = row else {
+            return Ok(());
+        };
+        if held.as_ref().is_some_and(|held| held.stored != stored) {
+            // The next commit refuses.
+            return Ok(());
+        }
+        let next = Held::new(&session_id, sequence, Trust::Gap);
+        sqlx::query(
+            "UPDATE gateway_sessions SET verified_checkpoint = $3
+             WHERE guild_id = $1 AND shard_id = $2",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .bind(&next.stored)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        *held = Some(next);
+        Ok(())
+    }
+
+    /// The row, locked until `tx` ends.
+    async fn checkpoint(
+        &self,
+        tx: &mut PgConnection,
+    ) -> Result<Option<(String, i64, Option<String>)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT session_id, seq, verified_checkpoint FROM gateway_sessions
+             WHERE guild_id = $1 AND shard_id = $2 FOR UPDATE",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .fetch_optional(tx)
+        .await
+    }
+
+    /// A store that neither loaded nor saved the row yet takes it as it is.
+    async fn hold(
+        &self,
+        held: &mut Option<Held>,
+        tx: &mut PgConnection,
+    ) -> Result<(), sqlx::Error> {
+        if held.is_none() {
+            *held = self
+                .checkpoint(tx)
+                .await?
+                .map(|(session_id, sequence, stored)| {
+                    Held::read(&session_id, sequence, stored, Trust::Gap)
+                });
+        }
+        Ok(())
     }
 
     /// Moves a live session's checkpoint stamp forward (never its sequence,
@@ -445,11 +749,14 @@ impl GatewaySessionStore {
     /// Boot read: one transaction locks this key's pending directive
     /// (`FOR UPDATE`), reads the checkpoint and consumes the directive. A
     /// concurrent boot read waits on the row lock, then re-checks
-    /// `consumed_at IS NULL` and finds nothing armed. The checkpoint is only
-    /// read; whether to clear it stays the caller's boot policy.
+    /// `consumed_at IS NULL` and finds nothing armed. Of the checkpoint, only
+    /// `verified_checkpoint` changes, so that this process notices whether somebody
+    /// else changes the record from now on. Whether to clear the checkpoint stays
+    /// the caller's boot policy.
     pub async fn load_for_boot(
         &self,
     ) -> Result<(Option<GatewaySession>, BootDirective), sqlx::Error> {
+        let mut held = self.writer.lock().await;
         let mut tx = self.pool.begin().await?;
         let armed: Option<i32> = sqlx::query_scalar(
             "SELECT shard_id FROM gateway_boot_directives
@@ -458,6 +765,24 @@ impl GatewaySessionStore {
         .bind(&self.guild_id)
         .bind(self.shard_id)
         .fetch_optional(&mut *tx)
+        .await?;
+        let row = self.checkpoint(&mut tx).await?;
+        let this_start = Trust::Replay(RandomState::new().hash_one(()));
+        let loaded = row.map(|(session_id, sequence, stored)| {
+            let trust = match Held::read(&session_id, sequence, stored, this_start).trust {
+                Trust::Replay(_) => this_start,
+                trust => trust,
+            };
+            Held::new(&session_id, sequence, trust)
+        });
+        sqlx::query(
+            "UPDATE gateway_sessions SET verified_checkpoint = $3
+             WHERE guild_id = $1 AND shard_id = $2 AND verified_checkpoint IS DISTINCT FROM $3",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .bind(loaded.as_ref().and_then(|loaded| loaded.stored.as_deref()))
+        .execute(&mut *tx)
         .await?;
         let saved = self.read(&mut tx).await?;
         let directive = if armed.is_some() {
@@ -474,7 +799,33 @@ impl GatewaySessionStore {
             BootDirective::None
         };
         tx.commit().await?;
+        *held = loaded;
         Ok((saved, directive))
+    }
+
+    /// The limit, if what Discord sends again may be older than the record. An event
+    /// that names anybody else may then be from before their erasure.
+    pub async fn limits_replay_to(&self) -> Result<Option<ReplayLimit>, sqlx::Error> {
+        let held = self.writer.lock().await;
+        if !Held::replays(held.as_ref()) {
+            return Ok(None);
+        }
+        let (on_record, music_owners): (Vec<String>, Vec<String>) = sqlx::query_as(
+            "SELECT ARRAY(SELECT member_id FROM members WHERE guild_id = $1),
+                    ARRAY(SELECT member_user_id FROM music_favorites WHERE guild_id = $1
+                          UNION SELECT member_user_id FROM music_member_settings
+                                WHERE guild_id = $1
+                          UNION SELECT owner_user_id FROM music_playlists WHERE guild_id = $1
+                          UNION SELECT requester_user_id FROM music_play_history
+                                WHERE guild_id = $1 AND requester_user_id IS NOT NULL)",
+        )
+        .bind(&self.guild_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Some(ReplayLimit {
+            on_record: on_record.into_iter().collect(),
+            music_owners: music_owners.into_iter().collect(),
+        }))
     }
 
     /// Arms the next boot of this key to IDENTIFY whatever the checkpoint's
@@ -521,12 +872,13 @@ impl GatewaySessionStore {
     }
 
     pub async fn clear(&self) -> Result<(), sqlx::Error> {
-        let _turn = self.writer.lock().await;
+        let mut held = self.writer.lock().await;
         sqlx::query("DELETE FROM gateway_sessions WHERE guild_id = $1 AND shard_id = $2")
             .bind(&self.guild_id)
             .bind(self.shard_id)
             .execute(&self.pool)
             .await?;
+        *held = None;
         Ok(())
     }
 
@@ -624,7 +976,7 @@ impl GatewaySessionStore {
                     sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
                 });
         }
-        let _turn = self.writer.lock().await;
+        let mut held = self.writer.lock().await;
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;
@@ -666,6 +1018,7 @@ impl GatewaySessionStore {
         #[derive(sqlx::FromRow)]
         struct DispatchState {
             duplicate: bool,
+            verified_checkpoint: Option<String>,
             session_id: Option<String>,
             seq: Option<i64>,
             suppressed_members: Vec<String>,
@@ -675,12 +1028,12 @@ impl GatewaySessionStore {
         }
         let state: DispatchState = sqlx::query_as(
             "WITH checkpoint AS (
-                SELECT prior.session_id, prior.seq,
+                SELECT prior.session_id, prior.seq, prior.verified_checkpoint,
                        COALESCE(prior.session_id = $3 AND prior.seq >= $4, false) AS duplicate
                 FROM (SELECT 1) AS singleton
                 LEFT JOIN gateway_sessions prior ON prior.guild_id = $1 AND prior.shard_id = $2
              )
-             SELECT duplicate, checkpoint.session_id, checkpoint.seq,
+             SELECT duplicate, verified_checkpoint, checkpoint.session_id, checkpoint.seq,
                     CASE WHEN duplicate THEN '{}'::text[] ELSE ARRAY(
                         SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
                     ) END AS suppressed_members,
@@ -694,48 +1047,45 @@ impl GatewaySessionStore {
         .bind(sequence)
         .fetch_one(&mut *tx)
         .await?;
+        let row = state
+            .session_id
+            .as_deref()
+            .zip(state.seq)
+            .map(|(id, seq)| Held::read(id, seq, state.verified_checkpoint, Trust::Gap));
+        let unchanged = held.as_ref().is_none_or(|held| {
+            row.as_ref()
+                .is_some_and(|row| row.stored == held.stored && row.session_id == held.session_id)
+        });
+        if !unchanged {
+            tx.rollback().await?;
+            return Err(record_changed());
+        }
         if state.duplicate {
             tx.rollback().await?;
             return Ok((DispatchAction::Duplicate, None));
         }
+        let trust = Held::trust_in(row.as_ref(), &session.session_id);
+        if trust != Trust::Whole {
+            sqlx::query(
+                "UPDATE members SET stay_proven = NULL WHERE guild_id = $1 AND stay_proven",
+            )
+            .bind(&self.guild_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let leave = batch
+            .events
+            .iter()
+            .find(|event| event.event_type == EventType::MemberLeave);
+        let ended = match leave {
+            Some(leave) => Some(end_stay(&mut tx, &self.guild_id, leave).await?),
+            None => None,
+        };
         if let Some((purge, member)) = music_purge {
             purge
                 .apply(&mut tx, &self.guild_id, &member.to_string())
                 .await?;
         }
-        let job_id = if let Some(job) = job {
-            let queued: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM gateway_onboarding_jobs
-                 WHERE guild_id = $1 AND shard_id = $2
-                 AND state IN ('pending', 'running', 'failed')",
-            )
-            .bind(&self.guild_id)
-            .bind(self.shard_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if queued >= 32 {
-                return Err(sqlx::Error::InvalidArgument(
-                    "onboarding durable queue capacity exceeded; checkpoint unchanged".into(),
-                ));
-            }
-            Some(
-                sqlx::query_scalar::<_, i64>(
-                    "INSERT INTO gateway_onboarding_jobs
-                 (guild_id, shard_id, session_id, seq, occurred_at_ms, payload)
-                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-                )
-                .bind(&self.guild_id)
-                .bind(self.shard_id)
-                .bind(&session.session_id)
-                .bind(sequence)
-                .bind(job.occurred_at_ms)
-                .bind(job.payload)
-                .fetch_one(&mut *tx)
-                .await?,
-            )
-        } else {
-            None
-        };
         let suppressed: HashSet<String> = state.suppressed_members.into_iter().collect();
         let (presence_on, activity_on, voice_on) = match (
             state.presence_enabled,
@@ -898,6 +1248,22 @@ impl GatewaySessionStore {
                 .bind(idempotency_key(&event)).fetch_optional(&mut *tx).await?;
             if let Some((event_row_id,)) = inserted {
                 project_event(&mut tx, &write).await?;
+                if batch.discord_join.as_ref().is_some_and(|(member, at)| {
+                    event.event_type == EventType::MemberJoin
+                        && event.member_id == Some(*member)
+                        && event.occurred_at == *at
+                        && !matches!(trust, Trust::Replay(_))
+                }) {
+                    // After the new time, because that unsets the column.
+                    sqlx::query(
+                        "UPDATE members SET stay_proven = TRUE
+                         WHERE guild_id = $1 AND member_id = $2",
+                    )
+                    .bind(&self.guild_id)
+                    .bind(&write.member_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 let entry = two_bot_store::journal::JournalEntry {
                     table_name: "events".to_owned(),
                     row_identity: event_row_id.to_string(),
@@ -930,6 +1296,38 @@ impl GatewaySessionStore {
                 }
             }
         }
+        let job_id = if let Some(job) = job {
+            let queued: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM gateway_onboarding_jobs
+                 WHERE guild_id = $1 AND shard_id = $2
+                 AND state IN ('pending', 'running', 'failed')",
+            )
+            .bind(&self.guild_id)
+            .bind(self.shard_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if queued >= 32 {
+                return Err(sqlx::Error::InvalidArgument(QUEUE_FULL.into()));
+            }
+            // An archive holds no jobs. Restored in place, it takes the checkpoint
+            // back, and Discord sends events again whose jobs are still there.
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO gateway_onboarding_jobs
+                 (guild_id, shard_id, session_id, seq, occurred_at_ms, payload)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (guild_id, shard_id, session_id, seq) DO NOTHING RETURNING id",
+            )
+            .bind(&self.guild_id)
+            .bind(self.shard_id)
+            .bind(&session.session_id)
+            .bind(sequence)
+            .bind(job.occurred_at_ms)
+            .bind(with_proof(&mut tx, &self.guild_id, job.payload, ended).await?)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
         for touch in batch.activity {
             if touch.guild_id.to_string() != self.guild_id {
                 return Err(sqlx::Error::InvalidArgument(
@@ -1001,34 +1399,82 @@ impl GatewaySessionStore {
                 .await?;
             }
         }
-        sqlx::query(
-            "INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
-             VALUES ($1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000))
+        let trust = match trust {
+            Trust::Whole | Trust::Gap => Trust::Whole,
+            Trust::Replay(_) => trust,
+        };
+        let next = Held::new(&session.session_id, sequence, trust);
+        let written = sqlx::query(
+            "INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at, verified_checkpoint)
+             VALUES ($1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000), $7)
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
              session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
              resume_url = EXCLUDED.resume_url,
+             verified_checkpoint = EXCLUDED.verified_checkpoint,
              updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
                                THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
-                               ELSE EXCLUDED.updated_at END",
+                               ELSE EXCLUDED.updated_at END
+             WHERE gateway_sessions.verified_checkpoint IS NOT DISTINCT FROM $8",
         ).bind(&self.guild_id).bind(self.shard_id).bind(&session.session_id)
             .bind(sequence).bind(self.resume_policy.normalize(&session.resume_url)).bind(session.updated_at_ms)
-            .execute(&mut *tx).await?;
+            .bind(&next.stored).bind(row.and_then(|row| row.stored))
+            .execute(&mut *tx).await?.rows_affected();
+        if written == 0 {
+            tx.rollback().await?;
+            return Err(record_changed());
+        }
         tx.commit().await?;
+        *held = Some(next);
         Ok((DispatchAction::Apply, job_id))
     }
 
     /// A single shard owner calls this once at boot, never while its workers run.
     /// Running rows survived a process interruption; retry at most three times.
+    /// A message that was on its way may have arrived, so it is closed instead,
+    /// and a welcome counts as sent for the rest of that stay.
     pub async fn recover_onboarding_jobs(&self) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE gateway_onboarding_jobs SET
-             state = CASE WHEN attempts >= 3 THEN 'failed' ELSE 'pending' END
-             WHERE guild_id = $1 AND shard_id = $2 AND state = 'running'",
+        let mut tx = self.pool.begin().await?;
+        // Before the queue, in the order a deletion takes them.
+        sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let uncertain: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT id, substring(payload FROM '\"member_id\":([0-9]+)'), occurred_at_ms
+             FROM gateway_onboarding_jobs
+             WHERE guild_id = $1 AND shard_id = $2 AND state = 'running'
+               AND starts_with(payload, $3 || '\"Welcome\":')",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)
-        .execute(&self.pool)
+        .bind(SENDING)
+        .fetch_all(&mut *tx)
         .await?;
+        for (job_id, member, at) in uncertain {
+            let known = queued_member(&mut *tx, job_id, &self.guild_id, &member).await?;
+            if let Some(joined) = known.joined_at_ms {
+                let at = format_iso_millis(at.max(joined));
+                record_unconfirmed(&mut tx, &self.guild_id, &member, joined, &at).await?;
+            }
+        }
+        let recovered: Vec<(i64, String)> = sqlx::query_as(
+            "UPDATE gateway_onboarding_jobs SET
+             state = CASE WHEN starts_with(payload, $3) THEN 'interrupted'
+                 WHEN attempts >= 3 THEN 'failed' ELSE 'pending' END,
+             payload = CASE WHEN NOT starts_with(payload, $3) THEN payload END
+             WHERE guild_id = $1 AND shard_id = $2 AND state = 'running'
+             RETURNING id, state",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .bind(SENDING)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        for (job_id, state) in recovered {
+            if state == "interrupted" {
+                tracing::warn!(job_id, "onboarding message outcome unknown; not sent again");
+            }
+        }
         let failed: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM gateway_onboarding_jobs
              WHERE guild_id = $1 AND shard_id = $2 AND state = 'failed')",
@@ -1047,15 +1493,31 @@ impl GatewaySessionStore {
     }
 
     pub async fn claim_onboarding_job(&self) -> Result<Option<ClaimedGatewayJob>, sqlx::Error> {
+        self.claim_onboarding(false).await
+    }
+
+    /// Like [`Self::claim_onboarding_job`], but leaves welcomes and goodbyes.
+    pub async fn claim_onboarding_interaction(
+        &self,
+    ) -> Result<Option<ClaimedGatewayJob>, sqlx::Error> {
+        self.claim_onboarding(true).await
+    }
+
+    async fn claim_onboarding(
+        &self,
+        interactions_only: bool,
+    ) -> Result<Option<ClaimedGatewayJob>, sqlx::Error> {
         let row: Option<(i64, String, i64)> = sqlx::query_as(
             "UPDATE gateway_onboarding_jobs SET state = 'running', attempts = attempts + 1
              WHERE id = (SELECT id FROM gateway_onboarding_jobs
                  WHERE guild_id = $1 AND shard_id = $2 AND state = 'pending' AND attempts < 3
+                 AND (NOT $3 OR starts_with(payload, '{\"interrupted_interaction\":'))
                  ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
              RETURNING id, payload, occurred_at_ms",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)
+        .bind(interactions_only)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(id, payload, occurred_at_ms)| ClaimedGatewayJob {
@@ -1065,8 +1527,23 @@ impl GatewaySessionStore {
         }))
     }
 
+    /// Give back a job whose message was put off before it could leave. That
+    /// attempt does not count. A marked job keeps its claim.
+    pub async fn release_onboarding_job(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE gateway_onboarding_jobs SET state = 'pending', attempts = attempts - 1
+             WHERE id = $1 AND state = 'running' AND NOT starts_with(payload, $2)",
+        )
+        .bind(id)
+        .bind(SENDING)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Retain only a delivery receipt on terminal outcomes. In particular, a
     /// token-free interrupted-interaction receipt is not a successful reply.
+    /// A row that is gone was erased with its member and needs no receipt.
     pub async fn finish_onboarding_job(
         &self,
         id: i64,
@@ -1086,7 +1563,14 @@ impl GatewaySessionStore {
         })
         .execute(&self.pool)
         .await?;
-        if result.rows_affected() != 1 {
+        let kept = result.rows_affected() == 0
+            && sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM gateway_onboarding_jobs WHERE id = $1)",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        if kept {
             return Err(sqlx::Error::InvalidArgument(
                 "onboarding delivery receipt missing".into(),
             ));
@@ -1119,6 +1603,43 @@ impl GatewaySessionStore {
                 })
             })
             .collect()
+    }
+
+    /// The room of each member whose last saved voice row is a start, as `(member, room)`.
+    /// After a restart the cache is empty, and the frames Discord held back name only the
+    /// new room.
+    ///
+    /// A start can do without this, so it gives up after `within`. The gateway has one
+    /// connection. A read that was given up could hold it past the first checkpoint, so
+    /// that connection is dropped and the pool opens another.
+    pub async fn open_voice_rooms(
+        &self,
+        within: std::time::Duration,
+    ) -> Result<Vec<(u64, u64)>, sqlx::Error> {
+        let deadline = tokio::time::Instant::now() + within;
+        let mut connection = tokio::time::timeout_at(deadline, self.pool.acquire())
+            .await
+            .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        let read = sqlx::query_as::<_, (String, String)>(
+            "SELECT member_id, substr(source, 9) FROM (
+               SELECT DISTINCT ON (member_id) member_id, source, event_type FROM events
+               WHERE guild_id = $1 AND member_id IS NOT NULL
+                 AND event_type IN ('voice_session_start', 'voice_session_end')
+                 AND occurred_at > now() - interval '24 hours'
+               ORDER BY member_id, occurred_at DESC, id DESC) last
+             WHERE event_type = 'voice_session_start' AND source LIKE 'channel:%'",
+        )
+        .bind(&self.guild_id)
+        .fetch_all(&mut *connection);
+        let Ok(rows) = tokio::time::timeout_at(deadline, read).await else {
+            drop(connection.detach());
+            return Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
+        };
+        let rows = rows?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(member, room)| Some((member.parse().ok()?, room.parse().ok()?)))
+            .collect())
     }
 
     /// The only durable read models the S3 funnel needs on a cold resume.

@@ -1,0 +1,66 @@
+before 1, before 2
+run      outcome   before  removed  added   after
+default  ok          2600        0      0    2600
+default  FAILED         0        0      0       0
+default  ignored      371        0      0     371
+opt-in   ok           378        0      0     378
+opt-in   FAILED         1        0      0       1
+opt-in   ignored        0        0      0       0
+all                  3350        0      0    3350
+1 tests fail in both, 1 of them with the same message
+
+after 1, after 2
+run      outcome   before  removed  added   after
+default  ok          2600        0      0    2600
+default  FAILED         0        0      0       0
+default  ignored      371        0      0     371
+opt-in   ok           378        0      0     378
+opt-in   FAILED         1        0      0       1
+opt-in   ignored        0        0      0       0
+all                  3350        0      0    3350
+1 tests fail in both, 1 of them with the same message
+
+before 1, after 1
+run      outcome   before  removed  added   after
+default  ok          2600        0      0    2600
+default  FAILED         0        0      0       0
+default  ignored      371        0      0     371
+opt-in   ok           378        0      0     378
+opt-in   FAILED         1        0      0       1
+opt-in   ignored        0        0      0       0
+all                  3350        0      0    3350
+1 tests fail in both, 1 of them with the same message
+
+before 1, after 2
+run      outcome   before  removed  added   after
+default  ok          2600        0      0    2600
+default  FAILED         0        0      0       0
+default  ignored      371        0      0     371
+opt-in   ok           378        0      0     378
+opt-in   FAILED         1        0      0       1
+opt-in   ignored        0        0      0       0
+all                  3350        0      0    3350
+1 tests fail in both, 1 of them with the same message
+
+before 2, after 1
+run      outcome   before  removed  added   after
+default  ok          2600        0      0    2600
+default  FAILED         0        0      0       0
+default  ignored      371        0      0     371
+opt-in   ok           378        0      0     378
+opt-in   FAILED         1        0      0       1
+opt-in   ignored        0        0      0       0
+all                  3350        0      0    3350
+1 tests fail in both, 1 of them with the same message
+
+before 2, after 2
+run      outcome   before  removed  added   after
+default  ok          2600        0      0    2600
+default  FAILED         0        0      0       0
+default  ignored      371        0      0     371
+opt-in   ok           378        0      0     378
+opt-in   FAILED         1        0      0       1
+opt-in   ignored        0        0      0       0
+all                  3350        0      0    3350
+1 tests fail in both, 1 of them with the same message
+

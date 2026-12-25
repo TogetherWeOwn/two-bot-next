@@ -243,7 +243,27 @@ impl LobbyBeacons {
         state.refresh(&self.aliases, self.now());
     }
 
+    /// Close the open cards of members who opted out of analytics.
+    async fn close_opted_out(&self) {
+        let open = |open: &OpenCard| open.card.closed.is_none();
+        if !self.state().cards.values().any(open) {
+            return;
+        }
+        match store::opted_out_starters(&self.pool, self.guild).await {
+            Ok(starters) => {
+                let now = self.now();
+                for card in self.state().cards.values_mut() {
+                    if open(card) && starters.contains(&card.card.starter) {
+                        card.card.close_for_privacy(now);
+                    }
+                }
+            }
+            Err(_) => warn!("lobby beacon opt-out check failed"),
+        }
+    }
+
     pub async fn tick(&self, http: &RoomHttp) {
+        self.close_opted_out().await;
         let now = self.now();
         let (channels, candidate) = {
             let mut state = self.state();
@@ -395,7 +415,6 @@ mod tests {
     use twilight_model::gateway::payload::incoming::GuildCreate;
 
     #[tokio::test]
-    #[ignore = "requires a disposable test database"]
     async fn worker_posts_updates_and_reconciles_a_restored_card() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
         let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
@@ -520,6 +539,38 @@ mod tests {
             .await
             .expect("closed receipt")
             .is_empty());
+
+        // An opt-out made in another process closes the card and deletes its row.
+        sqlx::query("UPDATE lobby_beacons SET status='open', closed_at=NULL")
+            .execute(db.pool())
+            .await
+            .expect("open receipt");
+        service.restore().await.expect("restore receipt");
+        let mut card = Beacon::new(200, 20, "Starter".to_owned(), service.now(), 0);
+        card.published(card.render());
+        service.state().cards.get_mut(&200).expect("card").card = card;
+        while edits.try_recv().is_ok() {}
+        sqlx::query("INSERT INTO privacy_opt_out_audit VALUES ('100', '21', now())")
+            .execute(db.pool())
+            .await
+            .expect("another member's opt-out");
+        service.tick(&http).await;
+        assert!(edits.try_recv().is_err());
+        assert!(service.state().cards[&200].card.closed.is_none());
+        sqlx::query("INSERT INTO privacy_opt_out_audit VALUES ('100', '20', now())")
+            .execute(db.pool())
+            .await
+            .expect("the starter's opt-out");
+        service.tick(&http).await;
+        let closed = edits.try_recv().expect("card closed on Discord");
+        let content = closed["content"].as_str().expect("closed text");
+        assert!(content.starts_with("**Closed") && !content.contains("Starter"));
+        assert!(service.state().cards.is_empty());
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM lobby_beacons")
+            .fetch_one(db.pool())
+            .await
+            .expect("count");
+        assert_eq!(kept, 0);
         server.abort();
         drop(service);
         db.close().await.expect("clean up fixture");

@@ -73,8 +73,9 @@ Placement and secrecy rules:
   password travels as a Worker secret on its own explicit
   `containerEnvVars` line, never through the flag allowlist.
 - The client is lavalink-rs 0.15 or a small REST/WS client — whichever the
-  spike validates first. Either way the v4 REST shape above is the contract,
-  built today by `crates/core/src/music_voice.rs` (pure, unit-tested).
+  spike validates first. Either way the v4 REST shape above is the contract.
+  `crates/core/src/music_voice.rs` (pure, unit-tested) builds its JSON body
+  today. No code builds the PATCH path; that is left to the client.
 - Staging-only follows the `TWO_VOICE` precedent: `TWO_MUSIC=1` in
   `[env.staging.vars]` only, forwarded via `FORWARDED_FLAGS`, refused
   top-level and in production by `wrangler/scripts/check-env-bindings.py`. Rollback
@@ -95,8 +96,12 @@ Placement and secrecy rules:
   it. `reset` before each `UpdateVoiceState` send keeps our own rejoins
   exact in either order. The voice token rides `Secret<String>`, redacted
   under `Debug`.
-- `PlayerVoiceUpdate::player_path` / `voice_body`: the exact v4 PATCH path
-  and JSON body, snowflakes as strings.
+- `PlayerVoiceUpdate::voice_body`: the exact v4 JSON body, snowflakes as
+  strings.
+- The exact v4 PATCH path, `/v4/sessions/{id}/players/{guild}`. `{id}` is the
+  Lavalink session, not the Discord voice `sessionId` in the body. This slice
+  first landed a builder for it, `PlayerVoiceUpdate::player_path`. No program
+  ever called it, so it was removed later. The client has to build the path.
 - `is_staging_guild`: the never-forward-outside-staging fence.
 - `TWO_MUSIC` in `FORWARDED_FLAGS` so the Worker passes the gate through.
   No staging var is committed yet: the Operator enables it when the node
@@ -211,7 +216,8 @@ music-staging` only, with `joins` (1 to 50) and a TWO Staging voice
 `channel_id`. Production serves one identity, S1, so a one-room run never reads
 S1's token: staging's identity 1 plays as S2 and S3 listens. It refuses unless
 Cloudflare shows `two-music-production` absent or serving `MUSIC_POOL_SIZE` 1 or less
-and `main` commits no more than 1 (`music-deploy.py qualify --production-holds 1`); the
+and `main` commits no more than 1 (`music-deploy.py qualify --production-holds 1`), or when
+[its Discord apps](production-deploy.md#when-staging-refuses-to-start-a-player) are unknown or shared; the
 shared `deploy-music` queue keeps a production upload from landing mid-run. The
 saturation rehearsal needs all three apps, so it still requires production never
 uploaded. It uploads staging armed (pool 1, a per-run `MUSIC_SMOKE_AUTH` and workers.dev on).
@@ -475,6 +481,10 @@ publishers refresh the card look when a setting changes and on each heartbeat.
   the current process. Without beats the 5 min
   inactivity timeout stops the container, and only the running process's exit
   ends its lease.
+- A slot needs its Discord application ID in `MUSIC_BOT_APP_<slot>` when the
+  NNTune account gets fixed grants. If the ID is missing or malformed, the first
+  song ends the session and the container logs `music_app_id_unusable` with the
+  slot. Accounts with renewable grants, and qualification runs, play without it.
 - Remaining staging proof: a long session, missed heartbeats, cooldown and
   verified exit, plus the DO billable-duration measurement, once the staging
   worker image and Container config land.
@@ -489,8 +499,8 @@ purpose, and a drain discards. Periodic saves also cover a crash or a SIGKILL,
 where no last word is sent. A lease reaped without an exit is not restored.
 
 - New Worker code goes live before the old container is replaced, and either
-  side may be a release older after a rollback. A field added to the save needs
-  a default, and the Worker passes the save through unread.
+  side may be a release older after a rollback. The Worker passes the save
+  through unread.
 - A replaced player says `replaced` after leaving voice, and the Worker ends the
   lease then rather than waiting for the process to exit.
 - The Worker restores only when two-bot confirms a listener; an unverifiable
@@ -515,7 +525,13 @@ where no last word is sent. A lease reaped without an exit is not restored.
   record is retired only after two separate passes that the bot could read
   before their first page and after their last (for an ambiguous create,
   passes begun an hour after its latest `cardBegin`), or when Discord answers
-  Unknown Channel (10003). Any other 404, and any page entry that is not a
+  Unknown Channel (10003). Records of one identity and channel that are due in
+  the same alarm share a history page and its permission checks when the page
+  covers each record's own position. A last page is shared only after its
+  closing permission check passes, and an empty last page is never shared:
+  Discord also answers with one when history is unreadable. Each record still
+  counts its own passes.
+  Any other 404, and any page entry that is not a
   whole message in the channel, is retried.
 - Caller contract: report a create's message ID with `cardSettled` only once
   every create attempt for that marker has an outcome; while any attempt is

@@ -10,6 +10,10 @@ CREATE TABLE member_beacon_opt_outs (
   guild_id text NOT NULL, member_id text NOT NULL, opted_out_at timestamptz NOT NULL,
   PRIMARY KEY (guild_id, member_id)
 );
+CREATE TABLE privacy_opt_outs (guild_id text NOT NULL, member_id text NOT NULL);
+CREATE TABLE privacy_opt_out_audit (
+  guild_id text NOT NULL, member_id text NOT NULL, opted_out_at timestamptz NOT NULL
+);
 CREATE TABLE retention_deletion_requests (guild_id text, user_id text, status text);
 CREATE TABLE lobby_beacons (
   id text PRIMARY KEY, guild_id text NOT NULL, voice_channel_id text NOT NULL,

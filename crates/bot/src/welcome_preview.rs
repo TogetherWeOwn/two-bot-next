@@ -46,7 +46,7 @@ impl OnboardingRuntime {
     async fn preview_delivery_status(&self, config: &OnboardingConfig) -> String {
         match tokio::time::timeout(
             DELIVERY_CHECK_BUDGET,
-            self.first_postable(config, welcome_channels(config)),
+            self.first_postable(config, welcome_channels(config), None),
         )
         .await
         {

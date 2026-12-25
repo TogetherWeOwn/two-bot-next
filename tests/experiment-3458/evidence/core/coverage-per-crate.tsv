@@ -1,0 +1,43 @@
+compared	crate	surviving lines that ran before	lost	gained	deleted
+before 1, before 2	crates/core	63229	0	0	0
+before 1, before 2	crates/cutover	20121	0	0	0
+before 1, before 2	crates/discord	1443	0	0	0
+before 1, before 2	crates/store	1329	0	0	0
+before 1, before 2	crates/testsupport	481	0	0	0
+before 1, before 2	all	86603	0	0	0
+after 1, after 2	crates/core	61933	0	0	0
+after 1, after 2	crates/cutover	20121	0	0	0
+after 1, after 2	crates/discord	1180	0	0	0
+after 1, after 2	crates/store	612	0	0	0
+after 1, after 2	crates/testsupport	481	0	0	0
+after 1, after 2	all	84327	0	0	0
+before 1, after 1	crates/core	61934	37	16	1295
+before 1, after 1	crates/cutover	20121	0	0	0
+before 1, after 1	crates/discord	1443	263	0	0
+before 1, after 1	crates/store	619	7	0	710
+before 1, after 1	crates/testsupport	481	0	0	0
+before 1, after 1	all	84598	307	16	2005
+before 1, after 2	crates/core	61934	37	16	1295
+before 1, after 2	crates/cutover	20121	0	0	0
+before 1, after 2	crates/discord	1443	263	0	0
+before 1, after 2	crates/store	619	7	0	710
+before 1, after 2	crates/testsupport	481	0	0	0
+before 1, after 2	all	84598	307	16	2005
+before 2, after 1	crates/core	61934	37	16	1295
+before 2, after 1	crates/cutover	20121	0	0	0
+before 2, after 1	crates/discord	1443	263	0	0
+before 2, after 1	crates/store	619	7	0	710
+before 2, after 1	crates/testsupport	481	0	0	0
+before 2, after 1	all	84598	307	16	2005
+before 2, after 2	crates/core	61934	37	16	1295
+before 2, after 2	crates/cutover	20121	0	0	0
+before 2, after 2	crates/discord	1443	263	0	0
+before 2, after 2	crates/store	619	7	0	710
+before 2, after 2	crates/testsupport	481	0	0	0
+before 2, after 2	all	84598	307	16	2005
+before 1 and 2, after 1 and 2	crates/core	61934	37	16	1295
+before 1 and 2, after 1 and 2	crates/cutover	20121	0	0	0
+before 1 and 2, after 1 and 2	crates/discord	1443	263	0	0
+before 1 and 2, after 1 and 2	crates/store	619	7	0	710
+before 1 and 2, after 1 and 2	crates/testsupport	481	0	0	0
+before 1 and 2, after 1 and 2	all	84598	307	16	2005

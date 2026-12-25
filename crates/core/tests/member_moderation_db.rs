@@ -21,7 +21,6 @@ mod backup;
 mod retry;
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_unknown_unban_outcome_never_receives_a_retry_position() {
     let (admin, pool, schema) = database().await;
     retry::unknown_outcome_stays_fenced(
@@ -188,7 +187,6 @@ async fn put_snapshot(pool: &PgPool, request: &str) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_historical_acceptance_preserves_dispatched_delete_evidence() {
     use two_bot_core::member_moderation::{BanAttempt, HistoricalBanAcceptance};
     let (admin, pool, schema) = database().await;
@@ -241,7 +239,6 @@ async fn postgres_historical_acceptance_preserves_dispatched_delete_evidence() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_stale_put_outcomes_cannot_resolve_a_retried_generation() {
     let (admin, pool, schema) = database().await;
     let guild = "100000000000000001";
@@ -354,7 +351,6 @@ fn execution(action: ModerationAction, id: &str) -> MemberExecution {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_member_ledger() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
@@ -664,7 +660,6 @@ async fn postgres_member_ledger() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_guild_bound_sweep_and_write_fences() {
     let (admin, pool, schema) = database().await;
     let g1 = PgMemberModerationStore::new(pool.clone(), "g1");
@@ -853,7 +848,6 @@ async fn postgres_guild_bound_sweep_and_write_fences() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_rejection_write_failure_keeps_permanent_ban_fenced() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "100000000000000001");
@@ -896,7 +890,6 @@ async fn postgres_rejection_write_failure_keeps_permanent_ban_fenced() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_generation_wins_over_timestamp_and_confirmation_order() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
@@ -985,7 +978,6 @@ async fn postgres_generation_wins_over_timestamp_and_confirmation_order() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_permanent_ban_supersession_and_failed_confirmation_fence() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
@@ -1119,7 +1111,6 @@ async fn postgres_permanent_ban_supersession_and_failed_confirmation_fence() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_stage_atomicity_and_rejected_retry_generation() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
@@ -1267,7 +1258,6 @@ async fn postgres_stage_atomicity_and_rejected_retry_generation() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_old_prepared_put_fences_new_staging_and_newer_accepted_expiry() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
@@ -1309,7 +1299,6 @@ async fn postgres_old_prepared_put_fences_new_staging_and_newer_accepted_expiry(
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_quarantine_preserves_imported_delete_fences() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
@@ -1418,7 +1407,6 @@ async fn postgres_quarantine_preserves_imported_delete_fences() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_imported_unbans_are_quarantined_without_acceptance_inference() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
@@ -1480,7 +1468,6 @@ async fn postgres_imported_unbans_are_quarantined_without_acceptance_inference()
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_legacy_text_timestamps_upgrade_without_reactivating_imports() {
     let (admin, pool, schema) = database_schema().await;
     sqlx::raw_sql(include_str!("fixtures/member_moderation_legacy.sql"))
@@ -1576,7 +1563,6 @@ async fn postgres_legacy_text_timestamps_upgrade_without_reactivating_imports() 
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_warning_execution_error_keeps_claim_fenced() {
     use two_bot_core::member_moderation::MemberError;
 
@@ -1621,7 +1607,6 @@ async fn postgres_warning_execution_error_keeps_claim_fenced() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_pre_dispatch_rollback_retries_and_completion_loss_keeps_audit() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "100000000000000001");
@@ -1670,7 +1655,6 @@ async fn postgres_pre_dispatch_rollback_retries_and_completion_loss_keeps_audit(
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_accepted_bans_audit_before_confirmation_and_activation() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "100000000000000001");
@@ -1732,7 +1716,6 @@ async fn postgres_accepted_bans_audit_before_confirmation_and_activation() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_unban_audit_precedes_successful_and_failed_completion() {
     let (admin, pool, schema) = database().await;
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
@@ -1787,7 +1770,6 @@ async fn postgres_unban_audit_precedes_successful_and_failed_completion() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
 async fn postgres_void_requeues_current_expiry_and_fence_refusal_releases_only_new_key() {
     use two_bot_core::member_moderation::{MemberError, UnbanResolution};
     let (admin, pool, schema) = database().await;
