@@ -3667,11 +3667,17 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   sends no acknowledgement once three seconds have passed since it read the press, and
   Discord tells the member that it failed. Without a full queue the bot acknowledges
   presses as it reads them. RSVPs finish one after another. Those from the old session
-  have a line of their own and give way, so one from the new session does not wait for
-  them, even if one of them hangs. Their acknowledgements give way too, for up to
-  one second. The exception is a member who pressed on both
-  sessions: the new press is acknowledged only once the old one is finished, and fails
-  if that takes longer than three seconds.
+  have a line of their own. They start no call to Discord and no write while one from
+  the new session is unfinished, for up to five seconds each time, so one of them that
+  hangs does not hold up a new one. All calls to Discord share one lane, so a new RSVP
+  can still wait for the one old call that is on its way when it arrives. Old
+  acknowledgements never go ahead of an unfinished new RSVP. If new ones keep the bot
+  busy for three seconds, the old presses that still wait fail, and Discord tells the
+  members. The exception is a member who pressed on both sessions: the new press is
+  acknowledged only once the old one is finished, and fails if that takes longer than
+  three seconds. If the bot dies while a call to Discord is on its way, the lane stays
+  claimed for up to a minute, and presses fail for that long after the restart. That
+  is more likely while old RSVPs are being finished.
 
 Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
 only gaps inside one session and those skipped events.
