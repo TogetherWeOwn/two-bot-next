@@ -19,7 +19,6 @@ const TOKEN: &str = "giveaway-slow-read-fixture";
 const GIVEAWAY: u64 = 7_000;
 const MEMBER: u64 = 7_100;
 const BOT: u64 = 7_200;
-const NONCE: &str = "lost-post";
 const SLOW: Duration = Duration::from_secs(4);
 /// Discord drops an interaction that has no answer by then.
 const DISCORD_WAITS: Duration = Duration::from_secs(3);
@@ -60,6 +59,10 @@ impl Click {
             reply: None,
         }
     }
+}
+
+fn lost_post_nonce() -> String {
+    two_bot_core::lfg::lfg_nonce("lost-post")
 }
 
 fn history(channel: u64, ids: std::ops::Range<u64>, nonce: Option<&str>) -> Answer {
@@ -176,7 +179,10 @@ impl World {
                     let page = jobs.fetch_channel_messages(&channel, None, 100).await?;
                     Ok(page[0]["id"].as_str().map(str::to_owned))
                 }
-                Read::Recovery => jobs.recover_message_by_nonce(&channel, NONCE, BOT).await,
+                Read::Recovery => {
+                    let nonce = lost_post_nonce();
+                    jobs.recover_message_by_nonce(&channel, &nonce, BOT).await
+                }
                 Read::Servers => Ok(jobs.servers().await?.iter().next().map(u64::to_string)),
             }
         });
@@ -284,7 +290,7 @@ async fn a_slow_history_read_does_not_cost_a_click() {
 #[tokio::test]
 async fn a_slow_recovery_search_does_not_cost_a_click() {
     let full_page = history(CHANNEL, 8_001..8_101, None);
-    let last_page = history(CHANNEL, 8_000..8_001, Some(NONCE));
+    let last_page = history(CHANNEL, 8_000..8_001, Some(&lost_post_nonce()));
     three_clicks(Read::Recovery, vec![full_page, last_page]).await;
 }
 
