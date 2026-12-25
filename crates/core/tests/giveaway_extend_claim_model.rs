@@ -169,6 +169,38 @@ async fn giveaway_row(pool: &PgPool, guild_id: &str, id: &str) -> GiveawayRow {
         .expect("seeded giveaway exists")
 }
 
+async fn assert_persisted_claim(
+    pool: &PgPool,
+    guild_id: &str,
+    returned: &GiveawayRow,
+    expected_token: &str,
+    expected_claimed_at: OffsetDateTime,
+    context: &str,
+) -> GiveawayRow {
+    assert_eq!(
+        returned.claim_token.as_deref(),
+        Some(expected_token),
+        "{context}: returned claim_token mismatch"
+    );
+    assert_eq!(
+        returned.claimed_at,
+        Some(expected_claimed_at),
+        "{context}: returned claimed_at mismatch"
+    );
+    let persisted = giveaway_row(pool, guild_id, GIVEAWAY_ID).await;
+    assert_eq!(
+        persisted.claim_token.as_deref(),
+        Some(expected_token),
+        "{context}: persisted claim_token mismatch"
+    );
+    assert_eq!(
+        persisted.claimed_at,
+        Some(expected_claimed_at),
+        "{context}: persisted claimed_at mismatch"
+    );
+    persisted
+}
+
 async fn row_xmin(pool: &PgPool, guild_id: &str, id: &str) -> String {
     sqlx::query_scalar("SELECT xmin::text FROM giveaways WHERE guild_id = $1 AND id = $2")
         .bind(guild_id)
@@ -378,18 +410,20 @@ async fn run_model_check(pool: &PgPool, mode: StartMode) -> Result<(), sqlx::Err
         let mut now_secs = 3_600;
         let mut promised_end: Option<OffsetDateTime> = None;
         let mut issued_tokens: Vec<String> = Vec::new();
+        let mut active_claimed_at: Option<OffsetDateTime> = None;
 
         for (step, op) in sequence.iter().enumerate() {
             match op {
                 ModelOp::Claim => {
                     let before = giveaway_row(pool, &guild_id, GIVEAWAY_ID).await;
                     let token = format!("{}-{seq_idx}-{step}", mode.token_prefix());
+                    let claim_time = at(now_secs);
                     let reclaim_before = at(now_secs - CLAIM_LEASE_SECS);
                     let claimed = if mode.uses_due_claim() {
                         store::claim_due_giveaway(
                             pool,
                             &guild_id,
-                            at(now_secs),
+                            claim_time,
                             reclaim_before,
                             &token,
                         )
@@ -399,25 +433,34 @@ async fn run_model_check(pool: &PgPool, mode: StartMode) -> Result<(), sqlx::Err
                             pool,
                             &guild_id,
                             GIVEAWAY_ID,
-                            at(now_secs),
+                            claim_time,
                             reclaim_before,
                             &token,
                         )
                         .await?
                     };
-                    let lease_available = before.claim_token.is_none()
-                        || before
-                            .claimed_at
-                            .is_some_and(|claimed_at| claimed_at <= reclaim_before);
+                    let lease_available =
+                        active_claimed_at.is_none_or(|claimed_at| claimed_at <= reclaim_before);
                     let expected_claimable = before.status == mode.status()
                         && lease_available
-                        && (!mode.uses_due_claim() || before.ends_at <= at(now_secs));
+                        && (!mode.uses_due_claim() || before.ends_at <= claim_time);
                     assert_eq!(
                         claimed.is_some(),
                         expected_claimable,
                         "{trace}: step {step} claim mismatch"
                     );
-                    if claimed.is_some() {
+                    if let Some(row) = claimed {
+                        let claim_context = format!("{trace}: step {step}");
+                        assert_persisted_claim(
+                            pool,
+                            &guild_id,
+                            &row,
+                            &token,
+                            claim_time,
+                            &claim_context,
+                        )
+                        .await;
+                        active_claimed_at = Some(claim_time);
                         issued_tokens.push(token);
                     }
                 }
@@ -438,6 +481,9 @@ async fn run_model_check(pool: &PgPool, mode: StartMode) -> Result<(), sqlx::Err
                         before.claim_token.as_deref() == Some(token),
                         "{trace}: step {step} release mismatch"
                     );
+                    if released {
+                        active_claimed_at = None;
+                    }
                 }
                 ModelOp::Extend => {
                     assert_extend_step(
@@ -496,6 +542,7 @@ async fn run_model_check(pool: &PgPool, mode: StartMode) -> Result<(), sqlx::Err
                             "{trace}: step {step} commit mismatch"
                         );
                         if committed.is_some() {
+                            active_claimed_at = None;
                             if mode.uses_due_claim() {
                                 assert!(
                                     promised_end.is_none_or(|end| end <= at(now_secs)),
@@ -715,18 +762,25 @@ async fn claim_due_skips_locked_row_and_extend_refuses_abandoned_claims() -> Res
         None,
         "claim_due respects the newly committed extended deadline"
     );
-    assert!(
-        store::claim_due_giveaway(
-            &peer,
-            guild_lock,
-            at(3_600 + EXTEND_SECS),
-            at(3_600 + EXTEND_SECS - CLAIM_LEASE_SECS),
-            "at-new-deadline-ticker",
-        )
-        .await?
-        .is_some(),
-        "claim_due claims once the clock reaches the extended deadline"
-    );
+    let at_deadline = at(3_600 + EXTEND_SECS);
+    let claimed_at_deadline = store::claim_due_giveaway(
+        &peer,
+        guild_lock,
+        at_deadline,
+        at(3_600 + EXTEND_SECS - CLAIM_LEASE_SECS),
+        "at-new-deadline-ticker",
+    )
+    .await?
+    .expect("claim_due claims once the clock reaches the extended deadline");
+    assert_persisted_claim(
+        &pool,
+        guild_lock,
+        &claimed_at_deadline,
+        "at-new-deadline-ticker",
+        at_deadline,
+        "at-new-deadline-ticker",
+    )
+    .await;
 
     for (idx, mode) in [
         StartMode::OpenDue,
@@ -747,13 +801,18 @@ async fn claim_due_skips_locked_row_and_extend_refuses_abandoned_claims() -> Res
                 store::pause_audited(&pool, &guild_id, GIVEAWAY_ID, Some(STAFF), at(100)).await?
             );
         }
+        let initial_token = if mode.uses_due_claim() {
+            "crashed-due"
+        } else {
+            "crashed-end"
+        };
         let initial_claim = if mode.uses_due_claim() {
             store::claim_due_giveaway(
                 &pool,
                 &guild_id,
                 at(3_600),
                 at(3_600 - CLAIM_LEASE_SECS),
-                "crashed-due",
+                initial_token,
             )
             .await?
         } else {
@@ -763,13 +822,21 @@ async fn claim_due_skips_locked_row_and_extend_refuses_abandoned_claims() -> Res
                 GIVEAWAY_ID,
                 at(3_600),
                 at(3_600 - CLAIM_LEASE_SECS),
-                "crashed-end",
+                initial_token,
             )
             .await?
-        };
-        assert!(initial_claim.is_some());
+        }
+        .expect("initial claim succeeds");
 
-        let claimed = giveaway_row(&pool, &guild_id, GIVEAWAY_ID).await;
+        let claimed = assert_persisted_claim(
+            &pool,
+            &guild_id,
+            &initial_claim,
+            initial_token,
+            at(3_600),
+            &format!("initial claim ({mode:?})"),
+        )
+        .await;
         let claimed_xmin = row_xmin(&pool, &guild_id, GIVEAWAY_ID).await;
 
         for attempt_at in [
@@ -824,13 +891,17 @@ async fn claim_due_skips_locked_row_and_extend_refuses_abandoned_claims() -> Res
                 "recovery-worker",
             )
             .await?
-        };
-        assert_eq!(
-            reclaimed
-                .as_ref()
-                .and_then(|row| row.claim_token.as_deref()),
-            Some("recovery-worker")
-        );
+        }
+        .expect("reclaim succeeds after lease expiry");
+        assert_persisted_claim(
+            &pool,
+            &guild_id,
+            &reclaimed,
+            "recovery-worker",
+            at(recovered_at),
+            &format!("reclaimed ({mode:?})"),
+        )
+        .await;
         assert_eq!(
             store::extend_giveaway(
                 &pool,
