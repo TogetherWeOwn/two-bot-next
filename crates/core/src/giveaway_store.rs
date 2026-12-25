@@ -674,6 +674,55 @@ pub async fn insert_reroll_draw(
     input: &NewDraw,
 ) -> Result<GiveawayDrawRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let draw = write_reroll_draw(&mut tx, input).await?;
+    tx.commit().await?;
+    Ok(draw)
+}
+
+/// [`insert_reroll_draw`], but only while what `input` was drawn from is still
+/// stored: the round `latest` and the entries of the winners it did not have. A
+/// member's deletion removes these, and it can finish while the reroll checks its
+/// entrants. `None` means that nothing was saved.
+///
+/// The check comes after the insert, because the insert locks the table that a
+/// deletion locks too. So a deletion is either visible here or comes after this
+/// round is saved and removes it.
+pub async fn insert_reroll_draw_after(
+    pool: &Pool<Postgres>,
+    latest: &GiveawayDrawRow,
+    input: &NewDraw,
+) -> Result<Option<GiveawayDrawRow>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let draw = write_reroll_draw(&mut tx, input).await?;
+    let still_stored: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM giveaway_draws
+                         WHERE guild_id = $1 AND giveaway_id = $2 AND draw_no = $3
+                           AND winner_ids = $4)
+            AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text($5) AS winner(user_id)
+                 WHERE NOT $4 ? winner.user_id
+                   AND NOT EXISTS (SELECT 1 FROM giveaway_entries AS entry
+                                    WHERE entry.guild_id = $1 AND entry.giveaway_id = $2
+                                      AND entry.user_id = winner.user_id))",
+    )
+    .bind(&input.guild_id)
+    .bind(&input.giveaway_id)
+    .bind(latest.draw_no)
+    .bind(&latest.winner_ids)
+    .bind(&input.winner_ids)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !still_stored {
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(Some(draw))
+}
+
+async fn write_reroll_draw(
+    tx: &mut sqlx::PgConnection,
+    input: &NewDraw,
+) -> Result<GiveawayDrawRow, sqlx::Error> {
     let draw = sqlx::query_as::<_, GiveawayDrawRow>(
         "INSERT INTO giveaway_draws
            (guild_id, giveaway_id, draw_no, drawn_at, eligible_count,
@@ -702,9 +751,8 @@ pub async fn insert_reroll_draw(
     .bind(&input.giveaway_id)
     .bind(input.drawn_at)
     .bind(announcement(input.draw_no, 0))
-    .execute(&mut *tx)
+    .execute(tx)
     .await?;
-    tx.commit().await?;
     Ok(draw)
 }
 

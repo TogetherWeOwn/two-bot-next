@@ -477,6 +477,10 @@ fn round(giveaway: &store::GiveawayRow, draw_no: i32, winners: u64) -> NewDraw {
 }
 
 fn staff_command(name: &str, id: &str) -> Interaction {
+    staff_command_with(name, json!([{"name": "id", "type": 3, "value": id}]))
+}
+
+fn staff_command_with(name: &str, options: Value) -> Interaction {
     serde_json::from_value(json!({
         "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
         "id": "1550102030405060870", "token": "fixture", "type": 2, "version": 1,
@@ -485,7 +489,7 @@ fn staff_command(name: &str, id: &str) -> Interaction {
         "member": {"permissions": "32", "roles": [], "deaf": false, "mute": false, "flags": 0,
             "user": {"id": STAFF, "username": "staff", "discriminator": "0"}},
         "data": {"id": "4444", "name": "giveaway", "type": 1, "options": [
-            {"name": name, "type": 1, "options": [{"name": "id", "type": 3, "value": id}]}]}
+            {"name": name, "type": 1, "options": options}]}
     }))
     .unwrap()
 }
@@ -560,6 +564,70 @@ async fn an_entrant_whose_data_is_deleted_during_the_draw_does_not_win() {
         assert_eq!(world.named(1), [0], "{id}");
         assert!(!world.saved().await.to_string().contains(&leaver), "{id}");
         assert!(world.announced(id).await);
+    }
+    world.close().await;
+}
+
+/// A reroll checks the entrants the same way. Here the member who leaves was to win
+/// again, to keep a seat, or to win for the first time.
+#[tokio::test]
+async fn an_entrant_whose_data_is_deleted_during_a_reroll_does_not_win() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let member = |n: u64| (FIRST_MEMBER + n).to_string();
+    for (id, winners, entrants, replaced, leaver) in [
+        ("again", 1, 1, None, member(0)),
+        ("kept", 2, 3, Some(member(0)), member(1)),
+        ("new", 1, 2, Some(member(0)), member(1)),
+    ] {
+        world.drawn(id, winners).await;
+        sqlx::query(
+            "INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, entered_at)
+             SELECT $1, $2, ($3 + n)::text, now() FROM generate_series(1, $4 - 1) AS n",
+        )
+        .bind(GUILD)
+        .bind(id)
+        .bind(FIRST_MEMBER as i64)
+        .bind(entrants)
+        .execute(world.pool())
+        .await
+        .unwrap();
+        world.discord.lock().unwrap().member_delay = Duration::ZERO;
+        assert!(world.tick().await);
+        let (posts, before) = (world.posts(), world.rest.requests().len());
+
+        world.discord.lock().unwrap().member_delay = Duration::from_secs(1);
+        let mut options = vec![json!({"name": "id", "type": 3, "value": id})];
+        options.extend(replaced.map(|user| json!({"name": "user", "type": 6, "value": user})));
+        let command = staff_command_with("reroll", json!(options));
+        let runtime = world.runtime();
+        let deletion = async {
+            let checks = || {
+                let requests = world.rest.requests();
+                let mut new = requests[before..].iter();
+                new.any(|request| request.path.contains("/members/"))
+            };
+            while !checks() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            request_user_deletion(world.pool(), GUILD, &leaver)
+                .await
+                .unwrap();
+            run_retention(world.pool(), RetentionMode::Execute)
+                .await
+                .unwrap()
+        };
+        let (_, report) = tokio::join!(runtime.command(&command), deletion);
+        assert_eq!(report.deletions_completed, 1);
+        assert!(!world.saved().await.to_string().contains(&leaver), "{id}");
+        assert_eq!(world.posts(), posts, "{id}");
+        let requests = world.rest.requests();
+        let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+        assert!(
+            reply.contains("Giveaway was not rerolled; try again."),
+            "{reply}"
+        );
     }
     world.close().await;
 }
