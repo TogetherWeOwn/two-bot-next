@@ -2,6 +2,7 @@
 """What the workflow files do for a merge, an old dispatch and an approved release. Everything runs offline."""
 
 import ast
+import itertools
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -43,29 +45,34 @@ def changes_production(workflow, job):
 
 
 def evaluate(expression, facts):
-    """GitHub's `if` for the operators these workflows use. A bare condition also needs success()."""
+    """GitHub's `if` for the operators these workflows use. A bare condition also needs success(), which a cancelled run never has."""
     text = re.sub(r"^\$\{\{(.*)\}\}$", r"\1", str(expression).strip(), flags=re.S)
     implicit = not re.search(r"\b(always|cancelled|failure|success)\(\)", text)
     text = re.sub(r"'[^']*'|\b[a-z_]+(?:\.[\w-]+)+", lambda m: m[0] if m[0][0] == "'" else f"look({m[0]!r})", text)
     text = text.replace("!=", "<>").replace("!", " not ").replace("<>", "!=").replace("&&", " and ").replace("||", " or ")
-    names = {"look": lambda name: facts.get(name, ""), "always": lambda: True, "cancelled": lambda: False,
+    names = {"look": lambda name: facts.get(name, ""), "always": lambda: True, "cancelled": lambda: facts["cancelled"],
              "success": lambda: facts["success"], "failure": lambda: facts["failure"], "startsWith": lambda text, start: text.startswith(start),
              "contains": lambda text, part: part in text}
     return (not implicit or facts["success"]) and bool(eval(" ".join(text.split()), {"__builtins__": {}}, names))  # noqa: S307
 
 
-def simulate(name, inputs, results=None, outputs=None):
-    """The result of every job of a dispatch, given what the jobs that run would answer."""
+def simulate(name, inputs, results=None, outputs=None, cancelled=False):
+    """The result of every job of a dispatch, given what the jobs that run would answer.
+
+    success() and failure() look at every job above, not only at the direct ones: a job behind a skipped job is skipped too,
+    even when the job between them ran. `needs` holds the direct ones only, with the outputs of a job that failed after it wrote them."""
     results, outputs, done = results or {}, outputs or {}, {}
-    jobs = dict(WORKFLOWS[name]["jobs"])
+    jobs, above = dict(WORKFLOWS[name]["jobs"]), {}
     while jobs:
         job_name = next(n for n, job in jobs.items() if set(needs(job)) <= set(done))
         job = jobs.pop(job_name)
         parents = needs(job)
+        above[job_name] = set(parents).union(*(above[p] for p in parents))
+        states = {done[a] for a in above[job_name]}
         facts = {"github.repository": rc.REPO, "github.ref": "refs/heads/main",
-                 "success": all(done[p] == "success" for p in parents), "failure": any(done[p] == "failure" for p in parents),
+                 "success": states <= {"success"} and not cancelled, "failure": "failure" in states, "cancelled": cancelled,
                  **{f"inputs.{k}": v for k, v in inputs.items()}, **{f"needs.{p}.result": done[p] for p in parents},
-                 **{f"needs.{p}.outputs.{k}": v for p in parents if done[p] == "success" for k, v in outputs.get(p, {}).items()}}
+                 **{f"needs.{p}.outputs.{k}": v for p in parents if done[p] != "skipped" for k, v in outputs.get(p, {}).items()}}
         done[job_name] = results.get(job_name, "success") if evaluate(job.get("if", "success()"), facts) else "skipped"
     return done
 
@@ -154,15 +161,48 @@ class Preparation(unittest.TestCase):
         done = simulate(self.NAME, {"scopes": "music", "music_action": "drain"}, outputs={"resolve": {"music": "false"}})
         self.assertEqual({job for job in done if done[job] == "success"}, {"music_live", "resolve", "candidate"})
 
+    BUILDS = {"worker": {"worker"}, "migrations": {"migration_safety", "migrations"}, "music": {"music"}, "publication": set()}
+    SCOPES = [*itertools.chain.from_iterable(map(itertools.combinations, [BUILDS] * 4, range(1, 5)))]
+
+    def prepare(self, scopes, results=None, **options):
+        """A dispatch for `scopes`, with the outputs that `resolve` writes for them."""
+        outputs = {"resolve": {scope: str(scope in scopes).lower() for scope in self.BUILDS}}
+        return simulate(self.NAME, {"scopes": ", ".join(scopes)}, results, outputs, **options)
+
+    def test_every_choice_of_scopes_runs_its_own_jobs_and_is_sealed(self):
+        """Music's live version is read only when Music is wanted. That skipped job must not stop the others."""
+        for scopes in self.SCOPES:
+            ran = {"resolve", "candidate"}.union(*(self.BUILDS[scope] for scope in scopes), {"music_live"} if "music" in scopes else ())
+            done = self.prepare(scopes)
+            with self.subTest(scopes):
+                self.assertEqual({job for job, result in done.items() if result == "success"}, ran)
+                self.assertEqual({result for job, result in done.items() if job not in ran}, set() if len(ran) == len(done) else {"skipped"})
+
     def test_a_requested_job_that_did_not_succeed_seals_nothing(self):
         """A job that times out ends as cancelled while the run goes on."""
-        scopes = {"migration_safety": "migrations", "migrations": "migrations", "worker": "worker", "music": "music"}
-        for job, scope in scopes.items():
-            outputs = {"resolve": {scope: "true"}}
-            self.assertEqual(simulate(self.NAME, {"scopes": scope}, outputs=outputs)["candidate"], "success")
-            for result in ("failure", "cancelled", "skipped"):
-                with self.subTest(job, result=result):
-                    self.assertEqual(simulate(self.NAME, {"scopes": scope}, {job: result}, outputs)["candidate"], "skipped")
+        for scopes in self.SCOPES:
+            for job in sorted(set().union(*(self.BUILDS[scope] for scope in scopes))):
+                for result in ("failure", "cancelled", "skipped"):
+                    with self.subTest(scopes, job=job, result=result):
+                        self.assertEqual(self.prepare(scopes, {job: result})["candidate"], "skipped")
+
+    def test_a_request_that_was_not_resolved_builds_and_seals_nothing(self):
+        """`resolve` writes its outputs before it keeps the draft, so it can fail with every output set."""
+        for scopes in self.SCOPES:
+            for job in ("resolve", *(["music_live"] if "music" in scopes else [])):
+                for result in ("failure", "cancelled", "skipped"):
+                    if (job, result) != ("music_live", "skipped"):  # what a dispatch without Music looks like
+                        with self.subTest(scopes, job=job, result=result):
+                            done = self.prepare(scopes, {job: result})
+                            self.assertEqual({done[name] for name in done if name not in ("music_live", job)}, {"skipped"})
+
+    def test_a_cancelled_run_builds_and_seals_nothing(self):
+        for scopes in self.SCOPES:
+            # The cancellation arrives after `resolve` succeeded.
+            with self.subTest(scopes), mock.patch.dict(WORKFLOWS[self.NAME]["jobs"]["resolve"], {"if": "always()"}):
+                done = self.prepare(scopes, cancelled=True)
+                self.assertEqual(done["resolve"], "success")
+                self.assertEqual({done[name] for name in done if name not in ("music_live", "resolve")}, {"skipped"})
 
     def test_migrations_are_checked_against_production_not_against_the_merge_before(self):
         run = step(self.NAME, "migration_safety", "Check every added migration against the baseline")["run"]
