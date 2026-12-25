@@ -357,24 +357,24 @@ pub struct RawResponse {
 #[derive(Clone, Copy)]
 enum CallbackAdmission {
     RecoverReady,
-    /// See [`ActionExecutor::starting_by`]. Retried callbacks use it too.
-    StartBy(Instant),
     /// Ask the lane and do not take it. See [`ActionExecutor::send_for_search`].
     CheckOnly {
         in_turn: bool,
     },
-}
-
-/// Whether nothing is lost if the outcome of a call stays unknown, because the same
-/// call can be sent again. Such a call settles its own admission however it ends,
-/// also after its caller is gone.
-fn settles_as_read(request: &Request, admission: CallbackAdmission) -> bool {
-    request.method() == Method::Get || matches!(admission, CallbackAdmission::CheckOnly { .. })
+    /// See [`ActionExecutor::starting_by`]. Retried callbacks use it too.
+    StartBy(Instant),
 }
 
 enum SendBudget {
     Relative(Duration),
     Absolute(Instant, CallbackAdmission),
+}
+
+/// Whether nothing is lost if the outcome of a call stays unknown, because the same
+/// call can be sent again. Such a call settles its own admission however it ends,
+/// also after its caller is gone.
+fn settles_as_read(request: &Request, admission: &CallbackAdmission) -> bool {
+    request.method() == Method::Get || matches!(admission, CallbackAdmission::CheckOnly { .. })
 }
 
 type AdmittedSendFuture<'a> = std::pin::Pin<
@@ -932,9 +932,9 @@ impl HyperTransport {
             .body(http_body_util::Full::new(body_bytes))
             .map_err(|e| format!("build request: {e}"))?;
         let callback = !strict && is_interaction_callback(request);
-        let read = settles_as_read(request, callback_admission);
+        let read = settles_as_read(request, &callback_admission);
         // Kept only until the lane has answered, so no call waits for Discord's answer.
-        let turn = match (callback_admission, deadline) {
+        let turn = match (&callback_admission, deadline) {
             (CallbackAdmission::CheckOnly { in_turn: true }, Some(at)) => {
                 let wait = at.saturating_duration_since(Instant::now());
                 self.turns.take(wait).await
@@ -1144,7 +1144,8 @@ impl HyperTransport {
         deadline: Option<Instant>,
         callback_admission: CallbackAdmission,
     ) -> Result<(RawResponse, bool), String> {
-        if self.admission.is_some() && settles_as_read(request, callback_admission) {
+        if self.admission.is_some() && settles_as_read(request, &callback_admission) {
+            let search = matches!(callback_admission, CallbackAdmission::CheckOnly { .. });
             let transport = self.clone();
             let request = request.clone();
             let deadline = deadline.unwrap_or_else(|| {
@@ -1160,7 +1161,7 @@ impl HyperTransport {
                 {
                     Ok(result) => result,
                     Err(_) => {
-                        if matches!(callback_admission, CallbackAdmission::CheckOnly { .. }) {
+                        if search {
                             tracing::warn!("Discord search settlement timed out; lane not taken");
                         } else {
                             tracing::warn!("Discord read settlement timed out; lane held");
@@ -4375,22 +4376,21 @@ impl ActionExecutor {
             interaction_token,
             response,
             Instant::now() + self.inner.moderation_timeout,
-            None,
+            CallbackAdmission::RecoverReady,
             None,
         )
         .await
     }
 
     /// Admission and wire I/O share the deadline; settlement of a definite
-    /// response must not be cancelled when that deadline elapses. With `start_by`
-    /// the callback does not start after it.
+    /// response must not be cancelled when that deadline elapses.
     async fn answer_interaction_before(
         &self,
         interaction_id: u64,
         interaction_token: &str,
         response: &twilight_model::http::interaction::InteractionResponse,
         deadline: Instant,
-        start_by: Option<Instant>,
+        callback_admission: CallbackAdmission,
         discovery: Option<(DiscoveryCallbackKind, Instant)>,
     ) -> Result<(), DiscordError> {
         let interaction_id =
@@ -4407,14 +4407,15 @@ impl ActionExecutor {
         )?;
         InteractionAck::callback_started(interaction_id.get());
         let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
-        let admission =
-            start_by.map_or(CallbackAdmission::RecoverReady, CallbackAdmission::StartBy);
-        let start_by = start_by.map_or(deadline, |end| end.min(deadline));
+        let start_by = match callback_admission {
+            CallbackAdmission::StartBy(end) => end.min(deadline),
+            _ => deadline,
+        };
         let turns = &self.inner.transport.turns;
         let (mut res, _) = turns
             .call(
                 budget.min(start_by.saturating_duration_since(Instant::now())),
-                || self.send_with_deadline(&req, None, deadline, admission),
+                || self.send_with_deadline(&req, None, deadline, callback_admission),
             )
             .await?;
         match res.status {
@@ -4629,7 +4630,7 @@ impl ActionExecutor {
                     interaction_token,
                     response,
                     Instant::now() + self.inner.moderation_timeout,
-                    Some(deadline),
+                    CallbackAdmission::StartBy(deadline),
                     discovery,
                 )
             },
