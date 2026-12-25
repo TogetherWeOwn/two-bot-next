@@ -1639,7 +1639,8 @@ impl GatewaySessionStore {
             }
         }
         let mut events = batch.events;
-        voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut [&mut events]).await?;
+        self.keep_one_row_per_half(&mut tx, session, &mut [&mut events])
+            .await?;
         for event in events {
             if event.guild_id.to_string() != self.guild_id {
                 return Err(sqlx::Error::InvalidArgument(

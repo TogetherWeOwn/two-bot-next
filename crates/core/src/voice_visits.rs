@@ -33,8 +33,9 @@
 //!   the process before can have shown another room. Then the end is stored in the wrong
 //!   room or not at all, and the Member count says `unclear`.
 //!
-//! A frame that only the older process gets after the newer one took the saved session is
-//! not in `events`.
+//! While Discord sends frames to the older process only, that one writes them to `events`. It
+//! stops [`RECEIPT_SKEW_MS`] after the first list of the newer one, which gets every frame
+//! after that list.
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,9 @@ pub struct Seen {
     /// What was stored before it asked for the session that sent the start. An
     /// end that knows that start has it too.
     pub before_start: LastRows,
+    /// Another bot ran next to this one and saved until this one had its snapshot. So it
+    /// has stored a leave from shortly before that. The writer of `events` sets it.
+    pub other_bot_saved: bool,
 }
 
 /// The last row of each table before a process asked Discord for a new session.
@@ -196,6 +200,7 @@ impl VoiceHistory {
             && seen.before_session == seen.before_start;
         let stamp = |row: Option<usize>, own_ms| row.map_or(own_ms, |row| self.get(row).at_ms);
         let absent_ms = seen.absent_ms.map(|own_ms| stamp(absence, own_ms));
+        let out_ms = absent_ms.unwrap_or(i64::MIN);
         let snapshot_ms = seen.snapshot_ms.max(absent_ms).unwrap_or(i64::MIN);
         let left_ms = (seen.leave)
             .map(|own| stamp(leave, own.ended_ms))
@@ -205,7 +210,13 @@ impl VoiceHistory {
             VoiceHalf::Start => {
                 let last_ms = snapshot_ms.max(left_ms);
                 let absent_ms = (last_ms > i64::MIN && !seen.can_be_mute).then_some(last_ms);
-                self.place_start(channel, at_ms, snapshot_ms, left_ms, absent_ms)
+                // Without a stored leave, a stored start from before the snapshot is this one.
+                let open_since_ms = if seen.other_bot_saved {
+                    out_ms
+                } else {
+                    snapshot_ms
+                };
+                self.place_start(channel, at_ms, open_since_ms, left_ms, absent_ms)
             }
             VoiceHalf::End {
                 started_ms: Some(started_ms),
