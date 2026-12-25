@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[ "${TWO_BOT_PREPUSH_CHAINING:-}" != 1 ] || exit 0
+
+exec "$(git rev-parse --show-toplevel)/scripts/prepush" "$@"
