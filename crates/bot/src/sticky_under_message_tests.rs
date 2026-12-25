@@ -1533,7 +1533,8 @@ async fn an_older_post_overtakes_the_newest_message(
     assert!(!older_post.is_finished(), "the older post is unanswered");
     assert_own_nonces(discord, 2);
     let looks_and_claims = gate.queries() - before - 1;
-    assert_eq!(looks_and_claims, 4, "each looked once and claimed once");
+    let what = "each looked once and claimed once, and the older one asked in the lane";
+    assert_eq!(looks_and_claims, 5, "{what}");
     Overtaken {
         runtime,
         gate,

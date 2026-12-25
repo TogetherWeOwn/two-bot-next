@@ -41,6 +41,10 @@ impl State {
     }
 
     fn answer(&mut self, request: &RestRequest) -> ScriptedResponse {
+        if !request.path.contains("/channels/") {
+            // An answer to a command.
+            return ScriptedResponse::json(200, json!({"id": "1"}));
+        }
         if request.method == "DELETE" {
             if let Some(answer) = self.delete_answers.pop_front() {
                 return answer;
@@ -120,6 +124,13 @@ impl World {
         self.bot.on_message(&chat).await
     }
 
+    pub(super) async fn other_bot_says(&self, text: &str) {
+        let id = self.state.lock().unwrap().add(text);
+        let mut chat = message(1, CHANNEL, true, Some(GUILD));
+        chat.id = Id::new(id);
+        assert_eq!(self.bot.on_message(&chat).await, ActivityOutcome::None);
+    }
+
     /// The bot's repost of a sticky whose cooldown is over gets the first answer.
     async fn say_when_due(&self) {
         due_again(self.pool()).await;
@@ -142,7 +153,7 @@ impl World {
         wait_for_timeout(done, "the sticky below the last message", 2 * SETTLED).await;
     }
 
-    async fn audit(&self) -> Vec<String> {
+    pub(super) async fn audit(&self) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT outcome FROM automation_audit_log WHERE action = 'sticky.run'
               ORDER BY created_at",

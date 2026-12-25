@@ -424,7 +424,7 @@ pub fn automations_enabled(vars: &HashMap<String, String>) -> bool {
 /// time crate — matching the cutover store's string-free numeric style.
 #[cfg(feature = "db")]
 pub mod store {
-    use sqlx::{Pool, Postgres};
+    use sqlx::{PgExecutor, Pool, Postgres};
 
     use super::{
         CleanupFailure, PutSticky, StickyAudit, StickyCleanup, StickyState, UnconfirmedPost,
@@ -443,7 +443,7 @@ pub mod store {
 
     /// Fetch one channel's sticky (`store.getSticky`).
     pub async fn get_sticky(
-        pool: &Pool<Postgres>,
+        db: impl PgExecutor<'_>,
         guild_id: &str,
         channel_id: &str,
     ) -> Result<Option<StickyState>, sqlx::Error> {
@@ -454,7 +454,7 @@ pub mod store {
         )
         .bind(guild_id)
         .bind(channel_id)
-        .fetch_optional(pool)
+        .fetch_optional(db)
         .await?;
         Ok(row.map(
             |(
@@ -487,7 +487,7 @@ pub mod store {
     /// distinguishes insert from update atomically — no read-then-write
     /// race; legacy read first only to name the audit action).
     pub async fn put_sticky(
-        pool: &Pool<Postgres>,
+        db: impl PgExecutor<'_>,
         input: &PutSticky<'_>,
     ) -> Result<bool, sqlx::Error> {
         let created: (bool,) = sqlx::query_as(
@@ -518,7 +518,7 @@ pub mod store {
         .bind(input.now_ms)
         .bind(input.actor_id)
         .bind(input.now_ms)
-        .fetch_one(pool)
+        .fetch_one(db)
         .await?;
         Ok(created.0)
     }
@@ -576,7 +576,7 @@ pub mod store {
     /// mean that nothing was saved: only the answer may be lost. The caller
     /// asks [`settle_sticky_post`] before it deletes the replacement.
     pub async fn record_sticky_post(
-        pool: &Pool<Postgres>,
+        db: impl PgExecutor<'_>,
         guild_id: &str,
         channel_id: &str,
         message_id: &str,
@@ -607,7 +607,7 @@ pub mod store {
         .bind(message_id)
         .bind(posted_at_ms)
         .bind(claim_token)
-        .fetch_one(pool)
+        .fetch_one(db)
         .await
     }
 
@@ -645,7 +645,7 @@ pub mod store {
     /// the previous message id for Discord cleanup, which the same statement keeps;
     /// [`RemoveOutcome::Absent`](super::RemoveOutcome::Absent) means no row existed.
     pub async fn delete_sticky(
-        pool: &Pool<Postgres>,
+        db: impl PgExecutor<'_>,
         guild_id: &str,
         channel_id: &str,
     ) -> Result<super::RemoveOutcome, sqlx::Error> {
@@ -663,7 +663,7 @@ pub mod store {
         )
         .bind(guild_id)
         .bind(channel_id)
-        .fetch_optional(pool)
+        .fetch_optional(db)
         .await?;
         Ok(match row {
             Some((previous_message_id,)) => super::RemoveOutcome::Removed {

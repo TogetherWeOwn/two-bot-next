@@ -4216,6 +4216,15 @@ activity can try again. A lane refusal is such a proof. The sticky first waits u
 So does a sticky POST that got a 429, once Discord's delay is over. A 403 or another
 refusal waits for the next message.
 
+An administrator's `/sticky` or `/sticky-remove` and a repost of the same sticky exclude each
+other through a PostgreSQL advisory lock, also in two processes. A repost that comes between
+the first answer to the command and its write sends nothing, and comes back after the quiet
+window. If the connection of a command dies unnoticed, PostgreSQL ends the lock after three seconds.
+
+`/sticky` in a channel that already shows the sticky posts it again after the quiet window, at
+least five seconds later, also when nobody writes. Several changes in that time share one post.
+A sticky that was never posted still waits for the first message.
+
 <a id="old-sticky-messages"></a>
 A repost, `/sticky-remove` and a post that lost its claim leave an old message behind. The
 same statement that replaces or removes the sticky keeps its ID in `sticky_old_messages`.
@@ -4235,7 +4244,8 @@ the next try ends it.
 The bot deletes a post only if the database has confirmed that it is not the current
 sticky. If the save of a post brings an error, the bot saves it again. If that brings no
 answer either, the bot reads the sticky under a lock, and from then on a late save of that
-post changes nothing. While the database cannot be reached, the log has
+post changes nothing. `/sticky` and `/sticky-remove` save such a post first, if they reach the
+process that made it. While the database cannot be reached, the log has
 `sticky post not settled; asking again before any delete`, and both copies stay.
 
 A post that did not become the sticky locks it, so the bot does not post a third copy. This

@@ -4,7 +4,10 @@
 
 use super::sticky_lane_tests::{bot, due_again, put_sticky};
 use super::sticky_rate_limit_tests::{rate_limited, World};
-use super::{wait_for_timeout, ActivityOutcome, CHANNEL_S, GUILD_S};
+use super::{
+    option, slash, wait_for_timeout, ActivityOutcome, CommandOptionValue, CommandRuntime, CHANNEL,
+    CHANNEL_S, GUILD_S,
+};
 use crate::discord_test_common::ScriptedResponse;
 use std::time::Duration;
 use twilight_model::gateway::event::Event;
@@ -100,4 +103,100 @@ async fn a_refused_save_waits_for_the_next_message() {
     .unwrap();
     assert_eq!(world.say().await, ActivityOutcome::Held);
     world.end(&["rules", "chat"], 1).await;
+}
+
+async fn set_sticky(bot: &CommandRuntime, text: &str) {
+    let body = option("body", CommandOptionValue::String(text.into()));
+    let command = slash("sticky", Some(CHANNEL), vec![body]);
+    bot.on_interaction(&command).await;
+}
+
+#[tokio::test]
+async fn a_command_shows_its_text_without_another_message() {
+    let quiet = async {
+        let world = World::new([]).await;
+        set_sticky(&world.bot, "new rules").await;
+        world.wait_for(&["new rules"]).await;
+        world.end(&["new rules"], 1).await;
+    };
+    // The old text is in the channel, and the bot saves it before it gets the command.
+    let after_a_post = async {
+        let world = World::new([]).await;
+        due_again(world.pool()).await;
+        let command = async {
+            let posted = || world.posts().len() == 1;
+            wait_for_timeout(posted, "the post", Duration::from_secs(10)).await;
+            set_sticky(&world.bot, "new rules").await;
+        };
+        let (outcome, ()) = tokio::join!(world.say(), command);
+        assert_eq!(outcome, ActivityOutcome::Reposted);
+        world.wait_for(&["chat", "new rules"]).await;
+        world.end(&["chat", "new rules"], 2).await;
+    };
+    let same_text = async {
+        let world = World::new([]).await;
+        due_again(world.pool()).await;
+        world.other_bot_says("a bot").await;
+        set_sticky(&world.bot, "rules").await;
+        world.wait_for(&["a bot", "rules"]).await;
+        world.end(&["a bot", "rules"], 1).await;
+    };
+    tokio::join!(quiet, after_a_post, same_text);
+}
+
+#[tokio::test]
+async fn commands_and_messages_after_each_other_share_one_repost() {
+    let commands = async {
+        let world = World::new([]).await;
+        let other = bot(world.pool(), &world.rest);
+        set_sticky(&world.bot, "new rules").await;
+        set_sticky(&other, "newer rules").await;
+        set_sticky(&world.bot, "newest rules").await;
+        world.wait_for(&["newest rules"]).await;
+        world.end(&["newest rules"], 1).await;
+    };
+    let chat = async {
+        let world = World::new([]).await;
+        due_again(world.pool()).await;
+        set_sticky(&world.bot, "new rules").await;
+        assert_eq!(world.say().await, ActivityOutcome::Reposted);
+        world.wait_for(&["chat", "new rules"]).await;
+        world.end(&["chat", "new rules"], 1).await;
+    };
+    tokio::join!(commands, chat);
+}
+
+#[tokio::test]
+async fn a_command_posts_nothing_by_itself_without_a_posted_sticky() {
+    let never_posted = async {
+        let world = World::new([]).await;
+        sqlx::query("UPDATE sticky_messages SET last_message_id = NULL, last_posted_at = NULL")
+            .execute(world.pool())
+            .await
+            .unwrap();
+        set_sticky(&world.bot, "new rules").await;
+        world.end(&["rules"], 0).await;
+    };
+    let removed = async {
+        let world = World::new([]).await;
+        set_sticky(&world.bot, "new rules").await;
+        let remove = slash("sticky-remove", Some(CHANNEL), Vec::new());
+        world.bot.on_interaction(&remove).await;
+        world.end(&[], 0).await;
+    };
+    let failed = async {
+        let world = World::new([]).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION refuse() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'refused'; END; $$ LANGUAGE plpgsql;
+             CREATE TRIGGER refuse BEFORE UPDATE OF body ON sticky_messages
+             FOR EACH ROW EXECUTE FUNCTION refuse();",
+        )
+        .execute(world.pool())
+        .await
+        .unwrap();
+        set_sticky(&world.bot, "new rules").await;
+        world.end(&["rules"], 0).await;
+    };
+    tokio::join!(never_posted, removed, failed);
 }
