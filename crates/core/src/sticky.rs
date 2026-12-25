@@ -613,6 +613,107 @@ pub mod store {
         })
     }
 
+    /// True if the scheduled message `m` is recorded and newer than the sticky `s`.
+    /// Message IDs are decimal text, so the longer one is newer. A sticky that was never
+    /// posted has no ID, and then only a run after it was set counts.
+    macro_rules! scheduled_is_newer {
+        () => {
+            r#"m.last_message_id ~ '^[1-9][0-9]*$'
+               AND CASE WHEN s.last_message_id IS NULL
+                        THEN m.last_run_at >= to_char(s.created_at AT TIME ZONE 'UTC',
+                                                      'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+                        ELSE (length(m.last_message_id), m.last_message_id COLLATE "C")
+                           > (length(s.last_message_id), s.last_message_id COLLATE "C")
+                   END"#
+        };
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+    pub struct BuriedSticky {
+        pub channel_id: String,
+        /// The end of its cooldown. Zero if it was never posted.
+        pub due_at_ms: i64,
+        /// When the newest scheduled message in its channel ran.
+        pub scheduled_run_at: String,
+    }
+
+    /// The stickies with a confirmed scheduled message below them. They are only
+    /// candidates: [`claim_buried_sticky`] decides.
+    pub async fn buried_stickies(
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+    ) -> Result<Vec<BuriedSticky>, sqlx::Error> {
+        sqlx::query_as(concat!(
+            "SELECT DISTINCT ON (s.channel_id) s.channel_id,
+                    COALESCE((extract(epoch from s.last_posted_at) * 1000)::BIGINT
+                             + s.debounce_seconds::BIGINT * 1000, 0) AS due_at_ms,
+                    m.last_run_at AS scheduled_run_at
+               FROM sticky_messages s
+               JOIN scheduled_messages m USING (guild_id, channel_id)
+              WHERE s.guild_id = $1 AND s.enabled AND NOT s.delivery_uncertain
+                AND m.last_run_at IS NOT NULL AND ",
+            scheduled_is_newer!(),
+            r#" ORDER BY s.channel_id, length(m.last_message_id) DESC,
+                         m.last_message_id COLLATE "C" DESC"#
+        ))
+        .bind(guild_id)
+        .fetch_all(pool)
+        .await
+    }
+
+    /// [`claim_sticky_post`] for a sticky that is above a scheduled message at the moment
+    /// of the claim. `None` also if a `sticky.run` failed with the reason `refused` since
+    /// `since_ms`. The claim counts once the caller commits.
+    pub async fn claim_buried_sticky(
+        connection: &mut sqlx::PgConnection,
+        guild_id: &str,
+        channel_id: &str,
+        claim_token: &str,
+        now_ms: i64,
+        refused: &str,
+        since_ms: i64,
+    ) -> Result<Option<super::ClaimGrant>, sqlx::Error> {
+        let expired_cutoff_ms =
+            now_ms.saturating_sub((super::CLAIM_EXPIRY_SECONDS.saturating_mul(1000)) as i64);
+        let row: Option<(String, Option<String>)> = sqlx::query_as(concat!(
+            "UPDATE sticky_messages s
+                SET claim_token = $3,
+                    claimed_at = to_timestamp($4::DOUBLE PRECISION / 1000.0),
+                    delivery_uncertain = TRUE
+              WHERE s.guild_id = $1 AND s.channel_id = $2 AND s.enabled
+                AND NOT s.delivery_uncertain
+                AND (s.claim_token IS NULL
+                     OR s.claimed_at <= to_timestamp($5::DOUBLE PRECISION / 1000.0))
+                AND (s.last_posted_at IS NULL
+                     OR s.last_posted_at <= to_timestamp($4::DOUBLE PRECISION / 1000.0)
+                        - (s.debounce_seconds * interval '1 second'))
+                AND EXISTS (
+                  SELECT 1 FROM scheduled_messages m
+                   WHERE m.guild_id = s.guild_id AND m.channel_id = s.channel_id AND ",
+            scheduled_is_newer!(),
+            ")
+                AND NOT EXISTS (
+                  SELECT 1 FROM automation_audit_log a
+                   WHERE a.guild_id = $1 AND a.target_key = $2 AND a.action = 'sticky.run'
+                     AND a.outcome = 'post_failed' AND a.reason = $6
+                     AND a.created_at >= to_timestamp($7::DOUBLE PRECISION / 1000.0))
+              RETURNING s.body, s.last_message_id"
+        ))
+        .bind(guild_id)
+        .bind(channel_id)
+        .bind(claim_token)
+        .bind(now_ms)
+        .bind(expired_cutoff_ms)
+        .bind(refused)
+        .bind(since_ms)
+        .fetch_optional(connection)
+        .await?;
+        Ok(row.map(|(body, previous_message_id)| super::ClaimGrant {
+            body,
+            previous_message_id,
+        }))
+    }
+
     /// Append an automation audit row (`store.audit` for the `sticky.*`
     /// actions). The id is DB-generated (`md5(random() …)`) so this module
     /// needs no uuid crate; legacy `randomUUID()` and this are both opaque
