@@ -629,12 +629,12 @@ async fn a_receipt_counts_only_for_the_stay_that_it_is_from() {
 #[tokio::test]
 async fn an_uncertain_welcome_of_an_earlier_stay_does_not_suppress_a_rejoin() {
     let mut gateway = Gateway::new().await;
-    let pool = gateway.test_db.pool();
+    let pool = gateway.test_db.pool().clone();
     let (guild, member) = (GUILD.to_string(), MEMBER.to_string());
 
     gateway.dated_join(1).await;
     let first = gateway.store.claim_onboarding_job().await.unwrap().unwrap();
-    assert!(mark_onboarding_send(pool, first.id).await.unwrap());
+    assert!(mark_onboarding_send(&pool, first.id).await.unwrap());
 
     gateway.dated_join(5).await;
     gateway.store.recover_onboarding_jobs().await.unwrap();
@@ -642,20 +642,20 @@ async fn an_uncertain_welcome_of_an_earlier_stay_does_not_suppress_a_rejoin() {
     let (state, payload): (String, Option<String>) =
         sqlx::query_as("SELECT state, payload FROM gateway_onboarding_jobs WHERE id = $1")
             .bind(first.id)
-            .fetch_one(pool)
+            .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!((state.as_str(), payload), ("interrupted", None));
     let second = gateway.store.claim_onboarding_job().await.unwrap().unwrap();
     assert_ne!(second.id, first.id);
 
-    assert!(!has_onboarding_prompt(pool, &guild, &member).await.unwrap());
-    let counts = has_prompt_for_stay(pool, &guild, &member, Some(millis(5))).await;
+    assert!(!has_onboarding_prompt(&pool, &guild, &member).await.unwrap());
+    let counts = has_prompt_for_stay(&pool, &guild, &member, Some(millis(5))).await;
     assert!(!counts.unwrap());
-    let guard = begin_prompt_for_stay(pool, &guild, &member, Some(millis(5))).await;
+    let guard = begin_prompt_for_stay(&pool, &guild, &member, Some(millis(5))).await;
     let guard = guard.unwrap().expect("new stay gets its welcome");
     assert!(guard.record_sent("1", &at(5)).await.unwrap());
-    let again = begin_prompt_for_stay(pool, &guild, &member, Some(millis(5))).await;
+    let again = begin_prompt_for_stay(&pool, &guild, &member, Some(millis(5))).await;
     assert!(again.unwrap().is_none(), "new stay welcome is sent once");
 
     gateway.test_db.close().await.expect("drop the database");
@@ -664,20 +664,25 @@ async fn an_uncertain_welcome_of_an_earlier_stay_does_not_suppress_a_rejoin() {
 #[tokio::test]
 async fn an_uncertain_welcome_of_the_same_stay_is_not_sent_again() {
     let mut gateway = Gateway::new().await;
-    let pool = gateway.test_db.pool();
+    let pool = gateway.test_db.pool().clone();
     let (guild, member) = (GUILD.to_string(), MEMBER.to_string());
 
     gateway.dated_join(1).await;
     let first = gateway.store.claim_onboarding_job().await.unwrap().unwrap();
-    assert!(mark_onboarding_send(pool, first.id).await.unwrap());
+    assert!(mark_onboarding_send(&pool, first.id).await.unwrap());
     gateway.store.recover_onboarding_jobs().await.unwrap();
 
-    assert!(gateway.store.claim_onboarding_job().await.unwrap().is_none());
-    let same = has_prompt_for_stay(pool, &guild, &member, Some(millis(1))).await;
+    assert!(gateway
+        .store
+        .claim_onboarding_job()
+        .await
+        .unwrap()
+        .is_none());
+    let same = has_prompt_for_stay(&pool, &guild, &member, Some(millis(1))).await;
     assert!(same.unwrap());
-    let same_guard = begin_prompt_for_stay(pool, &guild, &member, Some(millis(1))).await;
+    let same_guard = begin_prompt_for_stay(&pool, &guild, &member, Some(millis(1))).await;
     assert!(same_guard.unwrap().is_none());
-    let later = has_prompt_for_stay(pool, &guild, &member, Some(millis(5))).await;
+    let later = has_prompt_for_stay(&pool, &guild, &member, Some(millis(5))).await;
     assert!(!later.unwrap());
 
     gateway.test_db.close().await.expect("drop the database");
@@ -686,12 +691,12 @@ async fn an_uncertain_welcome_of_the_same_stay_is_not_sent_again() {
 #[tokio::test]
 async fn an_uncertain_welcome_without_proven_join_ms_keeps_current_behavior() {
     let mut gateway = Gateway::new().await;
-    let pool = gateway.test_db.pool();
+    let pool = gateway.test_db.pool().clone();
     let (guild, member) = (GUILD.to_string(), MEMBER.to_string());
 
     gateway.dated_join(1).await;
     let first = gateway.store.claim_onboarding_job().await.unwrap().unwrap();
-    assert!(mark_onboarding_send(pool, first.id).await.unwrap());
+    assert!(mark_onboarding_send(&pool, first.id).await.unwrap());
     gateway
         .sql(
             r#"UPDATE gateway_onboarding_jobs
@@ -700,14 +705,14 @@ async fn an_uncertain_welcome_without_proven_join_ms_keeps_current_behavior() {
         .await;
     gateway.store.recover_onboarding_jobs().await.unwrap();
 
-    let same = has_prompt_for_stay(pool, &guild, &member, Some(millis(1))).await;
+    let same = has_prompt_for_stay(&pool, &guild, &member, Some(millis(1))).await;
     assert!(same.unwrap());
-    let same_guard = begin_prompt_for_stay(pool, &guild, &member, Some(millis(1))).await;
+    let same_guard = begin_prompt_for_stay(&pool, &guild, &member, Some(millis(1))).await;
     assert!(same_guard.unwrap().is_none());
 
     gateway.dated_join(2).await;
     let second = gateway.store.claim_onboarding_job().await.unwrap().unwrap();
-    assert!(mark_onboarding_send(pool, second.id).await.unwrap());
+    assert!(mark_onboarding_send(&pool, second.id).await.unwrap());
     gateway
         .sql(
             r#"UPDATE gateway_onboarding_jobs
@@ -718,7 +723,7 @@ async fn an_uncertain_welcome_without_proven_join_ms_keeps_current_behavior() {
         .await;
     gateway.store.recover_onboarding_jobs().await.unwrap();
 
-    assert!(!has_onboarding_prompt(pool, &guild, &member).await.unwrap());
+    assert!(!has_onboarding_prompt(&pool, &guild, &member).await.unwrap());
 
     gateway.test_db.close().await.expect("drop the database");
 }
