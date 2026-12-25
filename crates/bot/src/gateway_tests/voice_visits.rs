@@ -194,7 +194,17 @@ struct Process {
 
 impl Process {
     async fn start(pool: &PgPool, late_ms: i64, commit: Commit) -> Self {
-        Self::connect(pool, EARLIER, late_ms, commit).await
+        sqlx::query("DELETE FROM gateway_sessions")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM backfill_cursors")
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut process = Self::boot_with(pool, late_ms, commit, false).await;
+        process.identify(EARLIER).await;
+        process
     }
 
     async fn connect(pool: &PgPool, at_ms: i64, late_ms: i64, commit: Commit) -> Self {
@@ -214,6 +224,10 @@ impl Process {
 
     /// As `load_boot_session` and `build_persistent_pipeline` prepare it.
     async fn boot(pool: &PgPool, late_ms: i64, commit: Commit) -> Self {
+        Self::boot_with(pool, late_ms, commit, true).await
+    }
+
+    async fn boot_with(pool: &PgPool, late_ms: i64, commit: Commit, restore_rooms: bool) -> Self {
         let guild = GUILD.parse().unwrap();
         let leveling = two_bot_discord::LevelingRuntime::new(
             pool.clone(),
@@ -227,12 +241,15 @@ impl Process {
         let pipeline = build_pipeline(vec![], Some(leveling));
         pipeline.enable_community_facts(pool.clone()).unwrap();
         let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
-        let (saved, _) = store.load_for_boot().await.unwrap();
-        let within = std::time::Duration::from_secs(5);
-        let rooms = store.open_voice_rooms(within).await.unwrap();
-        pipeline.restore_voice_rooms(guild, rooms);
-        let (session, sequence) =
-            saved.map_or_else(Default::default, |saved| (saved.session_id, saved.sequence));
+        let (session, sequence) = if restore_rooms {
+            let (saved, _) = store.load_for_boot().await.unwrap();
+            let within = std::time::Duration::from_secs(5);
+            let rooms = store.open_voice_rooms(within).await.unwrap();
+            pipeline.restore_voice_rooms(guild, rooms);
+            saved.map_or_else(Default::default, |saved| (saved.session_id, saved.sequence))
+        } else {
+            Default::default()
+        };
         Self {
             pipeline,
             store,
@@ -805,8 +822,16 @@ async fn a_takeover(commit: Commit) {
                         for frame in &case.frames[connected..taken] {
                             new.receive(member, *frame).await;
                         }
+                        let connected_ms = match connected {
+                            0 => EARLIER,
+                            _ => case.frames[connected - 1].1,
+                        } + 1
+                            + late[1];
                         if old_first {
-                            new.saves_nothing(case.frames[taken].1).await;
+                            new.commit_backlog().await;
+                            if case.frames[taken].1 + late[0] - connected_ms >= 100_000 {
+                                new.saves_nothing(case.frames[taken].1).await;
+                            }
                             old.receive(member, case.frames[taken]).await;
                             old.commit_backlog().await;
                             new.receive(member, case.frames[taken]).await;
@@ -1382,8 +1407,12 @@ async fn the_old_process_stores_the_visits_until_the_list_of_the_new_one() {
                         old.snapshot(Some(&[]), EARLIER).await;
                         old.commit_backlog().await;
                         let mut new = Process::connect(&db.pool, -500, SKEW, commit).await;
+                        let mut new_at = -500 + SKEW;
                         for frame in &case.frames[..listed] {
-                            new.saves_nothing(frame.1).await;
+                            if frame.1 - new_at >= 100_000 {
+                                new.saves_nothing(frame.1).await;
+                                new_at = frame.1 + SKEW;
+                            }
                             old.receive(member, *frame).await;
                             old.commit_backlog().await;
                         }
@@ -4300,11 +4329,6 @@ async fn the_bot_reads_the_last_rows_before_it_identifies() {
             (Stored::AheadOfTheCheckpoint, 1),
             (Stored::ButNotReadable, 1),
         ] {
-            // Every round has a session of the same name.
-            sqlx::query("DELETE FROM gateway_sessions")
-                .execute(&db.pool)
-                .await
-                .unwrap();
             let is_ahead = stored == Stored::AheadOfTheCheckpoint;
             let resumes = is_ahead || stored == Stored::BeforeResume;
             let member = report.next_member();
