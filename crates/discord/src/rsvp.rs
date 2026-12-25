@@ -60,20 +60,25 @@ impl GiveWay {
         Self { urgent, member }
     }
 
-    async fn clear(&self) {
-        let awaited = |urgent: &Urgent| {
-            let member = self.member.as_ref();
-            member.is_some_and(|member| urgent.members.contains_key(member))
-        };
+    fn may_go(&self, urgent: &Urgent) -> bool {
+        let member = self.member.as_ref();
+        urgent.work == 0 || member.is_some_and(|member| urgent.members.contains_key(member))
+    }
+
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.may_go(&self.urgent.borrow())
+    }
+
+    pub async fn clear(&self) {
         let mut urgent = self.urgent.clone();
-        let clear = urgent.wait_for(|urgent| urgent.work == 0 || awaited(urgent));
-        let _ = tokio::time::timeout(GIVE_WAY_MAX, clear).await;
+        let _ = urgent.wait_for(|urgent| self.may_go(urgent)).await;
     }
 }
 
 async fn give_way(executor: &ActionExecutor) {
     if let Some(way) = executor.way() {
-        way.clear().await;
+        let _ = tokio::time::timeout(GIVE_WAY_MAX, way.clear()).await;
     }
 }
 

@@ -9,6 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use futures_util::future::{BoxFuture, OptionFuture, Shared};
 use futures_util::stream::FuturesUnordered;
@@ -52,6 +53,39 @@ impl RsvpPermit {
 impl Drop for RsvpPermit {
     fn drop(&mut self) {
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Until this long before Discord forgets an old press, its acknowledgement gives way.
+const OLD_ACK_MARGIN: Duration = Duration::from_millis(1_500);
+
+/// When a press may be acknowledged.
+pub(crate) enum Turn {
+    /// At once.
+    Now,
+    /// At once, but time has passed since it was read.
+    Late,
+    Old(OldTurn),
+}
+
+/// Each acknowledgement that waits for the send lane polls it, and all of them hold up
+/// the one that has it. So old ones go one at a time, and new RSVPs go first.
+pub(crate) struct OldTurn {
+    way: GiveWay,
+    queue: Arc<tokio::sync::Mutex<()>>,
+    until: Instant,
+}
+
+impl OldTurn {
+    /// Lasts until the guard is dropped.
+    pub(crate) async fn take(self) -> tokio::sync::OwnedMutexGuard<()> {
+        loop {
+            let _ = tokio::time::timeout_at(self.until, self.way.clear()).await;
+            let turn = Arc::clone(&self.queue).lock_owned().await;
+            if self.way.is_clear() || Instant::now() >= self.until {
+                return turn;
+            }
+        }
     }
 }
 
@@ -132,6 +166,7 @@ pub(crate) struct RsvpLines {
     in_flight: Arc<AtomicUsize>,
     old_in_flight: Arc<AtomicUsize>,
     acks: Arc<Mutex<Vec<AbortHandle>>>,
+    old_acks: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// An admitted RSVP that is not acknowledged yet.
@@ -141,7 +176,7 @@ pub(crate) struct Press<F> {
     pub(crate) old: bool,
     /// Discord takes no acknowledgement after this.
     pub(crate) expires: Instant,
-    /// Acknowledges the press. `true`: it had to wait for an old one.
+    /// Acknowledges the press when it is its turn.
     pub(crate) acknowledge: F,
 }
 
@@ -166,7 +201,7 @@ impl RsvpLines {
         press: Press<F>,
     ) -> Option<oneshot::Receiver<bool>>
     where
-        F: FnOnce(bool) -> A + Send + 'static,
+        F: FnOnce(Turn) -> A + Send + 'static,
         A: std::future::Future<Output = Result<PreparedRsvp, DiscordError>> + Send + 'static,
     {
         let Press {
@@ -206,11 +241,16 @@ impl RsvpLines {
         // A send fails only if the drain ends meanwhile, and then the dropped sender says so.
         match (old, member.zip(after.clone())) {
             (true, _) => {
-                let acknowledgement = self.track(tokio::spawn(acknowledge(false)));
+                let turn = Turn::Old(OldTurn {
+                    way: GiveWay::new(self.urgent.subscribe(), member),
+                    queue: Arc::clone(&self.old_acks),
+                    until: expires - OLD_ACK_MARGIN,
+                });
+                let acknowledgement = self.track(tokio::spawn(acknowledge(turn)));
                 let _ = self.old.send(accepted(acknowledgement, after, None));
             }
             (false, None) => {
-                let acknowledgement = self.track(tokio::spawn(acknowledge(false)));
+                let acknowledgement = self.track(tokio::spawn(acknowledge(Turn::Now)));
                 let urgent = Urgency::work(&self.urgent);
                 let _ = self
                     .ordinary
@@ -232,7 +272,7 @@ impl RsvpLines {
                         if !in_time {
                             return Err(DiscordError::Timeout);
                         }
-                        acknowledge(true).await
+                        acknowledge(Turn::Late).await
                     }));
                     let _ = lines.ordinary.send(accepted(acknowledgement));
                     drop(awaits);
@@ -357,6 +397,7 @@ pub(crate) fn start(
         in_flight: Arc::default(),
         old_in_flight: Arc::default(),
         acks: Arc::clone(&acks),
+        old_acks: Arc::default(),
     };
     (lines, task, acks)
 }

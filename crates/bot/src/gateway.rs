@@ -19,6 +19,7 @@ use std::sync::{
 
 use crate::community_classifier::classifier_config_from_live;
 use crate::gateway_replay::{LimitedReplay, Unrecorded, UnrecordedLedger};
+use crate::gateway_rsvp::{self, Press, Turn};
 use crate::membership::{is_foreign_return, written_return, Membership};
 use crate::onboarding::OnboardingJob;
 
@@ -2261,7 +2262,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     }
     let (rsvp_sender, rsvp_drain, rsvp_acks) = match interactions.as_ref() {
         Some(runtime) => {
-            let (sender, task, acks) = crate::gateway_rsvp::start(Arc::clone(runtime));
+            let (sender, task, acks) = gateway_rsvp::start(Arc::clone(runtime));
             (Some(sender), Some(task), acks)
         }
         None => (None, None, Arc::new(std::sync::Mutex::new(Vec::new()))),
@@ -2421,7 +2422,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 bootstrap.take().map_or(0, |resume| resume.skipped()),
                                 !answered,
                                 read_until,
-                                rsvp_sender.as_ref().map_or(0, crate::gateway_rsvp::RsvpLines::unfinished),
+                                rsvp_sender.as_ref().map_or(0, gateway_rsvp::RsvpLines::unfinished),
                             );
                             disconnect_live(live.as_deref()).await;
                             transport_replaced(&state, &generation).await;
@@ -2814,17 +2815,23 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                         let early = early();
                                         let expires = received_at + PRESS_MAX;
                                         let member = interaction.author_id().map(|id| id.get());
-                                        let acknowledge = move |waited: bool| async move {
+                                        let acknowledge = move |turn: Turn| async move {
+                                            let waited = early.is_some();
                                             if let Some(early) = early {
                                                 if !early.await {
                                                     return Err(two_bot_discord::DiscordError::Timeout);
                                                 }
-                                            } else if !waited {
-                                                return runtime.prepare(interaction, announcements_live).await;
                                             }
+                                            let _turn = match turn {
+                                                Turn::Now if !waited => {
+                                                    return runtime.prepare(interaction, announcements_live).await;
+                                                }
+                                                Turn::Now | Turn::Late => None,
+                                                Turn::Old(turn) => Some(turn.take().await),
+                                            };
                                             runtime.prepare_before(interaction, announcements_live, expires).await
                                         };
-                                        let press = crate::gateway_rsvp::Press { member, old, expires, acknowledge };
+                                        let press = Press { member, old, expires, acknowledge };
                                         let completion = sender.accept(permit, press).ok_or_else(|| {
                                             sqlx::Error::InvalidArgument("interaction drain stopped".into())
                                         })?;
