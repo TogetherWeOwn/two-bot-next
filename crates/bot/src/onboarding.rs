@@ -76,14 +76,12 @@ const PREVIEW_UNAVAILABLE_REPLY: &str = "Preview — roles not changed. I couldn
 const PREVIEW_CATALOG_CHANGED_REPLY: &str = "Preview — roles not changed. One of those game roles is no longer available (the catalog changed). Nothing was changed. Please open /reopen games again and choose from the current menu.";
 const PREVIEW_DISALLOWED_REPLY: &str = "Preview — roles not changed. I can't apply one of those roles (missing Manage Roles permission or hierarchy). Nothing was changed. Please ask a server admin, then open /reopen games again.";
 
-/// How long one delivery waits for the token-wide send lane. A request holds it
-/// for five seconds at most, so this outlasts a member list of several pages.
-const LANE_WAIT_MAX: Duration = Duration::from_secs(30);
-/// How long the answer to a confirmed choice waits for that lane. A request without a
-/// clear outcome, such as an acknowledgement that timed out, holds it until its lease ends.
-const ANSWER_LANE_WAIT_MAX: Duration = Duration::from_secs(62);
+/// How long one delivery, or the answer to a confirmed choice, waits for the token-wide
+/// send lane. A request without a clear outcome, such as an acknowledgement that timed
+/// out, holds it until its lease ends.
+const LANE_WAIT_MAX: Duration = Duration::from_secs(62);
 const _: () = assert!(
-    ANSWER_LANE_WAIT_MAX.as_millis()
+    LANE_WAIT_MAX.as_millis()
         > two_bot_core::send_admission::IN_FLIGHT_LEASE_MS.unsigned_abs() as u128
 );
 const LANE_RETRY: Duration = Duration::from_millis(50);
@@ -1707,7 +1705,7 @@ impl OnboardingRuntime {
     }
 
     async fn reply(&self, interaction: &Interaction, content: &str) -> Result<(), RuntimeError> {
-        self.reply_by(interaction, content, Instant::now() + ANSWER_LANE_WAIT_MAX)
+        self.reply_by(interaction, content, Instant::now() + LANE_WAIT_MAX)
             .await
     }
 
@@ -1761,7 +1759,7 @@ impl OnboardingRuntime {
         content: &str,
         components: &[twilight_model::channel::message::Component],
     ) -> Result<(), RuntimeError> {
-        once_lane_is_free(Instant::now() + ANSWER_LANE_WAIT_MAX, || {
+        once_lane_is_free(Instant::now() + LANE_WAIT_MAX, || {
             self.executor
                 .edit_interaction_response_with_components_and_blocked_retry(
                     interaction.application_id.get(),

@@ -3,7 +3,7 @@
 
 use super::late_choice::{choice, choice_in};
 use super::*;
-use two_bot_core::send_admission::{PgSendAdmission, IN_FLIGHT_LEASE_MS};
+use two_bot_core::send_admission::PgSendAdmission;
 
 const UNCONFIRMED: &str = "7121";
 /// Confirmed before the slot was taken, and not answered yet.

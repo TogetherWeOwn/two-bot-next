@@ -301,7 +301,8 @@ If Discord does not confirm an acknowledgement at all, or the bot loses its answ
 ends as `interrupted`, with the warning `onboarding interaction not answered while the
 send lane is held; member must reselect`. Its member gets no message and has to choose
 again. A choice that was already acknowledged waits for the lane, for up to 62 seconds,
-and is then answered once. The bot keeps running.
+and is then answered once. A queued welcome or goodbye waits as long. The bot keeps
+running.
 `completed` means worker handling ended, not that a message was sent.
 
 `queued onboarding message not sent` (warn) names a job that was completed

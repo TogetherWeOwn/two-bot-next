@@ -12,7 +12,7 @@ use two_bot_core::backup::guild_config::{STAGING_BOT_APPLICATION_ID, TWO_STAGING
 use two_bot_core::onboarding::TWO_GUILD_ID;
 use two_bot_core::send_admission::{
     AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, SendCompletion, SendCooldown,
-    TokenKey,
+    TokenKey, IN_FLIGHT_LEASE_MS,
 };
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::privacy::{opt_back_in, opt_out_member};
@@ -758,7 +758,7 @@ async fn onboarding_queue_welcome_waits_when_any_of_its_requests_meets_a_busy_la
 #[tokio::test]
 async fn onboarding_queue_wait_for_a_lane_that_never_frees_is_bounded() {
     let bench = Bench::new().await;
-    let result = bounded_by(Duration::from_secs(60), async {
+    let result = bounded_by(Duration::from_secs(90), async {
         bench.world().here.insert(MEMBER, JOINED_AT);
         let began = std::time::Instant::now();
         let wait_from = |request| {
@@ -770,8 +770,10 @@ async fn onboarding_queue_wait_for_a_lane_that_never_frees_is_bounded() {
             read.is_err() && message.is_err(),
             "the job stays queued for the next start"
         );
+        let lease = Duration::from_millis(IN_FLIGHT_LEASE_MS.unsigned_abs());
+        assert!(began.elapsed() > lease, "a held lane is free by then");
         assert!(
-            began.elapsed() < Duration::from_secs(33),
+            began.elapsed() < Duration::from_secs(65),
             "a read waits no longer than a message"
         );
         assert!(bench.welcomed().is_empty());
