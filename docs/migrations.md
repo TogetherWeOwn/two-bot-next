@@ -150,9 +150,10 @@ at commit (through `scripts/check-migrations.py`) and in the `migration-safety`
 CI job. It refuses a new or changed migration that drops, renames, or tightens
 a table, column, view, materialized view, function, type, or enum value that
 the live source still references, or adds a `NOT NULL` column without a default.
-It also checks `DO` blocks and refuses dynamic `EXECUTE` SQL that it cannot
-read, including raw `%s` interpolation, reassigned variables, and drops,
-renames, or type changes with a dynamic target name.
+It also checks `DO` blocks, function and procedure bodies, and SQL strings
+passed to calls, and refuses dynamic `EXECUTE` SQL that it cannot read,
+including raw `%s` interpolation, reassigned variables, and drops, renames, or
+type changes with a dynamic target name.
 Ship expand first, contract later. When the check matches an unrelated use of a
 generic name, acknowledge it in the migration with `-- rollback-safe-drop: <name>`.
 The check reads only this repository; a column `two-web-next` still reads needs

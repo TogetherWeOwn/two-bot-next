@@ -168,6 +168,10 @@ class Findings(unittest.TestCase):
              [("drop", "starts_at")]),
             ("DO $$ BEGIN EXECUTE format('ALTER TABLE events DROP COLUMN %I', 'starts_at'); END $$;",
              [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE ('ALTER TABLE events') || ' DROP COLUMN starts_at'; END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE 'ALTER TABLE events'\n  ' DROP COLUMN starts_at'; END $$;",
+             [("drop", "starts_at")]),
             ("DO $$ BEGIN EXECUTE pg_catalog.format('ALTER TABLE %1$I DROP COLUMN %2$I', 'events', 'starts_at'); END $$;",
              [("drop", "starts_at")]),
             ("DO $$ BEGIN EXECUTE format('ALTER TABLE %I DROP COLUMN starts_at', dynamic_table); END $$;",
@@ -208,10 +212,78 @@ class Findings(unittest.TestCase):
             "DO $$ BEGIN EXECUTE format('DO %L', dyn_body); END $$;",
             "DO $$ BEGIN EXECUTE format('ALTER TYPE rank_kind RENAME VALUE %L TO ''x''', old_v); END $$;",
             "DO LANGUAGE plpython3u $$ plpy.execute('DROP TABLE events') $$;",
+            "DO $$ DECLARE v text := 'SELECT 1'; BEGIN \"v\" := 'ALTER TABLE events'; EXECUTE v; END $$;",
+            "DO $$ <<blk>> DECLARE v text := 'SELECT 1'; BEGIN blk.v := 'ALTER TABLE events'; EXECUTE v; END blk; $$;",
+            "DO $$ <<\"blk\">> DECLARE \"v\" text := 'SELECT 1'; BEGIN \"blk\".\"v\" := 'ALTER TABLE events'; EXECUTE \"v\"; END \"blk\"; $$;",
+            "DO $$ DECLARE v text := 'SELECT 1'; BEGIN SELECT 'ALTER TABLE events' INTO \"v\"; EXECUTE v; END $$;",
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpython3u AS $$ plpy.execute('DROP TABLE events') $$;",
         ):
             with self.subTest(sql=sql):
                 found = self.kinds(sql)
                 self.assertTrue(any(kind == "unreadable" for kind, _ in found), found)
+
+    def test_drops_in_function_procedure_trigger_and_call_arguments_are_found(self):
+        for sql, expected in (
+            (
+                "CREATE FUNCTION retire_starts_at() RETURNS void LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE events DROP COLUMN starts_at;\nEND $$;\n"
+                "SELECT retire_starts_at();\nDROP FUNCTION retire_starts_at();",
+                [("drop", "starts_at"), ("drop", "retire_starts_at")],
+            ),
+            (
+                "CREATE PROCEDURE retire_starts_at() LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE events DROP COLUMN starts_at;\nEND $$;\n"
+                "CALL retire_starts_at();",
+                [("drop", "starts_at")],
+            ),
+            (
+                "CREATE FUNCTION trig_retire() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE events DROP COLUMN starts_at;\n  RETURN NEW;\nEND $$;\n"
+                "CREATE TRIGGER trg AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION trig_retire();",
+                [("drop", "starts_at")],
+            ),
+            (
+                "CREATE FUNCTION retire_starts_at() RETURNS void LANGUAGE sql AS $$\n"
+                "  ALTER TABLE events DROP COLUMN starts_at;\n$$;\nSELECT retire_starts_at();",
+                [("drop", "starts_at")],
+            ),
+            (
+                "CREATE FUNCTION retire_starts_at() RETURNS void LANGUAGE sql\n"
+                "BEGIN ATOMIC\n  ALTER TABLE events DROP COLUMN starts_at;\nEND;",
+                [("drop", "starts_at")],
+            ),
+            (
+                "CREATE FUNCTION retire_starts_at() RETURNS void LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  EXECUTE format('ALTER TABLE %I DROP COLUMN starts_at', 'events');\nEND $$;",
+                [("drop", "starts_at")],
+            ),
+            (
+                "SELECT pg_temp.run('ALTER TABLE events DROP COLUMN starts_at');",
+                [("drop", "starts_at")],
+            ),
+            (
+                "SELECT pg_temp.run(format('ALTER TABLE %I DROP COLUMN starts_at', 'events'));",
+                [("drop", "starts_at")],
+            ),
+            (
+                "SELECT pg_temp.run(concat('ALTER TABLE events', ' DROP COLUMN starts_at'));",
+                [("drop", "starts_at")],
+            ),
+            (
+                "SELECT pg_temp.run(('ALTER TABLE events') || ' DROP COLUMN starts_at');",
+                [("drop", "starts_at")],
+            ),
+            (
+                "DO $$ DECLARE v text := 'ALTER TABLE events DROP COLUMN starts_at'; BEGIN PERFORM pg_temp.run(v); END $$;",
+                [("drop", "starts_at")],
+            ),
+            (
+                "DO $$ BEGIN IF pg_temp.run('ALTER TABLE events DROP COLUMN starts_at') THEN NULL; END IF; END $$;",
+                [("drop", "starts_at")],
+            ),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), expected)
 
     def test_harmless_format_and_concat_uses_stay_accepted(self):
         for sql in (
@@ -221,10 +293,15 @@ class Findings(unittest.TestCase):
             "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.events ADD COLUMN extra text', current_schema()); END $$;",
             "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.events ALTER COLUMN %I DROP DEFAULT', s, c); END $$;",
             "DO $$ BEGIN EXECUTE format('ALTER TABLE events ADD COLUMN extra text DEFAULT %L', dyn_val); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE events RENAME CONSTRAINT %I TO %I', old_c, new_c); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE events ATTACH PARTITION %I FOR VALUES IN (1)', part_t); END $$;",
             "DO $$ BEGIN EXECUTE concat('ALTER TABLE events', ' ADD COLUMN extra text'); END $$;",
             "DO $$ BEGIN EXECUTE concat('GRANT SELECT ON ', quote_ident(s), '.events TO app'); END $$;",
             "DO $$ BEGIN EXECUTE concat_ws(' ', 'ALTER TABLE', 'events', 'ADD COLUMN extra text'); END $$;",
+            "DO $$ BEGIN EXECUTE 'ALTER TABLE events'\n  ' ADD COLUMN extra text'; END $$;",
             "DO $$ DECLARE q text := format('GRANT SELECT ON TABLE %I.events TO app', current_schema()); BEGIN EXECUTE q; END $$;",
+            "CREATE FUNCTION harmless() RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Do not modify rows'; END $$;",
+            "COMMENT ON COLUMN events.starts_at IS 'Do not drop';",
         ):
             with self.subTest(sql=sql):
                 self.assertEqual(self.kinds(sql), [])
@@ -324,6 +401,16 @@ class Repo(unittest.TestCase):
                 "DO $$ BEGIN EXECUTE format('ALTER TABLE things DROP COLUMN %I', 'dead_col'); END $$;\n",
             ),
             (
+                "DO $$ BEGIN EXECUTE ('ALTER TABLE things') || ' DROP COLUMN live_col'; END $$;\n",
+                "live_col",
+                "DO $$ BEGIN EXECUTE ('ALTER TABLE things') || ' DROP COLUMN dead_col'; END $$;\n",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE 'ALTER TABLE things'\n  ' DROP COLUMN live_col'; END $$;\n",
+                "live_col",
+                "DO $$ BEGIN EXECUTE 'ALTER TABLE things'\n  ' DROP COLUMN dead_col'; END $$;\n",
+            ),
+            (
                 "DO $$ DECLARE q text := format('ALTER TABLE %I DROP COLUMN live_col', 'things'); BEGIN EXECUTE q; END $$;\n",
                 "live_col",
                 "DO $$ DECLARE q text := format('ALTER TABLE %I DROP COLUMN dead_col', 'things'); BEGIN EXECUTE q; END $$;\n",
@@ -333,6 +420,26 @@ class Repo(unittest.TestCase):
                 self.assertEqual(self.check(sql), 1)
                 self.assertEqual(self.check(f"-- rollback-safe-drop: {live_name}\n{sql}"), 0)
                 self.assertEqual(self.check(dead_sql), 0)
+
+    def test_drops_in_functions_procedures_triggers_and_calls_fail(self):
+        for sql in (
+            "CREATE FUNCTION retire_live() RETURNS void LANGUAGE plpgsql AS $$\n"
+            "BEGIN\n  ALTER TABLE things DROP COLUMN live_col;\nEND $$;\n"
+            "SELECT retire_live();\nDROP FUNCTION retire_live();\n",
+            "CREATE PROCEDURE retire_live() LANGUAGE plpgsql AS $$\n"
+            "BEGIN\n  ALTER TABLE things DROP COLUMN live_col;\nEND $$;\n"
+            "CALL retire_live();\n",
+            "CREATE FUNCTION trig_live() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+            "BEGIN\n  ALTER TABLE things DROP COLUMN live_col;\n  RETURN NEW;\nEND $$;\n",
+            "CREATE FUNCTION retire_live() RETURNS void LANGUAGE sql AS $$\n"
+            "  ALTER TABLE things DROP COLUMN live_col;\n$$;\n",
+            "CREATE FUNCTION retire_live() RETURNS void LANGUAGE sql\n"
+            "BEGIN ATOMIC\n  ALTER TABLE things DROP COLUMN live_col;\nEND;\n",
+            "SELECT pg_temp.run('ALTER TABLE things DROP COLUMN live_col');\n",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.check(sql), 1)
+                self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\n{sql}"), 0)
 
     def test_unreadable_execute_fails_even_for_unused_names_and_harmless_passes(self):
         for sql in (

@@ -10,7 +10,8 @@ new or changed migration file since --base this refuses:
   ALTER COLUMN ... TYPE and ALTER COLUMN ... SET NOT NULL of a name the base
   source (what is live) still uses outside the migration files;
 * ADD COLUMN ... NOT NULL without a DEFAULT (old code cannot fill it);
-* DO blocks or EXECUTE statements whose SQL cannot be read and proven safe.
+* DO blocks, functions, procedures or EXECUTE statements whose SQL cannot be
+  read and proven safe.
 
 A name the base source no longer mentions was released unused, so dropping
 it is the contract step. Generic names that other code legitimately uses can
@@ -38,11 +39,11 @@ UNKNOWN_IDENT = "\x02"
 UNKNOWN_LITERAL = "\x03"
 UNKNOWN_MARKERS = (UNKNOWN_TEXT, UNKNOWN_IDENT, UNKNOWN_LITERAL)
 MAX_EVAL_VARIANTS = 64
-MAX_DO_DEPTH = 8
 _NULL = object()
 
 IDENT = rf'(?:"(?:[^"]|"")+"|[A-Za-z_{UNKNOWN_IDENT}][A-Za-z0-9_${UNKNOWN_IDENT}]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
+SINGLE_QUOTED_STR = r"(?:(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'|'[^']*(?:''[^']*)*')"
 LITERAL = (
     r"(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'"
     r"|'[^']*(?:''[^']*)*'"
@@ -51,15 +52,26 @@ LITERAL = (
 )
 LITERAL_RE = re.compile(LITERAL, re.S)
 LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
+ADJACENT_STRINGS_RE = re.compile(rf"{SINGLE_QUOTED_STR}(?:[ \t\r]*\n\s*{SINGLE_QUOTED_STR})+", re.S)
 ESCAPE_OR_QUOTE_RE = re.compile(
     r"''|\\(?:U[0-9a-fA-F]{8}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)", re.S
 )
 PLPGSQL_KEYWORD_RE = re.compile(
     r"(?:DECLARE|BEGIN|IF|ELSIF|ELSEIF|ELSE|CASE|WHEN|FOREACH|FOR|WHILE|LOOP|EXCEPTION|END)\b", re.I
 )
+BLOCK_LABEL_RE = re.compile(r'^(?:<<\s*(?:"(?:[^"]|"")+"|\w+)\s*>>\s*)+')
 SAFE_CAST_RE = re.compile(r"\s*::\s*(?:pg_catalog\s*\.\s*)?(?:text|varchar|character\s+varying)\s*$", re.I)
+SAFE_COLLATE_RE = re.compile(rf"\s+\bCOLLATE\s+{QUALIFIED}\s*$", re.I)
 SAFE_CAST_AS_RE = re.compile(r"\s+AS\s+(?:pg_catalog\s*\.\s*)?(?:text|varchar|character\s+varying)\s*$", re.I)
 FORMAT_SPEC_RE = re.compile(r"%(%|(?:(\d+)\$)?(-)?(\*(?:\d+\$)?|\d+)?([sIL])|.)|%", re.S)
+ASSIGN_TARGET_RE = re.compile(
+    rf"^\s*({IDENT}(?:\s*\.\s*{IDENT}|\s*\[[^\]]*\])*)\s*:?=",
+    re.I | re.S,
+)
+INTO_TARGET_RE = re.compile(
+    rf"\bINTO\s+(?:STRICT\s+)?({IDENT}(?:\s*[.,]\s*{IDENT})*)",
+    re.I | re.S,
+)
 QUOTED_KEYWORDS = frozenset({
     "check",
     "column",
@@ -76,6 +88,7 @@ QUOTED_KEYWORDS = frozenset({
     "unique",
 })
 
+CREATE_ROUTINE = re.compile(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\b", re.I)
 DROP_TABLE = re.compile(rf"^\s*DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
     rf"^\s*DROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
@@ -105,7 +118,7 @@ DROP_COLUMN = re.compile(
 TIGHTEN_COLUMN = re.compile(
     rf"\bALTER\s+(?:COLUMN\s+)?({IDENT})\s+(?:SET\s+DATA\s+TYPE|TYPE|SET\s+NOT\s+NULL)\b", re.I
 )
-RENAME_COLUMN = re.compile(rf"\bRENAME\s+(?:COLUMN\s+)?({IDENT})\s+TO\s+{IDENT}", re.I)
+RENAME_COLUMN = re.compile(rf"\bRENAME\s+(?:COLUMN\s+)?(?!CONSTRAINT\b)({IDENT})\s+TO\s+{IDENT}", re.I)
 RENAME_TABLE = re.compile(r"^\s*RENAME\s+TO\b", re.I)
 ADD_COLUMN = re.compile(
     rf"\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!(?:CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK|EXCLUDE)\b)({IDENT})\s+(.*)",
@@ -140,12 +153,23 @@ SAFE_ALTER_TABLE_CLAUSE_RE = re.compile(
     rf"ALTER\s+(?:COLUMN\s+)?{IDENT}\s+(?:DROP\s+(?:DEFAULT|NOT\s+NULL|IDENTITY|EXPRESSION)"
     rf"|SET\s+(?:DEFAULT\b|STATISTICS\b|STORAGE\b|COMPRESSION\b)|RESET\s*\()"
     rf"|DROP\s+CONSTRAINT\s+(?:IF\s+EXISTS\s+)?{IDENT}(?:\s+(?:RESTRICT|CASCADE))?\s*$"
+    rf"|RENAME\s+CONSTRAINT\s+{IDENT}\s+TO\s+{IDENT}\s*$"
     rf"|VALIDATE\s+CONSTRAINT\s+{IDENT}\s*$"
+    rf"|ATTACH\s+PARTITION\s+{QUALIFIED}(?:\s+(?:FOR\s+VALUES\b|DEFAULT\b)|\s*$)"
     rf"|ADD\s+(?:CONSTRAINT\s+{IDENT}\s+)?(?:CHECK|UNIQUE|PRIMARY\s+KEY|FOREIGN\s+KEY|EXCLUDE)\b"
     rf"|OWNER\s+TO\s+{IDENT}\s*$"
     rf"|(?:ENABLE|DISABLE)\s+(?:(?:REPLICA|ALWAYS)\s+)?(?:TRIGGER|RULE)\s+{IDENT}\s*$"
     rf")",
     re.I | re.S,
+)
+EMBEDDED_CALL_RE = re.compile(r"(?:pg_catalog\s*\.\s*)?\b(?:format|concat|concat_ws)\s*\(", re.I)
+CONCAT_STOP_LEFT_RE = re.compile(
+    r"[,;]|\b(?:SELECT|PERFORM|CALL|RETURN|VALUES|WHERE|SET|THEN|ELSE|WHEN|AND|OR)\b|:=|=",
+    re.I,
+)
+CONCAT_STOP_RIGHT_RE = re.compile(
+    r"[,;]|\b(?:USING|INTO|THEN|LOOP|WHEN|ELSE|END|AS|FROM|WHERE|AND|OR)\b",
+    re.I,
 )
 ACK = re.compile(r"--\s*rollback-safe-drop:\s*([A-Za-z0-9_\"$.]+)", re.I)
 
@@ -238,6 +262,11 @@ def literal_text(literal):
 def mask_literals(sql):
     """Blank literals and quoted identifiers without moving any other character."""
     return LITERAL_RE.sub(lambda m: BLANK * len(m.group()), sql)
+
+
+def mask_string_literals(sql):
+    """Blank string literals without moving any other character, keeping quoted identifiers."""
+    return LITERAL_RE.sub(lambda m: m.group() if m.group().startswith('"') else BLANK * len(m.group()), sql)
 
 
 def mask_nested(sql):
@@ -483,15 +512,16 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
         if combos is None:
             return (UNKNOWN_TEXT,)
         return tuple(dict.fromkeys("".join(combo) for combo in combos))
-    cast_suffix = SAFE_CAST_RE.search(expr)
-    if cast_suffix:
-        return _eval_text_variants(
-            expr[: cast_suffix.start()],
-            variables,
-            schema,
-            allow_case_branches=allow_case_branches,
-            typed_unknowns=typed_unknowns,
-        )
+    for suffix_re in (SAFE_CAST_RE, SAFE_COLLATE_RE):
+        suffix = suffix_re.search(expr)
+        if suffix:
+            return _eval_text_variants(
+                expr[: suffix.start()],
+                variables,
+                schema,
+                allow_case_branches=allow_case_branches,
+                typed_unknowns=typed_unknowns,
+            )
     cast_call = re.match(r"CAST\s*\(", expr, re.I)
     if cast_call:
         inner, end = extract_balanced_parens(expr, cast_call.end() - 1)
@@ -527,9 +557,12 @@ def _eval_text_variants(expr, variables, schema, *, allow_case_branches, typed_u
             return tuple(dict.fromkeys(results))
     if LITERAL_RE.fullmatch(expr):
         if expr.startswith('"'):
-            return (UNKNOWN_TEXT,)
+            return (variables.get(bare(expr), UNKNOWN_TEXT),)
         text = literal_text(expr)
         return (UNKNOWN_TEXT,) if text is None else (text,)
+    if ADJACENT_STRINGS_RE.fullmatch(expr):
+        pieces = [literal_text(m.group()) for m in LITERAL_RE.finditer(expr)]
+        return (UNKNOWN_TEXT,) if any(piece is None for piece in pieces) else ("".join(pieces),)
     if re.fullmatch(r"\w+", expr):
         return (variables.get(expr.lower(), UNKNOWN_TEXT),)
     call = re.match(
@@ -645,7 +678,7 @@ def parse_plpgsql(body):
 
     for rest in split_top_level_statements(body):
         while rest:
-            rest = re.sub(r"^(?:<<\s*\w+\s*>>\s*)+", "", rest)
+            rest = BLOCK_LABEL_RE.sub("", rest)
             keyword = PLPGSQL_KEYWORD_RE.match(rest)
             word = keyword.group().upper() if keyword else ""
             after = rest[len(word) :].lstrip()
@@ -699,13 +732,13 @@ def do_block_body(stmt):
 
 
 def plpgsql_loop_targets(header):
-    targets = re.match(r"FOR(?:EACH)?\s+([\w\s,]+?)\s+(?:SLICE\s+\d+\s+)?IN\b", header, re.I)
-    return re.findall(r"\w+", targets.group(1).lower()) if targets else []
+    targets = re.match(r"FOR(?:EACH)?\s+(.+?)\s+(?:SLICE\s+\d+\s+)?IN\b", header, re.I | re.S)
+    return [bare(name) for name in re.findall(IDENT, targets.group(1))] if targets else []
 
 
 def plpgsql_literal_rows(header, variables, assigned, schema):
     """Rows of `FOR a, b IN VALUES (...), (...)` as variable bindings, or None for any other loop."""
-    values = re.match(r"FOR\s+[\w\s,]+?\s+IN\s+VALUES\b(.*)$", header, re.I | re.S)
+    values = re.match(r"FOR\s+.+?\s+IN\s+VALUES\b(.*)$", header, re.I | re.S)
     if not values:
         return None
     targets = plpgsql_loop_targets(header)
@@ -730,13 +763,13 @@ def plpgsql_collect_assigned(nodes):
 
     def walk(children):
         for node in children:
-            text = mask_literals(node.text)
-            for names in re.findall(
-                r"^(\w+)(?:\.\w+|\s*\[[^\]]*\])*\s*:?=|\bINTO\s+([\w\s,.]+)|^(?:GET|FETCH)\b(.*)",
-                text,
-                re.I | re.S,
-            ):
-                assigned.update(word.lower() for word in re.findall(r"\w+", " ".join(names)))
+            text = mask_string_literals(node.text)
+            if assign := ASSIGN_TARGET_RE.match(text):
+                assigned.update(bare(name) for name in re.findall(IDENT, assign.group(1)))
+            for into in INTO_TARGET_RE.finditer(text):
+                assigned.update(bare(name) for name in re.findall(IDENT, into.group(1)))
+            if diag := re.match(r"^\s*(?:GET|FETCH)\b(.*)", text, re.I | re.S):
+                assigned.update(bare(name) for name in re.findall(IDENT, diag.group(1)))
             if node.kind == "loop" and plpgsql_literal_rows(node.text, {}, set(), "public") is None:
                 assigned.update(plpgsql_loop_targets(node.text))
             for _, nested in node.branches:
@@ -749,12 +782,12 @@ def plpgsql_collect_assigned(nodes):
 def plpgsql_constants(declarations, assigned, schema, *, typed_unknowns=False):
     variables = {}
     for declaration in declarations:
-        name = re.match(r"\w+", declaration)
+        name = re.match(rf"\s*({IDENT})", declaration)
         default = re.search(r":=|=|\bDEFAULT\b", mask_nested(declaration), re.I)
         if not name:
             continue
-        name = name.group().lower()
-        constant = default and name not in assigned and name not in variables
+        key = bare(name.group(1))
+        constant = default and key not in assigned and key not in variables
         if constant:
             variants = _eval_text_variants(
                 declaration[default.end() :],
@@ -763,9 +796,9 @@ def plpgsql_constants(declarations, assigned, schema, *, typed_unknowns=False):
                 allow_case_branches=False,
                 typed_unknowns=typed_unknowns,
             )
-            variables[name] = variants[0]
+            variables[key] = variants[0]
         else:
-            variables[name] = UNKNOWN_TEXT
+            variables[key] = UNKNOWN_TEXT
     return variables
 
 
@@ -776,7 +809,10 @@ def plpgsql_executed_expr(text):
 
 
 def bare(name):
-    return name.split(".")[-1].strip().strip('"').lower()
+    raw = name.split(".")[-1].strip()
+    if raw.startswith('"') and raw.endswith('"'):
+        return raw[1:-1].replace('""', '"').lower()
+    return raw.lower()
 
 
 def split_clauses(body):
@@ -818,14 +854,15 @@ def _empty_string_literals(sql):
     )
 
 
-def _record_target(found, kind, name, label):
+def _record_target(found, kind, name, label, *, strict=True):
     if UNKNOWN_IDENT in name or UNKNOWN_LITERAL in name:
-        found.append(("unreadable", label))
+        if strict:
+            found.append(("unreadable", label))
     else:
         found.append((kind, name))
 
 
-def _alter_table_findings(statement, label):
+def _alter_table_findings(statement, label, *, strict=True):
     found = []
     alter = ALTER_TABLE.match(_empty_string_literals(statement))
     if not alter:
@@ -835,12 +872,12 @@ def _alter_table_findings(statement, label):
         clause_handled = False
         if RENAME_TABLE.match(clause):
             clause_handled = True
-            _record_target(found, "drop", table, label)
+            _record_target(found, "drop", table, label, strict=strict)
         for pattern in (DROP_COLUMN, RENAME_COLUMN, TIGHTEN_COLUMN):
             column = pattern.search(clause)
             if column:
                 clause_handled = True
-                _record_target(found, "drop", bare(column.group(1)), label)
+                _record_target(found, "drop", bare(column.group(1)), label, strict=strict)
         add = ADD_COLUMN.search(clause)
         if add:
             clause_handled = True
@@ -850,26 +887,118 @@ def _alter_table_findings(statement, label):
             if re.search(r"\bNOT\s+NULL\b", rest, re.I) and not serial and not re.search(
                 r"\b(?:DEFAULT|GENERATED|IDENTITY)\b", rest, re.I
             ):
-                _record_target(found, "not-null", col_name, label)
-            elif UNKNOWN_IDENT in rest:
+                _record_target(found, "not-null", col_name, label, strict=strict)
+            elif strict and UNKNOWN_IDENT in rest:
                 found.append(("unreadable", label))
-        if not clause_handled and UNKNOWN_IDENT in clause and not SAFE_ALTER_TABLE_CLAUSE_RE.match(clause):
+        if strict and not clause_handled and UNKNOWN_IDENT in clause and not SAFE_ALTER_TABLE_CLAUSE_RE.match(clause):
             found.append(("unreadable", label))
     return found
 
 
-def _do_findings(statement, *, depth=0, schema="public"):
-    label = shorten(statement)
-    if depth >= MAX_DO_DEPTH:
-        return [("unreadable", label)]
+def _extract_concat_expr(text, masked, concat_pos):
+    depth = 0
+    start = 0
+    for idx in range(concat_pos - 1, -1, -1):
+        ch = masked[idx]
+        if ch in ")]":
+            depth += 1
+        elif ch in "([":
+            if depth == 0:
+                start = idx + 1
+                break
+            depth -= 1
+        elif depth == 0 and ch in ",;=":
+            start = idx + 1
+            break
+    left_masked = mask_case_and_nested(text[start:concat_pos])
+    last_stop = None
+    for match in CONCAT_STOP_LEFT_RE.finditer(left_masked):
+        last_stop = match
+    if last_stop:
+        start += last_stop.end()
+    depth = 0
+    end = len(text)
+    for idx in range(concat_pos + 2, len(text)):
+        ch = masked[idx]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            if depth == 0:
+                end = idx
+                break
+            depth -= 1
+        elif depth == 0 and ch in ",;":
+            end = idx
+            break
+    right_masked = mask_case_and_nested(text[concat_pos + 2 : end])
+    if stop := CONCAT_STOP_RIGHT_RE.search(right_masked):
+        end = concat_pos + 2 + stop.start()
+    return text[start:end].strip(), end
+
+
+def _scan_embedded_strings(text, seen, *, env=None, schema="public"):
+    found = []
+    env = env or {}
+    for literal in LITERAL_RE.finditer(text):
+        if literal.group().startswith('"'):
+            continue
+        decoded = literal_text(literal.group())
+        if decoded:
+            found.extend(_scan_sql_text(decoded, seen, strict=False))
+    for joined in ADJACENT_STRINGS_RE.finditer(text):
+        pieces = [literal_text(m.group()) for m in LITERAL_RE.finditer(joined.group())]
+        if pieces and all(piece is not None for piece in pieces):
+            found.extend(_scan_sql_text("".join(pieces), seen, strict=False))
+    masked = mask_literals(text)
+    for call in EMBEDDED_CALL_RE.finditer(masked):
+        _, end = extract_balanced_parens(text, call.end() - 1)
+        expr = text[call.start() : end]
+        for variant in eval_text_variants(expr, env, schema, typed_unknowns=True):
+            filled = variant.replace(UNKNOWN_TEXT, f"\n{UNKNOWN_IDENT}\n")
+            found.extend(_scan_sql_text(filled, seen, strict=False))
+    pos = 0
+    while (concat_pos := masked.find("||", pos)) != -1:
+        expr, end = _extract_concat_expr(text, masked, concat_pos)
+        pos = max(end, concat_pos + 2)
+        if not expr:
+            continue
+        for variant in eval_text_variants(expr, env, schema, typed_unknowns=True):
+            if UNKNOWN_TEXT not in variant:
+                found.extend(_scan_sql_text(variant, seen, strict=False))
+    return found
+
+
+def _check_execute_expr(expr, env, exec_label, seen, schema):
+    found = []
+    saw_unreadable = False
+    for text in eval_text_variants(expr, env, schema, typed_unknowns=True):
+        if UNKNOWN_TEXT in text or _has_unknown_inside_token(text):
+            saw_unreadable = True
+            found.append(("unreadable", exec_label))
+            filled = text.replace(UNKNOWN_TEXT, f"\n{UNKNOWN_IDENT}\n")
+            found.extend(_scan_sql_text(filled, seen, strict=False))
+            continue
+        for inner in split_top_level_statements(text):
+            found.extend(_statement_findings(inner, seen, from_execute=True, source_label=exec_label, strict=True))
+    if saw_unreadable:
+        found.extend(_scan_embedded_strings(expr, seen, env=env, schema=schema))
+    return found
+
+
+def _plpgsql_findings(body, seen, *, label, schema="public"):
+    key = ("plpgsql", body)
+    if key in seen:
+        return []
+    seen.add(key)
     try:
-        body, _ = do_block_body(statement)
         declarations, nodes = parse_plpgsql(body)
     except ValueError:
-        return [("unreadable", label)]
+        return [("unreadable", label), *_scan_sql_text(body, seen, strict=False)]
     assigned = plpgsql_collect_assigned(nodes)
     variables = plpgsql_constants(declarations, assigned, schema, typed_unknowns=True)
     found = []
+    for declaration in declarations:
+        found.extend(_scan_embedded_strings(declaration, seen, env=variables, schema=schema))
 
     def walk(children, env):
         for node in children:
@@ -877,17 +1006,17 @@ def _do_findings(statement, *, depth=0, schema="public"):
                 if re.match(r"EXECUTE\b", node.text, re.I):
                     exec_label = shorten(node.text)
                     expr = plpgsql_executed_expr(node.text)
-                    for text in eval_text_variants(expr, env, schema, typed_unknowns=True):
-                        if UNKNOWN_TEXT in text or _has_unknown_inside_token(text):
-                            found.append(("unreadable", exec_label))
-                            continue
-                        for inner in split_top_level_statements(text):
-                            found.extend(
-                                _statement_findings(inner, from_execute=True, source_label=exec_label, depth=depth + 1)
-                            )
+                    found.extend(_check_execute_expr(expr, env, exec_label, seen, schema))
                 else:
-                    found.extend(_statement_findings(node.text, depth=depth + 1))
+                    found.extend(_statement_findings(node.text, seen, strict=True, env=env, schema=schema))
             elif node.kind == "loop":
+                dyn_loop = re.match(r"FOR\s+.+?\s+IN\s+(EXECUTE\b.*)$", node.text, re.I | re.S)
+                if dyn_loop:
+                    exec_label = shorten(dyn_loop.group(1))
+                    expr = plpgsql_executed_expr(dyn_loop.group(1))
+                    found.extend(_check_execute_expr(expr, env, exec_label, seen, schema))
+                else:
+                    found.extend(_scan_embedded_strings(node.text, seen, env=env, schema=schema))
                 rows = plpgsql_literal_rows(node.text, env, assigned, schema)
                 if rows is None:
                     walk(node.branches[0][1], env)
@@ -895,19 +1024,65 @@ def _do_findings(statement, *, depth=0, schema="public"):
                     for row in rows:
                         walk(node.branches[0][1], {**env, **row})
             else:
-                for _, nested in node.branches:
+                for condition, nested in node.branches:
+                    if condition:
+                        found.extend(_scan_embedded_strings(condition, seen, env=env, schema=schema))
                     walk(nested, env)
 
     walk(nodes, variables)
     return found
 
 
-def _statement_findings(statement, *, from_execute=False, source_label="", depth=0):
+def _do_findings(statement, seen, *, strict=True, schema="public"):
+    label = shorten(statement)
+    try:
+        body, _ = do_block_body(statement)
+    except ValueError:
+        return [("unreadable", label)] if strict else []
+    return _plpgsql_findings(body, seen, label=label, schema=schema)
+
+
+def _create_routine_findings(statement, seen, *, label, strict=True, schema="public"):
+    masked = mask_nested(statement)
+    atomic = re.search(r"\bBEGIN\s+ATOMIC\b", masked, re.I)
+    if atomic:
+        body = re.sub(r"\bEND\s*$", "", statement[atomic.end() :], flags=re.I)
+        return _scan_sql_text(body, seen, strict=strict)
+
+    lang = ""
+    lang_kw = re.search(r"\bLANGUAGE\b", masked, re.I)
+    if lang_kw:
+        lang_val = re.match(r"\s*('[^']*'|[A-Za-z_]\w*)", statement[lang_kw.end() :])
+        if lang_val:
+            lang = lang_val.group(1).strip("'").lower()
+
+    body = None
+    for as_kw in re.finditer(r"\bAS\s+", masked, re.I):
+        lit = LITERAL_RE.match(statement, as_kw.end())
+        if lit and not lit.group().startswith('"'):
+            body = literal_text(lit.group())
+            break
+    if body is None:
+        return _scan_embedded_strings(statement, seen, schema=schema)
+    if lang == "plpgsql":
+        return _plpgsql_findings(body, seen, label=label, schema=schema)
+    if lang in ("sql", ""):
+        return _scan_sql_text(body, seen, strict=strict)
+    if lang in ("c", "internal"):
+        return []
+    found = [("unreadable", label)] if strict else []
+    found.extend(_scan_sql_text(body, seen, strict=False))
+    return found
+
+
+def _statement_findings(statement, seen, *, from_execute=False, source_label="", strict=True, env=None, schema="public"):
     if not statement.strip():
         return []
     label = source_label or shorten(statement)
     if re.match(r"^\s*DO\b", statement, re.I):
-        return _do_findings(statement, depth=depth)
+        return _do_findings(statement, seen, strict=strict, schema=schema)
+    if CREATE_ROUTINE.match(statement):
+        return _create_routine_findings(statement, seen, label=label, strict=strict, schema=schema)
     if re.match(r"^\s*DROP\b", statement, re.I):
         found = []
         matched = False
@@ -916,49 +1091,58 @@ def _statement_findings(statement, *, from_execute=False, source_label="", depth
             if match:
                 matched = True
                 for item in re.split(r"\s*,\s*", match.group(1).strip()):
-                    _record_target(found, "drop", bare(item), label)
+                    _record_target(found, "drop", bare(item), label, strict=strict)
         func_match = DROP_FUNCTION.match(statement)
         if func_match:
             matched = True
             for item in split_clauses(func_match.group(1)):
                 named = FUNC_ITEM.match(item)
                 if named:
-                    _record_target(found, "drop", bare(named.group(1)), label)
-        if not matched and from_execute and (UNKNOWN_IDENT in statement or UNKNOWN_LITERAL in statement):
+                    _record_target(found, "drop", bare(named.group(1)), label, strict=strict)
+        if strict and not matched and from_execute and (UNKNOWN_IDENT in statement or UNKNOWN_LITERAL in statement):
             if not SAFE_DROP_KIND_RE.match(statement):
                 found.append(("unreadable", label))
         return found
     if re.match(r"^\s*ALTER\b", statement, re.I):
         if re.match(r"^\s*ALTER\s+TABLE\b", statement, re.I):
-            return _alter_table_findings(statement, label)
+            return _alter_table_findings(statement, label, strict=strict)
         found = []
         matched = False
         if match := ALTER_VIEW_RENAME.match(statement):
             matched = True
-            _record_target(found, "drop", bare(match.group(3) or match.group(1)), label)
+            _record_target(found, "drop", bare(match.group(3) or match.group(1)), label, strict=strict)
         elif match := ALTER_FUNCTION_RENAME.match(statement):
             matched = True
-            _record_target(found, "drop", bare(match.group(1)), label)
+            _record_target(found, "drop", bare(match.group(1)), label, strict=strict)
         elif match := ALTER_TYPE_RENAME.match(statement):
             matched = True
             if match.group(3):
-                found.append(("unreadable", label))
+                if strict:
+                    found.append(("unreadable", label))
             else:
-                _record_target(found, "drop", (match.group(2) or bare(match.group(1))).lower(), label)
-        if not matched and from_execute and (UNKNOWN_IDENT in statement or UNKNOWN_LITERAL in statement):
+                _record_target(found, "drop", (match.group(2) or bare(match.group(1))).lower(), label, strict=strict)
+        if strict and not matched and from_execute and (UNKNOWN_IDENT in statement or UNKNOWN_LITERAL in statement):
             if not SAFE_ALTER_KIND_RE.match(statement) and not SAFE_ALTER_OTHER_ACTION_RE.match(statement):
                 found.append(("unreadable", label))
         return found
-    if from_execute and not SAFE_EXECUTE_VERB_RE.match(statement):
+    if strict and from_execute and not SAFE_EXECUTE_VERB_RE.match(statement):
         return [("unreadable", label)]
-    return []
+    return _scan_embedded_strings(statement, seen, env=env, schema=schema)
+
+
+def _scan_sql_text(sql, seen, *, strict=True):
+    key = ("sql", strict, sql)
+    if key in seen:
+        return []
+    seen.add(key)
+    found = []
+    for statement in split_top_level_statements(sql):
+        found.extend(_statement_findings(statement, seen, strict=strict))
+    return found
 
 
 def findings(sql):
-    found = []
-    for statement in split_top_level_statements(sql):
-        found.extend(_statement_findings(statement))
-    return list(dict.fromkeys(found))
+    return list(dict.fromkeys(_scan_sql_text(sql, set(), strict=True)))
 
 
 def _existing_source_paths(base, cwd=None):

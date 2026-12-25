@@ -1075,6 +1075,40 @@ class StagedCommitTests(unittest.TestCase):
                 "[production-read-incompatible] drops, renames or tightens 'live_col'",
             ),
             (
+                "DO $$ BEGIN EXECUTE ('ALTER TABLE members') || ' DROP COLUMN live_col'; END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE 'ALTER TABLE members'\n  ' DROP COLUMN live_col'; END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE FUNCTION retire_live() RETURNS void LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE members DROP COLUMN live_col;\nEND $$;\n"
+                "SELECT retire_live();\nDROP FUNCTION retire_live();\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE PROCEDURE retire_live() LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE members DROP COLUMN live_col;\nEND $$;\n"
+                "CALL retire_live();\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE FUNCTION trig_live() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE members DROP COLUMN live_col;\n  RETURN NEW;\nEND $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE FUNCTION retire_live() RETURNS void LANGUAGE sql AS $$\n"
+                "  ALTER TABLE members DROP COLUMN live_col;\n$$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "SELECT pg_temp.run('ALTER TABLE members DROP COLUMN live_col');\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
                 "DO $$ DECLARE q text; BEGIN q := 'ALTER TABLE members'; q := q || ' DROP COLUMN live_col'; EXECUTE q; END $$;\n",
                 "[production-read-incompatible] cannot verify rollback safety of dynamic SQL",
             ),
