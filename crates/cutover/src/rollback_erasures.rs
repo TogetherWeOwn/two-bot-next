@@ -601,7 +601,7 @@ pub(crate) async fn rows_of_removed_members(
                  SELECT * FROM ({}) AS removed WHERE at > $1::timestamptz - interval '1 hour')
              SELECT live.guild_id, member FROM {}",
             kind.newest.replace("{from}", kind.table),
-            members_of("live", &plan)
+            members_of("live", &known_members(&plan))
         )))
         .bind(since)
         .fetch_all(&mut *conn)
@@ -669,21 +669,30 @@ fn both_sides(kind: &Kind, held: &str) -> String {
     )
 }
 
-/// Everybody with rows in `plan` who has a row in `removals`, as `member` next to
-/// that row. It can have a hash only, so look for whom it is.
-fn members_of(removals: &str, plan: &[TablePlan]) -> String {
+/// SQL for the IDs of everybody with rows in `plan`.
+fn known_members(plan: &[TablePlan]) -> String {
     let mut ids = Vec::new();
     for entry in plan {
         for column in entry.columns.iter().filter(|name| is_identity_column(name)) {
             ids.push(format!("SELECT {column}::text FROM {}", entry.table));
         }
     }
+    ids.join(" UNION ")
+}
+
+/// Everybody in `ids` who has a row in `removals`, as `member` next to that row. It
+/// can have a hash only, so look for whom it is. Each ID is hashed once per server, in
+/// a step of its own: a condition of the join would hash it again for each removal.
+fn members_of(removals: &str, ids: &str) -> String {
     format!(
-        "({}) AS ids (member)
-         CROSS JOIN (SELECT DISTINCT guild_id FROM {removals}) AS guilds
-         JOIN {removals} ON {removals}.guild_id = guilds.guild_id
-             AND {removals}.member_key = sha256(convert_to(guilds.guild_id || ':' || member, 'UTF8'))",
-        ids.join(" UNION ")
+        "(WITH hashed AS MATERIALIZED (
+             SELECT guild_id, member,
+                 sha256(convert_to(guild_id || ':' || member, 'UTF8')) AS member_key
+             FROM ({ids}) AS ids (member)
+             CROSS JOIN (SELECT DISTINCT guild_id FROM {removals}) AS guilds
+         ) SELECT * FROM hashed) AS known
+         JOIN {removals} ON {removals}.guild_id = known.guild_id
+             AND {removals}.member_key = known.member_key"
     )
 }
 
@@ -706,7 +715,7 @@ async fn new_to_target(
              LEFT JOIN held ON held.guild_id = live.guild_id AND held.member_key = live.member_key
              WHERE held.at IS NULL OR held.at <= live.at",
         both_sides(kind, kind.table),
-        members_of("live", plan)
+        members_of("live", &known_members(plan))
     )))
     .bind(evidence)
     .fetch_all(&mut *conn)
@@ -883,13 +892,11 @@ async fn new_to_file(
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH {}
          SELECT held.guild_id, member
-         FROM unnest($2::text[]) AS ids (member)
-         CROSS JOIN (SELECT DISTINCT guild_id FROM held) AS guilds
-         JOIN held ON held.guild_id = guilds.guild_id
-             AND held.member_key = sha256(convert_to(guilds.guild_id || ':' || member, 'UTF8'))
+         FROM {}
          LEFT JOIN live ON live.guild_id = held.guild_id AND live.member_key = held.member_key
          WHERE live.at IS NULL OR live.at < held.at",
-        both_sides(kind, kind.of_target)
+        both_sides(kind, kind.of_target),
+        members_of("held", "SELECT unnest($2::text[])")
     )))
     .bind(of_table(rows, kind.table))
     .bind(members)

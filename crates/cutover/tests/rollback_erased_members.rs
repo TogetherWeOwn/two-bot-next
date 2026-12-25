@@ -1840,3 +1840,117 @@ async fn a_receipt_alone_keeps_the_member_out() {
         run.close().await;
     }
 }
+
+/// Members with rows, erased members and opted-out members, this many of each.
+const MANY: i64 = 200;
+
+/// Count the hashes of every program that runs on this database from now on. This
+/// `sha256` has the cost of the built-in one, so the plans are the same.
+async fn count_hashes(db: &TestDatabase) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.sha256(bytea) RETURNS bytea
+             LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE COST 1
+             AS 'BEGIN RETURN pg_catalog.sha256($1); END';
+         DO $$ BEGIN
+             EXECUTE format('ALTER DATABASE %I SET search_path = public, pg_catalog', current_database());
+             EXECUTE format('ALTER DATABASE %I SET track_functions = pl', current_database());
+         END $$",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+}
+
+/// The hashes so far. A program that has ended can still have a session, and that
+/// reports its calls before it goes away.
+async fn hashes(db: &TestDatabase) -> i64 {
+    for _ in 0..500 {
+        let programs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND backend_type = 'client backend'
+                 AND application_name <> current_database()",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        if programs == 0 {
+            return sqlx::query_scalar(
+                "SELECT COALESCE(sum(calls), 0)::bigint FROM pg_stat_user_functions
+                 WHERE schemaname = 'public' AND funcname = 'sha256'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("a program still has a session");
+}
+
+/// To find out whom a removal is about, the program compares hashes of members it knows.
+/// If it hashed each of them for each removal, a busy machine would hit the statement
+/// timeout, and the rollback would stop. Counting does not depend on the machine.
+#[tokio::test]
+async fn many_removals_do_not_hash_every_member_again() {
+    let mut run = Rollback::new().await;
+    let joined =
+        "INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, idempotency_key)
+         SELECT $3, (300000000000000000 + n)::text, $1, clock_timestamp(), 'test', $3 || n
+         FROM generate_series(1, $2::bigint) AS n";
+    let fill = |sql: &'static str| sqlx::query(sql).bind(GUILD).bind(MANY);
+    let live = run.live.pool().clone();
+    fill(joined)
+        .bind("member_join")
+        .execute(&live)
+        .await
+        .unwrap();
+    run.back_up().await;
+    fill(joined)
+        .bind("member_leave")
+        .execute(&live)
+        .await
+        .unwrap();
+    // The first one of the members is erased, and the next one opts out. The others
+    // who did that have no rows, and an erased one has only the hash.
+    for removals in [
+        "INSERT INTO steam_member_erasure_fences (guild_id, member_key, erased_at)
+         SELECT $1, sha256(convert_to($1 || ':' || 400000000000000000 + n, 'UTF8')), clock_timestamp()
+         FROM generate_series(1, $2::bigint) AS n",
+        "INSERT INTO member_erasure_audit (actor)
+         SELECT 'test' FROM generate_series(1, $2::bigint) WHERE $1 <> ''",
+        "INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor)
+         SELECT $1, (500000000000000000 + n)::text, 'test' FROM generate_series(1, $2::bigint) AS n",
+        "INSERT INTO privacy_opt_outs
+         SELECT guild_id, member_id, opted_out_at FROM privacy_opt_out_audit
+         WHERE guild_id = $1 AND $2 > 0",
+    ] {
+        fill(removals).execute(&live).await.unwrap();
+    }
+    let [erased, out, stays] = [1, 2, 3].map(|n| (300_000_000_000_000_000_i64 + n).to_string());
+    erase(&run.live, &erased).await;
+    opt_out(&run.live, GUILD, &out).await;
+
+    count_hashes(&run.live).await;
+    count_hashes(&run.target).await;
+    let file = run.export().await;
+    let mut counted = vec![("export", hashes(&run.live).await)];
+    // The second time, the target has the removals too, and looks for them in the file.
+    for import in ["first import", "second import"] {
+        let before = hashes(&run.target).await;
+        let output = run.program_import(&file).await;
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{import}: {said}");
+        counted.push((import, hashes(&run.target).await - before));
+        for member in [&erased, &out, &stays] {
+            let there = about(&run.target, member).await;
+            assert_eq!(there, about(&run.live, member).await, "{import}: {member}");
+        }
+    }
+    run.close().await;
+    // There are two kinds of removals. Hashing everybody again for each one is `MANY`
+    // times `MANY` for a kind, and a few times for everybody is far below that.
+    for (step, hashes) in &counted {
+        assert!(*hashes >= MANY, "nothing was counted: {step} {counted:?}");
+        assert!(*hashes < MANY * MANY / 2, "too many: {step} {counted:?}");
+    }
+}
