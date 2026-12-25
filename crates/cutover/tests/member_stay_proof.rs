@@ -646,11 +646,9 @@ async fn checkpoint_save_round_trips_stay_minimal() {
                             counts.lock().unwrap().commands.push(tag);
                         }
                         b'1' | b'2' | b'D' | b'E' | b'T' => saw_work = true,
-                        b'Z' => {
-                            if saw_work {
-                                saw_work = false;
-                                counts.lock().unwrap().round_trips += 1;
-                            }
+                        b'Z' if saw_work => {
+                            saw_work = false;
+                            counts.lock().unwrap().round_trips += 1;
                         }
                         _ => {}
                     }
