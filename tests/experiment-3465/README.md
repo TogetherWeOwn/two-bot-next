@@ -2,11 +2,11 @@
 
 Can TWO Bot stop at any instruction without losing work or doing it twice?
 
-**Not yet, but it loses less than before.** Nothing was done twice in any run. The message of a new giveaway or LFG post is no longer left behind with a button that refuses everyone. Four jobs still lose work or leave it wrong at some points.
+**Not yet, but it loses less than before.** Nothing was done twice in any run. After one kill, the bot no longer leaves the message of a new giveaway or LFG post behind with a button that refuses everyone. Three jobs still lose work at some points: LFG create, the level-up role and the go-live post.
 
 ## Results
 
-One kill per run, then four restarts. Both columns ran the same test code, database and settings. "Main" is the product code of main `36aac1601`.
+One kill per run, then four restarts. Both columns ran the same test code, database and settings. "Main" is the product code of main `36aac1601`. "This version" includes #3697, which fixes "LFG: join".
 
 | Job | Main | This version |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ One kill per run, then four restarts. Both columns ran the same test code, datab
 | Giveaway: staff end it | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
 | Giveaway: staff cancel it | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
 | LFG: create | 4 once, 7 unsaved, **5 lost**, **4 wrong** | 8 once, 8 unsaved, **4 lost** |
-| LFG: join | 4 once, 3 unsaved, **7 wrong** | 4 once, 3 unsaved, **7 wrong** |
+| LFG: join | 4 once, 3 unsaved, **7 wrong** | 13 once, 5 unsaved |
 | LFG: close | 13 once, 3 unsaved | 13 once, 3 unsaved |
 | LFG: time is over | **14 wrong** | 20 once |
 | Level-up role | 13 once, **11 lost** | 13 once, **11 lost** |
@@ -36,11 +36,11 @@ One kill per run, then four restarts. Both columns ran the same test code, datab
 - **Lost:** not done, and nothing says so.
 - **Wrong:** done, but something wrong stays.
 
-The six jobs from "ends after 1 minute" to "staff cancel it" lose the message of a giveaway in the same way as "create". So don't add the rows up to a rate of failure.
+The six jobs from "ends after 1 minute" to "staff cancel it" lose the message of a giveaway in the same way as "create". So don't add all rows up to a rate of failure. In the other 13 jobs, 49 of 262 runs end lost or wrong on main and 19 of 272 here.
 
 Other settings, for the jobs that they change:
 
-- **Two kills.** The recovery is killed too, at each of its own changes. Nothing was repeated.
+- **Two kills.** The recovery is killed too, at each of its own changes. Nothing was repeated. "LFG: create" lost 36 of 104 runs, all of them posts that were never sent. "Staff cancel it" ended wrong in 40 of 884 runs. The giveaway is cancelled, but its button stays on, because nothing repeats the edit of a cancel.
 - **A restart ten minutes late.** Discord no longer recognizes the nonce of a winners post by then. 24 of the 68 winners runs were held for staff and 44 were done once.
 - **A hidden channel history.** A bot without Read Message History or View Channel can't find its own message. The button or menu of a lost message then refuses everyone, as on main. Nothing was repeated.
 
@@ -76,7 +76,6 @@ The kill runs don't cover a search that is disturbed, for example by a 503, a ra
 
 - **#3498:** a restart during a level-up skips the role until the next level.
 - **#3499:** what to do with a post that was saved but never sent. Today it is dropped or held, never sent again. That is a choice for the owner.
-- **LFG join:** after a restart the post shows the old list of members until the next change. #3697 proposes a fix.
 - **A click during the countdown edits.** The bot makes one Discord call at a time, and a click waits 2.5 seconds for its turn. If Discord is slow and a round has several countdown edits, the click can get no answer. Main does the same.
 
 ## Not tested
