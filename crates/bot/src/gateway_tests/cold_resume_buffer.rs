@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use twilight_model::channel::Channel;
 use two_bot::voice_rooms::{RoomWrites, VoiceEventSink, VoiceRuntime, WriteGuard};
 use two_bot_core::onboarding::{EVENT_CHANNEL_ROUTED, SESSION_SELECT_ID};
+use two_bot_core::send_admission::{PgSendAdmission, SendAdmission as _};
 use two_bot_core::voice_rooms::CreatorChannel;
 use two_bot_core::voice_text_channel::TextChannelPlan;
 use two_bot_core::{ClassifierConfig, InteractionRouter, RouterGates};
@@ -29,6 +30,8 @@ use crate::voice_snapshot::{new_shared_cache, read_voice_total};
 
 const HOME: &str = "444444444444444444";
 const HOME_ID: u64 = 444_444_444_444_444_444;
+/// Another server that the bot is in.
+const OTHER: &str = "555555555555555555";
 const EVENT: &str = "1546451670500642999";
 const EVENT_ID: u64 = 1_546_451_670_500_642_999;
 const JOINED: &str = "2026-01-01T00:00:00.000000+00:00";
@@ -104,6 +107,12 @@ struct World {
     between_sessions: bool,
     /// No session before this one can be resumed.
     oldest: usize,
+    /// A new session lists [`OTHER`] too.
+    in_other: bool,
+    /// Discord answers an acknowledgement this long after it got it.
+    slow_acks: Duration,
+    /// The bot's calls to Discord share one lane, as in production.
+    one_lane: bool,
 }
 
 impl World {
@@ -160,6 +169,14 @@ impl World {
             "joined_at":wire_now()
         });
         self.push(session, "GUILD_MEMBER_ADD", join);
+    }
+
+    /// The bot is in this server, and it is available.
+    fn server(&mut self, session: usize, id: &str) {
+        let guild = include_str!("../../tests/fixtures/voice_guild.json")
+            .replace("\"100\"", &format!("\"{id}\""));
+        let guild = serde_json::from_str(&guild).unwrap();
+        self.push(session, "GUILD_CREATE", guild);
     }
 
     fn choose(&mut self, session: usize, id: u64) {
@@ -325,12 +342,15 @@ impl Discord {
                 world.sessions.push(Vec::new());
                 world.written.push(0);
                 let mut hello = ready(&self.url, &format!("session-{session}"));
-                hello["d"]["guilds"] = json!([{"id":HOME,"unavailable":true}]);
+                let servers = &[HOME, OTHER][..1 + usize::from(world.in_other)];
+                hello["d"]["guilds"] = servers
+                    .iter()
+                    .map(|id| json!({"id":id,"unavailable":true}))
+                    .collect();
                 world.push(session, "READY", hello["d"].take());
-                let guild = include_str!("../../tests/fixtures/voice_guild.json")
-                    .replace("\"100\"", &format!("\"{HOME}\""));
-                let guild = serde_json::from_str(&guild).unwrap();
-                world.push(session, "GUILD_CREATE", guild);
+                for id in servers {
+                    world.server(session, id);
+                }
                 Some((session, 0))
             }
             Some(6) => {
@@ -376,7 +396,7 @@ impl Discord {
 }
 
 /// Discord's REST API. It accepts one acknowledgement per press.
-async fn rest() -> MockRest {
+async fn rest(world: Arc<Mutex<World>>) -> MockRest {
     let acknowledged = Mutex::new(std::collections::HashSet::new());
     MockRest::with_responder(move |request| {
         let path = request.path.as_str();
@@ -410,7 +430,7 @@ async fn rest() -> MockRest {
             "PUT" => ScriptedResponse::status(200),
             _ if path.ends_with("/callback") => {
                 if acknowledged.lock().unwrap().insert(path.to_owned()) {
-                    ScriptedResponse::status(204)
+                    ScriptedResponse::status(204).delayed(world.lock().unwrap().slow_acks)
                 } else {
                     ScriptedResponse::json(
                         400,
@@ -596,10 +616,18 @@ impl Bot {
             onboarding_picker: false,
             session_picker: false,
         };
+        let executor = || {
+            let origin = Some(rest.origin());
+            if !discord.see(|world| world.one_lane) {
+                return ActionExecutor::with_proxy(TOKEN.into(), origin).unwrap();
+            }
+            let lane = PgSendAdmission::new(db.pool.clone(), TOKEN).unwrap();
+            ActionExecutor::with_admission(TOKEN.into(), origin, Arc::new(lane)).unwrap()
+        };
         let interactions = Arc::new(InteractionRuntime::with_router(
             InteractionRouter::new(gates),
             db.pool.clone(),
-            ActionExecutor::with_proxy(TOKEN.into(), Some(rest.origin())).unwrap(),
+            executor(),
             0,
             ClassifierConfig::default(),
         ));
@@ -614,7 +642,7 @@ impl Bot {
         ];
         let onboarding = OnboardingRuntime::new(
             db.pool.clone(),
-            ActionExecutor::with_proxy(TOKEN.into(), Some(rest.origin())).unwrap(),
+            executor(),
             &settings
                 .map(|(key, value)| (key.to_owned(), value.to_owned()))
                 .into(),
@@ -686,7 +714,9 @@ impl Down {
             .add_creator(&CreatorChannel::new(HOME_ID, 200))
             .await
             .unwrap();
-        let (discord, rest, memory) = (Discord::new().await, rest().await, Memory::cold(&db));
+        let discord = Discord::new().await;
+        let rest = rest(Arc::clone(&discord.world)).await;
+        let memory = Memory::cold(&db);
         let bot = Bot::start(&db, &discord, &rest, &memory).await;
         memory.recovered().await;
         wait_connected(&bot.state).await;
@@ -839,6 +869,47 @@ impl Down {
             .await
             .unwrap();
         (bot, [hold, stuck])
+    }
+
+    /// The bot reads an RSVP and a choice on the new session past a full queue, and
+    /// that session is not saved until `until_saved` after they were made. `just_before`
+    /// runs right before that.
+    async fn presses_wait_for_the_new_session(
+        &self,
+        memory: &Memory,
+        until_saved: Duration,
+        just_before: impl AsyncFnOnce(),
+    ) -> (Bot, tokio::time::Instant) {
+        let stuck = "CREATE FUNCTION stuck_ready() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                IF NEW.session_id = 'session-1' THEN
+                    PERFORM pg_advisory_xact_lock(3645);
+                END IF;
+                RETURN NEW; END $$;
+            CREATE TRIGGER stuck_ready BEFORE INSERT OR UPDATE ON gateway_sessions
+                FOR EACH ROW EXECUTE FUNCTION stuck_ready();";
+        sqlx::raw_sql(stuck).execute(&self.db.pool).await.unwrap();
+        let mut hold = self.db.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(3645)")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let bot = self.start(memory).await;
+        until("the new session", || self.discord.identifies() == 2).await;
+        let made = self.discord.change(|world| {
+            for id in 0..2 * crate::dispatch::DISPATCH_BACKLOG as u64 {
+                world.say(1, 2_000 + id);
+            }
+            world.press(1, 302..=302);
+            world.choose(1, 312);
+            tokio::time::Instant::now()
+        });
+        tokio::time::sleep_until(made + until_saved - Duration::from_millis(100)).await;
+        just_before().await;
+        assert!(!answers(&self.rest).contains_key(&302), "a crash loses it");
+        assert!(!answers(&self.rest).contains_key(&312), "a crash loses it");
+        tokio::time::sleep_until(made + until_saved).await;
+        hold.rollback().await.unwrap();
+        (bot, made)
     }
 
     /// The RSVP from press `id` cannot finish, nor any after it, for as long as
@@ -1553,6 +1624,146 @@ async fn a_press_behind_a_late_answer_is_still_answered() {
         .await;
 }
 
+/// The new session is saved 2.6 seconds after the presses, and Discord takes 0.6 more
+/// to answer. It got both acknowledgements in time, so both presses count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_that_waited_long_is_still_acknowledged() {
+    let down = Down::alone().await;
+    let memory = Memory::cold(&down.db);
+    let (bot, made) = down
+        .presses_wait_for_the_new_session(&memory, Duration::from_millis(2_600), async || {
+            down.discord
+                .change(|world| world.slow_acks = Duration::from_millis(600));
+        })
+        .await;
+    down.answered(302..=302).await;
+    down.answered(312..=312).await;
+    assert!(made.elapsed() > Duration::from_secs(3), "Discord was slow");
+    down.discord
+        .change(|world| world.slow_acks = Duration::ZERO);
+    let choices = [CHOICE, 312].map(|id| (id, Choice::Routed));
+    down.finish_with(bot, &memory, 0..=0, &choices, "waited long")
+        .await;
+}
+
+/// As above, but the send lane is busy when the wait ends. A press gets it as long
+/// as Discord still takes an acknowledgement, and after that none is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_that_waited_uses_the_lane_only_until_discord_forgets_it() {
+    for (free_at, sent) in [(2_700, true), (3_300, false)] {
+        let down = Down::alone().await;
+        down.discord.change(|world| {
+            world.one_lane = true;
+            world.press_with_resumed = false;
+        });
+        let memory = Memory::cold(&down.db);
+        let lane = PgSendAdmission::new(down.db.pool.clone(), TOKEN).unwrap();
+        let mut held = None;
+        let (bot, made) = down
+            .presses_wait_for_the_new_session(&memory, Duration::from_millis(2_500), async || {
+                held = Some(lane.admit().await.expect("a free lane"));
+            })
+            .await;
+        tokio::time::sleep_until(made + Duration::from_millis(free_at)).await;
+        held.unwrap().complete(None).await.unwrap();
+        down.choices_finished(1).await;
+        memory.recovered().await;
+        down.saved(1).await;
+        // Longer than any acknowledgement may still take.
+        tokio::time::sleep_until(made + Duration::from_secs(6)).await;
+        let callbacks = answering(&down.rest)
+            .into_iter()
+            .filter(|(id, request)| [302, 312].contains(id) && request.path.ends_with("/callback"))
+            .map(|(id, _)| id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected: &[u64] = if sent { &[302, 312] } else { &[] };
+        assert_eq!(
+            callbacks,
+            expected.iter().copied().collect(),
+            "{free_at} ms"
+        );
+        down.acknowledged_in_time();
+        bot.stop().await;
+        down.close().await;
+    }
+}
+
+/// The bot comes back to its own server and to another one while it skips all but
+/// presses. It is out of neither until it has left again after that, and then their
+/// data may go: the skipped returns hold nothing back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skipped_return_does_not_hold_a_later_purge() {
+    let down = Down::alone().await;
+    let logs = crate::tracing_capture::global();
+    let memory = Memory::cold(&down.db);
+    // The last thing the bot saved of both servers is that it left them.
+    for id in [HOME, OTHER] {
+        sqlx::query("INSERT INTO retention_guild_purge_queue (guild_id) VALUES ($1)")
+            .bind(id)
+            .execute(&down.db.pool)
+            .await
+            .unwrap();
+    }
+    let queued = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT guild_id FROM retention_guild_purge_queue
+             WHERE NOT starts_with(guild_id, 'returned:') ORDER BY guild_id",
+        )
+        .fetch_all(&down.db.pool)
+        .await
+        .unwrap()
+    };
+    let both = [HOME, OTHER].map(str::to_owned);
+    let out = || memory.membership.confirmed_absent(&both);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    let fit = crate::gateway::COLD_RESUME_AHEAD;
+    down.discord.change(|world| {
+        world.in_other = true;
+        for id in 0..fit {
+            world.say(0, 1_000 + id);
+        }
+        world.server(0, HOME);
+        world.server(0, OTHER);
+        world.press(0, 301..=301);
+    });
+    down.acknowledged(301).await;
+    assert_eq!(queued().await, both, "nothing is saved yet");
+    assert!(out().is_empty(), "no READY yet");
+    let watch = AtomicU64::new(0);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    tokio::join!(
+        async {
+            while !done.load(Ordering::Acquire) {
+                watch.fetch_max(out().len() as u64, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        },
+        async {
+            hold.rollback().await.unwrap();
+            memory.recovered().await;
+            down.saved(1).await;
+            done.store(true, Ordering::Release);
+        }
+    );
+    assert_eq!(watch.into_inner(), 0, "the bot was never out of either");
+    assert!(logs.text().contains("skipped=2 unread=false"));
+    assert_eq!(queued().await, [""; 0], "the new session's returns count");
+    assert!(out().is_empty(), "the bot is in both");
+
+    down.discord.change(|world| {
+        for id in [HOME, OTHER] {
+            world.push(1, "GUILD_DELETE", json!({"id":id}));
+        }
+    });
+    down.saved(1).await;
+    assert_eq!(queued().await, both);
+    assert!(out().is_empty(), "Discord has not confirmed it");
+    memory.membership.ready_without_servers();
+    assert_eq!(out(), both.iter().cloned().collect(), "both may go");
+    bot.stop().await;
+    down.close().await;
+}
+
 /// The connection has gone silent, so nothing says whether all was read. The bot
 /// opens the new session all the same, and reports what it cannot know.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1563,6 +1774,7 @@ async fn a_silent_connection_does_not_postpone_the_new_session() {
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
     down.answered(BUFFERED).await;
+    let silent = tokio::time::Instant::now();
     down.discord.change(|world| {
         world.in_transit = true;
         world.say(0, 616);
@@ -1573,6 +1785,18 @@ async fn a_silent_connection_does_not_postpone_the_new_session() {
     assert!(saved.elapsed() < Duration::from_secs(5), "{saved:?}");
     assert_eq!(down.lost().await, [member(616)]);
     assert!(logs.text().contains("skipped=0 unread=true"));
+    let opened = down.discord.see(|world| *world.opened_at.last().unwrap());
+    let text = logs.text();
+    let unobserved = text.lines().filter_map(|line| {
+        let (_, rest) = line.split_once("unobserved_ms=")?;
+        rest.split(' ').next()?.parse().ok()
+    });
+    let unobserved = Duration::from_millis(unobserved.max().unwrap());
+    let quiet = opened.duration_since(silent);
+    assert!(
+        unobserved >= quiet,
+        "{unobserved:?} hides part of {quiet:?}"
+    );
     down.finish(bot, &memory, 0..=0, Choice::Routed, "silent connection")
         .await;
 }
