@@ -190,11 +190,14 @@ class PlantedRulesTests(unittest.TestCase):
             bad_nested = "crates/cutover/migrations/0912_nested_volatile.sql"
             (root / bad_nested).write_text(
                 "ALTER TABLE event_store ADD COLUMN trace_key TEXT NOT NULL DEFAULT concat('evt_', gen_random_uuid());\n"
-                "ALTER TABLE event_store ADD COLUMN rand_key TEXT DEFAULT coalesce(null, concat('a', ',', random()::text));\n",
+                "ALTER TABLE event_store ADD COLUMN rand_key TEXT DEFAULT coalesce(null, concat('a', ',', random()::text));\n"
+                "ALTER TABLE event_store ADD COLUMN samples FLOAT8[] DEFAULT ARRAY[0.0, random()];\n"
+                "ALTER TABLE event_store ADD COLUMN sparse FLOAT8[] DEFAULT ARRAY[NULL, random()];\n"
+                "ALTER TABLE event_store ADD COLUMN quoted_id UUID DEFAULT pg_catalog.\"gen_random_uuid\"();\n",
                 encoding="utf-8",
             )
             nested_problems = linter.check_large_table_indexes([bad_nested], root)
-            self.assertEqual(len(nested_problems), 2, nested_problems)
+            self.assertEqual(len(nested_problems), 5, nested_problems)
             self.assertTrue(all("[large-table-volatile-default]" in p for p in nested_problems))
 
             good_const = "crates/cutover/migrations/0910_const_default.sql"
@@ -202,6 +205,7 @@ class PlantedRulesTests(unittest.TestCase):
                 "ALTER TABLE event_store ADD COLUMN flag BOOLEAN NOT NULL DEFAULT FALSE;\n"
                 "ALTER TABLE event_store ADD COLUMN literal_txt TEXT NOT NULL DEFAULT 'gen_random_uuid()';\n"
                 "ALTER TABLE event_store ADD COLUMN seen_at TIMESTAMPTZ NOT NULL DEFAULT now();\n"
+                "ALTER TABLE event_store ADD COLUMN weights FLOAT8[] NOT NULL DEFAULT ARRAY[0.0, 1.0];\n"
                 "ALTER TABLE retention_guild_purge_queue ADD COLUMN rid UUID NOT NULL DEFAULT gen_random_uuid();\n",
                 encoding="utf-8",
             )
@@ -226,14 +230,20 @@ class PlantedRulesTests(unittest.TestCase):
                 linter.normalize_sql("SELECT 'a  b' AS label"),
             )
 
-            extracted = linter.extract_ddl_objects(
+            state = linter.SchemaState()
+            state.run_file(
                 "CREATE UNLOGGED TABLE scratch_box (id BIGINT);\n"
                 "CREATE UNIQUE INDEX idx_scratch ON scratch_box (id);\n"
                 "CREATE INDEX ON scratch_box (id);\n"
             )
-            self.assertIn(("table", "scratch_box"), extracted)
-            self.assertIn(("index", "idx_scratch"), extracted)
-            self.assertNotIn(("index", "on"), extracted)
+            self.assertEqual(
+                sorted(state.defs),
+                [
+                    ("index", "public", "idx_scratch"),
+                    ("index", "public", "scratch_box_id_idx"),
+                    ("table", "public", "scratch_box"),
+                ],
+            )
 
     def test_last_20_good_migrations_pass_all_rules(self):
         lock = json.loads((ROOT / "migrations.lock").read_text(encoding="utf-8"))
@@ -256,6 +266,242 @@ class PlantedRulesTests(unittest.TestCase):
         self.assertEqual(squawk_problems, [], f"squawk failures on last 20: {squawk_problems}")
         self.assertEqual(index_problems, [], f"index failures on last 20: {index_problems}")
         self.assertEqual(rollback_problems, [], f"rollback failures on last 20: {rollback_problems}")
+
+
+WEB_SQL = """CREATE SCHEMA IF NOT EXISTS web_v1;
+CREATE OR REPLACE FUNCTION web_v1._iso(t timestamptz) RETURNS text
+  LANGUAGE sql IMMUTABLE STRICT AS $fn$ SELECT to_char(t, 'YYYY') $fn$;
+CREATE OR REPLACE VIEW web_v1.members AS SELECT 1 AS member_id;
+CREATE OR REPLACE VIEW web_v1.upcoming_events AS SELECT 1 AS event_id, 2 AS starts_at;
+CREATE OR REPLACE VIEW web_v1.next_event AS
+SELECT ue.* FROM web_v1.upcoming_events ue ORDER BY ue.starts_at LIMIT 1;
+UPDATE web_contract_meta SET contract_version = '1.3' WHERE singleton AND contract_version = '1.2';
+"""
+NEW_MEMBERS = "CREATE OR REPLACE VIEW web_v1.members AS SELECT 2 AS member_id"
+MEMBERS_EDITED = WEB_SQL.replace("SELECT 1 AS member_id", "SELECT 2 AS member_id")
+VERSION_EDITED = WEB_SQL + (
+    "UPDATE web_contract_meta SET contract_version = '1.4' WHERE singleton AND contract_version = '1.3';\n"
+)
+VIEW_ADDED = WEB_SQL + "CREATE OR REPLACE VIEW web_v1.extra AS SELECT 5 AS n;\n"
+GRANT = "GRANT SELECT ON web_v1.members TO app;\n"
+NEW_ISO = (
+    "CREATE OR REPLACE FUNCTION web_v1._iso(t timestamptz) RETURNS text LANGUAGE sql IMMUTABLE STRICT{} "
+    "AS $fn$ SELECT to_char(t, 'YYYY') $fn$;"
+)
+VIEW_GUARD = (
+    "EXISTS (SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = web AND c.relname = view_name)"
+)
+REPLACE_IN_LOOP = (
+    "EXECUTE format('CREATE OR REPLACE VIEW %I.%I AS ', web, view_name) "
+    "|| replace(definition, 'web_v1', quote_ident(web));"
+)
+
+
+def do_block(body):
+    return f"DO $m$ BEGIN {body} END $m$;"
+
+
+def view_loop(body, rows="('members', $v$SELECT 2 AS member_id$v$)"):
+    """The 0515_two_rank_web_views.sql shape."""
+    return (
+        "DO $m$ DECLARE web text := CASE current_schema() WHEN 'public' THEN 'web_v1' "
+        "ELSE current_schema() || '_web_v1' END; view_name text; definition text; "
+        f"BEGIN FOR view_name, definition IN VALUES {rows} LOOP {body} END LOOP; END $m$;"
+    )
+
+
+class UnappliedDefinitionTests(unittest.TestCase):
+    """Each verdict here was checked against PostgreSQL 18: migrated database versus the edited file."""
+
+    def gaps(self, before, after, *migrations):
+        return linter.unapplied_definitions("sql/web_v1.sql", before, after, migrations)[0]
+
+    def check(self, before, after, refused=(), accepted=()):
+        for sql in refused:
+            with self.subTest(refused=sql):
+                self.assertNotEqual(self.gaps(before, after, sql), [])
+        for sql in accepted:
+            with self.subTest(accepted=sql):
+                self.assertEqual(self.gaps(before, after, sql), [])
+
+    def test_a_replacement_that_may_not_run_is_refused(self):
+        self.check(
+            WEB_SQL,
+            MEMBERS_EDITED,
+            refused=[
+                do_block(f"IF false THEN EXECUTE '{NEW_MEMBERS}'; END IF;"),
+                do_block(f"IF false THEN {NEW_MEMBERS}; END IF;"),
+                do_block(f"IF true THEN NULL; ELSE {NEW_MEMBERS}; END IF;"),
+                do_block(f"IF current_schema() = 'public' THEN RETURN; END IF; EXECUTE '{NEW_MEMBERS}';"),
+                do_block(f"BEGIN EXECUTE '{NEW_MEMBERS}'; PERFORM 1/0; EXCEPTION WHEN others THEN NULL; END;"),
+                do_block(f"FOR i IN 1..0 LOOP {NEW_MEMBERS}; END LOOP;"),
+                do_block(f"WHILE false LOOP {NEW_MEMBERS}; END LOOP;"),
+                do_block(f"CASE 1 WHEN 2 THEN {NEW_MEMBERS}; ELSE NULL; END CASE;"),
+                do_block(f"<<b>> BEGIN EXIT b; {NEW_MEMBERS}; END;"),
+                do_block(f"EXECUTE '{NEW_MEMBERS}' || ' WHERE false';"),
+                do_block(f"IF to_regclass('web_v1.members') IS NULL THEN {NEW_MEMBERS}; END IF;"),
+                f"CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $f$ BEGIN EXECUTE '{NEW_MEMBERS}'; END $f$;",
+                view_loop(f"IF false AND {VIEW_GUARD} THEN {REPLACE_IN_LOOP} END IF;"),
+                view_loop(f"web := 'other'; {REPLACE_IN_LOOP}"),
+                view_loop(REPLACE_IN_LOOP.replace("replace(definition,", "replace('SELECT 1 AS member_id',")),
+                view_loop(REPLACE_IN_LOOP, "('next_event', 'SELECT 1'), ('members', 'SELECT 2 AS member_id') LIMIT 1"),
+            ],
+            accepted=[
+                f"{NEW_MEMBERS};",
+                do_block(f"{NEW_MEMBERS};"),
+                do_block(f"EXECUTE '{NEW_MEMBERS}';"),
+                do_block(f"IF to_regclass('web_v1.members') IS NOT NULL THEN {NEW_MEMBERS}; END IF;"),
+                view_loop(REPLACE_IN_LOOP),
+                view_loop(f"IF {VIEW_GUARD} THEN {REPLACE_IN_LOOP} END IF;"),
+            ],
+        )
+
+    def test_a_view_guard_does_not_create_a_new_view(self):
+        create = "CREATE OR REPLACE VIEW web_v1.extra AS SELECT 5 AS n;"
+        self.check(
+            WEB_SQL,
+            VIEW_ADDED,
+            refused=[
+                view_loop(f"IF {VIEW_GUARD} THEN {REPLACE_IN_LOOP} END IF;", "('extra', $v$SELECT 5 AS n$v$)"),
+                do_block(f"IF to_regnamespace('nope') IS NOT NULL THEN {create} END IF;"),
+            ],
+            accepted=[
+                do_block(f"IF to_regnamespace('web_v1') IS NOT NULL THEN {create} END IF;"),
+                do_block(f"IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'web_v1') THEN {create} END IF;"),
+            ],
+        )
+
+    def test_a_replacement_that_is_undone_later_is_refused(self):
+        self.check(
+            WEB_SQL,
+            MEMBERS_EDITED,
+            refused=[
+                f"{NEW_MEMBERS};\n{undo}"
+                for undo in (
+                    NEW_MEMBERS.replace("2 AS", "1 AS") + ";",
+                    "ALTER VIEW web_v1.members RENAME TO members_x;",
+                    "ALTER TABLE web_v1.members RENAME TO members_x;",
+                    "ALTER SCHEMA web_v1 RENAME TO web_v9;",
+                    "DROP SCHEMA web_v1 CASCADE;",
+                    do_block("EXECUTE 'DROP VIEW web_v1.' || (SELECT 'members');"),
+                )
+            ]
+            + [
+                f"SAVEPOINT s; {NEW_MEMBERS}; ROLLBACK TO SAVEPOINT s;",
+                'CREATE OR REPLACE VIEW web_v1."Members" AS SELECT 2 AS member_id;',
+                "SET LOCAL search_path = web_v1; CREATE OR REPLACE TEMP VIEW members AS SELECT 2 AS member_id;",
+            ],
+            accepted=[do_block("IF current_user = 'app' THEN DROP VIEW web_v1.members; END IF;") + f"\n{NEW_MEMBERS};"],
+        )
+
+    def test_a_change_to_a_definition_the_file_leaves_alone_is_refused_for_the_whole_change(self):
+        before = WEB_SQL + GRANT
+        after = before.replace("ORDER BY ue.starts_at LIMIT 1", "ORDER BY ue.starts_at DESC LIMIT 1")
+        next_event = (
+            "CREATE OR REPLACE VIEW web_v1.next_event AS "
+            "SELECT ue.* FROM web_v1.upcoming_events ue ORDER BY ue.starts_at DESC LIMIT 1;\n"
+        )
+        upcoming = "CREATE VIEW web_v1.upcoming_events AS SELECT 1 AS event_id, 2 AS starts_at;\n"
+        old_members = "CREATE VIEW web_v1.members AS SELECT 1 AS member_id;\n"
+        moved = f"ALTER VIEW web_v1.members RENAME TO moved; {old_members}"
+        unresolved = "EXECUTE 'CREATE VIEW ' || (SELECT 'public') || '.unrelated AS SELECT 1';"
+        refused = [
+            f"{NEW_MEMBERS};\n",
+            do_block(f"IF 1 = 1 THEN {NEW_MEMBERS}; END IF;"),
+            do_block("EXECUTE '" + NEW_MEMBERS.replace("web_v1", "' || (SELECT 'web_v1') || '") + "';"),
+            # SQL the linter cannot resolve does not hide the change that ran before it.
+            f"{NEW_MEMBERS};\n" + do_block(unresolved),
+            do_block(f"IF 1 = 1 THEN {NEW_MEMBERS}; {unresolved} END IF;"),
+            # The privileges stay with the renamed view.
+            moved,
+        ]
+        accepted = [do_block(unresolved), moved + GRANT]
+        self.check(before, after, [sql + next_event for sql in refused], [sql + next_event for sql in accepted])
+        for sql in refused:
+            with self.subTest(split_commit=sql):
+                gaps, _ = linter.unapplied_definitions("f", before, after, [sql + next_event], whole_change=False)
+                self.assertEqual(gaps, [])
+
+        # CASCADE also drops next_event, which reads upcoming_events.
+        dropped = f"{NEW_MEMBERS};\nDROP VIEW web_v1.upcoming_events CASCADE;\n{upcoming}"
+        self.check(WEB_SQL, MEMBERS_EDITED, [dropped], [dropped + next_event.replace(" DESC", "")])
+
+    def test_a_star_view_is_replaced_after_the_view_it_reads(self):
+        upcoming = (
+            "CREATE OR REPLACE VIEW web_v1.upcoming_events AS "
+            "SELECT 1 AS event_id, 2 AS starts_at, 3 AS extra;\n"
+        )
+        next_event = (
+            "CREATE OR REPLACE VIEW web_v1.next_event AS "
+            "SELECT ue.* FROM web_v1.upcoming_events ue ORDER BY ue.starts_at LIMIT 1;\n"
+        )
+        self.check(
+            WEB_SQL,
+            WEB_SQL.replace("2 AS starts_at;", "2 AS starts_at, 3 AS extra;"),
+            refused=[upcoming, next_event + upcoming],
+            accepted=[upcoming + next_event],
+        )
+
+    def test_function_options_are_part_of_the_function(self):
+        option = " SET search_path = pg_catalog, pg_temp"
+        self.check(
+            WEB_SQL,
+            WEB_SQL.replace("STRICT AS", f"STRICT{option} AS"),
+            refused=[
+                NEW_ISO.format(""),
+                NEW_ISO.format(" SET search_path = pg_catalog, public"),
+                NEW_ISO.format(option) + " ALTER FUNCTION web_v1._iso(timestamptz) RESET ALL;",
+            ],
+            accepted=[NEW_ISO.format(option)],
+        )
+        # Another argument type adds an overload and leaves the old function for the views that call it.
+        self.check(
+            WEB_SQL,
+            WEB_SQL.replace("_iso(t timestamptz)", "_iso(t timestamp)"),
+            refused=[NEW_ISO.format("").replace("(t timestamptz)", "(t timestamp)")],
+        )
+
+    def test_contract_version_update_must_match_the_version_before_it(self):
+        update = "UPDATE web_contract_meta SET contract_version = '1.4'"
+        self.check(
+            WEB_SQL,
+            VERSION_EDITED,
+            refused=[
+                f"{update} WHERE singleton AND contract_version = '1.2';",
+                f"{update} WHERE contract_version IN ('1.0', '1.1');",
+                f"{update} WHERE NOT singleton;",
+                f"SELECT '{update.replace(chr(39), chr(39) * 2)}';",
+                f"{update}; INSERT INTO web_contract_meta (contract_version) VALUES ('1.3') "
+                "ON CONFLICT (singleton) DO UPDATE SET contract_version = EXCLUDED.contract_version;",
+            ],
+            accepted=[f"{update} WHERE singleton AND contract_version = '1.3';", f"{update};"],
+        )
+
+    def test_grants_are_compared_by_object_privilege_and_grantee(self):
+        self.check(
+            WEB_SQL + GRANT,
+            WEB_SQL,
+            refused=[
+                "GRANT USAGE ON SCHEMA web_v1 TO app;",
+                "REVOKE SELECT ON web_v1.members FROM ops;",
+                "REVOKE INSERT ON web_v1.members FROM app;",
+                "REVOKE SELECT ON web_v1.next_event FROM app;",
+            ],
+            accepted=["REVOKE SELECT ON web_v1.members FROM app;", "REVOKE ALL ON TABLE web_v1.members FROM app;"],
+        )
+        self.check(
+            WEB_SQL,
+            MEMBERS_EDITED + GRANT,
+            refused=[
+                f"{NEW_MEMBERS};",
+                f"{NEW_MEMBERS}; GRANT SELECT ON web_v1.members TO ops;",
+                f"{NEW_MEMBERS}; {GRANT} REVOKE ALL ON ALL TABLES IN SCHEMA web_v1 FROM app;",
+            ],
+            accepted=[f"{NEW_MEMBERS}; {GRANT}"],
+        )
+        recreated = "DROP VIEW web_v1.members; CREATE VIEW web_v1.members AS SELECT 2 AS member_id;"
+        self.check(WEB_SQL + GRANT, MEMBERS_EDITED + GRANT, refused=[recreated], accepted=[f"{recreated} {GRANT}"])
 
 
 class StagedCommitTests(unittest.TestCase):
@@ -648,6 +894,83 @@ class StagedCommitTests(unittest.TestCase):
         self.assertNotEqual(res_del.returncode, 0)
         self.assertIn("watched contract SQL file was deleted", res_del.stderr)
         self.assertNotEqual(self._ci_check(base_after).returncode, 0)
+
+    def _edit_web_sql(self, old, new):
+        for rel in ("sql/web_v1.sql", "crates/store/sql/web_v1.sql"):
+            text = (self.root / rel).read_text(encoding="utf-8")
+            self.assertIn(old, text)
+            (self.root / rel).write_text(text.replace(old, new), encoding="utf-8")
+            run("git", "add", rel, cwd=self.root)
+
+    def _assert_refused(self, expected):
+        res, _ = self._commit("refused")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(expected, res.stderr)
+        ci = self._ci_check(self.base_sha)
+        self.assertNotEqual(ci.returncode, 0)
+        self.assertIn(expected, ci.stderr)
+
+    def _assert_accepted(self):
+        res, _ = self._commit("accepted")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        ci = self._ci_check(self.base_sha)
+        self.assertEqual(ci.returncode, 0, ci.stdout + ci.stderr)
+
+    def test_a_replacement_that_never_runs_is_refused_at_commit_and_in_ci(self):
+        self._edit_web_sql("SELECT 1 AS member_id;", "SELECT 2 AS member_id;")
+        replace = "EXECUTE 'CREATE OR REPLACE VIEW web_v1.members AS SELECT 2 AS member_id';"
+        rel = "crates/cutover/migrations/0002_members.sql"
+        self._add_migration(rel, f"DO $m$\nBEGIN\n  IF false THEN\n    {replace}\n  END IF;\nEND\n$m$;\n")
+        self._assert_refused("view web_v1.members cannot be verified")
+        self._add_migration(rel, f"DO $m$\nBEGIN\n  {replace}\nEND\n$m$;\n")
+        self._assert_accepted()
+
+    def test_store_migrations_apply_after_cutover_migrations(self):
+        self._edit_web_sql("SELECT 1 AS member_id;", "SELECT 2 AS member_id;")
+        (self.root / "crates/store/migrations").mkdir()
+        view = "CREATE OR REPLACE VIEW web_v1.members AS SELECT {} AS member_id;\n"
+        cutover, store = "crates/cutover/migrations/0003_members.sql", "crates/store/migrations/0002_members.sql"
+        self._add_migration(cutover, view.format(2))
+        self._add_migration(store, view.format(1))
+        self._assert_refused("view web_v1.members")
+        self._add_migration(cutover, view.format(1))
+        self._add_migration(store, view.format(2))
+        self._assert_accepted()
+
+    def test_a_contract_file_can_be_retired_with_its_view(self):
+        rel = "sql/retired_view.sql"
+        (self.root / rel).write_text("CREATE OR REPLACE VIEW web_v1.retired AS SELECT 1 AS n;\n", encoding="utf-8")
+        run("git", "add", rel, cwd=self.root)
+        run("git", "commit", "-q", "--no-verify", "-m", "add view", cwd=self.root)
+        self.base_sha = run("git", "rev-parse", "HEAD", cwd=self.root).stdout.strip()
+        run("git", "rm", "-q", rel, cwd=self.root)
+        migration = "crates/cutover/migrations/0002_retire.sql"
+        self._add_migration(migration, "DROP VIEW IF EXISTS public.retired;\n")
+        self._assert_refused("removed view web_v1.retired was not dropped")
+        self._add_migration(migration, "-- rollback-safe-drop: retired\nDROP VIEW web_v1.retired;\n")
+        self._assert_accepted()
+
+    def test_an_index_dropped_or_renamed_earlier_can_be_created_again(self):
+        for name, sql in {
+            "0002_indexes.sql": "CREATE INDEX idx_dropped ON notes (id);\nCREATE INDEX idx_renamed ON notes (id);\n"
+            "CREATE INDEX idx_kept ON notes (id);\n",
+            "0003_indexes.sql": "DROP INDEX IF EXISTS idx_dropped;\nALTER INDEX idx_renamed RENAME TO idx_other;\n",
+        }.items():
+            self._add_migration(f"crates/cutover/migrations/{name}", sql)
+        run("git", "commit", "-q", "--no-verify", "-m", "history", cwd=self.root)
+        self.base_sha = run("git", "rev-parse", "HEAD", cwd=self.root).stdout.strip()
+
+        create = "".join(f"CREATE INDEX IF NOT EXISTS {n} ON notes (body);\n" for n in ("idx_dropped", "idx_renamed"))
+        kept = "CREATE INDEX IF NOT EXISTS idx_kept ON notes (body);\n"
+        rel, migration = "sql/notes.sql", "crates/cutover/migrations/0004_indexes.sql"
+        (self.root / rel).write_text(create + kept, encoding="utf-8")
+        run("git", "add", rel, cwd=self.root)
+        self._add_migration(migration, create + kept)
+        self._assert_refused("idx_kept is a no-op because that index already exists")
+        (self.root / rel).write_text(create, encoding="utf-8")
+        run("git", "add", rel, cwd=self.root)
+        self._add_migration(migration, create)
+        self._assert_accepted()
 
     def test_comment_only_edit_to_web_v1_passes(self):
         original = (self.root / "sql/web_v1.sql").read_text(encoding="utf-8")

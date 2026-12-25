@@ -61,17 +61,33 @@ rules:
   Style, timeout, Postgres 19-only, and blanket drop/rename rules are excluded
   in `.squawk.toml` because they produced no historical fixes or conflicted with
   expand/contract steps.
-- **Unapplied SQL file (`unapplied-sql-file`):** editing or deleting DDL or
+- **Unapplied SQL file (`unapplied-sql-file`):** editing or deleting DDL, grants or
   `web_contract_meta.contract_version` updates in `sql/web_v1.sql`,
   `crates/store/sql/web_v1.sql`, or any non-exempt file under `sql/` or
-  `crates/*/sql/` fails unless the change's migrations produce the exact final
-  definition of every changed view (including `0515`-style dynamic `DO` view
-  loops), function body, table column/constraint, index signature, and
-  `contract_version` update, preserving whitespace inside SQL literals and
-  quoted identifiers. Stale view or function bodies, unrelated table alters,
-  grants alone, wrong column types or defaults, unchanged `CHECK` constraints,
-  no-op `IF NOT EXISTS` statements on pre-existing relations, and later edits
-  that make an earlier migration stale all fail.
+  `crates/*/sql/` fails unless the change's migrations provably produce the
+  exact final definition. The lint runs the migrations in production order (all
+  of `crates/cutover`, then all of `crates/store`) on top of the old file and
+  compares the result with the new file, preserving whitespace inside SQL
+  literals and quoted identifiers. What it cannot prove, it refuses:
+  - Views, functions (with every option and argument type), tables, indexes and
+    comments must end up equal to the file. A later rename, drop, `ROLLBACK` or
+    stale replacement undoes an earlier match.
+  - In a `DO` block, only statements that certainly run count. `IF`, `CASE`,
+    loops, `EXCEPTION` blocks and anything after `RETURN` or `EXIT` do not. The
+    exceptions are a loop over literal `VALUES` rows and the existence guards
+    below. `EXECUTE` counts when its text is built from constants with `||`,
+    `format`, `replace` and `quote_ident`.
+  - A `contract_version` update must match the version before it.
+  - A new `GRANT` needs the same privilege, object and grantee in a migration.
+    Removing a `GRANT` from the file needs the matching `REVOKE`.
+  - A view that selects `*` from a view with new columns must be replaced after
+    it, because PostgreSQL expands `*` when it creates the view.
+  - Any other changed statement must be in a migration word for word.
+  - In CI, the migrations must also leave every definition alone that the file
+    does not change. The commit hook skips this, because the matching file edit
+    may follow in a later commit.
+  - A file whose definitions the migrations drop can be deleted. Neither
+    `web_v1.sql` mirror can.
 - **Supported commit workflows:** stage the watched SQL edit and its applying
   migration in the same commit (works on every branch, including a standalone
   local `main`). On a feature branch ahead of `origin/main` or `main`,
@@ -139,6 +155,11 @@ keeps the old one. `0515_two_rank_web_views.sql` is the pattern: `CREATE OR REPL
 VIEW`, only where the view exists, so owner, grants and columns stay. A test in
 `crates/cutover/tests/support/two_rank_web_views.rs` compares its three views with
 both files.
+
+A database that has not applied the contract yet has no `web_v1` schema, so guard the
+replacement. For an existing view, copy the `pg_class` guard from `0515` or use
+`IF to_regclass('web_v1.<view>') IS NOT NULL THEN`. That guard skips a view that does not
+exist yet, so a new view or function needs `IF to_regnamespace('web_v1') IS NOT NULL THEN`.
 
 ## Existing migration changes
 
