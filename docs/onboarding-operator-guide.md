@@ -524,7 +524,9 @@ the choices in the previous database for the latest.
 - It also repeats the purge if a member is opted out and the restored database still
   has rows about them. Do not add a row to `privacy_opt_outs` by hand. The bot takes
   such a member for opted out already and deletes nothing.
-- It then leaves the member opted out or opted in, as in the previous database.
+- It then leaves the member opted out or opted in, as in the previous database. The
+  receipt it writes has the time of their last opt-out, so a later import keeps what a
+  member did after they opted in again.
 - An opt-out from before XP, streaks, badges, Sparks and lobby cards joined the purge
   [keeps those rows](privacy.md#member-opt-out-per-user-per-guild), and so does the
   command while the member stays opted out. If they opted in again since, it deletes

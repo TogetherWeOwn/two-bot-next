@@ -39,6 +39,7 @@
 pub mod restored;
 pub mod steam_import;
 
+use sqlx::types::time::OffsetDateTime;
 use sqlx::{PgConnection, Postgres, Transaction};
 use two_bot_core::privacy::lock_member_change;
 
@@ -273,7 +274,7 @@ async fn opt_out(
     .bind(member)
     .execute(&mut *tx)
     .await?;
-    write_receipt(&mut tx, guild, member, actor).await?;
+    write_receipt(&mut tx, guild, member, actor, None).await?;
     tx.commit().await?;
     Ok(OptOutOutcome::OptedOut(counts))
 }
@@ -316,19 +317,22 @@ async fn purge(
     Ok(counts)
 }
 
+/// `opted_out_at` is for an opt-out that is repeated later. It is now by default.
 async fn write_receipt(
     tx: &mut Transaction<'_, Postgres>,
     guild: &str,
     member: &str,
     actor: &str,
+    opted_out_at: Option<OffsetDateTime>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor, opted_out_at)
-         VALUES ($1, $2, $3, clock_timestamp())",
+         VALUES ($1, $2, $3, COALESCE($4, clock_timestamp()))",
     )
     .bind(guild)
     .bind(member)
     .bind(actor)
+    .bind(opted_out_at)
     .execute(&mut **tx)
     .await?;
     Ok(())

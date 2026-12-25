@@ -177,6 +177,9 @@ impl Database {
     }
 
     async fn joins(&self, guild: &str, member: &str) {
+        // The time of a join has no microseconds. Without this, it could come out
+        // before an opt-out in the same millisecond.
+        tokio::time::sleep(Duration::from_millis(2)).await;
         let at: String = sqlx::query_scalar(
             "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
         )

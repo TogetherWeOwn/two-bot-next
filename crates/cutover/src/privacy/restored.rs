@@ -139,6 +139,8 @@ struct OptOut {
     pair: Pair,
     /// Since when the member is opted out, unless they opted in again.
     since: Option<OffsetDateTime>,
+    /// When they last opted out. A rollback import skips what they did until then.
+    latest: Option<OffsetDateTime>,
     kept: Vec<&'static str>,
 }
 
@@ -185,6 +187,7 @@ impl Work {
                 work.opt_outs.push(OptOut {
                     pair: pair.clone(),
                     since: opted_out,
+                    latest: purged.copied().max(opted_out),
                     kept,
                 });
             } else if opted_out.is_none() && here_since.is_some_and(|since| purged >= Some(since)) {
@@ -233,7 +236,12 @@ async fn held(
 /// Purge whatever the restored choice is, and leave the latest choice.
 async fn repeat_opt_out(
     db: &CutoverDb,
-    OptOut { pair, since, kept }: &OptOut,
+    OptOut {
+        pair,
+        since,
+        latest,
+        kept,
+    }: &OptOut,
     actor: &str,
 ) -> Result<(), sqlx::Error> {
     let (guild, member) = pair;
@@ -256,7 +264,7 @@ async fn repeat_opt_out(
         .execute(&mut *tx)
         .await?;
     }
-    write_receipt(&mut tx, guild, member, actor).await?;
+    write_receipt(&mut tx, guild, member, actor, *latest).await?;
     tx.commit().await
 }
 
