@@ -1735,6 +1735,44 @@ async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_e
     db.close().await.expect("dispose fixture");
 }
 
+/// A saved warning whose completion could not be recorded must not ask for a
+/// retry: the next `/warn` is a new request and would add a second warning.
+#[tokio::test]
+async fn a_saved_warning_with_a_failed_completion_does_not_ask_for_a_retry() {
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    sqlx::query(
+        "ALTER TABLE moderation_idempotency ADD CONSTRAINT refuse_done CHECK (state <> 'done')",
+    )
+    .execute(db.pool())
+    .await
+    .expect("refuse completion");
+    let mut script = vec![RestResponse::status(200)];
+    script.extend(authority_reads(true));
+    script.push(scripted_json(serde_json::json!(
+        {"user": {"id": "3333", "bot": false}, "roles": []}
+    )));
+    script.push(scripted_json(
+        serde_json::json!({"user": {"id": "4444", "bot": true}, "roles": ["103"]}),
+    ));
+    script.push(RestResponse::status(200));
+    let (mock, origin) = MockRest::start_script(script).await;
+    let runtime = runtime_with_member(member_gates(), origin, db.pool().clone());
+    runtime.on_interaction(&member_slash("warn")).await;
+    let warnings: i64 = sqlx::query_scalar("SELECT count(*) FROM moderation_warnings")
+        .fetch_one(db.pool())
+        .await
+        .expect("warning rows");
+    let reply = mock.deferred_reply()["content"].to_string();
+    mock.shutdown().await;
+    db.close().await.expect("dispose fixture");
+    assert_eq!(warnings, 1, "the warning is saved");
+    assert!(
+        reply.contains("may already") && !reply.contains("failed; try again"),
+        "{reply}"
+    );
+}
+
 #[tokio::test]
 async fn a_completed_kick_replays_after_its_target_left_without_a_denial() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
