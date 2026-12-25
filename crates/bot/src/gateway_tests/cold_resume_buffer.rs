@@ -97,6 +97,9 @@ struct World {
     /// What Discord sends on the first session does not reach the bot for as long
     /// as this lasts.
     in_transit: bool,
+    /// More arrives on the first session just as Discord answers a heartbeat, so it
+    /// follows right behind the answer.
+    behind_answer: bool,
     /// People go on while the bot has neither session open.
     between_sessions: bool,
     /// No session before this one can be resumed.
@@ -172,6 +175,8 @@ fn wire_now() -> String {
 fn member(id: u64) -> String {
     (10_000 + id).to_string()
 }
+
+type Transaction = sqlx::Transaction<'static, sqlx::Postgres>;
 
 #[derive(Clone)]
 struct Discord {
@@ -261,9 +266,20 @@ impl Discord {
                     let Some(text) = message.as_text() else { continue };
                     let packet: Value = serde_json::from_str(text).unwrap();
                     if packet["op"] == 1 {
-                        self.world.lock().unwrap().heartbeats += 1;
+                        self.change(|world| {
+                            world.heartbeats += 1;
+                            if std::mem::take(&mut world.behind_answer) {
+                                world.say(0, 616);
+                                world.press(0, 301..=301);
+                                world.join(0, 626);
+                            }
+                        });
+                        // Goes out in one write with what follows it.
                         let ack = Message::text("{\"op\":11,\"d\":null}".to_owned());
-                        let _ = ws.send(ack).await;
+                        let _ = ws.feed(ack).await;
+                        if stream.is_none() && ws.flush().await.is_err() {
+                            return;
+                        }
                         continue;
                     }
                     if packet["op"] == 6 {
@@ -691,6 +707,13 @@ impl Down {
         .await;
     }
 
+    async fn acknowledged(&self, id: u64) {
+        until(&format!("the acknowledgement of {id}"), || {
+            answers(&self.rest).contains_key(&id)
+        })
+        .await;
+    }
+
     /// Each press got one acknowledgement in time and one final reply, and changed
     /// its member's RSVP once, in the order Discord sent them. A later process got
     /// the presses in `again` once more, and Discord refused to acknowledge those
@@ -772,10 +795,7 @@ impl Down {
 
     /// The start reads its checkpoint, and then every save waits for as long as
     /// the transaction is open.
-    async fn start_with_saves_held(
-        &self,
-        memory: &Memory,
-    ) -> (Bot, sqlx::Transaction<'static, sqlx::Postgres>) {
+    async fn start_with_saves_held(&self, memory: &Memory) -> (Bot, Transaction) {
         self.discord.change(|world| world.hesitates = true);
         let bot = self.start(memory).await;
         until("RESUME", || self.discord.see(|world| world.asked)).await;
@@ -792,9 +812,29 @@ impl Down {
         (bot, hold)
     }
 
+    /// As above. Once those saves go on, the writer gets as far as the buffered
+    /// presses, and then stands still for as long as the second transaction is open.
+    async fn start_with_a_stuck_writer(&self, memory: &Memory) -> (Bot, [Transaction; 2]) {
+        let stuck = "CREATE FUNCTION stuck_save() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                IF NEW.session_id = 'session-0' AND NEW.seq > 11 THEN
+                    PERFORM pg_advisory_xact_lock(3644);
+                END IF;
+                RETURN NEW; END $$;
+            CREATE TRIGGER stuck_save BEFORE UPDATE ON gateway_sessions
+                FOR EACH ROW EXECUTE FUNCTION stuck_save();";
+        sqlx::raw_sql(stuck).execute(&self.db.pool).await.unwrap();
+        let (bot, hold) = self.start_with_saves_held(memory).await;
+        let mut stuck = self.db.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(3644)")
+            .execute(&mut *stuck)
+            .await
+            .unwrap();
+        (bot, [hold, stuck])
+    }
+
     /// The RSVP from press `id` cannot finish, nor any after it, for as long as
     /// this transaction is open.
-    async fn hold_rsvp(&self, id: u64) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    async fn hold_rsvp(&self, id: u64) -> Transaction {
         let mut hold = self.db.pool.begin().await.unwrap();
         sqlx::query(
             "INSERT INTO event_rsvps (guild_id, event_id, user_id, status, responded_at)
@@ -1306,10 +1346,82 @@ async fn events_on_their_way_during_the_save_are_not_lost() {
         .await;
 }
 
-/// The bot is behind when it asks Discord for the end of the old session. More
-/// is sent before it gets to the answer, and that is not lost either.
+/// The writer stands still while more arrives than its queue takes. Presses behind
+/// that are acknowledged all the same, before anything of it is saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn events_behind_a_late_answer_are_not_lost() {
+async fn a_full_queue_during_the_save_does_not_hold_up_a_press() {
+    let down = Down::alone().await;
+    down.log_checkpoints().await;
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.discord.change(|world| {
+        for id in 0..2 * crate::dispatch::DISPATCH_BACKLOG as u64 {
+            world.say(0, 1_000 + id);
+        }
+        world.press(0, 301..=301);
+        world.join(0, 626);
+    });
+    down.acknowledged(301).await;
+    assert_eq!(down.saved_sequence().await, 2, "nothing is saved yet");
+    hold.rollback().await.unwrap();
+    memory.recovered().await;
+    down.saved(1).await;
+    assert_eq!(down.lost().await, [""; 0]);
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "full queue, held")
+        .await;
+}
+
+/// RESUMED is saved, and then the writer stands still behind a full queue. The bot
+/// still reads the old session to its end, opens the new one, and acknowledges the
+/// presses there. When the writer goes on, nothing is missing and all is in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_that_stands_still_holds_up_neither_the_switch_nor_a_press() {
+    let down = Down::alone().await;
+    down.log_checkpoints().await;
+    let memory = Memory::cold(&down.db);
+    let (bot, [hold, stuck]) = down.start_with_a_stuck_writer(&memory).await;
+    let crowd = 2 * crate::dispatch::DISPATCH_BACKLOG as u64;
+    down.discord.change(|world| {
+        for id in 0..crowd {
+            world.say(0, 1_000 + id);
+        }
+        world.press(0, 301..=301);
+        world.join(0, 626);
+    });
+    hold.rollback().await.unwrap();
+    until("the new session", || down.discord.identifies() == 2).await;
+    down.discord.change(|world| {
+        for id in 0..crowd {
+            world.say(1, 2_000 + id);
+        }
+        world.press(1, 302..=302);
+        world.join(1, 627);
+    });
+    down.acknowledged(301).await;
+    down.acknowledged(302).await;
+    assert!(down.saved_sequence().await <= 11, "the writer stands still");
+    stuck.rollback().await.unwrap();
+    memory.recovered().await;
+    down.saved(1).await;
+    assert_eq!(down.lost().await, [""; 0]);
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "stuck writer")
+        .await;
+}
+
+/// More is sent just as Discord marks the end of the old session. It lies right
+/// behind the answer, and is not lost either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_behind_the_answer_are_not_lost() {
+    events_behind_the_answer(0).await;
+}
+
+/// The same while the writer works through more than its queue takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_behind_the_answer_and_a_full_queue_are_not_lost() {
+    events_behind_the_answer(crate::dispatch::DISPATCH_BACKLOG as u64 + 16).await;
+}
+
+async fn events_behind_the_answer(crowd: u64) {
     let down = Down::alone().await;
     down.log_checkpoints().await;
     let slow = "CREATE FUNCTION slow_save() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
@@ -1322,24 +1434,20 @@ async fn events_behind_a_late_answer_are_not_lost() {
     let (bot, hold) = down.start_with_saves_held(&memory).await;
     down.answered(BUFFERED).await;
     down.discord.change(|world| {
-        for id in 0..crate::dispatch::DISPATCH_BACKLOG as u64 + 16 {
+        world.behind_answer = true;
+        for id in 0..crowd {
             world.say(0, 1_000 + id);
         }
     });
     hold.rollback().await.unwrap();
-    until("the heartbeat", || {
-        down.discord.see(|world| world.heartbeats > 0)
+    until("the end of the old session", || {
+        down.discord.identifies() == 2
     })
     .await;
-    down.discord.change(|world| {
-        world.say(0, 616);
-        world.press(0, 301..=301);
-        world.join(0, 626);
-    });
-    down.answered(301..=301).await;
     memory.recovered().await;
+    down.saved(1).await;
     assert_eq!(down.lost().await, [""; 0]);
-    down.finish(bot, &memory, 0..=0, Choice::Routed, "late answer")
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "behind the answer")
         .await;
 }
 
@@ -1468,6 +1576,8 @@ async fn the_new_session_does_not_wait_for(first: u64) {
         "the buffered presses are unfinished"
     );
     hold.rollback().await.unwrap();
+    // What follows is about a press after recovery, not behind this traffic.
+    down.saved(1).await;
     down.finish(bot, &memory, 0..=0, Choice::Routed, "unfinished presses")
         .await;
 }
