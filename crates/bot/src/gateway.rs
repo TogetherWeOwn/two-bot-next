@@ -1204,6 +1204,15 @@ fn hides_member_events(event: &Event, guild: &str) -> bool {
         .is_some_and(|id| id.get().to_string() == guild)
 }
 
+/// Whether this tells the bot who is in its server.
+fn is_list_of(event: &Event, guild: &str) -> bool {
+    use twilight_model::gateway::payload::incoming::GuildCreate;
+    matches!(event, Event::GuildCreate(list) if matches!(
+        list.as_ref(),
+        GuildCreate::Available(server) if server.id.to_string() == guild
+    ))
+}
+
 struct PendingGatewayCommit {
     write: FunnelDispatch,
     deadline: std::time::Duration,
@@ -1507,6 +1516,8 @@ fn apply_dispatch<I: InviteSource>(
     let mut connected: Option<&str> = None;
     let mut onboarding_job = None;
     let mut discord_join = None;
+    let mut left_stay_ms = None;
+    let mut is_server_list = false;
     let disposition = automod.as_ref().and_then(|automod| {
         let (delivery, at) = match (edit, dispatch.as_deref()) {
             (Some(edit), _) => *edit,
@@ -1569,6 +1580,15 @@ fn apply_dispatch<I: InviteSource>(
                 .joined_at
                 .map(|at| (member.user.id.get(), legacy_stamp(at)));
         }
+        // Before the pipeline forgets the member.
+        if let Event::MemberRemove(member) = &dispatch.event {
+            left_stay_ms = pipeline
+                .cache()
+                .member(member.guild_id, member.user.id)
+                .and_then(|member| member.joined_at())
+                .map(|at| at.as_micros() / 1000);
+        }
+        is_server_list = is_list_of(&dispatch.event, store.guild_id());
         audit_events = crate::audit_gateway::translate(
             &dispatch.event,
             pipeline.cache(),
@@ -1785,6 +1805,8 @@ fn apply_dispatch<I: InviteSource>(
     } else {
         let batch = FunnelBatch {
             discord_join,
+            left_stay_ms,
+            is_server_list,
             ..pipeline.handlers().store().take_batch()
         };
         let capture = match (event_capture, extra_capture) {

@@ -28,8 +28,10 @@ use crate::retention::CAPTURE_AUDIT;
 
 #[path = "gateway_funnel_commit.rs"]
 mod funnel_commit;
-use funnel_commit::is_message_milestone;
 pub use funnel_commit::FunnelDispatch;
+#[path = "gateway_two_bots.rs"]
+mod two_bots;
+use two_bots::{is_membership, Share, Turn};
 
 /// A captured feature job, not a second owner of membership funnel facts.
 /// Payloads must contain data only, never credentials or callback tokens.
@@ -789,7 +791,7 @@ impl GatewaySessionStore {
         Ok(())
     }
 
-    /// Find or make room for the row of a save in `session`. Returns its `shard_id`.
+    /// Find or make room for the row of a save in `session`.
     /// Call with the shard's lock held, so that nobody moves the row before the commit.
     ///
     /// Discord can refuse to resume the session of the bot before this one. That bot may
@@ -801,14 +803,14 @@ impl GatewaySessionStore {
         row: &mut Row,
         tx: &mut PgConnection,
         session: &GatewaySession,
-    ) -> Result<i32, sqlx::Error> {
+    ) -> Result<Turn, sqlx::Error> {
         self.hold(row, tx).await?;
         if row.begins(&session.session_id, self.shard_id) {
             self.make_room(row, tx, session).await?;
-            return Ok(self.shard_id);
+            return Ok(Turn::Newest);
         }
         let Row::Held(held) = row else {
-            return Ok(self.shard_id);
+            return Ok(Turn::Newest);
         };
         let found = self.checkpoint(held.place, tx).await?;
         let sequence = match found {
@@ -836,24 +838,19 @@ impl GatewaySessionStore {
         // An earlier version moves the position without the mark.
         let stored = held.stored.clone();
         held.trust = Held::read(held.place, &held.session_id, sequence, stored, Trust::Gap).trust;
-        if held.place != self.shard_id {
-            // Only the newest bot saves joins and leaves. If it has ended, this one has
-            // to start again and take over its session, and gets what that one missed.
-            let newest_runs: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM gateway_sessions
-                     WHERE guild_id = $1 AND shard_id = $2
-                       AND updated_at >= to_timestamp($3::double precision / 1000))",
-            )
-            .bind(&self.guild_id)
-            .bind(self.shard_id)
-            .bind(session.updated_at_ms.saturating_sub(NEWEST_SILENT_MS))
-            .fetch_one(tx)
-            .await?;
-            if !newest_runs {
-                return Err(record_changed());
-            }
+        if held.place == self.shard_id {
+            return Ok(Turn::Newest);
         }
-        Ok(held.place)
+        // Only the newest bot goes on saving joins and leaves. If it has ended, this one
+        // has to start again and take over its session, and gets what that one missed.
+        let has_list_since_ms = self
+            .newest_has_list_since(tx, session.updated_at_ms.saturating_sub(NEWEST_SILENT_MS))
+            .await?
+            .ok_or_else(record_changed)?;
+        Ok(Turn::Older {
+            place: held.place,
+            has_list_since_ms,
+        })
     }
 
     /// Lock the rows of all bots of this shard until `tx` ends.
@@ -1380,6 +1377,7 @@ impl GatewaySessionStore {
             && lifecycle.is_empty()
             && music_departure.is_none()
             && FunnelDispatch::compatible(&batch)
+            && !two_bots::is_shared(&batch)
         {
             let outcomes = self
                 .commit_funnel_group(vec![FunnelDispatch {
@@ -1426,12 +1424,21 @@ impl GatewaySessionStore {
         };
         self.lock_funnel_checkpoint(&mut tx, writes_event_store)
             .await?;
-        let place = self.place_for(&mut row, &mut tx, session).await?;
-        let older = place != self.shard_id;
+        let turn = self.place_for(&mut row, &mut tx, session).await?;
+        let (place, older) = (turn.place(self.shard_id), turn != Turn::Newest);
+        let share = self.share(&mut tx, turn, session, &mut batch).await?;
         if older {
-            only_messages(&mut batch);
+            if let Some(capture) = &mut capture {
+                capture.activity.clear();
+            }
+        }
+        if share == Share::Rest {
             job = job.filter(|job| job.payload.starts_with(INTERACTION));
-            capture = None;
+            // Rows of other dispatches can wait in it.
+            capture = capture.map(|capture| GatewayCapture {
+                activity: capture.activity,
+                ..Default::default()
+            });
             lifecycle = &[];
             music_purge = None;
         }
@@ -1479,11 +1486,24 @@ impl GatewaySessionStore {
             .execute(&mut *tx)
             .await?;
         }
+        if batch.is_server_list {
+            self.note_list(&mut tx, session).await?;
+        }
+        // The newest bot can have saved what happened to the member later.
+        let known = match batch.events.iter().find(|event| is_membership(event)) {
+            Some(event) if older => {
+                self.known_membership(&mut tx, event, batch.left_stay_ms)
+                    .await?
+            }
+            _ => None,
+        };
         let leave = batch
             .events
             .iter()
             .find(|event| event.event_type == EventType::MemberLeave);
-        let ended = match leave {
+        // A member who is back since is in another stay.
+        let is_back = known.as_ref().is_some_and(|known| known.joined_later);
+        let ended = match leave.filter(|_| !is_back) {
             Some(leave) => Some(end_stay(&mut tx, &self.guild_id, leave).await?),
             None => None,
         };
@@ -1665,6 +1685,9 @@ impl GatewaySessionStore {
                 .execute(&mut *tx)
                 .await?;
             }
+        }
+        if let Some(known) = known {
+            self.keep_later_membership(&mut tx, &known).await?;
         }
         let job_id = if let Some(job) = job {
             let queued: i64 = sqlx::query_scalar(
@@ -2044,16 +2067,6 @@ impl GatewaySessionStore {
             .map(|row| milestone_event(guild_id, row))
             .collect()
     }
-}
-
-/// What an older bot still saves: the messages, because Discord can have sent one to it
-/// alone. The newest bot saves the rest, and both would store a leave twice.
-fn only_messages(batch: &mut FunnelBatch) {
-    batch.events.retain(is_message_milestone);
-    batch.bots.clear();
-    batch.snapshots.clear();
-    batch.invite_snapshots.clear();
-    batch.discord_join = None;
 }
 
 /// Insert an event, with its projection and journal entry. False if it has a row.
