@@ -13,7 +13,6 @@ use two_bot_core::{
     MessageLadder, Snowflake, MESSAGE_RUNGS,
 };
 
-use super::two_bots::{only_messages, Turn};
 use super::voice_visits;
 use super::{decode_error, insert_event, milestone_event, GatewaySessionStore, Held, Row};
 use crate::db::{move_milestone_earlier, FunnelWrite};
@@ -442,6 +441,9 @@ impl GatewaySessionStore {
         // the extra round trips further down.
         let alone = row.held().is_none_or(|held| held.place == self.shard_id)
             && !row.begins(&cursor.session_id, self.shard_id);
+        let voice = writes
+            .iter()
+            .any(|write| write.batch.events.iter().any(voice_visits::is_voice));
         if alone
             && !writes
                 .iter()
@@ -451,11 +453,16 @@ impl GatewaySessionStore {
             // the checkpoint is still blocked must leave the transaction open
             // for PostgreSQL to roll back on disconnect.
             let mut tx = self.pool.begin().await?;
+            // An older bot saves voice in a row of its own, so that row does not show it.
+            if voice {
+                self.lock_funnel_checkpoint(&mut tx, false).await?;
+            }
             self.hold(&mut row, &mut tx).await?;
             let next = next(&row, self.shard_id);
-            let received = events_of(&writes);
+            let received = voice.then(|| events_of(&writes));
             let mut batches = events_in(&mut writes);
-            voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut batches).await?;
+            self.keep_one_row_per_half(&mut tx, &cursor, &mut batches)
+                .await?;
             let request = FunnelDispatch::request(&writes);
             let reply = self
                 .write_group(&mut tx, &row, &next, &cursor, request)
@@ -478,7 +485,10 @@ impl GatewaySessionStore {
                 (Some(_), _) => tx.rollback().await?,
             }
             // The row is not as this process left it. A newer bot may have moved it.
-            for (events, received) in events_in(&mut writes).into_iter().zip(received) {
+            for (events, received) in events_in(&mut writes)
+                .into_iter()
+                .zip(received.unwrap_or_default())
+            {
                 *events = received;
             }
         }
@@ -487,10 +497,8 @@ impl GatewaySessionStore {
         self.lock_funnel_checkpoint(&mut tx, false).await?;
         let turn = self.place_for(&mut row, &mut tx, &cursor).await?;
         let place = turn.place(self.shard_id);
-        if turn != Turn::Newest {
-            for write in &mut writes {
-                only_messages(&mut write.batch);
-            }
+        for write in &mut writes {
+            turn.keep_own(write.session.updated_at_ms, &mut write.batch);
         }
         let applied: Option<i64> = sqlx::query_scalar(
             "SELECT seq FROM gateway_sessions
@@ -510,8 +518,8 @@ impl GatewaySessionStore {
         });
         self.settle_message_milestones(&mut tx, fresh.map(|write| &mut write.batch))
             .await?;
-        let mut batches = events_in(&mut writes);
-        voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut batches).await?;
+        self.keep_one_row_per_half(&mut tx, &cursor, &mut events_in(&mut writes))
+            .await?;
         let next = next(&row, place);
         let request = FunnelDispatch::request(&writes);
         let reply = self

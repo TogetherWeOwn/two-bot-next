@@ -302,6 +302,7 @@ impl VoiceSessionTracker {
             can_be_mute: false,
             before_session: rows_before(last, place),
             before_start: LastRows::default(),
+            other_bot_saved: false,
         }
     }
 

@@ -2,8 +2,9 @@
 //!
 //! A `Process` has its own pipeline, memory, Discord session and receipt times, and shares
 //! only the database. It handles a frame in the order of `apply_dispatch`: voice XP, then
-//! `community_facts`, then `events` with the checkpoint. Once a newer process has taken the
-//! saved session, the older one can save no more.
+//! `community_facts`, then `events` with the checkpoint. Once a newer process began a
+//! session, the older one goes on with `events` until the newer one has had its first list
+//! for [`RECEIPT_SKEW_MS`].
 
 use super::{checkpoint, TestDb, RESUME_URL};
 use crate::gateway::{build_pipeline, GatewayPipeline, GatewayState};
@@ -265,27 +266,6 @@ impl Process {
         self.handle(&voice(member, channel), at_ms).await;
     }
 
-    /// Whether it can save this frame. If not, it stores only the voice XP and the
-    /// `community_facts` of the frame.
-    async fn saves(&mut self, member: u64, (channel, at_ms): Frame) -> bool {
-        let saved = match self.try_handle(&voice(member, channel), at_ms).await {
-            Ok(()) => self.try_commit_backlog().await,
-            failed => failed,
-        };
-        saved.map_or_else(
-            |refused| {
-                let refused = refused.to_string();
-                assert!(refused.contains("record changed from outside"), "{refused}");
-                false
-            },
-            |()| true,
-        )
-    }
-
-    async fn ends_refused(mut self, member: u64, frame: Frame) {
-        assert!(!self.saves(member, frame).await, "the save is refused");
-    }
-
     async fn handle(&mut self, event: &Event, at_ms: i64) {
         self.try_handle(event, at_ms).await.unwrap();
     }
@@ -303,7 +283,12 @@ impl Process {
         let mut session = checkpoint(&self.session, self.sequence, RESUME_URL);
         session.updated_at_ms = *T0 + at_ms + self.late_ms;
         let mut batch = self.pipeline.handlers().store().take_batch();
-        if matches!(self.commit, Commit::Dispatch) {
+        batch.is_server_list = crate::gateway::is_list_of(event, GUILD);
+        // The gateway groups only messages and voice.
+        if batch.is_server_list {
+            self.try_commit_backlog().await?;
+        }
+        if batch.is_server_list || matches!(self.commit, Commit::Dispatch) {
             add_other_work(&mut batch);
             let action = self.store.commit_dispatch(&session, batch).await?;
             assert_eq!(action, DispatchAction::Apply);
@@ -314,6 +299,17 @@ impl Process {
             self.try_commit_backlog().await?;
         }
         Ok(())
+    }
+
+    /// A running bot saves its checkpoint also when nothing happens.
+    async fn saves_nothing(&mut self, at_ms: i64) {
+        self.commit_backlog().await;
+        self.sequence += 1;
+        let mut session = checkpoint(&self.session, self.sequence, RESUME_URL);
+        session.updated_at_ms = *T0 + at_ms + self.late_ms;
+        let nothing = FunnelBatch::default();
+        let action = self.store.commit_dispatch(&session, nothing).await;
+        assert_eq!(action.unwrap(), DispatchAction::Apply);
     }
 
     fn verdict(&self, rows: &[VoiceRow]) -> Verdict {
@@ -744,6 +740,16 @@ fn earned_by_both(case: &Case, by_old: usize, connected: usize) -> Vec<i64> {
     vec![5; measured.iter().filter(is_long).count()]
 }
 
+/// Whether the old process gets that frame soon enough after the list of the new one, see
+/// [`connect_after`].
+fn is_shared(case: &Case, connected: usize, frame: usize, late: [i64; 2]) -> bool {
+    let list_ms = match connected {
+        0 => EARLIER,
+        _ => case.frames[connected - 1].1,
+    } + 1;
+    case.frames[frame].1 + late[0] <= list_ms + late[1] + RECEIPT_SKEW_MS
+}
+
 async fn connect_after(new: &mut Process, member: u64, case: &Case, connected: usize) {
     let (channel, at_ms) = match connected {
         0 => (None, EARLIER),
@@ -754,9 +760,8 @@ async fn connect_after(new: &mut Process, member: u64, case: &Case, connected: u
     new.snapshot(Some(list.as_slice()), at_ms + 1).await;
 }
 
-/// The old process stores the first frames. Then the new one takes the saved session, and
-/// both get the next frame. The save of the old one is refused, and the new one gets the
-/// others. A visit shorter than the delay can be stored twice.
+/// The old process stores the first frames. Then the new one begins its session, and both
+/// get the next frame. The new one gets the others. A visit shorter than the delay can be stored twice.
 async fn a_takeover(commit: Commit) {
     with_db(async |db| {
         let mut report = Report::new(SKEW);
@@ -801,12 +806,15 @@ async fn a_takeover(commit: Commit) {
                             new.receive(member, *frame).await;
                         }
                         if old_first {
-                            old.ends_refused(member, case.frames[taken]).await;
+                            new.saves_nothing(case.frames[taken].1).await;
+                            old.receive(member, case.frames[taken]).await;
+                            old.commit_backlog().await;
                             new.receive(member, case.frames[taken]).await;
                         } else {
                             new.receive(member, case.frames[taken]).await;
                             new.commit_backlog().await;
-                            old.ends_refused(member, case.frames[taken]).await;
+                            old.receive(member, case.frames[taken]).await;
+                            old.commit_backlog().await;
                         }
                         for frame in &case.frames[taken + 1..] {
                             new.receive(member, *frame).await;
@@ -819,7 +827,17 @@ async fn a_takeover(commit: Commit) {
                             case.name
                         );
                         let facts = after_takeover(case, taken + 1, connected);
-                        let events = after_takeover(case, taken, connected);
+                        // `events` keeps the first end as it is.
+                        let visit_ms = (case.visits.iter())
+                            .find(|visit| visit.2 == Some(case.frames[taken].1))
+                            .map(|visit| visit.2.unwrap() - visit.1);
+                        // Its own end of that visit is no copy if the new process had one
+                        // before the old one had the start.
+                        let is_late = visit_ms.is_some_and(|ms| ms < late[0] - late[1]);
+                        let old_saves =
+                            (old_first || is_late) && is_shared(case, connected, taken, late);
+                        let by_old = taken + usize::from(old_saves);
+                        let events = after_takeover(case, by_old, connected);
                         let xp = earned_by_both(case, taken + 1, connected);
                         report
                             .check_tables(&db.pool, &[facts, events], &xp, run.clone())
@@ -887,9 +905,9 @@ async fn a_takeover_at_the_same_moment_stores_each_visit_once() {
                         let old_gate = gate.clone();
                         let old = tokio::spawn(async move {
                             old_gate.wait().await;
-                            let has_saved = old.saves(member, case.frames[taken]).await;
+                            old.receive(member, case.frames[taken]).await;
+                            old.commit_backlog().await;
                             old_gate.wait().await;
-                            has_saved
                         });
                         let new = tokio::spawn(async move {
                             gate.wait().await;
@@ -909,20 +927,26 @@ async fn a_takeover_at_the_same_moment_stores_each_visit_once() {
                             }
                             new.commit_backlog().await;
                         });
-                        let has_saved = old.await.unwrap();
+                        old.await.unwrap();
                         new.await.unwrap();
-                        assert!(!(is_taken && has_saved));
                         let facts = after_takeover(case, taken + 1, taken);
-                        let events = after_takeover(case, taken + usize::from(has_saved), taken);
                         let xp = earned_by_both(case, taken + 1, taken);
-                        let run = format!(
-                            "{}, {commit:?}, late {late:?}, taken over after {taken}: \
-                             {is_taken}, the old one saved the next frame: {has_saved}",
-                            case.name
-                        );
-                        report
-                            .check_tables(&db.pool, &[facts, events], &xp, run)
-                            .await;
+                        // Either can save the frame first. After the list, only the new one
+                        // may do so.
+                        let old_saves = !is_taken || is_shared(case, taken, taken, late);
+                        let mut wrong = Vec::new();
+                        for by_old in [taken, taken + usize::from(old_saves)] {
+                            let events = after_takeover(case, by_old, taken);
+                            let expected = [facts.clone(), events];
+                            wrong.push(wrong_rows(&db.pool, member, &report, &expected, &xp).await);
+                        }
+                        if wrong.iter().all(|wrong| !wrong.is_empty()) {
+                            report.wrong.push(format!(
+                                "{}, {commit:?}, late {late:?}, taken over after {taken}: \
+                                 {is_taken} | {wrong:?}",
+                                case.name
+                            ));
+                        }
                     }
                 }
             }
@@ -1112,18 +1136,18 @@ async fn a_visit_that_only_one_process_sees_is_kept() {
     .await;
 }
 
-/// The new process has taken the saved session, and only the old one gets the next frame.
-/// `events` never has that frame. That is a known loss.
+/// The new process has begun its session, and only the old one gets the next frame.
 struct OnlyOld {
     name: &'static str,
     late: [i64; 2],
     stored: &'static [Frame],
-    /// What the new process gets before the old one is refused, and after.
+    /// What the new process gets before the old one gets its frame, and after.
     before: &'static [Step],
-    refused: Frame,
+    late_frame: Frame,
     after: &'static [Step],
     facts: OneTable,
-    events: OneTable,
+    /// `None` is the same as the facts.
+    events: Option<OneTable>,
     seconds: Option<i64>,
     xp: &'static [i64],
 }
@@ -1136,10 +1160,10 @@ const ONLY_OLD: &[OnlyOld] = &[
         late: [0, 0],
         stored: &[(ONE, 0)],
         before: &[Ready(60_100)],
-        refused: (None, 60_500),
+        late_frame: (None, 60_500),
         after: &[Snapshot(None, 61_000)],
         facts: (&[(ONE, 0, Some(60_500))], &[]),
-        events: (&[(ONE, 0, None)], &[]),
+        events: None,
         seconds: None,
         xp: &[5],
     },
@@ -1148,10 +1172,10 @@ const ONLY_OLD: &[OnlyOld] = &[
         late: [0, 0],
         stored: &[],
         before: &[Ready(-400)],
-        refused: (ONE, 0),
+        late_frame: (ONE, 0),
         after: &[Snapshot(ONE, 600), Voice(None, 90_500)],
         facts: (&[(ONE, 0, None)], &[(ONE, 90_500)]),
-        events: (&[], &[(ONE, 90_500)]),
+        events: None,
         seconds: None,
         xp: &[],
     },
@@ -1160,13 +1184,13 @@ const ONLY_OLD: &[OnlyOld] = &[
         late: [0, 0],
         stored: &[(ONE, 0)],
         before: &[Ready(60_100)],
-        refused: (TWO, 60_500),
+        late_frame: (TWO, 60_500),
         after: &[Snapshot(TWO, 61_000), Voice(None, 150_500)],
         facts: (
             &[(ONE, 0, Some(60_500)), (TWO, 60_500, None)],
             &[(TWO, 150_500)],
         ),
-        events: (&[(ONE, 0, None)], &[(TWO, 150_500)]),
+        events: None,
         seconds: None,
         xp: &[5],
     },
@@ -1175,10 +1199,10 @@ const ONLY_OLD: &[OnlyOld] = &[
         late: [LATE, 0],
         stored: &[(ONE, 0)],
         before: &[Ready(150), Snapshot(None, 160), Voice(ONE, 350)],
-        refused: (None, 100),
+        late_frame: (None, 100),
         after: &[Voice(None, 61_350)],
         facts: (&[(ONE, 0, Some(100)), (ONE, 350, Some(61_350))], &[]),
-        events: (&[(ONE, 0, None), (ONE, 350, Some(61_350))], &[]),
+        events: None,
         seconds: None,
         xp: &[5],
     },
@@ -1187,10 +1211,10 @@ const ONLY_OLD: &[OnlyOld] = &[
         late: [LATE, 0],
         stored: &[(ONE, 0)],
         before: &[Ready(90_100), Snapshot(None, 90_110), Voice(ONE, 90_200)],
-        refused: (None, 90_000),
+        late_frame: (None, 90_000),
         after: &[Voice(None, 180_200)],
         facts: (&[(ONE, 0, Some(90_000)), (ONE, 90_200, Some(180_200))], &[]),
-        events: (&[(ONE, 0, None), (ONE, 90_200, Some(180_200))], &[]),
+        events: None,
         seconds: None,
         xp: &[5, 5],
     },
@@ -1206,7 +1230,7 @@ const ONLY_OLD: &[OnlyOld] = &[
             Voice(ONE, 0),
             Voice(None, 60),
         ],
-        refused: (ONE, 0),
+        late_frame: (ONE, 0),
         after: &[Voice(ONE, 3_060), Voice(TWO, 3_120)],
         facts: (
             &[
@@ -1216,14 +1240,7 @@ const ONLY_OLD: &[OnlyOld] = &[
             ],
             &[],
         ),
-        events: (
-            &[
-                (ONE, 0, Some(60)),
-                (ONE, 3_060, Some(3_120)),
-                (TWO, 3_120, None),
-            ],
-            &[],
-        ),
+        events: None,
         seconds: Some(0),
         xp: &[],
     },
@@ -1237,7 +1254,7 @@ const ONLY_OLD: &[OnlyOld] = &[
             Voice(ONE, 0),
             Voice(None, 60),
         ],
-        refused: (ONE, 3_060),
+        late_frame: (ONE, 3_060),
         after: &[Voice(ONE, 3_060), Voice(TWO, 3_120)],
         facts: (
             &[
@@ -1247,14 +1264,7 @@ const ONLY_OLD: &[OnlyOld] = &[
             ],
             &[],
         ),
-        events: (
-            &[
-                (ONE, 0, Some(60)),
-                (ONE, 3_060, Some(3_120)),
-                (TWO, 3_120, None),
-            ],
-            &[],
-        ),
+        events: None,
         seconds: Some(0),
         xp: &[],
     },
@@ -1269,7 +1279,7 @@ const ONLY_OLD: &[OnlyOld] = &[
             Voice(TWO, 1_350),
             Voice(ONE, 1_800),
         ],
-        refused: (TWO, 0),
+        late_frame: (TWO, 0),
         after: &[],
         facts: (
             &[
@@ -1279,10 +1289,7 @@ const ONLY_OLD: &[OnlyOld] = &[
             ],
             &[(TWO, 900)],
         ),
-        events: (
-            &[(TWO, 1_350, Some(1_800)), (ONE, 1_800, None)],
-            &[(TWO, 900)],
-        ),
+        events: None,
         seconds: None,
         xp: &[],
     },
@@ -1297,16 +1304,13 @@ const ONLY_OLD: &[OnlyOld] = &[
             Voice(TWO, 1_350),
             Voice(ONE, 1_800),
         ],
-        refused: (TWO, 1_350),
+        late_frame: (TWO, 1_350),
         after: &[],
         facts: (
             &[(TWO, 1_350, Some(1_800)), (ONE, 1_800, None)],
             &[(TWO, 900)],
         ),
-        events: (
-            &[(TWO, 1_350, Some(1_800)), (ONE, 1_800, None)],
-            &[(TWO, 900)],
-        ),
+        events: None,
         seconds: None,
         xp: &[],
     },
@@ -1315,10 +1319,11 @@ const ONLY_OLD: &[OnlyOld] = &[
         late: [0, LATE],
         stored: &[(ONE, 0)],
         before: &[Ready(508), Voice(ONE, 510), Voice(None, 570)],
-        refused: (None, 450),
+        late_frame: (None, 450),
         after: &[Snapshot(None, 1_570), Voice(TWO, 3_570)],
         facts: (&[(ONE, 0, Some(570)), (TWO, 3_570, None)], &[]),
-        events: (&[(ONE, 0, None), (TWO, 3_570, None)], &[(ONE, 570)]),
+        // `events` keeps the first end as it is.
+        events: Some((&[(ONE, 0, None), (TWO, 3_570, None)], &[(ONE, 570)])),
         seconds: Some(0),
         xp: &[],
     },
@@ -1332,7 +1337,7 @@ const ONLY_OLD: &[OnlyOld] = &[
             Voice(ONE, 510),
             Voice(None, 570),
         ],
-        refused: (None, 450),
+        late_frame: (None, 450),
         after: &[Voice(TWO, 3_570)],
         facts: (
             &[
@@ -1342,10 +1347,7 @@ const ONLY_OLD: &[OnlyOld] = &[
             ],
             &[],
         ),
-        events: (
-            &[(ONE, 0, None), (ONE, 510, Some(570)), (TWO, 3_570, None)],
-            &[],
-        ),
+        events: None,
         seconds: None,
         xp: &[],
     },
@@ -1356,17 +1358,114 @@ const ONLY_OLD: &[OnlyOld] = &[
         late: [7, 0],
         stored: &[(ONE, 0)],
         before: &[Ready(9_658)],
-        refused: (None, 4_800),
+        late_frame: (None, 4_800),
         after: &[Snapshot(ONE, 9_659), Voice(TWO, 9_660)],
         facts: (&[(ONE, 0, Some(4_800)), (TWO, 9_660, None)], &[]),
-        events: (&[(ONE, 0, None), (TWO, 9_660, None)], &[(ONE, 9_660)]),
+        events: None,
         seconds: None,
         xp: &[],
     },
 ];
 
+/// Discord has begun the session of the new process, but makes the list only after some of
+/// the frames. The old process gets all of them, and the new one those after the list.
 #[tokio::test]
-async fn a_frame_that_only_the_refused_process_gets_is_not_in_events() {
+async fn the_old_process_stores_the_visits_until_the_list_of_the_new_one() {
+    with_db(async |db| {
+        let mut report = Report::new(SKEW);
+        for case in CASES.iter().chain(QUICK_CASES) {
+            for commit in COMMITS {
+                for listed in 0..=case.frames.len() {
+                    for old_first in [true, false] {
+                        let member = report.next_member();
+                        let mut old = Process::start(&db.pool, 0, commit).await;
+                        old.snapshot(Some(&[]), EARLIER).await;
+                        old.commit_backlog().await;
+                        let mut new = Process::connect(&db.pool, -500, SKEW, commit).await;
+                        for frame in &case.frames[..listed] {
+                            new.saves_nothing(frame.1).await;
+                            old.receive(member, *frame).await;
+                            old.commit_backlog().await;
+                        }
+                        let (room, at_ms) = match listed {
+                            0 => (None, -400),
+                            _ => case.frames[listed - 1],
+                        };
+                        let list = room.map(|_| (member, room));
+                        new.snapshot(Some(list.as_slice()), at_ms + 1).await;
+                        new.commit_backlog().await;
+                        for frame in &case.frames[listed..] {
+                            let order = match old_first {
+                                true => [&mut old, &mut new],
+                                false => [&mut new, &mut old],
+                            };
+                            for process in order {
+                                process.receive(member, *frame).await;
+                                process.commit_backlog().await;
+                            }
+                        }
+                        let in_time =
+                            |frame: &&Frame| frame.1 <= at_ms + 1 + SKEW + RECEIPT_SKEW_MS;
+                        // `events` keeps the first end as it is.
+                        let by_old = match old_first {
+                            true => case.frames.iter().filter(in_time).count().max(listed),
+                            false => listed,
+                        };
+                        let facts = after_takeover(case, case.frames.len(), listed);
+                        let events = after_takeover(case, by_old, listed);
+                        let xp = earned_by_both(case, case.frames.len(), listed);
+                        let run = format!(
+                            "{} | {commit:?}, list after {listed}, old first {old_first}",
+                            case.name
+                        );
+                        report
+                            .check_tables(&db.pool, &[facts, events], &xp, run)
+                            .await;
+                    }
+                }
+            }
+        }
+        report.finish();
+    })
+    .await;
+}
+
+/// Before the new process has its list, the old one stores nothing for a member who opted
+/// out, and goes on with other members.
+#[tokio::test]
+async fn an_opt_out_holds_for_voice_before_the_list() {
+    with_db(async |db| {
+        let mut report = Report::new(SKEW);
+        for commit in COMMITS {
+            let [member, other] = [report.next_member(), report.next_member()];
+            let mut old = Process::start(&db.pool, 0, commit).await;
+            old.snapshot(Some(&[]), EARLIER).await;
+            old.commit_backlog().await;
+            let _new = Process::connect(&db.pool, -500, SKEW, commit).await;
+            sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+                .bind(GUILD)
+                .bind(member.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            for frame in [(ONE, 0), (None, 90_500)] {
+                old.receive(member, frame).await;
+                old.receive(other, frame).await;
+            }
+            old.commit_backlog().await;
+            assert!(stored(&db.pool, member, "events").await.is_empty());
+            assert_eq!(
+                stored(&db.pool, other, "events").await.len(),
+                2,
+                "{commit:?}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_frame_that_only_the_old_process_gets_is_stored() {
     with_db(async |db| {
         let mut report = Report::new(LATE);
         for row in ONLY_OLD {
@@ -1381,11 +1480,13 @@ async fn a_frame_that_only_the_refused_process_gets_is_not_in_events() {
                 let new = Process::boot(&db.pool, row.late[1], commit).await;
                 let mut new = run_steps(&db.pool, new, member, row.before).await;
                 new.commit_backlog().await;
-                old.ends_refused(member, row.refused).await;
+                old.receive(member, row.late_frame).await;
+                old.commit_backlog().await;
                 let mut new = run_steps(&db.pool, new, member, row.after).await;
                 new.commit_backlog().await;
 
-                let expected = [row.facts, row.events].map(|(visits, loose_ends)| Expected {
+                let tables = [row.facts, row.events.unwrap_or(row.facts)];
+                let expected = tables.map(|(visits, loose_ends)| Expected {
                     visits: visits.to_vec(),
                     loose_ends: loose_ends.to_vec(),
                     seconds: row.seconds,
@@ -2258,10 +2359,12 @@ async fn an_old_leave_does_not_make_the_next_join_a_return() {
             let mut old = Process::start(&db.pool, 0, commit).await;
             old.snapshot(Some(&[]), EARLIER).await;
             old.commit_backlog().await;
-            let mut new = Process::connect(&db.pool, -1_000, 0, commit).await;
-            new.snapshot(Some(&[]), -900).await;
+            // So long ago that only `community_facts` gets the join from the old one.
+            let mut new = Process::connect(&db.pool, -9_000, 0, commit).await;
+            new.snapshot(Some(&[]), -8_900).await;
             new.commit_backlog().await;
-            old.ends_refused(member, (ONE, 0)).await;
+            old.receive(member, (ONE, 0)).await;
+            old.commit_backlog().await;
 
             let mut new = new.resume(&db.pool).await;
             for frame in [(None, 1_000), (ONE, 1_001), (None, 62_001)] {
@@ -2477,7 +2580,8 @@ async fn a_stored_end_stays_as_it_is_without_consent() {
                 .unwrap();
             let before = stored(&db.pool, member, "community_facts").await;
             assert_eq!(before.len(), 2);
-            old.ends_refused(member, (None, 90_500)).await;
+            old.receive(member, (None, 90_500)).await;
+            old.commit_backlog().await;
             let after = stored(&db.pool, member, "community_facts").await;
             assert_eq!(after, before, "{commit:?}");
         }
@@ -4121,10 +4225,14 @@ async fn a_join_just_before_the_list_looks_like_a_return() {
                     loose_ends: loose_ends.to_vec(),
                     seconds: None,
                 };
+                let mut tables = [expected.clone(), expected];
+                // `events` knows that the old bot saved until the list. It would have saved
+                // the leave of a return.
+                if name.starts_with("the same join, or") {
+                    tables[1].visits = vec![(ONE, 0, Some(61_500))];
+                }
                 let run = format!("{name}, {commit:?}");
-                report
-                    .check_tables(&db.pool, &[expected.clone(), expected], xp, run)
-                    .await;
+                report.check_tables(&db.pool, &tables, xp, run).await;
             }
         }
         report.finish();
@@ -4137,7 +4245,6 @@ async fn the_bot_reads_the_last_rows_before_it_identifies() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Stored {
         BeforeTheBotStarts,
-        /// In `community_facts` only, because the save is refused.
         AfterIdentify,
         /// The bot resumes from a later checkpoint, so it gets only later frames.
         BeforeResume,
@@ -4193,6 +4300,11 @@ async fn the_bot_reads_the_last_rows_before_it_identifies() {
             (Stored::AheadOfTheCheckpoint, 1),
             (Stored::ButNotReadable, 1),
         ] {
+            // Every round has a session of the same name.
+            sqlx::query("DELETE FROM gateway_sessions")
+                .execute(&db.pool)
+                .await
+                .unwrap();
             let is_ahead = stored == Stored::AheadOfTheCheckpoint;
             let resumes = is_ahead || stored == Stored::BeforeResume;
             let member = report.next_member();
@@ -4245,7 +4357,8 @@ async fn the_bot_reads_the_last_rows_before_it_identifies() {
             was_asked.expect("the bot asks for a session").unwrap();
             lock.rollback().await.unwrap();
             if stored == Stored::AfterIdentify {
-                old.ends_refused(member, (None, now_ms)).await;
+                old.receive(member, (None, now_ms)).await;
+                old.commit_backlog().await;
             }
             answer.send(()).unwrap();
             let last_frame = async {

@@ -1208,7 +1208,7 @@ fn hides_member_events(event: &Event, guild: &str) -> bool {
 }
 
 /// Whether this tells the bot who is in its server.
-fn is_list_of(event: &Event, guild: &str) -> bool {
+pub(crate) fn is_list_of(event: &Event, guild: &str) -> bool {
     use twilight_model::gateway::payload::incoming::GuildCreate;
     matches!(event, Event::GuildCreate(list) if matches!(
         list.as_ref(),

@@ -112,10 +112,10 @@ If somebody starts a second bot by hand, it depends on Discord what happens:
   repeats after each start. Discord sends again what that bot had not saved, so nothing is lost.
 - Discord refuses, and the second bot begins a session of its own. Then both bots go on, and
   Discord can send a message to only one of them. Each saves the messages that it gets, and
-  the bots answer a text command once. The older one also saves joins and leaves until the
-  newer one has the list of the server from Discord. What both get is stored once, with one
-  welcome or goodbye. After that only the bot that began its session last saves joins, leaves
-  and anything else. If that bot ends, the other one goes on for two minutes.
+  the bots answer a text command once. The older one also saves joins, leaves and voice visits
+  until the newer one has the list of the server from Discord. What both get is stored once,
+  with one welcome or goodbye. After that only the bot that began its session last saves joins,
+  leaves, voice visits and anything else. If that bot ends, the other one goes on for two minutes.
   Its next message after that makes it exit with code 1. Its next start takes over the
   session of the bot that ended, and Discord sends again what that one missed.
 - If the older of two such bots ends before it has saved everything, start it again within

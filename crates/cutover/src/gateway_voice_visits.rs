@@ -4,11 +4,17 @@
 use std::collections::HashMap;
 
 use sqlx::PgConnection;
+use two_bot_core::gateway_session::GatewaySession;
 use two_bot_core::handlers::voice_end_metadata_json;
 use two_bot_core::voice_visits::{
     history_from_ms, take_seen, voice_end, Seen, StoredHalf, VisitMatch, VoiceHalf, VoiceHistory,
 };
 use two_bot_core::{format_iso_millis, parse_iso_millis, EventType, FunnelEvent, Snowflake};
+
+use super::GatewaySessionStore;
+
+/// A bot stamps a dispatch for its checkpoint, and moments later for its memory.
+const SAME_LIST_MS: i64 = 1_000;
 
 fn is_voice_half(event: &FunnelEvent) -> bool {
     matches!(
@@ -28,19 +34,27 @@ fn voice_half(guild: &str, event: &FunnelEvent) -> Option<(Snowflake, i64, Voice
     (event.guild_id.to_string() == guild).then_some((event.member_id?, at_ms, half))
 }
 
-/// Drop every half that the rule takes for a stored one, and let each end name
-/// the stored start of its visit. If another process stores something after this
-/// read, the checkpoint has changed and the caller's commit fails.
-pub(super) async fn keep_one_row_per_half(
+pub(super) fn is_voice(event: &FunnelEvent) -> bool {
+    is_voice_half(event) || event.event_type == EventType::FirstVoiceSession
+}
+
+/// See [`GatewaySessionStore::keep_one_row_per_half`].
+async fn keep_new_halves(
     tx: &mut PgConnection,
     guild: &str,
+    first_list_ms: Option<i64>,
     batches: &mut [&mut Vec<FunnelEvent>],
 ) -> Result<(), sqlx::Error> {
     let mut oldest: HashMap<Snowflake, i64> = HashMap::new();
     let mut halves = Vec::new();
     for event in batches.iter_mut().flat_map(|events| events.iter_mut()) {
         let seen = if is_voice_half(event) {
-            take_seen(&mut event.metadata)
+            let seen = take_seen(&mut event.metadata);
+            Seen {
+                other_bot_saved: (seen.snapshot_ms.zip(first_list_ms))
+                    .is_some_and(|(seen_ms, list_ms)| (seen_ms - list_ms).abs() <= SAME_LIST_MS),
+                ..seen
+            }
         } else {
             Seen::default()
         };
@@ -83,6 +97,27 @@ pub(super) async fn keep_one_row_per_half(
         **events = kept;
     }
     Ok(())
+}
+
+impl GatewaySessionStore {
+    /// Drop every half that the rule takes for a stored one, and let each end name the
+    /// stored start of its visit. Call with the shard's lock held, so that no other bot
+    /// stores something between this read and the commit.
+    pub(super) async fn keep_one_row_per_half(
+        &self,
+        tx: &mut PgConnection,
+        session: &GatewaySession,
+        batches: &mut [&mut Vec<FunnelEvent>],
+    ) -> Result<(), sqlx::Error> {
+        let has_half = batches
+            .iter()
+            .any(|events| events.iter().any(is_voice_half));
+        if !has_half {
+            return Ok(());
+        }
+        let first_list_ms = self.first_list_of(tx, session).await?;
+        keep_new_halves(tx, &self.guild_id, first_list_ms, batches).await
+    }
 }
 
 /// Start first.

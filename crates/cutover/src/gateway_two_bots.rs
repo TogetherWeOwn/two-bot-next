@@ -2,8 +2,8 @@
 //!
 //! When Discord refuses to resume a session, the new bot begins one of its own, and the
 //! bot before it can still run. Until the new one gets the list of who is in the server,
-//! Discord tells only the older one who joins and leaves. So the older one goes on saving
-//! that until the newest one has saved its list.
+//! Discord tells only the older one who joins and leaves the server or a voice room. So the
+//! older one goes on saving that until the newest one has saved its list.
 //!
 //! Discord makes the list at one moment, and the older bot learns of it later. In between,
 //! both get the same join or leave. The first one to save it has it, with its job, and the
@@ -17,7 +17,7 @@ use two_bot_core::gateway_session::GatewaySession;
 use two_bot_core::{EventType, FunnelEvent};
 
 use super::funnel_commit::is_message_milestone;
-use super::{GatewaySessionStore, OLDER};
+use super::{voice_visits, GatewaySessionStore, OLDER};
 
 /// How far apart two running bots can stamp one dispatch.
 const RECEIPT_SKEW_MS: i64 = 5_000;
@@ -48,7 +48,16 @@ impl Turn {
         }
     }
 
-    /// Whether this bot saves joins and leaves that it got at `received_ms`. An older one
+    /// Drop what the newest bot saves of a dispatch without a join or leave.
+    pub(super) fn keep_own(self, received_ms: i64, batch: &mut FunnelBatch) {
+        match self {
+            Self::Newest => {}
+            Self::Older { .. } if self.saves_members(received_ms) => only_messages_and_voice(batch),
+            Self::Older { .. } => only_messages(batch),
+        }
+    }
+
+    /// Whether this bot saves joins, leaves and voice that it got at `received_ms`. An older one
     /// can get one from before the list a little later.
     fn saves_members(self, received_ms: i64) -> bool {
         match self {
@@ -101,6 +110,15 @@ pub(super) fn only_messages(batch: &mut FunnelBatch) {
     without_lists(batch);
 }
 
+/// The same in time for the list, with voice.
+fn only_messages_and_voice(batch: &mut FunnelBatch) {
+    let voice: Vec<_> = (batch.events)
+        .extract_if(.., |event| voice_visits::is_voice(event))
+        .collect();
+    only_messages(batch);
+    batch.events.extend(voice);
+}
+
 fn stay_pattern() -> String {
     format!("\"{STAY_BEGAN}\":([0-9]+)")
 }
@@ -125,7 +143,7 @@ impl GatewaySessionStore {
             if turn == Turn::Newest {
                 return Ok(Share::Whole);
             }
-            only_messages(batch);
+            turn.keep_own(session.updated_at_ms, batch);
             return Ok(Share::Rest);
         };
         if turn == Turn::Newest && !self.has_older_bot(tx).await? {
@@ -270,6 +288,22 @@ impl GatewaySessionStore {
         .execute(tx)
         .await?;
         Ok(())
+    }
+
+    /// When this bot got the first list of `session`, if an older one ran then.
+    pub(super) async fn first_list_of(
+        &self,
+        tx: &mut PgConnection,
+        session: &GatewaySession,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT split_part(cursor, ':', 1)::bigint FROM backfill_cursors
+             WHERE family = $1 AND substr(cursor, strpos(cursor, ':') + 1) = $2",
+        )
+        .bind(self.list_note())
+        .bind(&session.session_id)
+        .fetch_optional(tx)
+        .await
     }
 
     /// When the newest bot got the first list of its session, if it has one. The outer
