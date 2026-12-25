@@ -1149,6 +1149,8 @@ async fn snapshot_once(
         return Ok(());
     }
     let previous = lane.take();
+    // Stamped before any read, so a slow tick cannot pass for a newer one.
+    let observed_at = now_iso();
     let Some(windows) = read_raid_windows(pool, guild)
         .await
         .map_err(|_| ErrorClass::Database)?
@@ -1199,12 +1201,19 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    write_rank_snapshot(pool, guild, &now_iso(), &snapshot)
-        .await
-        .map_err(|error| match error {
-            WebsiteStoreError::Invariant { .. } => ErrorClass::Configuration,
-            _ => ErrorClass::Database,
-        })?;
-    *lane = Some(observed);
-    Ok(())
+    match write_rank_snapshot(pool, guild, &observed_at, &snapshot).await {
+        Ok(()) => {
+            *lane = Some(observed);
+            Ok(())
+        }
+        Err(WebsiteStoreError::Stale) => {
+            tracing::warn!(
+                job = "rank",
+                "a newer snapshot is already published; publication skipped"
+            );
+            Ok(())
+        }
+        Err(WebsiteStoreError::Invariant { .. }) => Err(ErrorClass::Configuration),
+        Err(WebsiteStoreError::Db(_)) => Err(ErrorClass::Database),
+    }
 }
