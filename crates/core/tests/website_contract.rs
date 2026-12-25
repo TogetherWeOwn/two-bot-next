@@ -34,6 +34,8 @@ use two_bot_core::{
 };
 use two_bot_testsupport::{guard_database_url, TestDatabase};
 
+#[path = "website_contract/member_ranks.rs"]
+mod member_ranks;
 #[path = "website_contract/voice_heat.rs"]
 mod voice_heat;
 #[path = "website_contract/voice_seeding.rs"]
