@@ -1,9 +1,10 @@
 //! One ordered blocking worker behind a bounded queue. Reception runs apart
 //! from dispatch I/O until the queue is full, then stops reading until a slot
-//! frees.
+//! frees. Around the new session of a cold resume it reads ahead, up to a limit.
 
+use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -14,7 +15,33 @@ use tokio::sync::{mpsc, watch};
 pub const DISPATCH_BACKLOG: usize = 64;
 pub const DISPATCH_IO_MAX: Duration = Duration::from_secs(20);
 pub const DISPATCH_DRAIN_MAX: Duration = Duration::from_secs(30);
+/// How many events more than the queue takes reception may hold while it reads
+/// ahead. They keep their order and wait for the same worker.
+pub const DISPATCH_READ_AHEAD: usize = 1024;
+/// How long a stop may take to queue those. The rest replays, like any event
+/// that was not saved.
+const READ_AHEAD_DRAIN_MAX: Duration = Duration::from_secs(5);
 const BACKLOG_LOG_EVERY: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+pub async fn dispatch_bounded<T, S, F, Stop, Stopped>(
+    stream: S,
+    capacity: usize,
+    handle: F,
+    on_stop: Stop,
+    io_max: Duration,
+    drain_max: Duration,
+) -> Result<(), &'static str>
+where
+    T: Send + 'static,
+    S: Stream<Item = T>,
+    F: FnMut(T, &mut DispatchWorker<T>) + Send + 'static,
+    Stop: FnOnce() -> Stopped,
+    Stopped: std::future::Future<Output = ()>,
+{
+    let never = ReadAhead::default();
+    dispatch_reading_ahead(stream, capacity, handle, on_stop, io_max, drain_max, never).await
+}
 
 #[cfg(test)]
 pub async fn dispatch_ordered<T, S, F>(
@@ -71,6 +98,30 @@ impl<T> DispatchWorker<T> {
     }
 }
 
+/// Lets [`dispatch_reading_ahead`] read past a full queue for as long as a
+/// [`ReadingAhead`] exists, and after that until the worker has caught up.
+#[derive(Clone, Default)]
+pub struct ReadAhead(Arc<AtomicUsize>);
+
+impl ReadAhead {
+    pub fn start(&self) -> ReadingAhead {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        ReadingAhead(self.clone())
+    }
+
+    fn active(&self) -> bool {
+        self.0.load(Ordering::Acquire) > 0
+    }
+}
+
+pub struct ReadingAhead(ReadAhead);
+
+impl Drop for ReadingAhead {
+    fn drop(&mut self) {
+        self.0 .0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Counts every pause and logs at most one a minute.
 #[derive(Default)]
 struct BacklogLog {
@@ -80,6 +131,9 @@ struct BacklogLog {
 
 impl BacklogLog {
     fn full(&mut self) {
+        if self.paused_at.is_some() {
+            return;
+        }
         self.paused_at = Some(tokio::time::Instant::now());
         two_bot_core::metrics::global().gateway_dispatch_wait();
     }
@@ -118,13 +172,17 @@ impl BacklogLog {
 /// alongside an old writer. Uncommitted dispatches replay from the durable
 /// checkpoint only if Discord accepts RESUME. That replay can repeat an action
 /// that ran before its checkpoint was saved.
-pub async fn dispatch_bounded<T, S, F, Stop, Stopped>(
+///
+/// While `read_ahead` is active, a full queue does not pause `stream` until
+/// [`DISPATCH_READ_AHEAD`] events are held as well.
+pub async fn dispatch_reading_ahead<T, S, F, Stop, Stopped>(
     stream: S,
     capacity: usize,
     mut handle: F,
     on_stop: Stop,
     io_max: Duration,
     drain_max: Duration,
+    read_ahead: ReadAhead,
 ) -> Result<(), &'static str>
 where
     T: Send + 'static,
@@ -157,9 +215,20 @@ where
         }
     });
     futures_util::pin_mut!(stream);
-    let mut held = None;
+    let mut held = VecDeque::new();
+    let mut ahead = false;
     let mut backlog = BacklogLog::default();
     let result = loop {
+        // Once ahead, stay ahead until the worker has caught up, or presses would
+        // still wait for what piled up in the meantime.
+        let behind = !held.is_empty() || tx.capacity() < tx.max_capacity();
+        ahead = read_ahead.active() || (ahead && behind);
+        let room = if ahead { DISPATCH_READ_AHEAD } else { 1 };
+        if held.len() < room {
+            backlog.freed(capacity);
+        } else {
+            backlog.full();
+        }
         let active_deadline = *deadline.borrow_and_update();
         let stalled = async {
             match active_deadline {
@@ -178,21 +247,21 @@ where
             }
             _ = stalled => { break Err("dispatch I/O deadline exceeded"); }
             _ = deadline.changed() => {}
-            slot = tx.reserve(), if held.is_some() => {
-                let (Ok(slot), Some(event)) = (slot, held.take()) else {
+            slot = tx.reserve(), if !held.is_empty() => {
+                let (Ok(slot), Some(event)) = (slot, held.pop_front()) else {
                     break Err("dispatch worker unavailable");
                 };
                 slot.send(event);
-                backlog.freed(capacity);
             }
-            item = stream.next(), if held.is_none() => {
+            item = stream.next(), if held.len() < room => {
                 let Some(event) = item else { break Ok(()) };
+                if !held.is_empty() {
+                    held.push_back(event);
+                    continue;
+                }
                 match tx.try_send(event) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(event)) => {
-                        held = Some(event);
-                        backlog.full();
-                    }
+                    Err(mpsc::error::TrySendError::Full(event)) => held.push_back(event),
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         break Err("dispatch worker unavailable");
                     }
@@ -206,6 +275,17 @@ where
         return result;
     }
     let drain = async {
+        // Presses among these are acknowledged, so a stop finishes what it can.
+        if ahead {
+            let _ = tokio::time::timeout(READ_AHEAD_DRAIN_MAX, async {
+                for event in held {
+                    if tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
         drop(tx);
         worker.await.map_err(|_| "dispatch worker failed")?;
         result
@@ -335,5 +415,93 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result, Err("dispatch worker failed"));
+    }
+
+    /// `sent` events, all read ahead of a worker that stands still until `release`.
+    fn ahead_of_a_stuck_worker(
+        sent: usize,
+        read_ahead: ReadAhead,
+    ) -> (
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<usize>>>,
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<(), &'static str>>,
+    ) {
+        let read = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (reads, runs) = (Arc::clone(&read), Arc::clone(&ran));
+        let stream = futures_util::stream::iter(0..sent)
+            .inspect(move |_| {
+                reads.fetch_add(1, Ordering::AcqRel);
+            })
+            .chain(futures_util::stream::pending())
+            .take_until(stopped);
+        let task = tokio::spawn(dispatch_reading_ahead(
+            stream,
+            2,
+            move |event, _| {
+                if event == 0 {
+                    let _ = wait.recv();
+                }
+                runs.lock().unwrap().push(event);
+            },
+            || async {},
+            DISPATCH_IO_MAX,
+            DISPATCH_DRAIN_MAX,
+            read_ahead,
+        ));
+        (read, ran, release, stop, task)
+    }
+
+    async fn reads_exactly(read: &AtomicUsize, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while read.load(Ordering::Acquire) < expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the events are read");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(read.load(Ordering::Acquire), expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reading_ahead_is_bounded_and_keeps_every_event_in_order() {
+        let read_ahead = ReadAhead::default();
+        let reading = read_ahead.start();
+        let sent = 2 * DISPATCH_READ_AHEAD;
+        let (read, ran, release, stop, task) = ahead_of_a_stuck_worker(sent, read_ahead);
+        // One runs, two are queued, and the rest is held, also without the token.
+        reads_exactly(&read, 3 + DISPATCH_READ_AHEAD).await;
+        drop(reading);
+        release.send(()).unwrap();
+        reads_exactly(&read, sent).await;
+        stop.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert_eq!(*ran.lock().unwrap(), (0..sent).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_reading_ahead_a_full_queue_holds_one_event() {
+        let (read, _, release, stop, task) = ahead_of_a_stuck_worker(100, ReadAhead::default());
+        reads_exactly(&read, 4).await;
+        stop.send(()).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_finishes_what_was_read_ahead() {
+        let read_ahead = ReadAhead::default();
+        let _reading = read_ahead.start();
+        let (read, ran, release, stop, task) = ahead_of_a_stuck_worker(100, read_ahead);
+        reads_exactly(&read, 100).await;
+        stop.send(()).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), Ok(()));
+        assert_eq!(*ran.lock().unwrap(), (0..100).collect::<Vec<_>>());
     }
 }

@@ -131,6 +131,15 @@ impl World {
         }
     }
 
+    /// Status changes, which are not saved.
+    fn idle(&mut self, session: usize, count: usize) {
+        for _ in 0..count {
+            let idle = json!({"user":{"id":"7"},"guild_id":HOME,"status":"idle",
+                "activities":[],"client_status":{}});
+            self.push(session, "PRESENCE_UPDATE", idle);
+        }
+    }
+
     /// The first message of a member of their own.
     fn say(&mut self, session: usize, id: u64) {
         let message = json!({
@@ -1475,40 +1484,37 @@ async fn a_silent_connection_does_not_postpone_the_new_session() {
         .await;
 }
 
-/// The bot saves far too slowly for what arrives. The new session opens anyway,
-/// and what it costs is counted. Presses are still answered.
+/// More arrives before the switch than voice may wait for. The bot records as much
+/// as it may, in order, and counts the rest. No press waits, wherever it lies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_that_do_not_fit_before_the_switch_are_counted() {
     let down = Down::alone().await;
     let logs = crate::tracing_capture::global();
     down.log_checkpoints().await;
-    let slow = "CREATE FUNCTION slow_save() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-            IF NEW.session_id = 'session-0' THEN PERFORM pg_sleep(0.02); END IF;
-            RETURN NEW; END $$;
-        CREATE TRIGGER slow_save BEFORE UPDATE ON gateway_sessions
-            FOR EACH ROW EXECUTE FUNCTION slow_save();";
-    sqlx::raw_sql(slow).execute(&down.db.pool).await.unwrap();
     let memory = Memory::cold(&down.db);
-    let bot = down.start(&memory).await;
-    until("RESUME", || {
-        down.discord.see(|world| world.opened.len() == 2)
-    })
-    .await;
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    let fit = crate::gateway::COLD_RESUME_AHEAD;
     down.discord.change(|world| {
-        for id in 0..600 {
+        // These cost the writer nothing.
+        world.idle(0, 100);
+        for id in 0..2 * fit {
             world.say(0, 1_000 + id);
-            if id % 200 == 199 {
-                world.press(0, 301 + id / 200..=301 + id / 200);
+            if id % fit == fit - 1 {
+                world.press(0, 301 + id / fit..=301 + id / fit);
             }
         }
     });
-    down.answered(301..=303).await;
+    down.acknowledged(301).await;
+    down.acknowledged(302).await;
+    assert_eq!(down.saved_sequence().await, 2, "nothing is saved yet");
+    hold.rollback().await.unwrap();
     memory.recovered().await;
-    let lost = down.lost().await;
-    let counted = format!("skipped={} unread=false", lost.len());
-    assert!(!lost.is_empty() && lost.len() < 600, "{}", lost.len());
+    down.saved(1).await;
+    let rest: Vec<String> = (fit..2 * fit).map(|id| member(1_000 + id)).collect();
+    assert_eq!(down.lost().await, rest);
+    let counted = format!("skipped={fit} unread=false");
     assert!(logs.text().contains(&counted), "{counted}");
-    down.finish(bot, &memory, 0..=0, Choice::Routed, "slow saves")
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "too much")
         .await;
 }
 

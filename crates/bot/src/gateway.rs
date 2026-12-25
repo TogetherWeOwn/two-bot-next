@@ -855,6 +855,10 @@ const COLD_RESUME_CATCH_UP: std::time::Duration = std::time::Duration::from_mill
 const COLD_RESUME_BEHIND: std::time::Duration = std::time::Duration::from_millis(250);
 /// How much longer it may look for presses in what it did not get to.
 const COLD_RESUME_SKIP: std::time::Duration = std::time::Duration::from_secs(1);
+/// How many dispatches after RESUMED may go before the new session. Voice waits
+/// until the writer has saved them all. Presses do not count, nor do presence
+/// updates, which are not saved.
+pub(crate) const COLD_RESUME_AHEAD: u64 = 256;
 
 /// A cold RESUME replayed missed dispatches but cannot populate a fresh cache
 /// or list the servers, and only a new session ends a limited replay, so one
@@ -862,13 +866,15 @@ const COLD_RESUME_SKIP: std::time::Duration = std::time::Duration::from_secs(1);
 /// only this process can still read them.
 enum ColdResume {
     /// RESUMED is on its way through the ordered writer.
-    Saving(tokio::sync::oneshot::Receiver<()>),
-    /// RESUMED is saved. Read what Discord sent up to now. After `until`, the
-    /// writer is too slow for that: only presses are still processed, and the rest
-    /// is `skipped`, because the new session loses it anyway.
+    Saving {
+        committed: tokio::sync::oneshot::Receiver<()>,
+        after: AfterResumed,
+    },
+    /// RESUMED is saved. Read what Discord sent up to now. After `until`, or once
+    /// there is too much of it, only presses are still processed.
     CatchingUp {
         until: tokio::time::Instant,
-        skipped: u64,
+        after: AfterResumed,
         /// Heartbeat answers still to read. Discord answers in order, so ours
         /// comes after everything it sent before. An empty socket says nothing:
         /// after a full queue paused reading, more is on its way. `None`: not asked.
@@ -877,18 +883,34 @@ enum ColdResume {
     },
 }
 
+/// Dispatches since RESUMED, other than presses.
+#[derive(Clone, Copy, Default)]
+struct AfterResumed {
+    /// Those that count towards [`COLD_RESUME_AHEAD`].
+    ahead: u64,
+    skipped: u64,
+}
+
 impl ColdResume {
+    fn new(committed: tokio::sync::oneshot::Receiver<()>) -> Self {
+        Self::Saving {
+            committed,
+            after: AfterResumed::default(),
+        }
+    }
+
     /// Wait for the save, then allow [`COLD_RESUME_CATCH_UP`] from there.
     /// `false`: the writer stopped without saving.
     async fn saved(&mut self) -> bool {
-        if let Self::Saving(committed) = self {
+        if let Self::Saving { committed, after } = self {
             if committed.await.is_err() {
                 return false;
             }
+            let after = *after;
             let now = tokio::time::Instant::now();
             *self = Self::CatchingUp {
                 until: now + COLD_RESUME_CATCH_UP,
-                skipped: 0,
+                after,
                 answers: None,
                 asked: now,
             };
@@ -954,30 +976,32 @@ impl ColdResume {
         }
     }
 
-    /// Whether to skip a dispatch that is not a press.
-    fn skips(&mut self) -> bool {
-        match self {
-            Self::CatchingUp { until, skipped, .. } if tokio::time::Instant::now() >= *until => {
-                *skipped += 1;
-                true
-            }
-            _ => false,
+    /// Whether to skip a dispatch that is not a press. The new session loses it
+    /// anyway, or would have to wait too long for it.
+    fn skips(&mut self, presence: bool) -> bool {
+        let (after, late) = match self {
+            Self::Saving { after, .. } => (after, false),
+            Self::CatchingUp { until, after, .. } => (after, tokio::time::Instant::now() >= *until),
+        };
+        let skips = late || (!presence && after.ahead >= COLD_RESUME_AHEAD);
+        if skips {
+            after.skipped += 1;
+        } else if !presence {
+            after.ahead += 1;
         }
+        skips
     }
 
     fn skipped(&self) -> u64 {
         match self {
-            Self::Saving(_) => 0,
-            Self::CatchingUp { skipped, .. } => *skipped,
+            Self::Saving { after, .. } | Self::CatchingUp { after, .. } => after.skipped,
         }
     }
 
     /// The new session cannot wait longer, even if more dispatches are waiting.
     fn overdue(&self) -> bool {
-        let now = tokio::time::Instant::now();
         matches!(self, Self::CatchingUp { until, .. }
-            if now >= *until + COLD_RESUME_SKIP
-                || (now >= *until && self.read_until().is_some()))
+            if tokio::time::Instant::now() >= *until + COLD_RESUME_SKIP)
     }
 }
 
@@ -1308,6 +1332,8 @@ enum ReceivedWork {
         /// Cold RESUME: reception waits for this commit before IDENTIFY.
         committed: Option<tokio::sync::oneshot::Sender<()>>,
         restart_replay: Option<crate::gateway_restart::RestartReplay>,
+        /// Reception reads ahead until this is saved.
+        caught_up: Option<crate::dispatch::ReadingAhead>,
     },
     Failed(sqlx::Error),
 }
@@ -1329,6 +1355,7 @@ impl ReceivedWork {
                 acknowledgement: None,
                 committed: None,
                 restart_replay: None,
+                caught_up: None,
                 ..
             } if dispatch.completion.is_none()
                 && ((group_messages && matches!(dispatch.event, Event::MessageCreate(_)))
@@ -2288,6 +2315,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let in_flight_acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let behind_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read_ahead = crate::dispatch::ReadAhead::default();
+    let receive_ahead = read_ahead.clone();
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
     let receive_liveness = CheckpointLiveness::new(saved.as_ref(), fact_capture);
@@ -2320,6 +2349,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             crate::gateway_metrics::Observer::default(),
             restart,
             None::<ColdResume>,
+            None::<crate::dispatch::ReadingAhead>,
             live,
             seeding_tick,
             activity_tick,
@@ -2333,6 +2363,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut observer,
             mut restart,
             mut bootstrap,
+            mut reading_ahead,
             live,
             mut seeding_tick,
             mut activity_tick,
@@ -2350,6 +2381,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let in_flight_acks = Arc::clone(&in_flight_acks);
             let in_flight_rsvp = Arc::clone(&in_flight_rsvp);
             let behind_refresh = Arc::clone(&behind_refresh);
+            let read_ahead = receive_ahead.clone();
             let pipeline = Arc::clone(&receive_pipeline);
             let voice = receive_voice.clone();
             let capture = capture.clone();
@@ -2713,7 +2745,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             false
                         });
                         if !matches!(event, Some(Event::InteractionCreate(_)))
-                            && bootstrap.as_mut().is_some_and(ColdResume::skips)
+                            && bootstrap.as_mut().is_some_and(|resume| {
+                                resume.skips(matches!(event, Some(Event::PresenceUpdate(_))))
+                            })
                         {
                             // The next commit has to know of the gap, so it cannot pass
                             // this dispatch as if it had been processed.
@@ -2849,9 +2883,20 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if matches!(dispatch.event, Event::Resumed) && refresh_due {
                                 let (sender, receiver) = tokio::sync::oneshot::channel();
                                 committed = Some(sender);
-                                bootstrap = Some(ColdResume::Saving(receiver));
+                                bootstrap = Some(ColdResume::new(receiver));
                             }
                         }
+                        // A full queue must delay neither the switch nor the presses around
+                        // it, so read past it until the new session's server snapshot is saved.
+                        if bootstrap.is_some() || (replayed && same_session && refresh_due) {
+                            reading_ahead.get_or_insert_with(|| read_ahead.start());
+                        } else if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::Resumed)) {
+                            reading_ahead = None;
+                        }
+                        let snapshot = bootstrap.is_none()
+                            && matches!(dispatch.as_ref().map(|d| &d.event), Some(Event::GuildCreate(created))
+                                if created.id().get().to_string() == refresh_store.guild_id());
+                        let caught_up = if snapshot { reading_ahead.take() } else { None };
                         let extra_capture = (extra_capture.is_some() || (!activity.is_empty()
                             && !dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))))
                             .then(|| Box::new(GatewayCapture { extra: extra_capture,
@@ -2863,7 +2908,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             liveness.covered()
                                 || dispatch.as_ref().is_some_and(|d| hides_member_events(&d.event, refresh_store.guild_id()))
                         };
-                        return Ok(Some(ReceivedWork::Dispatch { dispatch, foreign_return, edit, lifecycle_message, extra_capture, checkpoint, unverified, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay }));
+                        return Ok(Some(ReceivedWork::Dispatch { dispatch, foreign_return, edit, lifecycle_message, extra_capture, checkpoint, unverified, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay, caught_up }));
                     }
                     Ok(None)
                 }.await;
@@ -2878,6 +2923,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     observer,
                     restart,
                     bootstrap,
+                    reading_ahead,
                     live,
                     seeding_tick,
                     activity_tick,
@@ -2922,7 +2968,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     });
     let dispatch_subscriber = tracing::dispatcher::get_default(Clone::clone);
     let dispatch_span = tracing::Span::current();
-    let dispatch = crate::dispatch::dispatch_bounded(
+    let dispatch = crate::dispatch::dispatch_reading_ahead(
         events.take_until(async move {
             tokio::select! {
                 _ = shutdown => {},
@@ -3027,6 +3073,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     acknowledgement,
                     committed,
                     restart_replay,
+                    caught_up: _caught_up,
                 } => {
                     if unverified {
                         handle.block_on(checkpoint_io(
@@ -3193,6 +3240,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         },
         crate::dispatch::DISPATCH_IO_MAX,
         crate::dispatch::DISPATCH_DRAIN_MAX,
+        read_ahead,
     );
     let mut writer_drained_cleanly = false;
     let result: Result<(), sqlx::Error> = match queue_worker {
