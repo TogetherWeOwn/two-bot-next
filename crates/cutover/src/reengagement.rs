@@ -17,10 +17,11 @@ use two_bot_core::{
 };
 
 /// Guild-scoped, read-only reengagement list: quiet members past the
-/// `days` cutoff, in `member_id` order. The SQL mirrors the sweep's WHERE
-/// clause ([`two_bot_core::inactivity_store`]) restricted to one guild, and
-/// the rows are passed through the pure [`flag_inactive`] selector so the
-/// output matches the selector row-for-row by construction.
+/// `days` cutoff, in `member_id` order. Unlike the sweep
+/// ([`two_bot_core::inactivity_store`]), it lists a member again once their
+/// flag is older than the cutoff, even in the same quiet spell. The rows are
+/// passed through the pure [`flag_inactive`] selector so the output matches
+/// the selector row-for-row by construction.
 pub async fn list_reengagement(
     pool: &PgPool,
     guild: &str,
