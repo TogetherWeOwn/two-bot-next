@@ -86,6 +86,11 @@
       "predicate": "guild_id = $1 AND (member_id = $2 OR metadata ~ ('(^|[^0-9])' || $2 || '([^0-9]|$)') OR idempotency_key ~ ('(^|[^0-9])' || $2 || '([^0-9]|$)'))"
     },
     {
+      "table": "gateway_onboarding_jobs",
+      "columns": ["payload"],
+      "predicate": "guild_id = $1 AND (substring(payload FROM '\"member_id\":([0-9]+)') = $2 OR (payload LIKE '{%\"Goodbye\":{%' AND payload !~ '\"member_id\":[0-9]'))"
+    },
+    {
       "table": "invite_snapshots",
       "columns": ["inviter_id"],
       "predicate": "guild_id = $1 AND inviter_id = $2"

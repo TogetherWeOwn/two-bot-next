@@ -56,7 +56,7 @@ async fn armed_boot_identifies_over_a_fresh_checkpoint_then_ready_resumes() {
     assert_eq!(auth["d"]["session_id"], "fresh-session");
     assert_eq!(auth["d"]["seq"], 2);
     wait_sequence(&db.store, 3).await;
-    assert_eq!(*state.read().await, GatewayState::Connected);
+    wait_connected(&state).await;
     runner.abort();
     let _ = runner.await;
     second.task.abort();

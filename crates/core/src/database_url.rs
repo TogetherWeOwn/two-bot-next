@@ -87,7 +87,7 @@ enum TargetProof {
 }
 
 /// Socket directories compare by path components: the driver builds the socket
-/// file as `{dir}/.s.PGSQL.{port}` (`fetch_socket`) and the OS resolves
+/// file as `{dir}/.s.PGSQL.{port}` (`make_socket_path`) and the OS resolves
 /// redundant separators, `.` segments, and trailing slashes to the same file,
 /// so every spelling of one directory must compare equal. `..` segments pop
 /// lexically (over-folding only ever over-refuses a scratch target, never
@@ -156,7 +156,7 @@ fn default_port() -> u16 {
 ///   query keys override the authority/path); last value wins, matching
 ///   option-map collection — except a socket directory (leading `/`) and a
 ///   plain host never merge: the driver's socket slot is sticky (`host()`
-///   never clears `socket()`, `fetch_socket()` prefers it), so a URL naming
+///   never clears `socket()`, `make_socket_path()` prefers it), so a URL naming
 ///   both spellings is unprovable. Either spelling alone stays comparable.
 ///   An *empty* `?host=`/`?hostaddr=`/`?dbname=` override is unprovable:
 ///   sqlx applies it unconditionally (empty host = local socket, empty
@@ -327,14 +327,26 @@ impl Subscriber for PassfileSilencer {
 fn url_for_sqlx(raw: &str) -> Result<String, &'static str> {
     validate(raw)?;
     let mut url = url::Url::parse(raw).map_err(|_| "invalid database URL")?;
-    if !url.query_pairs().any(|(key, _)| key == "channel_binding") {
+    if !url
+        .query_pairs()
+        .any(|(key, _)| key == "channel_binding" || key == "hostaddr")
+    {
         return Ok(raw.to_owned());
     }
-    let pairs: Vec<_> = url
-        .query_pairs()
-        .filter(|(key, _)| key != "channel_binding")
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
+    let mut pairs = Vec::new();
+    for (key, value) in url.query_pairs() {
+        let key = match &*key {
+            "channel_binding" => continue,
+            "hostaddr" => {
+                value
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| "invalid database URL")?;
+                "host".to_owned()
+            }
+            _ => key.into_owned(),
+        };
+        pairs.push((key, value.into_owned()));
+    }
     url.set_query(None);
     if !pairs.is_empty() {
         url.query_pairs_mut().extend_pairs(pairs);
@@ -342,9 +354,22 @@ fn url_for_sqlx(raw: &str) -> Result<String, &'static str> {
     Ok(url.into())
 }
 
+/// SQLx takes this address from the environment, connects to it whatever host the URL
+/// names, and does not report it.
+#[cfg(any(feature = "db", test))]
+fn refuse_ambient_address(pghostaddr: Option<&std::ffi::OsStr>) -> Result<(), &'static str> {
+    match pghostaddr {
+        Some(_) => Err("PGHOSTADDR must not be set: the database URL names the server"),
+        None => Ok(()),
+    }
+}
+
 /// Parse a validated database URL into SQLx options.
 /// All decoded occurrences of libpq's `channel_binding` are dropped before the
 /// driver sees them. This does not enforce channel binding or change SSL mode.
+///
+/// `hostaddr` replaces the host. SQLx 0.9.1 would connect to it and still report the
+/// other host from `get_host`, which the checks on the target rely on.
 ///
 /// Unsupported query keys are refused before the driver can WARN-log them.
 /// The parse itself runs under a thread-scoped
@@ -355,8 +380,9 @@ fn url_for_sqlx(raw: &str) -> Result<String, &'static str> {
 /// ambient subscriber and no await point can interleave on this thread.
 #[cfg(feature = "db")]
 pub fn connect_options(url: &str) -> Result<PgConnectOptions, sqlx::Error> {
-    let url =
-        url_for_sqlx(url).map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
+    let url = refuse_ambient_address(std::env::var_os("PGHOSTADDR").as_deref())
+        .and_then(|()| url_for_sqlx(url))
+        .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
     let current = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
     tracing::subscriber::with_default(PassfileSilencer(current), || {
         PgConnectOptions::from_str(&url)
@@ -379,6 +405,45 @@ mod tests {
             "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?sslmode=require&options[statement_timeout]=5000",
         ] {
             assert!(validate(raw).is_ok(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn an_address_replaces_the_host_that_the_target_checks_see() {
+        for (raw, sent) in [
+            (
+                "postgres://u@staging.invalid/db?hostaddr=203.0.113.7&sslmode=require",
+                "postgres://u@staging.invalid/db?host=203.0.113.7&sslmode=require",
+            ),
+            (
+                "postgres://u@staging.invalid/db?hostaddr=2001%3Adb8%3A%3A1",
+                "postgres://u@staging.invalid/db?host=2001%3Adb8%3A%3A1",
+            ),
+        ] {
+            assert_eq!(url_for_sqlx(raw).unwrap(), sent);
+        }
+        for raw in [
+            "postgres://u@h/db?hostaddr=production.invalid",
+            "postgres://u@h/db?hostaddr=",
+        ] {
+            assert_eq!(url_for_sqlx(raw), Err("invalid database URL"), "{raw}");
+        }
+    }
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_parsed_options_name_the_address_they_connect_to() {
+        for address in ["203.0.113.7", "2001:db8::1"] {
+            let raw = format!("postgres://u:p@staging.invalid/db?hostaddr={address}");
+            assert_eq!(connect_options(&raw).unwrap().get_host(), address);
+        }
+    }
+
+    #[test]
+    fn an_ambient_address_is_refused() {
+        assert!(refuse_ambient_address(None).is_ok());
+        for address in ["203.0.113.7", "", "not-an-address"] {
+            assert!(refuse_ambient_address(Some(address.as_ref())).is_err());
         }
     }
 

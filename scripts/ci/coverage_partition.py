@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import hashlib
+import itertools
 import os
 import re
 import resource
@@ -16,6 +17,8 @@ INNER_RUNNER_ENV = "TWO_COV_INNER_RUNNER"
 ARG_BUDGET = 1_000_000
 LIST_TIMEOUT_SECONDS = 300
 OUTPUT_CAP_BYTES = 64 * 1024 * 1024
+# The libtest options that read the next argument as their value.
+VALUE_OPTIONS = {"--color", "--format", "--logfile", "--shuffle-seed", "--skip", "--test-threads", "-Z"}
 
 
 def parse_partition(value):
@@ -49,12 +52,12 @@ def cap_file_size():
     resource.setrlimit(resource.RLIMIT_FSIZE, (OUTPUT_CAP_BYTES, OUTPUT_CAP_BYTES))
 
 
-def listing(command):
+def listing(command, filters=()):
     # Listing runs no test. Discard its coverage profile so the report does
     # not merge two extra empty profiles per binary.
     env = dict(os.environ, LLVM_PROFILE_FILE=os.devnull)
     with tempfile.TemporaryFile("w+") as out:
-        subprocess.run(command + ["--list"], env=env, stdout=out, check=True,
+        subprocess.run([*command, "--list", "--", *filters], env=env, stdout=out, check=True,
                        timeout=LIST_TIMEOUT_SECONDS, preexec_fn=cap_file_size)
         out.seek(0)
         return parse_list(out.read())
@@ -74,20 +77,42 @@ def completed(results):
     return sorted({match[1] for line in lines if (match := re.fullmatch(r"ok (\S+)(?: <\d+\.\d{3}s>)?", line))})
 
 
-def runnable(final, chosen, args):
+def runnable(final, chosen, flags):
     """The selected tests libtest runs: without --ignored/--include-ignored,
     the selection minus its ignored tests."""
-    if "--ignored" in args or "--include-ignored" in args:
+    if "--ignored" in flags or "--include-ignored" in flags:
         return chosen
     return sorted(set(chosen) - set(listing(final + ["--ignored"])))
 
 
-def plan(command, index, count):
-    names = listing(command)
+def split_args(args):
+    """Parse arguments as libtest does: options with their values, the flags
+    among them, and positional filters. A value or a filter may look like a flag."""
+    options, flags, filters = [], [], []
+    rest = iter(args)
+    for arg in rest:
+        if arg == "--":
+            filters.extend(rest)
+        elif arg in VALUE_OPTIONS:
+            options.extend([arg, *itertools.islice(rest, 1)])
+        elif arg.startswith("-"):
+            options.append(arg)
+            flags.append(arg)
+        else:
+            filters.append(arg)
+    return options, flags, filters
+
+
+def plan(command, args, index, count):
+    options, flags, filters = split_args(args)
+    names = listing([*command, *options], filters)
     chosen = select(names, index, count)
     if not chosen:
         return None, names, chosen
-    final = command + ["--exact", *chosen]
+    # The chosen names replace the original filters, which would select their
+    # own tests again. libtest rejects a repeated --exact.
+    exact = [] if "--exact" in flags else ["--exact"]
+    final = [*command, *options, *exact, *chosen]
     if sum(len(arg.encode()) + 1 for arg in final) > ARG_BUDGET:
         raise ValueError("libtest argument budget exceeded")
     if listing(final) != chosen:
@@ -101,25 +126,26 @@ def main(argv=None):
         print("::error::coverage_partition.py needs a test binary", file=sys.stderr)
         return 1
     label = os.path.basename(argv[0])
+    _, flags, _ = split_args(argv[1:])
     # Under the pinned Cargo build-dir layout, the path identifies the owning
     # package even when another crate gives its integration test the same name.
     if (os.environ.get("TWO_COV_SKIP_MEMBER_MODERATION_DB") == "1"
-            and "--ignored" in argv[1:]
+            and "--ignored" in flags
             and re.search(r"(?:^|/)build/two-bot-core/[0-9a-f]{16}/out/"
                           r"member_moderation_db-[0-9a-f]{16}\Z", argv[0])):
         print(f"{label}: reserved for a dedicated coverage leg", flush=True)
         return 0
-    command = shlex.split(os.environ.get(INNER_RUNNER_ENV, "")) + list(argv)
+    command = [*shlex.split(os.environ.get(INNER_RUNNER_ENV, "")), argv[0]]
     raw = os.environ.get(PARTITION_ENV, "")
     if not raw:
-        os.execvp(command[0], command)
+        os.execvp(command[0], [*command, *argv[1:]])
     try:
         index, count = parse_partition(raw)
         inventory = os.environ.get(INVENTORY_ENV, "")
         if not inventory:
             raise ValueError(f"{INVENTORY_ENV} must name the inventory file")
-        final, names, chosen = plan(command, index, count)
-        expected = runnable(final, chosen, argv[1:]) if final else []
+        final, names, chosen = plan(command, argv[1:], index, count)
+        expected = runnable(final, chosen, flags) if final else []
         digest = hashlib.sha256("\n".join(names).encode()).hexdigest()
         with open(inventory, "a", encoding="utf-8") as record:
             record.write(f"{label}\t{len(names)}\t{digest}\n")

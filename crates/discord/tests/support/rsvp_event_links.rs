@@ -319,7 +319,7 @@ async fn checkin_success(reference: &str, target: &str, canonical: &str) {
         count,
         (0, 1, 1),
         "link aliases must share the existing replay fence: {}",
-        reply(&requests, Some(EmbedKind::Ok))
+        reply(&requests, Some(EmbedKind::Danger))
     );
     assert_eq!(facts.len(), 1);
     assert_eq!(facts[0].0, target);
@@ -331,10 +331,10 @@ async fn checkin_success(reference: &str, target: &str, canonical: &str) {
         json!({"eventOccurrenceId": canonical, "proof": "host_checkin"})
     );
     assert_eq!(audits, vec![format!("{canonical}:{target}")]);
-    let text = reply(&requests, Some(EmbedKind::Ok));
-    assert!(
-        text.contains(canonical) && text.contains("already recorded"),
-        "{text}"
+    let text = reply(&requests, Some(EmbedKind::Danger));
+    assert_eq!(
+        text,
+        two_bot_core::checkin_not_recorded_text(target, canonical)
     );
     assert!(
         !text.contains("https://"),

@@ -663,28 +663,7 @@ pub fn feed_list_text(feeds: &[FeedRelay]) -> String {
 }
 
 impl FeedRelay {
-    /// Pack whole relay rows into bounded page bodies in input order.
-    ///
-    /// Each body holds as many whole rows as fit in `content_budget` UTF-16
-    /// units, joined with `\n`; rows are never split and ids never dropped,
-    /// so paging — not per-row shrinking — absorbs capacity. The caller
-    /// reserves its own footer/navigation overhead before choosing the
-    /// budget. An empty guild yields the useful first page
-    /// (`No feed relays configured.`). Bodies carry no footer; see
-    /// [`feed_list_page`] for the composed reply.
-    pub fn list_pages(rows: &[FeedRelay], content_budget: usize) -> Vec<String> {
-        if rows.is_empty() {
-            return vec![feed_list_text(rows)];
-        }
-        let rendered: Vec<String> = rows
-            .iter()
-            .map(|feed| feed_list_page_row(feed, content_budget))
-            .collect();
-        pack_page_bodies(&rendered, content_budget)
-    }
-
-    /// Pack whole relay rows like [`FeedRelay::list_pages`], with each row
-    /// carrying the shared last-attempt phrase. The attempt suffix reserves
+    /// Pack whole relay rows into pages, with each row carrying the shared last-attempt phrase. The attempt suffix reserves
     /// its own units before the row renders, so rows (and their exact ids)
     /// still fit the budget; when the suffix alone would eat the budget, the
     /// legacy row wins and the id stays reachable without the attempt.
@@ -861,26 +840,6 @@ pub fn feed_removed_text(removed: bool) -> &'static str {
         "No feed relay with that id."
     }
 }
-
-/// Fixed reply when removal is refused: the relay exists but carries
-/// unresolved pending delivery evidence, so relay and ledger are retained
-/// for nonce reconciliation. The member waits for recovery; no repost.
-///
-/// Legacy fixed text. New pause/removal refusals render through
-/// [`feed_pending_evidence_refusal_text`], which carries the fenced
-/// pending-evidence count; this constant stays for backward compatibility.
-pub const FEED_REMOVAL_RECOVERY_REQUIRED_TEXT: &str =
-    "Feed relay kept: unresolved deliveries are still pending recovery.";
-
-/// Fixed reply when pause is refused: the relay stays enabled so its pending
-/// delivery recovery remains discoverable. Already-admitted work is not
-/// cancelled; the member retries after recovery settles.
-///
-/// Legacy fixed text. New pause/removal refusals render through
-/// [`feed_pending_evidence_refusal_text`]; this constant stays for backward
-/// compatibility.
-pub const FEED_PAUSE_RECOVERY_REQUIRED_TEXT: &str =
-    "Feed relay kept enabled: deliveries are still pending recovery. Retry after recovery settles.";
 
 /// Lifecycle operation refused for pending delivery evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

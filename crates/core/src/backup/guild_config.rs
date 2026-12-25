@@ -10,7 +10,6 @@
 //! with keys sorted lexicographically, `undefined` fields dropped, arrays in
 //! order. Hashes of the same snapshot agree across the two implementations.
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -118,9 +117,6 @@ pub fn desired_everyone_overwrite(guild_id: &str, name: &str) -> Value {
 
 /// The live TWO server. Named here only so we can refuse to touch it.
 pub const LIVE_GUILD_ID: &str = "326474832151838730";
-
-/// The live guild's expected name, a second irreversible-write guard.
-pub const LIVE_GUILD_NAME: &str = "TogetherWeOwn";
 
 /// The staging bot application (`Owen QA Test`). Public identifier, not a secret.
 pub const STAGING_BOT_APPLICATION_ID: &str = "1469137636663758888";
@@ -244,14 +240,6 @@ pub fn staging_guild_id(env: &dyn Fn(&str) -> Option<String>) -> Result<String, 
              Refusing: a snapshot/restore aimed at any other guild is a policy change, not a typo."
         )),
     }
-}
-
-/// Tamper-evident seal written at capture: sha256 of [`canonical_snapshot`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SnapshotIntegrity {
-    pub algorithm: String,
-    #[serde(rename = "snapshotHash")]
-    pub snapshot_hash: String,
 }
 
 /// Integrity refusal: the typed negative signal callers match on. A

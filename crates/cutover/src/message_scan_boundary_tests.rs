@@ -35,3 +35,25 @@ fn true_log_tokens_still_skip() {
         );
     }
 }
+
+/// Regression for #1140: any name that contained `log`, `audit` or `wick` was skipped as bot output.
+#[test]
+fn a_larger_word_that_contains_a_bot_word_is_still_conversation() {
+    for name in [
+        "blog",
+        "team-catalogs",
+        "dialog",
+        "dialogue",
+        "login-help",
+        "LOGIN-HELP",
+        "logic_games",
+        "prologue",
+        "auditions",
+        "auditorium",
+        "wicked",
+        "candlewick",
+    ] {
+        assert!(is_conversation_channel(name, "Community", 0), "{name}");
+        assert!(is_conversation_channel("chat", name, 0), "category {name}");
+    }
+}

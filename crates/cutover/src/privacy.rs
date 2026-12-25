@@ -36,6 +36,7 @@
 //! skips the purge locks and writes no new receipt; a first opt-out still
 //! writes a receipt even when there are no stored rows to purge.
 
+pub mod restored;
 pub mod steam_import;
 
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -179,6 +180,7 @@ pub(crate) enum AnalyticsAction {
     Import,
 }
 
+/// Each purge table with the reviewed erasure predicate for `(guild, member)`.
 pub(crate) fn analytics_predicates(
     action: AnalyticsAction,
 ) -> Result<Vec<(&'static str, String)>, sqlx::Error> {
@@ -237,7 +239,6 @@ async fn opt_out(
     if !valid_actor(actor) {
         return Err(sqlx::Error::InvalidArgument("invalid opt-out actor".into()));
     }
-    let predicates = analytics_predicates(AnalyticsAction::Purge)?;
     let mut tx = begin_member_change(db, guild, member).await?;
     let suppressed: bool = sqlx::query_scalar(SUPPRESSED_SQL)
         .bind(guild)
@@ -260,14 +261,35 @@ async fn opt_out(
             return Ok(OptOutOutcome::Cooldown);
         }
     }
-    lock_purge_tables(&mut tx, PURGE_TABLES.to_vec()).await?;
+    let predicates = analytics_predicates(AnalyticsAction::Purge)?;
+    let counts = purge(&mut tx, guild, member, &predicates).await?;
+    sqlx::query(
+        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(guild)
+    .bind(member)
+    .execute(&mut *tx)
+    .await?;
+    write_receipt(&mut tx, guild, member, actor).await?;
+    tx.commit().await?;
+    Ok(OptOutOutcome::OptedOut(counts))
+}
+
+/// Delete what an opt-out deletes, under the locks that keep new rows out.
+async fn purge(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    member: &str,
+    predicates: &[(&str, String)],
+) -> Result<Vec<TableCount>, sqlx::Error> {
+    lock_purge_tables(&mut *tx, PURGE_TABLES.to_vec()).await?;
     let mut counts = Vec::with_capacity(predicates.len());
-    for (table, predicate) in &predicates {
+    for (table, predicate) in predicates {
         let sql = format!("SELECT count(*) FROM {table} WHERE {predicate}");
         let rows = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
             .bind(guild)
             .bind(member)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         counts.push(TableCount {
             table: (*table).to_owned(),
@@ -279,7 +301,7 @@ async fn opt_out(
         let deleted = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(guild)
             .bind(member)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
         if deleted != count.rows as u64 {
@@ -288,13 +310,15 @@ async fn opt_out(
             ));
         }
     }
-    sqlx::query(
-        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(guild)
-    .bind(member)
-    .execute(&mut *tx)
-    .await?;
+    Ok(counts)
+}
+
+async fn write_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    member: &str,
+    actor: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor, opted_out_at)
          VALUES ($1, $2, $3, clock_timestamp())",
@@ -302,40 +326,9 @@ async fn opt_out(
     .bind(guild)
     .bind(member)
     .bind(actor)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
-    Ok(OptOutOutcome::OptedOut(counts))
-}
-
-/// Whether the pair has a purge receipt younger than `cooldown_minutes`.
-/// Read-only inspection, not an authorization guard: member self-serve uses
-/// `opt_out_member_with_cooldown` to make the decision under the pair lock.
-/// Returns false when no receipt exists or the youngest receipt is older
-/// than the window. Read-only: no locks taken.
-pub async fn has_recent_opt_out(
-    db: &CutoverDb,
-    guild: &str,
-    member: &str,
-    cooldown_minutes: i32,
-) -> Result<bool, sqlx::Error> {
-    if !valid_identity(guild, member) {
-        return Err(sqlx::Error::InvalidArgument(
-            "invalid opt-out identity".into(),
-        ));
-    }
-    if cooldown_minutes <= 0 {
-        return Err(sqlx::Error::InvalidArgument(
-            "invalid opt-out cooldown".into(),
-        ));
-    }
-    let recent: bool = sqlx::query_scalar(RECENT_OPT_OUT_SQL)
-        .bind(guild)
-        .bind(member)
-        .bind(cooldown_minutes)
-        .fetch_one(db.pool())
-        .await?;
-    Ok(recent)
+    Ok(())
 }
 
 /// Remove the guild-scoped suppression row (opt-back-in). Returns true when

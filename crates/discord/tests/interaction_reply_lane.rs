@@ -10,19 +10,26 @@ use std::{sync::Arc, time::Duration};
 
 use common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::json;
-use twilight_model::application::interaction::Interaction;
+use twilight_model::{
+    application::interaction::Interaction,
+    http::interaction::{InteractionResponse, InteractionResponseType},
+};
 use two_bot_core::{
     router::replies::{InteractionReply, ReplyOperation, ReplyPolicy, ReplyTransport},
-    send_admission::{PgSendAdmission, IN_FLIGHT_LEASE_MS},
+    send_admission::{PgSendAdmission, SendAdmission, IN_FLIGHT_LEASE_MS},
     InteractionRouter, RouterGates,
 };
 use two_bot_discord::{
-    dispatch_interaction, ActionExecutor, DiscordError, DispatchOptions, InteractionReplyTransport,
+    dispatch_interaction,
+    executor::{self_roles::SelfRoleRestError, RECEIPT_ADMISSION_BUDGET_MS},
+    ActionExecutor, DiscordError, DispatchOptions, InteractionReplyTransport,
 };
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: u64 = 1545644954272137297;
 const APPLICATION: u64 = 4;
+const MEMBER: &str = "100000000000000500";
+const ROLE: &str = "100000000000000600";
 const NEXT_CALL: &str = "/api/v10/channels/900/messages";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -262,6 +269,91 @@ async fn a_reply_cut_short_keeps_the_lane_until_its_lease_ends() {
         .unwrap();
         next_call(&restarted).await.expect("the lease ended");
         assert_eq!(replies_sent(&discord), 1, "{case}: sent again");
+        discord.shutdown().await;
+    }
+    db.close().await.unwrap();
+}
+
+/// A callback that gets the lane near the end of its budget still gets its
+/// answer, so it does not close the lane for a minute.
+#[tokio::test]
+async fn a_late_callback_is_confirmed_and_frees_the_lane() {
+    let db = database().await;
+    let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
+    let slow = ScriptedResponse::status(204).delayed(Duration::from_millis(600));
+    let discord = discord(move |_| slow.clone()).await;
+    let rest = process(&db, &discord, "late");
+    let lane = PgSendAdmission::new(db.pool().clone(), "made-up-late").unwrap();
+    let held = lane.admit().await.expect("an open lane");
+    let free = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        held.complete(None).await.expect("free the lane");
+    });
+    let response = InteractionResponse {
+        kind: InteractionResponseType::DeferredChannelMessageWithSource,
+        data: None,
+    };
+    let received = tokio::time::Instant::now() + Duration::from_millis(500) - budget;
+    rest.answer_interaction_since_receipt(5, "made-up", &response, received)
+        .await
+        .expect("confirmed after the budget");
+    free.await.unwrap();
+    next_call(&rest).await.expect("the lane is free");
+
+    let expired = tokio::time::Instant::now() - budget;
+    let late = rest
+        .answer_interaction_since_receipt(5, "made-up", &response, expired)
+        .await;
+    assert!(late.is_err());
+    assert_eq!(replies_sent(&discord), 1, "no callback starts too late");
+    discord.shutdown().await;
+    db.close().await.unwrap();
+}
+
+/// A lobby role press hears that the lane was busy, so it can try again, and
+/// sends once. A self-role panel still gives up at once.
+#[tokio::test]
+async fn a_role_change_waits_for_the_lane_only_when_asked() {
+    let db = database().await;
+    for (case, waits, still_open, sent) in [
+        ("panel", false, true, 0),
+        ("lobby", true, true, 1),
+        ("closed", true, false, 0),
+    ] {
+        let discord = discord(|_| ScriptedResponse::status(204)).await;
+        let rest = process(&db, &discord, case);
+        let held = PgSendAdmission::new(db.pool().clone(), &format!("made-up-{case}"))
+            .unwrap()
+            .admit()
+            .await
+            .expect("an open lane");
+        let free = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            held.complete(None).await.expect("free the lane");
+        });
+        let started = tokio::time::Instant::now();
+        let rest = if waits {
+            rest.self_roles_waiting_until(started + Duration::from_secs(5))
+        } else {
+            rest
+        };
+        // The card is open at first. In one case it closes during the wait.
+        let owns =
+            || async move { Ok(still_open || started.elapsed() < Duration::from_millis(150)) };
+        let guild = GUILD.to_string();
+        let step = loop {
+            match rest.self_role_step(&guild, MEMBER, ROLE, true, owns).await {
+                Err(SelfRoleRestError::LaneBusy) => assert!(waits, "{case}"),
+                step => break step,
+            }
+        };
+        match case {
+            "panel" => assert_eq!(step.unwrap().result, Err(SelfRoleRestError::Ambiguous)),
+            "lobby" => assert_eq!(step.unwrap().result, Ok(())),
+            _ => assert_eq!(step.unwrap_err(), SelfRoleRestError::StaleClaim),
+        }
+        assert_eq!(discord.requests().len(), sent, "{case}");
+        free.await.unwrap();
         discord.shutdown().await;
     }
     db.close().await.unwrap();

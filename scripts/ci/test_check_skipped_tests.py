@@ -125,6 +125,13 @@ class SkippedTests(unittest.TestCase):
         files[f"{STORE}/Cargo.toml"] = manifest("first", "other", "added")
         self.assert_refused(files, "(test added): extra::should_run at crates/store/tests/fixtures/extra.inc")
 
+    def test_a_generated_file_that_git_ignores_is_refused(self):
+        generated = f"{STORE}/tests/generated.rs"
+        files = {f"{STORE}/.gitignore": "/tests/generated.rs\n", generated: "#[test]\nfn should_run() {}\n"}
+        self.assert_refused(files, f"no program compiles {generated}")
+        files[f"{STORE}/Cargo.toml"] = manifest("first", "other", "generated")
+        self.assert_passes(files)
+
     def test_every_way_to_ignore_a_test_is_refused(self):
         attributes = {
             "bare": "#[ignore]",

@@ -68,6 +68,7 @@
 - [Room spec](voice-rooms.md)
 - [Conditions](voice-conditions-core.md)
 - [Presence facts](voice-presence.md)
+- [Member count](member-count.md)
 - [Config apply](voice-config-apply.md)
 - [Staging synthetic](voice-synthetic.md)
 - [Music spike](music-voice-node-spike.md)
