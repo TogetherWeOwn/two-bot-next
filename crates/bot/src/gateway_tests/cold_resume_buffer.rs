@@ -1460,6 +1460,38 @@ async fn events_behind_the_answer(crowd: u64) {
         .await;
 }
 
+/// The first answer comes so late that the bot asks once more, after the time to
+/// catch up. It skips what is not a press then, but it does not leave while a press
+/// lies behind the second answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_behind_a_late_answer_is_still_answered() {
+    let down = Down::alone().await;
+    let logs = crate::tracing_capture::global();
+    down.log_checkpoints().await;
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.answered(BUFFERED).await;
+    down.discord.change(|world| {
+        world.in_transit = true;
+        world.say(0, 615);
+    });
+    hold.rollback().await.unwrap();
+    while down.saved_sequence().await < 11 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(crate::gateway::COLD_RESUME_CATCH_UP).await;
+    down.discord.change(|world| {
+        world.in_transit = false;
+        world.behind_answer = true;
+    });
+    down.acknowledged(301).await;
+    memory.recovered().await;
+    assert_eq!(down.lost().await, [615, 616, 626].map(member));
+    assert!(logs.text().contains("skipped=3 unread=false"));
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "late answer")
+        .await;
+}
+
 /// The connection has gone silent, so nothing says whether all was read. The bot
 /// opens the new session all the same, and reports what it cannot know.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

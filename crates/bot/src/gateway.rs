@@ -850,7 +850,7 @@ impl ReceivedDispatch {
 
 /// How long reception may read the resumed connection as usual once RESUMED is
 /// saved. Discord takes no reply to a press after three seconds.
-const COLD_RESUME_CATCH_UP: std::time::Duration = std::time::Duration::from_millis(1500);
+pub(crate) const COLD_RESUME_CATCH_UP: std::time::Duration = std::time::Duration::from_millis(1500);
 /// An answer to a heartbeat that takes longer means that reception is behind.
 const COLD_RESUME_BEHIND: std::time::Duration = std::time::Duration::from_millis(250);
 /// How much longer it may look for presses in what it did not get to.
