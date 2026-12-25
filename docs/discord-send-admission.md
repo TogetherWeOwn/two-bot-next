@@ -114,6 +114,30 @@ until the durable hold allows it.
   - `delivery_pending`: the command left the line. This is set once, before every outcome,
     also for an answer that is refused or waited too long. The result row has the outcome.
     Without a result row the outcome is unknown. The bot never tries such a command again.
+    A repeat of it leaves no new cooldown.
+
+  The bot looks up one `!word` message of a member at a time. The others wait and count from
+  the moment they arrived:
+
+  - The order is the one in which their tasks reach the lookup. That is usually, but not
+    always, the order in which Discord sent them.
+  - If a stored cooldown refuses a lookup, it also refuses the messages that waited for it.
+    The message that holds this cooldown and messages that arrived after its end get a
+    lookup of their own.
+  - At most 8 messages of one member and 32 in total wait, each for at most 5 seconds. More
+    are refused without a record, like any message inside a cooldown. A `queued` command
+    that Discord repeats can be among them and then stays `queued`. With a healthy database
+    that happens when Discord repeats it together with many other `!word` messages. It
+    also happens when an earlier lookup of the member keeps it waiting for 5 seconds.
+  - A message can move the channel's sticky only after its wait. A refused message still
+    keeps its slot until it has read that sticky. Each
+    member whose lookup is stuck also holds one of the bot's 5 database connections. If a
+    few stuck members send hundreds of messages a second, or if 5 are stuck, the 64 slots
+    can run out. Further `!word` messages are then dropped and counted in
+    `two_bot_dispatch_drops_total{lane="messages"}`.
+  - A `!word` that is no command takes the member's cooldown in the memory of the bot too.
+    If Discord repeats one after a restart, it can refuse a `queued` command of the same
+    member that is repeated within 5 seconds.
 
   Some calls never wait for a lookup:
 
