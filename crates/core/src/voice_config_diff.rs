@@ -806,7 +806,7 @@ fn fit_preview(summary: String, lines: &[String], max_lines: usize, budget: usiz
     }
     let hidden = lines.len() - shown;
     if hidden > 0 {
-        write!(body, "\n+{hidden} more").unwrap();
+        let _ = write!(body, "\n+{hidden} more");
     }
     body
 }

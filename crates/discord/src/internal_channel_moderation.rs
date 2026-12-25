@@ -20,11 +20,30 @@ use two_bot_core::{
     ModerationRequest,
 };
 
+#[derive(Debug, Clone, Copy)]
+enum ChannelOperation {
+    Purge { count: u64 },
+    Slowmode { seconds: u64 },
+    Lockdown,
+    Unlock,
+}
+
+impl ChannelOperation {
+    fn action(self) -> ModerationAction {
+        match self {
+            Self::Purge { .. } => ModerationAction::Purge,
+            Self::Slowmode { .. } => ModerationAction::Slowmode,
+            Self::Lockdown => ModerationAction::Lockdown,
+            Self::Unlock => ModerationAction::Unlock,
+        }
+    }
+}
+
 /// Parsed website fields; construct only after request authorization. The actor
 /// id is an attribution request, not proof of guild membership or permissions.
 #[derive(Debug, Clone)]
 pub struct InternalChannelRequest {
-    action: ModerationAction,
+    operation: ChannelOperation,
     actor_id: String,
     channel_id: String,
     reason: String,
@@ -69,14 +88,39 @@ impl InternalChannelRequest {
             body.get("count"),
             body.get("seconds"),
         )?;
+        let count = integer("count")?;
+        let seconds = integer("seconds")?;
+        let operation = match action {
+            ModerationAction::Purge => ChannelOperation::Purge {
+                count: count.and_then(|v| u64::try_from(v).ok()).ok_or_else(|| {
+                    error(ErrorCode::Malformed, "count must be a positive integer")
+                })?,
+            },
+            ModerationAction::Slowmode => ChannelOperation::Slowmode {
+                seconds: seconds.and_then(|v| u64::try_from(v).ok()).ok_or_else(|| {
+                    error(
+                        ErrorCode::Malformed,
+                        "seconds must be a non-negative integer",
+                    )
+                })?,
+            },
+            ModerationAction::Lockdown => ChannelOperation::Lockdown,
+            ModerationAction::Unlock => ChannelOperation::Unlock,
+            _ => {
+                return Err(error(
+                    ErrorCode::ActionNotAllowed,
+                    "not a channel moderation action",
+                ))
+            }
+        };
         Ok(Self {
-            action,
+            operation,
             actor_id,
             channel_id,
             reason,
             duration_seconds: integer("duration_seconds")?,
-            count: integer("count")?,
-            seconds: integer("seconds")?,
+            count,
+            seconds,
         })
     }
 
@@ -84,7 +128,7 @@ impl InternalChannelRequest {
     /// absent: replay keeps the first successful audit attribution unchanged.
     fn request_hash(&self, guild_id: &str) -> String {
         body_hash(json!({
-            "action": self.action.action_name(), "guildId": guild_id,
+            "action": self.action().action_name(), "guildId": guild_id,
             "targetId": null, "channelId": self.channel_id, "reason": self.reason,
             "durationSeconds": self.duration_seconds, "count": self.count, "seconds": self.seconds,
         }).to_string().as_bytes())
@@ -95,7 +139,7 @@ impl InternalChannelRequest {
     /// into executor internals.
     #[must_use]
     pub fn action(&self) -> ModerationAction {
-        self.action
+        self.operation.action()
     }
 
     #[must_use]
@@ -196,7 +240,7 @@ impl InternalChannelExecutor {
             Err(err) => err.enforcement_outcome(),
         };
         two_bot_core::metrics::global()
-            .moderation_enforcement(request.action.command_name(), outcome);
+            .moderation_enforcement(request.action().command_name(), outcome);
         result
     }
 
@@ -208,7 +252,7 @@ impl InternalChannelExecutor {
         idempotency_key: &str,
         now: &str,
     ) -> Result<InternalChannelResult, ActionError> {
-        validate_idempotency_key(Some(idempotency_key), request.action.action_name())?;
+        validate_idempotency_key(Some(idempotency_key), request.action().action_name())?;
         if !self.config.enabled || actor.user_id != request.actor_id {
             return Err(error(
                 ErrorCode::ActionNotAllowed,
@@ -216,7 +260,7 @@ impl InternalChannelExecutor {
             ));
         }
         let policy_request = ModerationRequest {
-            action: request.action,
+            action: request.action(),
             actor: actor.clone(),
             target: None,
             bot_highest_role_position: 0,
@@ -232,7 +276,7 @@ impl InternalChannelExecutor {
             .claim(
                 &self.config.guild_id,
                 idempotency_key,
-                request.action.action_name(),
+                request.action().action_name(),
                 &request.request_hash(&self.config.guild_id),
                 now,
             )
@@ -304,15 +348,18 @@ impl InternalChannelExecutor {
             request_id: request_id.to_owned(),
             guild_id: self.config.guild_id.clone(),
             actor_id: actor.user_id.clone(),
-            action: request.action.action_name().to_owned(),
+            action: request.action().action_name().to_owned(),
             channel_id: Some(request.channel_id.clone()),
             reason: request.reason.clone(),
             outcome: "refused".to_owned(),
             idempotency_key: idempotency_key.to_owned(),
-            metadata_json:
-                json!({"duration_seconds": request.duration_seconds, "count": request.count,
-                "seconds": request.seconds, "affected": null})
-                .to_string(),
+            metadata_json: json!({
+                "duration_seconds": request.duration_seconds,
+                "count": request.count,
+                "seconds": request.seconds,
+                "affected": null,
+            })
+            .to_string(),
             created_at: now.to_owned(),
         };
         let current = match self
@@ -330,20 +377,17 @@ impl InternalChannelExecutor {
             self.config.audit_secret.as_deref(),
             &self.config.guild_id,
             idempotency_key,
-            request.action.action_name(),
+            request.action().action_name(),
             &actor.user_id,
             &request.reason,
         );
         let mut clear_on_success = None;
         let mut clear_on_rejection = None;
-        let result = match request.action {
-            ModerationAction::Purge => {
+        let result = match request.operation {
+            ChannelOperation::Purge { count } => {
                 let ids = match self
                     .discord
-                    .list_purge_messages(
-                        &request.channel_id,
-                        request.count.expect("validated count") as u64,
-                    )
+                    .list_purge_messages(&request.channel_id, count)
                     .await
                 {
                     Ok(ids) => ids,
@@ -360,16 +404,12 @@ impl InternalChannelExecutor {
                         stop_reason: report.stop_reason,
                     })
             }
-            ModerationAction::Slowmode => self
+            ChannelOperation::Slowmode { seconds } => self
                 .discord
-                .set_slowmode(
-                    &request.channel_id,
-                    request.seconds.expect("validated seconds") as u64,
-                    &reason,
-                )
+                .set_slowmode(&request.channel_id, seconds, &reason)
                 .await
                 .map(|()| ChannelOutcome::SlowmodeUpdated),
-            ModerationAction::Lockdown => {
+            ChannelOperation::Lockdown => {
                 let current = current.map(|ow| channel_moderation::EveryoneOverwrite {
                     allow: ow.allow,
                     deny: ow.deny,
@@ -439,7 +479,7 @@ impl InternalChannelExecutor {
                     .await
                     .map(|()| ChannelOutcome::LockedDown)
             }
-            ModerationAction::Unlock => {
+            ChannelOperation::Unlock => {
                 let record = match self.store.get_lockdown(&request.channel_id).await {
                     Ok(record) => record,
                     Err(failure) => {
@@ -459,7 +499,13 @@ impl InternalChannelExecutor {
                         return Err(error(ErrorCode::ActionNotAllowed, failure.to_string()));
                     }
                 };
-                let record = record.expect("plan requires record");
+                let Some(record) = record else {
+                    self.abort(&ticket, &audit, None).await?;
+                    return Err(error(
+                        ErrorCode::ActionNotAllowed,
+                        "channel has no lockdown recovery state",
+                    ));
+                };
                 if record.guild_id != self.config.guild_id {
                     self.abort(&ticket, &audit, None).await?;
                     return Err(error(
@@ -492,7 +538,6 @@ impl InternalChannelExecutor {
                 }
                 .map(|()| ChannelOutcome::Unlocked)
             }
-            _ => unreachable!("parsed channel verb"),
         };
         let outcome = match result {
             Ok(outcome) => outcome,
@@ -519,8 +564,12 @@ impl InternalChannelExecutor {
             _ => (None, None),
         };
         audit.outcome = outcome.name().to_owned();
-        let mut metadata = json!({"duration_seconds": request.duration_seconds, "count": request.count,
-            "seconds": request.seconds, "affected": affected});
+        let mut metadata = json!({
+            "duration_seconds": request.duration_seconds,
+            "count": request.count,
+            "seconds": request.seconds,
+            "affected": affected,
+        });
         let mut stored = json!({"outcome": audit.outcome, "affected": affected});
         if let Some(reason) = stop_reason {
             metadata["stop_reason"] = json!(reason.name());

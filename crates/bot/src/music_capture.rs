@@ -133,7 +133,7 @@ impl MusicVoiceTap {
                     return;
                 };
                 let completed = {
-                    let mut pairing = self.pairing.lock().expect("music pairing lock");
+                    let mut pairing = self.lock_pairing();
                     pairing.observe_server(guild_id, &update.token, endpoint);
                     pairing.complete(guild_id)
                 };
@@ -156,7 +156,7 @@ impl MusicVoiceTap {
                 match channel {
                     Some(_) => {
                         let completed = {
-                            let mut pairing = self.pairing.lock().expect("music pairing lock");
+                            let mut pairing = self.lock_pairing();
                             pairing.observe_state(guild_id, &update.session_id, channel);
                             pairing.complete(guild_id)
                         };
@@ -166,15 +166,12 @@ impl MusicVoiceTap {
                     }
                     None => {
                         let had_pairing = {
-                            let mut pairing = self.pairing.lock().expect("music pairing lock");
+                            let mut pairing = self.lock_pairing();
                             let had = pairing.contains(guild_id);
                             pairing.observe_state(guild_id, &update.session_id, None);
                             had
                         };
-                        self.last_logged
-                            .lock()
-                            .expect("music pairing lock")
-                            .remove(&guild_id);
+                        self.lock_last_logged().remove(&guild_id);
                         if had_pairing {
                             self.clears.fetch_add(1, Ordering::Relaxed);
                             tracing::info!(
@@ -191,6 +188,22 @@ impl MusicVoiceTap {
         }
     }
 
+    fn lock_pairing(&self) -> std::sync::MutexGuard<'_, VoicePairing> {
+        #[expect(
+            clippy::expect_used,
+            reason = "music voice pairing critical sections perform only infallible map updates"
+        )]
+        self.pairing.lock().expect("music pairing lock")
+    }
+
+    fn lock_last_logged(&self) -> std::sync::MutexGuard<'_, HashMap<Snowflake, PlayerVoiceUpdate>> {
+        #[expect(
+            clippy::expect_used,
+            reason = "music last-logged map critical sections perform only infallible map updates"
+        )]
+        self.last_logged.lock().expect("music pairing lock")
+    }
+
     /// Log a completed handshake unless it repeats the last logged one.
     ///
     /// Discord re-emits self voice state on every mute/deafen/video toggle
@@ -200,7 +213,7 @@ impl MusicVoiceTap {
     /// changed (a new endpoint after a region move) is a new handshake
     /// and logs again.
     fn note_completed(&self, update: &PlayerVoiceUpdate) {
-        let mut last_logged = self.last_logged.lock().expect("music pairing lock");
+        let mut last_logged = self.lock_last_logged();
         if last_logged.get(&update.guild_id) == Some(update) {
             return;
         }
@@ -263,14 +276,8 @@ impl VoiceEventSink for MusicVoiceTap {
             inner.disconnect();
         }
         if let Some(guild_id) = self.staging_guild {
-            self.pairing
-                .lock()
-                .expect("music pairing lock")
-                .reset(guild_id);
-            self.last_logged
-                .lock()
-                .expect("music pairing lock")
-                .remove(&guild_id);
+            self.lock_pairing().reset(guild_id);
+            self.lock_last_logged().remove(&guild_id);
         }
     }
 

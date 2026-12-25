@@ -30,6 +30,8 @@
 //! the outcome enums here carry everything the audit rows need), and the
 //! temp-voice runtime (matrix §9 drop 6).
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use super::commands::PERM_MANAGE_EVENTS;
 
 /// Legacy `MAX_TITLE_CHARS`.
@@ -141,10 +143,10 @@ pub fn parse_role_spec(spec: &str) -> Result<Vec<LfgRoleSpec>, RoleSpecError> {
     let mut roles = Vec::with_capacity(parts.len());
     for part in parts {
         let fields: Vec<&str> = part.split(':').collect();
-        if fields.len() != 3 {
+        let [raw_key, raw_label, raw_slots] = fields.as_slice() else {
             return Err(RoleSpecError::BadShape);
-        }
-        let raw_key = fields[0];
+        };
+        let raw_key = *raw_key;
         let key = trim_ecmascript(raw_key).to_lowercase();
         if !valid_role_key(&key) {
             return Err(RoleSpecError::BadKey(
@@ -154,11 +156,11 @@ pub fn parse_role_spec(spec: &str) -> Result<Vec<LfgRoleSpec>, RoleSpecError> {
         if key == LFG_LEAVE_VALUE {
             return Err(RoleSpecError::ReservedKey(key));
         }
-        let label = trim_ecmascript(fields[1]);
+        let label = trim_ecmascript(raw_label);
         if label.is_empty() || label.encode_utf16().count() > MAX_ROLE_LABEL_CHARS {
             return Err(RoleSpecError::BadLabel);
         }
-        let slots = parse_slots(fields[2]).ok_or(RoleSpecError::BadSlots)?;
+        let slots = parse_slots(raw_slots).ok_or(RoleSpecError::BadSlots)?;
         if !seen.insert(key.clone()) {
             return Err(RoleSpecError::DuplicateKey(key));
         }

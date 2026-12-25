@@ -192,6 +192,10 @@ impl Readback {
     }
 
     fn version(&self, candidate: &Candidate) -> Hmac<Sha256> {
+        #[expect(
+            clippy::expect_used,
+            reason = "HMAC-SHA256 accepts keys of any length; InvalidLength is unreachable"
+        )]
         let mut mac = Hmac::<Sha256>::new_from_slice(self.key.expose()).expect("32-byte HMAC key");
         mac.update(b"two-music-candidate-v1");
         mac.update(&candidate.fingerprint);

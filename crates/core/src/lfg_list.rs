@@ -1,4 +1,5 @@
 //! Read-only, current-channel LFG discovery: authenticated keysets and whole rows.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, KeyInit, Mac as _};
@@ -35,6 +36,10 @@ pub struct ListCursor {
 
 fn cursor_mac(guild: &str, channel: &str, payload: &[u8]) -> Hmac<Sha256> {
     let key = CURSOR_KEY.get_or_init(|| Secret::new(rand::random()));
+    #[expect(
+        clippy::expect_used,
+        reason = "HMAC-SHA256 accepts keys of any length; InvalidLength is unreachable"
+    )]
     let mut mac =
         Hmac::<Sha256>::new_from_slice(key.expose()).expect("HMAC accepts keys of any length");
     mac.update(QUERY);
@@ -70,16 +75,18 @@ impl ListCursor {
         if bytes.len() < 51 || bytes.len() > 305 {
             return None;
         }
-        let upcoming = match bytes[0] {
+        let (&kind, _) = bytes.split_first()?;
+        let upcoming = match kind {
             OPEN_CURSOR => false,
             UPCOMING_CURSOR => true,
             _ => return None,
         };
-        let (payload, tag) = bytes.split_at(bytes.len() - 32);
+        let (payload, tag) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
         cursor_mac(guild, channel, payload).verify_slice(tag).ok()?;
-        let nanos = i128::from_be_bytes(payload[1..17].try_into().ok()?);
+        let (_, payload_body) = payload.split_first()?;
+        let (nanos_bytes, encoded_id) = payload_body.split_first_chunk::<16>()?;
+        let nanos = i128::from_be_bytes(*nanos_bytes);
         let created_at = OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()?;
-        let encoded_id = &payload[17..];
         if !encoded_id.len().is_multiple_of(2) {
             return None;
         }

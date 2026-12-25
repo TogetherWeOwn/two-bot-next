@@ -36,6 +36,8 @@
 //! website-verb handlers (TOG-9880), and temp-voice runtime (owned by the
 //! parent — the `TEMP_VOICE_*` catalogue rows below are classification only).
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::{
     collections::HashMap,
     sync::Arc,

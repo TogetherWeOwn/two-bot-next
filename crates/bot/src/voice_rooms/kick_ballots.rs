@@ -114,16 +114,19 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         else {
             return false;
         };
-        let ballot = self
-            .kick_ballots
-            .get_mut(&vote_id)
-            .expect("selected ballot");
-        let (attempts, _) = ballot.retry.take().expect("selected pending edit");
+        let Some(ballot) = self.kick_ballots.get_mut(&vote_id) else {
+            return false;
+        };
+        let Some((attempts, _)) = ballot.retry.take() else {
+            return false;
+        };
         let Some(message) = ballot.message else {
             return true;
         };
         let response = ballot.response();
-        let data = response.data.expect("ballot body");
+        let Some(data) = response.data else {
+            return true;
+        };
         let started = tokio::time::Instant::now();
         let result = self
             .http

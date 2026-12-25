@@ -15,15 +15,28 @@ pub mod channel_access;
 mod event_permission_readback;
 pub use event_permission_readback::EventPermissionEvidence;
 #[cfg(feature = "db")]
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
+)]
 pub mod channel_moderation;
 pub mod command_identity;
 pub mod command_registry;
 #[cfg(any(test, feature = "db"))]
 mod custom_command_prefix_render;
 #[cfg(feature = "db")]
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3650 and #3607 edit this module; audited 0 outside-data panics"
+)]
 pub mod custom_commands;
 #[cfg(test)]
 mod drop_poison_test_serial;
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "deferred while open PRs #3650, #3630, #3607, #3486, and #3501 edit this module; audited 0 outside-data panics"
+)]
 pub mod executor;
 mod executor_metrics;
 pub mod flow;
@@ -38,7 +51,15 @@ pub use channel_moderation::{
 pub mod help_embed_smoke;
 pub mod help_navigation;
 pub mod intents;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
+)]
 pub mod interactions;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
+)]
 pub mod internal_actions;
 #[cfg(feature = "db")]
 pub mod internal_channel_moderation;
@@ -48,6 +69,10 @@ pub mod internal_member_moderation;
 #[cfg(feature = "db")]
 pub mod leveling_runtime;
 #[cfg(feature = "db")]
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3501 edits this module; audited 0 outside-data panics"
+)]
 pub mod lfg_interactions;
 #[cfg(feature = "db")]
 mod lfg_list;
@@ -59,7 +84,15 @@ mod message_safety;
 pub mod onboarding_config;
 pub mod onboarding_messages;
 pub mod onboarding_permissions;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3486 edits this module; audited 0 outside-data panics"
+)]
 pub mod pipeline;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
+)]
 pub mod ratelimit_guard;
 pub mod realtime_baseline_join;
 pub mod realtime_gateway;

@@ -1,4 +1,5 @@
 //! Stateless help page identity. A cursor is not an authorization token.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use sha2::{Digest, Sha256};
 
@@ -30,8 +31,8 @@ impl Revision {
                 hash_text(&mut hasher, value);
             }
         }
-        let mut bytes = [0; 16];
-        bytes.copy_from_slice(&hasher.finalize()[..16]);
+        let digest: [u8; 32] = hasher.finalize().into();
+        let bytes = digest.first_chunk::<16>().copied().unwrap_or_default();
         Self(bytes)
     }
 }

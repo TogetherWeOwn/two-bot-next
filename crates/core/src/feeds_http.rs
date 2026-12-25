@@ -1,6 +1,8 @@
 //! Pure feed-fetch policy. The transport must dial the validated socket addresses,
 //! not resolve the hostname a second time, and must disable proxies/auto-redirects.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use thiserror::Error;
 use url::{Host, Url};

@@ -31,6 +31,8 @@
 //! community classifier (S5; check-in carries the minimal bot/human rule
 //! until it lands), and Discord delivery (router/executor slices).
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use super::commands::{OCCURRENCE_ID_MAX_CHARS, PERM_MANAGE_EVENTS};
 
 /// An RSVP response (legacy `RsvpStatus`).

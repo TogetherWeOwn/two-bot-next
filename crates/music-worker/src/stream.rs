@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::{io, sync::Arc, time::Duration};
 
 use music_core::queue::Track;
@@ -94,9 +96,12 @@ impl RangeReader for Ranges {
             })?;
             self.bytes.extend(chunk);
         }
-        let bytes = &self.bytes[at..];
+        let bytes = self.bytes.get(at..).ok_or(io::ErrorKind::UnexpectedEof)?;
         let count = bytes.len().min(buffer.len());
-        buffer[..count].copy_from_slice(&bytes[..count]);
+        let (Some(dst), Some(src)) = (buffer.get_mut(..count), bytes.get(..count)) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        dst.copy_from_slice(src);
         Ok(count)
     }
 }

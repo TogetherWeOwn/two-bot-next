@@ -22,6 +22,8 @@
 //! The caller supplies the guild's automod policy, persists the returned name,
 //! and audits [`NAME_BLOCKED_AUDIT_REASON`] on refusal.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use unicode_normalization::UnicodeNormalization;
 
 use crate::automod::{match_automod, AutomodFilter, AutomodMessage, AutomodPolicy, RepeatTracker};

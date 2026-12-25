@@ -12,6 +12,8 @@
 //! Internal actions keep their own older refusal class and are out of scope
 //! here.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::collections::HashSet;
 use std::fmt;
 

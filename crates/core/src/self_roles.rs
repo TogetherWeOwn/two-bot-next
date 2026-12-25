@@ -37,6 +37,8 @@
 //! (enforced by the boot adapter, same posture as `moderation.rs`); this
 //! module carries no guild id.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::collections::{HashMap, HashSet};
 
 /// Claim-lease duration (legacy `SELF_ROLE_CLAIM_LEASE_MS` = 5 minutes).

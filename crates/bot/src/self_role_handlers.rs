@@ -228,6 +228,10 @@ impl SelfRoleService {
 
     /// Effective live source: the test override when set, else the poller.
     fn live_source(&self) -> Option<LiveSettings> {
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical sections only clone or replace Option<LiveSettings>"
+        )]
         self.live_override
             .lock()
             .expect("self-role live override")

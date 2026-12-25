@@ -168,7 +168,8 @@ Controller command (only when bounded admission is deployed):
 
 ```sh
 python3 scripts/cargo_cache.py run -- test -p two-bot-core --test automod_corpus -- --nocapture
-python3 scripts/cargo_cache.py run -- clippy -p two-bot-core --test automod_corpus -- -D warnings
+python3 scripts/cargo_cache.py run -- clippy -p two-bot-core --test automod_corpus -- -D warnings \
+  -A clippy::unwrap_used -A clippy::expect_used -A unfulfilled_lint_expectations
 cargo fmt --all -- --check
 ```
 

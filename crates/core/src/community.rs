@@ -1563,6 +1563,10 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         None
     };
 
+    #[expect(
+        clippy::expect_used,
+        reason = "Scorecard contains only JSON-serializable primitives, structs, vectors, and string-keyed maps"
+    )]
     let scorecard_json = serde_json::to_string(&scorecard).expect("scorecard serializes to JSON");
     let input_count = facts.len();
     Ok(ScorecardOutcome {

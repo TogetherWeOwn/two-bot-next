@@ -4,6 +4,7 @@
 //! component post accepts only onboarding's typed one-member welcome exception;
 //! the fixed ticket-controls template alone opts into a validated opener-id
 //! notification AFTER this sanitizer.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use serde_json::{json, Value};
 use twilight_model::http::interaction::{InteractionResponse, InteractionResponseType};
@@ -12,9 +13,14 @@ use two_bot_core::message_safety as text;
 use crate::executor::DiscordError;
 
 pub(crate) fn sanitize_message(body: &mut Value) {
-    body["allowed_mentions"] = json!({
-        "parse": [], "roles": [], "users": [], "replied_user": false,
-    });
+    if let Some(map) = body.as_object_mut() {
+        map.insert(
+            "allowed_mentions".to_owned(),
+            json!({
+                "parse": [], "roles": [], "users": [], "replied_user": false,
+            }),
+        );
+    }
     if let Some(content) = body.get_mut("content") {
         if let Some(value) = content.as_str() {
             *content = Value::String(text::content(value));
@@ -53,12 +59,16 @@ pub(crate) fn sanitize_message(body: &mut Value) {
             }
             for (key, child) in [("author", "name"), ("footer", "text")] {
                 if embed.get(key).is_some_and(|value| !nonempty(value, child)) {
-                    embed.as_object_mut().expect("embed object").remove(key);
+                    if let Some(obj) = embed.as_object_mut() {
+                        obj.remove(key);
+                    }
                 }
             }
             for key in ["title", "description"] {
                 if embed.get(key).is_some() && !nonempty(embed, key) {
-                    embed.as_object_mut().expect("embed object").remove(key);
+                    if let Some(obj) = embed.as_object_mut() {
+                        obj.remove(key);
+                    }
                 }
             }
         }
@@ -162,12 +172,15 @@ pub(crate) fn interaction_response(
         | InteractionResponseType::UpdateMessage => {
             let mut value = serde_json::to_value(response)
                 .map_err(|e| DiscordError::Rejected(format!("encode response: {e}")))?;
-            if !value["data"].is_object() {
-                value["data"] = json!({});
-            }
-            sanitize_message(&mut value["data"]);
-            if response.kind == InteractionResponseType::ChannelMessageWithSource {
-                validate_create(&value["data"])?;
+            if let Some(map) = value.as_object_mut() {
+                let data = map.entry("data".to_owned()).or_insert_with(|| json!({}));
+                if !data.is_object() {
+                    *data = json!({});
+                }
+                sanitize_message(data);
+                if response.kind == InteractionResponseType::ChannelMessageWithSource {
+                    validate_create(data)?;
+                }
             }
             let mut safe: InteractionResponse = serde_json::from_value(value)
                 .map_err(|e| DiscordError::Rejected(format!("decode safe response: {e}")))?;
@@ -295,5 +308,16 @@ mod tests {
             json!({"parse": [], "roles": [], "users": [], "replied_user": false})
         );
         assert!(!body["content"].as_str().unwrap().contains("@everyone"));
+    }
+
+    #[test]
+    fn non_object_embeds_and_fields_do_not_panic_during_sanitization() {
+        let mut body = json!({
+            "content": "hello",
+            "embeds": ["not-an-object", 42, null, {"description": "@everyone"}],
+        });
+        sanitize_message(&mut body);
+        assert_eq!(body["embeds"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["embeds"][0]["description"], "@\u{200b}everyone");
     }
 }

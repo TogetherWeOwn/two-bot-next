@@ -686,6 +686,10 @@ async fn receive(
     }
 
     two_bot_core::metrics::global().eventsub_received();
+    #[expect(
+        clippy::expect_used,
+        reason = "EventSub webhook secret RwLock critical sections only clone or swap the secret value"
+    )]
     let secret = state
         .secret
         .read()

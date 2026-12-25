@@ -54,6 +54,8 @@
 //! leaves them as literal text; [`crate::voice_template::TemplateExtensions`]
 //! implements the trait with the real V6 conditional and styling passes.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -467,8 +469,12 @@ fn parse_segments(cursor: &mut Cursor, stops: Stops, depth: usize) -> Vec<Segmen
             let start = cursor.pos;
             match $parse {
                 Some(seg) => {
-                    if let Some(ends) = &mut cursor.balanced_ends {
-                        ends[start] = Some(cursor.pos);
+                    if let Some(slot) = cursor
+                        .balanced_ends
+                        .as_mut()
+                        .and_then(|ends| ends.get_mut(start))
+                    {
+                        *slot = Some(cursor.pos);
                     }
                     flush(&mut segments, &mut literal);
                     segments.push(seg);
@@ -506,7 +512,9 @@ fn parse_segments(cursor: &mut Cursor, stops: Stops, depth: usize) -> Vec<Segmen
             cursor.pos += 2;
             segments.push(Segment::Number(NumberStyle::Roman));
         } else if rest.starts_with('$') || rest.starts_with('+') {
-            literal.push(cursor.bump_char().expect("peeked char"));
+            if let Some(ch) = cursor.bump_char() {
+                literal.push(ch);
+            }
         } else if rest.starts_with("@@") {
             try_construct!(parse_at_token(cursor), "@@");
         } else if rest.starts_with("<<") {
@@ -519,8 +527,10 @@ fn parse_segments(cursor: &mut Cursor, stops: Stops, depth: usize) -> Vec<Segmen
             try_construct!(parse_conditional(cursor, depth), "{{");
         } else if rest.starts_with("\"\"") {
             try_construct!(parse_styled(cursor, depth), "\"\"");
+        } else if let Some(ch) = cursor.bump_char() {
+            literal.push(ch);
         } else {
-            literal.push(cursor.bump_char().expect("peeked char"));
+            break;
         }
     }
     flush(&mut segments, &mut literal);
@@ -745,15 +755,17 @@ fn conditional_separator(input: &str, separator: &str) -> Option<usize> {
     let mut cursor = Cursor::new(input);
     cursor.balanced_ends = Some(separator_style_ends(input));
     parse_segments(&mut cursor, Stops::NONE, 0);
-    let ends = cursor.balanced_ends.expect("separator scan records spans");
+    let ends = cursor.balanced_ends.unwrap_or_default();
     let mut pos = 0;
     while pos < input.len() {
-        let rest = &input[pos..];
+        let rest = input.get(pos..)?;
         if rest.starts_with(separator) {
             return Some(pos);
         }
-        pos = ends[pos]
-            .unwrap_or_else(|| pos + rest.chars().next().expect("nonempty suffix").len_utf8());
+        pos = match ends.get(pos).copied().flatten() {
+            Some(next) => next,
+            None => pos + rest.chars().next()?.len_utf8(),
+        };
     }
     None
 }
@@ -771,15 +783,21 @@ fn separator_style_ends(input: &str) -> Vec<Option<usize>> {
         }
         if let Some((_, width)) = named_list_payload(suffix) {
             payload_end = start + 2 + width;
-            payload_starts[start..payload_end].fill(Some(start));
+            if let Some(slice) = payload_starts.get_mut(start..payload_end) {
+                slice.fill(Some(start));
+            }
         }
     }
 
     let mut ends = vec![None; input.len()];
     let quotes: Vec<_> = input.match_indices("\"\"").map(|(pos, _)| pos).collect();
     for pair in quotes.windows(2).rev() {
-        let (start, close) = (pair[0], pair[1]);
-        if payload_starts[start].is_some() || ends[close].is_some() {
+        let &[start, close] = pair else {
+            continue;
+        };
+        if payload_starts.get(start).copied().flatten().is_some()
+            || ends.get(close).copied().flatten().is_some()
+        {
             continue;
         }
         let modes = &input[start + 2..close];
@@ -787,8 +805,15 @@ fn separator_style_ends(input: &str) -> Vec<Option<usize>> {
             .char_indices()
             .find(|(_, c)| matches!(c, ':' | '"' | '\n'))
         {
-            if payload_starts[close].is_none_or(|list| start + 2 + colon < list) {
-                ends[start] = Some(close + 2);
+            if payload_starts
+                .get(close)
+                .copied()
+                .flatten()
+                .is_none_or(|list| start + 2 + colon < list)
+            {
+                if let Some(slot) = ends.get_mut(start) {
+                    *slot = Some(close + 2);
+                }
             }
         }
     }
@@ -800,7 +825,7 @@ fn parse_styled(cursor: &mut Cursor, depth: usize) -> Option<Segment> {
     let start = cursor.pos;
     cursor.pos += 2;
     if let Some(ends) = &cursor.balanced_ends {
-        cursor.pos = ends[start]?;
+        cursor.pos = ends.get(start).copied().flatten()?;
         return Some(Segment::Extension(Extension::Styled {
             source: cursor.src[start..cursor.pos].to_string(),
             modes: String::new(),
@@ -1011,7 +1036,9 @@ fn render_segments<E: ExtensionPolicy>(
                         if let Some(list) = ctx.named_lists.get(name) {
                             if !list.is_empty() {
                                 let mut dice = Dice::new(ctx.seed, index);
-                                out.push_str(&list[dice.below(list.len())]);
+                                if let Some(item) = list.get(dice.below(list.len())) {
+                                    out.push_str(item);
+                                }
                             }
                         }
                     }
@@ -1142,7 +1169,11 @@ fn render_token(name: &str, ctx: &RoomContext) -> String {
         "game_tier" => minutes_tier(ctx.game_minutes).to_string(),
         "random_emoji" => {
             let mut dice = Dice::new(ctx.seed, u64::MAX);
-            RANDOM_EMOJI[dice.below(RANDOM_EMOJI.len())].to_string()
+            RANDOM_EMOJI
+                .get(dice.below(RANDOM_EMOJI.len()))
+                .copied()
+                .unwrap_or_default()
+                .to_string()
         }
         "nato" => nato(ctx.room_number),
         _ => String::new(),
@@ -1208,8 +1239,16 @@ pub fn local_hour(ctx: &RoomContext) -> u32 {
 fn render_time_token(name: &str, ctx: &RoomContext) -> String {
     let (weekday, month, hour) = civil_parts(ctx.timestamp, ctx.tz_offset_minutes);
     match name {
-        "weekday" => WEEKDAY_NAMES[weekday].to_string(),
-        "month" => MONTH_NAMES[month].to_string(),
+        "weekday" => WEEKDAY_NAMES
+            .get(weekday)
+            .copied()
+            .unwrap_or_default()
+            .to_string(),
+        "month" => MONTH_NAMES
+            .get(month)
+            .copied()
+            .unwrap_or_default()
+            .to_string(),
         _ => hour.to_string(),
     }
 }
@@ -1217,7 +1256,7 @@ fn render_time_token(name: &str, ctx: &RoomContext) -> String {
 /// Split a timestamp plus zone offset into weekday (Mon 0 – Sun 6),
 /// month (0-based) and hour (0–23) using proleptic Gregorian math.
 fn civil_parts(timestamp: i64, offset_minutes: i32) -> (usize, usize, u32) {
-    let adjusted = timestamp + i64::from(offset_minutes) * 60;
+    let adjusted = timestamp.saturating_add(i64::from(offset_minutes) * 60);
     let days = adjusted.div_euclid(86_400);
     let hour = (adjusted.rem_euclid(86_400) / 3600) as u32;
     let weekday = ((days + 3).rem_euclid(7)) as usize;
@@ -1278,7 +1317,10 @@ fn roman(n: u32) -> String {
 /// `1` → `Alpha`; after 26 the words wrap and a cycle number is appended
 /// (`27` → `Alpha 2`, `52` → `Zulu 2`).
 fn nato(n: u32) -> String {
-    let word = NATO_WORDS[((n.max(1) - 1) % 26) as usize];
+    let word = NATO_WORDS
+        .get(((n.max(1) - 1) % 26) as usize)
+        .copied()
+        .unwrap_or("Alpha");
     if (1..=26).contains(&n) {
         word.to_string()
     } else {
@@ -1355,17 +1397,25 @@ pub fn majority_games(
                 return vec![owned];
             }
         }
-        let mut ranked: Vec<&String> = counts.keys().collect();
-        ranked.sort_by(|a, b| counts[*a].cmp(&counts[*b]).reverse().then_with(|| a.cmp(b)));
-        return vec![ranked[0].clone()];
+        let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return ranked
+            .into_iter()
+            .next()
+            .map(|(name, _)| vec![name])
+            .unwrap_or_default();
     }
 
     let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     if options.count_idle_toward_majority && idle > 0 {
-        ranked[0].1 += idle;
+        if let Some(first) = ranked.first_mut() {
+            first.1 += idle;
+        }
     }
-    let top = ranked[0].1;
+    let Some(top) = ranked.first().map(|(_, count)| *count) else {
+        return Vec::new();
+    };
     let leaders: Vec<String> = ranked
         .into_iter()
         .filter(|(_, count)| *count == top)

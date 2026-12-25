@@ -5,6 +5,8 @@
 //! compilation, diff/confirmation and transactional persistence belong to the
 //! integration layer. No Discord or database types are used here.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 

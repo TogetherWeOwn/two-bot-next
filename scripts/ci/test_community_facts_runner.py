@@ -145,5 +145,31 @@ class CommunityFactsRunnerPrerequisites(unittest.TestCase):
                 self.assert_snapshot_events(events, ["build", "generate"])
                 self.assertFalse((self.checkout / REFERENCE).exists())
 
+    def test_clippy_checks_lib_strictly_before_test_targets_with_allowances(self):
+        result, events = self.run_runner("--clippy")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_snapshot_events(events, ["compile", "compile"])
+        self.assertEqual(
+            events[0]["args"],
+            ["run", "--", "clippy", "-p", "two-bot-discord", "--features", "db", "--lib", "--", "-D", "warnings"],
+        )
+        self.assertEqual(
+            events[1]["args"],
+            [
+                "run", "--", "clippy", "-p", "two-bot-discord", "--features", "db", "--tests", "--",
+                "-D", "warnings",
+                "-A", "clippy::unwrap_used",
+                "-A", "clippy::expect_used",
+                "-A", "unfulfilled_lint_expectations",
+            ],
+        )
+
+    def test_clippy_stops_after_strict_lib_failure(self):
+        result, events = self.run_runner("--clippy", FACTS_RUNNER_COMPILE_STATUS="101")
+        self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
+        self.assert_snapshot_events(events, ["compile"])
+        self.assertIn("--lib", events[0]["args"])
+        self.assertNotIn("--tests", events[0]["args"])
+
 if __name__ == "__main__":
     unittest.main()

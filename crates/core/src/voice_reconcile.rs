@@ -388,17 +388,17 @@ pub fn reconcile_voice_halves(
                     }
 
                     if end.start_known {
-                        if let Some(meta_ms) = end.started_at.as_deref().and_then(parse_iso_millis)
+                        if let Some((started_at, meta_ms)) = end
+                            .started_at
+                            .as_deref()
+                            .and_then(|s| parse_iso_millis(s).map(|ms| (s, ms)))
                         {
                             let clamped = meta_ms > at_ms;
                             result.resolved.push(ResolvedSession {
                                 guild_id: end.guild_id,
                                 member_id: end.member_id,
                                 channel: end.channel.clone(),
-                                start_at: end
-                                    .started_at
-                                    .clone()
-                                    .expect("startedAt parsed"),
+                                start_at: started_at.to_owned(),
                                 end_at: end.occurred_at.clone(),
                                 duration_seconds: duration_secs(at_ms, meta_ms),
                                 resolution: ResolutionKind::MetadataRecompute,

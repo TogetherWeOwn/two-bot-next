@@ -376,25 +376,38 @@ impl AutomodRuntime {
         })
     }
 
+    fn resolve_target_gate<'a>(
+        &self,
+        matched: &AutomodMatch,
+        facts: Option<&'a TargetFacts>,
+    ) -> ResolvedTargetGate<'a> {
+        if !self.scope.permits(&matched.subject.guild_id) || !self.config.enabled {
+            return ResolvedTargetGate::Unavailable;
+        }
+        if self.config.dry_run {
+            return ResolvedTargetGate::DryRun;
+        }
+        let Some(facts) = facts else {
+            return ResolvedTargetGate::Unavailable;
+        };
+        if facts.target.user_id != matched.subject.author_id {
+            return ResolvedTargetGate::Unavailable;
+        }
+        match moderation_target_protection(&facts.target, &facts.policy) {
+            Some(reason) => ResolvedTargetGate::Protected(reason),
+            None => ResolvedTargetGate::Allowed(facts),
+        }
+    }
+
     /// Resolve protection BEFORE recording a violation or executing any effect.
     /// Dry run deliberately needs no target fetch and never increments the ledger.
     #[must_use]
     pub fn target_gate(&self, matched: &AutomodMatch, facts: Option<&TargetFacts>) -> TargetGate {
-        if !self.scope.permits(&matched.subject.guild_id) || !self.config.enabled {
-            return TargetGate::Unavailable;
-        }
-        if self.config.dry_run {
-            return TargetGate::DryRun;
-        }
-        let Some(facts) = facts else {
-            return TargetGate::Unavailable;
-        };
-        if facts.target.user_id != matched.subject.author_id {
-            return TargetGate::Unavailable;
-        }
-        match moderation_target_protection(&facts.target, &facts.policy) {
-            Some(reason) => TargetGate::Protected(reason),
-            None => TargetGate::Allowed,
+        match self.resolve_target_gate(matched, facts) {
+            ResolvedTargetGate::DryRun => TargetGate::DryRun,
+            ResolvedTargetGate::Unavailable => TargetGate::Unavailable,
+            ResolvedTargetGate::Protected(reason) => TargetGate::Protected(reason),
+            ResolvedTargetGate::Allowed(_) => TargetGate::Allowed,
         }
     }
 
@@ -410,35 +423,41 @@ impl AutomodRuntime {
         facts: Option<&TargetFacts>,
     ) -> EnforcementPlan {
         let violation_count = violation.count;
-        let gate = self.target_gate(matched, facts);
+        let gate = self.resolve_target_gate(matched, facts);
         let sanction = sanction_for(violation_count, &self.config.policy.sanctions);
         let mut plan = EnforcementPlan {
             subject: matched.subject.clone(),
             filter: matched.filter,
             funnel: matched.funnel,
             sanction,
-            violation_count: (!matches!(gate, TargetGate::DryRun | TargetGate::Unavailable))
-                .then_some(violation_count),
+            violation_count: (!matches!(
+                gate,
+                ResolvedTargetGate::DryRun | ResolvedTargetGate::Unavailable
+            ))
+            .then_some(violation_count),
             outcome: PlanOutcome::Ready,
             effects: Vec::new(),
         };
-        if matches!(gate, TargetGate::Allowed | TargetGate::Protected(_)) && !violation.inserted {
+        if matches!(
+            gate,
+            ResolvedTargetGate::Allowed(_) | ResolvedTargetGate::Protected(_)
+        ) && !violation.inserted
+        {
             plan.outcome = PlanOutcome::AlreadyProcessed;
             return plan;
         }
-        if gate == TargetGate::Allowed && violation_count == 0 {
+        if matches!(gate, ResolvedTargetGate::Allowed(_)) && violation_count == 0 {
             plan.outcome = PlanOutcome::Unavailable;
             plan.violation_count = None;
             return plan;
         }
         match gate {
-            TargetGate::DryRun => plan.outcome = PlanOutcome::DryRun,
-            TargetGate::Unavailable => plan.outcome = PlanOutcome::Unavailable,
-            TargetGate::Protected(reason) => plan.outcome = PlanOutcome::Protected(reason),
-            TargetGate::Allowed => {
+            ResolvedTargetGate::DryRun => plan.outcome = PlanOutcome::DryRun,
+            ResolvedTargetGate::Unavailable => plan.outcome = PlanOutcome::Unavailable,
+            ResolvedTargetGate::Protected(reason) => plan.outcome = PlanOutcome::Protected(reason),
+            ResolvedTargetGate::Allowed(facts) => {
                 plan.effects.push(AutomodEffect::DeleteMessage);
                 if sanction.action != SanctionAction::Delete {
-                    let facts = facts.expect("allowed gate has target facts");
                     if facts.bot_permissions & PERM_MODERATE_MEMBERS == 0
                         || facts.bot_highest_role_position <= facts.target.highest_role_position
                     {
@@ -459,6 +478,13 @@ impl AutomodRuntime {
         }
         plan
     }
+}
+
+enum ResolvedTargetGate<'a> {
+    DryRun,
+    Unavailable,
+    Protected(TargetProtection),
+    Allowed(&'a TargetFacts),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

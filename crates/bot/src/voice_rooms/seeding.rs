@@ -59,7 +59,10 @@ impl Seeding {
             .origin
             .1
             .saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX));
-        let mut observer = self.observer.lock().expect("voice seeding lock");
+        let mut observer = self
+            .observer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let claims = observer.observe(self.guild, event, cache, live, now);
         if !claims.is_empty() && self.credits.try_send(claims).is_err() {
             observer.clear();

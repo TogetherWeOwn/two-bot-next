@@ -371,6 +371,10 @@ fn hex_of(digest: &[u8]) -> String {
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    #[expect(
+        clippy::expect_used,
+        reason = "HMAC-SHA256 accepts keys of any length; InvalidLength is unreachable"
+    )]
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("hmac takes any key length");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
@@ -413,6 +417,10 @@ pub fn sign_put(
     amz_date: &str,
     date_stamp: &str,
 ) -> SignedRequest {
+    #[expect(
+        clippy::expect_used,
+        reason = "S3Target endpoints are validated at load_s3_target; signature change deferred while backup_cli.rs has open PRs #3650/#3619/#3486/#3451"
+    )]
     let parsed = parse_endpoint(target.endpoint.expose().trim_end_matches('/'))
         .expect("S3 endpoint was validated at configuration load");
     let host = parsed.host_header;
