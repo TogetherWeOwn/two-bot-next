@@ -58,6 +58,7 @@ use std::{
 };
 
 use crate::member_runtime::MemberRuntime;
+use crate::reaction_queue::{Reaction, ReactionQueue, RETRY_EVERY};
 use crate::self_role_handlers::SelfRoleService;
 use sqlx::{Pool, Postgres};
 use tokio::time::Instant;
@@ -123,7 +124,6 @@ use crate::db_log::{
 use crate::interaction_admission::{
     accepts_busy_reply, is_privileged, UserSlots, BUSY_REPLY, PER_USER_IN_FLIGHT,
 };
-use crate::reaction_queue::{Reaction, ReactionQueue, RETRY_EVERY};
 
 /// Audit-log reason for retiring the previous sticky (legacy audits carry a
 /// free-text reason; kept short — `audit_reason` caps at 512 chars).
