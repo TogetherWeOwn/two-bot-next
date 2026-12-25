@@ -295,6 +295,14 @@ id. Interaction callbacks are never replayed after a process restart
 Discord gave up on before the bot could acknowledge it ends the same way, with the
 warning `onboarding interaction expired before its acknowledgement; member must
 reselect`. The bot applied nothing and keeps running.
+
+If Discord does not confirm an acknowledgement at all, or the bot loses its answer, the
+[send lane](discord-send-admission.md) stays held for up to a minute. That choice also
+ends as `interrupted`, with the warning `onboarding interaction not answered while the
+send lane is held; member must reselect`. Its member gets no message and has to choose
+again. A choice that was already acknowledged waits for the lane, for up to 62 seconds,
+and is then answered once. A queued welcome or goodbye waits as long. The bot keeps
+running.
 `completed` means worker handling ended, not that a message was sent.
 
 `queued onboarding message not sent` (warn) names a job that was completed

@@ -4722,24 +4722,6 @@ impl ActionExecutor {
         content: &str,
         components: &[twilight_model::channel::message::Component],
     ) -> Result<(), DiscordError> {
-        self.edit_interaction_response_with_components_with_timeout(
-            application_id,
-            interaction_token,
-            content,
-            components,
-            self.inner.moderation_timeout,
-        )
-        .await
-    }
-
-    async fn edit_interaction_response_with_components_with_timeout(
-        &self,
-        application_id: u64,
-        interaction_token: &str,
-        content: &str,
-        components: &[twilight_model::channel::message::Component],
-        timeout: Duration,
-    ) -> Result<(), DiscordError> {
         let application = Id::<ApplicationMarker>::new_checked(application_id)
             .ok_or_else(|| DiscordError::Rejected("bad application id".to_owned()))?;
         let content = two_bot_core::message_safety::content(content);
@@ -4755,7 +4737,7 @@ impl ActionExecutor {
         )?;
         let req = Self::explicit_mentions(req, &mentions)?;
         let mut res = self
-            .call_once_raw_lane_for(&req, &[200], None, timeout)
+            .call_once_raw_lane_for(&req, &[200], None, self.inner.moderation_timeout)
             .await?;
         mutation_receipt_id(&res.body)?;
         res.complete().await;
@@ -4867,7 +4849,9 @@ impl ActionExecutor {
     /// same bounded contention tolerance as
     /// [`ActionExecutor::edit_interaction_response_with_blocked_retry`]:
     /// re-attempts ONLY admission-Blocked failures that never reached the
-    /// wire, so retrying cannot repeat an accepted menu edit.
+    /// wire, so retrying cannot repeat an accepted menu edit. The budget limits
+    /// when an attempt starts. Each one keeps its full time, because one cut off
+    /// while it asks for the lane or waits for Discord has an unknown outcome.
     pub async fn edit_interaction_response_with_components_and_blocked_retry(
         &self,
         application_id: u64,
@@ -4875,13 +4859,12 @@ impl ActionExecutor {
         content: &str,
         components: &[twilight_model::channel::message::Component],
     ) -> Result<(), DiscordError> {
-        self.retry_admission_blocked(|timeout| {
-            self.edit_interaction_response_with_components_with_timeout(
+        self.retry_admission_blocked(|_| {
+            self.edit_interaction_response_with_components(
                 application_id,
                 interaction_token,
                 content,
                 components,
-                timeout,
             )
         })
         .await

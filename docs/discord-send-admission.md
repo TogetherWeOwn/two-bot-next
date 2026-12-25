@@ -91,14 +91,15 @@ until the durable hold allows it.
   Any other holder of the lane still refuses a call at once. A ticket opening then tries
   the call again for up to six seconds. An attempt that gets the lane after that gives it
   back unused. Interaction callbacks, interaction edits and answers to text commands such
-  as `!faq` try again for up to 2.5 seconds. If the lane stays busy, a text command writes
-  a `failed` audit row with the reason `not_sent`. A callback that gets the lane in that
-  time keeps its full five seconds for the answer: one cut off on the wire would hold the
-  lane until its lease ends. A lobby card's role change tries again for up to five
-  seconds, and reads the role policy again before each attempt. A sticky repost tries
-  again for up to 2.5 seconds too, for its post and for the delete of the copy it
-  replaces. If the lane stays busy during the post, the sticky stays where it is, and
-  the next message in the channel can move it.
+  as `!faq` try again for up to 2.5 seconds. The answer to an acknowledged onboarding
+  choice, a welcome and a goodbye try again for up to 62 seconds, just above the 60 s
+  lease. If the lane stays busy, a text command writes a `failed` audit row with the
+  reason `not_sent`. A callback that gets the lane in that time keeps its full five
+  seconds for the answer: one cut off on the wire would hold the lane until its lease
+  ends. A lobby card's role change tries again for up to five seconds, and reads the role
+  policy again before each attempt. A sticky repost tries again for up to 2.5 seconds too,
+  for its post and for the delete of the copy it replaces. If the lane stays busy during
+  the post, the sticky stays where it is, and the next message in the channel can move it.
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An
