@@ -131,7 +131,7 @@ type ClaimRow = (
     bool,
 );
 
-/// Rows of a build before migration 0516 have none, so their repeats count as unproven.
+/// Rows of a build before migration 0519 have none, so their repeats count as unproven.
 fn stored_copies(ages: Option<Vec<i64>>) -> Vec<u64> {
     let ages = ages.unwrap_or_default().into_iter();
     ages.map(i64::cast_unsigned).collect()

@@ -173,21 +173,31 @@ A change between step 4 and the delete is still missed. That gap is only as long
 the claim store needs, because automod does not wait for the lane in it.
 
 A role or an owner that changes after the last read of the server, or an author's new role
-after the last read of the author, does not count for this message any more. From the last
-read of the server to the delete, automod reads the author and the message, and waits for
-at most 0.75 s. That is about 1.2 s if Discord answers in 150 ms, and about 5 s if it
-answers in 2 s.
+after the last read of the author, does not count for this message any more. Between the
+last read of the server and the delete, automod reads the author and the message. How long
+it can also wait there depends on step 3:
 
-Every wait counts for the 0.75 s, and they count together: for a call that has the lane,
-for a lookup about the bot's servers, which can take 5 s, and for a rate limit. If the
-second reads fail or need a rate limit pause of more than 1 s, nothing is deleted or
+- **It did not read the server and the author again.** All waits together are at most
+  0.75 s: for a call that has the lane, for a lookup about the bot's servers, which can
+  take 5 s, and for a rate limit.
+- **It read them again.** Then it has the lane, so no other call holds it up. But the
+  second read of the author can wait up to 1 s for a rate limit, which is not part of the
+  0.75 s.
+
+So such a change can be missed for up to about 1.5 s if Discord answers in 150 ms, and for
+about 5 s if it answers in 2 s. It can be about 2.6 s and 8 s if one of the bot's own roles
+was just deleted. Automod then reads the bot's roles again before the author, and that read
+can wait 1 s for a rate limit too. A slow database adds its own time.
+
+If a second read fails or needs a rate limit pause of more than 1 s, nothing is deleted or
 counted. The match then waits for [a later look](#deliveries-that-wait-for-a-later-look),
 which starts with fresh reads.
 
 Steps 4 and 6 use the lane one after the other, so other calls find it busy for up to two
-calls, or up to four if automod reads the server and the author again. The bot answers a
-command only if it gets the lane within 2.5 s. If Discord and the claim store together need
-longer than that, a command that arrives at the start stays without an answer.
+calls, or up to four if automod reads the server and the author again. It is five if it
+also reads the bot's roles again. The bot answers a command only if it gets the lane
+within 2.5 s. If Discord and the claim store together need longer than that, a command that
+arrives at the start stays without an answer.
 
 ### Raising the repeat count
 
@@ -264,6 +274,15 @@ bot's own roles only once every 2 s. They decide about warnings and timeouts, ne
 a delete. When Discord answers in 150 ms, the task deletes about 1.4 messages a second.
 In test raids of 1.5 bad messages a second for two minutes, the last delete came 4 to 23 s
 after the last message. It comes later when the bot's machine is short of CPU time.
+
+Deletes also come late when Discord is slow and many members use `/help`, because the
+commands and automod share the lane. Each new bad message then waits longer than the one
+before, until the load ends. After that the task catches up. In load tests, a simulated
+Discord needed 2 s for each answer, a bad message came every 10 s, and members sent about
+two commands a second. When that lasted 100 s, half of the bad messages were still up after
+45 s. When it lasted 300 s, half were still up after 108 s. Each one was deleted and counted
+once in the end, and automod logged no warning about the delay. So if bad messages stay up
+that long, first check how fast Discord answers.
 
 A message that names somebody who is
 [not on record](onboarding-operator-guide.md#what-is-passed-over-still-counts-for-safety)
@@ -399,7 +418,7 @@ Some messages do not come back this way:
   these in `waiting` but not in `stored`.
 - A match is older than 15 minutes, or it is not among the oldest 3,000.
 - The author has left the server, so automod cannot read their roles.
-- A repeated message was stored by a build from before migration `0516`, which kept
+- A repeated message was stored by a build from before migration `0519`, which kept
   nothing about the earlier copies.
 
 If Discord does send one of these messages again, automod handles it then. However

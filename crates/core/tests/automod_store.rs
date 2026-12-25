@@ -90,7 +90,7 @@ async fn fixture(name: &str) -> (PgPool, String, PgPool) {
     .await
     .unwrap();
     sqlx::raw_sql(include_str!(
-        "../../cutover/migrations/0516_automod_repeat_evidence.sql"
+        "../../cutover/migrations/0519_automod_repeat_evidence.sql"
     ))
     .execute(&pool)
     .await

@@ -661,7 +661,7 @@
       "sha256": "c19862eb30f5689578a1a898d506de66cc055b40c863d28e9d34705be6b6544e",
       "justification": "Replaces web_v1.rank_counts, rank_ladder and members in place so existing databases publish Prospect and Member only (#3581). No table, stored row, owner or grant changes, and it does nothing where the views do not exist yet."
     },
-    "crates/cutover/migrations/0516_automod_repeat_evidence.sql": {
+    "crates/cutover/migrations/0519_automod_repeat_evidence.sql": {
       "sha256": "2ba1cc7abbb22e62c9de5e6f802a1bb2f0a9edfa9895a40f4298c1da907eb1dd",
       "justification": "Keep the ages of a repeated message's earlier copies with its stored match, so that a changed repeat rule applies to a match that waited or was found after a restart (#3512). Additive nullable column that older builds ignore, no backfill."
     }

@@ -235,13 +235,18 @@ block, and indefinite/finite-cooldown holds never reclaim. The lease exists
 because a storage outage during completion wedged staging boot forever in
 October 2026: every restart's admission was refused and the container never
 served. The 60 s value is load-bearing, not arbitrary: one admitted attempt
-holds the lane for a single HTTP exchange (automod's background delete for two: it
-reads the message first, and sends nothing once it has had the lane for 30 s), and
-every in-process retry loop is
+holds the lane for a single HTTP exchange, and every in-process retry loop is
 bounded (5 tries at 5 s plus 500/1000/2000/4000 ms backoffs: under 35 s
 all-in), so the same process can never retry the same intent across the lease
-boundary. Only a new process past 60 s can reclaim, and those carry new
-intents — except the idempotent boot registry PUT and effect-claim-governed
+boundary. Automod's background delete holds the lane for more than one exchange,
+usually two: a read of the message and the delete. It is four if automod
+[reads the server and the author again](automod-operator-guide.md#the-look-at-a-message-before-its-delete)
+first, and five if the server's role list lacks one of the bot's roles, because it
+then reads the bot's own roles too. It sends no delete once it has had the lane for
+30 s. The call that takes the lane and the delete itself end within 5 s each, so
+that makes 40 s at most, and the build fails if this sum reaches the 60 s. Only a new
+process past 60 s can reclaim, and those carry new intents — except the
+idempotent boot registry PUT and effect-claim-governed
 resume paths, which own intent safety at their own layer (nonces, idempotent
 verbs, claim fences). Cross-restart resend of an uncertain mutation is the
 consciously accepted trade for never wedging boot forever. When the lease

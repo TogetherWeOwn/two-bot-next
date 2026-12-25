@@ -112,12 +112,12 @@ matches an unrelated use of a generic name, acknowledge it in the migration with
 two-web-next still reads needs the same care.
 
 A normal start runs no migrations and does not refuse a newer schema. A build without
-`0516_automod_repeat_evidence.sql`, for example, starts on a database that has it and
+`0519_automod_repeat_evidence.sql`, for example, starts on a database that has it and
 ignores the new column.
 
 A start with `--row-staging` is different, because it runs the migrations. A build
 refuses a database that has a migration it does not know. On a row staging database
-with `0516`, a build without `0516` exits with `database initialization failed; exiting
+with `0519`, a build without `0519` exits with `database initialization failed; exiting
 for supervisor restart`. The same is true for any migration that the older build lacks.
 To go back to an older build in a row staging lane, give the lane a new, empty database
 first. Do not edit the migration history to get past the refusal.
