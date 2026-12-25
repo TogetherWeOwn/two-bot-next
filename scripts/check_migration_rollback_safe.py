@@ -41,8 +41,11 @@ LITERAL = (
 LITERAL_RE = re.compile(LITERAL, re.S)
 LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
 LITERAL_OR_ALTER_RE = re.compile(LITERAL + r"|;|\b(?i:ALTER\s+TABLE)\b", re.S)
-CONCAT_RE = re.compile(r"(?:\s*::\s*[\w.]+(?:\s*\([\d\s,]*\)|\s*\[\d*\])*)*\s*\|\|\s*")
-VALUE_TOKEN_RE = re.compile(LITERAL + r"|\s*[(\[]|[\w$.]+|.", re.S)
+CAST = rf"(?:\s*::\s*[\w.]+(?:\s*\([\d\s,]*\)|\s*\[\d*\])*|\s*\b(?i:COLLATE)\s+{QUALIFIED})*"
+CAST_RE = re.compile(CAST)
+CONCAT_RE = re.compile(CAST + r"\s*\|\|\s*")
+VALUE_TOKEN_RE = re.compile(LITERAL + r"|\s*[(\[]|[\w$.]+|\|\||.", re.S)
+VALUE_ENDS = frozenset((",", ")", "]", "||", "USING", "INTO", "THEN", "LOOP", "WHEN", "ELSE", "END"))
 UNKNOWN_PART = "\nunresolved\n"
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
@@ -131,15 +134,15 @@ def literal_text(literal):
 
 
 def value_end(sql, start):
-    """Where the value at start ends: x, "x", f(x), x[1], (x) or CASE ... END. Returns start for anything else."""
+    """Where the value at start ends, with its operators: n + 1, now() - interval '1 day', f(x) or CASE ... END."""
     end = start
     depth = 0
     for token in VALUE_TOKEN_RE.finditer(sql, start):
         text = token.group().strip().upper()
+        if text == ";" or (depth == 0 and text in VALUE_ENDS):
+            break
         if text in ("(", "[", "CASE"):
             depth += 1
-        elif text == ";" or (depth == 0 and not re.match(r'[\w$."]', text)):
-            break
         elif text in (")", "]", "END"):
             depth -= 1
         end = token.end()
@@ -157,29 +160,34 @@ def read_concatenation(sql, literal):
     alone = []
     pos = literal.end()
     while concat := CONCAT_RE.match(sql, pos):
-        part = LITERAL_RE.match(sql, concat.end())
-        if part and not part.group().startswith('"'):
-            pos = part.end()
-            named.append(literal_text(part.group()))
+        start = concat.end()
+        string = LITERAL_RE.match(sql, start)
+        if string and string.group().startswith('"'):
+            string = None
+        if string:
+            named.append(literal_text(string.group()))
             filled.append(named[-1])
-            continue
-        end = value_end(sql, concat.end())
-        if end == concat.end():
-            break
-        pos = end
-        alone.append(sql[concat.end() : pos])
-        strings = [literal_text(s.group()) for s in LITERAL_RE.finditer(alone[-1]) if not s.group().startswith('"')]
-        named.append(UNKNOWN_PART)
-        filled.append("\n".join(filter(None, strings)) or UNKNOWN_PART)
+            start = CAST_RE.match(sql, string.end()).end()
+        pos = value_end(sql, start)
+        unknown = sql[start:pos]
+        if unknown.strip():
+            alone.append(unknown)
+            strings = [literal_text(s.group()) for s in LITERAL_RE.finditer(unknown) if not s.group().startswith('"')]
+            named.append(UNKNOWN_PART)
+            filled.append("\n".join(filter(None, strings)) or ("" if string else UNKNOWN_PART))
     return dict.fromkeys(["".join(named), "".join(filled), *alone]), pos
 
 
-def readable_sql(sql):
+def readable_sql(sql, seen=None, *, join=True):
     """Blank comments, and empty the strings of ALTER TABLE statements, so that ";", "," and "(" can be read as SQL.
 
     A string in an ALTER TABLE statement is a value, such as DEFAULT ';'. Any other string can hold SQL (a DO body or
     EXECUTE text), so its text stays and gets the same treatment, after joining it with the strings that || adds to it.
+    With join=False every string is read alone.
+
+    The extra readings of joined text go in seen, because nested text would otherwise be read twice as often per level.
     """
+    seen = set() if seen is None else seen
     sql = strip_sql_comments(sql)
     out = []
     pos = 0
@@ -195,9 +203,13 @@ def readable_sql(sql):
             out.append(text)
         elif in_alter_table:
             out.append("''")
+        elif not join:
+            out.append("'" + readable_sql(literal_text(text), join=False) + "'")
         else:
-            texts, pos = read_concatenation(sql, token)
-            out.append("'" + "; ".join(map(readable_sql, texts)) + "'")
+            (text, *others), pos = read_concatenation(sql, token)
+            others = [other for other in others if other not in seen]
+            seen.update(others)
+            out.append("'" + "; ".join(readable_sql(t, seen) for t in [text, *others]) + "'")
     return "".join(out) + sql[pos:]
 
 
@@ -221,7 +233,8 @@ def split_clauses(body):
 
 def findings(sql):
     found = []
-    for statement in readable_sql(sql).split(";"):
+    # A value unknown here can end a comment or a string that the joined text leaves open. Strings read alone cover that.
+    for statement in f"{readable_sql(sql)};{readable_sql(sql, join=False)}".split(";"):
         for pattern in (DROP_TABLE, DROP_VIEW, DROP_TYPE):
             for match in pattern.finditer(statement):
                 found += [("drop", bare(n)) for n in re.split(r"\s*,\s*", match.group(1).strip())]
