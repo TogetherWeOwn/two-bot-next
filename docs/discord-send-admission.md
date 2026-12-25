@@ -97,8 +97,10 @@ until the durable hold allows it.
   lane until its lease ends. A lobby card's role change tries again for up to five
   seconds, and reads the role policy again before each attempt. A sticky repost tries
   again for up to 2.5 seconds too, for its post and for the delete of the copy it
-  replaces. If the lane stays busy during the post, the sticky stays where it is and
-  tries again five seconds later, also when nobody writes in the channel.
+  replaces. If the lane stays busy during the post, or Discord answers the post with 429,
+  the sticky stays where it is and tries again five seconds later, also when nobody writes
+  in the channel. The lane refuses these tries until the delay that Discord asked for is
+  over.
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An
