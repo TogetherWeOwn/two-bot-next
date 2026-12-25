@@ -178,6 +178,25 @@ async fn row_xmin(pool: &PgPool, guild_id: &str, id: &str) -> String {
         .expect("read giveaway xmin")
 }
 
+async fn wait_for_row_lock_release(
+    pool: &PgPool,
+    guild_id: &str,
+    id: &str,
+) -> Result<(), sqlx::Error> {
+    let locked: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM giveaways WHERE guild_id = $1 AND id = $2 FOR UPDATE")
+            .bind(guild_id)
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    assert_eq!(
+        locked,
+        Some(1),
+        "target giveaway row must exist while waiting for lock release"
+    );
+    Ok(())
+}
+
 async fn extend_audits(pool: &PgPool, guild_id: &str, id: &str) -> Vec<ExtendAuditFact> {
     let rows: Vec<(String, Option<String>, String, String, String)> = sqlx::query_as(
         "SELECT id::text, actor_id::text, action::text, outcome::text, xmin::text
@@ -266,6 +285,7 @@ async fn assert_extend_step(
                 "{trace}: claimed giveaway must stay closed to entries"
             );
         }
+        wait_for_row_lock_release(pool, guild_id, id).await?;
         return Ok(());
     }
 
@@ -782,6 +802,7 @@ async fn claim_due_skips_locked_row_and_extend_refuses_abandoned_claims() -> Res
                 .await
                 .is_empty());
         }
+        wait_for_row_lock_release(&pool, &guild_id, GIVEAWAY_ID).await?;
 
         let recovered_at = 3_600 + CLAIM_LEASE_SECS + 1;
         let reclaimed = if mode.uses_due_claim() {
@@ -825,6 +846,7 @@ async fn claim_due_skips_locked_row_and_extend_refuses_abandoned_claims() -> Res
         assert!(extend_audits(&pool, &guild_id, GIVEAWAY_ID)
             .await
             .is_empty());
+        wait_for_row_lock_release(&pool, &guild_id, GIVEAWAY_ID).await?;
 
         assert!(store::commit_draw_from(
             &pool,
