@@ -3641,19 +3641,22 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
 - **Session replaced:** events the bot had not read can be lost. After a restart,
   so can events it had read but not saved. This happens when Discord refuses
   RESUME.
-- **New session after an accepted RESUME:** a restart does this to rebuild its
-  caches ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)). It
-  first processes everything Discord sent before the resume was saved; the answer to
-  an extra heartbeat marks the end. From the replay until the new session's server
-  snapshot is saved and the queue is empty, a full queue does not pause reading: the bot
-  holds up to 1,024 more events, in order and in memory. Voice waits until everything
-  before that snapshot is saved, so at most 256 events after the resume go first, not
-  counting presses and presence updates. Beyond that, or after 1.5 seconds, the bot
-  answers only presses, for at most one second more, and skips the rest: `gateway_refresh_lost_events` gives the
-  number, and `two_bot_gateway_missed_events_total` counts it. What members do between the two
+- **New session after an accepted RESUME:** a restart does this to rebuild its caches
+  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)). It first
+  processes everything Discord sent before the resume was saved; the answer to an
+  extra heartbeat marks the end. From the replay until the new session's server
+  snapshot is saved and the queue is empty, a full queue does not pause reading: the
+  bot holds up to 1,024 more events, in order and in memory. Voice waits until
+  everything before that snapshot is saved, so at most 256 events after the resume go
+  first, not counting presses and presence updates. Beyond that, or after 1.5 seconds,
+  the bot answers only presses, for at most one second more, and skips the rest:
+  `gateway_refresh_lost_events` gives the number, and
+  `two_bot_gateway_missed_events_total` counts it. What members do between the two
   sessions never arrives. `gateway_refresh_finished` gives the time in which that can
   have happened (`unobserved_ms`). An RSVP that was acknowledged but not finished
-  (`unfinished_rsvps` in `gateway_refresh_started`) is lost if the bot dies then.
+  (`unfinished_rsvps` in `gateway_refresh_started`) is lost if the bot dies then. So
+  is an acknowledged press from the new session that is not finished, if the bot dies
+  before the writer has saved the end of the old one: the next start resumes that.
 
 Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
 only gaps inside one session and those skipped events.
