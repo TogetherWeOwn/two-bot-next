@@ -111,6 +111,16 @@ impl Meanwhile {
     }
 }
 
+/// The database still has the receipt of an opt-out, so a rollback import leaves the
+/// record of that member out. An archive replaces the receipts too.
+fn record_comes_back(kind: Kind, meanwhile: Meanwhile) -> bool {
+    let opted_out = matches!(
+        meanwhile,
+        Meanwhile::OptedOut | Meanwhile::OptedOutAndBackIn
+    );
+    !(opted_out && kind == Kind::RollbackExport)
+}
+
 async fn proven_stays(bench: &Bench) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM members WHERE stay_proven")
         .fetch_one(bench.db.pool())
@@ -136,8 +146,9 @@ async fn stay_through_a_round_trip(kind: Kind, meanwhile: Meanwhile) {
                 .fetch_one(bench.db.pool())
                 .await
                 .unwrap();
-        assert_eq!(joins_on_record, 1, "the record is back");
-        assert_eq!(proven_stays(&bench).await, 0, "but not its proof");
+        let back = i64::from(record_comes_back(kind, meanwhile));
+        assert_eq!(joins_on_record, back, "records that are back");
+        assert_eq!(proven_stays(&bench).await, 0, "but no proof");
 
         let (ws, runner) = start_after(&bench, &[]).await;
         assert_eq!(leaves(&bench, &ws).await, 0);
@@ -273,15 +284,16 @@ async fn sent_in_the_same_stay(kind: Kind, due: Due, meanwhile: Meanwhile) -> (u
         let backup = Backup::take(kind, &bench).await;
         meanwhile.happens(&bench).await;
         backup.bring_back(&bench).await;
-        let on_record: i64 = sqlx::query_scalar(
+        let on_record: Option<i64> = sqlx::query_scalar(
             "SELECT (extract(epoch FROM joined_at) * 1000)::bigint FROM members
              WHERE member_id = $1",
         )
         .bind(MEMBER.to_string())
-        .fetch_one(bench.db.pool())
+        .fetch_optional(bench.db.pool())
         .await
         .unwrap();
-        assert_eq!(on_record, since, "exactly what Discord says");
+        let back = record_comes_back(kind, meanwhile).then_some(since);
+        assert_eq!(on_record, back, "exactly what Discord says");
 
         // The bot notices the accepted rules only if this start describes the server.
         wait_too_long(&bench).await;
@@ -320,7 +332,7 @@ async fn still_opted_out(bench: &Bench) -> bool {
         .unwrap()
 }
 
-/// The record that comes back does not say whether the member was erased or opted
+/// A record that comes back does not say whether the member was erased or opted
 /// out since, so the exact join time does not say that either.
 async fn round_trip_brings_no_message(due: Due) {
     let mut sent = vec![];
