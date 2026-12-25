@@ -291,7 +291,10 @@ takes several such starts, and a ready gateway does not mean the backlog is done
 A row whose message may already have arrived is closed as `interrupted`, with
 the warning `onboarding message outcome unknown; not sent again` and its job
 id. Interaction callbacks are never replayed after a process restart
-(`interrupted` receipt); the member re-submits from a fresh menu.
+(`interrupted` receipt); the member re-submits from a fresh menu. A choice that
+Discord gave up on before the bot could acknowledge it ends the same way, with the
+warning `onboarding interaction expired before its acknowledgement; member must
+reselect`. The bot applied nothing and keeps running.
 `completed` means worker handling ended, not that a message was sent.
 
 `queued onboarding message not sent` (warn) names a job that was completed
