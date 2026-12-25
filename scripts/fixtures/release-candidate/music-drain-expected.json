@@ -1,0 +1,75 @@
+{
+ "artifact": {
+  "digest": "sha256:72601f5495b898a3dbd0894e8daa5e90ed69013573cd921f13a94173ef6a600e",
+  "expired": false,
+  "id": 7000000001,
+  "name": "release-candidate",
+  "workflow_run": {
+   "id": 20000000001
+  }
+ },
+ "candidate": {
+  "approved": false,
+  "candidate_run": 20000000001,
+  "changes": {
+   "music": {
+    "action": "drain",
+    "adds": [],
+    "baseline": "4afd3763d0d25c3b2211f582d7b1085f27b0febd",
+    "removes": [],
+    "version": "11111111-2222-4333-8444-555555555555"
+   }
+  },
+  "created_at": "2026-12-25T00:00:00Z",
+  "dry_run": {
+   "checks": {
+    "music": [
+     "live version read from Cloudflare"
+    ]
+   },
+   "ci": null
+  },
+  "expires_at": "2026-12-28T00:00:00Z",
+  "kind": "recovery",
+  "manifest_sha256": "e09b527602d40d25a19406e5ef3769eba167860e7a57afae0b8374c69fac9834",
+  "recovery": "Offline fixture. Promote a commit that staging serves with action production.",
+  "risk": "Offline fixture. Stops every Music session.",
+  "source_sha": "4afd3763d0d25c3b2211f582d7b1085f27b0febd",
+  "state": "ready",
+  "urgency": "urgent",
+  "used": []
+ },
+ "fixture": "Offline only. No approval exists for this candidate and it can never be promoted.",
+ "run": {
+  "conclusion": "success",
+  "event": "workflow_dispatch",
+  "head_branch": "main",
+  "head_repository": {
+   "full_name": "TogetherWeOwn/two-bot-next",
+   "id": 1396224242
+  },
+  "head_sha": "ffffffffffffffffffffffffffffffffffffffff",
+  "id": 20000000001,
+  "path": ".github/workflows/release-prepare.yml",
+  "repository": {
+   "full_name": "TogetherWeOwn/two-bot-next",
+   "id": 1396224242
+  },
+  "run_attempt": 1,
+  "status": "completed"
+ },
+ "states": [
+  {
+   "at": "2026-12-25T00:00:00Z",
+   "state": "ready"
+  },
+  {
+   "at": "2026-12-27T23:59:59Z",
+   "state": "ready"
+  },
+  {
+   "at": "2026-12-28T00:00:00Z",
+   "state": "expired"
+  }
+ ]
+}

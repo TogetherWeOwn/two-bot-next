@@ -1,6 +1,9 @@
 name: deploy-music-production
 run-name: music ${{ inputs.action }} ${{ inputs.sha }}
 
+# release, production and drain change production, so each needs one approved release
+# candidate; see docs/release-candidates.md. The other actions need none. A drain only
+# empties the pool of the version that is live. It builds nothing and asks no CI run.
 on:
   workflow_dispatch:
     inputs:
@@ -12,6 +15,15 @@ on:
       sha:
         description: "Full 40-hex commit on main with green Check and worker check, no older than 42672a4ca for a deploy (drain: the SHA production already serves)"
         required: true
+        type: string
+      candidate_run:
+        description: "release, production and drain: run ID of the release-prepare run"
+        type: string
+      manifest_sha256:
+        description: "release, production and drain: the candidate's manifest digest"
+        type: string
+      approval:
+        description: "release, production and drain: base64 signature of that manifest"
         type: string
       expected_catalogue:
         description: "For catalogue only, NNTune's intended count:sha256 fingerprint"
@@ -153,10 +165,59 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"sha={sha}\nci_run={current['id']}\nci_attempt={attempt}\n")
 
+  # Cloudflare says what production serves. The colour of an earlier run does not.
+  live:
+    name: live music release
+    needs: guard
+    if: inputs.action == 'release' || inputs.action == 'production' || inputs.action == 'drain'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: staging # holds the read-only production probe token
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      live: ${{ steps.live.outputs.live }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the served version and prove its run
+        id: live
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          python3 wrangler/scripts/music-deploy.py baseline --repo "$GITHUB_REPOSITORY" | tee "$RUNNER_TEMP/live"
+          cat "$RUNNER_TEMP/live" >> "$GITHUB_OUTPUT"
+
+  gate:
+    name: Release gate
+    needs: [guard, live]
+    if: inputs.action == 'release' || inputs.action == 'production' || inputs.action == 'drain'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/release-gate.yml
+    with:
+      component: music
+      candidate_run: ${{ inputs.candidate_run }}
+      manifest_sha256: ${{ inputs.manifest_sha256 }}
+      approval: ${{ inputs.approval }}
+      source_sha: ${{ needs.guard.outputs.sha }}
+      music_action: ${{ inputs.action }}
+      music_live: ${{ needs.live.outputs.live }}
+
   staging:
     name: music staging
-    needs: guard
-    if: inputs.action == 'release' || inputs.action == 'staging' || inputs.action == 'catalogue-staging'
+    needs: [guard, gate]
+    if: >-
+      !cancelled() && needs.guard.result == 'success' &&
+      ((inputs.action == 'release' && needs.gate.result == 'success') ||
+      inputs.action == 'staging' || inputs.action == 'catalogue-staging')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: staging
@@ -181,10 +242,30 @@ jobs:
         with:
           node-version: 22
       - run: npm ci --ignore-scripts
+      - name: Fetch the approved payload
+        if: needs.gate.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-payload
+          path: ${{ runner.temp }}/release
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+      - name: Verify the payload and use its image
+        if: needs.gate.result == 'success'
+        env:
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          python3 ../scripts/release_candidate.py payload --digest "$MANIFEST_SHA256" --payload "$RUNNER_TEMP/release"
+          python3 ../scripts/release_candidate.py image --archive "$RUNNER_TEMP/release/music/image.tar.gz" \
+            --context "$RUNNER_TEMP/image" --sha "$SHA" --digest "$MANIFEST_SHA256"
+          python3 ../scripts/release_candidate.py music-config --config music.wrangler.toml \
+            --context "$RUNNER_TEMP/image" --out music.release.json
       - name: Refuse a release that would go backwards or undo a drain
         if: inputs.action == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
+          PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: python3 scripts/music-deploy.py forward --sha "$SHA" --repo "$GITHUB_REPOSITORY"
       - name: Verify the served catalogue
         if: startsWith(inputs.action, 'catalogue-')
@@ -225,6 +306,7 @@ jobs:
           PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MUSIC_LYRICS: ${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
+          EXPIRES: ${{ needs.gate.outputs.expires }}
         run: |
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
@@ -245,10 +327,19 @@ jobs:
           PY
             pool=2
           fi
-          if [ -f music-followups.wrangler.toml ]; then
-            python3 scripts/music-deploy.py deploy-followups --env staging --sha "$SHA" --run "music staging run $GITHUB_RUN_ID"
+          module=() saved=()
+          if [ -f music.release.json ]; then # a release ships the approved files, not a new build
+            config=music.release.json
+            module=("$RUNNER_TEMP/release/music/index.js" --no-bundle)
+            saved=(--module "$RUNNER_TEMP/release/music/discord-followups.js")
           fi
-          npx --no-install wrangler deploy --config "$config" --env staging --keep-vars \
+          if [ -f music.release.json ]; then
+            test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
+          fi
+          if [ -f music-followups.wrangler.toml ]; then
+            python3 scripts/music-deploy.py deploy-followups --env staging --sha "$SHA" --run "music staging run $GITHUB_RUN_ID" "${saved[@]}"
+          fi
+          npx --no-install wrangler deploy "${module[@]}" --config "$config" --env staging --keep-vars \
             --var "MUSIC_POOL_SIZE:$pool" --var MUSIC_SMOKE_EXPIRES_AT:0 \
             --var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS" \
             --tag "$SHA" --message "music staging run $GITHUB_RUN_ID"
@@ -270,17 +361,19 @@ jobs:
 
   production:
     name: music ${{ inputs.action == 'release' && 'production' || inputs.action }}
-    needs: [guard, staging]
+    needs: [guard, gate, staging]
     if: >-
-      !cancelled() && needs.guard.result == 'success' &&
-      ((inputs.action == 'release' && needs.staging.result == 'success') || inputs.action == 'production' ||
-      inputs.action == 'drain' || inputs.action == 'catalogue-production')
+      !cancelled() && needs.guard.result == 'success' && (inputs.action == 'catalogue-production' ||
+      (needs.gate.result == 'success' && ((inputs.action == 'release' && needs.staging.result == 'success') ||
+      inputs.action == 'production')))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
     permissions:
       contents: read
       actions: read
+    outputs:
+      served: ${{ steps.verify.outputs.served }}
     env:
       SHA: ${{ needs.guard.outputs.sha }}
       ACTION: ${{ inputs.action == 'release' && 'production' || inputs.action }}
@@ -289,6 +382,9 @@ jobs:
       run:
         working-directory: wrangler
     steps:
+      - name: Refuse a rerun
+        working-directory: .
+        run: test "$GITHUB_RUN_ATTEMPT" = 1 # its approval is used up
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.guard.outputs.sha }}
@@ -297,6 +393,24 @@ jobs:
         with:
           node-version: 22
       - run: npm ci --ignore-scripts
+      - name: Fetch the approved payload
+        if: needs.gate.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-payload
+          path: ${{ runner.temp }}/release
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+      - name: Verify the payload and use its image
+        if: needs.gate.result == 'success'
+        env:
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          python3 ../scripts/release_candidate.py payload --digest "$MANIFEST_SHA256" --payload "$RUNNER_TEMP/release"
+          python3 ../scripts/release_candidate.py image --archive "$RUNNER_TEMP/release/music/image.tar.gz" \
+            --context "$RUNNER_TEMP/image" --sha "$SHA" --digest "$MANIFEST_SHA256"
+          python3 ../scripts/release_candidate.py music-config --config music.wrangler.toml \
+            --context "$RUNNER_TEMP/image" --out music.release.json
       - name: Verify the served catalogue
         if: startsWith(inputs.action, 'catalogue-')
         env:
@@ -316,13 +430,6 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: python3 scripts/music-deploy.py promote --sha "$SHA" --repo "$GITHUB_REPOSITORY"
-      - name: Drain only the SHA a successful production run uploaded
-        if: inputs.action == 'drain'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: python3 scripts/music-deploy.py drain --sha "$SHA" --repo "$GITHUB_REPOSITORY"
       - name: Recheck that the admitted CI attempt is still current and green
         if: env.ACTION == 'production'
         env:
@@ -335,37 +442,117 @@ jobs:
             --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | max_by(.run_number) | [.id, .run_attempt, .status, .conclusion] | @tsv')
           test "$latest" = "$CI_RUN"$'\t'"$CI_ATTEMPT"$'\t'completed$'\t'success
       - name: Deploy
-        if: env.ACTION == 'production' || env.ACTION == 'drain'
+        if: env.ACTION == 'production'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MUSIC_LYRICS: ${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
+          EXPIRES: ${{ needs.gate.outputs.expires }}
+          BASELINE: ${{ needs.gate.outputs.music_baseline }}
+          VERSION: ${{ needs.gate.outputs.music_version }}
         run: |
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1 # a failed-job rerun would reuse a stale guard
-          pool=()
-          if [ "$ACTION" = drain ]; then pool=(--var MUSIC_POOL_SIZE:0); fi
-          if [ "$ACTION" = production ] && [ -f music-followups.wrangler.toml ]; then
-            python3 scripts/music-deploy.py deploy-followups --env production --sha "$SHA" --run "music production run $GITHUB_RUN_ID"
+          # After every wait, and again after the first upload, which takes time too.
+          approved_version_serves() { python3 scripts/music-deploy.py live --env production --sha "$BASELINE" --version "$VERSION"; }
+          approved_version_serves
+          test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
+          if [ -f music-followups.wrangler.toml ]; then
+            python3 scripts/music-deploy.py deploy-followups --env production --sha "$SHA" --run "music production run $GITHUB_RUN_ID" \
+              --module "$RUNNER_TEMP/release/music/discord-followups.js"
+            approved_version_serves
           fi
-          npx --no-install wrangler deploy --config music.wrangler.toml --env production \
+          npx --no-install wrangler deploy "$RUNNER_TEMP/release/music/index.js" --no-bundle --config music.release.json --env production \
             --var "TWO_MUSIC_LYRICS_ENABLED:$MUSIC_LYRICS" \
-            --tag "$SHA" --message "music $ACTION run $GITHUB_RUN_ID" "${pool[@]}"
+            --tag "$SHA" --message "music $ACTION run $GITHUB_RUN_ID"
       - name: Verify the served version
-        if: env.ACTION == 'production' || env.ACTION == 'drain'
+        id: verify
+        if: env.ACTION == 'production'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          pool=committed
-          if [ "$ACTION" = drain ]; then pool=0; fi
-          python3 scripts/music-deploy.py live --env production --sha "$SHA" --pool "$pool" \
+          python3 scripts/music-deploy.py live --env production --sha "$SHA" --pool committed \
             --run "music $ACTION run $GITHUB_RUN_ID"
+          echo "served=$ACTION $SHA" >> "$GITHUB_OUTPUT"
           {
             echo "### TWO Music $ACTION"
             echo "- \`$TARGET\` serves \`$SHA\` at 100%"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$ACTION" = drain ]; then
-            echo "- MUSIC_POOL_SIZE is 0: confirm every music container has exited" >> "$GITHUB_STEP_SUMMARY"
-          fi
+
+  # Uses only main's own tooling. The version it stops may predate that tooling, and its code never runs here.
+  drain:
+    name: music drain
+    needs: [guard, gate]
+    if: inputs.action == 'drain'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      served: ${{ steps.drain.outputs.served }}
+    steps:
+      - name: Refuse a rerun
+        run: test "$GITHUB_RUN_ATTEMPT" = 1 # its approval is used up
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Empty the pool of the approved live version
+        id: drain
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SHA: ${{ needs.gate.outputs.source_sha }}
+          VERSION: ${{ needs.gate.outputs.music_version }}
+          EXPIRES: ${{ needs.gate.outputs.expires }}
+        run: |
+          set -euo pipefail
+          test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
+          # It compares the expiry again right before its one write, because its reads take time too.
+          python3 wrangler/scripts/music-deploy.py drain --sha "$SHA" --version "$VERSION" --expires "$EXPIRES" \
+            --repo "$GITHUB_REPOSITORY" --run "music drain run $GITHUB_RUN_ID"
+          echo "served=drain $SHA" >> "$GITHUB_OUTPUT"
+          {
+            echo "### TWO Music drain"
+            echo "- production serves \`$SHA\` with MUSIC_POOL_SIZE 0: confirm every music container has exited"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  result:
+    name: music result
+    needs: [guard, live, gate, staging, production, drain]
+    if: always() && needs.gate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-claim-music-${{ inputs.manifest_sha256 }}
+          path: ${{ runner.temp }}/release
+      - name: Compare production with the manifest
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS: ${{ toJSON(needs) }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          python3 scripts/release_candidate.py result --component music --digest="$MANIFEST_SHA256" \
+            --payload "$RUNNER_TEMP/release" --out "$RUNNER_TEMP/result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.compare.outputs.recorded != 'true' # a rerun never replaces the first result
+        with:
+          name: release-result-music-${{ inputs.manifest_sha256 }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+          retention-days: 90

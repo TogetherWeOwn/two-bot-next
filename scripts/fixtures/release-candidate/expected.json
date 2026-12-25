@@ -1,0 +1,162 @@
+{
+ "artifact": {
+  "digest": "sha256:a17cb9936db559a5ff9553dfb47bc427c6ad0bf9b49218bb91158b269dd2e9c3",
+  "expired": false,
+  "id": 7000000001,
+  "name": "release-candidate",
+  "workflow_run": {
+   "id": 20000000001
+  }
+ },
+ "candidate": {
+  "approved": false,
+  "candidate_run": 20000000001,
+  "changes": {
+   "migrations": {
+    "adds": [
+     3660,
+     3625,
+     3631,
+     3636,
+     3627,
+     3655,
+     3634,
+     3638,
+     3633,
+     3607,
+     3643,
+     3637,
+     3623,
+     3630,
+     3486
+    ],
+    "baseline": "6b2e5923cfb3eda860bd259c91c4ef645dd04751",
+    "removes": [],
+    "version": "00000000-2222-4333-8444-555555555555"
+   },
+   "music": {
+    "action": "release",
+    "adds": [
+     3660,
+     3625,
+     3631,
+     3636,
+     3627,
+     3655,
+     3634,
+     3638
+    ],
+    "baseline": "4afd3763d0d25c3b2211f582d7b1085f27b0febd",
+    "removes": [],
+    "version": "11111111-2222-4333-8444-555555555555"
+   },
+   "publication": {
+    "adds": [
+     3660,
+     3625,
+     3631,
+     3636,
+     3627,
+     3655,
+     3634,
+     3638,
+     3633,
+     3607,
+     3643,
+     3637,
+     3623,
+     3630,
+     3486
+    ],
+    "baseline": "6b2e5923cfb3eda860bd259c91c4ef645dd04751",
+    "removes": []
+   },
+   "worker": {
+    "adds": [
+     3660,
+     3625,
+     3631,
+     3636,
+     3627,
+     3655,
+     3634,
+     3638,
+     3633,
+     3607,
+     3643,
+     3637,
+     3623,
+     3630,
+     3486
+    ],
+    "baseline": "6b2e5923cfb3eda860bd259c91c4ef645dd04751",
+    "removes": [],
+    "version": "00000000-2222-4333-8444-555555555555"
+   }
+  },
+  "created_at": "2026-12-25T00:00:00Z",
+  "dry_run": {
+   "checks": {
+    "migrations": [
+     "staging-migrate --plan"
+    ],
+    "music": [
+     "wrangler deploy --dry-run"
+    ],
+    "publication": [
+     "release tag is unused"
+    ],
+    "worker": [
+     "container smoke",
+     "wrangler deploy --dry-run"
+    ]
+   },
+   "ci": {
+    "attempt": 1,
+    "run_id": 20000000000
+   }
+  },
+  "expires_at": "2026-12-28T00:00:00Z",
+  "kind": "release",
+  "manifest_sha256": "52f3b9699ba9dd5984b62596b158a070fe4da48e3d2b7b733a7835b7a4dc034f",
+  "recovery": "Offline fixture. The run restores the previous Worker; Music needs a recovery candidate.",
+  "risk": "Offline fixture. Restarts the gateway and the music player once.",
+  "source_sha": "0162cca1a3afd8b82a310aa18e4dd5f06790418f",
+  "state": "ready",
+  "urgency": "normal",
+  "used": []
+ },
+ "fixture": "Offline only. No approval exists for this candidate and it can never be promoted.",
+ "run": {
+  "conclusion": "success",
+  "event": "workflow_dispatch",
+  "head_branch": "main",
+  "head_repository": {
+   "full_name": "TogetherWeOwn/two-bot-next",
+   "id": 1396224242
+  },
+  "head_sha": "ffffffffffffffffffffffffffffffffffffffff",
+  "id": 20000000001,
+  "path": ".github/workflows/release-prepare.yml",
+  "repository": {
+   "full_name": "TogetherWeOwn/two-bot-next",
+   "id": 1396224242
+  },
+  "run_attempt": 1,
+  "status": "completed"
+ },
+ "states": [
+  {
+   "at": "2026-12-25T00:00:00Z",
+   "state": "ready"
+  },
+  {
+   "at": "2026-12-27T23:59:59Z",
+   "state": "ready"
+  },
+  {
+   "at": "2026-12-28T00:00:00Z",
+   "state": "expired"
+  }
+ ]
+}
