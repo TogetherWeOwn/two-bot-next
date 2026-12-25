@@ -359,6 +359,9 @@ fn complete_roster(cache: &DefaultInMemoryCache, guild: Snowflake) -> Option<Vec
         .collect()
 }
 
+/// The rank roles, or `None` unless each one is a current role of the server.
+/// The rank job refuses the same servers, so the site never gets a count here
+/// that the job would not publish.
 fn rank_ladder(
     guild: Snowflake,
     home_rank_role_ids: Option<&str>,
@@ -366,7 +369,13 @@ fn rank_ladder(
 ) -> Option<Vec<RankRole>> {
     match home_rank_role_ids {
         Some(ids) if guild.to_string() == LIVE_GUILD_ID => {
-            website_jobs::configured_home_rank_roles(ids)
+            website_jobs::configured_home_rank_roles(ids).filter(|ladder| {
+                ladder.iter().all(|rung| {
+                    roles
+                        .iter()
+                        .any(|role| role.id.to_string() == rung.role_id && !role.managed)
+                })
+            })
         }
         _ => {
             let named: Vec<_> = roles
