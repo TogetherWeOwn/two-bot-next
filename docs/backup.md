@@ -227,7 +227,8 @@ refused. Those are two positions only: the rows of both tables stay excluded.
 Rows cannot show values that were handed out and then deleted; the marks can.
 Sequences are not MVCC, so a mark is the position when the dump read it, at or
 beyond every value in the snapshot. The dump role needs `SELECT` on all of
-those sequences, including the two music ones, or the dump fails. It also needs `SELECT` on the
+those sequences, including the two music ones, or the dump fails. It needs no right
+on the two music tables. It also needs `SELECT` on the
 cutover migration ledger (`_sqlx_migrations`) when that table exists: the
 manifest records the applied cutover migrations as restore's evidence for the
 0469/0470 replay gates, and an existing ledger the dump role cannot read refuses the

@@ -152,13 +152,16 @@ async fn table_sequences(
     table: &str,
 ) -> Result<Vec<(String, String)>, DbDumpError> {
     let mut sequences: Vec<(String, String)> = sqlx::query_as(
-        "SELECT column_name::text, pg_get_serial_sequence(\
-         quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) \
-         FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND table_name = $1 \
-         AND pg_get_serial_sequence(\
-         quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) IS NOT NULL \
-         ORDER BY ordinal_position",
+        // Not information_schema: it hides a table whose rows the login may not read,
+        // and the backup login has only the sequences of ROWLESS_ALLOCATORS.
+        "SELECT attname::text, \
+         pg_get_serial_sequence(quote_ident(nspname) || '.' || quote_ident(relname), attname) \
+         FROM pg_attribute JOIN pg_class c ON c.oid = attrelid \
+         JOIN pg_namespace n ON n.oid = relnamespace \
+         WHERE nspname = current_schema() AND relname = $1 AND relkind IN ('r', 'p') \
+         AND attnum > 0 AND NOT attisdropped AND pg_get_serial_sequence(\
+         quote_ident(nspname) || '.' || quote_ident(relname), attname) IS NOT NULL \
+         ORDER BY attnum",
     )
     .bind(table)
     .fetch_all(&mut **tx)

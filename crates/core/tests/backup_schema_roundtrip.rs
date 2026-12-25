@@ -1118,6 +1118,62 @@ async fn excluded_allocators_agree_across_dump_restore_and_readiness() {
     }
 }
 
+/// The backup login may read the two music sequences, but not the tables.
+#[tokio::test]
+async fn the_documented_backup_grants_are_enough_for_both_music_positions() {
+    let Some(source) = database().await else {
+        return;
+    };
+    let pool = source.pool();
+    let role = format!("{}_backup", source.name());
+    let run = async |sql: String| sqlx::raw_sql(audited(sql)).execute(pool).await.unwrap();
+    run(format!(
+        "CREATE ROLE {role}; GRANT USAGE ON SCHEMA public TO {role};
+         GRANT SELECT ON {}, _sqlx_migrations TO {role};
+         GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO {role};",
+        DUMP_TABLES.join(", ")
+    ))
+    .await;
+    let options = pool.connect_options().as_ref().clone();
+    let login = PgPool::connect_with(options.options([("role", &role)]))
+        .await
+        .unwrap();
+    use_music_ids(pool, 4, 5).await;
+
+    let directory = ArchiveDirectory::new();
+    let dumped = dump(&login, &directory.path("two-funnel-login.ndjson.gz")).await;
+    let covered = sequences_verdict(&login, &directory).await;
+    use_music_ids(pool, 1, 1).await;
+    let stale = sequences_verdict(&login, &directory).await;
+    run(format!(
+        "REVOKE SELECT ON music_playlists_id_seq FROM {role}"
+    ))
+    .await;
+    let refused_path = directory.path("refused.ndjson.gz");
+    let refused = dump(&login, &refused_path).await;
+    login.close().await;
+    run(format!("DROP OWNED BY {role}; DROP ROLE {role}")).await;
+
+    let manifest = dumped.unwrap();
+    for ((table, column), last) in ROWLESS_ALLOCATORS.iter().zip([4, 5]) {
+        assert_eq!(
+            manifest.sequence_mark(table, column).unwrap().last_value,
+            last
+        );
+    }
+    assert!(covered.starts_with("PASS "), "{covered}");
+    assert!(
+        stale.contains("music_favorites.id (live 5 > manifest 4"),
+        "{stale}"
+    );
+    assert!(refused
+        .unwrap_err()
+        .to_string()
+        .contains("music_playlists_id_seq"));
+    assert!(!refused_path.exists());
+    source.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn readiness_probe_reports_a_backup_older_than_the_settings_cas_allocator() {
     let Some(db) = database().await else {

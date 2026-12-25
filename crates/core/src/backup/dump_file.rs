@@ -1721,6 +1721,8 @@ mod tests {
         cases.push(serde_json::json!([missing]));
         for marks in cases {
             let mut objs = empty_dump();
+            // v21, so no case is refused only because it lacks the music marks.
+            objs[0]["version"] = serde_json::json!(21);
             objs[0]["sequenceMarks"] = marks.clone();
             let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
             assert!(err.to_string().contains("sequence"), "{marks}: {err}");

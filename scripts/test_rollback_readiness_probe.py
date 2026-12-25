@@ -60,6 +60,10 @@ def manifest(**overrides):
         ],
         "eventsSequence": 42, "schemaMigrations": ["1", "2"], "sequences": {"rsvp_events": 7},
     }
+    if overrides.get("version", 4) >= 22:
+        obj["sequenceMarks"] = [
+            {"table": table, "column": "id", "lastValue": last, "isCalled": True, "increment": 1}
+            for table, last in (("events", 42), ("rsvp_events", 7), ("music_favorites", 1), ("music_playlists", 1))]
     obj.update(overrides)
     return obj
 
@@ -441,7 +445,6 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             "first use after the backup": (22, both, [live(playlists, 1)],
                                            f"music_playlists.id (live 1 = manifest 1, {rewind})"),
             "unreadable": (22, both, [live(favorites, None, readable=False)], "no SELECT/USAGE on public.music_favorites"),
-            "v22 without one mark": (22, both[:1], [live(playlists, None)], "music_playlists.id (no manifest high-water)"),
             "v21 used": (21, [], [live(favorites, 4)], "music_favorites.id (live 4, not in the backup, "
                                                        "a fresh target would reuse ids, take a new backup)"),
             "v21 never used": (21, [], [live(favorites, None), live(playlists, None)], None),
@@ -458,6 +461,22 @@ class RollbackReadinessProbeTests(unittest.TestCase):
                     self.assertEqual(code, 0, results)
                 else:
                     self.assert_only_failure("sequences", reason, code, results)
+        # Restore refuses these archives, whatever the live query lists.
+        names = f"{favorites}.id", f"{playlists}.id"
+        legacy = {"events": 42, "rsvp_events": 7, favorites: 4, playlists: 1}
+        for overrides, missing in (
+            ({"sequenceMarks": owned}, names),
+            ({"sequenceMarks": owned + both[:1]}, names[1:]),
+            ({"sequenceMarks": owned + both[1:]}, names[:1]),
+            ({"sequences": legacy}, names),
+        ):
+            with self.subTest(missing=missing, marks=list(overrides)):
+                head = manifest(version=22, **overrides)
+                if "sequenceMarks" not in overrides:
+                    del head["sequenceMarks"]
+                with self.assertRaisesRegex(probe.ProbeError, f"no sequence mark for {', '.join(missing)}$"):
+                    probe.validate_manifest(head)
+                probe.validate_manifest(manifest(version=21, **overrides))
         for wrong in (mark(favorites, 4, column="other"), mark("gateway_onboarding_jobs", 4)):
             with self.assertRaisesRegex(probe.ProbeError, "invalid sequence mark"):
                 probe.sequence_positions([wrong], {"events"})
@@ -766,7 +785,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         self.assertTrue(query.lstrip().startswith("SELECT"))
         for verb in ("INSERT", "UPDATE", "DELETE", "ALTER", "SETVAL", "NEXTVAL", "TRUNCATE",
                      "CREATE", "DROP", "GRANT"):
-            self.assertNotIn(verb, query)
+            self.assertNotRegex(query, rf"\b{verb}\b")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(probe.main(["--print-sequences-query"]), 0)

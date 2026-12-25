@@ -74,7 +74,7 @@ abort), and the go.two.gg `REDIRECT_DB` connector reads `invite_campaigns`
 (`wrangler/src/redirect-store.ts`, unbound today with a snapshot fallback).
 Each of those readers needs its own reviewed identity. The reviewed backup
 identity needs `SELECT` on `music_favorites_id_seq` and `music_playlists_id_seq`,
-whose positions every v22 dump records; no service group has it. It also needs `SELECT` on the SQLx ledger (`_sqlx_migrations`) when it
+whose positions every v22 dump records. It needs no right on the two tables. It also needs `SELECT` on the SQLx ledger (`_sqlx_migrations`) when it
 exists, because the dump records the applied cutover migrations in the
 manifest (see `docs/backup.md`); no group here gains that grant for backup —
 runtime stays unable to read the ledger. The plan transfers both
