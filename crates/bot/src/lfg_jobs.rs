@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 use tokio::sync::OnceCell;
-use two_bot_core::FeatureGates;
+use two_bot_core::{activation::LiveCapability, lfg_list::canonical_snowflake, FeatureGates};
 use two_bot_discord::lfg_interactions::{LfgError, LfgInteractions, LFG_SWEEP_MAX_ROWS};
 
 use crate::{
@@ -14,23 +14,28 @@ use crate::{
 pub(crate) const NAME: &str = "lfg_sweep";
 const CADENCE: Duration = Duration::from_secs(60);
 
-/// Registration only narrows the existing announcement gate. The supervisor
-/// owns cadence, single-flight, timeout and shutdown; no private task is spawned.
+/// Runs wherever members can create LFG posts: with announcements on, or in the
+/// pilot. The supervisor owns cadence, single-flight, timeout and shutdown; no
+/// private task is spawned.
 pub(crate) fn register(context: Arc<Context>, activation: &BootActivation) -> Option<Job> {
     let gates = FeatureGates::from_env().ok()?;
-    register_fenced(gates, context, activation)
+    let pilot_channel = std::env::var("TWO_LFG_PILOT_CHANNEL_ID").ok();
+    register_fenced(gates, pilot_channel.as_deref(), context, activation)
 }
 
-/// Identity can only narrow the env gate: the sweep refreshes posts under the
-/// token's identity, exactly like the announcement verbs the router refuses
-/// there. Split from [`register`] so tests pin the fence without racing the
-/// process environment.
+/// Identity can only narrow the env gates: the sweep refreshes posts under the
+/// token's identity, exactly like the LFG commands the router refuses there. The
+/// pilot check is the one in `InteractionRouter::enable_lfg_pilot`. Split from
+/// [`register`] so tests pin the fence without racing the process environment.
 pub(crate) fn register_fenced(
     gates: FeatureGates,
+    pilot_channel: Option<&str>,
     context: Arc<Context>,
     activation: &BootActivation,
 ) -> Option<Job> {
-    if !activation.constrain_features(gates).announcements {
+    let pilot = pilot_channel.is_some_and(canonical_snowflake)
+        && activation.permitted(LiveCapability::LfgPilot);
+    if !activation.constrain_features(gates).announcements && !pilot {
         return None;
     }
     let state = Arc::new(OnceCell::<(LfgInteractions, u64)>::new());

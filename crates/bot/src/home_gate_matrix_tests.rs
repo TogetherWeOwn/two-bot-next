@@ -158,20 +158,22 @@ fn job_gates_and_fences_match_their_source() {
                 source.contains("staging_allowlist"),
                 "{job}: allowlist gone"
             ),
-            name => {
-                let capability = LiveCapability::ALL.into_iter().find(|c| c.as_str() == name);
-                let capability =
-                    capability.unwrap_or_else(|| panic!("{job}: unknown fence {name}"));
-                let applied = files[0].contains(&format!(".{name}"))
-                    || source.contains(&format!("LiveCapability::{capability:?}"));
-                assert!(fenced && applied, "{job}: {name} fence gone");
-                assert!(
-                    !live().permitted(capability),
-                    "{job}: {name} is live-cleared now"
-                );
-                if matches!(name, "automations" | "announcements") {
-                    let twin = format!("TWO_{}", name.to_uppercase());
-                    assert!(gates.contains(&twin), "{job}: {name} fence needs {twin}");
+            names => {
+                for name in names.split(" or ") {
+                    let capability = LiveCapability::ALL.into_iter().find(|c| c.as_str() == name);
+                    let capability =
+                        capability.unwrap_or_else(|| panic!("{job}: unknown fence {name}"));
+                    let applied = files[0].contains(&format!(".{name}"))
+                        || source.contains(&format!("LiveCapability::{capability:?}"));
+                    assert!(fenced && applied, "{job}: {name} fence gone");
+                    assert!(
+                        !live().permitted(capability) || row[3].starts_with("env decides"),
+                        "{job}: {name} is live-cleared now"
+                    );
+                    if matches!(name, "automations" | "announcements") {
+                        let twin = format!("TWO_{}", name.to_uppercase());
+                        assert!(gates.contains(&twin), "{job}: {name} fence needs {twin}");
+                    }
                 }
             }
         }
