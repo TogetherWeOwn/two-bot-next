@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     analytics_family::AnalyticsCategory,
     funnel::{idempotency_key, now_iso, EventType, FunnelEvent, MESSAGE_RUNGS},
+    parse_iso_millis,
     voice::{resolve_voice_end, VoiceEnd, VoiceSessionTracker},
+    voice_visits::{loose_end_key, mark_seen, Seen, SeenLeave},
     Snowflake,
 };
 
@@ -378,6 +380,7 @@ pub struct VoiceStartedFact<'a> {
     pub is_bot: bool,
     pub channel_id: Snowflake,
     pub occurred_at: &'a str,
+    pub seen: Seen,
 }
 
 /// Voice-end fact (legacy `recordVoiceEnded`).
@@ -391,6 +394,7 @@ pub struct VoiceEndedFact<'a> {
     pub occurred_at: &'a str,
     pub started_at: Option<&'a str>,
     pub duration_seconds: Option<i64>,
+    pub seen: Seen,
 }
 
 /// Community-facts capture (S5 scorecard). `record_voice_started` returns the
@@ -742,6 +746,10 @@ impl<S: FunnelStore, L: LevelingHook, F: FactsSink> FunnelHandlers<S, L, F> {
     /// or null, as legacy callers expect.
     pub fn on_voice_join(&self, i: VoiceInput) -> HandlerOutcome {
         let at = i.occurred_at.clone().unwrap_or_else(now_iso);
+        let seen = {
+            let sessions = self.voice_sessions.lock().expect("voice lock");
+            sessions.seen_before_join(i.guild_id, i.member_id, i.channel_id)
+        };
         let session_key = self.facts.as_ref().and_then(|facts| {
             facts.record_voice_started(VoiceStartedFact {
                 guild_id: i.guild_id,
@@ -749,6 +757,7 @@ impl<S: FunnelStore, L: LevelingHook, F: FactsSink> FunnelHandlers<S, L, F> {
                 is_bot: i.is_bot,
                 channel_id: i.channel_id,
                 occurred_at: &at,
+                seen,
             })
         });
         if i.is_bot {
@@ -762,7 +771,7 @@ impl<S: FunnelStore, L: LevelingHook, F: FactsSink> FunnelHandlers<S, L, F> {
             event_type: EventType::VoiceSessionStart,
             occurred_at: at.clone(),
             source: format!("channel:{}", i.channel_id),
-            metadata: None,
+            metadata: mark_seen(None, seen),
             dedupe_token: None,
         });
         self.voice_sessions.lock().expect("voice lock").start(
@@ -798,20 +807,30 @@ impl<S: FunnelStore, L: LevelingHook, F: FactsSink> FunnelHandlers<S, L, F> {
     pub fn on_voice_leave(&self, i: VoiceInput) -> HandlerOutcome {
         let at = i.occurred_at.clone().unwrap_or_else(now_iso);
         let now = now_iso();
-        let open = self
-            .voice_sessions
-            .lock()
-            .expect("voice lock")
-            .end(i.guild_id, i.member_id);
+        let mut sessions = self.voice_sessions.lock().expect("voice lock");
+        let open = sessions.end(i.guild_id, i.member_id);
         let session_key = open.as_ref().and_then(|o| o.session_key.clone());
+        let resumed = open.as_ref().is_some_and(|o| o.resumed);
+        let seen_at_start = open.as_ref().map(|o| o.seen);
         let end: VoiceEnd = resolve_voice_end(open, i.channel_id, &at, &now);
+        let seen = seen_at_start
+            .filter(|_| end.start_known)
+            .unwrap_or_else(|| sessions.seen(i.guild_id, i.member_id, end.channel_id));
+        if let Some(ended_ms) = parse_iso_millis(&end.end_at) {
+            let started_ms = end.started_at.as_deref().and_then(parse_iso_millis);
+            let leave = SeenLeave {
+                started_ms,
+                ended_ms,
+            };
+            sessions.left(i.guild_id, i.member_id, end.channel_id, leave);
+        }
+        drop(sessions);
 
         if let Some(facts) = &self.facts {
             let session_key = session_key.unwrap_or_else(|| {
-                format!(
-                    "{}:{}:unknown-start:{}:{}",
-                    i.guild_id, i.member_id, end.end_at, i.channel_id
-                )
+                let [guild, member, channel] =
+                    [i.guild_id, i.member_id, i.channel_id].map(|id| id.to_string());
+                loose_end_key(&guild, &member, &end.end_at, &channel)
             });
             facts.record_voice_ended(VoiceEndedFact {
                 guild_id: i.guild_id,
@@ -822,27 +841,30 @@ impl<S: FunnelStore, L: LevelingHook, F: FactsSink> FunnelHandlers<S, L, F> {
                 occurred_at: &end.end_at,
                 started_at: end.started_at.as_deref(),
                 duration_seconds: end.duration_seconds,
+                seen,
             });
         }
         if i.is_bot {
             return HandlerOutcome::none();
         }
+        let metadata = voice_end_metadata_json(
+            end.start_known,
+            end.started_at.as_deref(),
+            end.duration_seconds,
+        );
         let event = FunnelEvent {
             guild_id: i.guild_id,
             member_id: Some(i.member_id),
             event_type: EventType::VoiceSessionEnd,
             occurred_at: end.end_at.clone(),
             source: format!("channel:{}", end.channel_id),
-            metadata: Some(voice_end_metadata_json(
-                end.start_known,
-                end.started_at.as_deref(),
-                end.duration_seconds,
-            )),
+            metadata: mark_seen(Some(metadata), seen),
             dedupe_token: None,
         };
         self.store.record(event.clone());
         let mut leveled_up_to = None;
-        if let (Some(leveling), Some(duration)) = (&self.leveling, end.duration_seconds) {
+        let earns = end.duration_seconds.filter(|_| !resumed);
+        if let (Some(leveling), Some(duration)) = (&self.leveling, earns) {
             if let Ok(duration) = u64::try_from(duration) {
                 let award = leveling.award_voice(
                     i.guild_id,

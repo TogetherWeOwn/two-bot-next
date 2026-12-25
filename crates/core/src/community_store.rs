@@ -26,6 +26,11 @@ use super::community::{
     build_scorecard, Classification, ClassifyInput, FactRow, ScorecardInputs, ScorecardOutcome,
     StreamCoverage, COMMUNITY_FACT_TYPES,
 };
+use super::voice_visits::{
+    history_from_ms, loose_end_key, mark_seen, take_seen, voice_end, Seen, StoredHalf, VisitMatch,
+    VoiceHalf, VoiceHistory,
+};
+use super::{format_iso_millis, parse_iso_millis};
 
 /// Community store failure: transport plus the one domain parse a stored row
 /// can still trigger (a fact-type outside the legacy CHECK, e.g. written by hand).
@@ -73,6 +78,9 @@ pub struct FactWrite {
 /// inviter's attribution is stripped from `member_joined` metadata while the
 /// joiner's own fact still lands. Anonymous facts (`actor_id = None`) are
 /// never gated. Returns `false` for every dropped fact.
+///
+/// A voice half that another process stored already is not stored again, as far
+/// as their times can tell, see [`crate::voice_visits`].
 pub async fn record_fact(
     pool: &Pool<Postgres>,
     fact: &FactWrite,
@@ -84,7 +92,8 @@ pub async fn record_fact(
     sqlx::query("LOCK TABLE community_facts, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
-    let mut metadata = fact.metadata.clone();
+    let mut fact = fact.clone();
+    let voice_half = take_voice_half(&mut fact);
     if let Some(actor) = fact.actor_id.as_deref() {
         if crate::privacy::suppressed_in(&mut tx, &fact.guild_id, actor).await? {
             tx.rollback().await?;
@@ -97,16 +106,33 @@ pub async fn record_fact(
             }
         }
         if fact.event_type == "member_joined" {
-            if let Some(inviter) = crate::privacy::inviter_in_metadata(metadata.as_deref()) {
+            if let Some(inviter) = crate::privacy::inviter_in_metadata(fact.metadata.as_deref()) {
                 if crate::privacy::suppressed_in(&mut tx, &fact.guild_id, &inviter).await? {
-                    metadata = crate::privacy::scrubbed_member_join_metadata(
-                        metadata.as_deref(),
+                    fact.metadata = crate::privacy::scrubbed_member_join_metadata(
+                        fact.metadata.as_deref(),
                         &inviter,
                     );
                 }
             }
         }
+        if let Some((half, seen)) = voice_half {
+            let placed = place_voice_fact(&mut tx, &fact, actor, half, seen).await?;
+            let Some(placed) = placed else {
+                tx.commit().await?;
+                return Ok(false);
+            };
+            fact = placed;
+        }
     }
+    let inserted = insert_fact(&mut tx, &fact).await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+async fn insert_fact(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    fact: &FactWrite,
+) -> Result<bool, sqlx::Error> {
     let inserted: Option<(i64,)> = sqlx::query_as(
         "INSERT INTO community_facts
            (guild_id, event_type, source_event_id, actor_id, occurred_at, source,
@@ -123,12 +149,172 @@ pub async fn record_fact(
     .bind(&fact.classification.classifier_version)
     .bind(&fact.classification.classification)
     .bind(&fact.classification.matched_rule)
-    .bind(&metadata)
+    .bind(&fact.metadata)
     .bind(&fact.idempotency_key)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(inserted.is_some())
+}
+
+impl FactWrite {
+    /// See [`mark_seen`]. [`record_fact`] takes the mark off again.
+    #[must_use]
+    pub fn with_seen(mut self, seen: Seen) -> Self {
+        let metadata = voice_metadata(self.metadata.as_deref());
+        self.metadata = mark_seen(metadata, seen).map(|metadata| metadata.to_string());
+        self
+    }
+}
+
+fn take_voice_half(fact: &mut FactWrite) -> Option<(VoiceHalf, Seen)> {
+    let is_start = match fact.event_type.as_str() {
+        "voice_session_started" => true,
+        "voice_session_ended" => false,
+        _ => return None,
+    };
+    let mut metadata = voice_metadata(fact.metadata.as_deref());
+    let seen = take_seen(&mut metadata);
+    let half = if is_start {
+        VoiceHalf::Start
+    } else {
+        voice_end(metadata.as_ref())
+    };
+    if seen != Seen::default() {
+        fact.metadata = metadata.map(|metadata| metadata.to_string());
+    }
+    Some((half, seen))
+}
+
+fn voice_metadata(metadata: Option<&str>) -> Option<serde_json::Value> {
+    metadata.and_then(|text| serde_json::from_str(text).ok())
+}
+
+fn start_of_visit(end: &FactWrite, actor: &str, started_ms: i64) -> FactWrite {
+    let channel = end.source.strip_prefix("channel:").unwrap_or(&end.source);
+    let occurred_at = format_iso_millis(started_ms);
+    let key = format!("{}:{actor}:{occurred_at}:{channel}", end.guild_id);
+    FactWrite {
+        event_type: "voice_session_started".to_owned(),
+        metadata: Some(serde_json::json!({ "sessionKey": key, "channelId": channel }).to_string()),
+        idempotency_key: format!("voice-start:{key}"),
+        source_event_id: key,
+        occurred_at,
+        ..end.clone()
+    }
+}
+
+/// The duration stays as its process measured it, because the start can have the stamp of
+/// another one. Without a start there is no duration.
+fn end_of_visit(fact: &FactWrite, session_key: &str, started_ms: Option<i64>) -> FactWrite {
+    let mut end = fact.clone();
+    if let Some(mut metadata) = voice_metadata(fact.metadata.as_deref()) {
+        metadata["sessionKey"] = session_key.into();
+        metadata["startedAt"] = started_ms.map(format_iso_millis).into();
+        if started_ms.is_none() {
+            metadata["durationSeconds"] = serde_json::Value::Null;
+            metadata["startKnown"] = false.into();
+        }
+        end.metadata = Some(metadata.to_string());
+    }
+    end.source_event_id = session_key.to_owned();
+    end.idempotency_key = format!("voice-end:{session_key}");
+    end
+}
+
+/// What is left to insert of a voice fact, after a match with the member's stored ones.
+async fn place_voice_fact(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    fact: &FactWrite,
+    actor: &str,
+    half: VoiceHalf,
+    seen: Seen,
+) -> Result<Option<FactWrite>, sqlx::Error> {
+    let Some(at_ms) = parse_iso_millis(&fact.occurred_at) else {
+        return Ok(Some(fact.clone()));
+    };
+    // Two processes can store the same half at the same moment.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("voice-visit:{}:{actor}", fact.guild_id))
+        .execute(&mut **tx)
+        .await?;
+    let rows: Vec<(i64, String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, event_type, source_event_id, source, occurred_at, metadata
+         FROM community_facts
+         WHERE guild_id = $1 AND actor_id = $2
+           AND event_type IN ('voice_session_started', 'voice_session_ended')
+           AND occurred_at >= $3
+         ORDER BY id",
+    )
+    .bind(&fact.guild_id)
+    .bind(actor)
+    .bind(format_iso_millis(history_from_ms(at_ms, half, seen)))
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut history = VoiceHistory::new(
+        rows.into_iter()
+            .filter_map(|(id, event_type, key, channel, at, metadata)| {
+                Some(StoredHalf {
+                    id: Some(id),
+                    session_key: key,
+                    channel,
+                    at_ms: parse_iso_millis(&at)?,
+                    half: if event_type == "voice_session_started" {
+                        VoiceHalf::Start
+                    } else {
+                        voice_end(voice_metadata(metadata.as_deref()).as_ref())
+                    },
+                })
+            })
+            .collect(),
+    );
+    let found = history.place(&fact.source, at_ms, half, seen, |rows| rows.community_facts);
+    match found {
+        VisitMatch::New => Ok(Some(fact.clone())),
+        VisitMatch::Repeat => Ok(None),
+        VisitMatch::EndOf { start } => {
+            let start = history.get(start);
+            Ok(Some(end_of_visit(
+                fact,
+                &start.session_key,
+                Some(start.at_ms),
+            )))
+        }
+        VisitMatch::LooseEnd => {
+            let channel = fact.source.strip_prefix("channel:").unwrap_or(&fact.source);
+            let key = loose_end_key(&fact.guild_id, actor, &fact.occurred_at, channel);
+            Ok(Some(end_of_visit(fact, &key, None)))
+        }
+        VisitMatch::Measures {
+            end,
+            start,
+            started_ms,
+        } => {
+            let session_key = start.map_or(&fact.source_event_id, |start| {
+                &history.get(start).session_key
+            });
+            let measured = end_of_visit(fact, session_key, Some(started_ms));
+            sqlx::query(
+                "UPDATE community_facts
+                 SET source_event_id = $2, metadata = $3, idempotency_key = $4 WHERE id = $1",
+            )
+            .bind(history.get(end).id)
+            .bind(&measured.source_event_id)
+            .bind(&measured.metadata)
+            .bind(&measured.idempotency_key)
+            .execute(&mut **tx)
+            .await?;
+            Ok(None)
+        }
+        VisitMatch::Both { started_ms } => {
+            let start = start_of_visit(fact, actor, started_ms);
+            insert_fact(tx, &start).await?;
+            Ok(Some(end_of_visit(
+                fact,
+                &start.source_event_id,
+                Some(started_ms),
+            )))
+        }
+    }
 }
 
 /// Inputs for [`message_fact`] (legacy `recordMessage` inputs, minus the

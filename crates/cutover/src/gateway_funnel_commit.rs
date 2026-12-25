@@ -6,7 +6,7 @@ use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{idempotency_key, EventType};
 
-use super::{record_changed, GatewaySessionStore, Held};
+use super::{record_changed, voice_visits, GatewaySessionStore, Held};
 
 pub struct FunnelDispatch {
     pub session: GatewaySession,
@@ -62,7 +62,7 @@ impl GatewaySessionStore {
     /// shared checkpoint. Receipts are available only after commit.
     pub async fn commit_funnel_group(
         &self,
-        writes: Vec<FunnelDispatch>,
+        mut writes: Vec<FunnelDispatch>,
     ) -> Result<Vec<DispatchAction>, sqlx::Error> {
         let mut held = self.writer.lock().await;
         let Some(last) = writes.last() else {
@@ -88,11 +88,6 @@ impl GatewaySessionStore {
             .iter()
             .map(|write| write.session.sequence)
             .collect::<Vec<_>>();
-        let mut events = Vec::new();
-        let mut touches = Vec::new();
-        for write in writes {
-            write.append(&mut events, &mut touches);
-        }
 
         // Keep COMMIT as a separate client decision. A writer killed while
         // the checkpoint is still blocked must leave the transaction open
@@ -101,6 +96,16 @@ impl GatewaySessionStore {
         self.hold(&mut held, &mut tx).await?;
         let trust = Held::trust_in(held.as_ref(), &cursor.session_id);
         let next = Held::new(&cursor.session_id, sequence, trust);
+        let mut batches: Vec<_> = writes
+            .iter_mut()
+            .map(|write| &mut write.batch.events)
+            .collect();
+        voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut batches).await?;
+        let mut events = Vec::new();
+        let mut touches = Vec::new();
+        for write in writes {
+            write.append(&mut events, &mut touches);
+        }
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
             "WITH gateway_funnel_input AS MATERIALIZED (
                 SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true),
