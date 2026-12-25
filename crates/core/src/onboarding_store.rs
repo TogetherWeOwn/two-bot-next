@@ -254,22 +254,112 @@ pub async fn clear_onboarding_prompt(
     Ok(removed > 0)
 }
 
+/// Stay timestamps on record for the member of a queued onboarding job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemberStayRecord {
+    pub joined_at_ms: Option<i64>,
+    pub deleted_at_ms: Option<i64>,
+}
+
+impl MemberStayRecord {
+    /// Whether `proven_join_ms` is still the member's stay on record and came
+    /// after any completed deletion request.
+    #[must_use]
+    pub fn matches_proven(self, proven_join_ms: i64) -> bool {
+        self.joined_at_ms == Some(proven_join_ms)
+            && self
+                .deleted_at_ms
+                .is_none_or(|deleted| proven_join_ms > deleted)
+    }
+}
+
+/// A running welcome job marked as in-flight, parsed from its durable payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkedWelcome {
+    member_id: String,
+    proven_join_ms: Option<i64>,
+    occurred_at_ms: i64,
+}
+
+impl MarkedWelcome {
+    /// Parse a marked welcome payload (`{"interrupted_interaction":"send","Welcome":{...}}`).
+    #[must_use]
+    pub fn parse(payload: &str, occurred_at_ms: i64) -> Option<Self> {
+        let job: serde_json::Value = serde_json::from_str(payload).ok()?;
+        if job
+            .get("interrupted_interaction")
+            .and_then(serde_json::Value::as_str)
+            != Some("send")
+        {
+            return None;
+        }
+        let welcome = job.get("Welcome")?.as_object()?;
+        let member_id = welcome.get("member_id")?.as_u64()?.to_string();
+        let proven_join_ms = welcome
+            .get("proven_join_ms")
+            .and_then(serde_json::Value::as_i64);
+        Some(Self {
+            member_id,
+            proven_join_ms,
+            occurred_at_ms,
+        })
+    }
+
+    #[must_use]
+    pub fn member_id(&self) -> &str {
+        &self.member_id
+    }
+
+    /// Bind an unconfirmed receipt to the stay this job was queued for.
+    /// Returns `None` when the member has no record, when the job's
+    /// `proven_join_ms` differs from the stay on record, or when a completed
+    /// deletion covers that stay. Jobs without `proven_join_ms` fall back to
+    /// `record.joined_at_ms`.
+    #[must_use]
+    pub fn receipt_for(&self, record: MemberStayRecord) -> Option<UnconfirmedWelcomeReceipt<'_>> {
+        let joined_at_ms = match self.proven_join_ms {
+            Some(proven) if record.matches_proven(proven) => proven,
+            Some(_) => return None,
+            None => record.joined_at_ms?,
+        };
+        Some(UnconfirmedWelcomeReceipt {
+            member_id: &self.member_id,
+            joined_at_ms,
+            occurred_at_ms: self.occurred_at_ms.max(joined_at_ms),
+        })
+    }
+}
+
+/// Receipt for an interrupted welcome, bound to the stay its job was queued for.
+/// Constructed only via [`MarkedWelcome::receipt_for`], so [`record_unconfirmed`]
+/// cannot accept a join time from another stay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnconfirmedWelcomeReceipt<'a> {
+    member_id: &'a str,
+    joined_at_ms: i64,
+    occurred_at_ms: i64,
+}
+
 /// Record a welcome that nobody can say arrived, in the transaction that gives
 /// up on it, so that another event of the same stay sends no second one. The
 /// caller holds the table locks of [`begin_prompt`]. A suppressed pair gets no row.
-/// The stay began at `joined_at_ms`.
 pub async fn record_unconfirmed(
     transaction: &mut Transaction<'_, Postgres>,
     guild_id: &str,
-    member_id: &str,
-    joined_at_ms: i64,
-    occurred_at: &str,
+    receipt: UnconfirmedWelcomeReceipt<'_>,
 ) -> Result<bool, sqlx::Error> {
-    if crate::privacy::suppressed_in(transaction, guild_id, member_id).await? {
+    if crate::privacy::suppressed_in(transaction, guild_id, receipt.member_id).await? {
         return Ok(false);
     }
-    drop_earlier_prompt(transaction, guild_id, member_id, joined_at_ms).await?;
-    let row = prompted_row(guild_id, member_id, "unconfirmed", occurred_at);
+    drop_earlier_prompt(
+        transaction,
+        guild_id,
+        receipt.member_id,
+        receipt.joined_at_ms,
+    )
+    .await?;
+    let occurred_at = super::funnel::format_iso_millis(receipt.occurred_at_ms);
+    let row = prompted_row(guild_id, receipt.member_id, "unconfirmed", &occurred_at);
     insert_row(transaction, &row).await
 }
 
@@ -507,4 +597,101 @@ pub async fn record_session_routed(
     .await?;
     tx.commit().await?;
     Ok(inserted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marked_welcome(proven_join_ms: Option<i64>) -> String {
+        let mut welcome = serde_json::json!({"member_id": 42_u64});
+        if let Some(joined) = proven_join_ms {
+            welcome["proven_join_ms"] = joined.into();
+        }
+        serde_json::json!({
+            "interrupted_interaction": "send",
+            "Welcome": welcome,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn marked_welcome_parse_rejects_unmarked_and_non_welcome_payloads() {
+        assert_eq!(
+            MarkedWelcome::parse(
+                r#"{"Welcome":{"member_id":42,"proven_join_ms":1000}}"#,
+                1000
+            ),
+            None
+        );
+        assert_eq!(
+            MarkedWelcome::parse(
+                r#"{"interrupted_interaction":"99","Welcome":{"member_id":42}}"#,
+                1000
+            ),
+            None
+        );
+        assert_eq!(
+            MarkedWelcome::parse(
+                r#"{"interrupted_interaction":"send","Goodbye":{"member_id":42}}"#,
+                1000
+            ),
+            None
+        );
+        assert_eq!(MarkedWelcome::parse("not json", 1000), None);
+    }
+
+    #[test]
+    fn marked_welcome_receipt_binds_to_its_own_stay() {
+        let with_proof = MarkedWelcome::parse(&marked_welcome(Some(1000)), 900).unwrap();
+        assert_eq!(with_proof.member_id(), "42");
+
+        let same_stay = MemberStayRecord {
+            joined_at_ms: Some(1000),
+            deleted_at_ms: None,
+        };
+        assert_eq!(
+            with_proof.receipt_for(same_stay),
+            Some(UnconfirmedWelcomeReceipt {
+                member_id: "42",
+                joined_at_ms: 1000,
+                occurred_at_ms: 1000,
+            })
+        );
+
+        let rejoined = MemberStayRecord {
+            joined_at_ms: Some(2000),
+            deleted_at_ms: None,
+        };
+        assert_eq!(with_proof.receipt_for(rejoined), None);
+
+        let older_record = MemberStayRecord {
+            joined_at_ms: Some(500),
+            deleted_at_ms: None,
+        };
+        assert_eq!(with_proof.receipt_for(older_record), None);
+
+        assert_eq!(with_proof.receipt_for(MemberStayRecord::default()), None);
+
+        for (deleted_at_ms, allowed) in
+            [(Some(999), true), (Some(1000), false), (Some(1001), false)]
+        {
+            let record = MemberStayRecord {
+                joined_at_ms: Some(1000),
+                deleted_at_ms,
+            };
+            assert_eq!(with_proof.receipt_for(record).is_some(), allowed);
+        }
+
+        let without_proof = MarkedWelcome::parse(&marked_welcome(None), 1500).unwrap();
+        assert_eq!(
+            without_proof.receipt_for(same_stay),
+            Some(UnconfirmedWelcomeReceipt {
+                member_id: "42",
+                joined_at_ms: 1000,
+                occurred_at_ms: 1500,
+            })
+        );
+        assert_eq!(without_proof.receipt_for(MemberStayRecord::default()), None);
+    }
 }
