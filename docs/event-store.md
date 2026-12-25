@@ -139,7 +139,9 @@ One dispatch can reach several captures:
   the lifecycle capture, or from channel activity while the lifecycle flag is off.
 - If the `TWO_EVENT_STORE_CAPTURE` writer and a raw family above ever claim the
   same dispatch, only the writer's row is stored. No dispatch does this today.
-- Poll votes that wait for a checkpoint are stored in every case.
+- Poll votes that wait for a checkpoint are stored in every case. The store
+  accepts votes only through the activity batch. A commit that offers one as a
+  direct capture fails and leaves the cursor unchanged.
 
 ### Reading `action_type`
 
