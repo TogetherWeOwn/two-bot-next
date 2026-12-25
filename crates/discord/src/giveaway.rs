@@ -225,7 +225,7 @@ impl GiveawayRuntime {
                 .await?
                 .is_none()
                 {
-                    return Ok("Giveaway is unknown or already closed.".into());
+                    return Ok("Giveaway is unknown, already closed, or mid-draw.".into());
                 }
                 if let Ok(Some(row)) = store::get_giveaway(&self.pool, &guild, &id).await {
                     if self.update(&row).await.is_err() {

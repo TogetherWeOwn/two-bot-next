@@ -27,6 +27,7 @@ use two_bot_core::backup::{
 pub fn print_server_usage() {
     println!("{}", crate::preflight::USAGE);
     print!("{}", crate::erasure_cli::USAGE);
+    print!("{}", crate::repeat_privacy_cli::USAGE);
     print!("{}", crate::moderation_cli::USAGE);
     print!("{}", crate::moderation_release_cli::USAGE);
     print!("{}", crate::member_cli::USAGE);
@@ -242,8 +243,8 @@ two-bot operator commands
       operations (code=guild_restore_apply_failed).
 ";
 
-/// The subcommands whose help is `USAGE`; `db` and `erase-member` parse
-/// their own.
+/// The subcommands whose help is `USAGE`; `db`, `erase-member` and
+/// `repeat-privacy` parse their own.
 const SUBCOMMANDS: [&str; 5] = [
     "backup",
     "restore",
@@ -318,6 +319,7 @@ pub async fn dispatch(args: &[String]) -> i32 {
     match args[0].as_str() {
         "db" => crate::database_roles_cli::dispatch(&args[1..]).await,
         "erase-member" => crate::erasure_cli::dispatch(&args[1..]).await,
+        "repeat-privacy" => crate::repeat_privacy_cli::dispatch(&args[1..]).await,
         "reconcile-member" => crate::member_cli::dispatch(&args[1..]).await,
         "reconcile-event" => crate::event_cli::dispatch(&args[1..]).await,
         "backup" => cmd_backup().await,

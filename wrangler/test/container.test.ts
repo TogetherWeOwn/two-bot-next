@@ -2947,7 +2947,7 @@ test("ownership loss inside a keepalive probe cannot notify or rearm monitoring"
   assert.equal(h.starts.length, 0);
   assert.equal(h.pending().length, 0);
   assert.equal(h.values.has("two-bot:readiness"), false);
-  assert.ok(h.logs.includes("two-bot ownership refused: not_owner"));
+  assert.ok(h.logs.includes(JSON.stringify({ event: "ownership_refused", reason: "not_owner" })));
 });
 
 test("DO reconstruction destroys an inactive running process before any probe", async (t) => {

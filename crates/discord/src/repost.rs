@@ -38,8 +38,9 @@ pub struct FailedPost {
 }
 
 impl ActionExecutor {
-    /// Post a sticky under its claim. The send lane reports only refusals here, so
-    /// each of its named errors means the request never left.
+    /// Post a sticky under its claim, and wait for a busy send lane like
+    /// [`Self::post_message_with_blocked_retry`]. The lane reports only refusals here,
+    /// so each of its named errors means the request never left.
     pub async fn post_sticky(
         &self,
         channel_id: &str,
@@ -47,7 +48,7 @@ impl ActionExecutor {
         nonce: u64,
         claim_token: &str,
     ) -> Result<String, FailedPost> {
-        self.post_message(channel_id, content, Some(nonce))
+        self.post_message_with_blocked_retry(channel_id, content, Some(nonce))
             .await
             .map_err(|error| {
                 let unsent = error.proves_no_effect() || refused_by_lane(&error);
@@ -78,8 +79,20 @@ impl ActionExecutor {
             })
     }
 
+    /// Delete the sticky that a new post replaced. It waits for a busy send lane, because
+    /// no later repost knows this message.
+    pub async fn delete_replaced_sticky(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        reason: &str,
+    ) -> Result<(), DiscordError> {
+        self.retry_admission_blocked(|_| self.delete_message(channel_id, message_id, reason))
+            .await
+    }
+
     /// Delete a sticky that was posted under `claim_token` but not recorded. A
-    /// message that is already gone counts as deleted.
+    /// message that is already gone counts as deleted. It waits for a busy send lane.
     pub async fn delete_unrecorded_sticky(
         &self,
         channel_id: &str,
@@ -87,8 +100,10 @@ impl ActionExecutor {
         reason: &str,
         claim_token: &str,
     ) -> Result<NotPosted, DiscordError> {
-        self.delete_message_with_absence_receipt(channel_id, message_id, reason)
-            .await?;
+        self.retry_admission_blocked(|_| {
+            self.delete_message_with_absence_receipt(channel_id, message_id, reason)
+        })
+        .await?;
         Ok(NotPosted::under(claim_token))
     }
 
