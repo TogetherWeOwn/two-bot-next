@@ -15,8 +15,9 @@ use serde_json::Value;
 use twilight_model::channel::Message;
 use two_bot_core::automod_runtime::{
     AutomodClaimLedger, AutomodEffect, AutomodMatch, AutomodRuntime, CompletionKind, DeliveryKey,
-    FunnelDisposition, Inspection, LedgerClaim, MessageDelivery, MessageDeliveryKind,
-    MessageSubject, PlanOutcome, StoredOutcome, TargetFacts, TargetGate, ViolationRecord,
+    FunnelDisposition, Inspection, LedgerClaim, LoggedMessageId, MessageDelivery,
+    MessageDeliveryKind, MessageSubject, PlanOutcome, StoredOutcome, TargetFacts, TargetGate,
+    ViolationRecord,
 };
 use two_bot_core::containment::DANGEROUS_PERMISSIONS;
 use two_bot_core::{ModerationPolicy, ModerationTarget};
@@ -222,7 +223,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                         match ledger.ledger_preserve(&claim, &matched).await {
                             Ok(true) => (claim, matched),
                             // Fail closed: never release an undecided match.
-                            _ => return retain(&matched, RetainReason::PreserveRefused),
+                            _ => return retain(ledger, &matched, RetainReason::PreserveRefused),
                         }
                     }
                     Inspection::Ignore
@@ -304,7 +305,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 if self.release(ledger, claim).await {
                     return activation(matched.funnel, ActivationOutcome::Unavailable);
                 }
-                return retain(matched, RetainReason::Ledger);
+                return retain(ledger, matched, RetainReason::Ledger);
             }
         };
         let plan = self.runtime().plan(matched, violation, facts.as_ref());
@@ -318,13 +319,13 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 return self.settle(ledger, claim, plan.funnel, receipt).await;
             }
             PlanOutcome::DryRun | PlanOutcome::Unavailable => {
-                return retain(matched, RetainReason::PlanUnavailable);
+                return retain(ledger, matched, RetainReason::PlanUnavailable);
             }
             PlanOutcome::Ready => false,
             PlanOutcome::SanctionRefused => true,
         };
         if !matches!(ledger.ledger_mark_started(claim).await, Ok(true)) {
-            return retain(matched, RetainReason::FenceRefused);
+            return retain(ledger, matched, RetainReason::FenceRefused);
         }
         let subject = &plan.subject;
         let reason = format!("automod: {}", plan.filter);
@@ -338,7 +339,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 let receipt = receipt(true, false, CompletionKind::SanctionRefused);
                 return self.settle(ledger, claim, plan.funnel, receipt).await;
             }
-            Err(_) => return retain(matched, RetainReason::UncertainDelete),
+            Err(_) => return retain(ledger, matched, RetainReason::UncertainDelete),
         }
         let outcome = if refused {
             CompletionKind::SanctionRefused
@@ -362,7 +363,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                         Err(error) if error.is_safe_pre_mutation() => {
                             CompletionKind::SanctionRefused
                         }
-                        Err(_) => return retain(matched, RetainReason::UncertainTimeout),
+                        Err(_) => return retain(ledger, matched, RetainReason::UncertainTimeout),
                     }
                 }
                 Some(AutomodEffect::DeleteMessage) => CompletionKind::Deleted,
@@ -425,10 +426,15 @@ fn receipt(matched: bool, deleted: bool, outcome: CompletionKind) -> StoredOutco
     }
 }
 
-fn retain(matched: &AutomodMatch, reason: RetainReason) -> Activation {
+fn retain<T: AutomodClaimLedger>(
+    ledger: &T,
+    matched: &AutomodMatch,
+    reason: RetainReason,
+) -> Activation {
+    let message_id = LoggedMessageId::from_ledger(ledger, &matched.subject);
     tracing::warn!(
         guild_id = %matched.subject.guild_id,
-        message_id = %matched.subject.message_id,
+        message_id = message_id.as_str(),
         ?reason,
         "automod claim retained for reconciliation"
     );

@@ -56,6 +56,10 @@ impl AutomodClaimLedger for AutomodStore {
     type Claim = DeliveryClaim;
     type Error = sqlx::Error;
 
+    fn author_on_record(&self, _author_id: &str) -> bool {
+        true
+    }
+
     async fn ledger_claim(
         &self,
         key: &DeliveryKey,
