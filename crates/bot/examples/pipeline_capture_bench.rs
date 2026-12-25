@@ -267,7 +267,7 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
     queries.take(None);
 
     let (channel, channel_worker) =
-        channel_activity::Capture::start(pool.clone(), GUILD, channel_flag.as_deref()).unzip();
+        channel_activity::Capture::start(store.clone(), GUILD, channel_flag.as_deref()).unzip();
     let (drained, drain) = watch::channel(false);
     let (voice, voice_worker) = voice_on
         .then(|| event_capture::Capture::start(GUILD, pool.clone(), drain))

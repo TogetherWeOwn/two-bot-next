@@ -14,6 +14,7 @@
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Pool, Postgres};
 use two_bot_core::database_tls::{self, TlsPolicy};
+use two_bot_store::journal::{self, JournalEntry, JournalError};
 
 /// Legacy pool default (`TWO_DB_POOL_MAX ?? 5`).
 pub const DB_POOL_MAX_DEFAULT: u32 = 5;
@@ -541,6 +542,19 @@ pub async fn record_earliest(
         tx.commit().await?;
         return Ok((false, Some(id)));
     }
+    move_milestone_earlier(&mut tx, id, e).await?;
+    tx.commit().await?;
+    Ok((false, Some(id)))
+}
+
+/// Point a stored milestone at an earlier message or visit, and mark the row in
+/// the rollback journal. It keeps its id, key and `recorded_at`, so only the
+/// marker tells a rollback about it. Lock the row before comparing times.
+pub(crate) async fn move_milestone_earlier(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    id: i64,
+    e: &FunnelWrite,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE events SET occurred_at = $1::timestamptz, source = $2, metadata = $3 WHERE id = $4",
     )
@@ -548,7 +562,7 @@ pub async fn record_earliest(
     .bind(&e.source)
     .bind(&e.metadata)
     .bind(id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     if let Some(member_id) = e.member_id.as_deref() {
         let pull_back = match e.event_type.as_str() {
@@ -569,12 +583,18 @@ pub async fn record_earliest(
                 .bind(&e.guild_id)
                 .bind(member_id)
                 .bind(&e.occurred_at)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
     }
-    tx.commit().await?;
-    Ok((false, Some(id)))
+    // Last: every gateway commit locks the member before the journal watermark.
+    match journal::record_in(tx, &JournalEntry::milestone_move(id)).await {
+        Ok(_) => Ok(()),
+        Err(JournalError::Db(error)) => Err(error),
+        Err(error @ JournalError::Invalid(_)) => {
+            Err(sqlx::Error::InvalidArgument(error.to_string()))
+        }
+    }
 }
 
 /// Current stored rewards, ascending by level (legacy `roleRewards`).
@@ -757,6 +777,11 @@ mod message_scan_write_tests {
             sqlx::raw_sql(include_str!("../migrations/0433_privacy_opt_out.sql"))
                 .execute(db.pool())
                 .await?;
+            sqlx::raw_sql(include_str!(
+                "../../store/migrations/0406_rollback_journal.sql"
+            ))
+            .execute(db.pool())
+            .await?;
             let member = "100000000000000001";
             let times = [
                 "2026-03-01T00:00:00.000Z",

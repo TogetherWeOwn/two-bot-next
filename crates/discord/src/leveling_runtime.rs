@@ -1213,6 +1213,15 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.facts.drain().await
     }
 
+    /// Whether [`Self::drain_facts`] has something to write.
+    #[must_use]
+    pub fn has_waiting_facts(&self) -> bool {
+        self.facts.0.lock().map_or(true, |state| {
+            state.pool.is_some()
+                && !(state.pending.is_empty() && state.rules.is_empty() && state.joins.is_empty())
+        })
+    }
+
     /// Facts lost to a full queue so far, per family. `None` when the queue
     /// is poisoned. See [`DeferredCommunityFacts::dropped_counts`].
     #[must_use]

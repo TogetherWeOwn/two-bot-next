@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{types::Json, PgPool};
+use sqlx::types::Json;
 use std::time::Duration;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use twilight_model::{
@@ -10,7 +10,10 @@ use twilight_model::{
     util::Timestamp,
 };
 use two_bot_core::metrics::{self, ChannelActivityDropReason, Metrics};
-use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW_RETENTION_DAYS};
+use two_bot_cutover::{
+    gateway_session::GatewaySessionStore, privacy::lock_analytics_settings,
+    retention::ANALYTICS_RAW_RETENTION_DAYS,
+};
 
 use crate::event_capture::{CaptureHealth, CaptureLoss, CaptureWriter};
 
@@ -104,8 +107,9 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Rows are written only while the record is as `gateway` left it.
     pub fn start(
-        pool: PgPool,
+        gateway: GatewaySessionStore,
         guild: u64,
         flag: Option<&str>,
     ) -> Option<(Self, tokio::task::JoinHandle<()>)> {
@@ -118,7 +122,7 @@ impl Capture {
         let health = CaptureHealth::new("channel_activity");
         let writer = CaptureWriter(health.clone());
         let task = tokio::spawn(write_batches(
-            pool,
+            gateway,
             guild.to_string(),
             receiver,
             metrics,
@@ -244,7 +248,7 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
 }
 
 async fn write_batches(
-    pool: PgPool,
+    gateway: GatewaySessionStore,
     guild: String,
     mut receiver: mpsc::Receiver<Row>,
     metrics: &Metrics,
@@ -252,7 +256,7 @@ async fn write_batches(
 ) {
     let mut rows = Vec::with_capacity(BATCH);
     while writer.0.pending() && receiver.is_empty() && !receiver.is_closed() {
-        let probe = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &[])).await;
+        let probe = tokio::time::timeout(WRITE_TIMEOUT, insert(&gateway, &guild, &[])).await;
         if matches!(probe, Ok(Ok(()))) {
             writer.0.committed();
         } else {
@@ -260,7 +264,7 @@ async fn write_batches(
         }
     }
     while receive_batch(&mut receiver, &mut rows).await {
-        let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows)).await;
+        let result = tokio::time::timeout(WRITE_TIMEOUT, insert(&gateway, &guild, &rows)).await;
         if matches!(result, Ok(Ok(()))) {
             writer.0.committed();
         } else {
@@ -295,10 +299,12 @@ async fn receive_batch(receiver: &mut mpsc::Receiver<Row>, rows: &mut Vec<Row>) 
     true
 }
 
-async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
+async fn insert(
+    gateway: &GatewaySessionStore,
+    guild: &str,
+    rows: &[Row],
+) -> Result<(), sqlx::Error> {
+    let mut tx = gateway.hold_record().await?;
     lock_analytics_settings(&mut tx, guild).await?;
     sqlx::query(
         "WITH batch AS (
@@ -343,6 +349,7 @@ mod tests {
     use serde_json::{json, Value};
     use std::pin::pin;
 
+    use sqlx::PgPool;
     use tokio::time::Instant;
     use two_bot_cutover::{
         privacy::{opt_out_member, set_analytics_settings},
@@ -418,9 +425,10 @@ mod tests {
 
     async fn exercise(pool: PgPool) {
         let guild = GUILD.parse().unwrap();
-        assert!(Capture::start(pool.clone(), guild, None).is_none());
-        assert!(Capture::start(pool.clone(), guild, Some("true")).is_none());
-        let start = || Capture::start(pool.clone(), guild, Some("1")).unwrap();
+        let gateway = GatewaySessionStore::new(pool.clone(), GUILD.to_owned(), 0);
+        assert!(Capture::start(gateway.clone(), guild, None).is_none());
+        assert!(Capture::start(gateway.clone(), guild, Some("true")).is_none());
+        let start = || Capture::start(gateway.clone(), guild, Some("1")).unwrap();
         let now = time::OffsetDateTime::now_utc();
         let at = now.unix_timestamp() * 1_000;
         let frames: Vec<(Kind, Value)> =

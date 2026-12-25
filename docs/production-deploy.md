@@ -97,6 +97,44 @@ change, merge a revert PR; it deploys automatically like any other merge. To
 redeploy the current `main` (for example after a transient Cloudflare error),
 run `workflow_dispatch` on `deploy-production.yml` from `main`.
 
+## One bot at a time
+
+Production has one container. `scripts/production_deploy.py render` refuses any other
+number than `max_instances = 1`. A new version first
+[takes the ownership](runbook.md#persisted-ownership-control), then stops the old container,
+and starts the new one only when the old one is not running. An automatic rollback does the
+same. So a deploy never runs two bots side by side.
+
+If somebody starts a second bot by hand, it depends on Discord what happens:
+
+- Discord resumes the session for the second bot. Then only the bot that saved last can save
+  again. The other one fails its `/readyz` and exits with code 1 after 75 seconds, and that
+  repeats after each start. Discord sends again what that bot had not saved, so nothing is lost.
+- Discord refuses, and the second bot begins a session of its own. Then both bots go on, and
+  Discord can send a message to only one of them. Each saves the messages that it gets, and
+  the bots answer a text command once. Only the bot that began its session last saves
+  joins, leaves and anything else. If that bot ends, the other one goes on for two minutes.
+  Its next message after that makes it exit with code 1. Its next start takes over the
+  session of the bot that ended, and Discord sends again what that one missed.
+- If the older of two such bots ends before it has saved everything, start it again within
+  15 minutes. That start goes on with its own session, and Discord sends the rest again. To
+  see whether the newer bot still runs, a start can wait up to 15 seconds here.
+
+While both go on, the older bot has its position in a second row of `gateway_sessions`, with a
+`shard_id` of 1000000 or a multiple. That row has the same columns as the other one. It goes 15
+minutes after the older bot saved last, or after the second bot started if that was later. It is
+there too if the older bot has ended. An erasure, a restore and an import stop both bots.
+
+So bots from #3507 on keep the first three messages of a member in the order they were sent, also
+when two run at once.
+
+A bot from before #3507 keeps the first three that it gets, and never moves one to an earlier
+message. Next to any other bot it stores wrong second and third messages, and no bot corrects
+them later. `backfill-messages` could, but it
+[must not run on a server with tickets](backfill-runbook.md#3-dry-run-and-staged-delete-counts). So never start an
+older build by hand on the database that production uses. The ownership covers one Worker, not
+a bot that somebody starts elsewhere.
+
 ## TWO Music
 
 The Music Worker and its container deploy separately from the bot, through

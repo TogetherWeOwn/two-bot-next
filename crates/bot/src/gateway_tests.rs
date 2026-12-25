@@ -697,6 +697,63 @@ async fn http_shutdown_stops_the_real_gateway_runner_and_preserves_checkpoint() 
     db.close().await;
 }
 
+/// The process before could not move a milestone and left a note. The next one
+/// moves it without another message.
+#[tokio::test]
+async fn a_new_process_settles_the_late_messages_of_the_one_before() {
+    let db = TestDb::new().await;
+    // Production runs both migration chains; the journal is in the other one.
+    sqlx::raw_sql(include_str!(
+        "../../store/migrations/0406_rollback_journal.sql"
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let row: i64 = sqlx::query_scalar(
+        "INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, idempotency_key)
+         VALUES ('first_message', '44', $1, '2026-10-13T00:00:02Z', 'channel:2', $2) RETURNING id",
+    )
+    .bind(GUILD)
+    .bind(format!("{GUILD}:44:first_message"))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO backfill_cursors (family, cursor) VALUES ($1, 'channel:1')")
+        .bind(format!("late-message:{GUILD}:{row}:1791849601000"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let mut mock = MockGateway::new(false, false).await;
+    let (runner, _) = spawn_runner(&db, &mock.url).await;
+    assert_eq!(mock.authentication().await["op"], 2);
+    let milestones = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT event_type, source FROM events WHERE member_id = '44' ORDER BY occurred_at",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    };
+    let settled = [
+        ("first_message", "channel:1"),
+        ("second_message", "channel:2"),
+    ]
+    .map(|(kind, source)| (kind.to_owned(), source.to_owned()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while milestones().await != settled {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the late message takes its place");
+    runner.abort();
+    let _ = runner.await;
+    mock.task.abort();
+    let _ = mock.task.await;
+    db.close().await;
+}
+
 #[tokio::test]
 async fn pending_readyz_request_observes_drain_after_database_acquisition() {
     use axum::{
