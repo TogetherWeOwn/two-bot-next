@@ -1027,6 +1027,19 @@ class StagedCommitTests(unittest.TestCase):
         self._add_migration(rel, f"-- rollback-safe-drop: live_col\nSELECT '--'; {drop}\n")
         self._assert_accepted()
 
+    def test_a_clause_after_a_default_with_a_semicolon_is_refused_at_commit_and_in_ci(self):
+        rel = "crates/cutover/migrations/0002_drop.sql"
+        dropped = "[production-read-incompatible] drops, renames or tightens 'live_col'"
+        for sql, problem in (
+            ("ALTER TABLE members ADD COLUMN sep text DEFAULT ';', DROP COLUMN live_col;\n", dropped),
+            ("ALTER TABLE members ALTER COLUMN sep SET DEFAULT ';', DROP COLUMN live_col;\n", dropped),
+            ("ALTER TABLE members ADD COLUMN sep text DEFAULT ';', ADD COLUMN n text NOT NULL;\n",
+             "[production-read-incompatible] new NOT NULL column 'n' has no DEFAULT"),
+        ):
+            with self.subTest(sql=sql):
+                self._add_migration(rel, sql)
+                self._assert_refused(problem)
+
     def test_store_migrations_apply_after_cutover_migrations(self):
         self._edit_web_sql("SELECT 1 AS member_id;", "SELECT 2 AS member_id;")
         (self.root / "crates/store/migrations").mkdir()
