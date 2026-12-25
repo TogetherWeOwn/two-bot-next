@@ -8,8 +8,8 @@ lab.py whole                                  run the whole workflow, treating t
 --ci PATH      the ci.yml to copy (default: the checked-out one)
 --save-cache   let round 1 store the Cargo cache, so a later push measures a warm run
 --cold NAME    look for caches under a name that has none
---audit        keep the whole checkout and list every tracked file a job read that a pull
-               request removes, so it shows up even if a test tolerates its absence
+--audit        only with `jobs`: keep the whole checkout and list every tracked file a job
+               read that a pull request removes, so it shows up even if a test tolerates its absence
 --as push      treat the run as a push to main instead of a pull request
 The result goes to .github/workflows/lab-3468.yml. For a pull request, `whole` also edits the
 routing action. Nothing is deployed or published.
@@ -99,6 +99,8 @@ def main():
     parser.add_argument("--audit", action="store_true")
     parser.add_argument("--as", dest="event", choices=["pull_request", "push"], default="pull_request")
     options = parser.parse_args()
+    if options.audit and options.mode == "whole":
+        parser.error("--audit works only with jobs")
     yaml = YAML()
     yaml.width = 4096
     ci = yaml.load(Path(options.ci))

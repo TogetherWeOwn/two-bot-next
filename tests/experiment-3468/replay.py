@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Replay known CI failures against the jobs in the checked-out ci.yml.
 
-replay.py routes: require that each failure's pull request still runs the job that caught it.
+replay.py routes: require that each failure's pull request still runs the job that caught it. It
+says so when the changed files are an estimate. `lint` runs whatever changed, as in CI, so it needs
+no list. For another job, a failure without a list is UNKNOWN and counts as missed.
 replay.py workflow <candidate commit> <output.yml> [job] [commit]...: write a workflow that
 checks out each failing commit in known-failures.json, adds the candidate's CI files and runs
 the job that must catch it, with the steps ci.yml has now. Two differences: every step runs even
@@ -10,6 +12,7 @@ file is removed, because the input lists fit the files today's tests read.
 replay.py check <run id> [run id]: require each original failure in the logs of its last job.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 from pathlib import Path
@@ -64,13 +67,13 @@ def api(path):
 
 def routes():
     missed = 0
-    for failure in FAILURES:
-        # GitHub forgets the pull request of a commit that a later push replaced.
-        paths = changed(failure["commit"])[1] or [
-            file["filename"] for file in json.loads(api(f"compare/main...{failure['commit']}"))["files"]]
-        runs = failure["job"] == "lint" or affects(paths, "rust")
+    with ThreadPoolExecutor(6) as pool:
+        found = list(pool.map(lambda failure: changed(failure["was"][0]["run"], failure["commit"]), FAILURES))
+    for failure, (paths, source) in zip(FAILURES, found):
+        runs = failure["job"] == "lint" or paths is not None and affects(paths, "rust")
         missed += not runs
-        print(f"{'runs' if runs else 'SKIPPED'} {failure['job']} for {failure['commit'][:9]}, {len(paths)} changed files")
+        print(f"{'runs' if runs else 'SKIPPED' if paths is not None else 'UNKNOWN'} {failure['job']} for "
+              f"{failure['commit'][:9]}, {'?' if paths is None else len(paths)} changed files, {source}")
     return 1 if missed else 0
 
 

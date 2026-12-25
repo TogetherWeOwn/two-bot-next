@@ -67,7 +67,7 @@
    }
   ],
   "evidence": [
-   "scripts/ci/test_staging_absence_check.py"
+   "FAIL  scripts/ci/test_staging_absence_check.py"
   ]
  },
  {

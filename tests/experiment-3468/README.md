@@ -55,7 +55,7 @@ an exact cache took 636 s.
   job do not read, and a pull request that changes only those files skips them. Any other file,
   including one that no list names, runs the job. On a pull request the jobs delete the listed files
   before they start, so a test that starts to read one fails at once. A push to `main` runs every
-  job with the whole checkout. `lab.py --audit` lists every file a job opened that a pull request
+  job with the whole checkout. `lab.py jobs --audit` lists every file a job opened that a pull request
   deletes. It found one, a link in `.claude`, which cannot change a result.
 - **`Test` spent about 300 s on linking and compiling.** Each test file was its own program, and
   five commands compiled the same crates with different features. Now one command builds
@@ -159,30 +159,53 @@ It is a repository setting, not a file, so this change leaves it alone.
 
 ## Repeat it
 
+Start in the root of a checkout that has these tools. `paths` and `routes` fetch old commits from
+`origin`, so it cannot be a shallow clone.
+
+Both list the files of the merge commit that a run tested, which the run's log names. GitHub deletes
+logs, by default after 90 days. Then the list is an estimate: the changes since the commit left the
+current base of its pull request. GitHub names no pull request for a commit that a later push replaced,
+so for those the estimate uses `main`. That is only right because every pull request here was based on
+`main`. The output says which lists are estimates, and which runs have none.
+
 ```sh
-cd tests/experiment-3468
-python3 history.py collect --limit 150 --out runs.json   # the starting numbers
-python3 history.py paths runs.json
-python3 history.py summary runs.json
-python3 history.py kinds runs.json
-
-# In a separate clone. Pushes the lab branch, which starts one run.
-lab-push.sh 8110ad0bb bot                 # before
-lab-push.sh <commit of this branch> bot   # after; also: script, page, and --cold <new name>
-lab-push.sh <commit of this branch> probe-file-fail --as push   # also: folder, data, both; pass
-python3 history.py collect --run <id> --run <id> --out after.json
-python3 history.py table after.json --also failure
-
-# Commit the workflow to a branch named experiment/ci-time-3468-replay and push it.
-python3 replay.py workflow <commit of this branch> .github/workflows/replay.yml
-python3 replay.py check <run id>
-python3 replay.py routes
-python3 same_tests.py <old run id> <new run id>
-bash docs_gap.sh                          # from the repository root
+tools=$PWD/tests/experiment-3468
+python3 "$tools/history.py" collect --limit 150 --out runs.json   # the starting numbers
+python3 "$tools/history.py" paths runs.json
+python3 "$tools/history.py" summary runs.json
+python3 "$tools/history.py" kinds runs.json
 ```
 
-A new branch has no exact cache for these jobs until `main` has run once. `lab.py jobs --save-cache`
-stores one for the lab branch.
+**`lab-push.sh` force-pushes `experiment/ci-time-3468-lab` on `origin` and overwrites what is there.**
+Each push starts one run. It also resets the checkout it runs in, so run it in a separate clone. Keep
+using the tools of the first checkout, because `8110ad0bb` is older than they are and the clone
+loses its own.
+
+```sh
+git clone "$(git remote get-url origin)" ../ci-time-3468-lab
+cd ../ci-time-3468-lab
+"$tools/lab-push.sh" 8110ad0bb bot                 # before
+"$tools/lab-push.sh" <commit of this branch> bot   # after; also: script, page, and --cold <new name>
+"$tools/lab-push.sh" <commit of this branch> probe-file-fail --as push   # also: folder, data, both; pass
+cd -
+python3 "$tools/history.py" collect --run <id> --run <id> --out after.json
+python3 "$tools/history.py" table after.json --also failure
+```
+
+A new branch has no exact cache for these jobs until `main` has run once. In the root of that clone,
+`python3 "$tools/lab.py" jobs --save-cache` writes a workflow that stores one. Commit it to the lab
+branch and push it.
+
+Back in the first checkout:
+
+```sh
+python3 "$tools/replay.py" workflow <commit of this branch> .github/workflows/replay.yml
+# Commit that file to a branch named experiment/ci-time-3468-replay and push it.
+python3 "$tools/replay.py" check <run id>
+python3 "$tools/replay.py" routes
+python3 "$tools/same_tests.py" <old run id> <new run id>
+bash "$tools/docs_gap.sh"
+```
 
 `ci-security-docs.patch` updates three sentences in `docs/ci-security.md`. #3502 changes that page, so
 the patch waits for it and applies on top of it.

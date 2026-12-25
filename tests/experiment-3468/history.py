@@ -3,27 +3,34 @@
 
 history.py collect --limit 150 --out runs.json   the newest finished ci.yml runs
 history.py collect --run ID [--run ID] --out f   every attempt of named runs, any workflow
-history.py paths runs.json                       add the files each pull request changed
+history.py paths runs.json                       add the files each pull request's run saw as changed,
+                                                 and say which lists are estimates or unknown
 history.py summary runs.json [--event push]      elapsed, runner time, jobs and slowest steps
 history.py kinds runs.json                       the same totals, split by what a change touches
 history.py table runs.json                       one line per run, tab separated
 
 Elapsed is from the run's creation to its last job's end, so waiting for a runner counts.
 Runner time is the sum of its jobs, before GitHub rounds each job up to a minute.
+`paths` fetches the commits it compares from origin.
 """
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import tempfile
 
 REPO = "TogetherWeOwn/two-bot-next"
 ROOT = Path(__file__).resolve().parents[2]
+GIT = ["git", "-C", str(ROOT)]
+TESTED = "the merge the run tested"
+UNKNOWN = "unknown, no longer on GitHub"
 
 
 def gh(path):
@@ -67,18 +74,69 @@ def collect(options):
     Path(options.out).write_text(json.dumps(found, indent=1) + "\n")
 
 
-def changed(head):
-    pulls = gh(f"commits/{head}/pulls")
-    return head, [file["filename"] for file in gh(f"pulls/{pulls[0]['number']}/files?per_page=100")] if pulls else None
+def command(*words, gone):
+    """The output of a command, or None when its error says that GitHub no longer has the thing."""
+    done = subprocess.run(words, capture_output=True, text=True, errors="replace")
+    if done.returncode and not re.search(gone, done.stderr):
+        raise RuntimeError(f"{' '.join(words)}: {done.stderr}")
+    return None if done.returncode else done.stdout
+
+
+def tested_merge(run):
+    """The merge commit that a pull request's run checked out, from its log."""
+    job = next((job for job in gh(f"actions/runs/{run}/jobs?per_page=100")["jobs"] if job["name"] == "Changes"), None)
+    log = job and command("gh", "api", "--allow-escape-sequences", f"repos/{REPO}/actions/jobs/{job['id']}/logs",
+                          gone=r"HTTP (404|410)")
+    found = re.search(r"\+([0-9a-f]{40}):refs/remotes/pull/\d+/merge", log or "")
+    return found and found[1]
+
+
+def fetched(*commits):
+    return command(*GIT, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", *commits,
+                   gone="not our ref") is not None
+
+
+def difference(*commits):
+    """The paths as CI's inputs.sh lists them. GitHub's own lists stop at a page or at 300 files."""
+    names = subprocess.check_output([*GIT, "diff", "--name-only", "--no-renames", "-z", *commits], text=True)
+    return names.split("\0")[:-1]
+
+
+def changed(run, head):
+    """The paths that a pull request's run saw as changed, and where that list comes from.
+
+    CI compares the merge commit it tests with that commit's first parent, so this does too. When the
+    log or the merge is gone, the list is an estimate: what head changed since it left the base that
+    its pull request has now. GitHub names no pull request for a commit that a later push replaced.
+    Then the estimate uses main, because every pull request in this experiment was based on it.
+    When GitHub no longer has the commit either, there is no list. Any other error stops the tool.
+    """
+    merge = tested_merge(run)
+    if merge and fetched(merge):
+        return difference(f"{merge}^1", merge), TESTED
+    answer = command("gh", "api", f"repos/{REPO}/commits/{head}/pulls",
+                     gone=rf"No commit found for SHA: {head} \(HTTP 422\)")
+    if answer is None:
+        return None, UNKNOWN
+    pulls = json.loads(answer)
+    base, name = (pulls[0]["base"]["sha"], "its pull request's current base") if pulls else (gh("commits/main")["sha"], "main")
+    if fetched(base, head):
+        return difference(f"{base}...{head}"), f"estimate from {name}"
+    return None, UNKNOWN
 
 
 def add_paths(options):
     runs = json.loads(Path(options.file).read_text())
+    heads = {run["id"]: run["head"] for run in runs if run["event"] == "pull_request"}
     with ThreadPoolExecutor(6) as pool:
-        paths = dict(pool.map(changed, {run["head"] for run in runs if run["event"] == "pull_request"}))
+        found = dict(zip(heads, pool.map(changed, heads, heads.values())))
     for run in runs:
-        run["paths"] = paths.get(run["head"])
+        if run["id"] in found:
+            run["paths"], run["paths_from"] = found[run["id"]]
     Path(options.file).write_text(json.dumps(runs, indent=1) + "\n")
+    for source, count in Counter(source for _, source in found.values()).most_common():
+        named = "" if source == TESTED else ": " + " ".join(str(run) for run in found if found[run][1] == source)
+        print(f"{count} of {len(found)} pull request runs, {source}{named}")
 
 
 def totals(run):
@@ -136,8 +194,8 @@ def affects(paths, job):
 
 
 def kind(run):
-    if not run.get("paths"):
-        return None
+    if run.get("paths") is None:
+        return run.get("paths_from")
     return next((text for job, text in (("image", "can change the image"), ("rust", "Rust jobs only"))
                  if affects(run["paths"], job)), "neither")
 
@@ -145,10 +203,11 @@ def kind(run):
 def kinds(options):
     groups = {}
     for run in successes(options):
-        if kind(run):
-            groups.setdefault(kind(run), []).append(run)
+        if run["event"] == "pull_request":
+            groups.setdefault(kind(run) or "unknown, run `paths` first", []).append(run)
     for name, runs in sorted(groups.items()):
-        show(name, runs)
+        estimates = sum(run.get("paths_from", "").startswith("estimate") for run in runs)
+        show(name + (f" ({estimates} of {len(runs)} from estimated paths)" if estimates else ""), runs)
 
 
 def table(options):
@@ -158,7 +217,7 @@ def table(options):
     for run in runs:
         took = {job["name"]: seconds(job["started"], job["completed"]) for job in run["jobs"]}
         what = kind(run) or run["message"]
-        print(run["id"], run["event"], what if run["event"] == "pull_request" or "lab" in what else "",
+        print(run["id"], run["event"], what if run["event"] == "pull_request" or what.startswith("lab") else "",
               *(f"{value:.0f}" for value in totals(run)),
               *(f"{took[name]:.0f}" if name in took else "" for name in names), sep="\t")
 
