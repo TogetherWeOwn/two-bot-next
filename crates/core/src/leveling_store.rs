@@ -1073,10 +1073,10 @@ async fn known_visibility(
 }
 
 /// Read the command's lifetime rank and seeding line. Anyone else gets `None`
-/// for a member hidden by any source. Members looking themselves up are
-/// refused only after their own `/privacy leaderboard-opt-out`, and count
-/// themselves. Hidden members disappear from everyone else's rank and count.
-/// An analytics opt-out reads as no stored activity, also to the member.
+/// for a member hidden by any source. Members looking themselves up get their
+/// XP and the rank they would have under any of the four hides, and count
+/// themselves; hidden members disappear from everyone else's rank and count.
+/// An analytics opt-out still drops the member's seeding line, as its data is deleted.
 /// A point lookup supplies the target XP while one pass counts visible members
 /// and the subset that ranks ahead of the target.
 pub async fn visible_rank(
@@ -1104,7 +1104,6 @@ pub async fn visible_rank(
                         WHERE guild_id = $1 AND member_id = $2 AND badge_key = 'founding_regular')
          FROM visibility
          LEFT JOIN member_levels m ON m.guild_id = $1 AND m.member_id = $2
-           AND NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
          CROSS JOIN LATERAL (
              SELECT COUNT(*) FILTER (WHERE l.xp > m.xp OR (l.xp = m.xp AND l.member_id < $2)) AS ahead,
                     COUNT(*) AS member_count
@@ -1114,12 +1113,8 @@ pub async fn visible_rank(
         ")
          ) AS tally
          LEFT JOIN member_voice_seeding_stats s ON s.guild_id = $1 AND s.member_id = $2 AND show_seeding
-         WHERE CASE WHEN $4 THEN NOT EXISTS (
-                        SELECT FROM leaderboard_hides
-                        WHERE guild_id = $1 AND member_id = $2 AND source = 'discord')
-                    ELSE ",
+         WHERE $4 OR ",
         shown_on_boards!("$2"),
-        " END"
     ))
     .bind(guild_id)
     .bind(member_id)

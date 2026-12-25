@@ -282,12 +282,8 @@ async fn boards_answer_unavailable_unless_the_website_confirms_the_stored_hides(
         .map(|(a, b)| (b, a))
         .unwrap();
     assert_eq!(withheld.len(), 10);
-    for pair in withheld.chunks(2) {
-        assert_eq!(pair[0], "\"Rank is unavailable right now; try again.\"");
-        assert_eq!(
-            pair[1],
-            "\"Leaderboard is unavailable right now; try again.\""
-        );
+    for reply in withheld {
+        assert_eq!(reply, "\"Ranks are currently unavailable.\"");
     }
     assert!(shown[1].contains(&MEMBER.to_string()), "{shown:?}");
     mock.shutdown().await;
@@ -953,7 +949,8 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
         format!("**Rooms Sparked Leaderboard (2026-Q4)**\n**1.** <@{MEMBER}> · **2**")
     );
     assert_eq!(edits[1]["allowed_mentions"]["parse"], json!([]));
-    assert_eq!(edits[2]["content"], "This member's rank is private.");
+    // Hidden from everyone else, the member still privately reads their own rank.
+    assert_eq!(edits[2]["content"], edits[0]["content"]);
     assert_eq!(
         edits[3]["content"],
         "**Rooms Sparked Leaderboard (2026-Q4)**\nNo Rooms Sparked have been earned yet."

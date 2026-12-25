@@ -61,6 +61,32 @@ const OTHER_HIDES_NOTICE: &str = "This is only your Discord choice. You may stil
      you hid yourself on the website, opted out of analytics, or a moderator hid you at your \
      request. Website changes normally reach Discord within about 10 minutes and can take longer.";
 
+/// The agreed reply for a hidden member. True during a pause too: ranks are
+/// then withheld from everyone, the member included.
+macro_rules! own_rank {
+    () => {
+        "When ranks are available, only you can see your own rank with `/rank`."
+    };
+}
+
+/// The analytics opt-out deletes stored activity and is one of the four hides.
+macro_rules! opted_out_activity {
+    () => {
+        concat!(
+            "Your stored activity here was deleted and future activity will not be stored. \
+             While you are opted out, you are also hidden from leaderboards here and on the \
+             website. ",
+            own_rank!(),
+            " "
+        )
+    };
+}
+
+const DISCORD_HIDE_REPLY: &str = concat!(
+    "Your rank and leaderboard entries are hidden from everyone else in this server. ",
+    own_rank!()
+);
+
 pub(crate) const GUILD_ONLY_REPLY: &str = "This command only works in a server.";
 
 pub(crate) const UNKNOWN_MEMBER_REPLY: &str = "Could not identify you for this server; try again.";
@@ -84,12 +110,13 @@ const OPT_OUT_COOLDOWN_MINUTES: i32 = 10;
 const ANALYTICS_SCOPE_NOTICE: &str = "Analytics settings apply only to your analytics in this \
      server; server switches still apply, and moderation, safety and delivery records are unchanged.";
 
-pub(crate) const ALREADY_OPTED_OUT_REPLY: &str =
-    "You are already opted out of analytics for this server. \
-     Your stored activity here was deleted and future activity will not be stored. \
-     Analytics settings apply only to your analytics in this server; server switches still \
+pub(crate) const ALREADY_OPTED_OUT_REPLY: &str = concat!(
+    "You are already opted out of analytics for this server. ",
+    opted_out_activity!(),
+    "Analytics settings apply only to your analytics in this server; server switches still \
      apply, and moderation, safety and delivery records are unchanged. \
-     Use `/privacy opt-in` to resume.";
+     Use `/privacy opt-in` to resume."
+);
 
 const OPT_OUT_COOLDOWN_REPLY: &str = "You recently changed your privacy setting; \
      try `/privacy opt-out` again in a few minutes. \
@@ -98,13 +125,13 @@ const OPT_OUT_COOLDOWN_REPLY: &str = "You recently changed your privacy setting;
 
 fn opt_out_reply(outcome: &OptOutOutcome) -> &'static str {
     match outcome {
-        OptOutOutcome::OptedOut(_) => {
-            "You are opted out of analytics for this server. \
-             Your stored activity here was deleted and future activity will not be stored. \
-             Analytics settings apply only to your analytics in this server; server switches \
+        OptOutOutcome::OptedOut(_) => concat!(
+            "You are opted out of analytics for this server. ",
+            opted_out_activity!(),
+            "Analytics settings apply only to your analytics in this server; server switches \
              still apply, and moderation, safety and delivery records are unchanged. \
              Use `/privacy opt-in` to resume."
-        }
+        ),
         OptOutOutcome::AlreadyOptedOut => ALREADY_OPTED_OUT_REPLY,
         OptOutOutcome::Cooldown => OPT_OUT_COOLDOWN_REPLY,
     }
@@ -262,9 +289,7 @@ pub(crate) async fn privacy_command(
             let written =
                 set_leaderboard_opt_out(pool, guild, member_id, HideSource::Discord, hidden).await;
             let reply = match written {
-                Ok(_) if hidden => {
-                    "Your rank and leaderboard entries are hidden in this server.".to_owned()
-                }
+                Ok(_) if hidden => DISCORD_HIDE_REPLY.to_owned(),
                 Ok(_) => format!(
                     "Your Discord leaderboard hide is off for this server. {OTHER_HIDES_NOTICE}"
                 ),
@@ -610,7 +635,7 @@ mod tests {
             for (action, action_reply, hidden, saved) in [
                 (
                     "leaderboard-opt-out",
-                    "Your rank and leaderboard entries are hidden in this server.".to_owned(),
+                    "Your rank and leaderboard entries are hidden from everyone else in this server. When ranks are available, only you can see your own rank with `/rank`.".to_owned(),
                     true,
                     "on",
                 ),

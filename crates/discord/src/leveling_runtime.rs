@@ -760,6 +760,9 @@ const RANK_UNAVAILABLE_REPLY: &str = "Rank is unavailable right now; try again."
 /// Sanitized completion for an acknowledged `/leaderboard` store failure:
 /// same shape as [`RANK_UNAVAILABLE_REPLY`].
 const LEADERBOARD_UNAVAILABLE_REPLY: &str = "Leaderboard is unavailable right now; try again.";
+/// Both commands while ranks are paused: the website's list is not confirmed
+/// current, or staff have not confirmed support hides. Retrying does not help.
+const VISIBILITY_UNKNOWN_REPLY: &str = "Ranks are currently unavailable.";
 
 /// Validated store read awaiting its acknowledgement: built from the
 /// interaction alone (no store touch) so the defer can precede the read.
@@ -1063,7 +1066,9 @@ impl LevelingRuntime {
                 Ok(true)
             }
             Err(store) => {
-                let unavailable = if ephemeral {
+                let unavailable = if matches!(store, LevelingStoreError::VisibilityUnknown) {
+                    VISIBILITY_UNKNOWN_REPLY
+                } else if ephemeral {
                     RANK_UNAVAILABLE_REPLY
                 } else {
                     LEADERBOARD_UNAVAILABLE_REPLY

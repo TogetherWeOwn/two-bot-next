@@ -198,6 +198,9 @@ A completed [analytics opt-out](#member-opt-out-per-user-per-guild) hides you th
 your solo totals, streaks, badges, closed card records and every Spark that names you in either role, then
 stops new ones. A request under review deletes and hides nothing. The other member keeps their own totals.
 Your open card closes on Discord and its record is deleted when it closes. While opted out you start no new cards.
+However you hide, when ranks are available, only you can see your own rank with `/rank`, in a private
+reply: your XP and the position you would have, counted with the members shown. While ranks are
+unavailable, they are unavailable to you too, and `/rank` and `/leaderboard` say "Ranks are currently unavailable."
 The private `/privacy status` reply shows your analytics setting and your Discord leaderboard choice for this
 server. It does not say whether you appear, because the website and staff can also hide you.
 Use `/quiet` to control lobby cards.

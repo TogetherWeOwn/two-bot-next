@@ -263,17 +263,27 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
     .execute(pool)
     .await?;
 
-    // A's stored XP predates their opt-out: it is neither shown nor counted.
-    for (member, rank) in [(A, None), (B, Some(1))] {
-        assert_eq!(
-            store::visible_rank(pool, GUILD, member, member, now, CONFIRMED).await?,
-            Some((0, rank, 1, VoiceSeedingRank::default()))
-        );
-    }
+    // A's stored XP predates their opt-out: B neither sees nor counts it, and
+    // `higher` is hidden in Discord. Each still privately reads their own rank,
+    // counting themselves.
+    assert_eq!(
+        store::visible_rank(pool, GUILD, B, B, now, CONFIRMED).await?,
+        Some((0, Some(1), 1, VoiceSeedingRank::default()))
+    );
+    assert_eq!(
+        store::visible_rank(pool, GUILD, A, A, now, CONFIRMED).await?,
+        Some((0, Some(1), 2, VoiceSeedingRank::default()))
+    );
     assert_eq!(
         store::visible_rank(pool, GUILD, higher, higher, now, CONFIRMED).await?,
-        None
+        Some((awarded.total_xp, Some(1), 2, VoiceSeedingRank::default()))
     );
+    for hidden in [A, higher] {
+        assert_eq!(
+            store::visible_rank(pool, GUILD, B, hidden, now, CONFIRMED).await?,
+            None
+        );
+    }
 
     sqlx::query("DELETE FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2")
         .bind(GUILD)
@@ -380,13 +390,29 @@ async fn each_hide_removes_a_member_from_xp_rows_counts_and_lookups_until_all_cl
         set_leaderboard_opt_out(pool, guild, member, source, on).await?;
         Ok(())
     };
+    // Whichever hides hold, alone or together, the member privately reads
+    // their own XP and the rank they would have, counting themselves.
+    let own = async || {
+        store::visible_rank(pool, GUILD, A, A, now, CONFIRMED)
+            .await
+            .map(|own| own.map(|(xp, rank, count, _)| (xp, rank, count)))
+    };
+    let mine = Some((900, Some(1), 2));
+    assert_eq!(own().await?, mine, "shown");
     let hides = ["discord", "web", "support", "analytics"];
     for first in hides {
         for second in hides {
             set(first, true).await?;
             assert_eq!(board_seen_by_others(pool, now).await?, hidden, "{first}");
+            assert_eq!(own().await?, mine, "{first}");
             if second != first {
                 set(second, true).await?;
+                assert_eq!(
+                    board_seen_by_others(pool, now).await?,
+                    hidden,
+                    "{first} and {second}"
+                );
+                assert_eq!(own().await?, mine, "{first} and {second}");
                 set(first, false).await?;
                 assert_eq!(
                     board_seen_by_others(pool, now).await?,
@@ -394,23 +420,20 @@ async fn each_hide_removes_a_member_from_xp_rows_counts_and_lookups_until_all_cl
                     "{second} must outlive {first}"
                 );
             }
-            // A member still sees their own XP unless they hid it in Discord or
-            // opted out of analytics, which reads as no stored activity.
-            let own = store::visible_rank(pool, GUILD, A, A, now, CONFIRMED).await?;
-            let expected = match second {
-                "discord" => None,
-                "analytics" => Some((0, None, 1)),
-                _ => Some((900, Some(1), 2)),
-            };
-            assert_eq!(
-                own.map(|(xp, rank, count, _)| (xp, rank, count)),
-                expected,
-                "{second}"
-            );
+            assert_eq!(own().await?, mine, "{second}");
             set(second, false).await?;
             assert_eq!(board_seen_by_others(pool, now).await?, shown, "{second}");
         }
     }
+    for hide in hides {
+        set(hide, true).await?;
+    }
+    assert_eq!(board_seen_by_others(pool, now).await?, hidden, "all four");
+    assert_eq!(own().await?, mine, "all four");
+    for hide in hides {
+        set(hide, false).await?;
+    }
+    assert_eq!(board_seen_by_others(pool, now).await?, shown, "none");
     fixture.close().await.expect("drop test database");
     Ok(())
 }
@@ -437,6 +460,10 @@ async fn boards_need_the_confirmed_website_list_and_confirmed_support_coverage(
             store::visible_rank(pool, GUILD, B, A, clock, list)
                 .await
                 .err(),
+            // A member's own rank waits for both checks too.
+            store::visible_rank(pool, GUILD, A, A, clock, list)
+                .await
+                .err(),
         ];
         let unknown = answers
             .iter()
@@ -448,8 +475,8 @@ async fn boards_need_the_confirmed_website_list_and_confirmed_support_coverage(
             })
             .count();
         let answered = answers.iter().filter(|error| error.is_none()).count();
-        assert!(unknown == 3 || answered == 3, "{answers:?}");
-        unknown == 3
+        assert!(unknown == 4 || answered == 4, "{answers:?}");
+        unknown == 4
     };
     sqlx::raw_sql("UPDATE web_contract_meta SET web_hides_synced_at = NULL")
         .execute(pool)
