@@ -18,7 +18,6 @@ impl Trust {
     }
 }
 
-/// Fallback trust when a stored row's position does not match its mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MismatchTrust {
     Gap,
@@ -34,9 +33,6 @@ impl From<MismatchTrust> for Trust {
     }
 }
 
-/// Trust derived only by comparing a stored `(session_id, seq)` against its
-/// `verified_checkpoint`, starting a new row at [`Trust::Gap`], or clearing
-/// stale stay proofs before promoting [`Trust::Gap`] to [`Trust::Whole`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CheckedTrust(Trust);
 
@@ -114,8 +110,6 @@ impl RowImage {
     }
 }
 
-/// Witness that `members.stay_proven` was cleared for this guild in the active
-/// transaction. Required to promote [`Trust::Gap`] to [`Trust::Whole`].
 pub(super) struct ClearedProofs(());
 
 pub(super) async fn clear_stay_proofs(
@@ -224,8 +218,6 @@ impl Row {
     }
 }
 
-/// Locked checkpoint slot whose stored `(session_id, seq)` was compared against
-/// `verified_checkpoint` in the active transaction.
 pub(super) struct ComparedSlot {
     place: i32,
     prior: Option<RowImage>,
@@ -325,9 +317,6 @@ pub(super) enum SaveOutcome {
     NotMatched,
 }
 
-/// Checkpoint write whose `verified_checkpoint` was derived from comparing the
-/// stored `(session_id, seq)` against its mark and carries the expected stored
-/// row guard enforced by PostgreSQL in [`CheckedSave::apply`].
 pub(super) struct CheckedSave {
     place: i32,
     own: bool,
@@ -455,8 +444,6 @@ impl CheckedSave {
         }
     }
 
-    /// Single runtime SQL write entry point for `gateway_sessions.seq` and
-    /// `gateway_sessions.verified_checkpoint`.
     pub(super) async fn apply(
         self,
         tx: &mut PgConnection,

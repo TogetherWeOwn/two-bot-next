@@ -756,6 +756,27 @@ async fn checkpoint_save_round_trips_stay_minimal() {
     );
     assert_eq!(take_wire(), expected(MILESTONE_GROUP), "milestone group");
 
+    let saved: (String, i64, Option<String>) = sqlx::query_as(
+        "SELECT session_id, seq, verified_checkpoint FROM gateway_sessions
+         WHERE guild_id = $1 AND shard_id = 0",
+    )
+    .bind(GUILD)
+    .fetch_one(test_db.pool())
+    .await
+    .unwrap();
+    assert_eq!(saved.0, "rtt-session");
+    assert_eq!(saved.1, 11);
+    assert_eq!(saved.2.as_deref(), Some("rtt-session:11"));
+    let milestones: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events
+         WHERE guild_id = $1 AND event_type = 'second_message'",
+    )
+    .bind(GUILD)
+    .fetch_one(test_db.pool())
+    .await
+    .unwrap();
+    assert_eq!(milestones, 1);
+
     pool.close().await;
     proxy.abort();
     test_db.close().await.expect("drop the database");
