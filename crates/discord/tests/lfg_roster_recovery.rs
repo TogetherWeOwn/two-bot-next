@@ -1,7 +1,7 @@
 #![cfg(feature = "db")]
 //! What a member sees on an open LFG post when the bot stops between saving a
-//! join or leave and showing it. The two sweeps kill a real process at every
-//! save and every Discord change (`support/crash.rs`). The other tests start
+//! join, leave or staff edit and showing it. The sweeps kill a real process at
+//! every save and every Discord change (`support/crash.rs`). The other tests start
 //! from the saved state such a kill leaves. Discord is always a fake.
 
 use std::sync::{
@@ -41,6 +41,7 @@ const CARD: &str = "1550102030405060950";
 const CLICK: u64 = 1_550_102_030_405_060_902;
 const FUTURE: &str = "2199-01-01T00:00:00.000Z";
 const JOINED: &str = "2026-12-22T00:00:00.000Z";
+const NEW_TIME: &str = "2199-01-02T00:00:00.000Z";
 
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../cutover/migrations");
 
@@ -81,6 +82,37 @@ fn leave() -> LfgRequest {
     LfgRequest::Select(LfgSelectAction::Leave {
         post_id: POST.into(),
     })
+}
+
+fn retitle() -> LfgRequest {
+    LfgRequest::Edit {
+        post_id: POST.into(),
+        title: Some("Renamed raid".into()),
+        starts_at: None,
+    }
+}
+
+fn reschedule() -> LfgRequest {
+    LfgRequest::Edit {
+        post_id: POST.into(),
+        title: None,
+        starts_at: Some(NEW_TIME.into()),
+    }
+}
+
+fn add_seats() -> LfgRequest {
+    LfgRequest::EditSeats {
+        post_id: POST.into(),
+        role_key: "tank".into(),
+        seats: 3,
+    }
+}
+
+/// What the post says about its start, as Discord shows it.
+fn start_line(starts_at: &str) -> String {
+    let format = &time::format_description::well_known::Rfc3339;
+    let at = OffsetDateTime::parse(starts_at, format).unwrap();
+    format!("Starts <t:{}:F>", at.unix_timestamp())
 }
 
 /// The executor production builds, send lane included.
@@ -141,6 +173,37 @@ async fn judge(pool: &PgPool, discord: &Discord, joins: bool) -> Outcome {
     }
 }
 
+async fn seed_editable(pool: &PgPool, discord: &Discord) {
+    let content = format!("{}\n**Tank** 0/2", start_line(FUTURE));
+    let card = discord.post(CHANNEL, &content).to_string();
+    seed_post(pool, Some(card), two_bot_core::now_iso()).await;
+}
+
+/// `changed` is whether the edit was saved, and `line` what the post must say.
+fn judge_edit(discord: &Discord, changed: bool, line: &str) -> Outcome {
+    let cards = discord.visible(CHANNEL);
+    let [card] = cards.as_slice() else {
+        return Outcome::Repeated;
+    };
+    match (changed, card.content.contains(line)) {
+        (true, true) => Outcome::Once,
+        (false, true) => Outcome::Unsaved,
+        // Saved, but the post still shows the old value.
+        (_, false) => Outcome::Stray,
+    }
+}
+
+async fn judge_time(pool: &PgPool, discord: &Discord) -> Outcome {
+    let post = store::get_lfg(pool, GUILD, POST).await.unwrap().unwrap();
+    let line = start_line(&post.starts_at);
+    judge_edit(discord, post.starts_at == NEW_TIME, &line)
+}
+
+async fn judge_seats(pool: &PgPool, discord: &Discord) -> Outcome {
+    let slots = store::list_lfg_roles(pool, POST).await.unwrap()[0].slots;
+    judge_edit(discord, slots == 3, &format!("**Tank** 0/{slots}"))
+}
+
 const TIMES: &[(&str, &[&str])] = &[("lfg_posts", &["created_at", "close_refresh_next_at"])];
 
 static JOIN: Lane = Lane {
@@ -165,6 +228,28 @@ static LEAVE: Lane = Lane {
     twice: true,
 };
 
+static RESCHEDULE: Lane = Lane {
+    name: "lfg_edit_time",
+    aged: TIMES,
+    seed: |pool, discord| Box::pin(seed_editable(pool, discord)),
+    act: |process| select(process, reschedule()),
+    recover,
+    settle: None,
+    judge: |pool, discord| Box::pin(judge_time(pool, discord)),
+    twice: true,
+};
+
+static SEATS: Lane = Lane {
+    name: "lfg_edit_seats",
+    aged: TIMES,
+    seed: |pool, discord| Box::pin(seed_editable(pool, discord)),
+    act: |process| select(process, add_seats()),
+    recover,
+    settle: None,
+    judge: |pool, discord| Box::pin(judge_seats(pool, discord)),
+    twice: true,
+};
+
 #[tokio::test]
 async fn a_killed_join_is_shown_after_the_restart() {
     let test = "a_killed_join_is_shown_after_the_restart";
@@ -177,6 +262,22 @@ async fn a_killed_join_is_shown_after_the_restart() {
 async fn a_killed_leave_is_shown_after_the_restart() {
     let test = "a_killed_leave_is_shown_after_the_restart";
     if let Some(sweep) = sweep(&LEAVE, test, &MIGRATIONS).await {
+        sweep.assert_only(&[Outcome::Once, Outcome::Unsaved]);
+    }
+}
+
+#[tokio::test]
+async fn a_killed_time_edit_is_shown_after_the_restart() {
+    let test = "a_killed_time_edit_is_shown_after_the_restart";
+    if let Some(sweep) = sweep(&RESCHEDULE, test, &MIGRATIONS).await {
+        sweep.assert_only(&[Outcome::Once, Outcome::Unsaved]);
+    }
+}
+
+#[tokio::test]
+async fn a_killed_seat_edit_is_shown_after_the_restart() {
+    let test = "a_killed_seat_edit_is_shown_after_the_restart";
+    if let Some(sweep) = sweep(&SEATS, test, &MIGRATIONS).await {
         sweep.assert_only(&[Outcome::Once, Outcome::Unsaved]);
     }
 }
@@ -353,6 +454,61 @@ async fn a_join_whose_own_edit_failed_is_shown_later() {
     bot.answer_edits_with(200);
     free_send_lane(bot.db.pool()).await;
     assert_open_with_member(&bot.restart(NOW).await);
+    assert!(bot.restart(Duration::days(1)).await.is_empty());
+    bot.finish().await;
+}
+
+/// Issue 3774: the edit is saved, Discord refuses to show it, and the same
+/// command again changes nothing. The next sweep must show the saved value.
+#[tokio::test]
+async fn a_staff_edit_whose_refresh_failed_is_shown_by_the_next_sweep() {
+    let start = start_line(NEW_TIME);
+    let cases: [(fn() -> LfgRequest, &str); 3] = [
+        (retitle, "Renamed raid"),
+        (reschedule, &start),
+        (add_seats, "**Tank** 0/3"),
+    ];
+    for (request, shown) in cases {
+        let bot = Fixture::new(Some(CARD)).await;
+        bot.answer_edits_with(500);
+        let executor = governed(bot.db.pool(), bot.rest.origin());
+        let service = LfgInteractions::new(bot.db.pool().clone());
+        let id = BOT.parse().unwrap();
+        let saved = service.execute(&executor, request(), GUILD, STAFF, CLICK, id);
+        let reply = saved.await.unwrap();
+        assert!(reply.contains("could not be refreshed"), "{reply}");
+        bot.answer_edits_with(200);
+        free_send_lane(bot.db.pool()).await;
+        let again = service.execute(&executor, request(), GUILD, STAFF, CLICK + 1, id);
+        let reply = again.await.unwrap();
+        assert!(reply.contains("unchanged"), "{reply}");
+        assert_eq!(bot.edits().len(), 1, "{shown}: only the refused edit");
+
+        let edits = bot.restart(NOW).await;
+        assert_eq!(edits.len(), 1, "{shown}: the sweep must edit the post");
+        let content = edits[0]["content"].as_str().unwrap();
+        assert!(content.contains(shown), "{content}");
+        assert_ne!(edits[0]["components"], json!([]), "the menu must stay");
+        assert!(bot.restart(Duration::days(1)).await.is_empty());
+        bot.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn a_staff_edit_that_was_shown_or_changed_nothing_is_left_alone() {
+    let bot = Fixture::new(Some(CARD)).await;
+    let executor = governed(bot.db.pool(), bot.rest.origin());
+    let service = LfgInteractions::new(bot.db.pool().clone());
+    let id = BOT.parse().unwrap();
+    for (click, request) in [retitle, reschedule, add_seats].into_iter().enumerate() {
+        for repeat in 0..2 {
+            let click = CLICK + 2 * click as u64 + repeat;
+            let edited = service.execute(&executor, request(), GUILD, STAFF, click, id);
+            edited.await.unwrap();
+            assert!(!bot.pending().await);
+        }
+    }
+    assert_eq!(bot.edits().len(), 3, "one edit for each change");
     assert!(bot.restart(Duration::days(1)).await.is_empty());
     bot.finish().await;
 }
