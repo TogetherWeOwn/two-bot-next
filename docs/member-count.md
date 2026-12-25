@@ -49,8 +49,9 @@ start usually says `afk_unverified`, because the guild has not arrived yet.
 
 - `nothing_received`: no one joined, left or moved. This is not proof that capture works.
 - `all_saved`: every received boundary has a row of its own in `events`, in the room that
-  the bot saw. During a deploy the other process can have saved it, with a time up to
-  5 seconds away. A row that only the other process got can hide a loss that close to it.
+  the bot saw. If somebody starts a second bot by hand, that one can have saved it, with a
+  time up to 5 seconds away. A row that only the second bot got can hide a loss that close
+  to it. A deploy never runs two bots: it stops the old one before it starts the new one.
 - `some_missing` or `none_saved`: Discord sent boundaries that are not in `events`.
   Treat this as a capture fault.
 - `unclear`: no row is missing for sure, but someone's first voice frame came before the

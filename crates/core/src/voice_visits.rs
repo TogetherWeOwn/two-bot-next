@@ -1,9 +1,10 @@
 //! Finds the start or end of a voice visit that another process stored already.
 //!
-//! During a deploy two processes get the same voice frames. A frame has no time and no
-//! event ID, so each process stamps it on receipt. The writers of `events` and
-//! `community_facts` therefore compare each half with the member's stored halves before
-//! they insert it. That compares receipt times. It is not a unique key.
+//! A deploy stops the old bot before it starts the new one. But if somebody starts a second
+//! bot by hand, two processes get the same voice frames. A frame has no time and no event ID,
+//! so each process stamps it on receipt. The writers of `events` and `community_facts`
+//! therefore compare each half with the member's stored halves before they insert it. That
+//! compares receipt times. It is not a unique key.
 //!
 //! What Discord does and does not promise:
 //!
@@ -152,6 +153,9 @@ pub struct VoiceHistory {
     /// A frame of this session showed the member in no channel, and no process
     /// stored that leave.
     is_absence_unstored: bool,
+    /// The time of the end to place, unless [`Seen::leave`] has it too. A stored end with this
+    /// time is the same one, sent again, and not that earlier leave.
+    this_end_ms: Option<i64>,
 }
 
 impl VoiceHistory {
@@ -188,6 +192,8 @@ impl VoiceHistory {
             stored_before(seen.before_session),
             stored_before(seen.before_start),
         );
+        let is_time_of_leave = seen.leave.is_some_and(|leave| leave.ended_ms == at_ms);
+        self.this_end_ms = (half != VoiceHalf::Start && !is_time_of_leave).then_some(at_ms);
         let leave = (seen.leave).and_then(|leave| self.stored_leave(channel, leave));
         self.last_leave = leave.zip(seen.leave);
         let absence = seen.absent_ms.and_then(|at_ms| self.stored_absence(at_ms));
@@ -246,7 +252,7 @@ impl VoiceHistory {
         }
         let started_ms = start_ms.unwrap_or(own_ms);
         let without_a_start = self
-            .ends(channel)
+            .ends_but_this(channel)
             .filter(|(_, at_ms, from_ms)| from_ms.is_none() && started_ms < *at_ms)
             .filter(|(_, at_ms, _)| near(*at_ms, leave.ended_ms))
             .min_by_key(distance);
@@ -269,8 +275,16 @@ impl VoiceHistory {
             (Some(_), None) => false,
             (None, _) => true,
         };
-        self.ends(channel)
+        self.ends_but_this(channel)
             .filter(move |(_, at_ms, from_ms)| near(*at_ms, leave.ended_ms) && same_visit(*from_ms))
+    }
+
+    fn ends_but_this<'a>(
+        &'a self,
+        channel: &'a str,
+    ) -> impl Iterator<Item = (usize, i64, Option<i64>)> + 'a {
+        self.ends(channel)
+            .filter(|(_, at_ms, _)| Some(*at_ms) != self.this_end_ms)
     }
 
     /// That frame can be a late copy of a leave from any channel, but not of a move.
@@ -1149,6 +1163,27 @@ mod tests {
             assert_ne!(first, VisitMatch::Repeat);
             let again = table.store(A, at_ms, half);
             assert_eq!(again, VisitMatch::Repeat, "after {first:?}");
+        }
+    }
+
+    /// The leave before it has no start, so only the row of this one fits it by its start.
+    #[test]
+    fn a_leave_that_is_sent_again_is_not_the_leave_before_it() {
+        let seen = Seen {
+            before_start: stored_before(1).before_session,
+            ..leave(3_000, 3_500)
+        };
+        let mut table = Table::new(&[(0, None)]);
+        table.push(A, 3_500, UNKNOWN);
+        table.push(A, 4_000, VoiceHalf::Start);
+        let mut again = Table(table.0.clone());
+        again.push(A, 7_000, measured_from(4_000));
+        for (mut table, found) in [
+            (table, VisitMatch::EndOf { start: 2 }),
+            (again, VisitMatch::Repeat),
+        ] {
+            let leave = table.store_after(seen, A, 7_000, measured_from(4_000));
+            assert_eq!(leave, found);
         }
     }
 
