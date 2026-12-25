@@ -2760,8 +2760,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             store.commit_activity(&cursor, activity).await
                         },
                     ));
-                    if committed.is_ok() {
-                        writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
+                    match &committed {
+                        Ok(()) => {
+                            writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
+                        }
+                        Err(_) => {
+                            two_bot_core::metrics::global().checkpoint_failure("commit");
+                        }
                     }
                     committed
                 }
