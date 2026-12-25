@@ -37,6 +37,9 @@ fn answer(state: &mut State, request: &RestRequest) -> ScriptedResponse {
     if !request.path.contains("/channels/") {
         return ScriptedResponse::json(200, json!({"id": "1"}));
     }
+    if request.method == "GET" {
+        return ScriptedResponse::json(200, json!([]));
+    }
     if request.method != "DELETE" {
         state.last_id += 1;
         state.live.push(state.last_id);

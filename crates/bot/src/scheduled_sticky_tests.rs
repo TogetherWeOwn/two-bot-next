@@ -78,6 +78,10 @@ impl Discord {
             let id = OLD + channel.issued;
             return ScriptedResponse::json(200, json!({"id": id.to_string()}));
         };
+        if request.method == "GET" {
+            // A bot that starts looks for a member's message below the sticky.
+            return ScriptedResponse::json(200, json!([]));
+        }
         if request.method == "DELETE" {
             if channel.limited_deletes > 0 {
                 channel.limited_deletes -= 1;
@@ -263,6 +267,23 @@ impl World {
             .execute(self.db.pool())
             .await
             .unwrap();
+    }
+
+    /// A bot that starts reads the channel. A tick cannot post while that has the lane.
+    async fn wait_for_the_first_read(&self) {
+        let busy = "SELECT EXISTS (SELECT 1 FROM discord_send_admission WHERE in_flight)";
+        let over = async {
+            while self.mock.requests().is_empty()
+                || sqlx::query_scalar(busy)
+                    .fetch_one(self.db.pool())
+                    .await
+                    .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let over = tokio::time::timeout(Duration::from_secs(10), over).await;
+        over.expect("the read ends");
     }
 
     /// The gateway delivers every message that is in the channel to the bot.
@@ -713,6 +734,7 @@ async fn the_old_sticky_goes_although_the_lane_is_busy_at_first() {
 async fn an_old_sticky_that_could_not_be_deleted_goes_later() {
     let world = world!(5);
     world.bot.dispatch_remaining(&Event::Resumed);
+    world.wait_for_the_first_read().await;
     let now = world.start + 10 * SECOND;
     world.schedule(now, None).await;
     world.discord.0.lock().unwrap().limited_deletes = 1;

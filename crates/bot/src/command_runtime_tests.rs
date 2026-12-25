@@ -53,6 +53,8 @@ mod sticky_lane_tests;
 mod sticky_lock_tests;
 #[path = "sticky_rate_limit_tests.rs"]
 mod sticky_rate_limit_tests;
+#[path = "sticky_restart_tests.rs"]
+mod sticky_restart_tests;
 #[path = "sticky_save_tests.rs"]
 mod sticky_save_tests;
 #[path = "sticky_text_change_tests.rs"]
