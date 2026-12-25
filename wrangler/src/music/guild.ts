@@ -243,7 +243,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         this.sql.exec(`ALTER TABLE settings ADD COLUMN ${column} INTEGER NOT NULL DEFAULT ${value}`);
       }
     }
-    for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"], ["restore", "TEXT"]] as const) {
+    for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"], ["restore", "TEXT"], ["restored_into", "TEXT"]] as const) {
       if (!this.#rows("SELECT name FROM pragma_table_info('cards') WHERE name = ?", column).length) {
         this.sql.exec(`ALTER TABLE cards ADD COLUMN ${column} ${type}`);
       }
@@ -455,9 +455,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     console.log(JSON.stringify({ event: "music_session_restored", after_ms: now - ended }));
   }
 
-  async #retireEndedCard(channel: string) {
-    if (this.#rows("UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL RETURNING marker",
-      Date.now(), channel).length) await this.#arm();
+  /** `session` keeps the ended card that is part-way into it: the songs still on that card are for its queue. */
+  async #retireEndedCard(channel: string, session = "") {
+    if (this.#rows(`UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL
+      AND (restored_into IS NULL OR restored_into != ?) RETURNING marker`, Date.now(), channel, session).length) await this.#arm();
   }
 
   async cardBegin(identity: number, epoch: number, marker: string): Promise<boolean> {
@@ -469,7 +470,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const { lease, total } = this.sql.exec<{ lease: number; total: number }>(
       "SELECT count(*) FILTER (WHERE identity = ? AND epoch = ?) AS lease, count(*) AS total FROM cards WHERE marker != ?", identity, epoch, marker).one();
     if (lease >= CARDS_PER_LEASE || total >= CARD_RECORDS) return false;
-    await this.#retireEndedCard(slot.channel!);
+    await this.#retireEndedCard(slot.channel!, `${identity}:${epoch}`);
     this.sql.exec(`INSERT INTO cards (marker, identity, epoch, channel, started, begun, state) VALUES (?, ?, ?, ?, ?, ?, 'unresolved')
       ON CONFLICT (marker) DO UPDATE SET begun = excluded.begun
       WHERE identity = excluded.identity AND epoch = excluded.epoch AND state = 'unresolved' AND ended IS NULL`,
@@ -618,8 +619,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   async #endedPress(press: Press, marker: string, action: "restore" | "autoplay" | "join"): Promise<PressResult> {
-    const kept = () => this.#rows<{ restore: string }>(
-      `SELECT restore FROM cards WHERE marker = ? AND identity = ? AND channel = ? AND message = ?
+    const kept = () => this.#rows<{ restore: string; restored_into: string | null }>(
+      `SELECT restore, restored_into FROM cards WHERE marker = ? AND identity = ? AND channel = ? AND message = ?
         AND ended > ? AND restore IS NOT NULL`, marker, press.identity, press.channel, press.message, Date.now() - ENDED_CARD_MS)[0];
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
     if (!kept()) return ENDED;
@@ -637,7 +638,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
     const card = kept();
     if (!card) return ENDED;
+    const songs = JSON.parse(card.restore) as Restore;
     this.sql.exec("UPDATE cards SET restore = NULL WHERE marker = ?", marker);
+    let into = card.restored_into;
+    let used = false;
     let done: string | undefined;
     let refusal = UNAVAILABLE;
     let settleStart: ((started: boolean) => Promise<void>) | undefined;
@@ -651,26 +655,33 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         const bot = this.#bot(grant.identity);
         if (action !== "restore") {
           if (await bot.join(room, press.user, expires) === 204) {
+            used = true;
             done = action === "join" ? `Joined <#${channel}>. Add a song with \`/music play\`.`
               : `Autoplay is on: playing members' favorites in <#${channel}>.`;
           }
         } else {
           let added = 0;
-          for (const [recording, duration] of JSON.parse(card.restore) as Restore) {
-            const result = await bot.enqueue(room, press.user, recording, duration, expires);
-            if (result === 204) added++;
+          while (songs[0]) {
+            const result = await bot.enqueue(room, press.user, ...songs[0], expires);
+            if (result === 204) done = `Restored ${++added === 1 ? "1 song" : `${added} songs`} in <#${channel}>.`;
             else if (result !== "already_queued") break;
+            songs.shift();
+            used = !songs.length;
+            if (channel === press.channel) into = `${grant.identity}:${grant.epoch}`;
           }
-          if (added) done = `Restored ${added === 1 ? "1 song" : `${added} songs`} in <#${channel}>.`;
+          if (used) done ??= `Those songs are already queued in <#${channel}>.`;
         }
       }
     } catch { }
     await settleStart?.(!!done).catch(() => {});
-    if (done) this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
     // A card that began meanwhile found nothing to retire, because the press held the songs.
-    else if (this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL", press.channel).length) {
-      this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
-    } else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
+    const replaced = this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL AND identity || ':' || epoch IS NOT ?",
+      press.channel, into).length > 0;
+    if (used || replaced) this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
+    else {
+      this.sql.exec("UPDATE cards SET restore = ?, restored_into = ? WHERE marker = ?", JSON.stringify(songs), into, marker);
+      if (done) done += ` Press Restore Queue again for the ${songs.length === 1 ? "last one" : `other ${songs.length}`}.`;
+    }
     await this.#arm();
     return done ? { message: done } : refusal;
   }

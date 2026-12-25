@@ -128,7 +128,7 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
   };
   let presses = 0;
   return {
-    time, hooks, reads, launches, bots,
+    time, hooks, reads, launches, bots, music, db, players,
     /** `/music play` from `member`, signed as two-bot signs it: the answer's kind, or its status without one. */
     play: (member_id: string, channel_id: string, recording_mbid: string, extra: object = {}) =>
       send(PLAY_ROUTE, 45_000, { channel_id, member_id, recording_mbid, ...extra }),

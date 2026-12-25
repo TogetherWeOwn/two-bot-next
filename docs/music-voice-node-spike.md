@@ -518,7 +518,9 @@ where no last word is sent. A lease reaped without an exit is not restored.
   A delivered ended card is the exception: its record also holds up to 10 song
   IDs and lengths (no member data), so it stays 10 minutes for Restore Queue,
   Start Autoplay and Join Voice, or until a new card starts in the
-  channel or one of its buttons succeeds. While the channel's
+  channel or one of its buttons succeeds. A Restore Queue that stops part-way
+  keeps the songs not yet accepted on the card for another press, and the card
+  of the session it is filling does not end it. While the channel's
   queue is coming back, Restore Queue only waits for it. A card is this bot's message with a `twm:<marker>:<revision>:<action>`
   button. A recorded ID is deleted only after reading it back as the card.
   Then every copy found in history from the create boundary is deleted. The
