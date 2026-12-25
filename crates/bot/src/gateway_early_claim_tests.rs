@@ -205,7 +205,7 @@ async fn a_choice_claimed_before_its_reply_token_is_registered_is_answered_once(
             let requests = mock.requests();
             requests.iter().filter(|it| it.method == method).count()
         };
-        let cached = live.lock().unwrap().entries.len();
+        let cached = live.lock().await.entries.len();
         assert_eq!(
             (settled, sent("PATCH"), sent("PUT"), events, cached),
             (("completed".into(), 1), 1, 1, 1, 0),
