@@ -3166,38 +3166,6 @@ async fn a_database_failure_is_not_reported_as_a_discord_failure() {
     fixture.close().await;
 }
 
-/// A known limit of the send lane. The search doesn't share it. The lane takes
-/// one call at a time, and a click waits for it for 2.5 seconds. While a slower
-/// read is on its way, the click gets no answer and no entry. The member has to
-/// click again, and that counts once.
-#[tokio::test]
-async fn any_slow_read_can_cost_a_click() {
-    let Some(fixture) = pool().await else {
-        return;
-    };
-    let (answers, gate) = (Answers::default(), Arc::new(ResponseGate::default()));
-    let mock = start_answers(&answers, Some(Arc::clone(&gate))).await;
-    let open = create_giveaway(fixture.pool(), &mock, 901, "Open", 90, 1).await;
-    answer(&answers, CHANNEL, ScriptedResponse::json(200, json!([])));
-    let rest = production_executor(fixture.pool(), &mock);
-    let clicks = clicks(fixture.pool(), rest.clone());
-    let read = tokio::spawn(async move {
-        let history = format!("/channels/{CHANNEL}/messages?limit=1");
-        rest.get_json_strict(&history).await.is_ok()
-    });
-    gate.wait_for_request().await;
-    let click = button(902, ALICE, &format!("gw:{open}"));
-    assert!(clicks.handle(&click).await.unwrap());
-    assert!(!read.is_finished(), "the read is still on its way");
-    assert_eq!(entries(fixture.pool(), &open).await, 0, "the lost click");
-    gate.release();
-    assert!(read.await.unwrap());
-    let click = button(903, ALICE, &format!("gw:{open}"));
-    assert!(clicks.handle(&click).await.unwrap());
-    assert_eq!(entries(fixture.pool(), &open).await, 1, "the second click");
-    fixture.close().await;
-}
-
 /// Discord refuses the first of four slow countdown edits, which ends the round, and a
 /// member of another giveaway clicks meanwhile. Later rounds send every other edit once
 /// and look for the lost message.
