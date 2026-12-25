@@ -533,6 +533,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quiet_member_is_flagged_once_per_quiet_spell() {
+        let Some((pool, schema)) = test_pool("inactivity_once_per_spell")
+            .await
+            .expect("test database setup")
+        else {
+            eprintln!("skipping inactivity_store test: TWO_TEST_DATABASE_URL not set");
+            return;
+        };
+        const DAY_MS: i64 = 86_400_000;
+        let start = crate::funnel::parse_iso_millis("2026-01-15T12:00:00.000Z").expect("start");
+        let day = |n: i64| crate::funnel::format_iso_millis(start + n * DAY_MS);
+        seed_member(&pool, "quiet", &day(0), Some(&day(0)), false, None).await;
+        let mut flagged = Vec::new();
+        for n in 1..=121 {
+            if n == 61 {
+                sqlx::query("UPDATE members SET last_active_at = $1::timestamptz")
+                    .bind(day(n))
+                    .execute(&pool)
+                    .await
+                    .expect("the member returns");
+            }
+            let outcome = run_sweep(&pool, &day(n), 14).await.expect("daily sweep");
+            if !outcome.flagged.is_empty() {
+                flagged.push(n);
+            }
+        }
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .expect("event count");
+        drop_schema(&pool, &schema).await;
+        assert_eq!(
+            flagged,
+            [15, 76],
+            "one flag for the spell from day 0 and one for the spell from day 61"
+        );
+        assert_eq!(events, 2);
+    }
+
+    #[tokio::test]
     async fn sweep_with_empty_window_writes_no_events() {
         let Some((pool, schema)) = test_pool("tog_15759_inactivity_empty")
             .await
