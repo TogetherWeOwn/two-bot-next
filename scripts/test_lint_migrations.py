@@ -1046,6 +1046,8 @@ class StagedCommitTests(unittest.TestCase):
             "'UPDATE members SET live_col = ''' || 'x' || '/*''; ALTER TABLE members DROP COLUMN live_col'",
             "$q$ALTER TABLE members$q$ || ' DROP COLUMN live_col'",
             "'ALTER TABLE members' || ' DROP COLUMN live_col'",
+            "'ALTER TABLE members ADD COLUMN z int DEFAULT ' || n + 1 || ', DROP COLUMN live_col'",
+            "'ALTER TABLE members ADD COLUMN z text DEFAULT ' || now() - interval '1 day' || ', DROP COLUMN live_col'",
         ):
             with self.subTest(text=text):
                 self._add_migration(rel, f"DO $$ BEGIN EXECUTE {text}; END $$;\n")

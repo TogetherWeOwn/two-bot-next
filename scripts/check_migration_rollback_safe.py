@@ -22,6 +22,7 @@ reads needs the same expand/contract care, which this check cannot see.
 """
 
 import argparse
+from collections import deque
 from itertools import product
 from pathlib import Path
 import re
@@ -936,26 +937,25 @@ def _extract_concat_expr(text, masked, concat_pos):
     return text[start:end].strip(), end
 
 
-def _scan_embedded_strings(text, seen, *, env=None, schema="public"):
-    found = []
+def _scan_embedded_strings(text, pending, *, env=None, schema="public"):
     env = env or {}
     for literal in LITERAL_RE.finditer(text):
         if literal.group().startswith('"'):
             continue
         decoded = literal_text(literal.group())
         if decoded:
-            found.extend(_scan_sql_text(decoded, seen, strict=False))
+            pending.append((decoded, False))
     for joined in ADJACENT_STRINGS_RE.finditer(text):
         pieces = [literal_text(m.group()) for m in LITERAL_RE.finditer(joined.group())]
         if pieces and all(piece is not None for piece in pieces):
-            found.extend(_scan_sql_text("".join(pieces), seen, strict=False))
+            pending.append(("".join(pieces), False))
     masked = mask_literals(text)
     for call in EMBEDDED_CALL_RE.finditer(masked):
         _, end = extract_balanced_parens(text, call.end() - 1)
         expr = text[call.start() : end]
         for variant in eval_text_variants(expr, env, schema, typed_unknowns=True):
             filled = variant.replace(UNKNOWN_TEXT, f"\n{UNKNOWN_IDENT}\n")
-            found.extend(_scan_sql_text(filled, seen, strict=False))
+            pending.append((filled, False))
     pos = 0
     while (concat_pos := masked.find("||", pos)) != -1:
         expr, end = _extract_concat_expr(text, masked, concat_pos)
@@ -964,11 +964,10 @@ def _scan_embedded_strings(text, seen, *, env=None, schema="public"):
             continue
         for variant in eval_text_variants(expr, env, schema, typed_unknowns=True):
             if UNKNOWN_TEXT not in variant:
-                found.extend(_scan_sql_text(variant, seen, strict=False))
-    return found
+                pending.append((variant, False))
 
 
-def _check_execute_expr(expr, env, exec_label, seen, schema):
+def _check_execute_expr(expr, env, exec_label, seen, pending, schema):
     found = []
     saw_unreadable = False
     for text in eval_text_variants(expr, env, schema, typed_unknowns=True):
@@ -976,16 +975,53 @@ def _check_execute_expr(expr, env, exec_label, seen, schema):
             saw_unreadable = True
             found.append(("unreadable", exec_label))
             filled = text.replace(UNKNOWN_TEXT, f"\n{UNKNOWN_IDENT}\n")
-            found.extend(_scan_sql_text(filled, seen, strict=False))
+            pending.append((filled, False))
             continue
         for inner in split_top_level_statements(text):
-            found.extend(_statement_findings(inner, seen, from_execute=True, source_label=exec_label, strict=True))
+            found.extend(
+                _statement_findings(inner, seen, pending, from_execute=True, source_label=exec_label, strict=True)
+            )
     if saw_unreadable:
-        found.extend(_scan_embedded_strings(expr, seen, env=env, schema=schema))
+        _scan_embedded_strings(expr, pending, env=env, schema=schema)
     return found
 
 
-def _plpgsql_findings(body, seen, *, label, schema="public"):
+def _fallback_plpgsql_statements(body):
+    out = []
+    for raw in split_top_level_statements(body):
+        rest = raw
+        while rest:
+            rest = BLOCK_LABEL_RE.sub("", rest)
+            kw = PLPGSQL_KEYWORD_RE.match(rest)
+            if not kw:
+                break
+            word = kw.group().upper()
+            after = rest[len(word) :].lstrip()
+            if word in ("BEGIN", "DECLARE", "ELSE", "EXCEPTION"):
+                rest = after
+            elif word in ("IF", "ELSIF", "ELSEIF", "WHEN"):
+                then_m = _first_top_level(after, "THEN")
+                if not then_m:
+                    break
+                rest = after[then_m.end() :].lstrip()
+            elif word == "CASE":
+                when_m = _first_top_level(after, "WHEN")
+                if not when_m:
+                    break
+                rest = after[when_m.start() :].lstrip()
+            elif word in ("FOR", "FOREACH", "WHILE", "LOOP"):
+                loop_m = _first_top_level(rest, "LOOP")
+                if not loop_m:
+                    break
+                rest = rest[loop_m.end() :].lstrip()
+            else:
+                rest = ""
+        if rest:
+            out.append(rest)
+    return out
+
+
+def _plpgsql_findings(body, seen, pending, *, label, schema="public"):
     key = ("plpgsql", body)
     if key in seen:
         return []
@@ -993,12 +1029,18 @@ def _plpgsql_findings(body, seen, *, label, schema="public"):
     try:
         declarations, nodes = parse_plpgsql(body)
     except ValueError:
-        return [("unreadable", label), *_scan_sql_text(body, seen, strict=False)]
+        found = [("unreadable", label)]
+        for stmt in _fallback_plpgsql_statements(body):
+            if re.match(r"EXECUTE\b", stmt, re.I):
+                found.extend(_check_execute_expr(plpgsql_executed_expr(stmt), {}, shorten(stmt), seen, pending, schema))
+            else:
+                pending.append((stmt, False))
+        return found
     assigned = plpgsql_collect_assigned(nodes)
     variables = plpgsql_constants(declarations, assigned, schema, typed_unknowns=True)
     found = []
     for declaration in declarations:
-        found.extend(_scan_embedded_strings(declaration, seen, env=variables, schema=schema))
+        _scan_embedded_strings(declaration, pending, env=variables, schema=schema)
 
     def walk(children, env):
         for node in children:
@@ -1006,17 +1048,21 @@ def _plpgsql_findings(body, seen, *, label, schema="public"):
                 if re.match(r"EXECUTE\b", node.text, re.I):
                     exec_label = shorten(node.text)
                     expr = plpgsql_executed_expr(node.text)
-                    found.extend(_check_execute_expr(expr, env, exec_label, seen, schema))
+                    found.extend(_check_execute_expr(expr, env, exec_label, seen, pending, schema))
+                elif open_exec := re.match(r"OPEN\s+.+?\s+FOR\s+(EXECUTE\b.*)$", node.text, re.I | re.S):
+                    exec_label = shorten(open_exec.group(1))
+                    expr = plpgsql_executed_expr(open_exec.group(1))
+                    found.extend(_check_execute_expr(expr, env, exec_label, seen, pending, schema))
                 else:
-                    found.extend(_statement_findings(node.text, seen, strict=True, env=env, schema=schema))
+                    found.extend(_statement_findings(node.text, seen, pending, strict=True, env=env, schema=schema))
             elif node.kind == "loop":
                 dyn_loop = re.match(r"FOR\s+.+?\s+IN\s+(EXECUTE\b.*)$", node.text, re.I | re.S)
                 if dyn_loop:
                     exec_label = shorten(dyn_loop.group(1))
                     expr = plpgsql_executed_expr(dyn_loop.group(1))
-                    found.extend(_check_execute_expr(expr, env, exec_label, seen, schema))
+                    found.extend(_check_execute_expr(expr, env, exec_label, seen, pending, schema))
                 else:
-                    found.extend(_scan_embedded_strings(node.text, seen, env=env, schema=schema))
+                    _scan_embedded_strings(node.text, pending, env=env, schema=schema)
                 rows = plpgsql_literal_rows(node.text, env, assigned, schema)
                 if rows is None:
                     walk(node.branches[0][1], env)
@@ -1026,28 +1072,29 @@ def _plpgsql_findings(body, seen, *, label, schema="public"):
             else:
                 for condition, nested in node.branches:
                     if condition:
-                        found.extend(_scan_embedded_strings(condition, seen, env=env, schema=schema))
+                        _scan_embedded_strings(condition, pending, env=env, schema=schema)
                     walk(nested, env)
 
     walk(nodes, variables)
     return found
 
 
-def _do_findings(statement, seen, *, strict=True, schema="public"):
+def _do_findings(statement, seen, pending, *, strict=True, schema="public"):
     label = shorten(statement)
     try:
         body, _ = do_block_body(statement)
     except ValueError:
         return [("unreadable", label)] if strict else []
-    return _plpgsql_findings(body, seen, label=label, schema=schema)
+    return _plpgsql_findings(body, seen, pending, label=label, schema=schema)
 
 
-def _create_routine_findings(statement, seen, *, label, strict=True, schema="public"):
+def _create_routine_findings(statement, seen, pending, *, label, strict=True, schema="public"):
     masked = mask_nested(statement)
     atomic = re.search(r"\bBEGIN\s+ATOMIC\b", masked, re.I)
     if atomic:
         body = re.sub(r"\bEND\s*$", "", statement[atomic.end() :], flags=re.I)
-        return _scan_sql_text(body, seen, strict=strict)
+        pending.append((body, strict))
+        return []
 
     lang = ""
     lang_kw = re.search(r"\bLANGUAGE\b", masked, re.I)
@@ -1063,26 +1110,28 @@ def _create_routine_findings(statement, seen, *, label, strict=True, schema="pub
             body = literal_text(lit.group())
             break
     if body is None:
-        return _scan_embedded_strings(statement, seen, schema=schema)
+        _scan_embedded_strings(statement, pending, schema=schema)
+        return []
     if lang == "plpgsql":
-        return _plpgsql_findings(body, seen, label=label, schema=schema)
+        return _plpgsql_findings(body, seen, pending, label=label, schema=schema)
     if lang in ("sql", ""):
-        return _scan_sql_text(body, seen, strict=strict)
+        pending.append((body, strict))
+        return []
     if lang in ("c", "internal"):
         return []
     found = [("unreadable", label)] if strict else []
-    found.extend(_scan_sql_text(body, seen, strict=False))
+    pending.append((body, False))
     return found
 
 
-def _statement_findings(statement, seen, *, from_execute=False, source_label="", strict=True, env=None, schema="public"):
+def _statement_findings(statement, seen, pending, *, from_execute=False, source_label="", strict=True, env=None, schema="public"):
     if not statement.strip():
         return []
     label = source_label or shorten(statement)
     if re.match(r"^\s*DO\b", statement, re.I):
-        return _do_findings(statement, seen, strict=strict, schema=schema)
+        return _do_findings(statement, seen, pending, strict=strict, schema=schema)
     if CREATE_ROUTINE.match(statement):
-        return _create_routine_findings(statement, seen, label=label, strict=strict, schema=schema)
+        return _create_routine_findings(statement, seen, pending, label=label, strict=strict, schema=schema)
     if re.match(r"^\s*DROP\b", statement, re.I):
         found = []
         matched = False
@@ -1127,22 +1176,23 @@ def _statement_findings(statement, seen, *, from_execute=False, source_label="",
         return found
     if strict and from_execute and not SAFE_EXECUTE_VERB_RE.match(statement):
         return [("unreadable", label)]
-    return _scan_embedded_strings(statement, seen, env=env, schema=schema)
-
-
-def _scan_sql_text(sql, seen, *, strict=True):
-    key = ("sql", strict, sql)
-    if key in seen:
-        return []
-    seen.add(key)
-    found = []
-    for statement in split_top_level_statements(sql):
-        found.extend(_statement_findings(statement, seen, strict=strict))
-    return found
+    _scan_embedded_strings(statement, pending, env=env, schema=schema)
+    return []
 
 
 def findings(sql):
-    return list(dict.fromkeys(_scan_sql_text(sql, set(), strict=True)))
+    seen = set()
+    found = []
+    pending = deque([(sql, True)])
+    while pending:
+        text, is_strict = pending.popleft()
+        key = ("sql", is_strict, text)
+        if key in seen:
+            continue
+        seen.add(key)
+        for statement in split_top_level_statements(text):
+            found.extend(_statement_findings(statement, seen, pending, strict=is_strict))
+    return list(dict.fromkeys(found))
 
 
 def _existing_source_paths(base, cwd=None):
