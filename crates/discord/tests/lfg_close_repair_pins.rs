@@ -877,6 +877,34 @@ async fn a_worker_that_knows_less_does_not_make_the_search_start_again() {
     f.finish().await;
 }
 
+/// The count and the wait of the search end with it. The menu of a found message is
+/// turned off as soon as for a post that was never lost.
+#[tokio::test]
+async fn a_long_search_does_not_slow_down_the_repair() {
+    let id = "lfg-97974";
+    for (by_the_sweep, edits_at) in [(true, [11, 12, 22]), (false, [2, 12, 32])] {
+        let f = Fixture::with_history(503, json!([])).await;
+        f.seed(&post(id, None, OLD)).await;
+        for minute in [0, 1] {
+            f.tick(clock() + Duration::minutes(minute), 20).await;
+            f.pause().await;
+        }
+        assert_eq!(f.reads(), 2, "two unclear answers");
+        if by_the_sweep {
+            *f.history.lock().unwrap() = menu(id, BOT);
+        } else {
+            let late_reply = store::save_lfg_message_id(f.db.pool(), GUILD, id, "5001");
+            late_reply.await.expect("save");
+        }
+        for (edited, minute) in (1..).zip(edits_at) {
+            f.tick(clock() + Duration::minutes(minute), 20).await;
+            let edits = edits(&f.rest.requests()).len();
+            assert_eq!(edits, edited, "by the sweep {by_the_sweep}, {minute} min");
+        }
+        f.finish().await;
+    }
+}
+
 /// Another worker has the lock of the post when its message is found. The bot does not
 /// have to look for it again.
 #[tokio::test]
