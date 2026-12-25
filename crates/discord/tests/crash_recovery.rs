@@ -608,8 +608,7 @@ static LFG_JOIN: Lane = Lane {
 #[tokio::test]
 async fn lfg_join() {
     if let Some(sweep) = sweep(&LFG_JOIN, "lfg_join", &MIGRATIONS).await {
-        // #3499: the card shows the old list until the next change.
-        sweep.assert_only(&[Outcome::Once, Outcome::Unsaved, Outcome::Stray]);
+        sweep.assert_only(&[Outcome::Once, Outcome::Unsaved]);
         assert!(!sweep.blocks_lane);
     }
 }
