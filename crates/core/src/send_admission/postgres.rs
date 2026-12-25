@@ -5,6 +5,8 @@ use crate::metrics;
 use sqlx::{postgres::PgRow, Acquire, Execute, Executor, PgPool, Postgres, Row};
 use tokio::time::Instant;
 
+#[path = "check.rs"]
+mod check;
 #[path = "strict.rs"]
 mod strict;
 
@@ -102,6 +104,10 @@ impl SendAdmission for PgSendAdmission {
         &self.key
     }
 
+    fn check_until(&self, at: Instant) -> ClaimFuture<'_> {
+        self.check(at)
+    }
+
     fn admit_strict(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         self.claim_strict()
     }
@@ -155,6 +161,7 @@ impl PgSendAdmission {
 
     fn claim(&self, at: Option<Instant>) -> ClaimFuture<'_> {
         Box::pin(async move {
+            self.unless_limited()?;
             let query = sqlx::query(
                 "INSERT INTO public.discord_send_admission \
                    (token_key, in_flight, generation, in_flight_since_ms) \

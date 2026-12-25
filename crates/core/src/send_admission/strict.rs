@@ -5,6 +5,7 @@ impl PgSendAdmission {
         &self,
     ) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         Box::pin(async move {
+            self.unless_limited()?;
             let row = sqlx::query(
                 "INSERT INTO public.discord_send_admission \
                    (token_key, in_flight, generation, in_flight_since_ms, pending_settlement_generation) \

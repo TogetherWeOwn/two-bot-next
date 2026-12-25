@@ -9,7 +9,7 @@ mod common;
 use common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use two_bot_core::{
     lfg::{self, LfgPost, LfgSignup, LfgStatus},
     lfg_store as store,
@@ -123,6 +123,22 @@ impl Fixture {
             .expect("retained row")
     }
 
+    /// Three sweeps whose reads do not say whether the message is there. An empty or
+    /// broken history is also what a bot without permission gets. The next one counts.
+    async fn unclear_sweeps(&self, id: &str) {
+        for hour in 0..3 {
+            let at = clock() + Duration::hours(hour);
+            assert_eq!(self.sweep(BOT, at, 20).await.expect("unclear sweep"), 1);
+            assert_eq!(self.saved(id).await.status, LfgStatus::Open);
+            sqlx::raw_sql(
+                "UPDATE automation_audit_log SET created_at = created_at - interval '1 hour'",
+            )
+            .execute(self.db.pool())
+            .await
+            .expect("the last read was long ago");
+        }
+    }
+
     async fn sweep(&self, bot: u64, now: OffsetDateTime, limit: usize) -> Result<usize, LfgError> {
         let _baseline_entrypoint = <LfgInteractions as MissingLifecycleSweep>::sweep_lifecycle;
         self.service
@@ -228,7 +244,8 @@ async fn runtime_create_replay_of_a_swept_orphan_replies_without_reposting_or_mu
     })
     .await;
     f.seed(&post("lfg-48002", FUTURE, None, OLD)).await;
-    let swept = f.sweep(BOT, clock(), 20).await;
+    f.unclear_sweeps("lfg-48002").await;
+    let swept = f.sweep(BOT, clock() + Duration::hours(3), 20).await;
     let before = f.saved("lfg-48002").await;
     let roles_before = store::list_lfg_roles(f.db.pool(), &before.id)
         .await

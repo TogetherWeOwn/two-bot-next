@@ -92,6 +92,13 @@ pub trait SendAdmission: Send + Sync + fmt::Debug {
     fn admit_strict(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         Box::pin(async { Err(AdmissionError::Configuration) })
     }
+
+    /// Admit a call whenever a claim would, and take nothing. So other calls can go out
+    /// next to it, and nothing stays behind if its process dies. The permit can only
+    /// install the hold of a 429. Use it for a call that can be sent twice without harm.
+    fn check_until(&self, _at: tokio::time::Instant) -> ClaimFuture<'_> {
+        Box::pin(async { Err(AdmissionError::Configuration) })
+    }
 }
 
 async fn before_claim_cutoff<F: Future>(
@@ -111,6 +118,9 @@ async fn before_claim_cutoff<F: Future>(
 }
 
 pub trait SendCompletion: Send {
+    /// Only for a call without the lane. Otherwise the lane holds other calls back.
+    fn limited(&mut self, _header: SendCooldown) {}
+
     fn complete(
         self: Box<Self>,
         cooldown: Option<SendCooldown>,
@@ -128,6 +138,12 @@ impl AdmissionPermit {
 
     pub async fn complete(self, cooldown: Option<SendCooldown>) -> Result<(), AdmissionError> {
         self.0.complete(cooldown).await
+    }
+
+    /// The headers of a 429 are here. Its body, and with it [`Self::complete`], can take
+    /// seconds more.
+    pub fn limited(&mut self, header: SendCooldown) {
+        self.0.limited(header);
     }
 }
 

@@ -1,4 +1,5 @@
 # Keep separate targets for named commands, process isolation and suites with local fixtures.
+# `test = true` is the default. It keeps a file out of the shared program that CI builds.
 test = [
     { name = "it", path = "tests/it/main.rs" },
     { name = "attendance_bot_flag_refusal", path = "tests/attendance_bot_flag_refusal.rs" },
@@ -18,6 +19,7 @@ test = [
     { name = "command_registry_sync", path = "tests/command_registry_sync.rs" },
     { name = "community_exclusion_pipeline_acceptance", path = "tests/community_exclusion_pipeline_acceptance.rs" },
     { name = "community_message_length_acceptance", path = "tests/community_message_length_acceptance.rs" },
+    { name = "crash_recovery", path = "tests/crash_recovery.rs" },
     { name = "custom_command_lookup_outage_acceptance", path = "tests/custom_command_lookup_outage_acceptance.rs" },
     { name = "custom_command_resync_acceptance", path = "tests/custom_command_resync_acceptance.rs" },
     { name = "custom_command_runtime", path = "tests/custom_command_runtime.rs" },
@@ -37,9 +39,10 @@ test = [
     { name = "funnel_replay", path = "tests/funnel_replay.rs" },
     { name = "giveaway_actor_audit_acceptance", path = "tests/giveaway_actor_audit_acceptance.rs" },
     { name = "giveaway_announcement", path = "tests/giveaway_announcement.rs" },
+    { name = "giveaway_global_limit_pins", path = "tests/giveaway_global_limit_pins.rs", test = true },
     { name = "giveaway_inspect_acceptance", path = "tests/giveaway_inspect_acceptance.rs" },
     { name = "giveaway_options_acceptance", path = "tests/giveaway_options_acceptance.rs" },
-    { name = "giveaway_recovery_pins", path = "tests/giveaway_recovery_pins.rs" },
+    { name = "giveaway_recovery_pins", path = "tests/giveaway_recovery_pins.rs", test = true },
     { name = "giveaway_repeat_resume_acceptance", path = "tests/giveaway_repeat_resume_acceptance.rs" },
     { name = "governed_read_cancellation_acceptance", path = "tests/governed_read_cancellation_acceptance.rs" },
     { name = "interaction_reference", path = "tests/interaction_reference.rs" },
@@ -68,6 +71,7 @@ test = [
     { name = "lfg_seat_boundaries_acceptance", path = "tests/lfg_seat_boundaries_acceptance.rs" },
     { name = "lfg_select_audit_acceptance", path = "tests/lfg_select_audit_acceptance.rs" },
     { name = "lfg_store_lock_acceptance", path = "tests/lfg_store_lock_acceptance.rs" },
+    { name = "lfg_unclear_history_pins", path = "tests/lfg_unclear_history_pins.rs" },
     { name = "member_moderation_wiring", path = "tests/member_moderation_wiring.rs" },
     { name = "membership_observation", path = "tests/membership_observation.rs" },
     { name = "message_safety", path = "tests/message_safety.rs" },

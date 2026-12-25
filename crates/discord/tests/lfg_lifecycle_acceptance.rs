@@ -15,7 +15,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use two_bot_core::{
     lfg::{self, LfgPost, LfgSelectAction, LfgStatus},
     lfg_store as store, RouterGates,
@@ -136,10 +136,30 @@ impl Fixture {
             .expect("retained row")
     }
 
+    /// Three sweeps whose reads do not say whether the message is there. An empty or
+    /// broken history is also what a bot without permission gets. The next one counts.
+    async fn unclear_sweeps(&self, id: &str) {
+        for hour in 0..3 {
+            let at = clock() + Duration::hours(hour);
+            assert_eq!(self.sweep_at(at, 3).await.expect("unclear sweep"), 1);
+            assert_eq!(self.saved(id).await.status, LfgStatus::Open);
+            sqlx::raw_sql(
+                "UPDATE automation_audit_log SET created_at = created_at - interval '1 hour'",
+            )
+            .execute(self.db.pool())
+            .await
+            .expect("the last read was long ago");
+        }
+    }
+
     async fn sweep(&self, limit: usize) -> Result<usize, LfgError> {
+        self.sweep_at(clock(), limit).await
+    }
+
+    async fn sweep_at(&self, now: OffsetDateTime, limit: usize) -> Result<usize, LfgError> {
         let _baseline_entrypoint = <LfgInteractions as MissingLifecycleSweep>::sweep_lifecycle;
         self.service
-            .sweep_lifecycle(&self.executor, GUILD, BOT, clock(), limit)
+            .sweep_lifecycle(&self.executor, GUILD, BOT, now, limit)
             .await
     }
 
@@ -266,7 +286,8 @@ async fn aged_orphan_recovers_the_bot_nonce_without_reposting() {
 async fn aged_orphan_without_a_recoverable_message_closes_and_frees_capacity() {
     let f = Fixture::new(ok_rest).await;
     f.seed(&post("lfg-orphan-missing", FUTURE, None, OLD)).await;
-    let count = f.sweep(3).await;
+    f.unclear_sweeps("lfg-orphan-missing").await;
+    let count = f.sweep_at(clock() + Duration::hours(3), 3).await;
     let saved = f.saved("lfg-orphan-missing").await;
     let requests = f.finish().await;
     assert_eq!(count.expect("orphan sweep"), 1);

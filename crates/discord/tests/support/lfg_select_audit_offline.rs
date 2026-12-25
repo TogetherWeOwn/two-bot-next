@@ -17,6 +17,8 @@ pub struct Error;
 pub enum DiscordError {
     #[error("offline Discord unavailable")]
     Unavailable(String),
+    #[error("offline Discord refusal")]
+    Rejected(String),
 }
 
 impl DiscordError {
@@ -284,7 +286,10 @@ impl SweepQuery {
         self
     }
 
-    pub async fn fetch_all(self, pool: &PgPool) -> Result<Vec<(String,)>, Error> {
+    pub async fn fetch_all(
+        self,
+        pool: &PgPool,
+    ) -> Result<Vec<(String, String, time::OffsetDateTime, bool, bool, i32)>, Error> {
         assert_eq!(
             self.sql.split_whitespace().collect::<Vec<_>>().join(" "),
             "SELECT id FROM lfg_posts WHERE guild_id = $1 AND status = 'open' AND (starts_at <= $2 OR (message_id IS NULL AND created_at <= $3)) ORDER BY created_at, id LIMIT $4",
@@ -322,7 +327,16 @@ impl SweepQuery {
         Ok(rows
             .into_iter()
             .take(usize::try_from(*limit).expect("nonnegative fixture scan limit"))
-            .map(|post| (post.id.clone(),))
+            .map(|post| {
+                (
+                    post.id.clone(),
+                    post.channel_id.clone(),
+                    timestamp(&post.created_at),
+                    post.message_id.is_none(),
+                    timestamp(&post.starts_at) <= *expired,
+                    0,
+                )
+            })
             .collect())
     }
 }
@@ -578,6 +592,38 @@ pub mod lfg_store {
         panic!("close repair is outside this offline acceptance slice")
     }
 
+    pub async fn defer_lfg_search(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+        _unclear: i32,
+        _next_at: time::OffsetDateTime,
+    ) -> Result<(), Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
+    pub async fn search_progress(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+    ) -> Result<Option<u64>, Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
+    pub async fn save_search_progress(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+        _newest: u64,
+    ) -> Result<(), Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
+    pub async fn clear_search_progress(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+    ) -> Result<(), Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum LfgEditOutcome {
         Missing,
@@ -602,6 +648,13 @@ pub mod lfg_store {
         _roles: &[LfgRole],
         _replace: bool,
     ) -> Result<(), QuotaWriteError> {
+        panic!("create is outside this offline acceptance slice")
+    }
+    pub async fn claim_history(
+        _pool: &PgPool,
+        _guild: &str,
+        _channel: &str,
+    ) -> Result<bool, Error> {
         panic!("create is outside this offline acceptance slice")
     }
     pub async fn save_lfg_message_id(
@@ -695,6 +748,13 @@ impl ActionExecutor {
         _bot: u64,
     ) -> Result<Option<String>, DiscordError> {
         panic!("create is outside this offline acceptance slice")
+    }
+    pub async fn read_for_search(
+        &self,
+        _path: &str,
+        _in_turn: bool,
+    ) -> Result<Value, DiscordError> {
+        panic!("the sweep is outside this offline acceptance slice")
     }
     pub async fn post_message_with_components(
         &self,

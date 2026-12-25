@@ -49,6 +49,32 @@ installed by this change.
    a fully collected read-only failure may release admission and be retried.
    Mutation refusals release only on documented no-effect statuses
    400/401/403/404/405/429, not arbitrary 4xx responses.
+   The calls of a search for a lost message are an exception. They read a channel's
+   history and the bot's own id, and `ActionExecutor::close_lost_message` turns off the
+   button of an ended giveaway whose message id was never saved. No member waits for
+   them, and Discord may never answer them. A click has 2.5 seconds for admission and
+   its own answer, so a click cannot wait for such a call, however short its limit is.
+   `ActionExecutor::send_for_search` asks the lane with `check_until` and does not take it.
+   The check is one statement that only reads. It admits a call exactly when a claim would,
+   so these calls are refused while another call has the lane, a strict claim is not
+   settled or a hold is in force, and they are paced and counted. The search for a lost LFG
+   message waits for its turn after a lookup, and it ends that turn before it sends. While
+   they wait for an answer, for two seconds at most, any other call can go out next to them.
+   A process that dies at any moment of such a call leaves the lane as it was.
+
+   A 429 still installs its hold, also while another call has the lane. No occupancy stands
+   in for the hold until the database has it. So the process refuses its own calls from
+   the headers of the 429 on, with every gate for the same token and database. It saves the
+   hold at once, and again until the database accepts it or the limit ends. Other processes
+   see the limit only once it is saved. If the database refuses the hold and still admits
+   calls, another process can send until then. If the process also dies before the hold is
+   saved, nobody knows of the limit until Discord refuses the next call. So searches do
+   not cause a limit by reading a channel again right after another one, in any process.
+   `claim_history` keeps the time of the last search in the database.
+   The fence keeps an uncertain effect from being repeated, and the edit has none to
+   repeat: nothing else edits that message, and the same edit twice leaves the same
+   message. The job also reads the message again before another try, and does not edit
+   it if the button is off. Do not use this for another mutation.
 
 Finite deadlines use the database clock. All Discord channel/bucket cooldowns
 are conservatively promoted to the whole token. Both header and body timing are

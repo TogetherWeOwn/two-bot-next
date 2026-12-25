@@ -1,8 +1,13 @@
 //! LFG interaction handlers using the shared router, store and REST executor.
 
-use crate::{automation_admission::ActorCooldowns, ActionExecutor, CloseRefreshEdit, DiscordError};
+use crate::{
+    automation_admission::ActorCooldowns,
+    own_messages::{rest_after, Look, OwnCard},
+    ActionExecutor, CloseRefreshEdit, DiscordError,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use two_bot_core::lfg::{self, LfgPost, LfgRole, LfgSelectAction, LfgSignup, LfgStatus};
 use two_bot_core::{lfg_store as store, rsvp::RsvpAudit, rsvp_store};
 
@@ -96,6 +101,8 @@ pub const LFG_EXPIRY_GRACE: time::Duration = time::Duration::minutes(15);
 pub const LFG_ORPHAN_AGE: time::Duration = time::Duration::minutes(5);
 pub const LFG_SWEEP_MAX_ROWS: usize = 20;
 
+const TRY_LOCK: &str = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))";
+
 /// Store-backed feature service. The shared interaction runtime owns routing and replies.
 #[derive(Debug)]
 pub struct LfgInteractions {
@@ -104,6 +111,19 @@ pub struct LfgInteractions {
     /// Executions that are running or queued for the permit.
     admitted: std::sync::atomic::AtomicUsize,
     signup_cooldowns: tokio::sync::Mutex<ActorCooldowns>,
+}
+
+/// A post that the sweep has work for.
+struct Candidate {
+    id: String,
+    channel_id: String,
+    created_at: time::OffsetDateTime,
+    /// Its message id was never saved.
+    lost: bool,
+    /// It is still open, and its time is over.
+    ended: bool,
+    /// So many answers did not say whether its message is there.
+    unclear: i32,
 }
 
 /// One admitted execution; releases its place in the queue on drop, including
@@ -403,7 +423,9 @@ impl LfgInteractions {
                                             "accepted message missing id".into(),
                                         )
                                     });
-                                    let recovered = if error.is_safe_pre_mutation() {
+                                    let never_sent = error.is_safe_pre_mutation()
+                                        || error.is_admission_blocked();
+                                    let recovered = if never_sent {
                                         None
                                     } else {
                                         executor
@@ -687,6 +709,9 @@ impl LfgInteractions {
     /// flag is armed and whose backoff has elapsed share the same 20-row cap
     /// and per-tick budget as expiry work. An open post without a saved message
     /// waits for its orphan recovery.
+    ///
+    /// Posts that are over go first and are closed before any call to Discord.
+    /// The others take turns, so one that keeps failing holds back no other.
     pub async fn sweep_lifecycle(
         &self,
         executor: &ActionExecutor,
@@ -704,25 +729,64 @@ impl LfgInteractions {
         }
         let expired_before = now.saturating_sub(LFG_EXPIRY_GRACE);
         let orphan_before = now.saturating_sub(LFG_ORPHAN_AGE);
-        let candidates: Vec<(String,)> = sqlx::query_as(
-            "SELECT id FROM lfg_posts WHERE guild_id = $1
-             AND ((status = 'open'
-                   AND (starts_at <= $2 OR (message_id IS NULL AND created_at <= $3)))
-                  OR (close_refresh_pending AND (status = 'closed' OR message_id IS NOT NULL)
+        let candidates: Vec<(String, String, time::OffsetDateTime, bool, bool, i32)> =
+            sqlx::query_as(
+                "SELECT id, channel_id, created_at, message_id IS NULL,
+                    status = 'open' AND starts_at <= $2 AS ended, close_refresh_attempts
+             FROM lfg_posts WHERE guild_id = $1
+             AND ((status = 'open' AND starts_at <= $2)
+                  OR ((close_refresh_pending AND (status = 'closed' OR message_id IS NOT NULL)
+                       OR status = 'open' AND message_id IS NULL AND created_at <= $3)
                       AND (close_refresh_next_at IS NULL OR close_refresh_next_at <= $4)))
-             ORDER BY created_at, id LIMIT $5",
-        )
-        .bind(guild_id)
-        .bind(expired_before)
-        .bind(orphan_before)
-        .bind(now)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await?;
+             ORDER BY ended DESC, close_refresh_next_at NULLS FIRST, created_at, id LIMIT $5",
+            )
+            .bind(guild_id)
+            .bind(expired_before)
+            .bind(orphan_before)
+            .bind(now)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
+        let candidates: Vec<Candidate> = candidates
+            .into_iter()
+            .map(
+                |(id, channel_id, created_at, lost, ended, attempts)| Candidate {
+                    id,
+                    channel_id,
+                    created_at,
+                    lost,
+                    ended,
+                    // The end of a post starts the count again.
+                    unclear: if ended { 0 } else { attempts },
+                },
+            )
+            .collect();
+        for post in candidates.iter().filter(|post| post.ended) {
+            if self.close_ended(guild_id, now, &post.id).await.is_err() {
+                lifecycle_warning("lfg post not closed; trying again in the next sweep");
+            }
+        }
         let mut processed = 0;
-        for (id,) in candidates {
+        let mut looks = HashMap::new();
+        for post in &candidates {
+            let channel = post.channel_id.as_str();
+            if post.lost && !looks.contains_key(channel) {
+                let lost: Vec<&Candidate> = candidates
+                    .iter()
+                    .filter(|other| other.lost && other.channel_id == channel)
+                    .collect();
+                let look = self.look_for_messages(executor, guild_id, bot_user_id, channel, &lost);
+                let look = look.await.unwrap_or_else(|_| {
+                    lifecycle_warning("lfg message search failed; trying again in a later sweep");
+                    HashMap::new()
+                });
+                looks.insert(channel, look);
+            }
+            let look = looks
+                .get(channel)
+                .and_then(|look| look.get(post.id.as_str()));
             match self
-                .sweep_lifecycle_row(executor, guild_id, bot_user_id, now, &id)
+                .sweep_lifecycle_row(executor, guild_id, now, post, look)
                 .await
             {
                 Ok(true) => processed += 1,
@@ -737,58 +801,137 @@ impl LfgInteractions {
         Ok(processed)
     }
 
+    /// Close a post that is over. This asks Discord nothing.
+    async fn close_ended(
+        &self,
+        guild_id: &str,
+        now: time::OffsetDateTime,
+        id: &str,
+    ) -> Result<(), LfgError> {
+        let _admitted = self.admit().await?;
+        let mut guard = self.pool.begin().await?;
+        let locked: bool = sqlx::query_scalar(TRY_LOCK)
+            .bind(format!("lfg-runtime:{guild_id}:{id}"))
+            .fetch_one(&mut *guard)
+            .await?;
+        if !locked {
+            return Ok(());
+        }
+        // Read again, because an edit can have moved its start.
+        let Some(post) = store::get_lfg(&self.pool, guild_id, id).await? else {
+            return Ok(());
+        };
+        let format = &time::format_description::well_known::Rfc3339;
+        let starts_at = time::OffsetDateTime::parse(&post.starts_at, format)
+            .map_err(|_| LfgError::Invalid("Invalid saved LFG timestamp.".into()))?;
+        if starts_at <= now.saturating_sub(LFG_EXPIRY_GRACE) {
+            store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(now)).await?;
+        }
+        guard.commit().await?;
+        Ok(())
+    }
+
+    /// Read a page of the channel once for all its lost posts. A post that is not in
+    /// the answer stays unknown.
+    async fn look_for_messages<'a>(
+        &self,
+        executor: &ActionExecutor,
+        guild_id: &str,
+        bot: u64,
+        channel_id: &str,
+        lost: &[&'a Candidate],
+    ) -> Result<HashMap<&'a str, Look>, LfgError> {
+        if !store::claim_history(&self.pool, guild_id, channel_id).await? {
+            return Ok(HashMap::new());
+        }
+        let mut cards = Vec::new();
+        for post in lost {
+            let card = OwnCard {
+                channel_id,
+                bot,
+                since: post.created_at,
+                command: post.id.strip_prefix("lfg-").and_then(|id| id.parse().ok()),
+                sent_within: LFG_ORPHAN_AGE,
+                custom_id: lfg::lfg_custom_id(&post.id),
+                nonce: lfg::lfg_nonce(&post.id),
+            };
+            let so_far = store::search_progress(&self.pool, guild_id, &post.id).await?;
+            let after = so_far.unwrap_or_else(|| card.start());
+            cards.push((*post, card, after));
+        }
+        let first = cards.iter().map(|(.., after)| *after).min();
+        let history = executor
+            .messages_after(channel_id, first.unwrap_or_default(), true)
+            .await?;
+        let look = |(post, card, after): (&'a Candidate, OwnCard<'_>, u64)| {
+            (post.id.as_str(), card.look(&history, after, post.unclear))
+        };
+        Ok(cards.into_iter().map(look).collect())
+    }
+
+    /// `look` is what the search says about the message of a lost post.
     async fn sweep_lifecycle_row(
         &self,
         executor: &ActionExecutor,
         guild_id: &str,
-        bot_user_id: u64,
         now: time::OffsetDateTime,
-        id: &str,
+        candidate: &Candidate,
+        look: Option<&Look>,
     ) -> Result<bool, LfgError> {
+        let id = candidate.id.as_str();
+        if candidate.lost {
+            // These writes come before the lock, and none undoes another. So what one
+            // worker finds counts, whatever another one does at the same time.
+            let again = match look {
+                Some(Look::Found(found)) => {
+                    store::save_lfg_message_id(&self.pool, guild_id, id, &found.id).await?;
+                    None
+                }
+                Some(Look::Absent) => None,
+                Some(Look::Newer(newest)) => {
+                    store::save_search_progress(&self.pool, guild_id, id, *newest).await?;
+                    Some((candidate.unclear, now))
+                }
+                Some(Look::Unclear) => {
+                    lifecycle_warning("lfg message search got no clear answer; asking again");
+                    let unclear = candidate.unclear.saturating_add(1);
+                    Some((unclear, now.saturating_add(rest_after(unclear))))
+                }
+                None => Some((candidate.unclear, now)),
+            };
+            if let Some((unclear, next_at)) = again {
+                store::defer_lfg_search(&self.pool, guild_id, id, unclear, next_at).await?;
+                return Ok(true);
+            }
+            store::clear_search_progress(&self.pool, guild_id, id).await?;
+        }
         let _admitted = self.admit().await?;
         let mut guard = self.pool.begin().await?;
-        let locked: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(format!("lfg-runtime:{guild_id}:{id}"))
-                .fetch_one(&mut *guard)
-                .await?;
+        let locked: bool = sqlx::query_scalar(TRY_LOCK)
+            .bind(format!("lfg-runtime:{guild_id}:{id}"))
+            .fetch_one(&mut *guard)
+            .await?;
         if !locked {
             return Ok(false);
         }
-        let Some(post) = store::get_lfg(&self.pool, guild_id, id).await? else {
+        let Some(mut post) = store::get_lfg(&self.pool, guild_id, id).await? else {
             return Ok(false);
         };
-        if post.status == LfgStatus::Closed {
+        if !candidate.ended && !candidate.lost {
             return self.repair_message(executor, guild_id, &post, now).await;
         }
-        let parse = |at: &str| {
-            time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
-                .map_err(|_| LfgError::Invalid("Invalid saved LFG timestamp.".into()))
-        };
-        let expired = parse(&post.starts_at)? <= now.saturating_sub(LFG_EXPIRY_GRACE);
-        let orphan = post.message_id.is_none()
-            && parse(&post.created_at)? <= now.saturating_sub(LFG_ORPHAN_AGE);
-        if !expired && !orphan {
-            return self.repair_message(executor, guild_id, &post, now).await;
-        }
-        let mut unrecovered = false;
         if post.message_id.is_none() {
-            match executor
-                .recover_message_by_nonce(&post.channel_id, &lfg::lfg_nonce(id), bot_user_id)
-                .await
-            {
-                Ok(Some(message_id)) => {
-                    store::save_lfg_message_id(&self.pool, guild_id, id, &message_id).await?;
-                }
-                Ok(None) => unrecovered = true,
-                Err(_) => {
-                    unrecovered = true;
-                    lifecycle_warning("lfg orphan recovery unreadable; closing retained row");
-                }
-            }
-        }
-        if expired || unrecovered {
             store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(now)).await?;
+            post.status = LfgStatus::Closed;
+        }
+        if post.status == LfgStatus::Closed {
+            // Another worker can have settled this row since the scan.
+            let state = store::get_lfg_close_refresh(&self.pool, guild_id, id).await?;
+            if !state.is_some_and(|state| state.pending) {
+                return Ok(false);
+            }
+        } else if !candidate.lost {
+            return Ok(false);
         }
         self.refresh(executor, guild_id, id).await?;
         guard.commit().await?;

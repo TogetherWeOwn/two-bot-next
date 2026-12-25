@@ -646,3 +646,37 @@ async fn draw_and_reroll_audits_carry_round_ids_idempotently() -> Result<(), sql
     fixture.close().await.expect("drop test database");
     Ok(())
 }
+
+/// Any number of workers may ask at once. One gets the channel, and nobody gets it again
+/// for ten seconds. Other channels do not wait.
+#[tokio::test]
+async fn one_worker_searches_a_channel_in_ten_seconds() -> Result<(), sqlx::Error> {
+    let Some(fixture) = connect("one_worker_searches_a_channel_in_ten_seconds").await else {
+        return Ok(());
+    };
+    let pool = fixture.pool().clone();
+    let ask = |channel| store::claim_history(&pool, GUILD, channel);
+    let pass = |seconds: i64| {
+        sqlx::query(
+            "UPDATE automation_audit_log SET created_at = created_at - $1 * interval '1 second'",
+        )
+        .bind(seconds)
+        .execute(&pool)
+    };
+    for round in 1..=3 {
+        let (a, b, c) = tokio::try_join!(ask(CHANNEL), ask(CHANNEL), ask(CHANNEL))?;
+        assert_eq!([a, b, c].iter().filter(|yes| **yes).count(), 1, "{round}");
+        pass(9).await?;
+        assert!(!ask(CHANNEL).await?, "{round}: too early");
+        pass(1).await?;
+    }
+    assert!(ask(CHANNEL).await?);
+    assert!(ask(MESSAGE).await?, "another channel");
+    assert!(!ask(MESSAGE).await?);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM automation_audit_log")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(rows, 2, "one row per channel");
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}

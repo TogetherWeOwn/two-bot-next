@@ -59,6 +59,8 @@ mod message_safety;
 pub mod onboarding_config;
 pub mod onboarding_messages;
 pub mod onboarding_permissions;
+#[cfg(feature = "db")]
+mod own_messages;
 pub mod pipeline;
 pub mod ratelimit_guard;
 pub mod realtime_baseline_join;
