@@ -111,10 +111,12 @@ impl LookupTurns {
         in_turn(attempt().await, turn)
     }
 
-    /// A reply to an interaction. It takes the lane from a lookup, so another call has
-    /// refused it, often the reply to another member. It tries again for up to `wait` while
-    /// the lookup goes on. It also waits for its turn, so that no other call that waits can
-    /// keep it out.
+    /// A reply to an interaction. It takes the lane from a lookup, so something else has
+    /// refused it, often the reply to another member. It tries again for up to `wait`, and
+    /// also queues for its turn so no waiting call cuts ahead of it when the lookup ends. If
+    /// it is still refused once it holds the turn, the lookup has ended: it gives the turn
+    /// back at once so later calls do not wait for it, and keeps trying without the turn for
+    /// the rest of `wait`.
     pub(crate) async fn reply<F>(&self, wait: Duration, attempt: impl Fn() -> F) -> Sent
     where
         F: Future<Output = Sent>,
@@ -127,20 +129,33 @@ impl LookupTurns {
         }
         let end = Instant::now() + wait;
         let mut next = pin!(Arc::clone(&self.turn).lock_owned());
-        let mut turn = None;
-        while refused(&sent) {
-            match turn {
-                None => turn = timeout(pause, next.as_mut()).await.ok(),
-                Some(_) => sleep(pause).await,
+        let mut waiting = true;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return sent;
             }
+            let step = pause.min(left);
+            let turn = if waiting {
+                let got = timeout(step, next.as_mut()).await.ok();
+                if got.is_some() {
+                    waiting = false;
+                }
+                got
+            } else {
+                sleep(step).await;
+                None
+            };
             if Instant::now() >= end {
                 return sent;
             }
             sent = attempt().await;
-        }
-        match turn {
-            Some(turn) => in_turn(sent, turn),
-            None => sent,
+            if !refused(&sent) {
+                return match turn {
+                    Some(turn) => in_turn(sent, turn),
+                    None => sent,
+                };
+            }
         }
     }
 

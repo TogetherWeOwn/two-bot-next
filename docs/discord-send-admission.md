@@ -89,10 +89,12 @@ until the durable hold allows it.
   back. A self-role call takes its turn first, before the last check that the change is
   still wanted.
   Replies to interactions do not wait for the lookup. They
-  [take the lane from it](#replies-and-reads). If another call has the lane then, such as
-  the reply to another member, the reply tries again every 20 ms: a callback or an edit
-  with components for up to 2.5 seconds, any other edit or follow-up for up to ten.
-  Any other holder of the lane still refuses a call at once. A ticket opening then tries
+  [take the lane from it](#replies-and-reads). If the lane still refuses the reply during
+  the lookup — for instance because of another reply — it tries again every 20 ms: a
+  callback or a component edit other than the RSVP answer for up to 2.5 seconds, and the
+  RSVP answer or any other edit, follow-up or original-reply delete for up to ten. Once
+  the lookup ends, a reply that is still refused gives its turn back right away, so later
+  calls do not wait behind it. Any other holder of the lane still refuses a call at once. A ticket opening then tries
   the call again for up to six seconds. An attempt that gets the lane after that gives it
   back unused. Interaction callbacks, interaction edits and answers to text commands such
   as `!faq` try again for up to 2.5 seconds. If the lane stays busy, a text command writes
@@ -200,7 +202,7 @@ rules and the lease duration are unchanged.
 <a id="replies-and-reads"></a>
 **Replies do not wait for reads.** Discord drops an interaction after three
 seconds, but a read may hold the lane for five. `admit_reply` therefore lets a
-request on an interaction token (the callback, edits of the reply and
+request on an interaction token (the callback, edits or deletion of the reply, and
 follow-ups) take the lane from a read that the same process has on the wire. It
 bumps the generation like a lease reclaim, so the read keeps running beside
 later requests but can no longer free the lane. A 429 that the read gets later
