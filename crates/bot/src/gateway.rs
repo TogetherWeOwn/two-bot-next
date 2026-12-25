@@ -620,7 +620,9 @@ pub(crate) fn onboarding_worker_failure(cause: OnboardingWorkerFailure) -> sqlx:
         OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Role) => {
             "onboarding worker failed (role); durable job retained for bounded restart recovery"
         }
-        OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Discord) => {
+        OnboardingWorkerFailure::Runtime(
+            crate::onboarding::RuntimeError::Discord | crate::onboarding::RuntimeError::LaneHeld,
+        ) => {
             "onboarding worker failed (discord); durable job retained for bounded restart recovery"
         }
         OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Store) => {
@@ -3211,9 +3213,17 @@ async fn onboarding_queue(
                                             } else {
                                                 runtime.unconfirmed_interaction(&live.interaction).await
                                             }
-                                        } => if !result? {
-                                            warn!(job_id = saved.id, "onboarding interaction expired before its acknowledgement; member must reselect");
-                                            return Ok(true);
+                                        } => match result {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                warn!(job_id = saved.id, "onboarding interaction expired before its acknowledgement; member must reselect");
+                                                return Ok(true);
+                                            }
+                                            Err(crate::onboarding::RuntimeError::LaneHeld) => {
+                                                warn!(job_id = saved.id, "onboarding interaction not answered while the send lane is held; member must reselect");
+                                                return Ok(true);
+                                            }
+                                            Err(error) => return Err(error),
                                         },
                                     }
                                 } else {
