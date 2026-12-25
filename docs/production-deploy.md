@@ -77,7 +77,9 @@ before `deploy` ran, and re-verifies readiness on the restored build. The run
 still ends failed — the rollback restores service, it never certifies the
 failed build. No dispatch, input or reviewer is needed for this; the `rollback`
 job runs after `deploy` fails, times out or is cancelled, and does nothing when
-production still serves the pre-deploy version. If the rollback job itself
+production still serves the pre-deploy version. It does not run when `deploy` stopped
+before its `Deploy to production` step, so a refused deploy leaves a manual change in place.
+If the runner is lost, nobody knows whether that step ran, and the job runs. If the rollback job itself
 fails, a re-run refuses: its snapshot may be older than what production serves by then. See
 [Recover](release-candidates.md#recover). It does not
 undo migrations. The release that adds migration `0514` therefore needs its

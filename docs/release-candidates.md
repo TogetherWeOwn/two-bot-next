@@ -163,7 +163,8 @@ failed, it reads the first attempt's jobs, because a job that runs again only re
 
 ## Recover
 
-- **A failed Worker deploy** rolls back in the same run, on the first attempt only. If the rollback
+- **A failed Worker deploy** rolls back in the same run, on the first attempt only. A deploy that
+  refused before its upload changed nothing, so nothing is rolled back. If the rollback
   job fails too, do not re-run it. It refuses, because its snapshot is from before that attempt and
   production may serve a later release by now, even of the same commit. Look at what production
   serves, then prepare a new candidate from there.

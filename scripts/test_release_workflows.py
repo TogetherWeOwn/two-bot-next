@@ -68,6 +68,22 @@ def render(text, facts):
     return re.sub(r"\$\{\{.*?\}\}", lambda m: str(value(m[0], facts)), str(text), flags=re.S)
 
 
+def stop_at(job, name, result):
+    """The outputs of a job whose step `name` ends as `result`, as the runner sets them: also after a failure or a cancellation.
+
+    A step that its condition leaves out has the outcome `skipped`."""
+    facts, ended = {"success": True, "failure": False, "cancelled": False, "github.run_attempt": "1"}, None
+    for s in job["steps"]:
+        outcome = "skipped" if not evaluate(s.get("if", "success()"), facts) else result if s.get("name") == name else "success"
+        if s.get("name") == name:
+            ended = outcome
+            facts |= {"success": False, "failure": result == "failure", "cancelled": result == "cancelled"}
+        if "id" in s:
+            facts[f"steps.{s['id']}.outcome"] = outcome
+    assert ended == result, f"{name} did not run"
+    return {key: render(text, facts) for key, text in job.get("outputs", {}).items()}
+
+
 def simulate(name, inputs, results=None, outputs=None, cancelled=False):
     """The result of every job of a dispatch, given what the jobs that run would answer.
 
@@ -848,6 +864,41 @@ print(json.dumps({{"status": "ahead"}} if "/compare/" in path else {{"branch_pol
         self.assertLess(names.index("Fetch the rollback snapshot"), names.index("Roll back to the pre-deploy Worker version and image"))
         done = simulate("deploy-production.yml", CANDIDATE, {"deploy": "failure"}, {"gate": {"worker": "true"}})
         self.assertEqual(done["rollback"], "success")
+
+    def rolls_back(self, outputs, result="failure"):
+        done = simulate("deploy-production.yml", CANDIDATE, {"deploy": result}, {"gate": {"worker": "true"}, "deploy": outputs})
+        self.assertEqual((done["deploy"], done["result"]), (result, "success"), "the result is recorded either way")
+        return done["rollback"] == "success"
+
+    def test_only_a_deploy_that_started_is_rolled_back(self):
+        """A step that refuses, fails or is cancelled before the upload changed nothing, so whatever serves now is someone else's."""
+        job = WORKFLOWS["deploy-production.yml"]["jobs"]["deploy"]
+        names = [s["name"] for s in job["steps"] if "name" in s]
+        upload = names.index("Deploy to production")
+        self.assertIn("Refuse another live version or an expired approval", names[:upload])
+        for at, name in enumerate(names[:names.index("Record the production deployment")]):
+            for result in ("failure", "cancelled"):
+                with self.subTest(name, result=result):
+                    self.assertEqual(self.rolls_back(stop_at(job, name, result), result), at >= upload)
+
+    def test_a_deploy_whose_runner_was_lost_is_still_rolled_back(self):
+        """Then no output arrives, and nobody knows whether the upload started. The rollback compares the live version itself."""
+        for result in ("failure", "cancelled"):
+            self.assertTrue(self.rolls_back({}, result))
+
+    def test_a_refused_deploy_leaves_a_manual_change_in_place(self):
+        """Someone replaces production by hand after the snapshot. The rollback job cannot tell that from this run's own upload."""
+        job = WORKFLOWS["deploy-production.yml"]["jobs"]["deploy"]
+        decide = step("deploy-production.yml", "rollback", "Decide whether the deploy changed production")
+        for name, serves, changed in (("unchanged", OLD, "false"), ("by hand, or by this run", NEW, "true")):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                shell = Shell(directory)
+                (shell.root / "snapshot").mkdir()
+                (shell.root / rc.RESTORE_SNAPSHOT).write_text(json.dumps({"has_previous": True, "serving_version": OLD}))
+                done = shell.run(decide, ACTIVE=json.dumps({"versions": [{"version_id": serves, "percentage": 100}]}))
+                self.assertEqual((done.returncode, (shell.root / "output").read_text()), (0, f"changed={changed}\n"), done.stderr)
+        self.assertFalse(self.rolls_back(stop_at(job, "Refuse another live version or an expired approval", "failure")))
+        self.assertTrue(self.rolls_back(stop_at(job, "Check /health and /readyz on the new build", "failure")))
 
     def test_only_a_finished_restore_leaves_the_proof_that_the_result_reads(self):
         rollback, result = (WORKFLOWS["deploy-production.yml"]["jobs"][name]["steps"] for name in ("rollback", "result"))

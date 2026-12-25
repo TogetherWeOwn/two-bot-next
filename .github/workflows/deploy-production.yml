@@ -170,6 +170,8 @@ jobs:
       contents: read
       deployments: write
       statuses: write
+    outputs:
+      upload: ${{ steps.deploy.outcome }}
     environment:
       name: production
     env:
@@ -382,9 +384,11 @@ jobs:
   rollback:
     name: Roll back production
     needs: [gate, deploy]
+    # `skipped` means that the deploy stopped before its upload, so another version that serves now is not its own.
+    # A lost runner reports nothing. Then this job still runs, because the upload may have started.
     if: >-
       always() && github.ref == 'refs/heads/main' && needs.gate.result == 'success' &&
-      (needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled')
+      (needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled') && needs.deploy.outputs.upload != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
