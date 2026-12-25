@@ -563,8 +563,8 @@ async fn unverify_leaves_foreign_and_cleared_marks_untouched() {
     gateway.test_db.close().await.expect("drop the database");
 }
 
-/// Counts PostgreSQL v3 `CommandComplete` (`'C'`) and non-ping `ReadyForQuery`
-/// (`'Z'`) frames in steady state, excluding `EmptyQueryResponse` (`'I'`) pool pings.
+/// Counts PostgreSQL v3 `CommandComplete` (`'C'`) tags and non-ping `ReadyForQuery`
+/// (`'Z'`) frames in steady state, excluding bare `Sync` and empty-query pool pings.
 #[tokio::test]
 async fn checkpoint_save_round_trips_stay_minimal() {
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
@@ -628,7 +628,7 @@ async fn checkpoint_save_round_trips_stay_minimal() {
             tokio::spawn(async move {
                 let mut header = [0_u8; 5];
                 let mut body = Vec::new();
-                let mut saw_empty_query = false;
+                let mut saw_work = false;
                 while server_read.read_exact(&mut header).await.is_ok() {
                     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
                     let payload_len = usize::try_from(len).unwrap().saturating_sub(4);
@@ -638,17 +638,17 @@ async fn checkpoint_save_round_trips_stay_minimal() {
                     }
                     match header[0] {
                         b'C' => {
+                            saw_work = true;
                             let tag = std::str::from_utf8(&body)
                                 .unwrap()
                                 .trim_end_matches('\0')
                                 .to_owned();
                             counts.lock().unwrap().commands.push(tag);
                         }
-                        b'I' => saw_empty_query = true,
+                        b'1' | b'2' | b'D' | b'E' | b'T' => saw_work = true,
                         b'Z' => {
-                            if saw_empty_query {
-                                saw_empty_query = false;
-                            } else {
+                            if saw_work {
+                                saw_work = false;
                                 counts.lock().unwrap().round_trips += 1;
                             }
                         }
