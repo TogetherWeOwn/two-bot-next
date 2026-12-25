@@ -7,7 +7,7 @@
 //!    resolution, gate short-circuits, router-refusal answers, the detached
 //!    `dispatch` path, and READY registry publication — all through a compact
 //!    mock REST double.
-//! 2. `#[ignore]` agent-testdb acceptance: burst coalescing to one re-post,
+//! 2. agent-testdb acceptance: burst coalescing to one re-post,
 //!    previous-sticky retirement, `/sticky-remove` clearing state + message,
 //!    claim collision, debounce hold, REST-failure cleanup, the feed slice's
 //!    CRUD + `announcements_audit_log` journeys, and the schedule slice's
@@ -41,15 +41,21 @@ mod member_dispatch_authority_acceptance;
 mod member_strict_decode_acceptance;
 #[path = "moderation_recent_acceptance.rs"]
 mod moderation_recent_acceptance;
+#[path = "sticky_lane_tests.rs"]
+mod sticky_lane_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
 #[path = "sticky_unsaved_preview_acceptance_tests.rs"]
 mod sticky_unsaved_preview_acceptance_tests;
 #[path = "tempban_inventory_acceptance_tests.rs"]
 mod tempban_inventory_acceptance_tests;
+#[path = "text_command_burst_tests.rs"]
+mod text_command_burst_tests;
 
 #[path = "custom_command_list_pages_acceptance.rs"]
 mod custom_command_list_pages_acceptance;
+#[path = "help_delivery_lane_tests.rs"]
+mod help_delivery_lane_tests;
 #[path = "help_detail_acceptance.rs"]
 mod help_detail_acceptance;
 #[path = "help_focus_acceptance.rs"]
@@ -76,6 +82,8 @@ mod home_stats_acceptance_tests;
 mod mod_preflight_acceptance;
 #[path = "privacy_action_scope_acceptance_tests.rs"]
 mod privacy_action_scope_acceptance_tests;
+#[path = "privacy_opt_out_question_tests.rs"]
+mod privacy_opt_out_question_tests;
 #[path = "schedule_absolute_acceptance_tests.rs"]
 mod schedule_absolute_acceptance;
 #[path = "schedule_absolute_correction_tests.rs"]
@@ -1524,7 +1532,6 @@ async fn member_refusal_database() -> two_bot_testsupport::TestDatabase {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_reach_executor_facts_then_fail_closed_with_audit() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1555,7 +1562,6 @@ async fn member_verbs_reach_executor_facts_then_fail_closed_with_audit() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_refuse_unknown_bot_hierarchy_before_claim_or_mutation() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1654,7 +1660,6 @@ fn timed_member_slash(name: &str) -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_effects() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1717,7 +1722,6 @@ async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_e
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn a_completed_kick_replays_after_its_target_left_without_a_denial() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1810,7 +1814,6 @@ async fn member_ban_refuses_without_ban_permission() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -2891,7 +2894,6 @@ async fn staging_preview_survives_both_runtime_registry_publishers(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn shared_runtime_routes_leveling_once_with_legacy_visibility_and_guild_fence() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
     let db =
@@ -3211,7 +3213,6 @@ impl TestDb {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn channel_sticky_and_feed_commands_share_one_runtime_and_complete_registry() {
     let db = TestDb::new().await;
     let (mock, origin) = MockRest::start(Vec::new()).await;
@@ -3304,7 +3305,6 @@ async fn channel_sticky_and_feed_commands_share_one_runtime_and_complete_registr
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn disabled_channel_commands_defer_audit_and_refuse_without_channel_effects() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3352,7 +3352,6 @@ async fn db_runtime_script(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn failed_defer_leaves_set_and_remove_state_untouched() {
     let db = TestDb::new().await;
     db.seed(Some("8888"), 120_000, 5).await;
@@ -3378,7 +3377,6 @@ async fn failed_defer_leaves_set_and_remove_state_untouched() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn unusable_success_receipt_retains_uncertainty_fence() {
     let db = TestDb::new().await;
     db.seed(Some("8888"), 120_000, 5).await;
@@ -3460,7 +3458,6 @@ async fn unusable_success_receipt_retains_uncertainty_fence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn burst_coalesces_to_one_repost_and_retires_previous() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000001"), 120_000, 5).await;
@@ -3511,7 +3508,6 @@ async fn burst_coalesces_to_one_repost_and_retires_previous() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn held_claim_blocks_the_second_attempt() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000002"), 120_000, 5).await;
@@ -3540,7 +3536,6 @@ async fn held_claim_blocks_the_second_attempt() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn debounce_window_holds_the_repost() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000003"), 1_000, 5).await;
@@ -3557,7 +3552,6 @@ async fn debounce_window_holds_the_repost() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn post_transport_failure_retains_uncertainty_fence() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000004"), 120_000, 5).await;
@@ -3594,7 +3588,6 @@ async fn post_transport_failure_retains_uncertainty_fence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000012"), 120_000, 5).await;
@@ -3668,7 +3661,14 @@ async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
     .expect("newer claim")
     .expect("window free after release");
     assert_eq!(grant.body, "remember this");
-    store::release_sticky_post(&db.pool, GUILD_S, CHANNEL_S, "stale-unrelated")
+    let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let refused = runtime
+        .executor()
+        .post_sticky("not-a-channel", "text", nonce, "stale-unrelated")
+        .await
+        .expect_err("the channel id is refused before sending");
+    let not_posted = refused.not_posted.expect("nothing was sent");
+    two_bot_discord::repost::release_sticky_post(&db.pool, GUILD_S, CHANNEL_S, not_posted)
         .await
         .expect("stale release");
     let (_, _, claim) = db.row().await.expect("row exists");
@@ -3682,7 +3682,6 @@ async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_remove_clears_state_and_deletes_the_message() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000005"), 120_000, 5).await;
@@ -3710,7 +3709,6 @@ async fn sticky_remove_clears_state_and_deletes_the_message() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_remove_absent_reports_absent_without_delete() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3731,7 +3729,6 @@ async fn sticky_remove_absent_reports_absent_without_delete() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_set_writes_row_audits_and_confirms() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3770,7 +3767,6 @@ async fn sticky_set_writes_row_audits_and_confirms() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_set_rejection_audits_rejected_and_still_replies() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3887,7 +3883,6 @@ fn sticky_set_interaction() -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_set_create_store_failure_audits_one_rejected_row_per_refusal() {
     let db = TestDb::new().await;
     fail_sticky_writes(&db).await;
@@ -3973,7 +3968,6 @@ async fn sticky_store_failures_on_dead_pool_reply_safely() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn automation_quota_refusals_reply_with_a_remedy_and_write_no_rows_or_audits() {
     use two_bot_core::automation_quota::AutomationQuota;
 
@@ -4041,7 +4035,6 @@ async fn automation_quota_refusals_reply_with_a_remedy_and_write_no_rows_or_audi
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_persists_relay_for_the_invoking_channel_and_audits() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4090,7 +4083,6 @@ async fn feed_add_persists_relay_for_the_invoking_channel_and_audits() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_deletes_present_and_reports_missing() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-keep", "rss").await;
@@ -4204,7 +4196,6 @@ async fn feed_remove_reply(db: &TestDb, id: &str) -> (String, MockRest) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_with_pending_delivery_refuses_and_retains_evidence() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-pending", "rss").await;
@@ -4252,7 +4243,6 @@ async fn feed_remove_with_pending_delivery_refuses_and_retains_evidence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_with_only_delivered_delivery_still_removes() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-settled", "rss").await;
@@ -4279,7 +4269,6 @@ async fn feed_remove_with_only_delivered_delivery_still_removes() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_foreign_id_reports_missing_and_retains_foreign_pending() {
     let db = TestDb::new().await;
     db.seed_feed("9999", "feed-foreign", "rss").await;
@@ -4316,7 +4305,6 @@ async fn feed_remove_foreign_id_reports_missing_and_retains_foreign_pending() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_list_is_scoped_to_the_configured_guild() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-own", "rss").await;
@@ -4365,7 +4353,6 @@ fn patch_contents(mock: &MockRest) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_plan_errors_write_nothing() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4496,7 +4483,6 @@ fn feed_inspect_interaction(id: &str) -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_delete_store_failure_audits_one_rejected_row() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-drop", "rss").await;
@@ -4544,7 +4530,6 @@ async fn feed_remove_delete_store_failure_audits_one_rejected_row() {
 /// finds nothing either way, and the copy must not oracle foreign relays.
 /// Invalid ids and store failures refuse distinctly (see below).
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_inspect_absent_and_foreign_ids_refuse_without_mutation() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-own", "rss").await;
@@ -4575,7 +4560,6 @@ async fn feed_inspect_absent_and_foreign_ids_refuse_without_mutation() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_failed_defer_leaves_store_untouched() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, vec![404]).await;
@@ -4609,7 +4593,6 @@ async fn feed_failed_defer_leaves_store_untouched() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_create_persists_one_shot_for_the_invoking_channel_and_audits() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4655,7 +4638,6 @@ async fn schedule_create_persists_one_shot_for_the_invoking_channel_and_audits()
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_create_rejects_invalid_input_and_audits_rejected() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4747,7 +4729,6 @@ async fn invoke_schedule_list(runtime: &Arc<CommandRuntime>, page: Option<i64>) 
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_deletes_by_unique_prefix_and_refuses_ambiguous() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "abc111").await;
@@ -4921,7 +4902,6 @@ async fn schedule_remove_invalid_ids_refuse_before_database_access() {
 /// disposable database. Stored rows and audit rows are unchanged until the
 /// valid-prefix control deletes exactly one row.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_invalid_ids_leave_store_untouched() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "keep111").await;
@@ -5183,7 +5163,6 @@ fn schedule_create_interaction() -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_delete_store_failure_audits_one_rejected_row() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "xyz999").await;
@@ -5289,7 +5268,6 @@ async fn schedule_store_failures_on_dead_pool_reply_safely() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_failed_defer_leaves_store_untouched() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, vec![404]).await;
@@ -5643,7 +5621,6 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
 /// Requires the disposable agent-testdb/CI Postgres service (same as the
 /// gateway suite — never the runtime DATABASE_URL).
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     use std::collections::HashMap;
 
@@ -5652,7 +5629,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     use two_bot_core::custom_commands::PutCommandInput;
 
     use crate::automod_gateway::WorkerVerdict;
-    use crate::command_runtime::LANE_MESSAGES;
+    use crate::command_runtime::LANE_TEXT_COMMANDS;
     use crate::gateway::worker_prefix_trigger;
     use crate::gateway_commands::GatewayCommandConfig;
 
@@ -5757,7 +5734,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     );
     assert!(
         runtime.dispatch_with_verdict(&accept_event, accept_trigger.expect("accept dispatches")),
-        "accept admits on the message lane"
+        "accept admits on the text command lane"
     );
     assert!(
         runtime.dispatch_with_verdict(
@@ -5767,7 +5744,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
         "unscreened create still admits; the missing verdict refuses it"
     );
     wait_for(
-        || runtime.lane_in_flight(LANE_MESSAGES) == 0,
+        || runtime.lane_in_flight(LANE_TEXT_COMMANDS) == 0,
         "verdict prefix work settles",
     )
     .await;
@@ -5940,7 +5917,6 @@ fn deletion_status_and_receipt_accept_only_a_nested_request_id_string() {
 /// switches; `opt-in` clears suppression; the other member's rows survive
 /// throughout. Every step defers once and completes with one ephemeral edit.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispatch() {
     use two_bot_cutover::db::{CutoverDb, FunnelWrite};
 
@@ -6163,7 +6139,6 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
 /// the completed receipt. Completion is synthesized only inside this disposable
 /// database so the test does not enable retention execution or run the scheduler.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
     let db =
@@ -6346,7 +6321,6 @@ async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker()
 /// cooldown restores the full purge. Receipt count is the observable proxy:
 /// every purge writes exactly one receipt, every skipped purge writes none.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn privacy_command_repeat_opt_out_skips_purge_and_cooldown_blocks_rapid_reopt() {
     use two_bot_cutover::db::{CutoverDb, FunnelWrite};
 
@@ -6582,6 +6556,94 @@ async fn voice_ballot_and_beacon_buttons_stay_silent() {
     mock.shutdown().await;
 }
 
+/// The voice sink answers these, so a burst must not take this member's
+/// command slots or draw a second, busy reply.
+#[tokio::test]
+async fn voice_button_bursts_never_enter_the_command_lane() {
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let mut voice_gates = gates(true, true);
+    voice_gates.voice = true;
+    let runtime = runtime_without_db(voice_gates, true, origin);
+    runtime.enable_lobby_beacon();
+    for custom_id in ["votekick:7000000111222333444:yes", "two:beacon:role:4"] {
+        let button = stale_unknown_component(custom_id, ComponentType::Button, Vec::new());
+        let event = Event::InteractionCreate(Box::new(InteractionCreate(button)));
+        for press in 0..=crate::interaction_admission::PER_USER_IN_FLIGHT {
+            assert!(runtime.dispatch(&event), "{custom_id} press {press}");
+        }
+    }
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+}
+
+/// The lobby service runs its own flow for these, so a second flow here would
+/// count one use twice.
+#[tokio::test]
+async fn only_lobby_controls_the_lobby_service_owns_skip_the_command_lane() {
+    let press = || stale_unknown_component("two:beacon:role:4", ComponentType::Button, Vec::new());
+    let lobby = || {
+        [
+            slash("quiet", Some(CHANNEL), Vec::new()),
+            slash("lobby-note", Some(CHANNEL), Vec::new()),
+            press(),
+        ]
+    };
+    let foreign_app = lobby().map(|mut interaction| {
+        interaction.application_id = Id::new(9999);
+        interaction
+    });
+    let foreign_guild = lobby().map(|mut interaction| {
+        interaction.guild_id = Some(Id::new(3333));
+        if let Some(InteractionData::ApplicationCommand(command)) = &mut interaction.data {
+            command.guild_id = Some(Id::new(3333));
+        }
+        interaction
+    });
+    for (case, enabled, interactions, expected) in [
+        ("owned", true, lobby(), 0),
+        ("lobby controls off", false, lobby(), 3),
+        ("another application", true, foreign_app, 3),
+        ("another server", true, foreign_guild, 3),
+    ] {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let mut voice_gates = gates(true, true);
+        voice_gates.voice = true;
+        let pool_wait = Duration::from_millis(50);
+        let runtime = runtime_with_refused_pool(voice_gates, true, origin, pool_wait);
+        runtime.set_identity(1111, 1111);
+        if enabled {
+            runtime.enable_lobby_beacon();
+        }
+        let capture = crate::logging::Capture::default();
+        let _default =
+            tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+        let completed = || {
+            let lines = capture.lines();
+            let done = lines
+                .iter()
+                .filter(|line| line["msg"] == "interaction_completed");
+            done.count()
+        };
+        // Another member's command, admitted last, so its completion ends the wait.
+        let mut last = slash("no-such-command", Some(CHANNEL), Vec::new());
+        last.member.as_mut().expect("guild member").user = Some(user(89, false));
+        for interaction in interactions.into_iter().chain([last]) {
+            let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+            assert!(runtime.dispatch(&event), "{case}");
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while completed() <= expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: {} completions", completed()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(completed(), expected + 1, "{case}");
+        mock.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn bot_only_on_member_user_stays_silent() {
     let (mock, origin) = MockRest::start(Vec::new()).await;
@@ -6784,7 +6846,6 @@ async fn music_ingress_decision_survives_a_republication() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
     use crate::guild_event_tools::execute;
     use two_bot_core::guild_event_tools::COMMAND;
@@ -6878,7 +6939,6 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     use crate::guild_event_tools::execute;
     use two_bot_core::guild_event_tools::COMMAND;
@@ -7099,4 +7159,378 @@ async fn moderation_recent_unavailable_shows_its_reference_and_a_refusal_does_no
     let (reply, completed) = run(slash("moderation-recent", Some(CHANNEL), vec![page])).await;
     assert!(!reply.is_empty() && !reply.contains("Ref:"), "{reply}");
     assert_eq!(completed["outcome"], "ok");
+}
+
+/// Verified staff whose `/moderation-recent` ledger read fails see the flow's
+/// exact `Ref:` and the flow completes `failed`. A live permission refusal over
+/// the same broken ledger stays plain.
+#[tokio::test]
+async fn moderation_recent_ledger_failure_shows_its_reference_and_a_refusal_does_not() {
+    let run = |actor_roles: serde_json::Value| async move {
+        let mut script = vec![RestResponse::status(200)];
+        script.extend(authority_reads(false));
+        script.pop();
+        script.push(scripted_json(
+            serde_json::json!({"user": {"id": "88", "bot": false}, "roles": actor_roles}),
+        ));
+        let (mock, origin) = MockRest::start_script(script).await;
+        let pool = lazy_pool();
+        pool.close().await;
+        let runtime = runtime_with_member(member_gates(), origin, pool);
+        let mut interaction = slash("moderation-recent", Some(CHANNEL), Vec::new());
+        interaction.member.as_mut().unwrap().permissions = Some(Permissions::MODERATE_MEMBERS);
+        let result = flow_edit(&mock, &interaction, runtime.on_interaction(&interaction)).await;
+        mock.shutdown().await;
+        (interaction.id.get(), result)
+    };
+
+    let (id, (reply, completed)) = run(serde_json::json!(["101"])).await;
+    let reference = two_bot_core::reference::Reference::from_snowflake(id);
+    assert_eq!(
+        reply,
+        format!("Recent moderation actions are not available right now. Please try again shortly.\n-# Ref: {reference}")
+    );
+    assert_eq!(completed["outcome"], "failed");
+    assert_eq!(completed["ref"], reference.to_string());
+
+    let (_, (reply, completed)) = run(serde_json::json!([])).await;
+    assert_eq!(reply, RouterRefusal::ModerationRecentPermission.message());
+    assert_eq!(completed["outcome"], "ok");
+}
+
+/// `/game-price` over the shared TWO examples (test/fixtures/two, consumed unchanged).
+mod game_price_two_examples {
+    use super::*;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use two_bot::game_price::PriceLookup;
+
+    const EXAMPLES: &str = include_str!("../tests/fixtures/two/examples.json");
+    const RECORDED: &str = include_str!("../tests/fixtures/two/bot_price_replies.json");
+
+    fn parse(text: &str) -> Value {
+        serde_json::from_str(text).expect("fixture")
+    }
+
+    fn text(value: &Value) -> &str {
+        value.as_str().expect("string field")
+    }
+
+    fn offer_key(case: &Value) -> String {
+        format!("{}:{}", text(&case["store"]), text(&case["productId"]))
+    }
+
+    fn game<'a>(examples: &'a Value, id: &Value) -> &'a Value {
+        let games = examples["games"].as_array().expect("games");
+        games.iter().find(|game| game["id"] == *id).expect("game")
+    }
+
+    /// The Game Data API's search and US prices routes. Each game's lowest summary spans
+    /// all of its offers, as the API's does. `update` picks the Steam alert observation;
+    /// `labelled` sends each offer's `edition` and `platform`, as a legacy response does not.
+    fn api(examples: &Value, labelled: bool, update: usize, uri: &str) -> Option<String> {
+        if uri.contains("/v1/games?q=") {
+            let games: Vec<Value> = examples["games"]
+                .as_array()?
+                .iter()
+                .map(|game| json!({"id": game["id"], "display": {"name": game["name"]}}))
+                .collect();
+            return Some(json!({ "data": games }).to_string());
+        }
+        let id = uri
+            .split("/v1/games/")
+            .nth(1)?
+            .strip_suffix("/prices?region=us")?;
+        let alert = &examples["alert"];
+        let rows = examples["match"]
+            .as_array()?
+            .iter()
+            .map(|case| (case, &case["expected"]))
+            .chain([(alert, &alert["updates"][update]["expected"])])
+            .filter(|(case, _)| case["gameId"] == id);
+        let offers: Vec<Value> = rows
+            .map(|(case, expected)| {
+                let product = case["productId"].as_str().unwrap_or_default();
+                let (name, url) = if case["store"] == "steam" {
+                    (
+                        "Steam",
+                        format!("https://store.steampowered.com/app/{product}/"),
+                    )
+                } else {
+                    let url = format!("https://www.microsoft.com/store/productId/{product}");
+                    ("Microsoft Store", url)
+                };
+                let price = (!expected["finalMinor"].is_null()).then(
+                    || json!({"currency": case["currency"], "finalMinor": expected["finalMinor"]}),
+                );
+                let mut offer = json!({"region": case["region"], "store": case["store"],
+                    "productId": product, "storeName": name, "storeUrl": url,
+                    "status": expected["status"], "price": price,
+                    "checkedAt": expected["checkedAt"]});
+                if labelled {
+                    offer["edition"] = case["edition"].clone();
+                    offer["platform"] = case["platform"].clone();
+                }
+                offer
+            })
+            .collect();
+        let lowest = offers
+            .iter()
+            .filter(|offer| !offer["price"].is_null())
+            .min_by_key(|offer| offer["price"]["finalMinor"].as_u64())
+            .map(|offer| {
+                json!({"store": offer["store"], "productId": offer["productId"],
+                    "finalMinor": offer["price"]["finalMinor"]})
+            });
+        let slug = text(&game(examples, &json!(id))["slug"]);
+        Some(
+            json!({"data": {"id": id, "igdb_url": format!("https://www.igdb.com/games/{slug}"),
+                "offers": offers, "summary": [{"region": "us", "currency": "USD",
+                    "exponent": 2, "lowest": lowest, "historicalLow": null}]}})
+            .to_string(),
+        )
+    }
+
+    /// One member's `/game-price`, from the interaction to the edited reply.
+    async fn ask(title: &str, offer: Option<&str>, update: usize) -> String {
+        ask_with(true, title, offer, update).await
+    }
+
+    /// `labelled: false` is a legacy response, without edition or platform.
+    async fn ask_with(labelled: bool, title: &str, offer: Option<&str>, update: usize) -> String {
+        let examples = parse(EXAMPLES);
+        let answer = move |uri: &str| api(&examples, labelled, update, uri);
+        ask_api(title, offer, answer).await
+    }
+
+    async fn ask_api(
+        title: &str,
+        offer: Option<&str>,
+        answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> String {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let runtime = runtime_without_db(gates(false, false), false, origin);
+        runtime.enable_game_price(PriceLookup::offline(answer));
+        // Discord accepting the registry is what hands `/game-price` to the runtime.
+        runtime.publish_registry(Some(1111)).await;
+        let string = |value: &str| CommandOptionValue::String(value.to_owned());
+        let mut options = vec![option("title", string(title))];
+        options.extend(offer.map(|offer| option("offer", string(offer))));
+        runtime
+            .on_interaction(&slash("game-price", Some(5), options))
+            .await;
+        let requests = mock.requests();
+        let edit = requests
+            .iter()
+            .find(|r| r.method == "PATCH")
+            .expect("reply");
+        let reply: Value = serde_json::from_slice(&edit.body).expect("reply body");
+        mock.shutdown().await;
+        reply["content"].as_str().expect("content").to_owned()
+    }
+
+    #[tokio::test]
+    async fn each_selected_offer_replies_with_its_own_game_labels_and_quote() {
+        assert_eq!(
+            hex::encode(Sha256::digest(EXAMPLES)),
+            "59bb2644f7a861d9b9148bcdb1e227284059ead0cde04d91d82841a0b299fede",
+            "A1 examples are consumed unchanged"
+        );
+        let examples = parse(EXAMPLES);
+        let recorded = parse(RECORDED);
+        let cases = examples["match"].as_array().expect("cases");
+        assert_eq!(recorded.as_array().expect("recorded").len(), cases.len());
+        for (case, recorded) in cases.iter().zip(recorded.as_array().expect("recorded")) {
+            assert_eq!(recorded["case"], case["case"]);
+            // Cases A-D and E share a title; only the offer says which game is meant.
+            let game = game(&examples, &case["gameId"]);
+            let reply = ask(text(&game["name"]), Some(&offer_key(case)), 0).await;
+            let want = format!(
+                "{}\n[View on IGDB.com](https://www.igdb.com/games/{})\n",
+                text(&recorded["reply"]),
+                text(&game["slug"])
+            );
+            assert!(reply.starts_with(&want), "case {}: {reply}", case["case"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn unlabelled_steam_offer_reads_pc_and_other_stores_stay_unspecified() {
+        let steam = ask_with(false, "Kestrel Run", Some("steam:9900001"), 0).await;
+        assert!(
+            steam.starts_with("**US price (USD): edition not specified, PC**\n$24.00 at [Steam]("),
+            "{steam}"
+        );
+        let xbox = ask_with(false, "Drift Vale", Some("xbox:9NDRIFTVALEB"), 0).await;
+        assert!(
+            xbox.starts_with(
+                "**US price (USD): edition not specified, platform not specified**\n\
+                 $24.00 at [Microsoft Store]("
+            ),
+            "{xbox}"
+        );
+    }
+
+    #[tokio::test]
+    async fn steam_alert_missing_app_and_lowest_price_lookups() {
+        const HEADING: &str = "**US price (USD): edition not specified, PC**\n";
+        const UNLISTED: &str = "**US price (USD)**\nPrice unavailable for this offer.";
+        for (update, price) in [(0, "$24.00"), (1, "$20.00")] {
+            let reply = ask("Kestrel Run", Some("steam:9900001"), update).await;
+            assert!(
+                reply.starts_with(&format!("{HEADING}{price} at [Steam](")),
+                "{reply}"
+            );
+        }
+        // An unknown app ID, and another game's offer, never borrow a price.
+        for (title, offer) in [
+            ("Kestrel Run", "steam:9900002"),
+            ("Kestrel Run", "xbox:9NDRIFTVALEB"),
+        ] {
+            let reply = ask(title, Some(offer), 0).await;
+            assert!(reply.starts_with(UNLISTED), "{reply}");
+            assert!(!reply.contains('$'), "{reply}");
+        }
+
+        let lowest = ask("Kestrel Run", None, 0).await;
+        assert!(
+            lowest.starts_with("**US prices (USD)**\nCurrent lowest price: $24.00 at [Steam]("),
+            "{lowest}"
+        );
+        assert!(ask("Drift Vale", None, 0)
+            .await
+            .starts_with("No unique game matched."));
+        assert_eq!(
+            ask("Drift Vale", Some("9NDRIFTVALEB"), 0).await,
+            "Enter the offer as store:product-id, for example steam:620."
+        );
+    }
+
+    #[tokio::test]
+    async fn labels_come_only_from_the_exact_offer_and_are_never_guessed() {
+        // Case B's offer with the given label fields, behind two decoys that share its
+        // product ID in another region and another store.
+        async fn heading(fields: Value) -> String {
+            let examples = parse(EXAMPLES);
+            let reply = ask_api("Drift Vale", Some("xbox:9NDRIFTVALEB"), move |uri| {
+                let mut body = parse(&api(&examples, false, 0, uri)?);
+                let Some(offers) = body["data"].get_mut("offers").and_then(Value::as_array_mut)
+                else {
+                    return Some(body.to_string());
+                };
+                if let Some(at) = offers.iter().position(|o| o["productId"] == "9NDRIFTVALEB") {
+                    for (key, value) in fields.as_object()? {
+                        offers[at][key] = value.clone();
+                    }
+                    let target = offers[at].clone();
+                    for (key, value) in [("region", "gb"), ("store", "steam")] {
+                        let mut decoy = target.clone();
+                        decoy[key] = json!(value);
+                        decoy["edition"] = json!("decoy");
+                        decoy["platform"] = json!("decoy");
+                        offers.insert(0, decoy);
+                    }
+                }
+                Some(body.to_string())
+            })
+            .await;
+            let (heading, rest) = reply.split_once('\n').expect("heading");
+            assert!(rest.starts_with("$24.00 at [Microsoft Store]("), "{reply}");
+            heading.to_owned()
+        }
+        for (fields, want) in [
+            (json!({}), "edition not specified, platform not specified"),
+            (
+                json!({"edition": null, "platform": null}),
+                "edition not specified, platform not specified",
+            ),
+            (
+                json!({"edition": "deluxe"}),
+                "deluxe edition, platform not specified",
+            ),
+            (
+                json!({"platform": "console"}),
+                "edition not specified, console",
+            ),
+            (
+                json!({"edition": "", "platform": "**@everyone**"}),
+                "edition not specified, platform not specified",
+            ),
+        ] {
+            assert_eq!(
+                heading(fields.clone()).await,
+                format!("**US price (USD): {want}**"),
+                "{fields}"
+            );
+        }
+    }
+}
+
+/// A `Ref:` would set a failed check-in apart from an opted-out one.
+#[tokio::test]
+async fn checkin_write_failure_adds_no_reference_to_the_shared_no_write_reply() {
+    const EVENT: u64 = 555_555_555_555_555_555;
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let json = |body: serde_json::Value| RestResponse {
+        body: Some(body.to_string()),
+        ..RestResponse::status(200)
+    };
+    let (mock, origin) = MockRest::start_script(vec![
+        RestResponse::status(204),
+        json(serde_json::json!({"id": EVENT.to_string(), "guild_id": GUILD_S, "status": 1})),
+        json(serde_json::json!({"user": {"id": "88"}, "roles": []})),
+    ])
+    .await;
+    let mut interaction = slash(
+        "attendance",
+        Some(CHANNEL),
+        vec![
+            option(
+                "event-occurrence",
+                CommandOptionValue::String(EVENT.to_string()),
+            ),
+            option("member", CommandOptionValue::User(Id::new(88))),
+        ],
+    );
+    interaction.member.as_mut().unwrap().permissions = Some(Permissions::MANAGE_EVENTS);
+    let Some(InteractionData::ApplicationCommand(data)) = interaction.data.as_mut() else {
+        unreachable!("slash fixture");
+    };
+    data.resolved = Some(
+        serde_json::from_value(serde_json::json!({
+            "users": {"88": {"id": "88", "username": "host", "discriminator": "0"}}
+        }))
+        .expect("resolved fixture"),
+    );
+    let router = two_bot_core::InteractionRouter::new(RouterGates {
+        configured_guild: Some(GUILD),
+        scorecard: true,
+        ..gates(false, false)
+    });
+    let executor = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
+    let pool = crate::tuning_test_support::closed_pool().await;
+    let classifier = two_bot_core::ClassifierConfig::default();
+    let work = async {
+        two_bot_discord::rsvp::handle_rsvp_interaction(
+            &router,
+            &pool,
+            &executor,
+            &classifier,
+            &interaction,
+        )
+        .await
+        .expect("check-in reply");
+    };
+    let (content, completed) = flow_edit(&mock, &interaction, work).await;
+    let edit: serde_json::Value =
+        serde_json::from_slice(&mock.requests().last().unwrap().body).unwrap();
+    assert_eq!(content, "", "no `Ref:` beside the embed");
+    assert_eq!(
+        edit["embeds"][0]["description"],
+        two_bot_core::checkin_not_recorded_text("88", &EVENT.to_string())
+    );
+    assert_eq!(completed["outcome"], "ok");
+    mock.shutdown().await;
 }

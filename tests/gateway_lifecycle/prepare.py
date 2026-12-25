@@ -2,8 +2,9 @@
 
 --run prepares the transient integration target, runs it through the bounded
 Cargo cache, then removes only that target. --prepare leaves it for hosted CI's
-ordinary workspace integration run. Never commit the generated target: doing
-so would freeze the implementation under test instead of reading live source.
+ordinary workspace integration run. Both list the target in the crate's Cargo.toml,
+because the crate turns off test discovery. Never commit the generated target or its
+entry: doing so would freeze the implementation under test instead of reading live source.
 """
 
 import argparse
@@ -14,6 +15,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = ROOT / "crates/bot/tests/gateway_lifecycle_generated.rs"
+MANIFEST = ROOT / "crates/bot/Cargo.toml"
+TESTS = "test = [\n"
+ENTRY = f'    {{ name = "{TARGET.stem}", path = "tests/{TARGET.name}" }},\n'
 
 
 def block(source, start):
@@ -64,6 +68,9 @@ def block(source, start):
 def prepare():
     if TARGET.exists():
         raise FileExistsError(f"refusing to overwrite {TARGET}")
+    manifest = MANIFEST.read_text()
+    if manifest.count(TESTS) != 1 or ENTRY in manifest:
+        raise ValueError(f"{MANIFEST} has no single test list without {TARGET.stem}")
     activity = (ROOT / "crates/bot/src/voice_rooms/game_activity.rs").read_text()
     gateway = (ROOT / "crates/bot/src/gateway.rs").read_text()
     onboarding = (ROOT / "crates/bot/src/onboarding.rs").read_text()
@@ -121,6 +128,7 @@ def prepare():
     except BaseException:
         TARGET.unlink()
         raise
+    MANIFEST.write_text(manifest.replace(TESTS, TESTS + ENTRY))
     print(f"Prepared {TARGET.relative_to(ROOT)} from current production source", flush=True)
 
 
@@ -141,6 +149,7 @@ def main():
         return result.returncode
     finally:
         TARGET.unlink()
+        MANIFEST.write_text(MANIFEST.read_text().replace(ENTRY, ""))
 
 
 if __name__ == "__main__":

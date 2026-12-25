@@ -68,6 +68,7 @@
 - [Room spec](voice-rooms.md)
 - [Conditions](voice-conditions-core.md)
 - [Presence facts](voice-presence.md)
+- [Member count](member-count.md)
 - [Config apply](voice-config-apply.md)
 - [Staging synthetic](voice-synthetic.md)
 - [Music spike](music-voice-node-spike.md)
@@ -78,6 +79,7 @@
 - [Slash smoke](staging-slash-smoke.md)
 - [Help](staging-help-embed-smoke.md)
 - [User flow](synthetic-user-flow.md)
+- [B3 probe reset](staging-music-b3-probe.md)
 
 ## Rollback and alerts
 
@@ -99,11 +101,6 @@
 
 Start with the [development runbook](operations/00_development.md),
 [contribution policy](../CONTRIBUTING.md), and [trademark policy](../TRADEMARK.md).
-
-Internal docs preserve architectural decisions, trust boundaries, conventions, and cross-cutting
-traps that the source alone does not explain. Most code changes do not need an internal
-documentation update. Follow the [documentation rules](../AGENTS.md#documentation) before adding
-anything.
 
 ### Internals (in reading order)
 

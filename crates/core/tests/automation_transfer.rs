@@ -2,7 +2,7 @@
 
 //! Opt-in database proof for automations import/export, restricted to
 //! agent-testdb or the CI service container.
-//! Run: cargo test -p two-bot-core --features db --test automation_transfer -- --ignored
+//! Run: cargo test -p two-bot-core --features db --test automation_transfer
 //! No DATABASE_URL or inherited application credentials are consulted.
 
 use serde_json::json;
@@ -78,7 +78,6 @@ async fn audit_rows(pool: &PgPool) -> Vec<(String, String, String, Option<String
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn import_applies_mee6_payload_and_refuses_live_collisions() {
     let pool = isolated_pool().await;
     let parsed = parse(&json!([
@@ -190,7 +189,6 @@ async fn import_applies_mee6_payload_and_refuses_live_collisions() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn import_skips_reserved_and_invalid_definitions() {
     let pool = isolated_pool().await;
     let parsed = parse(&json!([
@@ -215,7 +213,6 @@ async fn import_skips_reserved_and_invalid_definitions() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn import_overwrite_requires_the_capability() {
     let pool = isolated_pool().await;
     let seed = parse(&json!([{"command": "faq", "response": "A"}]));

@@ -12,6 +12,8 @@
 //! the same round. The database claim lease and the draw-row primary key are
 //! the backstop across restarts: a second draw of one round always fails
 //! closed (23505 or a lost claim), and a re-announce replays the stored row.
+//! Each winners post is claimed in the database before it is sent, so an
+//! announcement continues where it stopped and repeats no post.
 //!
 //! Mentions stay suppressed on every outbound message (house policy); the
 //! winners post carries `<@id>` text, the draw seed and the revealed nonce so
@@ -30,7 +32,7 @@ use two_bot_core::{
     },
 };
 
-use crate::{ActionExecutor, DiscordError};
+use crate::{ActionExecutor, CloseRefreshEdit, DiscordError};
 
 #[path = "giveaway_list.rs"]
 mod list;
@@ -223,7 +225,7 @@ impl GiveawayRuntime {
                 .await?
                 .is_none()
                 {
-                    return Ok("Giveaway is unknown or already closed.".into());
+                    return Ok("Giveaway is unknown, already closed, or mid-draw.".into());
                 }
                 if let Ok(Some(row)) = store::get_giveaway(&self.pool, &guild, &id).await {
                     if self.update(&row).await.is_err() {
@@ -597,9 +599,13 @@ impl GiveawayRuntime {
     }
 
     /// One due-scan tick: claim every due giveaway and draw under the claim,
-    /// then re-announce every drawn-but-unannounced row from its stored draw.
+    /// then continue every announcement that is still owed from its stored draw.
     /// A row that fails is released for the next tick; the tick reports
-    /// failure when any announcement did not deliver.
+    /// failure when any announcement did not deliver. Giveaways that are too
+    /// late to draw or announce, or whose winners may have been posted too long
+    /// ago to check, are left to staff, and the tick reports failure until staff
+    /// settle them. An unannounced draw from an older version waits for staff
+    /// too, but quietly.
     pub async fn tick(&self, guild: &str) -> Result<GiveawayTickSummary, GiveawayJobError> {
         let _effects = EFFECTS.lock().await;
         let mut summary = GiveawayTickSummary {
@@ -631,7 +637,19 @@ impl GiveawayRuntime {
                 Err(DrawError::Data) => failed = true,
             }
         }
-        for row in store::list_unannounced(&self.pool, guild, TICK_BATCH).await? {
+        let now = OffsetDateTime::now_utc();
+        let overdue = store::count_overdue_giveaways(&self.pool, guild, now).await?;
+        let held = store::count_held_announcements(&self.pool, guild, now).await?;
+        if overdue > 0 || held > 0 {
+            tracing::warn!(
+                guild_id = guild,
+                overdue,
+                held,
+                "giveaways wait for staff to draw or announce them; see the runbook"
+            );
+            failed = true;
+        }
+        for row in store::list_owed_announcements(&self.pool, guild, now, TICK_BATCH).await? {
             let draws = store::get_draws(&self.pool, guild, &row.id).await?;
             let Some(latest) = draws.last() else {
                 tracing::warn!(
@@ -883,9 +901,9 @@ impl GiveawayRuntime {
     }
 
     /// Announce from a stored draw row: edit the giveaway message first, then
-    /// post the winners (mentions, seed, revealed nonce), then mark. `true`
-    /// means delivered and marked (or marked by a racing worker); `false`
-    /// leaves `announced_at` NULL for the next tick. Never draws.
+    /// send the winners posts that are still missing (mentions, seed, revealed
+    /// nonce), then mark. `true` means delivered and marked; `false` leaves
+    /// `announced_at` NULL for the next tick. Never draws.
     async fn announce(&self, row: &GiveawayRow, draw: &GiveawayDrawRow) -> bool {
         let count = match store::entry_count(&self.pool, &row.guild_id, &row.id).await {
             Ok(count) => count,
@@ -900,10 +918,15 @@ impl GiveawayRuntime {
         };
         let mut shown = row.clone();
         shown.status = "drawn".to_owned();
-        if row.message_id != "pending" {
+        // A winners post without an answer went out after this edit. Its retry
+        // has little time, so do not spend that on the same edit again.
+        let edited = row.status == "drawn" && row.claim_token.is_some() && row.claimed_at.is_some();
+        if row.message_id != "pending" && !edited {
+            // Unlike `edit_message_with_components`, this frees the send lane
+            // for the winners post right after it.
             match self
                 .executor
-                .edit_message_with_components(
+                .edit_message_for_close_refresh(
                     &row.channel_id,
                     &row.message_id,
                     &render(&shown, count),
@@ -911,15 +934,16 @@ impl GiveawayRuntime {
                 )
                 .await
             {
-                Ok(()) => {}
-                Err(DiscordError::Rejected(_)) => {
+                CloseRefreshEdit::Edited => {}
+                CloseRefreshEdit::UnknownMessage
+                | CloseRefreshEdit::Retryable(DiscordError::Rejected(_)) => {
                     tracing::warn!(
                         guild_id = row.guild_id.as_str(),
                         giveaway_id = row.id.as_str(),
                         "giveaway announce edit refused; posting winners anyway"
                     );
                 }
-                Err(_) => {
+                CloseRefreshEdit::Retryable(_) => {
                     tracing::warn!(
                         guild_id = row.guild_id.as_str(),
                         giveaway_id = row.id.as_str(),
@@ -940,7 +964,7 @@ impl GiveawayRuntime {
                 Vec::new()
             }
         };
-        for post in winners_posts(
+        let posts = winners_posts(
             &row.prize,
             &winners,
             &draw.seed,
@@ -948,37 +972,65 @@ impl GiveawayRuntime {
             i64::from(draw.draw_no),
             draw.eligible_count,
             &draw.eligible_hash,
-        ) {
-            if self
-                .executor
-                .post_message(&row.channel_id, &post, None)
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    guild_id = row.guild_id.as_str(),
-                    giveaway_id = row.id.as_str(),
-                    "giveaway announce post failed; details withheld"
-                );
-                return false;
-            }
-        }
-        match store::mark_announced(
-            &self.pool,
-            &row.guild_id,
-            &row.id,
-            OffsetDateTime::now_utc(),
-        )
-        .await
-        {
-            Ok(_) => true,
+        );
+        match self.send_winners_posts(row, draw, &posts).await {
+            Ok(complete) => complete,
             Err(_) => {
                 tracing::warn!(
                     guild_id = row.guild_id.as_str(),
                     giveaway_id = row.id.as_str(),
-                    "giveaway announce mark failed; details withheld"
+                    "giveaway announce record failed; details withheld"
                 );
                 false
+            }
+        }
+    }
+
+    /// Send the winners posts from the first one that is still owed. A post
+    /// that Discord certainly refused stays owed. One without an answer keeps
+    /// its claim, and its fixed nonce makes Discord return the message it has.
+    async fn send_winners_posts(
+        &self,
+        row: &GiveawayRow,
+        draw: &GiveawayDrawRow,
+        posts: &[String],
+    ) -> Result<bool, sqlx::Error> {
+        loop {
+            let claimed_at = OffsetDateTime::now_utc();
+            let Some(index) = store::claim_winners_post(&self.pool, draw, claimed_at).await? else {
+                return Ok(false);
+            };
+            let Some(post) = posts.get(index) else {
+                // Staff found every post in the channel.
+                let now = OffsetDateTime::now_utc();
+                return store::finish_winners_post(&self.pool, draw, index, true, now).await;
+            };
+            let sent = self
+                .executor
+                .post_message_with_nonce(&row.channel_id, post, &post_nonce(draw, index))
+                .await;
+            if let Err(error) = sent {
+                tracing::warn!(
+                    guild_id = row.guild_id.as_str(),
+                    giveaway_id = row.id.as_str(),
+                    cause = error.cause(),
+                    "giveaway announce post failed; details withheld"
+                );
+                if error.proves_no_effect()
+                    || error.is_admission_blocked()
+                    || error.is_admission_storage()
+                {
+                    store::release_winners_post(&self.pool, draw, index, claimed_at).await?;
+                }
+                return Ok(false);
+            }
+            let last = index + 1 == posts.len();
+            let now = OffsetDateTime::now_utc();
+            if !store::finish_winners_post(&self.pool, draw, index, last, now).await? {
+                return Ok(false);
+            }
+            if last {
+                return Ok(true);
             }
         }
     }
@@ -1099,6 +1151,12 @@ fn winners_posts(
         first.push_str(&footer);
     }
     posts
+}
+
+/// The same for every attempt at one winners post, and different for any other
+/// post: a seed is unique to its round. Discord takes at most 25 characters.
+fn post_nonce(draw: &GiveawayDrawRow, post: usize) -> String {
+    format!("{:.22}{post:03}", draw.seed)
 }
 
 fn render(row: &GiveawayRow, count: i64) -> String {

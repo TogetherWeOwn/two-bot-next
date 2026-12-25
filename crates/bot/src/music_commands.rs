@@ -808,7 +808,8 @@ impl MusicControl for SignedMusic {
                         }
                         (Control::Lyrics(_), SessionReadback::Lyrics { description })
                             if description.encode_utf16().count() <= 1_650
-                                && !description.trim().is_empty() =>
+                                && !description.trim().is_empty()
+                                && description != LYRICS_UNAVAILABLE =>
                         {
                             Ok(Reply::Lyrics(description.into()))
                         }
@@ -1360,13 +1361,16 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
     }
 }
 
+const LYRICS_UNAVAILABLE: &str = "Lyrics unavailable right now";
+
 fn lyrics_embed(result: Option<Result<Reply, ControlError>>) -> Embed {
     let text = match &result {
         Some(Ok(Reply::Lyrics(description))) => description.expose(),
         None => NOT_IN_VOICE,
-        _ => "Lyrics unavailable right now",
+        _ => unconfirmed(LYRICS_UNAVAILABLE),
     };
-    ephemeral_reply_embed(EmbedKind::Default, "Music", text.to_owned())
+    let text = two_bot_discord::flow::reply_content(text).into_owned();
+    ephemeral_reply_embed(EmbedKind::Default, "Music", text)
 }
 
 fn playlist_page(rows: &[music_member::Playlist], requested: usize) -> String {

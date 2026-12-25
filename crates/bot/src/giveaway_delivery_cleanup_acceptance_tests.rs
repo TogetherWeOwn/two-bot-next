@@ -148,7 +148,6 @@ fn assert_neutralizing_payload(request: &RestRequest, posted: &Value) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_attachment_error_neutralizes_the_confirmed_message_without_repost() {
     let evidence = attachment_failure(200).await;
     assert_attachment_failure_reached(&evidence);
@@ -182,7 +181,6 @@ async fn giveaway_attachment_error_neutralizes_the_confirmed_message_without_rep
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_attachment_cleanup_forbidden_requires_truthful_inspection_guidance() {
     let evidence = attachment_failure(403).await;
     assert_attachment_failure_reached(&evidence);

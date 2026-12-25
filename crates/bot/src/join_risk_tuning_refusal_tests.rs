@@ -225,7 +225,6 @@ impl TestSchema {
 /// no settings tables, so the store refresh keeps the deployment values,
 /// exactly the boot-with-a-typo case.)
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn join_risk_runtime_refused_tuning_scores_nothing_and_posts_nothing() {
     let db = TestSchema::new().await;
     let store = JoinRiskStore::from_pool(db.pool.clone());

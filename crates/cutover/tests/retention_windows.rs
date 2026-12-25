@@ -120,6 +120,41 @@ async fn count(pool: &PgPool, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
+#[tokio::test]
+async fn guild_delete_names_the_bad_snowflake_and_accepts_the_valid_range() {
+    let pool = PgPool::connect_lazy("postgres://unused@localhost/unused").unwrap();
+    for (bad, expected) in [
+        (
+            "not-a-snowflake",
+            r#"invalid snowflake "not-a-snowflake": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+        (
+            "1234567890123456",
+            r#"invalid snowflake "1234567890123456": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+        (
+            "0123456789012345678",
+            r#"invalid snowflake "0123456789012345678": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+        (
+            "18446744073709551616",
+            r#"invalid snowflake "18446744073709551616": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+    ] {
+        match handle_guild_delete(&pool, bad, Some(true)).await {
+            Err(sqlx::Error::InvalidArgument(message)) => assert_eq!(message, expected),
+            other => panic!("{bad} must be refused, got {other:?}"),
+        }
+    }
+    for valid in [
+        "10000000000000000",
+        "9999999999999999999",
+        "18446744073709551615",
+    ] {
+        assert!(!handle_guild_delete(&pool, valid, Some(true)).await.unwrap());
+    }
+}
+
 /// Presence raw rows older than 30 days roll off; rows inside the window stay.
 #[tokio::test]
 async fn presence_raw_older_than_30d_purges_while_fresh_rows_survive() {
@@ -292,11 +327,11 @@ async fn cancelled_guild_purge_keeps_guild_rows() {
         "a real removal enqueues a purge"
     );
     assert!(
-        cancel_guild_purge(pool, GONE_GUILD).await.unwrap(),
+        cancel_guild_purge(pool, GONE_GUILD, None).await.unwrap(),
         "a rejoin cancels the queued purge"
     );
     assert!(
-        !cancel_guild_purge(pool, GONE_GUILD).await.unwrap(),
+        !cancel_guild_purge(pool, GONE_GUILD, None).await.unwrap(),
         "a second cancel removes nothing"
     );
 
@@ -970,6 +1005,14 @@ async fn moderation_expiry_ages_from_completion_and_skips_unparsable_timestamps(
           ('job-recent', 'g', '1', now(), 'test', 'done', now() - interval '40 months', now() - interval '1 month'),
           ('job-old', 'g', '2', now(), 'test', 'done', now() - interval '40 months', now() - interval '38 months'),
           ('job-open', 'g', '3', now(), 'test', 'cancelled', now() - interval '40 months', NULL);
+         INSERT INTO moderation_member_bans (request_id, guild_id, user_id, state, created_at, completed_at)
+         VALUES
+          ('ban-recent', 'g', '1', 'accepted', now() - interval '40 months', now() - interval '1 month'),
+          ('ban-old', 'g', '2', 'accepted', now() - interval '40 months', now() - interval '38 months');
+         INSERT INTO automod_delivery_claims (guild_id, message_id, delivery_kind, dry_run, request_hash, claimed_at, completed_at, result_json)
+         VALUES
+          ('g', 'claim-recent', 'create', FALSE, 'h', now() - interval '40 months', now() - interval '1 month', '{}'),
+          ('g', 'claim-old', 'create', FALSE, 'h', now() - interval '40 months', now() - interval '38 months', '{}');
          INSERT INTO automod_processed_messages (guild_id, message_id, user_id, processed_at)
          VALUES
           ('g', 'old', '1', (now() - interval '40 months')::text),
@@ -981,7 +1024,7 @@ async fn moderation_expiry_ages_from_completion_and_skips_unparsable_timestamps(
     .unwrap();
     let active = V12Cutover::from_setting(Some("2020-01-01T00:00:00Z"));
     let expected = ModerationSweep {
-        expired: 4,
+        expired: 6,
         unparsable: 3,
     };
     assert_eq!(
@@ -1008,6 +1051,14 @@ async fn moderation_expiry_ages_from_completion_and_skips_unparsable_timestamps(
         (
             "SELECT request_id FROM moderation_scheduled_unbans ORDER BY request_id",
             vec!["job-recent"],
+        ),
+        (
+            "SELECT request_id FROM moderation_member_bans ORDER BY request_id",
+            vec!["ban-recent"],
+        ),
+        (
+            "SELECT message_id FROM automod_delivery_claims ORDER BY message_id",
+            vec!["claim-recent"],
         ),
         (
             "SELECT message_id FROM automod_processed_messages ORDER BY message_id",

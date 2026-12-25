@@ -1039,6 +1039,7 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             .await?;
         }
     }
+    end_stay_proofs(&mut tx).await?;
     tx.commit().await?;
 
     let missing_member_ban_ownership = !manifest
@@ -1070,6 +1071,46 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         report.restored.insert((*table).to_owned(), count);
     }
     Ok(report)
+}
+
+/// End the proof of every stay, also in the queued welcomes and goodbyes. A
+/// restore or import can bring back the record of a member who was erased or
+/// opted out since, and nothing in the record says so. Discord may also send their
+/// join again into a session that is brought back, so no checkpoint stays trusted.
+pub async fn end_stay_proofs(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    for (table, column, statement) in [
+        (
+            "members",
+            "stay_proven",
+            "UPDATE members SET stay_proven = NULL WHERE stay_proven",
+        ),
+        // As text, because a payload that opens with a send marker has to keep it.
+        (
+            "gateway_onboarding_jobs",
+            "payload",
+            r#"UPDATE gateway_onboarding_jobs
+               SET payload = regexp_replace(payload, ',"proven_join_ms":[0-9]+', '')
+               WHERE payload LIKE '%"proven_join_ms"%'"#,
+        ),
+        (
+            "gateway_sessions",
+            "verified_checkpoint",
+            "UPDATE gateway_sessions SET verified_checkpoint = NULL",
+        ),
+    ] {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_attribute
+                            WHERE attrelid = to_regclass($1) AND attname = $2)",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+    }
+    Ok(())
 }
 
 /// The 0469 translation over archived legacy rows: per guild, a JSON object

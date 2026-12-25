@@ -25,6 +25,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_gateway_disconnects_total` | Observed transport losses funnelled through the shard supervisor (reconnect failures, close frames, invalid sessions, cold-resume IDENTIFY). Every disconnect must pair with a later RESUME or fresh READY in the same window; an unpaired disconnect means the gateway never came back |
 | `two_bot_gateway_missed_events_total` | Dispatches Discord assigned but this process never received (sequence gaps inside one session). Any nonzero increase over the watch window fails the zero-missed-events acceptance |
 | `two_bot_gateway_rsvp_refused_total` | RSVP interactions refused at reception because the in-flight RSVP bound (32) was exhausted: no prepare task spawned and nothing entered the serial drain. The dispatch advances with no RSVP completion instead of wedging the funnel, checkpoint or dispatch worker |
+| `two_bot_gateway_dispatch_waits_total` | Times the 64-event gateway dispatch queue was full, so reading from Discord paused until a slot freed. The queue keeps the events it has read, in order. A press can still be too late to answer (Discord allows 3 seconds). The counter shows neither how long a pause lasted nor whether events were lost; see [restart semantics](runbook.md#restart-semantics-durable-resume-not-full-state-recovery) |
 | `two_bot_onboarding_start_opens_total` | Private onboarding pickers successfully delivered from `#start-here`. Label-free process counter |
 | `two_bot_onboarding_start_completions_total` | Delivered game-role applies, clears or reachable session routes from the `#start-here` picker. Label-free process counter |
 | `two_bot_gateway_events_total{event}` | Received dispatches, including replays/duplicates, plus heartbeat ACKs and closes; fixed type allowlist, remainder `other` |
@@ -60,7 +61,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_job_runs_total{job,outcome}` | Completed attempts; outcome is `success` or `failure` (including returned errors, timeouts and isolated panics) |
 | `two_bot_job_last_success_timestamp_seconds{job}` | Last successful completion time in Unix seconds; zero means no success recorded |
 | `two_bot_job_consecutive_failures{job}` | Failed completions since the last success; resets to zero on success |
-| `two_bot_job_last_error_class{job,class}` | One-hot class of the last failed completion; clears on success; fixed 22 × 7 = 154 series |
+| `two_bot_job_last_error_class{job,class}` | One-hot class of the last failed completion; clears on success; fixed 24 × 7 = 168 series |
 | `two_bot_voice_operations_total{op,outcome}` | Finished room create/move/delete outcomes; `op` is `create`, `move` or `delete`, `outcome` is `success`, `category_full`, `discord`, `persistence`, `cancelled` or `refused` (create admission refused: cap or rolling burst); retries and 429 backoffs are not outcomes |
 | `two_bot_voice_reconcile_actions_total{action}` | Reconcile changes: newly queued deletes/ownership handoffs and actual access-state transitions; `action` is `delete_enqueued`, `suspended`, `resumed` or `succession_enqueued`. Repeated unchanged passes do not increment these counters |
 | `two_bot_voice_dead_letters_total{action}` | Queue writes that exhausted `QUEUE_MAX_ATTEMPTS` (10); `action` is `create`, `move`, `delete`, `companion`, `ownership`, `kick`, `rename`, `limit` or `other` |
@@ -90,7 +91,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_voice_join_occupancy_total{occupancy}` | Organic VOICE_STATE_UPDATE joins by humans already present in the target channel when the join arrived, excluding the joiner; `occupancy` is `0`, `1`, `2`, `3`, `4`, `5`, `6` or `7+` (`7+` caps the tail). Leaves, same-channel updates, pre-READY frames and mechanical transitions (creator/generator target or previous channel: creator join, generator join, bot move echo) are not samples; joins into the session lobby or permanent protected channels still sample; no member, channel or time labels, so hourly curves use `increase(...[1h])` and there is no per-event log line. Deliberately unwatched: distribution telemetry for capacity curves, no bucket is a fault; see the catalog |
 | `two_bot_voice_vote_kick_total{outcome}` | Vote-kick starts, refusals and terminal enforcements; `outcome` is `started`, a refusal code (`evidence_unavailable`, `not_a_room`, `initiator_not_occupant`, `target_not_occupant`, `self_target`, `protected_target`, `privileged_target`, `authority_unavailable`, `active_vote_exists`, `cooldown`, `initiator_limited`, `reused_vote_id`, `unknown_vote`, `wrong_vote_boundary`, `ineligible_voter`, `repeated_vote`, `invalid_time`), an enforcement code (`connect_denied_and_disconnected`, `connect_denied_target_absent`, `skipped_room_gone`, `skipped_target_protected`, `permission_missing`, `discord_error`, `gave_up`) or `other`; vote results (`passed`/`expired`/`cancelled`) are audit-only and never counted |
 | `two_bot_event_voice_tick_total{outcome}` | Event-voice T-15 ticks that stayed TBD, by website reason; `outcome` is `opens_soon`, `rate_limited`, `perm_denied`, `no_category`, `unavailable` or `other`. Every TBD tick counts once, including backoff-skipped ticks; `Ready` ticks record nothing here — the ticker card extends this same series with its ready/create family |
-| `two_bot_dispatch_drops_total{lane}` | Dispatch-lane saturation drops: every event refused because every attempted lane was full. `lane` is one of `messages`, `interactions`, `registry`, `privileged`, `busy`, `reactions` (see label allowlists below). The `reactions` lane additionally counts per-member fairness refusals: a reaction refused because its member already holds `PER_USER_IN_FLIGHT` reaction slots, even while the lane has free slots. A single-lane refusal counts its lane once; a privileged spill refused by both lanes counts both. Logs sample the first drop per 60 s per runtime, so bursts are O(1) lines with N counter increments. `dispatch_drops:<lane>` raises a ticket after growth in 3 consecutive completed keepalive sample windows; the first valid sample only establishes a baseline. A flat sample or counter reset clears the streak; missing/invalid samples break growth but never falsely resolve an active ticket. A single burst never pages. `reactions`-lane growth can reflect per-member fairness rather than an undersized lane. Dispatch refusals are not proof of gateway packet loss |
+| `two_bot_dispatch_drops_total{lane}` | Dispatch-lane saturation drops: every event refused because every attempted lane was full. `lane` is one of `messages`, `interactions`, `registry`, `privileged`, `busy`, `reactions` (see label allowlists below). Messages that start with `!` have their own 64 slots, and one refused there counts as `messages`. The `reactions` lane additionally counts per-member fairness refusals: a reaction refused because its member already holds `PER_USER_IN_FLIGHT` reaction slots, even while the lane has free slots. A single-lane refusal counts its lane once; a privileged spill refused by both lanes counts both. Logs sample the first drop per 60 s per runtime, so bursts are O(1) lines with N counter increments. `dispatch_drops:<lane>` raises a ticket after growth in 3 consecutive completed keepalive sample windows; the first valid sample only establishes a baseline. A flat sample or counter reset clears the streak; missing/invalid samples break growth but never falsely resolve an active ticket. A single burst never pages. `reactions`-lane growth can reflect per-member fairness rather than an undersized lane. Dispatch refusals are not proof of gateway packet loss |
 | `two_bot_raid_dropped_joins_total{reason}` | Joins not enqueued for raid observation; `reason` is exactly `queue_full` or `queue_closed`. Counts once per dropped join, not per alert. Both series start at zero and reset on process restart. No guild/member/error-text labels |
 | `two_bot_join_risk_dropped_joins_total{reason}` | Joins not enqueued for risk scoring; the same two reasons and reset semantics as the raid counter. These observer drops do not undo gateway persistence. No automatic retry or new alert rule; see [queue triage](runbook-observability.md#raid-and-join-risk-queue-drops) |
 | `two_bot_gateway_checkpoint_failures_total{stage}` | Failed gateway checkpoint commits from `apply_dispatch` and failed checkpoint clears: every failure stops the dispatch worker and is recorded on `operation`. `stage` is `pre_commit` (commit skipped after a funnel/leveling/acknowledgement failure) or `commit` (the durable store write itself failed); failure causes are never labels. Alert rule `gateway_checkpoint_failures` fires on any increase summed over every `stage` between consecutive keepalive samples (the first sample is baseline-only; the failing process lingers 75 s so a scrape lands before the restart resets the counter); unlike bursty dispatch drops, a single checkpoint failure stops the worker, so there is no benign-singleton case |
@@ -100,6 +101,12 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_moderation_enforcements_total{verb,outcome}` | Moderation enforcement terminal outcomes. `verb` is one of `ban`, `tempban`, `kick`, `timeout`, `warn`, `purge`, `slowmode`, `lockdown` or `unlock` (see label allowlists below). `outcome` is `success`, `refused`, `discord_error`, `storage_error` or `other`. Each terminal member/channel enforcement counts once; retries and rate-limit backoffs are not outcomes. The `moderation_enforcement_failures` rule tickets on any summed `discord_error`/`storage_error` increase (first sample is baseline-only, restarts re-baseline, missing family is no window); `success`, `refused` and `other` stay quiet |
 | `two_bot_community_facts_drain_failures_total{reason}` | Warn-and-continue community-facts drain failures in the gateway dispatch worker. `reason` is `error` (the facts writer returned an error) or `timeout` (the drain missed the dispatch deadline), or `other` (see label allowlists below). Each failed dispatch counts once; a committed drain counts nothing. The worker never stalls on this, and the scorecard fails closed on missing coverage. Alert rule `community_facts_drain_failures` raises a ticket after summed growth in 3 consecutive completed keepalive sample windows; the first valid sample only establishes a baseline. A flat sample or counter reset clears the streak; missing/invalid samples break growth but never falsely resolve an active ticket. A single failed drain never pages |
 | `two_bot_retention_replay_needed_total` | Skipped retention purges needing Operator replay: one per real guild removal whose purge-queue write hit the schema gap. Successful queue writes and rejoin-cancel skips never increment it. Label-free counter; resets on process restart, so pair it with the error log line. The `retention_replay_needed` rule tickets on any increase (first sample is baseline-only, restarts re-baseline, missing family is no window). No guild id, SQLSTATE or error text ever becomes a label |
+| `two_bot_retention_guild_purges_unconfirmed` | Queued server purges that the last retention run held because the bot may be in the server. Label-free gauge, set after every completed run and absent until the first one, so a restart cannot read as recovered. The `retention_purge_unconfirmed` rule pages while it is above 0 |
+| `two_bot_retention_guild_purges_overdue` | Server purges that passed their 72 hours before the last retention run committed its deletions, even if it finished them. One that waits because the bot is known to be in the server does not count. A server that comes back in time in the same run in which its deadline passes can count until the next run. The stored alert does not count it. Label-free gauge, set and absent like its unconfirmed sibling. The `retention_purge_overdue` rule pages while it is above 0 |
+| `two_bot_retention_deletions_overdue` | Member deletion requests that passed their 72 hours before the last retention run committed its deletions, even if it completed them. If 26 or more deadlines pass during the run and the database cannot count them after the commit, it shows 26 of them. Label-free gauge, set and absent like its siblings. The `retention_deletion_overdue` rule pages while it is above 0 |
+| `two_bot_retention_deletions_missed` | Member deletion requests that ever missed their 72 hours or may have, as the database has them. It includes those that still wait. Label-free gauge, read by every execute run that gets that far, also one that fails. If the query fails, the last count stays, so look at the log for `retention alert not recorded` before you take it for a new one. The Worker's read of the review list sets it too. Absent until the first query succeeds. A restore can swap two of them and leave the count as it was, so no rule reads a change. The `retention_deletion_missed` rule reads the list |
+| `two_bot_configured_guild_absent` | `1` if the bot is connected and Discord does not list the configured server for it, `0` if it does. An outage is `0`. Label-free gauge, set when READY lists the servers and when one comes or goes. Absent until the first READY. The `configured_guild_absent` rule pages while it is above 0 |
+| `two_bot_retention_alert_unrecorded` | `1` if the last retention run could not store what needs a review, or a server came back late since that run began and nothing took that down. `0` if the last run stored everything. Label-free gauge from the bot's memory, so it does not need the database. Set after every execute run, also one that failed or timed out, and by such a return. Absent until the first of them. The `retention_alert_unrecorded` rule pages while it is above 0 |
 | `two_bot_ticket_component_drops_total` | Ticket component interactions refused before spawning because the runtime held `MAX_TICKET_COMPONENT_IN_FLIGHT` (16) executions or the member held the per-member cap (3). One increment per refusal; admitted work never increments it. The refused interaction gets one ephemeral busy acknowledgement on the shared busy lane (or silence when that lane is also full); no ticket row, Discord effect beyond that callback, or recovery promise is produced for work never admitted. Label-free counter; resets on process restart, so pair it with the sampled `ticket_component_admission_saturated` warn line. No member id, token or interaction id ever becomes a label. Consumed by no alert rule; steady growth under load is expected backpressure, not paging |
 | `two_bot_audit_delivery_halt` | Audit mirror delivery-halt state for staleness evaluation: `1` while the persistent kill switch is engaged, `0` once cleared. Label-free gauge set once per readable `audit_retry` sweep from the store's `delivery_halt` read; an unreadable halt keeps the last reported state, and a halted sweep still counts as a job `success` (the sweep ran; it claimed nothing by design). The `audit_delivery_halt` rule tickets after 3 consecutive valid engaged samples (~2 minutes from first to third at the default cadence); `0` recovers once. A failed `audit_retry` attempt vetoes both transitions because the gauge may be retained from an earlier readable sweep. Missing/invalid samples break the streak, not an active ticket. Production alert forwarding stays off. No actor ID, timestamp, error text or row content ever reaches exposition |
 | `two_bot_event_store_consumer_lag_seconds` | Event-store consumer lag in seconds (`received_at` minus `event_time` for the newest observed capture row); `0` when unobserved. Label-free gauge; S1 exposes the series and its setter contract (last writer wins; non-finite or negative input clears to `0` so exposition stays a finite non-negative duration). The periodic store-read caller lands with the consumer slice, so until then the series reads `0` (unobserved), not "no lag". Alert rule `event_store_consumer_lag` tickets on sustained lag above 60 s (see below). No message, channel, user, dedup-key, content or body label ever reaches exposition |
@@ -188,7 +195,7 @@ attempt. Individual periodic jobs need no instrumentation. The current scheduled
 labels are `counter`, `rank`, `scheduled_events`, `presence_probe`,
 `community_scorecard`, `inactivity`, `audit_retry`, `self_role_recovery`, `feeds`,
 `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `retention`,
-`event_social`, `giveaway_countdown`, `giveaway_draw`, `settings` and `scheduled_messages`
+`event_social`, `retention_alerts`, `member_count`, `giveaway_countdown`, `giveaway_draw`, `settings` and `scheduled_messages`
 (the two 15 s tickers). The community, audit, recovery, feed, unban-sweep,
 automod-expiry, LFG lifecycle and ticker names may be parked by configuration.
 All allowlisted series are exposed from process startup at zero, even before the
@@ -215,13 +222,11 @@ job names share the `other` counters, timestamp and failure streak; an unknown
 success resets that shared streak, and `other` is now an unknown-name-only
 fallback: every registered producer has its own label.
 `feeds`, `self_role_recovery`, `member_unban_sweep`, `automod_expiry`, `lfg_sweep`,
-`retention`, `event_social`, `giveaway_countdown` and `giveaway_draw` have
+`retention`, `event_social`, `retention_alerts`, `member_count`, `giveaway_countdown` and `giveaway_draw` have
 independent counters, timestamps and streaks: success in any one cannot clear
-failures or change last-success in another or in `other`. Add new scheduled
-names to the compile-time allowlist, never to a dynamic label map. The
-supervisor fixture checks the current website/community, audit,
-scheduled-message, feed, self-role recovery, unban-sweep, automod-expiry and
-LFG lifecycle names against that allowlist.
+failures or change last-success in another or in `other`. The Worker also accepts a
+scrape without any `voice_heat`, `retention_alerts` or `member_count` series, so its other alerts keep
+working beside an older container.
 
 No scheduler or registration gate changes are implied by these labels. Feed
 supervisor cadence follows the live interval (boot default 300 s, range
@@ -358,7 +363,7 @@ as dynamic labels.
   `scheduled_events`, `settings`, `presence_probe`, `community_scorecard`,
   `inactivity`, `audit_retry`, `scheduled_messages`, `feeds`, `self_role_recovery`,
   `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `retention`,
-  `event_social`, `giveaway_countdown`, `giveaway_draw`, `other`; `outcome` is `success` or `failure`.
+  `event_social`, `retention_alerts`, `member_count`, `giveaway_countdown`, `giveaway_draw`, `other`; `outcome` is `success` or `failure`.
   `session_checkpoint` records successful durable gateway commits; zero means
   never run. `audit_retry` is the audit supervisor's 30 s retry sweep.
   `member_unban_sweep` is the 30 s unban sweep. `automod_expiry` is the 60 s
@@ -370,7 +375,7 @@ as dynamic labels.
 - `two_bot_job_last_error_class{job,class}` — `job` uses the list above;
   `class` is one of `database`, `rest`, `configuration`, `timeout`, `panic`,
   `feed` or `recovery_required` (the fixed `ErrorClass` variants). Each of the
-  22 jobs has one series per class (154 total); exactly the latest failure's class
+  24 jobs has one series per class (168 total); exactly the latest failure's class
   is `1`, and every class is `0` before a failure or after success. Unknown job
   names fold into `other`; class labels are fixed enum names, never error text.
 - `two_bot_voice_operations_total{op,outcome}` — `op` is `create`, `move`
@@ -454,7 +459,8 @@ as dynamic labels.
   `interactions`, `registry`, `privileged`, `busy` or `reactions`, in the
   bot's `DISPATCH_LIMITS` order (`crates/core/src/metrics.rs`
   `DISPATCH_LANES`). Recorded on every `spawn_first` saturation refusal,
-  including the busy-lane path, plus per-member fairness refusals on the
+  including the busy-lane path and the text command lane (counted as
+  `messages`), plus per-member fairness refusals on the
   `reactions` lane (the `dispatch_self_role_reaction` per-member cap, via the
   shared `record_drop` path); scope-shutdown refusals are not drops.
 - `two_bot_gateway_checkpoint_failures_total{stage}` — `stage` is
@@ -693,7 +699,8 @@ non-2xx stay 504. Auth failures are the route's indistinguishable 401; see
   (`duplicate_pool_registrations`, always present, `0` on unconfigured
   boots), event-store lag (`restorable_point`, `max_lag`: the largest
   per-table lag) and backfill progress (`tables_total`, `tables_at_point`:
-  tables whose lag is exactly 0), plus the build revision/id.
+  tables whose lag is exactly 0), plus the build revision/id. With `TWO_MEMBER_COUNT=1`
+  also `member_count` ([member-count.md](member-count.md)).
 - `GET /ops/gateway`: shard state (`unconfigured`/`armed`/`connected`/
   `draining`), gateway status, the last gateway-task failure, reconnect /
   resume / disconnect / missed-event counters, `last_ready_unix` and
@@ -828,6 +835,12 @@ exposition proxy, and ownership and bearer controls are unchanged.
   as a 500 Response, which is mapped to 504 without proxying its text, and
   a fetch or stream that ignores abort still settles at the deadline) and
   the upstream metrics body is capped at 128 KiB (larger → `502`, generic body).
+- Production readback: `gh workflow run production-metrics-readback.yml --ref main`
+  reads both `/ops/metrics` views once. It parses each page, because the Worker
+  answers `200` even when it decoded invalid bytes, and prints the UTC time, the
+  `/readyz` revision and `PASS` or `FAIL` per view, never a page. It refuses
+  redirects and fails if a deploy lands during the read. A pass describes the
+  printed revision, so check that it contains the change you are verifying.
 - Rules live in `wrangler/src/alert-rules.ts`; each links to a
   [runbook](runbook.md#metrics-alerts) section (a test enforces the anchors):
 
@@ -847,7 +860,7 @@ exposition proxy, and ownership and bearer controls are unchanged.
 | `ticker_stale:<job>` | 15 s ticker with no success for more than 10 minutes (never-succeeded is ignored) | [ticker stale](runbook.md#alert-ticker-stale) |
 | `receiver_refusals:<family>` | refused `two_bot_internal_actions_total` outcomes rising in 3 consecutive samples per family (first sample and restarts clear the streak) | [receiver refusals](runbook.md#alert-receiver-refusals) |
 | `dispatch_drops:<lane>` | **ticket**, not page: `two_bot_dispatch_drops_total{lane}` grows in 3 consecutive completed sample windows per bounded lane; first sample is baseline, flat/reset clears, missing/invalid retains active alerts | [dispatch drops](runbook.md#alert-dispatch-drops) |
-| `job_unknown_stale:<job>` | **ticket**, not page: job without a cadence entry with no success for more than 2 hours (never-succeeded is ignored) | [job unknown stale](runbook.md#alert-job-unknown-stale) |
+| `job_unknown_stale:<job>` | **ticket**, not page: job without a cadence entry with no success for more than 2 hours (never-succeeded is ignored, except for `retention`, whose last pass the Worker remembers across restarts) | [job unknown stale](runbook.md#alert-job-unknown-stale) |
 | `gateway_checkpoint_failures` | any increase of `two_bot_gateway_checkpoint_failures_total` summed over every `stage` between samples (first sample is baseline-only; the 75 s runtime linger leaves ~3 s margin over a 60 s tick plus two 6 s probes for a pre-exit scrape, the post-restart reset resolves) | [checkpoint failures](runbook.md#alert-checkpoint-failures) |
 | `voice_join_fast_burn` | creator-join budget (99.5% moved within 5 s) burning faster than 14.4x in both the 1 h and 5 min windows; each window requires at least 10 genuine joins and two bad moves; receive counts lag one scrape and incomplete post-restart windows stay inactive | [voice join fast burn](runbook.md#alert-voice-join-fast-burn) |
 | `voice_join_slow_burn` | **ticket**, not page: same budget burning faster than 6x in both the 6 h and 30 min windows, with the same per-window volume and bad-move floors (sustained grind the fast rule never catches) | [voice join slow burn](runbook.md#alert-voice-join-slow-burn) |
@@ -871,6 +884,13 @@ exposition proxy, and ownership and bearer controls are unchanged.
 | `voice_queue_stall` | **ticket**, not page: `two_bot_voice_queue_oldest_age_seconds` past 120 s (matches the in-process stuck horizon; the sibling keeps the age climbing through a hang); at or below clears, missing/invalid holds | [voice queue stall](runbook.md#alert-voice-queue-stall) |
 | `gateway_drain_skips` | **ticket**, not page: any increase of `two_bot_gateway_drain_skips_total` between valid samples; first sample and resets baseline, missing/invalid family retains the baseline without a window verdict. A flat sample resolves; forwarding/deployment is outside this slice | [gateway drain skips](runbook.md#alert-gateway-drain-skips) |
 | `retention_replay_needed` | **ticket**, not page: any increase of `two_bot_retention_replay_needed_total` between samples (first sample is baseline-only, restarts re-baseline, missing family is no window) | [retention replay needed](runbook.md#alert-retention-replay-needed) |
+| `retention_purge_unconfirmed` | `two_bot_retention_guild_purges_unconfirmed` above 0 on any valid sample; a valid 0 clears, missing/invalid holds | [retention purge unconfirmed](runbook.md#alert-retention-purge-unconfirmed) |
+| `retention_purge_overdue` | `two_bot_retention_guild_purges_overdue` above 0 on any valid sample; a valid 0 clears, missing/invalid holds. While `retention_purge_unconfirmed` fires too, the message says that at least one removal is unverified | [retention purge overdue](runbook.md#alert-retention-purge-overdue) |
+| `retention_deletion_overdue` | `two_bot_retention_deletions_overdue` above 0 on any valid sample; a valid 0 clears, missing/invalid holds | [retention deletion overdue](runbook.md#alert-retention-deletion-overdue) |
+| `retention_deletion_missed:<review IDs>` | The bot's private list `/ops/deletion-reviews` has a review that the Worker does not know. The Worker keeps each until a person closes it, repeats the notice until Discord has it, and logs each once. It is an event, so no RESOLVED follows | [retention deletion missed](runbook.md#alert-retention-deletion-missed) |
+| `retention_deletion_reviews_unread` | `two_bot_retention_deletions_missed` above 0 while that list could not be read for 3 turns in a row; the next read clears | [retention deletion reviews unread](runbook.md#alert-retention-deletion-reviews-unread) |
+| `configured_guild_absent` | `two_bot_configured_guild_absent` above 0 on any valid sample; a valid 0 clears, missing/invalid holds | [configured guild absent](runbook.md#alert-configured-guild-absent) |
+| `retention_alert_unrecorded` | `two_bot_retention_alert_unrecorded` above 0 on any valid sample; a valid 0 clears, missing/invalid holds | [retention alert unrecorded](runbook.md#alert-retention-alert-unrecorded) |
 | `voice_dispatch_timeouts` | **ticket**, not page: any increase of `two_bot_voice_dispatch_timeouts_total` between samples (first sample is baseline-only, restarts re-baseline, missing family is no window) | [voice dispatch timeouts](runbook.md#alert-voice-dispatch-timeouts) |
 | `voice_watchdog_stucks` | **ticket**, not page: any increase of `two_bot_voice_watchdog_stucks_total` between samples (first sample is baseline-only, restarts re-baseline, missing family is no window) | [voice watchdog stucks](runbook.md#alert-voice-watchdog-stucks) |
 | `voice_halt_recoveries` | **ticket**, not page: any increase of `two_bot_voice_halt_recoveries_total` between samples (first sample is baseline-only, restarts re-baseline, missing family is no window) | [voice halt recoveries](runbook.md#alert-voice-halt-recoveries) |
@@ -955,8 +975,8 @@ three completed failures; `feeds` does the same subject to the skipped-tick cave
 above. A sweep with no completions is covered only by the coarse 2-hour
 fallback, not a precise cadence.
 `wrangler/test/alert-job-catalog.test.ts` checks website/community cadence
-catalogs and direct feed/self-role/unban-sweep/automod-expiry job producers.
-It fails when a registered producer is absent from `JOBS` or a `JOBS` label
+catalogs and reads every other supervised job name from `crates/bot/src`.
+It fails when a supervised job is absent from `JOBS` or a `JOBS` label
 has neither a matching cadence, ticker_stale coverage, nor a reasoned
 unknown-stale entry. Only a cadence, ticker coverage, or event-driven exclusion
 in `wrangler/src/alert-rules.ts` retires the fallback; a reasoned note alone does

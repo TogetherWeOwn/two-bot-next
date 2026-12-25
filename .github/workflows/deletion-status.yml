@@ -1,0 +1,98 @@
+name: deletion-status
+
+# Read-only counts for scripts/deletion_status.py: the two deletion queues and
+# level role choices, or what the first community_facts expiry deletes. This
+# repository is public, so its logs and artifacts are too: the counts leave the
+# job only as a fixed-size message sealed to the caller's one-use key.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Database to read
+        type: choice
+        options: [staging, production]
+        required: true
+      recipient:
+        description: One-use certificate from scripts/deletion_status.py
+        type: string
+        required: true
+      report:
+        description: What to count
+        type: choice
+        options: [deletion-status, community-facts]
+        default: deletion-status
+
+permissions: {}
+
+concurrency:
+  group: deletion-status-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      # Admins already control this Environment; write access alone must not open the counts.
+      - name: Only a repository admin may read the counts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_TRIGGERING_ACTOR/permission" --jq .permission)"
+          test "$role" = admin
+
+  read:
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    environment:
+      name: ${{ inputs.target }}-migrate-plan
+      deployment: false
+    container:
+      image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the plan runner
+        run: cargo build -p two-bot-cutover --bin staging-migrate --locked
+
+      - name: Read and seal the counts
+        env:
+          TARGET: ${{ inputs.target }}
+          REPORT: ${{ inputs.report }}
+          RECIPIENT: ${{ inputs.recipient }}
+          TWO_BOT_STAGING_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_STAGING_PLAN_DATABASE_URL }}
+          TWO_BOT_PRODUCTION_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
+          HOST: ${{ inputs.target == 'production' && vars.TWO_BOT_PRODUCTION_HOST || vars.TWO_BOT_STAGING_HOST }}
+          DATABASE: ${{ inputs.target == 'production' && vars.TWO_BOT_PRODUCTION_DATABASE || vars.TWO_BOT_STAGING_DATABASE }}
+          BRANCH_ID: ${{ inputs.target == 'production' && vars.TWO_BOT_PRODUCTION_BRANCH_ID || vars.TWO_BOT_STAGING_BRANCH_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$RECIPIENT" | base64 -d > recipient.pem
+          report="$(./target/debug/staging-migrate --target "$TARGET" "--$REPORT" \
+            --source-sha "$GITHUB_SHA" "--$TARGET-host" "$HOST" "--$TARGET-database" "$DATABASE" \
+            "--$TARGET-branch-id" "$BRANCH_ID" \
+            --recovery-evidence-ref deletion-status --acl-plan-ref deletion-status)"
+          # Pad first: the sealed size is public and would otherwise follow the counts.
+          printf '%-1024s' "$report" | openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+            -recip recipient.pem -keyopt rsa_padding_mode:oaep -out deletion-status.cms
+
+      - name: Upload the sealed counts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deletion-status
+          path: deletion-status.cms
+          if-no-files-found: error
+          retention-days: 1

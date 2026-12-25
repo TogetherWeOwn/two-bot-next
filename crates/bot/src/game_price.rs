@@ -15,6 +15,7 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use serde::Deserialize;
+use time::format_description::well_known::Rfc3339;
 use tokio::{
     sync::Mutex,
     time::{timeout, Instant},
@@ -127,6 +128,23 @@ impl Gda for LiveGda {
     }
 }
 
+type OfflineAnswer = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+struct OfflineGda(OfflineAnswer);
+
+impl std::fmt::Debug for OfflineGda {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OfflineGda")
+    }
+}
+
+impl Gda for OfflineGda {
+    fn get(&self, uri: String) -> BoxFuture<'_, Result<Bytes, UpstreamError>> {
+        let body = (self.0)(&uri).map(Bytes::from);
+        Box::pin(async move { body.ok_or_else(|| Failure::Unavailable.into()) })
+    }
+}
+
 /// Process-wide lookup budget and short-lived response cache shared by all guild requests.
 pub struct PriceLookup {
     gda: Box<dyn Gda>,
@@ -134,9 +152,12 @@ pub struct PriceLookup {
     in_flight: Mutex<()>,
 }
 
+/// Trimmed title, and the `store:product-id` halves when one offer was asked for.
+type CacheKey = (String, Option<(String, String)>);
+
 #[derive(Default)]
 struct Cache {
-    replies: HashMap<String, (Instant, Answer)>,
+    replies: HashMap<CacheKey, (Instant, Answer)>,
     next_miss: Option<Instant>,
 }
 
@@ -160,18 +181,29 @@ impl PriceLookup {
         let http = Client::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build(https);
-        Some(Self {
-            gda: Box::new(LiveGda {
-                http,
-                bearer: Secret::new(bearer),
-            }),
-            cache: Mutex::default(),
-            in_flight: Mutex::default(),
-        })
+        Some(Self::new(Box::new(LiveGda {
+            http,
+            bearer: Secret::new(bearer),
+        })))
     }
 
-    /// Answer a title lookup with currency and store attribution. Only title text crosses this boundary.
-    pub async fn reply(&self, title: &str, metrics: &Metrics) -> String {
+    fn new(gda: Box<dyn Gda>) -> Self {
+        Self {
+            gda,
+            cache: Mutex::default(),
+            in_flight: Mutex::default(),
+        }
+    }
+
+    /// Command tests only: `answer` stands in for the Game Data API, by request URI.
+    #[doc(hidden)]
+    pub fn offline(answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self::new(Box::new(OfflineGda(Box::new(answer))))
+    }
+
+    /// Answer a title lookup with currency and store attribution. `offer` (`store:product-id`)
+    /// narrows the answer to that one offer. Only title text crosses this boundary.
+    pub async fn reply(&self, title: &str, offer: Option<&str>, metrics: &Metrics) -> String {
         const CORRECTION: &str = "Enter a game title, without Discord mentions or IDs.";
         let title = title.trim();
         if title.is_empty() || title.encode_utf16().count() > GAME_PRICE_TITLE_LIMIT as usize {
@@ -188,7 +220,14 @@ impl PriceLookup {
         {
             return CORRECTION.into();
         }
-        let (reply, cache_hit) = self.cached(title, &key).await;
+        let offer = offer.map(str::trim);
+        let selected = offer.and_then(|offer| offer.split_once(':'));
+        if offer.is_some()
+            && !selected.is_some_and(|(store, id)| !store.is_empty() && !id.is_empty())
+        {
+            return "Enter the offer as store:product-id, for example steam:620.".into();
+        }
+        let (reply, cache_hit) = self.cached(title, &key, selected).await;
         let reply = reply.map(|mut reply| {
             reply.push_str(QUICKSTART_LINK);
             reply
@@ -197,10 +236,19 @@ impl PriceLookup {
         reply.unwrap_or_else(|error| error.message().into())
     }
 
-    async fn cached(&self, title: &str, normalized_title: &str) -> (Answer, bool) {
+    async fn cached(
+        &self,
+        title: &str,
+        normalized_title: &str,
+        selected: Option<(&str, &str)>,
+    ) -> (Answer, bool) {
+        let cache_key: CacheKey = (
+            title.to_owned(),
+            selected.map(|(store, product_id)| (store.to_owned(), product_id.to_owned())),
+        );
         let mut cache = self.cache.lock().await;
         cache.replies.retain(|_, (at, _)| at.elapsed() < TTL);
-        if let Some((_, reply)) = cache.replies.get(title) {
+        if let Some((_, reply)) = cache.replies.get(&cache_key) {
             return (reply.clone(), true);
         }
         let now = Instant::now();
@@ -212,7 +260,7 @@ impl PriceLookup {
         };
         cache.next_miss = Some(now + MISS_INTERVAL);
         drop(cache);
-        let result = timeout(TIMEOUT, self.fetch(title, normalized_title))
+        let result = timeout(TIMEOUT, self.fetch(title, normalized_title, selected))
             .await
             .unwrap_or(Err(Failure::Timeout.into()));
         let result = match result {
@@ -243,12 +291,17 @@ impl PriceLookup {
             }
             cache
                 .replies
-                .insert(title.to_owned(), (Instant::now(), result.clone()));
+                .insert(cache_key, (Instant::now(), result.clone()));
         }
         (result, false)
     }
 
-    async fn fetch(&self, title: &str, key: &str) -> Result<String, UpstreamError> {
+    async fn fetch(
+        &self,
+        title: &str,
+        key: &str,
+        selected: Option<(&str, &str)>,
+    ) -> Result<String, UpstreamError> {
         let query: String = url::form_urlencoded::byte_serialize(title.as_bytes()).collect();
         let search = format!("{ORIGIN}/v1/games?q={query}&limit=8");
         let matches: Data<Vec<Game>> = serde_json::from_slice(&self.gda.get(search).await?)
@@ -260,18 +313,34 @@ impl PriceLookup {
                 .and_then(|display| display.name.as_deref())
                 .is_some_and(|name| normalize_game_name(name) == key)
         };
-        let mut exact = matches.data.into_iter().filter(matches_title);
-        let game = exact.next().ok_or(Failure::NotFound)?;
-        if exact.next().is_some() {
+        let exact: Vec<Game> = matches.data.into_iter().filter(matches_title).collect();
+        let Some((store, product_id)) = selected else {
+            let [game] = exact.as_slice() else {
+                return Err(Failure::NotFound.into());
+            };
+            return self.prices(&game.id).await?.render().map_err(Into::into);
+        };
+        if exact.is_empty() {
             return Err(Failure::NotFound.into());
         }
-        if game.id.len() != 36 || !game.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        // Titles can be shared, so the offer picks which of the matched games is meant.
+        for game in &exact {
+            let prices = self.prices(&game.id).await?;
+            if let Some(offer) = prices.offer(store, product_id) {
+                return prices.selected(offer).map_err(Into::into);
+            }
+        }
+        Ok("**US price (USD)**\nPrice unavailable for this offer.".into())
+    }
+
+    async fn prices(&self, game_id: &str) -> Result<Prices, UpstreamError> {
+        if game_id.len() != 36 || !game_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return Err(Failure::Unavailable.into());
         }
-        let prices = format!("{ORIGIN}/v1/games/{}/prices?region=us", game.id);
-        let prices: Data<Prices> = serde_json::from_slice(&self.gda.get(prices).await?)
-            .map_err(|_| Failure::Unavailable)?;
-        prices.data.render().map_err(Into::into)
+        let uri = format!("{ORIGIN}/v1/games/{game_id}/prices?region=us");
+        let prices: Data<Prices> =
+            serde_json::from_slice(&self.gda.get(uri).await?).map_err(|_| Failure::Unavailable)?;
+        Ok(prices.data)
     }
 }
 
@@ -324,6 +393,23 @@ struct Offer {
     product_id: String,
     store_name: String,
     store_url: String,
+    #[serde(default)]
+    edition: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    price: Option<OfferPrice>,
+    #[serde(default)]
+    checked_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OfferPrice {
+    currency: String,
+    final_minor: u64,
 }
 
 fn safe_link(raw: &str) -> Option<Url> {
@@ -338,33 +424,98 @@ fn safe_link(raw: &str) -> Option<Url> {
     .then_some(url)
 }
 
-impl Prices {
-    fn amount(&self, value: &Amount) -> Result<String, Failure> {
-        let matching_offer = |o: &&Offer| {
-            o.region == "us" && o.store == value.store && o.product_id == value.product_id
-        };
-        let offer = self
-            .offers
-            .iter()
-            .find(matching_offer)
-            .ok_or(Failure::Unavailable)?;
-        if safe_link(&offer.store_url).is_none()
-            || !(1..=64).contains(&offer.store_name.len())
-            || !offer
+fn usd(cents: u64) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+
+/// An offer's edition or platform, if it is plain enough to put in a reply.
+fn label(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|label| {
+        (1..=32).contains(&label.len())
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || " -".contains(c))
+    })
+}
+
+impl Offer {
+    fn store_link(&self) -> Result<String, Failure> {
+        if safe_link(&self.store_url).is_none()
+            || !(1..=64).contains(&self.store_name.len())
+            || !self
                 .store_name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || " .&'-".contains(c))
         {
             return Err(Failure::Unavailable);
         }
-        let cents = value.final_minor;
+        Ok(format!("[{}]({})", self.store_name, self.store_url))
+    }
+}
+
+impl Prices {
+    fn offer(&self, store: &str, product_id: &str) -> Option<&Offer> {
+        self.offers
+            .iter()
+            .find(|o| o.region == "us" && o.store == store && o.product_id == product_id)
+    }
+
+    fn selected(&self, offer: &Offer) -> Answer {
+        let edition = label(offer.edition.as_deref()).map_or_else(
+            || "edition not specified".into(),
+            |edition| format!("{edition} edition"),
+        );
+        // Every Steam offer is a PC offer, as TWO Web shows it.
+        let platform = match label(offer.platform.as_deref()) {
+            None | Some("pc") if offer.store == "steam" => "PC",
+            Some(platform) => platform,
+            None => "platform not specified",
+        };
+        let heading = format!("**US price (USD): {edition}, {platform}**");
+        let store = offer.store_link()?;
+        let checked = offer
+            .checked_at
+            .as_deref()
+            .and_then(|at| time::OffsetDateTime::parse(at, &Rfc3339).ok())
+            .map(|at| format!(" Checked <t:{}:f>.", at.unix_timestamp()))
+            .unwrap_or_default();
+        let price = offer.price.as_ref().filter(|price| price.currency == "USD");
+        let line = match (offer.status.as_deref(), price) {
+            (Some("stale"), _) => {
+                format!("Expired: the last price at {store} is no longer current.")
+            }
+            (Some("priced"), Some(price)) if price.final_minor == 0 => {
+                format!("Free now: $0.00 at {store}.")
+            }
+            (Some("priced"), Some(price)) => format!("{} at {store}.", usd(price.final_minor)),
+            _ => format!("Price unavailable at {store}."),
+        };
+        let mut reply = format!("{heading}\n{line}{checked}");
+        self.push_igdb_link(&mut reply);
+        Ok(reply)
+    }
+
+    fn amount(&self, value: &Amount) -> Result<String, Failure> {
+        let offer = self
+            .offer(&value.store, &value.product_id)
+            .ok_or(Failure::Unavailable)?;
         Ok(format!(
-            "${}.{:02} at [{}]({})",
-            cents / 100,
-            cents % 100,
-            offer.store_name,
-            offer.store_url
+            "{} at {}",
+            usd(value.final_minor),
+            offer.store_link()?
         ))
+    }
+
+    fn push_igdb_link(&self, reply: &mut String) {
+        if let Some(url) = self.igdb_url.as_deref().and_then(safe_link).filter(|url| {
+            matches!(url.host_str(), Some("www.igdb.com" | "igdb.com"))
+                && url.port().is_none()
+                && url.path().starts_with("/games/")
+                && url.query().is_none()
+                && url.fragment().is_none()
+        }) {
+            reply.push_str(&format!("\n[View on IGDB.com]({url})"));
+        }
     }
 
     fn render(&self) -> Answer {
@@ -383,15 +534,7 @@ impl Prices {
         let mut reply = format!(
             "**US prices (USD)**\nCurrent lowest price: {current}\nRecorded all-time low: {low}"
         );
-        if let Some(url) = self.igdb_url.as_deref().and_then(safe_link).filter(|url| {
-            matches!(url.host_str(), Some("www.igdb.com" | "igdb.com"))
-                && url.port().is_none()
-                && url.path().starts_with("/games/")
-                && url.query().is_none()
-                && url.fragment().is_none()
-        }) {
-            reply.push_str(&format!("\n[View on IGDB.com]({url})"));
-        }
+        self.push_igdb_link(&mut reply);
         Ok(reply)
     }
 }

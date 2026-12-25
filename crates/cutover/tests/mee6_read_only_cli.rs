@@ -211,6 +211,8 @@ async fn read_only_scenarios(db: std::sync::Arc<TestDb>) -> TestResult {
             PRIMARY KEY (guild_id, member_id));
          CREATE TABLE level_import_runs (sentinel TEXT PRIMARY KEY);
          INSERT INTO level_import_runs VALUES ('unchanged');
+         CREATE TABLE privacy_opt_outs (guild_id TEXT NOT NULL, member_id TEXT NOT NULL);
+         CREATE TABLE privacy_opt_out_audit (guild_id TEXT NOT NULL, member_id TEXT NOT NULL);
          INSERT INTO member_levels (guild_id, member_id, xp, message_xp, voice_xp, imported_xp) VALUES
             ('1545644954272137297', '100000000000000001', 130, 20, 10, 100),
             ('1545644954272137297', '100000000000000002', 210, 10, 0, 200),

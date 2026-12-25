@@ -185,7 +185,7 @@ pub(crate) async fn prove_public(
             .is_ok_and(|value| value.trim() == target || Some(value.trim()) == parent.as_deref())
     });
     let excluded: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM public.tickets WHERE channel_id = $2)
+        "SELECT EXISTS (SELECT FROM public.tickets WHERE channel_id = $2 OR protected_channel_id = $2)
           OR EXISTS (SELECT FROM public.guild_analytics_settings WHERE guild_id = $1 AND NOT activity_enabled)
           OR EXISTS (SELECT FROM public.guild_settings WHERE guild_id = $1 AND key = ANY($4)
                       AND btrim(value #>> '{}') IN ($2, $3))",

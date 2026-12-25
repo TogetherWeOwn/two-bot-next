@@ -270,6 +270,9 @@ struct Summary {
     privileged_intent_grants: Option<crate::preflight::PrivilegedIntentGrants>,
     event_store: EventStoreRollup,
     backfill: BackfillSummary,
+    /// Absent while the Member count is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member_count: Option<crate::member_count::Report>,
     build_revision: &'static str,
     build_id: &'static str,
     deploy_id: &'static str,
@@ -338,6 +341,7 @@ async fn summary(
         privileged_intent_grants: state.privileged_intent_grants.get().cloned(),
         event_store,
         backfill,
+        member_count: crate::member_count::latest(),
         build_revision: report.build_revision,
         build_id: report.build_id,
         deploy_id: report.deploy_id,
@@ -708,6 +712,45 @@ mod tests {
             assert_eq!(section["available"], false, "endpoint leaked: {uri}");
         }
         pool.close().await;
+    }
+
+    /// The Worker gives `/ops/summary` 6 s (`SUMMARY_FETCH_TIMEOUT_MS`). A
+    /// database that accepts connections and never answers must still get the
+    /// component breakdown back inside it: the summary pays the readiness ping
+    /// and its own snapshot, never the `/readyz` login check.
+    #[tokio::test(start_paused = true)]
+    async fn silent_database_summary_answers_inside_the_worker_deadline() {
+        let _diagnostics = OPS_SNAPSHOT_DIAGNOSTIC_LOCK.lock().await;
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy(&format!(
+                "postgres://agent_test@127.0.0.1:{}/agent_test",
+                silent.local_addr().unwrap().port()
+            ))
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let (status, json) = get(
+            app(
+                GatewayState::Connected,
+                Some(pool),
+                crate::jobs::statuses(&[], true),
+            ),
+            "/ops/summary",
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["ready"], false);
+        assert_eq!(
+            json["components"],
+            serde_json::json!([
+                ["process", "ready"],
+                ["gateway", "ready"],
+                ["database", "down"],
+                ["token_invalid", "ready"]
+            ])
+        );
     }
 
     #[tokio::test]

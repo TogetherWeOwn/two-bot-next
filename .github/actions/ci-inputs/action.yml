@@ -1,0 +1,24 @@
+name: CI inputs
+description: Decide which CI jobs a change can affect, from the lists in .github/ci-inputs.
+outputs:
+  rust:
+    value: ${{ steps.detect.outputs.rust }}
+  image:
+    value: ${{ steps.detect.outputs.image }}
+runs:
+  using: composite
+  steps:
+    - id: detect
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+      run: |
+        for list in rust image; do
+          # A pull request checks out GitHub's merge commit with fetch-depth: 2, so its first
+          # parent is the base branch.
+          affected=true
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            affected=$(bash .github/actions/ci-inputs/inputs.sh changed "$list" HEAD^1) || affected=true
+          fi
+          echo "$list=$affected" | tee -a "$GITHUB_OUTPUT"
+        done

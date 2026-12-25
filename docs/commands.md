@@ -26,21 +26,15 @@ can be read as historical only: label it with its run/job links, PR head (if
 applicable) and checkout source SHA, not as evidence for the current head.
 
 CI runs `python3 scripts/generate_command_reference.py` before test-target
-compilation or all-targets Clippy, then runs read-only reference tests. These are
-Actions steps, not a local verification recipe. Full suites and CI gates stay
-on GitHub Actions under the
-[verification policy](operations/00_development.md#verification-github-actions-first).
+compilation or all-targets Clippy, then runs read-only reference tests.
 
-Local execution is allowed only to reproduce one failing test or crate under
-the [focused failure policy](operations/00_development.md#verification-github-actions-first).
-Any heavy focused build uses the guarded `boat` PATH wrapper, sizing/budget/security
-controls, `--no-env`, a source-only export and verified cleanup. A permitted
+For a heavy focused build, use the official `boat run --push . -- <command>`
+from a clean source-only checkout. Keep secrets out of the export, check
+resource limits and verify cleanup. A permitted
 non-heavy controller reproduction/fallback uses the
 [bounded Cargo cache wrapper](operations/00_development.md#verification-github-actions-first); the generator's `--controller`
-option enforces that admission, not permission to mirror CI. Never disable
-controller admission, run a heavy raw-host build, or use a fallback to run a
-full suite/CI mirror. If these limits cannot be met, reproduce on Actions or
-route the actual prerequisite.
+option enforces that admission. Never disable
+controller admission or run a heavy raw-host build.
 
 The generator emits `command_reference.v1` JSON with the output path, or a
 nonzero error with `code`, `retryable` and `next_action`. It reuses the canonical

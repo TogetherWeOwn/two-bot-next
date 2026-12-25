@@ -3,18 +3,23 @@
 //! The runtime owns event/panel claims, renewal, intent, compensation and audit.
 //! A role step reserves the shared paced lane, checks ownership immediately
 //! before sending, and checks it again after the single bounded exchange. No
-//! retry can escape those fences. An accepted exchange with lost ownership is
-//! still an observed effect, not success of the enclosing self-role operation.
+//! retry can escape those fences: an attempt that the lane refused was never
+//! sent, and a refused role change goes back to the caller. An accepted
+//! exchange with lost ownership is still an observed effect, not success of the
+//! enclosing self-role operation.
 
-use super::{ActionExecutor, RawResponse, MODERATION_TIMEOUT_MS};
+use super::{ActionExecutor, RawResponse, BLOCKED_RETRY_SLEEP_MS, MODERATION_TIMEOUT_MS};
 use crate::ratelimit_guard::GuardError;
 use serde::{de::DeserializeOwned, Deserialize};
 use std::{collections::HashSet, future::Future, time::Duration};
 use twilight_http::request::{Request, TryIntoRequest};
 use twilight_model::id::{marker::GenericMarker, Id};
-use two_bot_core::self_roles::{
-    is_snowflake, validate_self_role_dispatch, ChannelOverwrite, ChannelSnapshot, DispatchCheck,
-    DispatchFailure, DispatchRole, SelfRolePanel,
+use two_bot_core::{
+    self_roles::{
+        is_snowflake, validate_self_role_dispatch, ChannelOverwrite, ChannelSnapshot,
+        DispatchCheck, DispatchFailure, DispatchRole, SelfRolePanel,
+    },
+    send_admission::AdmissionError,
 };
 
 /// Scalar errors only: neither provider bodies nor transport detail reach logs.
@@ -32,6 +37,9 @@ pub enum SelfRoleRestError {
     RateLimited,
     #[error("self-role Discord exchange has an uncertain result")]
     Ambiguous,
+    /// Only for an executor from [`ActionExecutor::self_roles_waiting_until`].
+    #[error("the send lane refused the self-role request before it was sent")]
+    LaneBusy,
 }
 
 /// Even when the post-call fence fails, retain the exchange result for auditing.
@@ -183,21 +191,59 @@ impl ActionExecutor {
         ),
         SelfRoleRestError,
     > {
-        let mut lane = self.paced_lane(false).await.map_err(guard_error)?;
-        self.stamp_paced_lane(&mut lane, false);
-        // `send_admitted_within` skips lane locking: the reservation above is
-        // the pacing. The wire budget lives inside the transport — where a
-        // stalled GET releases its durable permit — so no outer timeout may
-        // wrap this call: an outer abort would drop the future with the
-        // permit taken and orphan the lane. It still collects the bounded
-        // body, so a truncated member document stays `Ambiguous`, never a
-        // parsed partial snapshot.
-        let (response, _) = self
-            .send_admitted_within(request, Duration::from_millis(MODERATION_TIMEOUT_MS))
-            .await
-            .map_err(|_| SelfRoleRestError::Ambiguous)?;
-        status(&response)?;
-        Ok((lane, response))
+        let mut again = false;
+        loop {
+            // Taken for each attempt: a wait holds neither the lookup turn nor the pacing,
+            // and `paced_lane` checks the guard again after it.
+            let turn = self.turn().await;
+            let mut lane = self.paced_lane(false).await.map_err(guard_error)?;
+            if again && !self.may_wait_for_lane() {
+                return Err(SelfRoleRestError::Ambiguous);
+            }
+            let paced_from = *lane;
+            self.stamp_paced_lane(&mut lane, false);
+            // `send_admitted_within` skips lane locking: the reservation above is
+            // the pacing. The wire budget lives inside the transport — where a
+            // stalled GET releases its durable permit — so no outer timeout may
+            // wrap this call: an outer abort would drop the future with the
+            // permit taken and orphan the lane. It still collects the bounded
+            // body, so a truncated member document stays `Ambiguous`, never a
+            // parsed partial snapshot.
+            let sent = self
+                .send_admitted_within(request, Duration::from_millis(MODERATION_TIMEOUT_MS))
+                .await;
+            match sent {
+                Ok((response, _)) => {
+                    status(&response)?;
+                    return Ok((lane, response));
+                }
+                Err(error) if error.is_admission_blocked() => {
+                    // Nothing was sent, so there is nothing to pace.
+                    *lane = paced_from;
+                    drop(lane);
+                    drop(turn);
+                    if !self.wait_for_lane().await {
+                        return Err(SelfRoleRestError::Ambiguous);
+                    }
+                    again = true;
+                }
+                Err(_) => return Err(SelfRoleRestError::Ambiguous),
+            }
+        }
+    }
+
+    fn may_wait_for_lane(&self) -> bool {
+        self.self_roles_wait_until
+            .is_some_and(|end| tokio::time::Instant::now() < end)
+    }
+
+    /// Pause before another attempt for a lane refusal. `false`: do not try again.
+    async fn wait_for_lane(&self) -> bool {
+        if let Some(end) = self.self_roles_wait_until {
+            let pause = Duration::from_millis(BLOCKED_RETRY_SLEEP_MS);
+            tokio::time::sleep_until(end.min(tokio::time::Instant::now() + pause)).await;
+        }
+        self.may_wait_for_lane()
     }
 
     /// Reaction removes carry no member, and adds may carry stale member data.
@@ -326,6 +372,8 @@ impl ActionExecutor {
     /// and a DB-backed check of BOTH claims. Reservation includes the late check
     /// and exchange, preventing a request from sitting unfenced behind pacing.
     /// Renewal must run concurrently in the runtime; false/error stops the send.
+    /// [`SelfRoleRestError::LaneBusy`]: nothing was sent and there is time for another
+    /// attempt. Make a new plan first, because role policy may have changed.
     pub async fn self_role_step<F, Fut>(
         &self,
         guild_id: &str,
@@ -379,6 +427,7 @@ impl ActionExecutor {
                 .try_into_request()
         }
         .map_err(|_| SelfRoleRestError::InvalidId)?;
+        let turn = self.turn().await;
         let mut lane = self.paced_lane(false).await.map_err(guard_error)?;
         if !owns().await? {
             return Err(SelfRoleRestError::StaleClaim);
@@ -393,17 +442,25 @@ impl ActionExecutor {
             return Err(guard_error(error));
         }
         self.stamp_paced_lane(&mut lane, false);
-        let (result, response_status) =
-            match tokio::time::timeout(self.inner.moderation_timeout, self.send_status(&request))
-                .await
-            {
-                Ok(Ok(204)) => (Ok(()), Some(204)),
-                Ok(Ok(code)) => (
-                    status_code(code).and(Err(SelfRoleRestError::Ambiguous)),
-                    Some(code),
-                ),
-                _ => (Err(SelfRoleRestError::Ambiguous), None),
-            };
+        let sent =
+            tokio::time::timeout(self.inner.moderation_timeout, self.send_status(&request)).await;
+        let refused = matches!(&sent, Ok(Err(detail))
+            if *detail == AdmissionError::Blocked.to_string());
+        if refused && self.may_wait_for_lane() {
+            drop(lane);
+            drop(turn);
+            if self.wait_for_lane().await {
+                return Err(SelfRoleRestError::LaneBusy);
+            }
+        }
+        let (result, response_status) = match sent {
+            Ok(Ok(204)) => (Ok(()), Some(204)),
+            Ok(Ok(code)) => (
+                status_code(code).and(Err(SelfRoleRestError::Ambiguous)),
+                Some(code),
+            ),
+            _ => (Err(SelfRoleRestError::Ambiguous), None),
+        };
         let owned_after = owns().await.unwrap_or(false);
         Ok(RoleExchange {
             result,
@@ -417,7 +474,92 @@ impl ActionExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::{
+        cell::{Cell, RefCell},
+        sync::{Arc, Mutex},
+    };
+    use tokio::time::Instant;
+    use two_bot_core::send_admission::{AdmissionFuture, AdmissionPermit, SendAdmission, TokenKey};
+
+    /// A send lane that is always taken. It records when each attempt asked for it.
+    #[derive(Debug)]
+    struct TakenLane {
+        key: TokenKey,
+        asked: Mutex<Vec<Instant>>,
+        on_ask: fn(&crate::ratelimit_guard::RateLimitGuard),
+        guard: std::sync::OnceLock<Arc<crate::ratelimit_guard::RateLimitGuard>>,
+    }
+
+    impl SendAdmission for TakenLane {
+        fn token_key(&self) -> &TokenKey {
+            &self.key
+        }
+
+        fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+            self.asked.lock().unwrap().push(Instant::now());
+            (self.on_ask)(self.guard.get().unwrap());
+            Box::pin(async { Err(AdmissionError::Blocked) })
+        }
+    }
+
+    /// Lookup turns belong to the process and `origin`, so each test has its own origin.
+    fn behind_taken_lane(
+        origin: &str,
+        on_ask: fn(&crate::ratelimit_guard::RateLimitGuard),
+    ) -> (ActionExecutor, Arc<TakenLane>) {
+        let _ = two_bot_testsupport::rustls_provider().install_default();
+        let lane = Arc::new(TakenLane {
+            key: TokenKey::for_bot_token("fixture").unwrap(),
+            asked: Mutex::default(),
+            on_ask,
+            guard: std::sync::OnceLock::new(),
+        });
+        let origin = Some(origin.to_owned());
+        let transport = super::super::HyperTransport::with_admission(
+            "fixture".to_owned(),
+            origin.clone(),
+            lane.clone(),
+        )
+        .unwrap()
+        .with_test_guard();
+        lane.guard.set(Arc::clone(&transport.guard)).unwrap();
+        let executor = ActionExecutor::assemble("fixture".to_owned(), origin, transport).unwrap();
+        (executor, lane)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_read_never_starts_after_its_end_and_lends_out_the_lookup_turn() {
+        let (executor, lane) = behind_taken_lane("http://127.0.0.2:9", |_| {});
+        let end = Instant::now() + Duration::from_millis(50);
+        let waiting = executor.self_roles_waiting_until(end);
+        let (read, turn_wait) = tokio::join!(
+            waiting.fetch_self_role_message("100000000000000001", "100000000000000002"),
+            async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let wanted = Instant::now();
+                assert!(executor.turn().await.is_some());
+                wanted.elapsed()
+            }
+        );
+        assert_eq!(read, Err(SelfRoleRestError::Ambiguous));
+        assert_eq!(turn_wait, Duration::ZERO, "the wait kept the lookup turn");
+        let asked = lane.asked.lock().unwrap();
+        assert!(asked.len() > 1, "{asked:?}");
+        assert!(asked.iter().all(|at| *at < end), "{asked:?}, end {end:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_read_stops_when_the_token_becomes_invalid() {
+        let (executor, lane) = behind_taken_lane("http://127.0.0.3:9", |guard| {
+            guard.observe_status(401, true)
+        });
+        let read = executor
+            .self_roles_waiting_until(Instant::now() + Duration::from_secs(5))
+            .fetch_self_role_message("100000000000000001", "100000000000000002")
+            .await;
+        assert_eq!(read, Err(SelfRoleRestError::Ambiguous));
+        assert_eq!(lane.asked.lock().unwrap().len(), 1);
+    }
 
     thread_local! {
         static DECODING_EXECUTOR: RefCell<Option<ActionExecutor>> = const { RefCell::new(None) };

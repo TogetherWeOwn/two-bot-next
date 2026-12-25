@@ -41,7 +41,6 @@ pub mod channel_moderation_store;
 pub mod classify;
 pub mod clock_guard;
 pub mod command_permissions;
-pub mod command_restoration;
 pub mod commands;
 pub mod community;
 pub mod community_snapshots;
@@ -117,6 +116,7 @@ pub mod lobby_beacon_store;
 pub mod lockdown_preview;
 pub mod mac;
 pub mod mee6;
+pub mod member_evidence;
 pub mod member_leave_gap;
 pub mod member_moderation;
 #[cfg(feature = "db")]
@@ -145,6 +145,7 @@ pub mod realtime_signing;
 pub mod realtime_wire;
 pub mod reference;
 pub mod rejection_telemetry;
+pub mod retention_alert;
 pub mod router;
 pub mod rsvp;
 #[cfg(feature = "db")]
@@ -161,7 +162,6 @@ pub mod event_instance_store;
 pub mod self_roles;
 pub mod send_admission;
 pub mod settings;
-pub mod staging_reads;
 pub mod sticky;
 pub mod stream_funnel;
 pub mod stream_live;
@@ -260,10 +260,9 @@ pub use community::{
 };
 pub use community_snapshots::{
     build_community_snapshot, build_counter_reading, diagnose_rank_roles, match_rank_roles,
-    plan_rank_heal, window_bounds, CommunitySnapshot, CounterReading, CounterSkip, JobGate,
-    JobGuard, MemberRank, RaidAnomaly, RaidWindow, RankHeal, RankKey, RankRole, RankRow,
-    RankRungFailure, RankRungProblem, RankSkip, RosterMember, LIVE_COUNTER_INTERVAL_MS,
-    RAID_ANOMALIES, RANK_SNAPSHOT_INTERVAL_MS,
+    window_bounds, CommunitySnapshot, CounterReading, CounterSkip, JobGate, JobGuard, MemberRank,
+    RaidAnomaly, RaidWindow, RankKey, RankRole, RankRow, RankRungFailure, RankRungProblem,
+    RankSkip, RosterMember, LIVE_COUNTER_INTERVAL_MS, RAID_ANOMALIES, RANK_SNAPSHOT_INTERVAL_MS,
 };
 pub use config::Config;
 pub use containment::{
@@ -405,9 +404,9 @@ pub use onboarding::{
     OnboardingMode, PickerKind, PromptDecision, PromptSkip, SessionPick, SessionPickerOutcome,
     SessionPlan, WelcomeEffect, ANCHOR_CHANNEL_ID, EVENT_CHANNEL_ROUTED, EVENT_GAME_ROLES_SELECTED,
     EVENT_ONBOARDING_PROMPTED, GAME_HUB_CHANNEL_ID, GAME_PICKS, GAME_SELECT_ID, INTRO_CHANNEL_ID,
-    NEAR_EVENT_SECS, PICKER_CLEARED_REPLY, PICKER_DRY_RUN_REPLY, PICKER_ROLE_FAILURE_REPLY,
-    PLATFORM_PICKS, SESSION_SELECT_ID, SOURCE_PICKER, SOURCE_SESSION_PICKER,
-    STAGING_LOBBY_VOICE_CHANNEL_ID, STAGING_LOOKING_TO_PLAY_CHANNEL_ID, SUNDAY_SQUAD, TWO_GUILD_ID,
+    PICKER_CLEARED_REPLY, PICKER_DRY_RUN_REPLY, PICKER_ROLE_FAILURE_REPLY, PLATFORM_PICKS,
+    SESSION_SELECT_ID, SOURCE_PICKER, SOURCE_SESSION_PICKER, STAGING_LOBBY_VOICE_CHANNEL_ID,
+    STAGING_LOOKING_TO_PLAY_CHANNEL_ID, SUNDAY_SQUAD, TWO_GUILD_ID,
 };
 #[cfg(feature = "db")]
 pub use onboarding_store::{
@@ -438,17 +437,17 @@ pub use router::{
     TICKET_CLOSE_ID, TICKET_OPEN_ID,
 };
 pub use rsvp::{
-    attendance_totals_text, checkin_classification, checkin_duplicate_text,
-    checkin_idempotency_key, checkin_metadata_json, checkin_occurrence_full_text,
-    checkin_recorded_text, checkin_source, checkin_source_event_id, is_snowflake,
-    normalize_event_link, parse_attendance_occurrence, partition_rsvps, require_manage_events,
-    rsvp_event_full_text, rsvp_rate_limited_text, rsvp_saved_text, rsvp_saved_text_for_transition,
-    rsvp_saved_text_for_transition_with_event, rsvp_saved_text_with_event, validate_event_id,
-    validate_occurrence_id, AttendanceClassification, AttendanceOccurrence, AttendanceProof,
-    CheckinError, RsvpAudit, RsvpError, RsvpRecord, RsvpStatus, RsvpTotals, RsvpTransition,
-    ATTENDANCE_EVENT_TYPE, AUDIT_RETENTION_DAYS, CHECKIN_AUDIT_ACTION,
-    CHECKIN_AUDIT_OUTCOME_RECORDED, MAX_CHECKINS_PER_OCCURRENCE, MAX_RSVPS_PER_EVENT,
-    MAX_RSVP_WRITES_PER_USER_PER_MINUTE, RSVP_AUDIT_ACTION, RSVP_RETENTION_DAYS,
+    attendance_totals_text, checkin_classification, checkin_idempotency_key, checkin_metadata_json,
+    checkin_not_recorded_text, checkin_recorded_text, checkin_source, checkin_source_event_id,
+    is_snowflake, normalize_event_link, parse_attendance_occurrence, partition_rsvps,
+    require_manage_events, rsvp_event_full_text, rsvp_rate_limited_text, rsvp_saved_text,
+    rsvp_saved_text_for_transition, rsvp_saved_text_for_transition_with_event,
+    rsvp_saved_text_with_event, validate_event_id, validate_occurrence_id,
+    AttendanceClassification, AttendanceOccurrence, AttendanceProof, CheckinError, RsvpAudit,
+    RsvpError, RsvpRecord, RsvpStatus, RsvpTotals, RsvpTransition, ATTENDANCE_EVENT_TYPE,
+    AUDIT_RETENTION_DAYS, CHECKIN_AUDIT_ACTION, CHECKIN_AUDIT_OUTCOME_RECORDED,
+    MAX_CHECKINS_PER_OCCURRENCE, MAX_RSVPS_PER_EVENT, MAX_RSVP_WRITES_PER_USER_PER_MINUTE,
+    RSVP_AUDIT_ACTION, RSVP_RETENTION_DAYS,
 };
 #[cfg(feature = "db")]
 pub use rsvp_store::{
@@ -476,8 +475,8 @@ pub use scheduled_events::{
 pub use scheduled_store::{
     audit_scheduled, begin_scheduled_delivery, claim_due, complete_run, delete_scheduled,
     get_scheduled, list_scheduled, put_scheduled,
-    resolve_scheduled_id as resolve_scheduled_id_store, retry_scheduled, ScheduledAuditInput,
-    ScheduledMessageRow, ScheduledStoreError, ScheduledWrite,
+    resolve_scheduled_id as resolve_scheduled_id_store, ScheduledAuditInput, ScheduledMessageRow,
+    ScheduledStoreError, ScheduledWrite,
 };
 pub use self_roles::{
     emoji_identity, event_order_for_event_id, event_order_from_snowflake,

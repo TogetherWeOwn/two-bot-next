@@ -71,22 +71,12 @@ async fn seed_opening(case: &Case, url: &str, resume: bool) {
     }
     assert_eq!(
         row(case, 2).await,
-        (
-            "pending".into(),
-            0,
-            Some(queued_welcome().durable_payload().unwrap()),
-            RECEIPT_AT,
-        )
+        ("pending".into(), 0, Some(stored_welcome()), RECEIPT_AT)
     );
 }
 
 async fn assert_opening_quiet(case: &Case, mock: &MockRest, runner: &Runner) {
-    let original = (
-        "pending".into(),
-        0,
-        Some(queued_welcome().durable_payload().unwrap()),
-        RECEIPT_AT,
-    );
+    let original = ("pending".into(), 0, Some(stored_welcome()), RECEIPT_AT);
     let until = tokio::time::Instant::now() + QUIET_WINDOW;
     loop {
         assert_eq!(
@@ -154,10 +144,7 @@ async fn opening_requires_dispatch(authentication: Authentication) {
             (saved.0.as_str(), saved.1, saved.3),
             ("running", 1, RECEIPT_AT)
         );
-        assert_eq!(
-            saved.2.as_deref(),
-            Some(queued_welcome().durable_payload().unwrap().as_str())
-        );
+        assert_eq!(saved.2.as_deref(), Some(stored_welcome().as_str()));
         let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway_onboarding_jobs")
             .fetch_one(case.pool())
             .await
@@ -173,7 +160,6 @@ async fn opening_requires_dispatch(authentication: Authentication) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_gateway_cold_identify_waits_for_ready_before_claiming_retryable_welcome() {
     opening_requires_dispatch(Authentication::IdentifyReady).await;
 }
@@ -213,7 +199,6 @@ async fn omitted_flags_recovery(evidence: Evidence) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_omitted_bot_recovers_once_with_current_role_defaults() {
     omitted_flags_recovery(Evidence::OmittedBot).await;
 }

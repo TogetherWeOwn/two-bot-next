@@ -3,7 +3,9 @@
 The bot, migrations and web reader must not share an owner credential. These
 roles are PostgreSQL `NOLOGIN` privilege groups; this tooling never creates,
 prints or rotates passwords. The operator provisions separate login identities
-and grants each exactly one group. Never grant the migrator group to a runtime,
+and grants each exactly one group. The one exception is the
+[staging check's send lane login](runbook.md#staging-check-for-servers-the-bot-left), which belongs to no group and
+may use `discord_send_admission` only. Never grant the migrator group to a runtime,
 reader or read-only login. Groups must have no outgoing memberships (including
 predefined roles such as `pg_read_all_data`) or superuser/CREATEDB/CREATEROLE/
 REPLICATION/BYPASSRLS attributes. The read-only migrator group owns nothing and
@@ -14,7 +16,7 @@ holds no membership path into the migrator group.
 | `two_bot_migrator` | CONNECT, CREATE; no TEMP | Owner (DDL) | Owner | Owner | Owner |
 | `two_bot_runtime` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | Ordinary tables: SELECT, INSERT, UPDATE, DELETE; admission lanes: SELECT, INSERT, UPDATE only | USAGE, SELECT; no UPDATE | No access |
 | `two_web_reader` | CONNECT; no CREATE/TEMP | No access | No access | No access | USAGE; SELECT on eleven reviewed views |
-| `two_bot_migrator_ro` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | SELECT on bot tables, admission lanes and SQLx ledger; no DML | No access | USAGE; no view or function access |
+| `two_bot_migrator_ro` | CONNECT; no CREATE/TEMP | USAGE, no CREATE | SELECT on ordinary tables, admission lanes and SQLx ledger; no DML, no access to `runtime_only` tables | No access | USAGE; no view or function access |
 
 The owner-grant journal (`voice_owner_grants`) is an ordinary `table`-kind
 entry under this policy: the runtime group holds SELECT, INSERT, UPDATE and
@@ -24,7 +26,8 @@ only, and the web reader has no access.
 No runtime, reader or read-only migrator grants carry grant options. Runtime cannot create schemas,
 tables, temporary tables or functions, alter tables, truncate them, or read the
 SQLx migration ledger. The `two_bot_migrator_ro` group exists for the
-read-only migration-plan step: it reads bot tables, the admission lanes and the
+read-only migration-plan step and the
+[pending deletion counts](runbook.md#pending-deletion-counts): it reads bot tables, the admission lanes and the
 ledger through SELECT only, with no DML, DDL, sequence, function or default
 privileges, so a plan run can never change data or schema. Migrator-only tables
 stay unreadable to it, exactly as for runtime and reader.
@@ -52,6 +55,15 @@ expiry. It grants no runtime UPDATE, TRUNCATE or grant option. Restore can
 clear the table; the website reader, read-only migrator and PUBLIC cannot
 access it. These grants do not register a collector, install a heat view or
 change the web contract version.
+
+`retention_alerts` and `retention_purge_checks` are `runtime_only`. The runtime has the
+same rights as on an ordinary table. Migration 0513 grants them itself, so the bot can use both
+tables before the plan is applied again. The read-only migrator group has none, because no
+plan, pending deletion count or staging check reads them, and `removal_id` links a check
+to the server in the purge queue. It still reads that queue and the deletion requests.
+After a change of kind, apply the plan again: it takes the old grant away. `verify` finds
+a grant that reaches the group directly, through PUBLIC, for one column or through a
+membership. It cannot see a grant to a login. `sql/verify_read_only_login.sql` can.
 
 Two other migrator-only tables, `member_erasure_audit` (operator
 accountability) and `invite_campaigns` (go.two.gg redirect store), have
@@ -228,8 +240,8 @@ boolean view invoker settings and unsafe future grants. Explicit grants cover th
 reviewed matrix's ordinary bot tables, restricted admission lanes, migration
 ledgers, migrator-only tables, sequences, web views and functions (trigger helpers
 and `web_v1` helpers). The read-only migrator group additionally reads the ordinary tables,
-the admission lanes and the ledger; it reads no migrator-only table, sequence,
-view or function. This includes
+the admission lanes and the ledger; it reads no migrator-only or `runtime_only` table,
+sequence, view or function. This includes
 `gateway_onboarding_jobs` and its sequence: the DML-only gateway must recover and
 write this queue, while the web reader must not access it. A detached SERIAL
 sequence remains required even after `OWNED BY NONE`. New relations/sequences need
@@ -268,7 +280,79 @@ other databases in the PostgreSQL cluster, RLS policy behavior, arbitrary change
 view/function definitions, or the contents of the website projection. These
 remain deployment/review responsibilities. Audit actual login bindings for
 superuser/bypass attributes, direct grants, database ownership, and additional
-memberships; do not rely on group verification alone.
+memberships; do not rely on group verification alone. That audit covers every
+login, the bot's included: the bot's own check (below) proves only that its
+login has the runtime access and is not a table owner or privileged role.
+
+### Runtime login check
+
+The gateway's `DATABASE_URL` login is a Worker secret, so no workflow or
+operator tool can connect as it. The bot checks it instead: every `/readyz`
+carries `database_access`, the result of `sql/verify_runtime_login.sql` run as
+that login in a read-only transaction. It passes only when the login inherits
+`two_bot_runtime`, is not a migrator member, owner of a matrix table or
+privileged role, and holds the runtime privileges on every table in the serving
+build's matrix. So a grant to the runtime group reaches it. It checks minimum
+access only: extra direct grants and database or schema ownership are left to
+the operator's audit above. The field never gates readiness. The check opens
+its own connection, never one from the pool, and runs one at a time: a probe
+that arrives while a check runs reports `unavailable`, so a slow check cannot
+take connections from readiness or member work.
+`/readyz` is public, so it shows only the verdict, a finding count and
+`target`: the first 16 hex digits of SHA-256 of the host, port, database and
+branch the bot is connected to, one per line. The host and port come from the
+bot's connection, lowercased; the database is the one the server reports; the
+branch is the login's suffix after its last dot, which is how PlanetScale picks
+a branch (empty without a dot). Findings go to the container log as
+`msg=runtime_database_access` when they change.
+
+Read it from any machine, with no credential:
+
+```bash
+curl -s "$WORKER_URL/readyz" |
+  python3 scripts/runtime_database_access.py --expected-sha "$SHA" \
+    --expected-host "$HOST" --expected-database "$DATABASE" --expected-branch-id "$BRANCH_ID"
+```
+
+Pin the same target the migrate gate pins. Staging: `STAGING_WORKER_URL`, the
+preview head, and the `staging_host`, `staging_database` and `staging_branch_id`
+of that preview's staging-migrate run. Production: `PRODUCTION_WORKER_URL`, the
+full SHA of the latest successful `deploy-production.yml` run (not the head of
+`main`, which can be ahead of what serves), and the `TWO_BOT_PRODUCTION_HOST`,
+`TWO_BOT_PRODUCTION_DATABASE` and `TWO_BOT_PRODUCTION_BRANCH_ID` variables.
+The port defaults to 5432, the direct port the gate requires. Exit 0 is a pass.
+Exit 1 says what failed without echoing the body. A wrong `target` means the
+bot is connected somewhere else: another host, port, database or branch, even
+one with the same database name. Missing pins never pass: no host or database,
+or a PlanetScale host without a branch id, is a usage error (exit 2).
+
+For a migration that grants the runtime group a new table:
+
+1. Before merging, read the check on the serving build. A pass proves the
+   login inherits the group the migration grants to. Stop on anything else.
+   `unavailable` is inconclusive: read it again. A fail is a missed grant only
+   when the log shows `runtime group missing`, `login is not a runtime group
+   member` or `login does not inherit the runtime group`; fix any other finding
+   before merging too.
+2. After the deploy, confirm the migration applied: `migrate_apply` succeeded
+   for the versions in the `production-migrate-plan` manifest's
+   `pending_before` (staging: the `staging-migrate.yml` apply run). Have the
+   operator run `two-bot db roles verify` for group drift (0 findings). Read
+   the check again on the new SHA. The new build's matrix names the new table,
+   so a pass proves the bot's own login can use it. Before the table exists
+   the check fails with `missing relation`.
+3. If it fails after the deploy, keep the migration: never drop the table,
+   edit the migration ledger or change a request time. Have the operator
+   grant the missing privilege through the reviewed role plan, then read the
+   check again. Do not restore a build that predates the migration. A build
+   whose member erasure plan does not cover a new table's member column holds
+   every member erasure and guild purge as a schema gap, with grants or
+   without them. From 0509 on, that is every build without choice-aware
+   deletion support (see [privacy.md](privacy.md)).
+
+Reverting the check itself is an ordinary revert: no schema, binding or secret.
+It removes only `database_access` and keeps every other change, so it is never
+a rollback of an application change that a migration needs.
 
 ## Operator boundary and deployment order
 

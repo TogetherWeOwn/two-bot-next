@@ -63,6 +63,10 @@
 - [EventSub tampered](#alert-eventsub-tampered)
 - [gateway drain skips](#alert-gateway-drain-skips)
 - [retention replay needed](#alert-retention-replay-needed)
+- [retention purge unconfirmed](#alert-retention-purge-unconfirmed)
+- [retention purge overdue](#alert-retention-purge-overdue)
+- [retention deletion overdue](#alert-retention-deletion-overdue)
+- [retention deletion missed](#alert-retention-deletion-missed)
 - [voice dispatch timeouts](#alert-voice-dispatch-timeouts)
 - [voice watchdog stucks](#alert-voice-watchdog-stucks)
 - [voice halt recoveries](#alert-voice-halt-recoveries)
@@ -287,10 +291,12 @@ more than 2 hours (`two_bot_job_last_success_timestamp_seconds{job}`). This is
 a **ticket, not a page**: without a mapped cadence the monitor cannot tell a
 slow-but-healthy schedule from a wedge, so it fails closed and nags for an
 explicit cadence, ticker coverage, or event-driven exclusion instead of
-staying silent. `session_checkpoint` is event-driven (one success per durable
+staying silent. For `retention` the Worker remembers the last pass across restarts of
+the bot, so it also reports a bot that restarts before every first pass. Treat that one
+as urgent: while no pass gets through, nothing is deleted and no deadline is checked. `session_checkpoint` is event-driven (one success per durable
 gateway commit) and is excluded from this rule in
 `UNKNOWN_STALE_EXCLUDED` (`wrangler/src/alert-rules.ts`): it never tickets
-however stale. A job that never succeeded since start (timestamp zero) is not
+however stale. Any other job that never succeeded since start (timestamp zero) is not
 reported here: that covers both boot and parked jobs.
 
 First response: check the `jobs` map on `/readyz` for the job's `parked`,
@@ -308,11 +314,13 @@ the fix then belongs to the on-call engineer, not another redeploy.
 
 #### Alert: job failures
 
-A job failed three completions in a row. The page includes the latest failure
-class when the `two_bot_job_last_error_class` series is available. If it is
-missing (for example, on an older build), the page still fires without a class;
-use sanitized `periodic job failed` logs instead. Error classes are fixed enum
-names, never error text or payloads. Take the first action for the reported class:
+A job failed three completions in a row. For `retention_alerts`, one failed pass
+is enough, because an alert that waits is a review that has not begun. The page
+includes the latest failure class when the `two_bot_job_last_error_class` series
+is available. If it is missing (for example, on an older build), the page still
+fires without a class; use sanitized `periodic job failed` logs instead. Error
+classes are fixed enum names, never error text or payloads. Take the first action
+for the reported class:
 
 | Class | First action |
 |---|---|
@@ -1176,6 +1184,9 @@ path. Do not restart the container to clear the alert. A restart re-baselines
 the streak without showing that the gateway came back, so confirm `gateway
 ready` in the new process's logs first.
 
+Server purges wait until the gateway is ready, and their 72 hours go on. Check at once
+[how long they can wait](#how-long-a-held-deletion-can-wait).
+
 #### Alert: gateway latency dead
 
 `two_bot_gateway_latency_seconds` carried no heartbeat-ACK evidence for 3
@@ -1589,7 +1600,7 @@ load test is authorized.
 
 The Container DO failed the container-internal `/metrics` scrape on 3 consecutive scheduled keepalive ticks. This is a **ticket, not a page**: the observer itself is blind, so every metric-rule alert is missing evidence while this fires. One failed scrape stays quiet and three consecutive failures ticket exactly once; further failures do not re-ticket while the incident fires.
 
-First response: read the scrape through the existing authorized `/ops/metrics` path, check container `/readyz` and Worker/container logs for `two-bot metrics scrape failed`. Timeouts (6 s deadline), non-OK status, oversized bodies (128 KiB cap) and invalid exposition all count as failure. Notifications and logs carry only this runbook link and build context, never response bodies.
+First response: read the scrape through the existing authorized `/ops/metrics` path, check container `/readyz` and Worker/container logs for `two-bot metrics scrape failed`. Timeouts (6 s deadline), non-OK status, oversized bodies (128 KiB cap) and invalid exposition all count as failure. Notifications and logs carry only this runbook link and build context, never response bodies. If the bot is down, it is more than a ticket: deletions may miss their 72 hours. Check at once [how long they can wait](#how-long-a-held-deletion-can-wait).
 
 A lost scrape never resolves any metric-rule incident: missing evidence is not recovery evidence, so previously firing alerts stay firing through the loss, and the existing dispatch-drop interruption still applies. The first complete valid scrape after the incident resolves only the scrape-loss ticket; metric rules re-evaluate on that same scrape and resolve only on their own evidence. A valid scrape before the third failure silently resets the streak with no resolve.
 
@@ -1768,7 +1779,9 @@ guild id and SQLSTATE (`42P01` missing table, `42501` missing grant) and stays
 the source of truth for which guilds to replay. Confirm the migration or ACL
 plan is now applied, then replay per the
 [retention procedure](privacy.md#retention-and-explicit-exceptions): run the
-same `retention_guild_purge_queue` insert the live path runs, but only when no
+same `retention_guild_purge_queue` insert the live path runs, with the original
+removal time as `enqueued_at` (see
+[a removal that never arrived](#recovery-after-missed-discord-events)), but only when no
 `GUILD_CREATE` for that guild was acked after the error line — a later
 `retention lifecycle skipped; schema gap, nothing to cancel` warn means the
 guild rejoined, so skip the insert while the guild is live. Run the default
@@ -1781,10 +1794,622 @@ is not the schema), when the error lines name `42501` on rejoins (the ACL
 plan is still unapplied and the cursor stays held), or when a skip coincides
 with DB-error or pool-saturation alerts suggesting a wider database incident.
 
+#### How long a held deletion can wait
+
+A server purge has 72 hours from `enqueued_at`, a member deletion 72 hours from
+`requested_at`. [Pending deletion counts](#pending-deletion-counts) also work while the
+bot is down. What is left is 4320 minutes minus `oldest_age_minutes`.
+
+Escalate to the Operator and Privacy & Legal at once if anything is pending and one of
+these is true. Do not wait for another run or for an alert.
+
+- **The bot does not start, or it does not connect.** No server purge can be confirmed
+  until it does. One failed start is enough. `gateway bootstrap read failed` in the bot's
+  log with the step `guild_lookup` means that Discord gave no clear answer about the
+  configured server. The bot then stops and starts again.
+- **Less than 2 hours are left**, or you cannot get the counts.
+
+In every other case escalate when two runs in a row, 15 minutes apart, hold the same
+deletion. Say what is pending, how much time is left and why it waits.
+
+A failed request, a timeout or silence from Discord never shows that the bot is out of a
+server. Do not delete the data or the queue row by hand, and do not change a time. If the
+72 hours pass first, the purge stays held and is reported as overdue.
+
+#### Alert: retention purge unconfirmed
+
+`two_bot_retention_guild_purges_unconfirmed` is above 0. The last retention run
+held at least one queued server purge because the bot may be in that server. The
+rows and the queue entry keep their original time, so the 72-hour deadline keeps
+running. The alert fires on the first sample above 0 and clears at 0.
+
+The run repeats every 15 minutes. If it held a purge because the bot was not connected,
+it repeats within about a minute after READY has listed the servers the bot is in. So one
+alert soon after a start or a reconnect clears by itself.
+
+A removal that the connection reported also needs a word from Discord's API: the full list
+of the bot's servers lacks the server, and Discord refuses to show it. An answer from the
+first 10 minutes after the bot was last in the server does not count, because it could be
+from before a return. Until there is one, the run repeats about once a minute.
+
+First response: find the log line `retention guild purge held: the bot may be in
+this server, kept queued`. It names the server and how long it has waited. With
+`bot_is_in=true` the bot is in the server, so nothing has to be deleted and the purge does
+not count as overdue. Otherwise check whether the bot is in that server:
+
+- It is: the return should cancel the purge. Look for a failed cancellation or a
+  gateway that is not connected. If there is neither, Discord delivered an old removal
+  again after the return. Restart the bot. Discord then lists the server again, and that
+  cancels the purge. It also says that the bot joined before that removal, so nothing was
+  late, even after the 72 hours. Only if Discord's API does not answer right after such a
+  late restart, one overdue alert can come before the list.
+- It is not: check that the gateway is connected, that READY arrived since the last
+  start and that Discord's API answers. The next run after that purges the server.
+- It came back and was removed again: the return was not written yet when the run looked.
+  The next run finds the second removal with its own time.
+
+Never delete the queue row or the server's data by hand to clear the alert.
+
+Escalate as in [how long a held deletion can wait](#how-long-a-held-deletion-can-wait).
+
+#### Alert: retention purge overdue
+
+`two_bot_retention_guild_purges_overdue` is above 0. At least one server purge
+passed its 72 hours before the last retention run committed its deletions. That
+includes a purge which the run finished late, and not one that waits because the bot is
+known to be in the server. The alert clears after the first run without one.
+
+The alert says that a deadline passed, not that the bot left. If it says `at least one
+removal is unverified`, nobody has confirmed that removal, for example because Discord
+does not answer. It fires once, however long that takes, and nothing is deleted meanwhile.
+
+First response: read the `retention_run` log line of that run and follow the count
+that is above 0:
+
+- `guild_purges_unconfirmed`: see [retention purge unconfirmed](#alert-retention-purge-unconfirmed).
+  If the connection then lists the server and the bot had joined it before that removal,
+  the purge is cancelled and nothing was late. If Discord confirms the removal, the next
+  run deletes the data, and the deadline was missed. Neither raises a second alert.
+- `guild_purges_deferred`: member deletions or a hold must finish first.
+- `guild_purges_failed`: the purge hit an error or a schema gap, or the run
+  [could not write it down](#alert-retention-alert-unrecorded) and did not try it.
+
+If all three are 0, the run finished the purge late, or the server came back late. That
+purge has no queue row any more. A row for the same server belongs to a newer
+removal. Its only records are the log line and an alert in `retention_alerts` until
+that is delivered. Neither names the server. Save the line,
+then find out why no earlier run finished the purge.
+
+If the run ended in `retention_raw_expiry_failed`, that line has the counts instead.
+
+Escalate at once. Report the count, the time of the run and the cause. Keep any
+queue rows as evidence, with their original time.
+
+#### Alert: retention deletion overdue
+
+`two_bot_retention_deletions_overdue` is above 0. At least one member deletion
+request passed its 72 hours before the last retention run committed its deletions,
+even if that run completed it. The alert clears after the first run without one. It says
+what waits now. [Retention deletion missed](#alert-retention-deletion-missed) says what
+needs a review.
+
+First response: read the `retention_run` log line of that run:
+
+- `deletions_deferred` above 0: a replay guard or a schema gap holds the request.
+  The line `retention user deletions deferred` in the same run says which.
+- `pending_truncated=true`: more requests are waiting than one run handles.
+- Neither: this run completed the request late.
+
+Escalate at once. Never change `requested_at`.
+
+#### Alert: retention deletion missed
+
+At least one member deletion missed its 72 hours, or may have. The alert ends in the
+review ID of each, up to 20 in one alert. An ID is random and names nobody. The Worker
+reads the list from the bot about once a minute and keeps its own copy, so a restore of
+the database loses no open review. It repeats a notice until Discord has it.
+
+First response: the Operator lists the reviews.
+
+```sh
+curl -H "Authorization: Bearer $OPS_CONTROL_TOKEN" "$WORKER_URL/ops/deletion-reviews"
+```
+
+The path answers 404 while the Worker has no `OPS_CONTROL_TOKEN`. Until then, take the IDs
+from the `metrics_alert` lines in the Worker log. Nobody can close a review.
+
+| Field | What it says |
+| --- | --- |
+| `state` | `missed` or `unknown`, see below. |
+| `inDatabase` | `false`: a restore took the database back to before this request or its breach. The member may have to be asked again, or the deletion repeated. |
+| `notice` | `none`: not sent. `uncertain`: sent, and nobody knows yet whether it arrived. The Worker looks for it in the channel before it repeats it. The bot needs View Channel and Read Message History there, and the channel needs at least one message. Until the Worker can tell, it logs `deletion_notices_uncertain` on every turn. `sent`: Discord has it. That does not mean that anybody read it. |
+| `reviewedAt` | When a person closed the review. Only this ends it. |
+
+If `inDatabase` is `true`, the Operator looks the request up without naming anybody.
+
+```sql
+SELECT deadline_state, status, requested_at, completed_at
+FROM retention_deletion_requests WHERE review_id = '<ID>';
+```
+
+- `missed`: the deadline came first. If `status` is `pending`, the request still waits.
+  See [retention deletion overdue](#alert-retention-deletion-overdue).
+- `unknown`: `completed_at` is in time, but it is from before the commit. The run ended
+  before it could look, or the deadline passed during the commit. Treat it as missed until
+  a review of the logs and the database from that time shows otherwise. Never report it
+  as in time.
+
+The responsible person reviews each ID. The Operator then closes it, and a restore that
+brings the same request back does not raise it again. The Worker forgets a closed review
+once the database no longer has its request. So it is open again if an older backup without
+the request is restored first and a newer one with it after that.
+
+```sh
+curl -X POST -H "Authorization: Bearer $OPS_CONTROL_TOKEN" \
+  -d '{"id":"<ID>","actor":"<who reviewed it>"}' "$WORKER_URL/ops/deletion-reviews"
+```
+
+A restore can still hide a request that a member made after the backup, and a breach that
+the Worker had not read yet. Only the members' own receipts show those. An archive from
+before migration 0513 has neither `deadline_state` nor `review_id`. Its completed requests
+all turn `unknown` under new IDs. Before the bot starts, run the `UPDATE` at the end of
+that migration again.
+
+Escalate at once. Never change `requested_at`, `completed_at`, `deadline_state` or
+`review_id`.
+
+#### Alert: retention deletion reviews unread
+
+The database has missed member deletions, and the Worker could not read their list for
+three turns, which is about three minutes. New ones have no notice and no copy outside
+the database. Reviews that the Worker already has stay open. The alert clears after the
+next turn that reads the list.
+
+First response: check that the bot answers and that its database is in reach. Then look
+for `deletion_reviews_failed` in the Worker log. If only this list fails, the bot and the
+Worker may be from different releases.
+
+Escalate at once. A deadline has been missed, and nobody has been told which.
+
+#### Alert: configured guild absent
+
+`two_bot_configured_guild_absent` is 1. The bot is connected, and Discord does not list
+the configured server for it. An outage does not count. The alert clears when the bot is
+back in the server.
+
+First response: check whether the purge is queued.
+
+```sql
+SELECT enqueued_at FROM retention_guild_purge_queue WHERE guild_id = '<server id>';
+```
+
+- A row: the removal is known, and the next runs purge the server. If the bot should be
+  there, invite it again before that. A return cancels the purge.
+- No row: Discord never delivered the removal, so nothing deletes the data. Follow
+  [a removal that never arrived](#recovery-after-missed-discord-events). If the setting
+  names the wrong server, correct it instead.
+
+Escalate at once if there is no row.
+
+#### Alert: retention alert unrecorded
+
+`two_bot_retention_alert_unrecorded` is 1. The last retention run could not store what
+needs a review, so the webhook has nothing to send. The purge alerts above can clear
+before anyone has looked. This alert fires on the first sample above 0. It clears after
+a run that stored everything, also what earlier runs left behind.
+
+First response:
+
+1. Read every `retention_run` line since the last run without this problem, also from
+   before a restart. If `guild_purges_unconfirmed` or `guild_purges_overdue` was above
+   0, the responsible person reviews it now, even if both are 0 by now.
+2. Find the cause in the line `retention alert not recorded`, or in
+   `retention return not noted` if a server came back. If both are missing, the job
+   ran into its timeout. Look for a missing table or grant, a lock, or a database that
+   is out of reach.
+3. Repair that. The next run raises the missing alert by itself. After
+   `retention return not noted`, restart the bot too. The return is then noted with the
+   time from Discord, unless that server is unavailable or the write fails again. Look for
+   its row in `retention_guild_purge_queue`. As long as it is there, every run holds that
+   purge and reports it.
+
+Never delete rows from `retention_purge_checks`, or queue rows that start with
+`returned:`. They are what the next run needs. If the run cannot write to
+`retention_purge_checks` either, it purges no server until it can. Member deletions and
+expiry go on.
+
+Escalate at once if step 1 finds a run with such a count. If not, escalate as in
+[how long a held deletion can wait](#how-long-a-held-deletion-can-wait), because the bot
+can be unable to purge any server until this is repaired.
+
+#### Who gets the retention alerts
+
+Two routes exist, and neither reaches a person today.
+
+- **The Worker** logs each alert once, as `metrics_alert`, when it starts and when
+  it clears. It tries to send it to Discord once and only while
+  `OPS_ALERT_FORWARDING` is `on`. It is `off` in every environment. A failed send is
+  not repeated, and turning forwarding on does not send alerts that already fired.
+  [Missed member deletions](#alert-retention-deletion-missed) are the exception. Each
+  stays open until a person closes it, and its notice is repeated until Discord has it.
+- **[The retention alert webhook](#retention-alert-webhook)** covers held and overdue
+  server purges, but not member deletions. It repeats a send until its receiver has
+  the alert. It is off until both of its settings exist.
+
+Until one of them reaches a person, check the Worker log for `metrics_alert` at least
+daily.
+
+The routes share only the bot, so each shows when the other fails:
+
+| What is down | What still shows it |
+| --- | --- |
+| The tables of the webhook alerts | The Worker raises `retention_alert_unrecorded` within about a minute of the run, from the bot's memory. |
+| The webhook receiver | The alert stays in `retention_alerts`. After the first failed pass the Worker raises `job_consecutive_failures:retention_alerts`. |
+| Everyone behind the receiver | The bot cannot see this. The Worker alert for the purge stays active until the purge is settled. An active alert without a review means that nobody was reached. |
+| The bot or its database | `metrics_scrape_lost`, or `job_consecutive_failures:retention`. |
+| Discord, so that the bot cannot start | `retention_purge_unconfirmed` if a purge waits, and `container_unready_alert` after about two minutes. Neither names a deadline, so read the [counts](#how-long-a-held-deletion-can-wait). The same fault can stop both messages to Discord, and each is tried once. Then only the Worker log shows them. |
+| The receiver and Discord | Only the Worker log. A separate alarm must watch it, and none exists. |
+
+A message in the channel, or an answer from the receiver, does not show that anybody has
+read the alert. Only the person who takes it on can confirm that.
+
+A bot that is down sends no new retention alert, but it loses none that still
+needs work. The queues keep their original times, and the first run after the start
+reports what is held or overdue. A run can finish work late and end before the Worker
+reads the count, about a minute later. The webhook still sends that alert for a server
+purge. The Worker reads a late member deletion from the database once the bot is up,
+however late that is.
+
+#### Recovery after missed Discord events
+
+Discord can fail to deliver a removal or a return. Look for one after a
+`gateway_missed_events` alert, when a purge stays held, and after a start without a
+`gateway deploy replay committed` log line. Without that line the events from the
+downtime are gone.
+
+**A return that has not arrived.** The data must stay.
+
+1. Check in Discord that the bot is in the server.
+2. Have the Operator restart the bot once. A start always asks Discord for the full
+   server list, which holds the purge. Discord then sends the server itself, and that
+   cancels the purge.
+3. Check that the held line for that server stops and that its queue row is gone. If
+   Discord reports the server as unavailable, the purge stays held until the server
+   is back. Escalate if the next two runs still hold it.
+
+Do this at once if the bot is connected and does not hold the purge. The next run
+deletes the data in that case. If the 72 hours pass first, the overdue alert fires.
+Do not delete anything to meet the deadline, because no purge is due for a server
+the bot is in. If the purge already ran, the bot cannot bring the data back.
+Escalate.
+
+**A removal that never arrived.** Nothing queues it. For the configured server,
+[an alert](#alert-configured-guild-absent) shows it. For any other server none does. On
+staging, [the absence check](#staging-check-for-servers-the-bot-left) can find it once it
+is set up. Production has no approved check, so nobody notices it there.
+
+1. Confirm that the bot is out. It must be connected and have logged `READY` since
+   the removal, and Discord must not list the server for it. An outage is not a
+   removal. If you cannot confirm it, change nothing and escalate.
+2. Find the original removal time. A log line does not have it. The time of an
+   `operator replay required` line is when the bot handled the removal. That can be
+   long after it, for example after a restart.
+3. If the time is unknown, treat the 72 hours as over and escalate at once. Use the
+   last moment at which the bot is known to have been in the server, such as the
+   start of the outage that hid the removal. A time that is too early only makes the
+   alert fire sooner.
+4. The Operator queues the server with that time, after the usual approval for a
+   production write:
+
+```sql
+INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+VALUES ('<server id>', '<removal time in UTC>')
+ON CONFLICT (guild_id) DO NOTHING;
+```
+
+Always give `enqueued_at`. Without it the row gets the current time and the 72 hours
+start again. The next run purges the server only if the bot confirms that it is out.
+If it does not, the purge is held and the alert says so.
+
 #### Scheduled retention drain deferrals
 
 When coverage is otherwise complete, `privacy DELETE unavailable: voice_create_reservations` identifies a grant missing from the scheduled drain.
 Escalate overdue requests to the Operator and keep their queue evidence intact.
+
+#### Data kept for servers the bot left
+
+A removal while the bot is down can leave no log line and no queue row, and container logs expire after seven days.
+No log, counter or queue count can then show that nothing was missed. This compares the servers the bot is in now
+with the servers the database holds data for. It changes no data of a member or a server:
+
+```sh
+staging-migrate --target staging --absent-servers --application-id <bot id> ...   # other arguments as for --deletion-status
+```
+
+It refuses any other target before it connects to anything. It needs all of these:
+
+- a login that belongs to `two_bot_migrator_ro` only, in the plan login's variable
+- the `DISCORD_TOKEN` of the bot that uses that database, pinned by `--application-id`
+- in `TWO_DATABASE_URL`, a second login to the same database that can use the bot's send lane and nothing else. Every
+  request to Discord takes that [lane](discord-send-admission.md), so it never overlaps one of the bot's, and the bot
+  waits after a rate limit that the check runs into. That takes a write to the lane's one row for this token, which is
+  the only thing the check writes.
+- in `STAGING_ABSENCE_SERVERS`, the comma-separated IDs of the servers it may look at. If the bot is in any other server,
+  or the database holds anything of one, the check stops with exit 3 and no reading, before it asks about any server.
+
+Keep the output private. It names no server and holds no count.
+
+**Where it may run.** Only in the [staging check for servers the bot left](#staging-check-for-servers-the-bot-left), for
+synthetic test servers. Never add a Discord token to `staging-migrate-plan` or `production-migrate-plan`, and never give
+this check a login that can write anything but the send lane. There is no approved way to run it against production. The
+session that reads members' data starts read-only, whatever the URL or the login says. If the server does not apply
+that, it refuses with exit 2 and gives no reading.
+
+**What `clear` means.** A reading is not one moment. The check reads Discord's list of the bot's servers, then one
+snapshot of the database at `as_of`, then asks Discord about each server in that snapshot. A reading that takes
+more than five minutes is never `clear`: it is `open` if it found something and `unverified` if it did not.
+`state: clear` with exit 0 means that both answers from Discord had the
+bot in every server whose data a purge would delete, and that no purge was waiting at `as_of`. It does not show that the
+bot was in those servers at `as_of`. A server that left and came back between the two answers reads as one that never
+left. `unverified` is never clear. `reasons` says what could not be shown, and `membership_unavailable` can also mean
+that the bot was using the lane at that moment. Any other exit is no reading, and the command says nothing about any
+server:
+
+- `database unreadable` means the login cannot read the queue, a table a purge deletes from or looks a server up in, or
+  any other table with a `guild_id` column. An undeclared server could be in it, so no server is asked about.
+- `database shape unsupported` means the database's tables are not exactly the ones this source's migrations create. A
+  key may have been renamed or replaced, or there may be a table or column the check does not know, such as a backup
+  copy. A removed server's rows could be there. Finish or undo the schema change, then read again. Run the check from
+  the commit whose migrations the database has, and not while a migration is being applied.
+
+`clear` covers only a database with exactly those tables and columns. A fresh, upgraded or dump-restored one qualifies.
+It cannot show that someone changed values inside that layout, such as overwriting a server id, or that data was moved to
+another database.
+
+| `findings` | Meaning |
+| --- | --- |
+| `absent_not_queued` | A server the bot is not in has data and no queue row. Read again first: a removal from the last few seconds may still be on its way to the queue. |
+| `absent_queued` | Its purge is waiting. [Pending deletion counts](#pending-deletion-counts) shows for how long it has been queued, which can be less than how long ago it left. |
+| `member_queued` | The bot is in a server whose purge is still waiting. Whether the next `execute` run can delete a live server's data depends on the build. Follow [the steps for that](#a-purge-that-waits-for-a-server-the-bot-is-in) at once. |
+
+- **It never says when a server left.** Nothing in the database records that. Without the original removal time, treat
+  the 72 hours as already over. Never use the time of this check or the queue's default time as the removal time.
+- **A return does not prove that the purge was cancelled.** Only the bot handling an available `GUILD_CREATE` for that
+  server cancels it, and only once its write to the queue is committed. A return the bot has not handled yet, an
+  outage payload or a failed write cancels nothing. A protected build does not purge the server in the meantime.
+- **`clear` never shows unbroken membership.** It cannot tell a server that never left from one that returned, before or
+  during the reading, or whether a cancellation is on its way. `member_queued` can be a purge that was cancelled after
+  `as_of`. Treat it as waiting until a new reading shows otherwise. A later reading without `member_queued`, even `clear`, does not prove a cancellation
+  either. The purge may have run, which removes the queue row together with the server's data. A protected build turns
+  the row into one that starts with `returned:`, but its next run removes that too. Only data from
+  before the removal, still there after the row is gone, shows that the purge was cancelled.
+- `kept_after_purge: present` means a server the bot left has rows that a purge does not delete, such as settings.
+  Queueing it again does not remove them. `none` covers tables with a `guild_id` column only. `unknown` means that
+  the reading could not be completed, and `reasons` says why.
+
+##### A purge that waits for a server the bot is in
+
+Escalate to the Operator at once. Then look at the newest `retention_run` line of the bot that uses this database. A
+protected build has the field `guild_purges_unconfirmed` in it. A build without
+[#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482) does not. If you cannot tell, treat it as unprotected.
+
+**Protected build: leave the retention job on.** Right before it deletes, it checks which servers the bot is in. It
+holds the purge of a server that the bot is in or may be in. Stopping the job makes no server safer, and every member
+deletion would wait and could miss its 72 hours.
+
+1. Look for the line `retention guild purge held` for this server in the newest run.
+2. If it is there, the data is safe. Follow [a return that has not arrived](#recovery-after-missed-discord-events).
+3. If it is not there and the queue row still is, the bot does not know that it is in that server. Have the Operator
+   restart it now, before the next run. After a start every purge is held until Discord has listed the servers. Stopping
+   the job needs the same restart, so it is no faster.
+
+**Unprotected build: stop the retention job before its next run.** It deletes without asking Discord. The job runs every
+15 minutes while `TWO_RETENTION_MODE` is exactly `execute`, as it is on staging and production. Set it to `off` and
+restart the bot. It reads the setting only when it starts. Nothing stops the purge of one server alone. Member deletions
+stop too, and their 72 hours keep running, so the stop has to be short.
+
+1. Read [how long they can wait](#how-long-a-held-deletion-can-wait) before the stop, and again every hour.
+2. End the stop by deploying a protected build with `execute`. Its first run goes on with the member deletions and holds
+   this purge. The bot cancels the purge once Discord has sent that server.
+3. Do not turn the job on again in the unprotected build while the queue row is there. Its restart cancels the purge only
+   for the configured server. For any other server the next run deletes the data.
+4. If the protected build cannot run at least 2 hours before the oldest member deletion is due, escalate to the Operator
+   and Privacy & Legal at once.
+
+`queue_access` is the evidence for the past. Postgres keeps no history of grants, so a correct grant today does not show
+that there was one last week.
+
+| Evidence | Shows | Does not show |
+| --- | --- | --- |
+| `migration_started_at` | When the ledger says the migration that creates the queue began. The table appeared after that. | When the table was ready, that it stayed, or that anyone could write to it. |
+| `runtime_group_now` | The runtime group can read, insert and delete queue rows now, directly or through another role. | That the bot's login is in that group. |
+| `runtime_group_since` | The group's own grants on the queue table and its schema have been in place since then, on the database's clock. It is rounded up to the next second. A commit can take effect a moment after its recorded time. | Anything earlier, or that the bot's login was in the group at any time. |
+| `retention_run` log line | The bot's login could read the queue then, and lock it in `execute` mode. | That it could insert a row. |
+| `operator replay required` log line | A removal was missed at that time. | That none was missed when the line is absent. |
+
+`runtime_group_since` is null when the server does not record commit times or the group has a grant only through another
+role. Changes to who is in the group are not dated at all. Evidence from two moments proves nothing about the time
+between them, so for any time these lines do not cover, access is unknown.
+
+#### Pending deletion counts
+
+`retention_run` reports one run, not the queue. A run that finishes 25 of 60 requests logs zero deferrals
+with `pending_truncated` true. To see what is still waiting, a repository admin runs this from a current checkout:
+
+```sh
+python3 scripts/deletion_status.py production   # or staging
+```
+
+It starts `deletion-status.yml` on `main`, which reads through the existing read-only plan login. Run logs and
+artifacts here are public, so the counts come back sealed to a key that exists only for that command. Keep the
+output private.
+
+- `pending` and `oldest_age_minutes` cover each queue. Age runs from the original request and rounds up. 4320
+  minutes is the 72-hour deadline.
+- Exit 0 is the only reading. `unavailable` and `stale` carry no counts and never mean zero. A reading is good for
+  10 minutes, so take a new one right before a decision.
+- A guild removal that logged `operator replay required` never reached the queue. Search for that line too.
+
+`level_role_choices.state` says whether saved choices rule out a build that does not enforce them:
+
+| State | Meaning |
+| --- | --- |
+| `pre_migration` | The choice table does not exist yet. |
+| `precludes_rollback` | At least one member has a saved choice, including a withdrawal. |
+| `unknown` | The table is empty. Erasure deletes choices, so this does not show that nobody chose. Treat it as ruling out rollback unless the release record shows that no build that lets members choose ever served. |
+| `unavailable` | The table exists but the plan login cannot read it. Treat it as ruling out rollback. |
+
+##### Community activity records before their first expiry
+
+`community_facts` has no age limit until the release that adds one, and the first run after that deploy deletes old rows
+for good. This counts them first, through the same private path:
+
+```sh
+python3 scripts/deletion_status.py production --report community-facts
+```
+
+Each class shows `total`, `eligible` (what a run at `as_of` would delete) and `unreadable` (dates that cannot be read, which
+are kept). `eligible` changes daily, so read it close to the deploy. `provisional` names the class whose retention
+period Privacy is still reviewing. The v12 date is fixed in the code, and a difference from `wrangler/wrangler.toml`
+shows `unavailable`. Staging has no v12 date, so a Staging reading uses the earlier limits only.
+
+#### Staging check for servers the bot left
+
+A queue count misses a server that removed the bot while it was down. `staging-absence-check.yml` runs
+`staging-migrate --absent-servers` once against TWO Staging, for synthetic test servers only. It takes no input and
+has no production path. Run logs are public, so it prints one fixed line and uploads nothing:
+
+```sh
+gh workflow run staging-absence-check.yml --ref main
+```
+
+A green run means one thing: in that one reading of staging, no missed server removal was found. It says nothing about
+earlier removals, about production, or about whether a deletion ran.
+
+**A green run is not clearance.** It does not look at member deletion requests. A request can be past its 72 hours, for
+a server the bot left, while this check is green. Before any clearance, a separate, current check of staging's queues
+must pass as well: `python3 scripts/deletion_status.py staging`, described in
+[Pending deletion counts](#pending-deletion-counts). It passes only if all of this is true:
+
+- It exits 0 and the reading is less than 10 minutes old when you decide.
+- `oldest_age_minutes` is not above 4320, the 72-hour deadline, in either queue.
+
+A pass means that nothing in the queues is overdue. Requests that are still `pending` have not been carried out. If
+either check fails, is missing or is too old, there is no clearance. Neither check can allow a deletion.
+
+A run uses two logins. The first reads the database. Every transaction it opens is read-only, and it has no write access
+to the bot's tables, views and sequences. The second one only takes the bot's send lane around each request to Discord
+and gives it back. It cannot read or change anything else, so a run changes one row: the lane's. Discord only receives
+`GET` requests. If a run is killed in the middle of a request, the lane frees itself within about a minute. Both logins
+can do more than a run does. Whoever holds a password can turn read-only off, create large objects, and change that
+login's own settings and password, because PostgreSQL allows that to every login. Whoever holds the second one can also
+stop the bot from sending. Treat both passwords as ones that can change staging.
+
+| Refusal | Meaning |
+| --- | --- |
+| `open` | Staging holds data, or a waiting purge, that does not fit the servers the bot is in. |
+| `missing_input`, `malformed_input` | A secret is missing or is not written as in step 4 below. |
+| `unverified`, `malformed_report`, `stale_reading` | There is no usable reading. Never treat this as clear. `unverified` can mean that the bot was using the send lane. Start a new run. |
+| `read_failed` | The command refused or failed. Never treat this as clear. Verify the send lane login as in step 2 below. |
+| `stale_revision`, `dispatch_is_not_current_main`, `dispatch_again` | `main` moved or the run was a re-run. Start a new run. |
+| `target_not_pinned`, `wrong_target` | No database is pinned, or one of the logins is for another one. |
+| `login_not_read_only` | The login can write to the bot's tables, can read `retention_alerts` or `retention_purge_checks`, owns something, or belongs to a role other than `two_bot_migrator_ro`. Or the server did not apply the read-only setting. |
+| `not_synthetic` | The bot is in a server that is not declared as a synthetic test server, or staging holds data of one. No server was asked about. If it is a test server that left, declare it and run again. Otherwise find out whose data it is. |
+| `environment_not_protected`, `invalid_api_schema`, `read_client_failed` | The Environment is missing, unreadable or not protected exactly as in step 3 below. |
+
+**Set up.** Until every step is done, each run refuses.
+
+1. Create a staging database login that belongs to `two_bot_migrator_ro` and to no other role. Read
+   [when to stop](#staging-check-login-when-to-stop) first.
+2. Verify that login before you store it. Run this from a checkout of `main` with `psql` 16 or later. It asks for the
+   password. `<login>` includes the branch ID, as in `name.branch`. Go on only if it exits 0 and prints exactly one
+   line, `t`. Otherwise stop and remove the login:
+
+   ```sh
+   PGSSLMODE=verify-full PGSSLROOTCERT=system PGOPTIONS='-c default_transaction_read_only=on' psql -X -q -At -v ON_ERROR_STOP=1 -h <host> -p 5432 -U <login> -d <database> -f sql/verify_read_only_login.sql
+   ```
+
+   Then create the send lane login. It is the one login that belongs to none of the
+   [role groups](database-roles.md), because the only group that can use the lane can also change members' data. It must
+   not get any other right. The same stop conditions apply to it. As the owner of the lane's table:
+
+   ```sql
+   GRANT CONNECT ON DATABASE <database> TO <lane login>;
+   GRANT USAGE ON SCHEMA public TO <lane login>;
+   GRANT SELECT, INSERT, UPDATE ON public.discord_send_admission TO <lane login>;
+   ```
+
+   Verify it with the same command, with its name and `sql/verify_send_admission_login.sql`. The same rule applies: go on
+   only with exit 0 and exactly one line, `t`. The check repeats this on every run.
+3. Create the GitHub Environment `staging-absence-check`. Allow deployments from the branch `main` only, and do not let
+   administrators bypass the rules. Turn on "Required reviewers" and "Prevent self-review", so that whoever starts a
+   run cannot approve it. Name people as reviewers, not a team, because the check cannot see who is in a team. Name
+   at least one person who will not start runs.
+4. Add four Environment secrets. Use secrets, not variables, because Actions prints variables in the log.
+   `STAGING_ABSENCE_DATABASE_URL` is the login from step 2, with the same host and database:
+   `postgresql://<login>:<password>@<host>:5432/<database>?sslmode=verify-full`. Percent-encode special characters in
+   the password. `sslmode=verify-full` is required and no other setting may be in the URL, because it could name
+   another login, host or database than the one that was verified.
+   `STAGING_ABSENCE_LANE_DATABASE_URL` is the send lane login, written the same way.
+   `STAGING_ABSENCE_DISCORD_TOKEN` is the staging bot's token. `STAGING_ABSENCE_SERVERS` is the comma-separated IDs of
+   the synthetic test servers.
+5. Set `STAGING_TARGET` in `scripts/ci/staging_absence_check.py` in a reviewed pull request. Print the value with the
+   host, database and branch ID from the reviewed staging migration plan:
+
+   ```sh
+   PYTHONPATH=scripts python3 -c 'import sys; from runtime_database_access import target_of; print(target_of(sys.argv[1], 5432, *sys.argv[2:]))' <host> <database> <branch id>
+   ```
+
+Never add a Discord token to a `*-migrate-plan` Environment, and never reuse this Environment for another job. Discord
+has no read-only bot tokens. The check only sends `GET` requests, but the token itself can do more, so the required
+review is what protects it. The check reads the Environment's rules before the approval, so do not change them while a
+run is waiting. Do not start a run while a staging migration is being applied.
+
+**Turn it off.** Run `gh workflow disable staging-absence-check.yml`, delete the Environment, which deletes its
+secrets, and remove both logins as described next. To turn it off in code, set `STAGING_TARGET` back to `""`. Nothing
+else uses any of these.
+
+##### Staging check login: when to stop
+
+This applies to both logins. Creating and removing them was rehearsed on one PostgreSQL 18.6 server without replicas,
+never on managed staging. Run `SHOW server_version` and `SELECT pg_is_in_recovery()`, and ask the provider whether the branch has
+replicas.
+
+**Before creating it,** record all roles, memberships and grants. Stop, and create nothing, if:
+
+- the server is not PostgreSQL 18, is itself a replica, or you cannot tell whether it has replicas
+- a role with that name exists, even if it looks like an earlier attempt
+- you cannot grant `two_bot_migrator_ro` or the send lane, or the provider adds any other role or attribute to a new login
+
+**To remove it,** always take its access away first. Both statements can be undone. The second one only warns if
+someone else made the grant, so check that the membership is gone:
+
+```sql
+ALTER ROLE <login> NOLOGIN;
+REVOKE two_bot_migrator_ro FROM <login>;
+```
+
+For the send lane login, the second statement is the three grants from step 2 as `REVOKE ... FROM <lane login>`.
+
+Then end its connections and look again in `pg_stat_activity`. A connection that was logging in at that moment shows
+no role until it has finished, so look more than once. Stop there, and leave the login disabled, if:
+
+- a connection of it is still open, or you cannot end it
+- the server is not PostgreSQL 18, or has or may have replicas. Each replica has its own connections, which the primary
+  does not show
+- `DROP ROLE <login>` fails because objects depend on it
+
+**If the login owns an object,** do not use `DROP OWNED` or `REASSIGN OWNED`, and do not drop the object to make the
+error go away. The check never creates anything, so something else did. Keep the login disabled, treat the password as
+leaked, and find out what the object is. This lists what the login owns in every database on the server:
+
+```sql
+SELECT datname, classid::regclass, objid FROM pg_shdepend LEFT JOIN pg_database d ON d.oid = dbid
+WHERE refclassid = 'pg_authid'::regclass AND refobjid = '<login>'::regrole AND deptype = 'o';
+```
+
+Drop the role only after the owner of staging has decided about each object. Then compare the roles, memberships and
+grants with the record from before.
 
 #### Alert: voice dispatch timeouts
 
@@ -2383,7 +3008,284 @@ After the web lead confirms publication, set `V12_EFFECTIVE_AT` in the protected
 
 Unsetting the variable or rolling back to the legacy bot after activation restores the earlier expiry for every cohort. Investigate repeated `moderation_retention_failed` warnings for timestamp parsing errors or lock contention.
 
+Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A new ticket is told `2 years` only while v12 is in effect. `tickets.transcript_notice` holds the period and is fixed before the channel exists. `tickets.transcript_notice_receipt` is empty before the notice is sent and after an opening is undone, `unknown` while Discord's answer is missing, and Discord's message id once the notice arrived. Only that id opens the ticket. Every other ticket was told `90 days`, counted from its close. A ticket can close at any time, so the 90-day ticket rule does not drain and must stay.
+
+No one needs to read a ticket to settle its period, and neither does the bot. If an opening is interrupted, recovery looks at the channel's `last_message_id` after 15 minutes. If the channel never held a message, the notice did not arrive, and recovery deletes the channel. Otherwise the notice may have arrived, so recovery posts the same notice again and waits for Discord's receipt.
+
+If another call of the bot has the send lane, an opening waits up to 6 seconds before each of its calls. It sends nothing after that. Without a channel it gives its reservation up. With a channel it deletes the channel as soon as the lane is free. An opening that was undone starts no cooldown, so the member can press again at once.
+
+### Before migration 0514 and any rollback past it
+
+A build without migration `0514`, called an old build here, does not know where an open two-year ticket keeps its channel. If a production deploy fails, the [rollback job](production-deploy.md#recovery) can put back the Worker version and the container image that served before, without asking anyone. That is an old build, and the migration stays. The job does not recover from every failure, so check what production serves after a failed deploy. A release that adds `0514` may therefore go out only while a rollback would be safe.
+
+Do steps 1 to 3 before you merge that release, and again before any rollback by hand. If one of them fails, do not merge and do not roll back. Use [the recovery path](#if-the-rollback-is-not-allowed) instead.
+
+[#3489](https://github.com/TogetherWeOwn/two-bot-next/pull/3489) was that release. It merged on 23 December 2026, was deployed the same day and passed the checks in step 4. What this section says about the merge is its record now. Two rules were different for it, and part of step 1 [is still owed before Tickets goes live](#what-may-wait-until-tickets-goes-live). A rollback by hand still needs all of steps 1 to 3.
+
+The merge also waits for [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482). In a build without it, a server's return cancels its cleanup only for the configured server, so another server can lose its data after it came back. Before the merge, the release record has to show all three of these:
+
+- **`main` contains the reviewed head of #3482.** That is the head that Privacy & Legal and the Release Reviewer approved, with passing results for that head in the record. `6cd85fe83` alone is not enough. It lets a bot start again after its configured server removed it, but it lacks the correction for a bot that returns to a server and is removed again before the cancellation is recorded. So the results have to include a test of that second removal, and the restart tests `a_bot_outside_its_configured_server_still_connects_and_can_return` and `a_run_follows_soon_once_the_bot_can_tell_that_it_is_out`. GitHub squashes the merge, so compare the changes. Both commands have to print the same first ID. If they do not, review the difference and repeat these tests on `main`.
+
+  ```sh
+  git fetch origin main pull/3482/head
+  git diff <squash commit>^...<reviewed head> | git patch-id --stable
+  git show <squash commit> | git patch-id --stable
+  ```
+
+- **Production serves that fix, in its Worker version and in its container image.** Being on `main` is not enough. A deploy can fail, or a newer one can replace it while it waits, and a failed deploy can put back what served before it. Right before the merge, note the `x-two-worker-version` header and the `build_revision` of `/readyz`. `build_revision` is the commit that the image was built from. The log of the deploy run for that commit has to show the same Worker version as `Current Version ID`, and the digest of the image. `git merge-base --is-ancestor <squash commit> <build_revision>` has to succeed.
+- **A return cancels the cleanup** of the configured server and of a second one, in a test on synthetic data with a combined build that contains the reviewed head of #3482. For both servers, the test also removes the bot again before the cancellation is recorded. Link that test.
+
+The same release carries the fix from [#3523](https://github.com/TogetherWeOwn/two-bot-next/pull/3523). Without it no ticket opens, because the bot is refused its next call to Discord after it creates the channel. Do not merge #3523 on its own first. Tickets would then open with a promise of 90 days, and the reply to Close would say 2 years.
+
+#### 1. Suspend every history command
+
+An old build's `backfill-metadata` looks for tickets in `tickets.channel_id` only. After that it goes by the channel's permissions, name and topic. Once someone has changed all three, it reads an open two-year ticket like a public channel and stores what it finds. What counts is the commit the command was built from, not the bot that is running. A command from an old checkout stays unsafe after the release.
+
+These have to stay stopped until step 4 is done:
+
+- `backfill-metadata --apply` for message history
+- `--protected-history=dry-run`, which is the preview, and `--protected-history=apply`
+- `--snapshot=` with `active-threads`, `archived-threads`, `pins`, `reaction-users` or `poll-voters`
+- the workflow `production-statbot-backfill.yml`, which runs the preview and the apply
+- any schedule, container, script or terminal that runs one of these
+- `backfill` and `backfill-messages`, also with `--dry-run`. They choose channels by name and never check for tickets, in any build. These two do not start again in step 4 either.
+
+1. Disable the workflow with `gh workflow disable production-statbot-backfill.yml`.
+2. Cancel its unfinished runs with `gh run cancel <run id>`. Disabling does not stop a run that has started or waits for approval.
+3. The Operator stops every other history command. It is safe to stop one at any moment, because a page and its cursor are stored together. A command that is stopped in the middle of a request keeps the bot's send lane for up to a minute.
+4. The Operator makes sure that nobody starts one. GitHub and the database show nothing about commands outside the workflow, so this needs people. List every machine, container, scheduler and old checkout that can run a history command, and everyone who holds both a bot token and a database login. Each of these people confirms in writing that they run none until step 4 is done.
+
+History is suspended only if all of this is true. Any other output, an error or no output means that it is not.
+
+- This prints `disabled_manually`. Check it first, so that no new run can start after the next check:
+
+  ```sh
+  gh api repos/TogetherWeOwn/two-bot-next/actions/workflows/production-statbot-backfill.yml --jq .state
+  ```
+
+- This then prints one line that starts with `drained`. It reads every page of runs. It fails if a page is missing or unreadable, or if one run is not completed:
+
+  ```sh
+  answer=$(gh api --paginate --slurp 'repos/TogetherWeOwn/two-bot-next/actions/workflows/production-statbot-backfill.yml/runs?per_page=100') &&
+    jq -er '
+      (map(.workflow_runs[]) | unique_by(.id)) as $runs
+      | if map(.total_count) | unique != [$runs | length] then error("incomplete answer") else . end
+      | [$runs[] | select(.status != "completed") | "\(.id) \(.status)"]
+      | if . == [] then "drained, \($runs | length) runs read" else error("not drained: \(join(", "))") end' <<< "$answer"
+  ```
+
+- On every machine and in every container on the list, this prints only `exit 1`, which means that no history command runs there. Its schedulers start none either:
+
+  ```sh
+  pgrep -af '(^|[/ ])backfill(-metadata|-messages)?( |$)'; echo "exit $?"
+  ```
+
+- The release record holds the list, each confirmation, and each output with its time in UTC and the name of who ran it. Someone other than the Operator has checked that the list is complete.
+- `last_history_page` in the preflight below is older than the moment you suspended history. A newer time means that something still runs. An old time does not prove that nothing does, because previews and snapshots do not change it.
+
+If one of these is missing, the suspension is not assured and the rollback is not allowed.
+
+#### What may wait until Tickets goes live
+
+[#3489](https://github.com/TogetherWeOwn/two-bot-next/pull/3489) merged without three things from step 1: the list of machines and people with its second reader, the written confirmations, and the `pgrep` check on that list. The [Release Reviewer](https://github.com/TogetherWeOwn/two-bot-next/pull/3489#issuecomment-8008569212) and Privacy & Legal agreed to that. Production refused Tickets and both ticket tables were empty, so there was no ticket channel that a history command could read.
+
+**These three things are still owed.** An old build can read an open two-year ticket, no matter how long ago the release was. So all of this has to be done before a change adds `Tickets` to `LIVE_CLEARED_CAPABILITIES`:
+
+- All of step 1, with the list, its second reader, every confirmation and the `pgrep` check.
+- Each person on the list also confirms the limits in step 4 that go on afterwards. They never run an older build or checkout of `backfill-metadata` again, and they keep `backfill` and `backfill-messages` off on every server with tickets.
+- The release record shows that the fix for [#3557](https://github.com/TogetherWeOwn/two-bot-next/issues/3557) is on `main` and verified.
+
+After that change is deployed, history starts again only as in step 4.
+
+Do all of step 1 also before an import, a restore or SQL brings a ticket or a transcript to production, and before the bot application or the server ID of production changes. With the staging pair, the bot allows every feature, Tickets too.
+
+This command shows whether production still has no ticket. It is the preflight of step 2 with the totals of both tables, read in the same read-only snapshot. If `all_tickets` or `all_transcripts` is not 0 before Tickets goes live, do all of step 1 at once.
+
+```sh
+awk '/^ROLLBACK;$/ { print "SELECT (SELECT count(*) FROM public.tickets) AS all_tickets, (SELECT count(*) FROM public.ticket_transcripts) AS all_transcripts;" } { print }' sql/ticket_transcript_preflight.sql |
+  PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -h <host> -p 5432 -U <login> -d <database> -v v12_effective_at=2026-12-02T10:21:42Z -f -
+```
+
+**How #3489 merged.** The 10-minute limit in step 2 did not apply to that merge. The release record had to show these two things instead:
+
+- **A fresh count right before the merge.** A read-only preflight with both totals showed 0 tickets and 0 transcripts.
+- **Evidence that no ticket could be written from that count until `0514` was applied.** The serving build and the merged build both refuse Tickets for the live bot application and server ID, and those had to stay the same. In the bot, only the Tickets feature adds rows to these tables. The deploy imports no data and restores no backup, and `0514` changes only the schema. The history workflow was disabled and drained. No `rollback-delta import`, restore or other manual write was running, and none was allowed. No session held a write lock on either table. This is no lock against someone whose login can write. So the count was repeated after the deploy, and both totals were still 0.
+
+Everything else in steps 1 to 3 applied in full, also every retention deadline and the 2 hours in step 3. `V12_EFFECTIVE_AT` stayed set. With a proof missing or a total above 0, all of step 1 would have applied before the merge.
+
+This exception is used up. A rollback by hand needs all of step 1 and a preflight that is less than 10 minutes old.
+
+#### 2. Take a fresh preflight
+
+Use a login that belongs only to `two_bot_migrator_ro`. The query runs in a read-only transaction and prints counts and times only. It names no server, ticket or member, and it reads no message or transcript text:
+
+```sh
+PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -h <host> -p 5432 -U <login> -d <database> -v v12_effective_at=2026-12-02T10:21:42Z -f sql/ticket_transcript_preflight.sql
+```
+
+The reading allows a release or a rollback only if all of this is true:
+
+- `as_of` is less than 10 minutes old when you decide. Only the merge of #3489 had [another rule](#what-may-wait-until-tickets-goes-live) for this.
+- `unresolved` is 0 in every row. It counts openings whose notice is not settled, with or without a transcript. One that has just started settles within seconds, so read again. `interrupted` ones are 15 minutes or older. The bot recovers them by itself, usually within 5 minutes, and waits up to an hour between tries after repeated failures. If one stays, find out why before you go on. Do not edit the row.
+- `undecided` is 0. Cleanup never deletes these transcripts.
+- `ticket_channels_read` is 0. Any other number means that a history command has read a ticket channel. Stop and tell Privacy & Legal.
+- `overdue` is 0 for every kind of transcript, or Privacy & Legal and the Release Reviewer have recorded that they reviewed the count. The first cleanup after the release deletes these transcripts, and nobody can bring them back.
+
+The rows mean:
+
+- `previously_due` transcripts were saved before v12. The old build already deletes these on time, so anything overdue here is an existing cleanup fault.
+- `newly_affected` transcripts were promised 90 days, and the old build would keep them for two years.
+- `without_receipt` counts transcripts without a stored receipt for the notice. Old builds stored none, so it includes all of their tickets. They could only state 90 days, and they saved a transcript only after staff pressed Close on the message that states it.
+- `legacy_no_receipt` counts tickets that an old build opened. They have no receipt either, and nothing is left to settle. `legacy_opening` counts openings that an old build did not finish.
+- `not_sent`, `unanswered`, `delivered` and `undone` are the states of a notice from `0514` on. Only `unanswered` is a send that may or may not have arrived.
+
+#### 3. Check the deadlines
+
+The third table of the preflight gives the deadlines of each kind, and its `earliest` row covers all three kinds together. `earliest_deadline` is the first one, also if it has passed. `next_deadline` is the first one that has not passed, and it is empty if there is none. A deadline is 72 hours after `requested_at` or `enqueued_at`, and 90 days after a ticket closed. Neither build ever moves these times. Never change them, and never delete and insert a row again to gain time. A server that came back has no deadline. With #3482 its row stays in the queue without the server's name until the next retention run, and `server_purges` leaves it out. `transcripts` covers only the 90-day transcripts that an old build keeps too long. Both builds delete the others on time, and the first table has their deadlines.
+
+A release or a rollback is allowed only if all of this is true:
+
+- `overdue` is 0 for `member_deletions` and `server_purges`. If it is not, the running build cannot finish that work. Find out why first.
+- `pending` is 0 for `server_purges`. Every deploy and every rollback restarts the bot, and a build with #3482 deletes a removed server's data only once it is connected and Discord has listed its servers. It can connect even if the configured server has removed it. But if the bot does not start or does not connect, for any reason, the data of every removed server stays, also past its 72 hours. Do not wait for another pass in that case, or if you cannot get the counts, but [escalate at once](#if-the-bot-does-not-start-or-does-not-connect). Otherwise wait, and take a new preflight after the next retention pass. The passes are 15 minutes apart. A pass only checks again and may leave the row. If it does, the `retention_run` line says whether the cleanup is unconfirmed, deferred or failed. Find out why. Only a preflight with `pending` 0 allows the release or the rollback.
+- `next_deadline` in the `earliest` row is empty or at least 2 hours away when you merge or start the rollback. A production deploy takes about 15 minutes and the next retention pass up to 15 more. A fix has to pass CI before that. If the deadline is closer, wait and take a new preflight after it. If it belongs to a member deletion or a removed server, also escalate to the Operator and Privacy & Legal at once. It has to show that the running build finished the member deletions and the removed servers. A transcript that became overdue in the meantime needs its own review.
+- You can finish the rollback, the roll-forward, step 4 and one more retention pass before that `next_deadline`.
+- For a rollback by hand, `overdue` is 0 for `transcripts` too. A review in step 2 does not change that.
+
+Transcripts that are overdue already and were reviewed in step 2 do not hold up a release, because only the release deletes them. The review covers nothing that is due later. If the deploy fails, the old build can come back without asking and would keep those transcripts too long as well. So the 2 hours count for every release, also with reviewed transcripts.
+
+`late_returns` counts servers that came back after their 72 hours. Nothing is left to delete for them, so they do not hold up a release or a rollback. The next retention run of a build with #3482 records the alert and deletes the row. Do not delete it by hand. If the number stays above 0 after two passes, find out why.
+
+While an old build runs, its scheduled retention job goes on deleting members and, once Discord has listed the bot's servers, removed servers. With #3482 that includes the configured server, also after a restart. The job does not depend on the [check for servers the bot left](#staging-check-for-servers-the-bot-left). That is a separate, read-only report for staging. An old build's report stops with `database shape unsupported` on this schema and says nothing about the queues. Watch these instead:
+
+- A `retention_run` line with `deletions_overdue` 0, within a minute of the start and then every 15 minutes.
+- [Pending deletion counts](#pending-deletion-counts), which work with both builds. Read them after the first pass, and then every hour with a new preflight.
+
+Roll forward at once if one of these happens:
+
+- There was no `retention_run` line for 30 minutes, or two passes in a row logged `retention_run_failed`.
+- `overdue` is above 0 in any row. For `transcripts` that means that the old build has already kept one past its 90 days.
+- `next_deadline` in the `earliest` row is less than 2 hours away.
+
+If the bot does not start or does not connect, for any reason, [escalate at once](#if-the-bot-does-not-start-or-does-not-connect) as well when a member deletion or a removed server is pending or you cannot get the counts. Do so even if the deadline is still far away. `main` can fail in the same way, so rolling forward may not help.
+
+A server's return cancels its cleanup only once the bot has handled it. A build without [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482) never does that for any server but the configured one. It also deletes without asking Discord, even while it cannot connect. So do not roll back to one.
+
+#### 4. Roll forward and start history again
+
+1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [dispatch the production deploy](production-deploy.md#recovery) from `main`.
+2. Check that `/readyz` is ready and serves that build. Check that a `retention_run` line has followed, then take a new preflight. Go on only if `unresolved`, `undecided` and `overdue` are 0 and `ticket_channels_read` is still 0. History stays off until then. If a transcript is overdue, wait for the ticket cleanup, which runs at the start and then every hour.
+3. Only `backfill-metadata` may start again, and only from a reviewed commit on `main` where `grep -c protected_channel_id crates/cutover/src/backfill_history.rs` is not 0. Nobody runs an older build or checkout of it again. Leave those where they are, and note in the release record which ones exist.
+4. Run `gh workflow enable production-statbot-backfill.yml`. The workflow builds `backfill-metadata` from `main`.
+5. Run a preview first. Then apply with the cursor that the preview printed. A stopped command continues from its stored cursor and counts no message twice. If the first request is refused, wait a minute for the send lane.
+6. Keep `backfill` and `backfill-messages` off on every server that uses tickets or has used them. They read ticket channels in every build, also in one with `0514`, and `--dry-run` only stops them from writing. That holds until a reviewed build of both checks for tickets.
+
+#### If the rollback is not allowed
+
+Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions normally go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list.
+
+If the bot does not start or does not connect, do not wait for the rules below. Follow [this section](#if-the-bot-does-not-start-or-does-not-connect) at once.
+
+If the bot is connected and `guild_purges_unconfirmed` in the `retention_run` line stays above 0 for two passes, the bot cannot confirm that it left that server, so escalate to the Operator and Privacy & Legal. Do not wait for the second pass if `overdue` is above 0 or `next_deadline` is less than 2 hours away in the `earliest` row, or if you cannot get the counts. If the build logs no `retention_run` line at all, and `overdue` is above 0 or `next_deadline` is less than 2 hours away in the `earliest` row, escalate to the Operator and Privacy & Legal.
+
+Do not move a deadline, and do not roll back to gain time.
+
+There is an emergency stop for `backfill-metadata`, in all the forms above and in every build. It cannot cover every command. `backfill` and `backfill-messages` ignore it and go on reading. So it never replaces step 1, and it never makes a rollback allowed. Use it to limit the damage while an old build already runs and someone may still start a `backfill-metadata`. One that is running stops at its next page.
+
+It is a production write, so it needs the Operator's approval. It also stops [live channel activity](event-store.md#live-channel-activity) for that server until you undo it. Note the old value first:
+
+```sql
+SELECT activity_enabled FROM public.guild_analytics_settings WHERE guild_id = '<server>';
+INSERT INTO public.guild_analytics_settings (guild_id, activity_enabled) VALUES ('<server>', false)
+ON CONFLICT (guild_id) DO UPDATE SET activity_enabled = false, updated_at = clock_timestamp();
+```
+
+Set the old value again after step 4. If there was no row, set `true`, which is the default.
+
+#### If the bot does not start or does not connect
+
+This is for every cause. Signs are `gateway_failed` or another fatal error in the log, `gateway_failure` in `/readyz`, or a `/readyz` that does not become ready. Until the bot is connected and Discord has listed its servers, a build with #3482 deletes no removed server's data, also past the 72 hours. Member deletions can wait too, because the bot can stop before a retention pass is done.
+
+Take a new preflight right away. If `pending` is above 0 for `member_deletions` or `server_purges`, or if you cannot get the counts, escalate to the Operator and Privacy & Legal at once, before `earliest_deadline`. One failed start is enough, however far away the deadline is. Do not wait for a second pass, for a `retention_run` line or for an alert. If only transcripts are pending, escalate at once when `overdue` is above 0 or `next_deadline` is less than 2 hours away.
+
+For example, a removed server has 40 hours left, the log has `gateway bootstrap read failed` with the step `application_lookup`, and there is no `retention_run` line. Escalate now. The step `guild_lookup` comes after that one and is treated the same. A failure there means that Discord gave no clear answer about the configured server.
+
+Send them the time of the failed start, its cause if the log names one, and `pending`, `overdue`, `earliest_deadline` and `next_deadline` from each row. If a deadline has already passed, say so.
+
+The deadlines stay as they are, and `pending` still has to be 0 for `server_purges` before a release or a rollback. A rollback is no way around that. An old build with #3482 also has to connect before it deletes a removed server's data, and a build without it deletes without asking.
+
+#### What an old build does with two-year tickets
+
+An old build posts its own 90-day notice in any open ticket whose channel is in `tickets.channel_id`. An open two-year ticket keeps its channel in `tickets.protected_channel_id` instead, so an old bot cannot find it, whatever anyone changes on Discord. The database refuses any other placement. While an old build runs:
+
+- Expect two-year tickets to stand still. That release posts nothing there, and its Claim and Close buttons answer `This channel is not a ticket.` The member and staff can still write. If the member tries to open another ticket, that release says the channel is unavailable. Close these tickets after you roll forward.
+- Expect new tickets to fail, as they did before the release. The member gets a channel without a notice, and no reply. The bot removes that channel after you roll forward, and then the member can open a ticket.
+- Expect `ticket recovery deferred` warnings for a two-year ticket whose close was interrupted. That release gives the member write access again but cannot reopen the ticket. The next release does.
+- Expect the same warning for an opening that was interrupted while Discord's answer was missing. The notice may have arrived, so that release cannot delete the channel. The member cannot open another ticket until you roll forward.
+- Keep `V12_EFFECTIVE_AT` set, or every other cohort returns to its earlier expiry. While it is set, that release tells staff `2 years` when they close a 90-day ticket. The opening notice still decides when the transcript is deleted after you roll forward.
+- Roll forward before `2027-03-02T10:21:42Z`, or before the `next_deadline` of `transcripts` in the preflight if that is earlier. From then on, that release keeps transcripts past their 90 days. The next purge after you roll forward deletes them.
+- Do not go back to the legacy bot while two-year tickets exist. Its cleanup deletes transcripts at 90 days.
+
 TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
+
+## Opt-out requests
+
+[`/privacy opt-out` asks for a review](privacy.md#privacy-opt-out-asks-for-a-review) in
+production. The bot posts each request to `DISCORD_STAFF_ALERT_CHANNEL_ID` with the member's
+name and ID. The bot stores nothing about it, so the post is the only record. The member's
+activity keeps counting until the server owner decides.
+
+1. The server owner asks the member privately which right they mean. Do not ask where they
+   live. Keep the details out of the channel, logs and the `--actor` label.
+2. If the request is declined, tell the member the reason and that they can reply for another
+   review or email legal@two.gg. Change nothing in the bot. Their activity keeps counting.
+3. If it is approved, opt the member out. This deletes their stored analytics and
+   stops new ones. Without `--actor` and `--execute` it only shows the state.
+
+   ```sh
+   cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
+     --allow-live-guild
+   cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
+     --actor operator:owner-approved --execute --allow-live-guild
+   ```
+
+4. Tell the member. `/privacy status` then shows them as opted out.
+
+### If staff learn that a member lives in the EU, EEA or UK
+
+This applies however staff learn it. Do not ask for it, work it out from other data or write
+it down. Tell the server owner privately, who handles the membership. If the owner decides to
+erase the member's data, an operator uses the two existing tools:
+
+- For the bot, the [erasure procedure](privacy.md#procedure) with `two-bot erase-member`.
+- For the website, `bin/erase-member.mjs` in the two-web-next repository. It is a dry run
+  unless `--apply` is given.
+
+Nothing in the bot does any of this automatically.
+
+### After the opt-out policy release
+
+Production sets `OPT_OUT_POLICY_EFFECTIVE_AT` to `2026-12-23T23:18:33Z` in `wrangler/wrangler.toml`.
+Version 16 of the Privacy Policy, the updated Terms and the note on what changed were live
+before that time.
+
+Before the release, confirm that `DISCORD_STAFF_ALERT_CHANNEL_ID` names a channel that the
+server owner reads and the bot can post in. Without one, members are told that nobody has
+their request. After the release:
+
+1. Check that the new process logged `command_registry_published`. The bot publishes all
+   commands when it starts, so the new `opt-out` description needs no separate step.
+2. Check both choices with a staff account that is not opted out. Neither writes anything, so
+   no member data changes. Run `/privacy status` before and after each one. It has to say
+   the same.
+   - `/privacy opt-out`, then **Keep counting**. The reply says that nothing changed.
+   - `/privacy opt-out`, then **Ask for a review**. The reply says that the server owner has
+     it, and the post is in the staff channel. Delete the post afterwards.
+3. Check with an account that was already opted out that `/privacy opt-out` still says so.
+
+To turn it off, revert the release that set the variable, so that the command description
+changes back too. `/privacy opt-out` then opts members out at once again, and choices that
+are still open do nothing. The published policy describes the review, so change the policy
+first.
 
 ## Persisted ownership control
 
@@ -2491,7 +3393,7 @@ previously healthy version from your deployment record; never silently choose
 
 `.github/workflows/staging-migrate.yml` (manual, staging-only, no production
 path) runs `staging-migrate --plan|--apply` from `crates/cutover/src/bin/staging_migrate.rs`.
-It embeds two migration chains through the SQLx **0.9.0 library** (no
+It embeds two migration chains through the SQLx **0.9.1 library** (no
 `sqlx-cli`; the pin is asserted against `Cargo.lock`): this crate's
 migrations (ledger `public._sqlx_migrations`) and the store migrations from
 `two-bot-store` (ledger `public._two_bot_migrations`, the chain the DML-only
@@ -2726,6 +3628,29 @@ duplicates, not replayed effects. Checkpoint I/O is bounded by the smaller of
 5 seconds and one-quarter of the HELLO heartbeat interval, with readiness
 `starting` while it runs. Initialization/hydration has a different budget.
 
+A burst that fills the 64-event dispatch queue pauses reading
+(`gateway_backlog_full`). The full queue alone does not restart the bot. A
+handler that makes no progress for 20 seconds does: `gateway_failed` gives the
+reason `dispatch I/O deadline exceeded`. What happens to member presses:
+
+- **Queue full, connection kept:** presses run in order. One that waits past
+  Discord's 3-second reply limit can go unanswered.
+- **RESUME accepted:** Discord replays what came after the last event the bot
+  read or, after a restart, the last one it saved. If the bot stopped after an
+  action ran but before its sequence was saved, that action can run twice.
+- **Session replaced:** events the bot had not read can be lost. After a restart,
+  so can events it had read but not saved. This happens when Discord refuses
+  RESUME. The bot can also ask for a new session after an accepted RESUME
+  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)).
+
+No counter reports that last loss. `two_bot_gateway_missed_events_total` finds
+gaps only inside one session, so it stays flat when the session is replaced.
+`two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
+`two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
+loss possible but does not prove it. A restart resets all three. Report possible
+loss without a number. [#3629](https://github.com/TogetherWeOwn/two-bot-next/issues/3629)
+tracks a dedicated signal.
+
 Close codes **4007/4009** discard the checkpoint and construct a fresh shard;
 opcode 9 `d:false` also clears durable state. Twilight owns transport fallback.
 Do not clear sessions or manipulate sequences by hand. `resume=true` on startup
@@ -2881,6 +3806,151 @@ Set `GAME_NIGHT_WEBHOOK_ENABLED=1` at boot for one event in the bot's guild. Uns
 Verify `X-Two-Signature` with a constant-time comparison against `sha256=` plus lowercase HMAC-SHA256 hex. Sign `POST\n/game-night/v1\n{X-Two-Timestamp}\n{Idempotency-Key}\n{lowercase SHA-256 hex of raw body}` without a trailing newline. Require Unix seconds within 300 seconds of the receiver clock and require `Idempotency-Key` to match the authenticated JSON `id`. Deduplicate atomically by `id` for at least 25 hours before running downstream actions.
 
 The `game_night.v1` envelope carries `id`, `type`, `occurred_at`, `event` (guild ID, event ID, title), and `data`. `rsvp.changed` carries the saved status and aggregate counts. RSVP notices use one delivery attempt and the bounded queue can drop notices. `event.recap` carries the finalized time window and voice attendee and spark counts, which can be null when capture is unavailable. Voice attendees have positive human, non-AFK time within the attendance window including its grace period. Sparks count during the event itself. Recaps retry for up to 24 hours after the event ends.
+
+### Retention alert webhook
+
+Set `TWO_RETENTION_ALERT_WEBHOOK_URL` (private HTTPS destination) and
+`TWO_RETENTION_ALERT_WEBHOOK_SECRET` (its own 32–256 byte signing key). Without both,
+the `retention_alerts` job does not exist and nothing is sent. Alerts are kept either
+way.
+
+A retention run raises an alert when a server purge is newly held or newly past its
+72 hours.
+
+1. Before the run asks whether the bot is gone, it writes down every queued purge in
+   `retention_purge_checks`. A row has a random name for the removal and no server.
+2. Right after the commit, or after a failure, one statement stores the alert and
+   updates those rows. A row goes away once its purge has left the queue and its alert
+   is stored.
+3. If the bot stops in between, or the alert cannot be stored, the rows stay. The next
+   run raises the alert, even if the bot is back or the purge is finished by then.
+
+If the first step fails, the run asks nothing and purges no server. If it cannot note
+that a purge finished, it undoes that purge. Both stay queued with their original time.
+[Retention alert unrecorded](#alert-retention-alert-unrecorded) shows the first case
+and every alert that could not be stored.
+
+A bot that returns cancels its purge. The same single write changes the `guild_id` of
+the queue row to `returned:late:` or `returned:in-time:` and a random name. The next
+execute run raises the alert for a late one and deletes the row. No run purges anything
+for it. A server counts as back from the time at which Discord says that the bot joined,
+not from when the bot heard of it.
+
+If the queue refuses that write, the return deletes its row and says the same in
+`retention_purge_checks`. The row there is `finished`, and its `due_at` is `-infinity`
+for a late return and `infinity` for one in time. If that fails too, a return in time
+only deletes its row. A later removal then gets its own 72 hours. For a late return the
+row stays as it is, because nothing else would show the breach, and the log has
+`retention return not noted`. No run purges a server while the bot is in it. Each run
+holds the purge, raises its alert and keeps the row. The next start of the bot cancels it
+if Discord lists the server as available. If the bot is removed before that, the purge
+runs with the time of the first removal. If the queue does not even let the row go, the
+gateway stops without moving on, and Discord sends the return again after the restart.
+
+Execute runs never overlap, not even in two processes. The second one waits until the
+first has ended. If the first one's process hangs, the database lets the next run start
+after three minutes.
+
+In an alert, `guild_purges_unconfirmed` also counts a purge when nobody can tell whether
+it met its deadline. Its 72 hours are over by then and it is gone, but no run and no
+return said when. The bot stopped right after it finished, or an older build purged or
+cancelled it. An answer that was lost counts there too.
+
+One case raises none: an older build cancelled a late purge that no run of this build had
+written down.
+
+The job looks for alerts every minute. A pass tries each waiting alert once and deletes it
+when the receiver accepts it. The oldest one and the one that has waited longest for a try
+take turns. While the oldest does not get through, the others go on for as long as they do.
+After 35 seconds the rest waits for the next pass. The job holds no database lock while it
+waits for the receiver.
+
+```json
+{"guild_purges_unconfirmed":1,"guild_purges_overdue":2}
+```
+
+Both counts are for the whole run, and at least one is above 0. A late purge does not mean
+that the bot left the server. If both are above 0, the late one can be a removal that
+nobody has confirmed, and then its data is still there. Use the Game Night headers and
+signing rules above with `/retention-alert/v1` as the signing scope.
+`Idempotency-Key` is a random UUIDv4 and is not in the body. An alert keeps its ID and
+its exact body on every attempt. The receiver must store it before it accepts it,
+start one review for each ID, and refuse a known ID with another body.
+
+The receiver accepts an alert with status 200 or 202 and the body `{"accepted":true}`,
+complete within 5 seconds and at most 256 bytes long. Any other answer leaves the alert
+waiting, because a proxy in front of the receiver can also answer with success. This
+includes another field in the body.
+
+**Turn it on** only after Privacy and the Release Reviewer approve. Store both values
+as Worker secrets and restart the bot. `/readyz` then lists `retention_alerts`. Alerts
+that collected before are sent at once.
+
+**Turn it off** by removing both values and restarting the bot. Alerts keep collecting.
+A build from before this feature ignores them and raises none. The first run of a
+newer build raises what is missing.
+
+**There is no time limit on repeats.** An alert can reach the receiver for the first
+time, or again, after any outage, rollback or restored database. So the receiver must
+keep every ID that it completed. `RESEND_LIMIT` in `retention_alerts.rs` can end the
+repeats, but no limit is approved. With a limit:
+
+- The age counts from `created_at`, which a restart or a restored database keeps. An
+  alert from more than five minutes in the future has an unknown age and counts as too
+  old.
+- The job fails with `recovery_required` while an older alert waits. It never sends or
+  deletes one, and new alerts still go out.
+- The receiver may forget an ID once the limit, the five minutes for which a request
+  is valid and the largest clock error have passed since it first got the ID.
+
+**Received, delivered and reviewed are three different things.**
+
+| What you see | What it shows |
+| --- | --- |
+| The row is gone from `retention_alerts` | The receiver accepted the alert, or a person deleted the row. The bot keeps no other record. |
+| The receiver has the ID as pending | It stored the alert. It may not have told anyone, even if that was long ago. |
+| The receiver has the ID as completed | Both private destinations accepted a task. Nobody has to have read it. |
+| The responsible person confirms the review | The review is done. Neither the bot nor the receiver records this. |
+
+The receiver's store is the only record that an alert was accepted. If that record is
+missing or in doubt, treat the alert as not reviewed. The bot does not send it again,
+and raises no second alert for the same problem.
+
+If the receiver went back to an older copy of its store, have the responsible person
+review the purge queue and every `retention_run` line since that copy with
+`guild_purges_unconfirmed` or `guild_purges_overdue` above 0. A purge that finished
+late shows only in that line.
+
+**Settle an alert by hand** only if the job cannot deliver it, or it is past a limit.
+It does not get too old for this.
+
+```sql
+SELECT id, created_at, guild_purges_unconfirmed, guild_purges_overdue
+FROM retention_alerts ORDER BY created_at;
+```
+
+1. Ask the responsible person whether the review for this ID is finished. An ID at the
+   receiver, pending or completed, does not answer that.
+2. If it is not, or nobody knows, have that person review the held and overdue purges
+   now, as in [retention purge overdue](#alert-retention-purge-overdue).
+3. The Operator then deletes that one row, after the usual approval for a production
+   write: `DELETE FROM retention_alerts WHERE id = '<id>';`
+
+Never send an alert by hand or put a deleted row back. Never change an ID, a count or
+`created_at`, and never change `enqueued_at` in the purge queue. The deadline stays 72
+hours after the removal.
+
+An older build cannot purge a row that starts with `returned:`. It counts it in
+`guild_purges_failed` in every run and touches no server for it. After a rollback, have
+the responsible person review the late ones
+(`SELECT enqueued_at FROM retention_guild_purge_queue WHERE guild_id LIKE 'returned:late:%'`
+and `SELECT count(*) FROM retention_purge_checks WHERE due_at = '-infinity'`)
+and leave the rows for the newer build. If it does not come back, the Operator deletes
+the rows `LIKE 'returned:%'` after the review, with the usual approval.
+
+An archive restore keeps the `retention_alerts` and `retention_purge_checks` rows of the
+target. The restored purges raise their alerts again under new IDs, because their data
+is back and must be purged again.
 
 ### Published-event promotion webhook
 
@@ -3140,7 +4210,9 @@ only when they use the same authoritative database. A held durable lane does
 not expire or clear on process restart.
 The paced floor is 110 ms (kick floor 350 ms). Sticky message POST and interaction
 callback/edit use single five-second attempts without that pacing path; a sticky
-POST failure releases its claim so later message activity can try again.
+POST that provably left nothing in the channel releases its claim so later message
+activity can try again. A lane refusal is such a proof, and the sticky first waits up
+to 2.5 seconds for the lane.
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 
@@ -3543,18 +4615,138 @@ one cosmetic refresh at each 1h, 10min, 1min and ending-soon threshold
 through the shared REST pacing guard. Count edits are best-effort; the
 entry row stays authoritative when a display edit fails.
 
-`giveaway_draw` ticks every 15 seconds: it claims due giveaways under a
-10-minute lease, re-validates eligibility from fresh membership reads, runs
-the pure draw, commits one draw row and flips to drawn, then announces (edit
+`giveaway_draw` ticks every 15 seconds: it claims giveaways that ended in the
+last 72 hours under a 10-minute lease, re-validates eligibility from fresh
+membership reads, runs the pure draw, commits one draw row and flips to drawn, then announces (edit
 the giveaway message, post the winners with seed and revealed nonce, mark
-announced). Drawn-but-unannounced rows re-announce from the stored row and
-never re-draw; a stale claim with a stored draw skips to announce. Pause
+announced). Drawn-but-unannounced rows continue from the stored row and never
+re-draw, unless they are held (see below); a stale claim with a stored draw
+skips to announce. Pause
 excludes a giveaway from the due scan; resume extends the deadline by the
 paused span. Rerolls append a new draw round and leave history intact. No
 winner DMs: deferred until a DM send path exists. Staging smoke: create,
 enter from two test members, verify two rows plus ephemeral replies, end,
 verify the draw row plus winners post, reroll, verify a second round, then
 cancel a fresh giveaway and verify a later entry is refused.
+
+### Giveaways that ended more than 72 hours ago
+
+The bot draws a giveaway on its own only in the 72 hours after its deadline. So
+an outage only delays the winners, even when nobody notices it for a weekend. A
+giveaway that is still `open` after that is **overdue**. Nothing is drawn or
+posted, because otherwise every old giveaway would be announced at once when the
+bot comes back.
+
+The `giveaway_draw` job keeps failing and logs `overdue` until staff settle each
+of them. Other giveaways go on as usual. `/giveaway list` shows an overdue one as
+`open` with a deadline more than 72 hours ago. Choose for each:
+
+- `/giveaway end` draws from the saved entries and posts the winners now. It
+  checks again who may win.
+- `/giveaway cancel` closes it without winners.
+
+If `/giveaway end` answers `mid-draw`, the bot stopped during an earlier attempt.
+Try again after 10 minutes. `/giveaway extend` counts from the old deadline, so
+it only helps when the new one is recent or in the future.
+
+### Winners posts that are retried or held
+
+Before each winners post, the row saves which one is next as
+`claim_token = 'announce:<draw_no>:<post>'`, so a retry continues with the
+first missing post. A post that Discord refused is retried until it works. A
+post without an answer is retried with the same nonce for two minutes, while
+Discord still recognizes it. After that the giveaway is **held**: a retry could
+post the winners twice, so nothing more is sent. A drawn giveaway is also held
+when the bot did nothing with it for 72 hours, for example because it was off.
+The `giveaway_draw` job then keeps failing and logs `held` until staff settle it.
+
+A giveaway that a version before #3514 drew but never announced is held from the
+start, even when it was drawn seconds ago. That version saved nothing before it
+posted, so only the channel shows what it sent. These giveaways do not make the
+job fail. Look for them once after the update. `/giveaway inspect` shows
+"Announcement: unconfirmed".
+
+To list what is held:
+
+```sql
+SELECT g.id, g.channel_id, d.draw_no, d.seed, g.claim_token, g.updated_at
+  FROM giveaways g
+ CROSS JOIN LATERAL (SELECT draw_no, seed FROM giveaway_draws
+                      WHERE guild_id = g.guild_id AND giveaway_id = g.id
+                      ORDER BY draw_no DESC LIMIT 1) d
+ WHERE g.guild_id = '<guild>' AND g.status = 'drawn' AND g.announced_at IS NULL
+   AND g.updated_at < now() - interval '1 minute'
+   AND ((g.claim_token LIKE 'announce:' || d.draw_no || ':%') IS NOT TRUE
+        OR g.claimed_at < now() - interval '2 minutes'
+        OR g.updated_at < now() - interval '72 hours');
+```
+
+A giveaway that is not listed is finished or still retried, so leave it alone.
+For a listed one, look in the channel after you ran the query. The first
+winners post of the round shows its `seed`, and any further posts follow it with
+only mentions. Count how many different ones are there, because an older version
+may have repeated one. Then release that one giveaway with the values from its
+row:
+
+```sql
+UPDATE giveaways g
+   SET claim_token = 'announce:<draw_no>:<posts there>', claimed_at = NULL, updated_at = now()
+  FROM (SELECT max(draw_no) AS draw_no FROM giveaway_draws
+         WHERE guild_id = '<guild>' AND giveaway_id = '<id>') d
+ WHERE g.guild_id = '<guild>' AND g.id = '<id>' AND g.updated_at = '<updated_at>'
+   AND d.draw_no = <draw_no> AND g.status = 'drawn' AND g.announced_at IS NULL
+   AND g.updated_at < now() - interval '1 minute'
+   AND ((g.claim_token LIKE 'announce:' || d.draw_no || ':%') IS NOT TRUE
+        OR g.claimed_at < now() - interval '2 minutes'
+        OR g.updated_at < now() - interval '72 hours');
+```
+
+`UPDATE 1` means that the next tick sends the missing posts, or only closes the
+giveaway when none is missing. `UPDATE 0` means that the giveaway changed after
+you listed it, for example by a reroll. Nothing was changed, so start again with
+the list.
+
+#### Changing between versions before and after #3514
+
+A version before #3514 draws every overdue giveaway. It also posts every
+unannounced draw again, held ones too, and saves nothing about it. So only one
+of the two kinds of version may run giveaways at a time. Change between them
+only while `TWO_AUTOMATIONS` is off, as it is in production today. That also
+covers the automatic rollback of a failed deploy, which leaves no time for the
+steps below.
+
+To go back to such a version, turn `TWO_AUTOMATIONS` off and wait a minute, so
+that no post is under way. Then park every unfinished announcement and every
+overdue giveaway:
+
+```sql
+UPDATE giveaways SET status = 'parked'
+ WHERE (status = 'drawn' AND announced_at IS NULL)
+    OR (status = 'open' AND ends_at < now() - interval '72 hours');
+```
+
+The older version does not look at this status, and `/giveaway inspect` shows it
+as `parked`. The rows keep everything they saved, and none is marked as
+announced. Now roll back. `TWO_AUTOMATIONS` may be on again after that.
+Do not reroll a parked giveaway.
+
+To come back to a version with #3514, turn `TWO_AUTOMATIONS` off and wait a
+minute. Then hold everything that the older version may have posted, and restore
+what was parked:
+
+```sql
+BEGIN;
+UPDATE giveaways SET claim_token = NULL, claimed_at = NULL
+ WHERE status = 'drawn' AND announced_at IS NULL;
+UPDATE giveaways g
+   SET status = CASE WHEN EXISTS (SELECT 1 FROM giveaway_draws
+                                   WHERE guild_id = g.guild_id AND giveaway_id = g.id)
+                     THEN 'drawn' ELSE 'open' END
+ WHERE status = 'parked';
+COMMIT;
+```
+
+Now deploy and turn `TWO_AUTOMATIONS` on. Then settle what is overdue or held.
 
 ### Lifecycle audit and saved-versus-delivered state
 
@@ -3569,7 +4761,7 @@ database error belongs in these facts or command logs.
 
 Pause still requires an unclaimed open row. Resume locks the paused row and
 adds the nonnegative paused span before reopening entries. Extend locks an
-open or paused row, adds the validated duration and preserves its status.
+unclaimed open or paused row, adds the validated duration and preserves its status.
 Unknown/foreign targets, wrong states and invalid deadlines create neither a
 transition nor a success fact. Audit insertion failure rolls back the change
 and returns `Giveaway unavailable; try again later.` without a message refresh.

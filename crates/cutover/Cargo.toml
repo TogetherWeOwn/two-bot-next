@@ -3,6 +3,7 @@ test = [
     { name = "it", path = "tests/it/main.rs" },
     { name = "admission_configuration", path = "tests/admission_configuration.rs" },
     { name = "audit_switch_cli", path = "tests/audit_switch_cli.rs" },
+    { name = "backfill_snapshots", path = "tests/backfill_snapshots.rs" },
     { name = "cutover_rehearsal", path = "tests/cutover_rehearsal.rs" },
     { name = "dedupe_events_cli", path = "tests/dedupe_events_cli.rs" },
     { name = "fail_open_refusal_acceptance", path = "tests/fail_open_refusal_acceptance.rs" },
@@ -25,6 +26,7 @@ test = [
     { name = "pipeline_durability", path = "tests/pipeline_durability.rs" },
     { name = "privacy_concurrent_taps_acceptance", path = "tests/privacy_concurrent_taps_acceptance.rs" },
     { name = "privacy_opt_out", path = "tests/privacy_opt_out.rs" },
+    { name = "privacy_opt_out_analytics", path = "tests/privacy_opt_out_analytics.rs" },
     { name = "privacy_service", path = "tests/privacy_service.rs" },
     { name = "raid_audit_capacity_acceptance", path = "tests/raid_audit_capacity_acceptance.rs" },
     { name = "raid_audit_lock", path = "tests/raid_audit_lock.rs" },
@@ -77,6 +79,7 @@ two-bot-discord = { version = "0.4.0", path = "../discord" }
 # Store chain source of truth: the migrate runner plans/applies/verifies the
 # store migrations under their own ledger without re-implementing the set.
 two-bot-store = { version = "0.4.0", path = "../store" }
+futures-util = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }
 # Preserve JSON syntax kinds and exact numeric tokens during parity checks.
@@ -96,6 +99,8 @@ libc = "0.2.189"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# `db` for the scheduled-message retry functions.
+two-bot-discord = { version = "0.4.0", path = "../discord", features = ["db"] }
 two-bot-testsupport = { version = "0.4.0", path = "../testsupport" }
 
 [[bin]]
@@ -145,6 +150,10 @@ path = "src/bin/staging_migrate.rs"
 [[bin]]
 name = "raid-list"
 path = "src/bin/raid_list.rs"
+
+[[bin]]
+name = "privacy-opt-out"
+path = "src/bin/privacy_opt_out.rs"
 
 [[bin]]
 name = "raid-remove"

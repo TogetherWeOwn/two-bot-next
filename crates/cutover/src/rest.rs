@@ -15,7 +15,7 @@
 //! the analogue of legacy `DISCORD_API_BASE`): verification runs point the
 //! tools at a local mock instead of Discord.
 
-use sqlx::postgres::PgConnectOptions;
+use sqlx::{postgres::PgConnectOptions, PgPool};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -90,7 +90,10 @@ fn tls_policy_from_env() -> Result<TlsPolicy, RestError> {
 /// values, enforce the TLS policy, then apply the effective mode. The
 /// statement timeout rides the connection options. Failures are fixed
 /// strings; nothing echoes the URL, host or credential.
-fn admission_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions, &'static str> {
+pub(crate) fn admission_connect_options(
+    url: &str,
+    tls: TlsPolicy,
+) -> Result<PgConnectOptions, &'static str> {
     two_bot_core::database_url::validate(url)?;
     database_tls::enforce(url, tls)?;
     let options = two_bot_core::database_url::connect_options(url)
@@ -100,6 +103,15 @@ fn admission_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptio
         "statement_timeout",
         format!("{ADMISSION_STATEMENT_TIMEOUT_MS}ms"),
     )]))
+}
+
+pub(crate) async fn admission_pool(options: PgConnectOptions) -> Result<PgPool, RestError> {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(ADMISSION_POOL_MAX)
+        .acquire_timeout(Duration::from_secs(ADMISSION_ACQUIRE_TIMEOUT_SECS))
+        .connect_with(options)
+        .await
+        .map_err(|_| RestError::Wire("admission authority unavailable".to_owned()))
 }
 
 /// Paced twilight client with legacy retry semantics.
@@ -126,6 +138,26 @@ impl RestClient {
         self.exec_one(|| RequestBuilder::raw(Method::Get, path.to_owned()).build())
             .await?
             .ok_or(RestError::Refused { status: 404 })
+    }
+
+    /// One GET without retries, for callers that must tell Discord's refusals
+    /// apart from an outage.
+    pub(crate) async fn read_once(&self, path: &str) -> Result<(u16, Vec<u8>), RestError> {
+        use twilight_http::request::{Method, RequestBuilder};
+        let transport = self
+            .inner
+            .transport
+            .as_ref()
+            .map_err(|e| RestError::Wire(e.clone()))?;
+        self.pace().await;
+        let request = RequestBuilder::raw(Method::Get, path.to_owned()).build()?;
+        self.inner.requests.fetch_add(1, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (response, _) = transport
+            .send_request(&request, Some(deadline))
+            .await
+            .map_err(RestError::Wire)?;
+        Ok((response.status, response.body))
     }
 
     pub(crate) async fn history_channel(
@@ -224,12 +256,7 @@ impl RestClient {
         proxy_url: Option<String>,
         options: PgConnectOptions,
     ) -> Result<Self, RestError> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(ADMISSION_POOL_MAX)
-            .acquire_timeout(Duration::from_secs(ADMISSION_ACQUIRE_TIMEOUT_SECS))
-            .connect_with(options)
-            .await
-            .map_err(|_| RestError::Wire("admission authority unavailable".to_owned()))?;
+        let pool = admission_pool(options).await?;
         let gate =
             PgSendAdmission::new(pool, &token).map_err(|e| RestError::Wire(e.to_string()))?;
         Ok(Self::with_admission(token, proxy_url, Arc::new(gate)))
@@ -423,40 +450,6 @@ impl RestClient {
         Ok(Some(out))
     }
 
-    /// One member-list page as raw JSON for the member-catch-up slice
-    /// (TOG-22941): `limit` is the caller's 1-1000 page size, `after` is the
-    /// resume cursor carried verbatim onto the wire. Rides the same governed
-    /// transport as every page (pacing, retries, `requests()` counting), so
-    /// the catch-up proof that every request passed through the rate-limit
-    /// client holds. An unreadable page (403/404) or a 5xx that is still
-    /// failing after the last retry is an error, never an empty page: only
-    /// a real `200 []` ends a walk, so a Discord outage mid-catch-up cannot
-    /// read as a finished walk. Strict traversal callers keep using
-    /// [`Self::fetch_all_members`].
-    pub async fn fetch_members_page_json(
-        &self,
-        guild_id: Id<GuildMarker>,
-        limit: u16,
-        after: Option<Id<UserMarker>>,
-    ) -> Result<Vec<serde_json::Value>, RestError> {
-        let page: ListPage<serde_json::Value> = self
-            .exec_list(|| {
-                let client = &self.inner.client;
-                let mut req = client.guild_members(guild_id).limit(limit);
-                if let Some(cursor) = after {
-                    req = req.after(cursor);
-                }
-                req.try_into_request()
-            })
-            .await?;
-        match page {
-            ListPage::Read(batch) => Ok(batch),
-            ListPage::Interrupted(reason) => Err(RestError::Wire(format!(
-                "member list page unreadable: {reason}"
-            ))),
-        }
-    }
-
     /// Guild invites (attribution baseline / capture window counters).
     pub async fn guild_invites(
         &self,
@@ -519,12 +512,15 @@ impl RestClient {
                 .try_into_request()?;
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let (res, _) = transport
+            let (mut res, _) = transport
                 .send_request(&request, Some(deadline))
                 .await
                 .map_err(RestError::Wire)?;
             match res.status {
-                200..=299 => return Ok(DeleteOutcome::Deleted),
+                200..=299 => {
+                    res.complete().await;
+                    return Ok(DeleteOutcome::Deleted);
+                }
                 404 => return Ok(DeleteOutcome::AlreadyGone),
                 403 => return Err(RestError::Wire("HTTP 403".to_owned())),
                 429 if attempt < 4 => {
@@ -775,29 +771,6 @@ fn backoff_base_ms(attempt: u32) -> u64 {
 
 fn backoff_duration(attempt: u32) -> Duration {
     Duration::from_millis(backoff_base_ms(attempt))
-}
-
-/// Deterministic 64-bit mixer (splitmix64) for seeded jitter without a
-/// global RNG: the same `(seed, attempt)` pair always yields the same draw,
-/// on every platform, with no clock and no `rand` dependency.
-fn jitter_draw(seed: u64, attempt: u32) -> u64 {
-    let mixed = seed.wrapping_add(u64::from(attempt).wrapping_mul(0x9E3779B97F4A7C15));
-    let mut z = mixed.wrapping_add(0x9E3779B97F4A7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-    z ^ (z >> 31)
-}
-
-/// 5xx backoff for `attempt` (0-based) with full jitter: a deterministic
-/// draw in `[1 ms, backoff_base_ms(attempt)]`, so concurrent scans retrying
-/// the same outage spread instead of re-hammering in lockstep. The
-/// deterministic base stays as the bound (the 512 s saturation cap and the
-/// four-retry budgets hold by construction); the same `seed` replays the
-/// same sample, so tests pin ranges without a clock or RNG.
-#[must_use]
-pub fn backoff_duration_jittered(attempt: u32, seed: u64) -> Duration {
-    let base_ms = backoff_base_ms(attempt);
-    Duration::from_millis(1 + (jitter_draw(seed, attempt) % base_ms))
 }
 
 /// ISO-8601 → epoch millis for scan bounds.

@@ -944,6 +944,35 @@ async fn each_search_waits_only_as_long_as_its_caller() {
     assert_eq!(waits[2], TIMEOUT);
 }
 
+/// Finds one song after this long.
+struct Slow(Duration);
+
+impl MusicControl for Slow {
+    fn search<'a>(&'a self, _: &'a str, _: Instant) -> Pending<'a, Vec<Song>> {
+        Box::pin(async {
+            tokio::time::sleep(self.0).await;
+            Ok(vec![song(MBID, "Rain")])
+        })
+    }
+    fn control(&self, _: Invocation, _: Control) -> Pending<'_, Reply> {
+        Box::pin(async { Err(ControlError::Unavailable) })
+    }
+}
+
+/// Regression for #3409: NNTune's live search takes 0.7 to 1.4 seconds, and suggestions gave up
+/// after one. Discord waits three seconds.
+#[tokio::test(start_paused = true)]
+async fn suggestions_wait_for_a_live_search_but_not_past_discords_window() {
+    for (search_ms, songs) in [(700, 1), (1_400, 1), (60_000, 0)] {
+        let start = tokio::time::Instant::now();
+        let search = Arc::new(Slow(Duration::from_millis(search_ms)));
+        let sent = said_to(search, 4, "play", "x").await;
+        let choices = sent.data.unwrap().choices.unwrap();
+        assert_eq!(choices.len(), songs, "after a {search_ms} ms search");
+        assert!(start.elapsed() < Duration::from_secs(3), "{search_ms} ms");
+    }
+}
+
 async fn said(name: &str, option: Json, answer: Option<Reply>) -> String {
     let options: Vec<Json> = option.is_object().then_some(option).into_iter().collect();
     let sub = json!({"name": name, "type": 1, "options": options});
@@ -2048,6 +2077,60 @@ async fn music_failure_in_a_flow_shows_its_reference_and_success_does_not() {
         } else {
             assert_eq!(text(&sent), "Skipped.");
         }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_lyrics_show_the_flow_reference_and_other_answers_do_not() {
+    let interaction = interaction(2, "10", "music", json!({"name": "lyrics", "type": 1}));
+    let reference = two_bot_core::reference::Reference::from_snowflake(interaction.id.get());
+    let unavailable = format!("Lyrics unavailable right now\n-# Ref: {reference}");
+    let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+    let lyrics = |text| json!({"kind": "lyrics", "description": text}).to_string();
+    let failed = lyrics("Lyrics unavailable right now");
+    let none = lyrics("No lyrics for this song");
+    for (case, voice, status, body, expected) in [
+        (
+            "Worker down",
+            Some(20),
+            "503 Down",
+            "".into(),
+            &*unavailable,
+        ),
+        ("provider down", Some(20), "200 OK", failed, &*unavailable),
+        ("not in voice", None, "200 OK", lyrics("La"), NOT_IN_VOICE),
+        (
+            "no lyrics",
+            Some(20),
+            "200 OK",
+            none,
+            "No lyrics for this song",
+        ),
+        ("lyrics", Some(20), "200 OK", lyrics("La"), "La"),
+    ] {
+        let (worker, _served) = serve(status, body).await;
+        let discord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = RoomHttp::for_loopback_test(discord.local_addr().unwrap().port()).unwrap();
+        let fixture = commands(Arc::new(worker));
+        let commands = MusicCommands {
+            guild_id: fixture.guild_id,
+            music: fixture.music,
+            replies: Arc::new(http),
+            jobs: fixture.jobs,
+            busy: fixture.busy,
+            owns: fixture.owns,
+            lyrics: fixture.lyrics,
+        };
+        commands.observe(&event, &cache(voice));
+        let exchange = async {
+            let ack = "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+            exchange_open(&discord, ack).await;
+            exchange_open(&discord, ack).await.0
+        };
+        let edit = tokio::time::timeout(Duration::from_secs(5), exchange).await;
+        let edit = edit.expect("Discord received the defer and the lyrics edit");
+        let edit: Json = serde_json::from_str(edit.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(edit["embeds"][0]["description"], expected, "{case}");
     }
 }
 

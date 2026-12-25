@@ -54,6 +54,7 @@ import {
   forwardedDiscordIdVars,
   forwardedFlagVars,
   isSnowflake,
+  onboardingMode,
   type ForwardedDiscordIdEnv,
   type ForwardedFlagEnv,
 } from "./container-env.ts";
@@ -98,6 +99,7 @@ import {
 import {
   OPS_AUDIT_PATH,
   OPS_CONFIG_PATH,
+  OPS_DELETION_REVIEWS_PATH,
   OPS_ENFORCEMENT_PENDING,
   OPS_KILLSWITCH_PATH,
   OpsControl,
@@ -111,8 +113,12 @@ import {
   readOpsBody,
 } from "./ops-control.ts";
 import {
+  CHANNEL_PAGE, DeletionReviews, MAX_REVIEWS_PAGE_BYTES, parseClosing, type Message, type Posted,
+} from "./deletion-reviews.ts";
+import {
   EMPTY_SCRAPE_LOSS,
   EMPTY_STATE,
+  FAILURE_THRESHOLD,
   LOG_QUERY_URL,
   SCRAPE_LOSS_THRESHOLD,
   alertContextSuffix,
@@ -129,7 +135,7 @@ import {
   type MetricsAlertState,
   type ScrapeLossState,
 } from "./alert-rules.ts";
-import { parseAlertScrape } from "./metrics-scrape.ts";
+import { MAX_METRICS_BODY_BYTES, parseAlertScrape } from "./metrics-scrape.ts";
 import {
   buildRemediationGuardReceipt,
   evaluateRemediation,
@@ -189,6 +195,7 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   TWO_TEXT_COMMANDS?: string;
   TWO_AUTOMOD?: string;
   V12_EFFECTIVE_AT?: string;
+  OPT_OUT_POLICY_EFFECTIVE_AT?: string;
   DISCORD_APPLICATION_ID?: string;
   DISCORD_SESSION_LOBBY_VOICE_CHANNEL_ID?: string;
   BOT_PORT?: string;
@@ -208,6 +215,8 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   TWO_OPS_CONFIG_URL?: string;
   TWO_EVENT_SOCIAL_WEBHOOK_URL?: string;
   TWO_EVENT_SOCIAL_WEBHOOK_SECRET?: string;
+  TWO_RETENTION_ALERT_WEBHOOK_URL?: string;
+  TWO_RETENTION_ALERT_WEBHOOK_SECRET?: string;
   REDIRECT_DB?: Hyperdrive;
   REDIRECT_FALLBACK_CODE?: string;
   REDIRECT_MAPPINGS_JSON?: string;
@@ -320,6 +329,7 @@ interface KeepaliveNotification {
 // leave twelve seconds for ownership/storage/scheduling in the 30-second gate.
 // Clip forwarding further if essential work has already used that headroom.
 const NOTIFICATION_TIMEOUT_MS = 6000;
+const DELETION_REVIEWS_TIMEOUT_MS = 3000;
 const KEEPALIVE_FORWARDING_CUTOFF_MS = 24_000;
 
 const SINGLETON_NAME = "two-bot";
@@ -328,6 +338,7 @@ const DEFAULT_UNREADY_SECONDS = 120;
 const READINESS_KEY = "two-bot:readiness";
 const METRICS_ALERT_KEY = "two-bot:metrics-alerts";
 const SCRAPE_LOSS_KEY = "two-bot:metrics-scrape-loss";
+const REVIEWS_UNREAD_KEY = "two-bot:deletion-reviews-unread";
 const REMEDIATION_KEY = "two-bot:remediation";
 const OPS_METRICS_PATH = "/ops/metrics";
 const OPS_SUMMARY_PATH = "/ops/summary";
@@ -342,7 +353,7 @@ const MIN_SCRAPE_TOKEN_LENGTH = 32;
 // container fetch must be bounded well below the 30s DO gate.
 const METRICS_FETCH_TIMEOUT_MS = 6000;
 const MAX_OPS_BODY_BYTES = 64 * 1024;
-const MAX_METRICS_BODY_BYTES = 128 * 1024;
+const MAX_CHANNEL_PAGE_BYTES = 2 * 1024 * 1024;
 // The DO serves the summary roll-up from inside blockConcurrencyWhile, so
 // the container fetch must be bounded well below the 30s DO gate.
 const SUMMARY_FETCH_TIMEOUT_MS = 6000;
@@ -404,6 +415,15 @@ function backfillProgressRefusal(request: Request): Response | null {
     }
   }
   return null;
+}
+
+/** `path` is one of the fixed container routes, never the caller's URL. */
+function opsUnavailable(path: string, body: string, requestId: string, status: 502 | 504, reason: string, upstreamStatus?: number): Response {
+  console.error(JSON.stringify({ event: "ops_proxy_failed", path, status, reason, upstream_status: upstreamStatus, request_id: requestId }));
+  return new Response(body, {
+    status,
+    headers: withSecurityHeaders({ "content-type": "text/plain", "cache-control": "no-store" }),
+  });
 }
 
 function containerUnavailable(workerVersionId: unknown, requestId: string): Response {
@@ -489,6 +509,22 @@ async function readBoundedBytes(response: Response, limit: number, signal?: Abor
     if (!complete) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+function alertMessagesUrl(channelId: string): URL {
+  if (channelId !== channelId.trim() || !/^[1-9][0-9]{0,19}$/.test(channelId) || !isSnowflake(channelId)) {
+    throw new Error("invalid_alert_channel");
+  }
+  return new URL(`https://discord.com/api/v10/channels/${channelId}/messages`);
+}
+
+/** The next turn tries again. After three turns that cannot read the list, an alert says so. */
+function deletionReviewsFailed(): void {
+  console.warn(JSON.stringify({ event: "deletion_reviews_failed" }));
+}
+
+function deletionNotice(ids: string[], context?: AlertContext): string {
+  return transitionMessages([], [`retention_deletion_missed:${ids.join(",")}`], undefined, undefined, context)[0]!;
 }
 
 async function readBoundedText(response: Response, limit: number, signal?: AbortSignal,
@@ -598,6 +634,9 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   if (env.V12_EFFECTIVE_AT !== undefined) {
     vars["V12_EFFECTIVE_AT"] = env.V12_EFFECTIVE_AT;
   }
+  if (env.OPT_OUT_POLICY_EFFECTIVE_AT !== undefined) {
+    vars["OPT_OUT_POLICY_EFFECTIVE_AT"] = env.OPT_OUT_POLICY_EFFECTIVE_AT;
+  }
   if (env.TWO_BOT_STEAM_IMPORT_ENABLED === "true" && env.TWO_BOT_STEAM_SOURCE_DATABASE_URL) {
     vars["TWO_BOT_STEAM_SOURCE_DATABASE_URL"] = env.TWO_BOT_STEAM_SOURCE_DATABASE_URL;
   }
@@ -605,6 +644,10 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   if (env.TWO_EVENT_SOCIAL_WEBHOOK_URL && env.TWO_EVENT_SOCIAL_WEBHOOK_SECRET) {
     vars["TWO_EVENT_SOCIAL_WEBHOOK_URL"] = env.TWO_EVENT_SOCIAL_WEBHOOK_URL;
     vars["TWO_EVENT_SOCIAL_WEBHOOK_SECRET"] = env.TWO_EVENT_SOCIAL_WEBHOOK_SECRET;
+  }
+  if (env.TWO_RETENTION_ALERT_WEBHOOK_URL && env.TWO_RETENTION_ALERT_WEBHOOK_SECRET) {
+    vars["TWO_RETENTION_ALERT_WEBHOOK_URL"] = env.TWO_RETENTION_ALERT_WEBHOOK_URL;
+    vars["TWO_RETENTION_ALERT_WEBHOOK_SECRET"] = env.TWO_RETENTION_ALERT_WEBHOOK_SECRET;
   }
   if (env.TWO_AUTOMATIONS !== undefined) {
     vars["TWO_AUTOMATIONS"] = env.TWO_AUTOMATIONS;
@@ -692,6 +735,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   private readonly ownership = new OwnershipFence(this.ctx.storage);
   private readonly stagingUse = new StagingLifecycle(this.ctx.storage);
   private readonly automodRecovery = new StagingAutomodRecovery(this.ctx.storage);
+  private readonly deletionReviews = new DeletionReviews(this.ctx.storage.sql);
   // The build-compiled plan and in-DO effects for the protected AutoMod
   // bridge. Instance fields are not Durable Object RPC methods.
   private automodPlan: StagingAutomodPlan = STAGING_AUTOMOD_PLAN;
@@ -1188,17 +1232,18 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === CONTROL_PATH) return this.control(request);
-    if (url.pathname === STAGING_USE_PATH) return this.stagingControl(request);
+    const requestId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
+    if (url.pathname === CONTROL_PATH) return this.control(request, requestId);
+    if (url.pathname === STAGING_USE_PATH) return this.stagingControl(request, requestId);
     if (url.pathname === STAGING_AUTOMOD_PATH) return this.stagingAutomodBridge(request);
     if (url.pathname === ACTIONS_PATH) return this.internalActions(request);
     if (url.pathname === EVENTSUB_PATH) return this.internalEventsub(request);
     if (url.pathname.startsWith(MUSIC_CALLBACK_PREFIX)) return this.musicCallback(request);
     const mcpAuditRead = url.origin === "http://c" && url.pathname === OPS_AUDIT_PATH
       && !url.search && request.method === "GET" && request.headers.get(MCP_AUDIT_READ_HEADER) === "1";
-    if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH
+    if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH || url.pathname === OPS_DELETION_REVIEWS_PATH
       || (url.pathname === OPS_AUDIT_PATH && !mcpAuditRead)) {
-      return this.opsControl(request);
+      return this.opsControl(request, requestId);
     }
     if (!mcpAuditRead && url.pathname !== "/health" && url.pathname !== "/readyz" && url.pathname !== "/version"
       && url.pathname !== OPS_METRICS_PATH && !OPS_JSON_PATHS.includes(url.pathname)) {
@@ -1212,45 +1257,44 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       const response = await this.owned(async () => {
         await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
         if (mcpAuditRead) {
-          return this.proxyOpsBody("http://c/ops/audit", OPS_JSON_CONTENT_TYPE, "audit unavailable\n");
+          return this.proxyOpsBody("http://c/ops/audit", OPS_JSON_CONTENT_TYPE, "audit unavailable\n", requestId);
         }
         if (url.pathname === OPS_METRICS_PATH) {
           await this.armKeepalive();
           const metrics = url.search === "?view=event-store" ? "http://c/metrics?view=event-store" : "http://c/metrics";
-          return this.proxyOpsBody(metrics, OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n", undefined, MAX_METRICS_BODY_BYTES);
+          return this.proxyOpsBody(metrics, OPS_METRICS_CONTENT_TYPE, "metrics unavailable\n", requestId, undefined, MAX_METRICS_BODY_BYTES);
         }
         if (url.pathname === OPS_SUMMARY_PATH) {
           await this.armKeepalive();
           const fetchSignal = AbortSignal.timeout(SUMMARY_FETCH_TIMEOUT_MS);
-          const summaryUnavailable = (status: number) =>
-            new Response("summary unavailable\n", {
-              status,
-              headers: withSecurityHeaders({ "content-type": "text/plain", "cache-control": "no-store" }),
-            });
+          const summaryUnavailable = (status: 502 | 504, reason: string, upstreamStatus?: number) =>
+            opsUnavailable(OPS_SUMMARY_PATH, "summary unavailable\n", requestId, status, reason, upstreamStatus);
           let upstream: Response;
           try {
             upstream = await deadlineFetch(this.containerFetch(`http://c${OPS_SUMMARY_PATH}`, {
-              headers: { [REQUEST_ID_HEADER]: ensureRequestId(request.headers.get(REQUEST_ID_HEADER)) },
+              headers: { [REQUEST_ID_HEADER]: requestId },
               signal: fetchSignal,
             }), fetchSignal);
           } catch {
-            return summaryUnavailable(504);
+            return summaryUnavailable(504, fetchSignal.aborted ? "timeout" : "fetch_failed");
           }
           if (fetchSignal.aborted || !isBotProbeResponse(upstream)) {
             releaseBody(upstream);
-            return summaryUnavailable(504);
+            return fetchSignal.aborted
+              ? summaryUnavailable(504, "timeout")
+              : summaryUnavailable(504, "upstream_status", upstream.status);
           }
           let body: string | null;
           try {
             body = await readBoundedText(upstream, MAX_SUMMARY_BODY_BYTES, fetchSignal);
           } catch {
-            return summaryUnavailable(504);
+            return summaryUnavailable(504, fetchSignal.aborted ? "timeout" : "body_failed");
           }
           if (fetchSignal.aborted) {
-            return summaryUnavailable(504);
+            return summaryUnavailable(504, "timeout");
           }
           if (body === null) {
-            return summaryUnavailable(502);
+            return summaryUnavailable(502, "body_too_large");
           }
           let status = upstream.status;
           if (status === 200) {
@@ -1270,7 +1314,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         }
         if (url.pathname === OPS_GATEWAY_PATH || url.pathname === OPS_BACKFILL_PATH) {
           await this.armKeepalive();
-          return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n");
+          return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n", requestId);
         }
         if (url.pathname === OPS_BACKFILL_PROGRESS_PATH) {
           await this.armKeepalive();
@@ -1284,32 +1328,31 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             const value = request.headers.get(name);
             if (value !== null) signed.set(name, value);
           }
-          return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n", signed);
+          return this.proxyOpsBody(`http://c${url.pathname}`, OPS_JSON_CONTENT_TYPE, "ops unavailable\n", requestId, signed);
         }
         // Bound the entire probe, including auto-start, below the 30s DO gate.
         // Read the entire bounded response before replying so a body deadline
         // can still produce the fixed refusal.
         const probeSignal = AbortSignal.timeout(6000);
         const probe = new Request(request, { signal: probeSignal, redirect: preview ? "manual" : request.redirect });
-        const probeRequestId = ensureRequestId(request.headers.get(REQUEST_ID_HEADER));
         if (preview) admitted = await this.previewUse(request);
         for (const name of [PREVIEW_HEADER, "authorization"]) probe.headers.delete(name);
         try {
           const probeResponse = await deadlineFetch(this.fetchPublicProbe(probe), probeSignal);
           if (probeSignal.aborted || !isBotProbeResponse(probeResponse)) {
             releaseBody(probeResponse);
-            return containerUnavailable(this.env.CF_VERSION_METADATA?.id, probeRequestId);
+            return containerUnavailable(this.env.CF_VERSION_METADATA?.id, requestId);
           }
           const body = await readBoundedBytes(probeResponse, MAX_PROBE_BODY_BYTES, probeSignal);
-          if (body === null || probeSignal.aborted) return containerUnavailable(this.env.CF_VERSION_METADATA?.id, probeRequestId);
+          if (body === null || probeSignal.aborted) return containerUnavailable(this.env.CF_VERSION_METADATA?.id, requestId);
           await this.armKeepalive();
           return new Response(probeResponse.body ? body : null, probeResponse);
         } catch {
-          return containerUnavailable(this.env.CF_VERSION_METADATA?.id, probeRequestId);
+          return containerUnavailable(this.env.CF_VERSION_METADATA?.id, requestId);
         }
       });
       return admitted && response.status === 200 ? await this.stagingPreview(request, admitted, response) : response;
-    } catch (error) { return refused(error); }
+    } catch (error) { return refused(error, requestId); }
   }
 
   private async fetchPublicProbe(request: Request): Promise<Response> {
@@ -1436,13 +1479,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
    * a string URL builds a bare request and drops container-authenticated
    * headers (x-two-*), turning every signed call into a 504.
    */
-  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, headers?: Headers, maxBytes = MAX_OPS_BODY_BYTES): Promise<Response> {
+  private async proxyOpsBody(containerUrl: string, contentType: string, unavailableBody: string, requestId: string, headers?: Headers, maxBytes = MAX_OPS_BODY_BYTES): Promise<Response> {
     const fetchSignal = AbortSignal.timeout(METRICS_FETCH_TIMEOUT_MS);
-    const unavailable = (status: number) =>
-      new Response(unavailableBody, {
-        status,
-        headers: withSecurityHeaders({ "content-type": "text/plain", "cache-control": "no-store" }),
-      });
+    const unavailable = (status: 502 | 504, reason: string, upstreamStatus?: number) =>
+      opsUnavailable(new URL(containerUrl).pathname, unavailableBody, requestId, status, reason, upstreamStatus);
     let upstream: Response;
     try {
       upstream = headers
@@ -1451,11 +1491,11 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           signal: fetchSignal,
         }), fetchSignal);
     } catch {
-      return unavailable(504);
+      return unavailable(504, fetchSignal.aborted ? "timeout" : "fetch_failed");
     }
     if (fetchSignal.aborted) {
       releaseBody(upstream);
-      return unavailable(504);
+      return unavailable(504, "timeout");
     }
     if (headers && upstream.status === 401) {
       releaseBody(upstream);
@@ -1466,19 +1506,19 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     }
     if (!upstream.ok) {
       releaseBody(upstream);
-      return unavailable(504);
+      return unavailable(504, "upstream_status", upstream.status);
     }
     let body: string | null;
     try {
       body = await readBoundedText(upstream, maxBytes, fetchSignal);
     } catch {
-      return unavailable(504);
+      return unavailable(504, fetchSignal.aborted ? "timeout" : "body_failed");
     }
     if (fetchSignal.aborted) {
-      return unavailable(504);
+      return unavailable(504, "timeout");
     }
     if (body === null) {
-      return unavailable(502);
+      return unavailable(502, "body_too_large");
     }
     return new Response(body, {
       status: upstream.status,
@@ -1529,7 +1569,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         if (typeof last === "number" && now - last < OPS_ALERT_WINDOWS[alert.event]) return new Response(null, { status: 204 });
         await this.ctx.storage.put(key, now);
         const notification = { content: opsAlertContent(alert), failureEvent: "music_ops_alert_webhook_failed" };
-        if (await this.postDiscordAlert(notification, channelId, token, AbortSignal.timeout(NOTIFICATION_TIMEOUT_MS))) {
+        if (await this.postDiscordAlert(notification, channelId, token, AbortSignal.timeout(NOTIFICATION_TIMEOUT_MS)) === "sent") {
           return new Response(null, { status: 204 });
         }
         if (last === undefined) await this.ctx.storage.delete(key);
@@ -1590,7 +1630,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         return relayed;
       });
     } catch (error) {
-      refused(error);
+      refused(error, requestId);
       return envelope(503, "unavailable", true, {}, requestId);
     }
   }
@@ -1645,7 +1685,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         return relayed;
       });
     } catch (error) {
-      refused(error);
+      refused(error, requestId);
       return envelope(503, "unavailable", true, {}, requestId);
     }
   }
@@ -1730,7 +1770,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     };
   }
 
-  private async stagingControl(request: Request): Promise<Response> {
+  private async stagingControl(request: Request, requestId: string): Promise<Response> {
     if (!this.boundedStaging()) return notFound();
     const checkAbsence = request.headers.has(PREVIEW_HEADER);
     if (checkAbsence) {
@@ -1786,10 +1826,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           headers: withSecurityHeaders({ "cache-control": "no-store" }),
         });
       });
-    } catch (error) { return refused(error); }
+    } catch (error) { return refused(error, requestId); }
   }
 
-  private async control(request: Request): Promise<Response> {
+  private async control(request: Request, requestId: string): Promise<Response> {
     if (!await authenticated(request, this.env.OWNERSHIP_CONTROL_TOKEN)) {
       return new Response("unauthorized", { status: 401, headers: withSecurityHeaders() });
     }
@@ -1813,7 +1853,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           const recovery = pin !== undefined && evidence.runtimeDatabaseFingerprint === pin
             ? { runtimeDatabaseStartupGuard: true } : {};
           return Response.json({ deploymentId: id, owner: owner ?? null,
-            running: this.ctx.container?.running ?? false, ...evidence, ...recovery }, {
+            running: this.ctx.container?.running ?? false, onboardingMode: onboardingMode(this.envVars),
+            ...evidence, ...recovery }, {
             headers: withSecurityHeaders({ "cache-control": "no-store", "x-two-bot-exact-takeover": "1" }),
           });
         }
@@ -1834,10 +1875,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           headers: withSecurityHeaders({ "cache-control": "no-store" }),
         });
       });
-    } catch (error) { return refused(error); }
+    } catch (error) { return refused(error, requestId); }
   }
 
-  private async opsControl(request: Request): Promise<Response> {
+  private async opsControl(request: Request, requestId: string): Promise<Response> {
     if (!await authenticated(request, this.env.OPS_CONTROL_TOKEN)) {
       return new Response("unauthorized", { status: 401, headers: withSecurityHeaders() });
     }
@@ -1845,13 +1886,14 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     const isConfig = url.pathname === OPS_CONFIG_PATH;
     const isKillswitch = url.pathname === OPS_KILLSWITCH_PATH;
     const isAudit = url.pathname === OPS_AUDIT_PATH;
+    const isReviews = url.pathname === OPS_DELETION_REVIEWS_PATH;
     if (!isOpsPath(request, url.pathname)) {
       return new Response("not found", { status: 404, headers: withSecurityHeaders() });
     }
     if (isConfig && request.method !== "GET" && request.method !== "PUT") {
       return new Response("method not allowed", { status: 405, headers: withSecurityHeaders({ allow: "GET, PUT" }) });
     }
-    if (isKillswitch && request.method !== "GET" && request.method !== "POST") {
+    if ((isKillswitch || isReviews) && request.method !== "GET" && request.method !== "POST") {
       return new Response("method not allowed", { status: 405, headers: withSecurityHeaders({ allow: "GET, POST" }) });
     }
     if (isAudit && request.method !== "GET") {
@@ -1864,7 +1906,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       return new Response("not found", { status: 404, headers: withSecurityHeaders() });
     }
     let put: unknown = null;
-    if ((isConfig && request.method === "PUT") || (isKillswitch && request.method === "POST")) {
+    if ((isConfig && request.method === "PUT") || ((isKillswitch || isReviews) && request.method === "POST")) {
       put = await readOpsBody(request);
       if (put === null || put === undefined) {
         return new Response("invalid ops change", { status: 400, headers: withSecurityHeaders() });
@@ -1875,6 +1917,19 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         const id = this.id();
         if (request.headers.get(DEPLOYMENT_HEADER) !== id) throw new OwnershipRefused("deployment_mismatch");
         if (request.method !== "GET") await this.requireCompetingStagingUse();
+        if (isReviews) {
+          if (request.method === "POST") {
+            const closing = parseClosing(put);
+            if (!closing) return new Response("invalid ops change", { status: 400, headers: withSecurityHeaders() });
+            if (!this.deletionReviews.close(closing.id)) {
+              return new Response("not found", { status: 404, headers: withSecurityHeaders() });
+            }
+            console.log(JSON.stringify({ event: "deletion_review_closed", id: closing.id, actor: closing.actor, request_id: requestId }));
+          }
+          return Response.json({ deploymentId: id, reviews: this.deletionReviews.all() }, {
+            headers: withSecurityHeaders({ "cache-control": "no-store" }),
+          });
+        }
         const ops = new OpsControl(this.ctx.storage, this.env as unknown as Record<string, unknown>);
         if (isConfig && request.method === "GET") {
           const config = await ops.readConfig();
@@ -1888,7 +1943,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             return new Response("invalid ops change", { status: 400, headers: withSecurityHeaders() });
           }
           const record = await ops.putConfig(change);
-          console.log(JSON.stringify({ event: "ops_config_put", epoch: record.epoch, actor: record.actor }));
+          console.log(JSON.stringify({ event: "ops_config_put", epoch: record.epoch, actor: record.actor, request_id: requestId }));
           return Response.json({ deploymentId: id, record, enforcement: OPS_ENFORCEMENT_PENDING }, {
             headers: withSecurityHeaders({ "cache-control": "no-store" }),
           });
@@ -1905,7 +1960,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             return new Response("invalid ops change", { status: 400, headers: withSecurityHeaders() });
           }
           const record = await ops.postKillswitch(change);
-          console.log(JSON.stringify({ event: "ops_kill_switch", epoch: record.epoch, actor: record.actor }));
+          console.log(JSON.stringify({ event: "ops_kill_switch", epoch: record.epoch, actor: record.actor, request_id: requestId }));
           return Response.json({ deploymentId: id, record, enforcement: OPS_ENFORCEMENT_PENDING }, {
             headers: withSecurityHeaders({ "cache-control": "no-store" }),
           });
@@ -1916,8 +1971,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         });
       });
     } catch (error) {
-      if (error instanceof OwnershipRefused) return refused(error);
-      return opsRefused(error, request.method === "GET");
+      if (error instanceof OwnershipRefused) return refused(error, requestId);
+      return opsRefused(error, request.method === "GET", requestId);
     }
   }
 
@@ -2004,6 +2059,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       await this.owned(async () => {
         const turnStartedAt = Date.now();
         const notifications: KeepaliveNotification[] = [];
+        let context: AlertContext | undefined;
         const owner = await this.ownership.require(this.id());
         if (payload?.deploymentId !== this.id() || payload.epoch !== owner.epoch) {
           throw new OwnershipRefused("stale_keepalive");
@@ -2088,14 +2144,15 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
               log_url: LOG_QUERY_URL,
             }));
           }
-          const context: AlertContext = {
+          context = {
             buildRevision: probe.buildRevision ?? "unknown",
             failedStep: probe.failure?.failedStep,
             errorCode: probe.failure?.errorCode,
           };
           // A retried task was already sampled: its metrics must not advance streaks twice.
           if (await this.recordReadiness(schedule.taskId, status, notifications, context)) {
-            await this.evaluateMetricsAlerts(notifications, context, probe.gatewayReady);
+            const scraped = await this.evaluateMetricsAlerts(notifications, context, probe.gatewayReady);
+            if (scraped) await this.readDeletionReviews(scraped, notifications, context).catch(deletionReviewsFailed);
           }
         } finally {
           let successor = false;
@@ -2110,6 +2167,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           if (!successor) this.deleteSchedules("keepalive");
         }
         await this.forwardNotifications(notifications, turnStartedAt);
+        await this.tellDeletionReviews(turnStartedAt, context).catch(deletionReviewsFailed);
         await this.exportCommandAnalytics(turnStartedAt);
       });
     } catch (error) {
@@ -2185,7 +2243,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     return true;
   }
 
-  private async evaluateMetricsAlerts(notifications: KeepaliveNotification[], context?: AlertContext, gatewayReady?: boolean): Promise<void> {
+  /** Nothing if the bot could not be read. */
+  private async evaluateMetricsAlerts(notifications: KeepaliveNotification[], context?: AlertContext, gatewayReady?: boolean): Promise<MetricsAlertState | undefined> {
     try {
       const previous = (await this.ctx.storage.get<MetricsAlertState>(METRICS_ALERT_KEY)) ?? EMPTY_STATE;
       const scrapeLoss = sanitizeScrapeLossState(await this.ctx.storage.get<ScrapeLossState>(SCRAPE_LOSS_KEY));
@@ -2337,8 +2396,95 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       } catch {
         console.warn("two-bot remediation guard failed; alerts already recorded");
       }
+      return state;
     } catch {
       console.warn("two-bot metrics scrape failed");
+    }
+  }
+
+  private logMetricsAlert(content: string, context?: AlertContext): void {
+    console.warn(JSON.stringify({
+      event: "metrics_alert",
+      service: "two-bot-next",
+      content,
+      build_revision: context?.buildRevision ?? "unknown",
+      release: releaseTag(this.lastRelease),
+      worker_version: workerVersionTag(this.env.CF_VERSION_METADATA?.id),
+      log_url: LOG_QUERY_URL,
+    }));
+  }
+
+  /** Copy the bot's list of late member deletions. The copy does not depend on its database. */
+  private async readDeletionReviews(scraped: MetricsAlertState, notifications: KeepaliveNotification[], context?: AlertContext): Promise<void> {
+    const signal = AbortSignal.timeout(DELETION_REVIEWS_TIMEOUT_MS);
+    // The bot's own count says whether there is something to read.
+    let unread = Boolean(scraped.retentionDeletionsMissed);
+    try {
+      const added = await this.deletionReviews.read(async (path) => {
+        const response = await deadlineFetch(this.containerFetch(`http://c${path}`, { signal }), signal);
+        if (!response.ok) {
+          releaseBody(response);
+          throw new Error("deletion_reviews_unavailable");
+        }
+        const body = await readBoundedText(response, MAX_REVIEWS_PAGE_BYTES, signal);
+        if (body === null || signal.aborted) throw new Error("deletion_reviews_unavailable");
+        return body;
+      });
+      for (const id of added) this.logMetricsAlert(deletionNotice([id], context), context);
+      unread = false;
+    } catch {
+      if (unread) deletionReviewsFailed();
+    }
+    const before = sanitizeScrapeLossState(await this.ctx.storage.get<ScrapeLossState>(REVIEWS_UNREAD_KEY));
+    const streak = unread ? Math.min(before.streak + 1, FAILURE_THRESHOLD) : 0;
+    const firing = unread && (before.firing || streak >= FAILURE_THRESHOLD);
+    if (streak === before.streak && firing === before.firing) return;
+    await this.ctx.storage.put(REVIEWS_UNREAD_KEY, { streak, firing } satisfies ScrapeLossState);
+    const keys = (on: boolean) => on ? ["retention_deletion_reviews_unread"] : [];
+    for (const content of transitionMessages(keys(before.firing), keys(firing), undefined, undefined, context)) {
+      this.logMetricsAlert(content, context);
+      notifications.push({ content });
+    }
+  }
+
+  private async tellDeletionReviews(turnStartedAt: number, context?: AlertContext): Promise<void> {
+    const { OPS_ALERT_FORWARDING, OPS_ALERT_CHANNEL_ID: channelId, DISCORD_TOKEN: token } = this.env;
+    const allowance = Math.min(DELETION_REVIEWS_TIMEOUT_MS, KEEPALIVE_FORWARDING_CUTOFF_MS - (Date.now() - turnStartedAt));
+    if (OPS_ALERT_FORWARDING !== "on" || !channelId || !token || allowance <= 0) return;
+    const deadline = Date.now() + allowance;
+    const signal = AbortSignal.timeout(allowance);
+    const uncertain = await this.deletionReviews.tell({
+      post: (content) => this.postDiscordAlert({ content }, channelId, token, signal),
+      after: (id) => this.discordAlertsAfter(id, channelId, token, signal),
+    }, (ids) => deletionNotice(ids, context), deadline);
+    if (uncertain) console.warn(JSON.stringify({ event: "deletion_notices_uncertain", count: uncertain }));
+  }
+
+  private async discordAlertsAfter(id: string, channelId: string, token: string, signal: AbortSignal): Promise<Message[] | null> {
+    const page = await this.discordAlerts({ after: id, limit: String(CHANNEL_PAGE) }, channelId, token, signal);
+    if (page?.length !== 0) return page;
+    // Without the right to read the history, Discord returns an empty list and no error.
+    // So the list is only empty if the last message in the channel is an older one.
+    const last = (await this.discordAlerts({ limit: "1" }, channelId, token, signal))?.[0];
+    return last && BigInt(last.id) <= BigInt(id) ? page : null;
+  }
+
+  private async discordAlerts(search: Record<string, string>, channelId: string, token: string, signal: AbortSignal): Promise<Message[] | null> {
+    try {
+      const url = alertMessagesUrl(channelId);
+      url.search = new URLSearchParams(search).toString();
+      const response = await deadlineFetch(fetch(url, {
+        headers: { authorization: `Bot ${token}` }, redirect: "error", signal,
+      }), signal);
+      if (!response.ok) {
+        releaseBody(response);
+        return null;
+      }
+      const page: unknown = JSON.parse(await readBoundedText(response, MAX_CHANNEL_PAGE_BYTES, signal) ?? "null");
+      const valid = Array.isArray(page) && page.every((message) => isSnowflake(message?.id) && typeof message.content === "string");
+      return valid && !signal.aborted ? page as Message[] : null;
+    } catch {
+      return null;
     }
   }
 
@@ -2394,16 +2540,12 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   private async postDiscordAlert(
     notification: KeepaliveNotification, channelId: string, token: string, signal: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<Posted> {
     let status: number | null = null;
     try {
       // The traced URL contains only a canonical snowflake. Cloudflare's
       // fetch spans omit Authorization. Never follow a Discord redirect.
-      if (channelId !== channelId.trim() || !/^[1-9][0-9]{0,19}$/.test(channelId) || !isSnowflake(channelId)) {
-        throw new Error("invalid_alert_channel");
-      }
-      const url = new URL(`https://discord.com/api/v10/channels/${channelId}/messages`);
-      const response = await deadlineFetch(fetch(url, {
+      const response = await deadlineFetch(fetch(alertMessagesUrl(channelId), {
         method: "POST",
         headers: { authorization: `Bot ${token}`, "content-type": "application/json" },
         redirect: "error",
@@ -2412,7 +2554,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       }), signal);
       status = response.status;
       await abortable(response.body?.cancel() ?? Promise.resolve(), signal);
-      if (response.ok && !signal.aborted) return true;
+      if (response.ok && !signal.aborted) return "sent";
     } catch {
     }
     console.warn(JSON.stringify({
@@ -2424,7 +2566,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       worker_version: workerVersionTag(this.env.CF_VERSION_METADATA?.id),
       log_url: LOG_QUERY_URL,
     }));
-    return false;
+    return status !== null && status >= 400 && status < 500 && status !== 408 ? "refused" : "unknown";
   }
 
   override async onStart(): Promise<void> {
@@ -2513,8 +2655,9 @@ const worker = {
       try {
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
     if (url.pathname === CONTROL_PATH || url.pathname === STAGING_USE_PATH) {
       if (!await authenticated(request, env.OWNERSHIP_CONTROL_TOKEN)) {
@@ -2523,6 +2666,7 @@ const worker = {
       try {
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         const response = env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
         if (url.pathname !== STAGING_USE_PATH || request.method !== "GET") return await response;
         // The DO can be unable to receive events during container startup. A
@@ -2538,7 +2682,7 @@ const worker = {
             }),
           ]);
         } finally { clearTimeout(timer); }
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
 
     if (url.pathname === ACTIONS_PATH && ingressEnabled(env)) {
@@ -2606,18 +2750,20 @@ const worker = {
       return handleMcp(request, env, {
         BOT_PORT: env.BOT_PORT,
         KEEPALIVE_SECONDS: env.KEEPALIVE_SECONDS,
-      });
+      }, requestId);
     }
 
-    if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH || url.pathname === OPS_AUDIT_PATH) {
+    if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH || url.pathname === OPS_AUDIT_PATH
+      || url.pathname === OPS_DELETION_REVIEWS_PATH) {
       const gate = await gateOpsRequest(request, env);
       if (gate) return gate;
       try {
         const forwarded = new Request(request);
         forwarded.headers.delete(MCP_AUDIT_READ_HEADER);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
 
     if (url.pathname === "/health" || url.pathname === "/readyz" || url.pathname === "/version") {
@@ -2649,7 +2795,7 @@ const worker = {
       let deployment: string;
       try {
         deployment = deploymentId(env.CF_VERSION_METADATA?.id);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
       let response: Response;
       try {
         const sanitized = new Request(clean.toString(), {
@@ -2703,8 +2849,9 @@ const worker = {
       try {
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
 
     if (url.pathname === OPS_METRICS_PATH
@@ -2714,8 +2861,9 @@ const worker = {
       try {
         const forwarded = new Request(request);
         forwarded.headers.set(DEPLOYMENT_HEADER, deploymentId(env.CF_VERSION_METADATA?.id));
+        forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-      } catch (error) { return refused(error); }
+      } catch (error) { return refused(error, requestId); }
     }
 
     if (url.pathname === OPS_DASHBOARD_PATH) {
@@ -2734,7 +2882,7 @@ const worker = {
         forwarded.headers.set(REQUEST_ID_HEADER, requestId);
         try {
           return await env.TWO_BOT.getByName(SINGLETON_NAME).fetch(forwarded);
-        } catch (error) { return refused(error); }
+        } catch (error) { return refused(error, requestId); }
       };
       const scrapeConfigured = !!env.METRICS_SCRAPE_TOKEN
         && env.METRICS_SCRAPE_TOKEN.length >= MIN_SCRAPE_TOKEN_LENGTH;

@@ -1,0 +1,20 @@
+test	first line of its message	runs
+absent_servers_are_found_without_a_log_or_queue_row	non-test database refused	before 1; before 2; after 1; after 2
+audit_429_retry_after_pauses_without_losing_place	audit-log route must ride the rate-limit client (TOG-22948): "unsupported GET path: /guilds/424242/audit-logs?limit=2"	before 1; before 2; after 1; after 2
+audit_cursor_persists_per_window_and_resumes_mid_window	audit-log route must ride the rate-limit client (TOG-22948): "unsupported GET path: /guilds/424242/audit-logs?limit=2&before=1003"	before 1; before 2; after 1; after 2
+audit_log_pagination_limit_1_to_100_before_after_covers_45d_window	audit-log route must ride the rate-limit client (TOG-22948): "unsupported GET path: /guilds/424242/audit-logs?limit=2"	before 1; before 2; after 1; after 2
+audit_log_requests_ride_rate_limit_client_never_direct_rest	audit-log route must ride the rate-limit client (TOG-22948): "unsupported GET path: /guilds/424242/audit-logs?limit=50"	before 1; before 2; after 1; after 2
+audit_rows_hold_ids_timestamps_enums_only	called `Result::unwrap()` on an `Err` value: Database(PgDatabaseError { severity: Error, code: "42P01", message: "relation \"backfill_audit_entries\" does not e	before 1; before 2; after 1; after 2
+bans_fetch_applies_blocklist_and_counts_everyone	bans fetch through the rate-limit client: "unsupported GET path: /guilds/444444444444444444/bans?limit=1000"	before 1; before 2; after 1; after 2
+bans_invites_onboarding_resume_continues_from_persisted_cursors	family fetch through the rate-limit client: "unsupported GET path: /guilds/444444444444444444/bans?limit=1000&after=111111111111111111"	before 1; before 2; after 1; after 2
+blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting	event-users catch-up for the blocklist case: "event-users read failed for /guilds/2222/scheduled-events/3333/users?limit=100: unsupported GET path: /guilds/2222	before 1; before 2; after 1; after 2
+cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump	use a newly created dedicated publication regression database	before 1; before 2; after 1; after 2
+event_users_paginate_through_rate_limit_client_with_max_100	event-users catch-up through the rate-limit client: "event-users read failed for /guilds/2222/scheduled-events/3333/users?limit=100: unsupported GET path: /guil	before 1; before 2; after 1; after 2
+invite_rows_hold_metadata_only	family fetch through the rate-limit client: "unsupported GET path: /guilds/444444444444444444/invites"	before 1; before 2; after 1; after 2
+onboarding_rows_hold_ids_enums_metadata_only	family fetch through the rate-limit client: "unsupported GET path: /guilds/444444444444444444/onboarding"	before 1; before 2; after 1; after 2
+parity_mismatch_cursor_and_read_only_acceptance	Error: Json(Error("unsupported nesting of RawValue", line: 1, column: 2))	before 1; before 2; after 1; after 2
+persisted_rows_hold_ids_timestamps_enums_only	called `Result::unwrap()` on an `Err` value: Database(PgDatabaseError { severity: Error, code: "42P01", message: "relation \"backfill_event_users\" does not exi	before 1; before 2; after 1; after 2
+pins_list_through_rate_limit_client_persists_metadata_only	pins catch-up through the rate-limit client: "pins read failed for /channels/4444/messages/pins: unsupported GET path: /channels/4444/messages/pins"	before 1; before 2; after 1; after 2
+reaction_users_paginate_through_rate_limit_client	reaction-users catch-up through the rate-limit client: "reaction-users read failed for /channels/4444/messages/5555/reactions/fixture-emoji?limit=100: unsupport	before 1; before 2; after 1; after 2
+resume_continues_from_persisted_cursors_per_family	resumed read through the rate-limit client: "unsupported GET path: /guilds/2222/scheduled-events/3333/users?limit=100&after=111111111111111111"	before 1; before 2; after 1; after 2
+seeded_aggregates_render_exactly_guild_scoped_and_read_only	refusing non-test database: "test-container target only"	before 1; before 2; after 1; after 2

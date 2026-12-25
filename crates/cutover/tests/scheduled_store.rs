@@ -1,7 +1,7 @@
 //! Scheduled-message store integration tests (TOG-10081).
 //!
-//! Exercises `two-bot-core`'s `scheduled_store` (sqlx) against
-//! `TWO_TEST_DATABASE_URL`: a pre-provisioned scratch database on agent-testdb
+//! Exercises `two-bot-core`'s `scheduled_store` and `two-bot-discord`'s `repost`
+//! (sqlx) against `TWO_TEST_DATABASE_URL`: a pre-provisioned scratch database on agent-testdb
 //! or the CI Postgres service container, never staging or production. Each
 //! test owns a schema-only pool, so concurrent suites can reuse fixture ids.
 //! Teardown is awaited before propagating scenario panics or query failures.
@@ -19,9 +19,25 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 
 use two_bot_core::{
     begin_scheduled_delivery, claim_due, complete_run, delete_scheduled, format_iso_ms,
-    get_scheduled, list_scheduled, put_scheduled, resolve_scheduled_id_store, retry_scheduled,
-    ScheduledWrite,
+    get_scheduled, list_scheduled, put_scheduled, resolve_scheduled_id_store, ScheduledWrite,
 };
+use two_bot_discord::repost::{hold_scheduled, retry_scheduled, NotPosted};
+use two_bot_discord::ActionExecutor;
+
+/// A real proof for `claim_token`: the executor refuses this channel id before sending.
+async fn refused_post(claim_token: &str) -> NotPosted {
+    let _ = two_bot_testsupport::rustls_provider().install_default();
+    let nowhere = Some("http://127.0.0.1:9".to_owned());
+    let nonce = UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    ActionExecutor::with_proxy("fixture-token".to_owned(), nowhere)
+        .unwrap()
+        .post_sticky("not-a-channel", "text", nonce, claim_token)
+        .await
+        .unwrap_err()
+        .not_posted
+        .unwrap()
+}
+
 static SCHEMA_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct TestDb {
@@ -655,18 +671,16 @@ async fn retry_requeues_keeping_nonce() {
         assert_eq!(claimed.len(), 1);
 
         let retry_at = iso(NOW + 30_000);
-        assert!(
-            retry_scheduled(pool, guild, "flaky", "claim-f", &retry_at, true)
-                .await
-                .unwrap()
-        );
+        assert!(hold_scheduled(pool, guild, "flaky", "claim-f", &retry_at)
+            .await
+            .unwrap());
         let row = get_scheduled(pool, guild, "flaky").await.unwrap().unwrap();
         assert_eq!(row.next_run_at, retry_at);
         assert!(row.claim_token.is_none());
         assert_eq!(row.occurrence_nonce.as_deref(), Some("nonce-f"));
 
         assert!(
-            !retry_scheduled(pool, guild, "flaky", "claim-wrong", &iso(NOW), true)
+            !hold_scheduled(pool, guild, "flaky", "claim-wrong", &iso(NOW))
                 .await
                 .unwrap()
         );
@@ -686,11 +700,15 @@ async fn retry_requeues_keeping_nonce() {
             Some("nonce-f"),
             "existing nonce survives a fresh claim"
         );
-        assert!(
-            retry_scheduled(pool, guild, "flaky", "claim-f2", &iso(NOW + 60_000), false)
-                .await
-                .unwrap()
-        );
+        assert!(retry_scheduled(
+            pool,
+            guild,
+            "flaky",
+            &iso(NOW + 60_000),
+            refused_post("claim-f2").await
+        )
+        .await
+        .unwrap());
         let row = get_scheduled(pool, guild, "flaky").await.unwrap().unwrap();
         assert!(row.occurrence_nonce.is_none());
     })
@@ -1014,7 +1032,7 @@ async fn reset_clears_fence_only_after_proven_no_effect_or_completion() {
             .await
             .unwrap());
         assert!(
-            retry_scheduled(pool, guild, "retain", "claim-r", &iso(NOW + 30_000), true)
+            hold_scheduled(pool, guild, "retain", "claim-r", &iso(NOW + 30_000))
                 .await
                 .unwrap()
         );
@@ -1036,11 +1054,15 @@ async fn reset_clears_fence_only_after_proven_no_effect_or_completion() {
         assert!(begin_scheduled_delivery(pool, guild, "reset", "claim-s")
             .await
             .unwrap());
-        assert!(
-            retry_scheduled(pool, guild, "reset", "claim-s", &iso(NOW + 30_000), false)
-                .await
-                .unwrap()
-        );
+        assert!(retry_scheduled(
+            pool,
+            guild,
+            "reset",
+            &iso(NOW + 30_000),
+            refused_post("claim-s").await
+        )
+        .await
+        .unwrap());
         let cleared = get_scheduled(pool, guild, "reset").await.unwrap().unwrap();
         assert!(!cleared.delivery_uncertain);
         assert!(cleared.occurrence_nonce.is_none());
@@ -1098,7 +1120,7 @@ async fn reset_clears_fence_only_after_proven_no_effect_or_completion() {
             1
         );
         assert!(
-            retry_scheduled(pool, guild, "open", "claim-o", &iso(NOW + 30_000), true)
+            hold_scheduled(pool, guild, "open", "claim-o", &iso(NOW + 30_000))
                 .await
                 .unwrap()
         );

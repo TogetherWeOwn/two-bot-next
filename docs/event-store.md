@@ -41,8 +41,9 @@ timestamps per member rather than counting member-update rows as boosts.
 
 Invite creates and deletes keep a SHA-256 code hash and inviter ID for known,
 non-suppressed inviters. Deletes use the existing guild and channel invite
-baseline. Unknown and opted-out attribution leaves both fields blank. Audit
-entries follow the moderation exception. Invite creates and audit entries use
+baseline. Unknown and opted-out attribution leaves both fields blank. Live audit
+entries are a safety exception: they ignore the activity switch and opt-outs.
+[Audit snapshots](#audit-snapshots) are not. Invite creates and audit entries use
 their Discord creation time. Other dispatches use receipt time.
 
 Resume-safe redelivery is first-wins: every insert runs
@@ -94,11 +95,10 @@ Edits and deletes keep erasable IDs and edit metadata, use receipt time, and sha
 All collectors require `TWO_RETENTION_MODE=execute`. Keep the gates off until the published policy covers each category.
 `TWO_EVENT_STORE_GUILD_METADATA=1` adds voice effects, bulk-delete counts and reaction clears to the server operations and moderation signals.
 `TWO_EVENT_STORE_POLLS=1` captures visible polls and internal per-member votes.
-`TWO_EVENT_STORE_TYPING=1` counts activity per member, channel and UTC day.
 `TWO_EVENT_STORE_VOICE_STATUS=1` records channel status changes.
 Use the [one-shot IDENTIFY directive](runbook.md#force-fresh-identify-first-production-boot-only) when changing subscriptions.
 
-Typing and poll votes flush together with the next ordinary checkpoint, after five seconds, or at 128 buffered dispatches. Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. Raw dispatches and individual poll votes follow the retention windows below. Voice effects and status changes use the voice analytics switch.
+Poll votes flush with the next ordinary checkpoint, after five seconds, or at 128 buffered dispatches. Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. Raw dispatches and individual poll votes follow the retention windows below. Voice effects and status changes use the voice analytics switch.
 
 ## Guild dispatch capture behavior
 
@@ -115,19 +115,31 @@ with no member identity are still stored.
 
 | Switch | Raw `event_type` values |
 | --- | --- |
-| Activity (`activity_enabled`) | `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_SOUNDBOARD_SOUNDS_UPDATE`, `GUILD_SOUNDBOARD_SOUND_CREATE`, `GUILD_SOUNDBOARD_SOUND_UPDATE`, `GUILD_SOUNDBOARD_SOUND_DELETE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_CREATE`, `INTEGRATION_UPDATE`, `INTEGRATION_DELETE`, `WEBHOOKS_UPDATE`, `CHANNEL_PINS_UPDATE`, `AUTO_MODERATION_RULE_CREATE`, `AUTO_MODERATION_RULE_UPDATE`, `AUTO_MODERATION_RULE_DELETE`, `AUTO_MODERATION_ACTION_EXECUTION`, `GUILD_BAN_ADD`, `GUILD_BAN_REMOVE`, `MESSAGE_POLL_CREATE`, `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_ALL`, `MESSAGE_REACTION_REMOVE_EMOJI`, `TYPING_START_ROLLUP` |
+| Activity (`activity_enabled`) | `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_SOUNDBOARD_SOUNDS_UPDATE`, `GUILD_SOUNDBOARD_SOUND_CREATE`, `GUILD_SOUNDBOARD_SOUND_UPDATE`, `GUILD_SOUNDBOARD_SOUND_DELETE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_CREATE`, `INTEGRATION_UPDATE`, `INTEGRATION_DELETE`, `WEBHOOKS_UPDATE`, `CHANNEL_PINS_UPDATE`, `AUTO_MODERATION_RULE_CREATE`, `AUTO_MODERATION_RULE_UPDATE`, `AUTO_MODERATION_RULE_DELETE`, `AUTO_MODERATION_ACTION_EXECUTION`, `GUILD_BAN_ADD`, `GUILD_BAN_REMOVE`, `MESSAGE_POLL_CREATE`, `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_ALL`, `MESSAGE_REACTION_REMOVE_EMOJI` |
 | Voice (`voice_enabled`) | `VOICE_CHANNEL_EFFECT_SEND`, `VOICE_CHANNEL_STATUS_UPDATE` |
 
 `MESSAGE_POLL_CREATE` is the stored name for a `MESSAGE_CREATE` that carries a
-poll, and `TYPING_START_ROLLUP` the name for `TYPING_START`. The lifecycle and
-channel-activity captures use the activity switch too. The cached audit-log
-capture ignores it, and no family here uses the presence switch.
+poll. The lifecycle and
+channel-activity captures use the activity switch too. Live audit capture
+(`GUILD_AUDIT_LOG_ENTRY_CREATE`) ignores it, [audit snapshots](#audit-snapshots)
+require it, and no family here uses the presence switch.
 
 The collector flags are separate from these guild switches and a row needs
 both. `TWO_EVENT_STORE_VOICE_STATUS` reads only `VOICE_CHANNEL_STATUS_UPDATE`.
 `VOICE_CHANNEL_EFFECT_SEND` is collected under `TWO_EVENT_STORE_GUILD_METADATA`,
 so with that flag off it stores no row even while `voice_enabled` is on. Poll
-and typing frames use `TWO_EVENT_STORE_POLLS` and `TWO_EVENT_STORE_TYPING`.
+frames use `TWO_EVENT_STORE_POLLS`.
+
+### Overlapping captures
+
+One dispatch can reach several captures:
+
+- A new poll stores `MESSAGE_POLL_CREATE` here and `MESSAGE_CREATE` in channel
+  activity. Neither replaces the other. Edits and deletes of its message come from
+  the lifecycle capture, or from channel activity while the lifecycle flag is off.
+- If the `TWO_EVENT_STORE_CAPTURE` writer and a raw family above ever claim the
+  same dispatch, only the writer's row is stored. No dispatch does this today.
+- Poll votes that wait for a checkpoint are stored in every case.
 
 ### Reading `action_type`
 
@@ -161,7 +173,7 @@ cursor after the restart.
 | Dispatch Twilight types (`GUILD_BAN_*`, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_*`, `AUTO_MODERATION_RULE_*`, `CHANNEL_PINS_UPDATE`, `WEBHOOKS_UPDATE`, `MESSAGE_CREATE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_*`) whose payload Twilight cannot parse | Stops the runner (the dispatch worker records `gateway dispatch parse failed`) and holds the cursor. A frame that the automod, lifecycle or channel-activity capture already claimed is the one exception. |
 | Dispatch only the collector reads (`GUILD_SOUNDBOARD_*`, `VOICE_CHANNEL_EFFECT_SEND`, `VOICE_CHANNEL_STATUS_UPDATE`, `AUTO_MODERATION_ACTION_EXECUTION`) with a payload the projection refuses | Stores nothing. The frame is not parsed as an event, so the cursor advances with the next commit. |
 | Typed dispatch Twilight accepts that the projection refuses (a missing field, another guild, more than 256 KiB) | Stores nothing and the cursor advances. |
-| `TYPING_START` or poll vote that fails projection | Stores nothing. These never reach the typed parser, so they cannot stop the runner. |
+| Poll vote that fails projection | Stores nothing. Poll votes never reach the typed parser, so they cannot stop the runner. |
 
 The [projection test](../crates/cutover/tests/guild_dispatch_capture.rs) and
 [gateway fixture](../crates/bot/src/gateway_tests/guild_dispatch_capture.rs)
@@ -180,8 +192,9 @@ for cutoff headroom, metrics and the per-run limit.
 
 Member erasure matches `guild_id` and any of `user_id`, `actor_id`,
 `target_id` or `inviter_id`. Analytics opt-out uses the same identity
-predicate and preserves cached audit entries. The write trigger checks all
-four identities for guild suppression in read-committed transactions.
+predicate. It preserves live audit entries and deletes audit snapshots. The
+write trigger checks all four identities for guild suppression in read-committed
+transactions, except on live audit entries.
 Identity-free rows still age out and are eligible for guild purge.
 
 Before capture activation, apply the [member identity index](../crates/cutover/migration-candidates/event_store_member_index.sql)
@@ -281,8 +294,9 @@ or beyond that cutoff goes directly to anonymous daily counts per channel with
 no stored author IDs or per-message rows. Backfill excludes authors with current
 opt-outs, prior opt-out receipts, or pending deletion requests. Opting back in
 resumes live capture.
-Backfill also skips history through the completion time of a fulfilled deletion
-request. The retired `backfill_history_messages` table must stay
+Message backfill also skips history through the completion time of a fulfilled
+deletion request. Snapshots are stricter: any deletion request excludes the
+member, pending or completed. The retired `backfill_history_messages` table must stay
 empty. A backfill or repair run may only insert capture rows
 with fresh `dedup_key` values; it must never `UPDATE` or `DELETE` existing
 rows (history is not rewritten) and must never replay an uncertain Discord
@@ -293,6 +307,21 @@ missing. Quiesce capture before member erasure per
 [privacy.md](privacy.md#procedure): live activity, backfills and replays
 after commit can recreate erased rows, and a backfill that would re-insert
 erased data needs fresh authorization first.
+
+### Audit snapshots
+
+`backfill-metadata --snapshot=audit-log` stores past audit entries as
+`SNAPSHOT_AUDIT_LOG`. The safety exception for live audit capture does not
+apply to them:
+
+- The command stops with an error while guild activity is off.
+- An entry is left out when its actor or target is opted out, has ever opted out,
+  or has a deletion request in any state.
+- An opt-out deletes stored snapshots that name the member as actor or target.
+
+Snapshots and live audit entries share one retention window, and full member
+erasure deletes both. See the
+[comparison in privacy.md](privacy.md#audit-entries-live-capture-and-snapshots).
 
 ### Staging verify steps (read-only)
 

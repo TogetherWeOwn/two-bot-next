@@ -210,9 +210,9 @@ test("remediation-drill switches never reach the Container: Worker-only trigger 
   }
 });
 
-test("event promotion forwards the destination and signing secret together", () => {
-  const url = "TWO_EVENT_SOCIAL_WEBHOOK_URL";
-  const key = "TWO_EVENT_SOCIAL_WEBHOOK_SECRET";
+for (const webhook of ["TWO_EVENT_SOCIAL_WEBHOOK", "TWO_RETENTION_ALERT_WEBHOOK"]) test(`${webhook} forwards the destination and signing secret together`, () => {
+  const url = `${webhook}_URL`;
+  const key = `${webhook}_SECRET`;
   const env = { [url]: "https://hooks.example.test/publish", [key]: "fixture".repeat(5) };
   for (const incomplete of [{}, { [url]: env[url] }, { [key]: env[key] }]) {
     const vars = containerEnv(incomplete);
@@ -464,6 +464,13 @@ test("the v12 publication instant comes only from deployment configuration", () 
   const configured: Partial<Env> = { V12_EFFECTIVE_AT: instant };
   assert.equal(containerEnv(configured)["V12_EFFECTIVE_AT"], instant);
   assert.equal(Object.hasOwn(forwardedFlagVars(configured), "V12_EFFECTIVE_AT"), false);
+});
+
+test("the opt-out policy starts only from deployment configuration", () => {
+  const key = "OPT_OUT_POLICY_EFFECTIVE_AT";
+  const instant = "2027-01-11T12:00:00Z";
+  assert.equal(containerEnv({})[key], undefined);
+  assert.equal(containerEnv({ [key]: instant })[key], instant);
 });
 
 test("the music signing key reaches the container only with the flag and the MUSIC_CONTROL binding", () => {

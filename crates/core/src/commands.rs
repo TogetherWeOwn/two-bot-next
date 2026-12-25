@@ -42,7 +42,6 @@ pub const SCHEDULE_EVERY_MINUTES_MAX: i64 = 525_600;
 /// `/sticky` `debounce` quiet window in seconds (default 5, legacy `?? 5`).
 pub const STICKY_DEBOUNCE_MIN_SECONDS: i64 = 1;
 pub const STICKY_DEBOUNCE_MAX_SECONDS: i64 = 300;
-pub const STICKY_DEBOUNCE_DEFAULT_SECONDS: i64 = 5;
 /// `/attendance` `event-occurrence` bound (UTF-16 units, legacy JS `length`
 /// semantics — astral counts 2). Worst-case duplicate reply is 64 framing +
 /// 20 snowflake member + 128 = 212 units, ~10x under Discord's 2000 content
@@ -294,14 +293,19 @@ pub fn game_price_command() -> CommandDefinition {
         GAME_PRICE_COMMAND,
         "Look up current US prices and the recorded all-time low",
     )
-    .options(vec![CommandOption::new(
-        "title",
-        "Full game title",
-        CommandOptionType::String,
-    )
-    .required()
-    .min_length(1)
-    .max_length(GAME_PRICE_TITLE_LIMIT)])
+    .options(vec![
+        CommandOption::new("title", "Full game title", CommandOptionType::String)
+            .required()
+            .min_length(1)
+            .max_length(GAME_PRICE_TITLE_LIMIT),
+        CommandOption::new(
+            "offer",
+            "Price one store offer instead, as store:product-id (for example steam:620)",
+            CommandOptionType::String,
+        )
+        .min_length(3)
+        .max_length(80),
+    ])
 }
 
 /// Published only while the bot-crate music handler is wired.
@@ -538,7 +542,7 @@ pub fn core_commands() -> Vec<CommandDefinition> {
         CommandDefinition::new("privacy", PRIVACY_DESCRIPTION).options(vec![
             CommandOption::new(
                 "opt-out",
-                "Delete your stored activity for this server and stop future analytics persistence.",
+                "Ask for a review of a legal right to stop counting your activity in this server.",
                 CommandOptionType::SubCommand,
             ),
             CommandOption::new(

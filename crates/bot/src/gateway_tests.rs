@@ -28,11 +28,13 @@ use crate::gateway::{
     build_pipeline, ensure_crypto_provider, load_boot_session, run_shard, GatewayState,
 };
 
+mod activity_capture;
 mod backpressure_acceptance;
 mod checkpoint_refresh_safety;
 mod checkpoint_touch;
 mod commands;
 mod custom_composition;
+mod dispatch_backlog;
 mod dispatch_cause;
 mod duplicate_refusal;
 mod force_identify;
@@ -45,6 +47,8 @@ mod rsvp;
 mod supervised_reconnect;
 mod transport;
 mod voice;
+mod voice_capture;
+mod voice_restore;
 
 const GUILD: &str = "2222";
 const RESUME_URL: &str = "wss://gateway.discord.gg";
@@ -198,7 +202,6 @@ fn event(kind: EventType, at: &str) -> FunnelEvent {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn gateway_transaction_rolls_back_effects_and_sequence_and_rejects_replay() {
     let db = TestDb::new().await;
     let first = event(EventType::FirstMessage, "2026-09-29T12:00:00.000Z");
@@ -285,7 +288,6 @@ async fn gateway_transaction_rolls_back_effects_and_sequence_and_rejects_replay(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn gateway_stale_session_is_cleared_before_boot() {
     let db = TestDb::new().await;
     let mut saved = checkpoint("expired", 42, RESUME_URL);
@@ -669,7 +671,6 @@ async fn spawn_runner_with_store(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn http_shutdown_stops_the_real_gateway_runner_and_preserves_checkpoint() {
     let db = TestDb::new().await;
     let mut mock = MockGateway::new(false, false).await;
@@ -680,7 +681,7 @@ async fn http_shutdown_stops_the_real_gateway_runner_and_preserves_checkpoint() 
     .await;
     assert_eq!(mock.authentication().await["op"], 2);
     wait_sequence(&db.store, 2).await;
-    assert_eq!(*state.read().await, GatewayState::Connected);
+    wait_connected(&state).await;
     tokio::time::timeout(
         Duration::from_secs(2),
         crate::supervise_gateway(runner, async { Ok(()) }, state.clone(), shutdown),
@@ -697,7 +698,6 @@ async fn http_shutdown_stops_the_real_gateway_runner_and_preserves_checkpoint() 
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn pending_readyz_request_observes_drain_after_database_acquisition() {
     use axum::{
         body::Body,
@@ -734,7 +734,6 @@ async fn pending_readyz_request_observes_drain_after_database_acquisition() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members() {
     let db = TestDb::new().await;
     let add = |sequence, guild, id| {
@@ -836,7 +835,6 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn gateway_invalid_session_falls_back_to_identify_and_replaces_checkpoint() {
     let db = TestDb::new().await;
     let mut mock = MockGateway::new(true, false).await;

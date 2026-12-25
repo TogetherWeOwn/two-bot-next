@@ -26,7 +26,11 @@ even if several merges land close together.
 3. **`migrate_apply`** (environment `production-migrate-apply`) — runs
    `staging-migrate --target production --apply` with exactly the pending
    versions the plan reported and the plan's manifest hash. No approval step;
-   it applies whatever the same run's plan already showed as pending.
+   it applies whatever the same run's plan already showed as pending. It
+   refuses unless the downloaded manifest and runner match the digest the plan
+   job reported as a job output, then takes the host, database and branch from
+   that manifest. So it applies only to the database the plan verified, and the
+   migrator login must point there.
 4. **`deploy`** (environment `production`, 15-minute timeout) — renders the
    Wrangler config with `scripts/production_deploy.py render`, runs
    `wrangler deploy --env production`, takes over the gateway with
@@ -41,9 +45,9 @@ migration plan/apply failure blocks the deploy.
 
 | Environment | Secrets | Vars |
 | --- | --- | --- |
-| `production` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PRODUCTION_OWNERSHIP_CONTROL_TOKEN` | repo vars `PRODUCTION_WORKER_URL`, `STAGING_WORKER_URL` (deploy refuses if either is unset, not `https://`, or equal); `TWO_MUSIC_LYRICS_ENABLED` (optional, defaults off) |
+| `production` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PRODUCTION_OWNERSHIP_CONTROL_TOKEN`, `PRODUCTION_METRICS_SCRAPE_TOKEN` (only `production-metrics-readback.yml`) | repo vars `PRODUCTION_WORKER_URL`, `STAGING_WORKER_URL` (deploy refuses if either is unset, not `https://`, or equal); `TWO_MUSIC_LYRICS_ENABLED` (optional, defaults off) |
 | `production-migrate-plan` | `TWO_BOT_PRODUCTION_PLAN_DATABASE_URL` (read-only `two_bot_migrator_ro`) | `TWO_BOT_PRODUCTION_HOST`, `TWO_BOT_PRODUCTION_DATABASE`, `TWO_BOT_PRODUCTION_BRANCH_ID` |
-| `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — |
+| `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — (the target comes from the plan's verified manifest) |
 
 The `production` Environment's only protection is a main-only deployment
 branch policy — no required reviewers. `production-migrate-apply` has no
@@ -79,7 +83,9 @@ still ends failed — the rollback restores service, it never certifies the
 failed build. No dispatch, input or reviewer is needed for this; the `rollback`
 job runs after `deploy` fails, times out or is cancelled, and does nothing when
 production still serves the pre-deploy version. If the rollback job itself
-fails, re-run it (it reads the snapshot its deploy attempt uploaded).
+fails, re-run it (it reads the snapshot its deploy attempt uploaded). It does not
+undo migrations. The release that adds migration `0514` therefore needs its
+[rollback checks](runbook.md#before-migration-0514-and-any-rollback-past-it) before the merge.
 
 **Recording failures.** Writing the Deployment record and the `deploy / production`
 commit status happens after the gate decided. GitHub 5xx answers are retried, and
@@ -105,7 +111,8 @@ Use `release` for a hand deploy too; separate `staging` and `production`
 dispatches (needed to go back or to resume after a drain) can be split by
 another run, and `production` then refuses. A hand rollback to an older commit
 lasts only until the next merge, which releases `main` again: to stay back,
-merge a revert, or disable `deploy-music-auto.yml` first. The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
+merge a revert, or disable `deploy-music-auto.yml` first. Both have
+[limits](#go-back-without-losing-queues). The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
 A commit is skipped when production already serves it or a newer one, when no
 input changed since production's last release, and after an operator `drain`
 (a hand `production` dispatch resumes). Music has no `/readyz`: a release is
@@ -118,15 +125,93 @@ saves its session to the Worker, and the Worker restores it in the same voice
 channel when someone is still listening, without a member command; the log line
 is `music_session_restored`, with the milliseconds since the old player was
 released. A drain (pool 0) discards saves instead. A release whose old image
-cannot save (the first one with this feature, or the one after a rollback past
-it) loses the queue, so members run `/play` again. Prefer a quiet moment for a
-hand release; the auto path does not wait for one.
+cannot save (the first one with this feature) loses the queue, so members run
+`/play` again. Prefer a quiet moment for a hand release; the auto path does not
+wait for one.
 
-To revert the resume feature, revert the player change first, let that release
-finish and wait 3 minutes, then revert the Worker change. The Worker code is what
-deletes saves, which hold requester IDs, so reverting it first can strand them. A
-hand dispatch of a commit older than the Worker change rolls both back at once
-and leaves saves stored until a release with it returns, so keep that short.
+### Go back without losing queues
+
+`release`, `staging` and `production` refuse a commit that does not contain
+`42672a4ca8310d3bf000183af439db2499ac66b1` (#3366), the first whose Worker and
+player both hand over a saved queue. They also refuse when GitHub cannot say
+whether it does. `drain` and `catalogue-*` are not limited. Before that commit:
+
+- **The player has no `/restore` route.** A Worker that calls it drops the saved
+  queue, and the idle player holds its slot for 5 minutes. Production has one
+  slot, so no other room can play.
+- **A Worker older than #3365 never deletes saves,** which hold requester IDs.
+
+To go back further, or to revert part of the resume feature, merge a forward
+change. The guard checks history, not behavior: a revert merged today contains
+the commit and passes. Its reviewer must check that it keeps:
+
+- the player's `join` command and `/restore` route, which the Worker calls on a
+  new player
+- the Worker code that deletes saves
+
+To turn the feature off, stop the player from sending saves and keep the rest. If
+Music must stop at once, use `drain`.
+
+If a player already sits idle after it refused a command, `/music play` or
+`/music stop` in its voice channel frees or uses the slot. Do not make the Worker
+stop every player that refuses: a song another member just queued would stop too.
+
+### When a release refuses because of a staging player
+
+Staging and production share the Discord player apps, so `promote` stops before
+it touches production while a staging player might still be running. A player is
+known when its object holds stored data or Cloudflare lists an instance for it.
+
+- **It has an instance record:** the record must show that it stopped. `promote`
+  can wait up to 10 minutes for a new record to settle.
+- **It has no record (HTTP 404):** this is normal. Cloudflare removes the record
+  of a stopped player after a while, but the object keeps its stored data. The
+  staging player that last ran on December 10, 2026 had no record left on
+  December 22. `promote` then asks Cloudflare how many players of the staging
+  application run, which is `active` plus `assigned`, and goes on when that is 0.
+  Staging serves pool 0 during the check, so none can start.
+
+A release is never a diagnostic. Each attempt uploads `main` to staging again,
+and ships it to production if the check passes. Do not dispatch `release` to see
+what the check says now. A merge to `main` is also an attempt. While production
+lacks a Music change, `deploy-music-auto` dispatches `release` for every push to
+`main` that passes CI. Those runs show `github-actions[bot]` as the actor.
+
+| `Refusing music promote` says | Meaning | Before any further attempt |
+| --- | --- | --- |
+| `Cloudflare counts N running staging music players` | A staging player runs, and at least one known player has no record. | Find what started it and let it stop. |
+| `is active or lacks current exit evidence (state ...)` | The player runs, or its record does not show an exit. | Find what started the player, let it stop, and read its record again. |
+| `readback is unavailable (HTTP ...)` or `(no answer)` | Cloudflare failed, or refused the token (401 or 403). | For 401 or 403, check that the production token can read Durable Objects and Containers. |
+| `readback is malformed`, `count of running staging music players is malformed`, `not that player's record`, `inventory is malformed`, `inventory is incomplete`, or `invalid timestamp` | The answer does not match Cloudflare's API reference. | Compare the two and correct `music-deploy.py`. |
+| `stale staging player exit evidence` or `serving staging version changed` | Cloudflare's answers changed during the check. | Find what changed staging. |
+
+To see when a player last ran, query `containersMetricsAdaptiveGroups` in
+Cloudflare's GraphQL API for the staging application, newest minute first.
+
+### When staging refuses to start a player
+
+Before a staging run uploads or starts anything, `music-deploy.py qualify` asks
+Discord which app each of the run's tokens logs in as. It reads production's app
+from the `MUSIC_BOT_APP_1` variable that the production Worker serves. It refuses
+when an app is unknown, when two are the same, or when production changes during
+the check. An answer from Discord or Cloudflare that is cut short, does not say
+once where it ends, or gives one value twice counts as no answer. So does a
+Cloudflare answer that contradicts itself, such as a 404 that reports success or
+carries settings. A `release` uploads staging at pool 0, starts no player and
+skips it.
+
+`Refusing music qualify: production does not serve one readable Discord app ID`
+means that this variable is missing, repeated, not a possible Discord ID, or
+stored as a secret, whose value Cloudflare never returns. `music.wrangler.toml`
+does not declare it, and a release removes a plain-text variable that the file
+does not declare. So these runs stay refused until a reviewed change adds the ID
+to `[env.production.vars]`. Get the ID from Discord, with the token that
+production uses. Do not take it from a token's name. If a secret with that name
+exists, Wrangler warns and then replaces it.
+
+The check compares what production declares. It does not prove that production's
+stored token belongs to that app, and it cannot see an upload made outside these
+workflows. It is not proof of an exit, and `promote` does not read it.
 
 ## Migration rules
 

@@ -21,7 +21,9 @@ use super::*;
 use crate::gateway::GatewayPipeline;
 use crate::onboarding::{OnboardingJob, OnboardingRuntime};
 
+mod failure_cause;
 mod ingress;
+mod queue_recovery;
 mod recipient_acceptance;
 
 const SESSION: &str = "onboarding-session";
@@ -216,9 +218,11 @@ async fn discord(paused: Arc<AtomicBool>, pause_at: PauseAt) -> MockRest {
                 };
                 ScriptedResponse::json(200, json!({"user":{"id":"999"},"roles":roles}))
             }
-            ("GET", "/guilds/2222/members/77") => {
-                ScriptedResponse::json(200, json!({"user":{"id":"77","bot":false},"roles":[GAME_PICKS[0].role_id],"pending":false}))
-            }
+            ("GET", "/guilds/2222/members/77") => ScriptedResponse::json(
+                200,
+                json!({"user":{"id":"77","bot":false},"roles":[GAME_PICKS[0].role_id],
+                        "pending":false,"joined_at":joined_at_wire(RECEIPT_AT)}),
+            ),
             ("GET", "/channels/10" | "/channels/11" | "/channels/12" | "/channels/13") => {
                 let id = path.strip_prefix("/channels/").unwrap();
                 let mut channel = json!({
@@ -464,8 +468,12 @@ async fn repoint_resume(db: &TestDb, mock: &MockGateway) {
 }
 
 async fn bounded(future: impl Future<Output = ()>) -> std::thread::Result<()> {
+    bounded_by(DEADLINE, future).await
+}
+
+async fn bounded_by(limit: Duration, future: impl Future<Output = ()>) -> std::thread::Result<()> {
     AssertUnwindSafe(async {
-        tokio::time::timeout(DEADLINE, future)
+        tokio::time::timeout(limit, future)
             .await
             .expect("bounded onboarding gateway test");
     })
@@ -624,7 +632,6 @@ async fn welcome_restart(pending: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
 async fn onboarding_gateway_cold_restart_recovers_ungated_join_once() {
     welcome_restart(false).await;
 }
@@ -770,7 +777,6 @@ async fn unavailable_permission_restart(goodbye: bool, failure: PauseAt) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
 async fn onboarding_gateway_unavailable_member_evidence_retains_welcome_for_restart() {
     unavailable_permission_restart(false, PauseAt::UnavailableMember).await;
 }
@@ -881,7 +887,6 @@ async fn terminal_permission_noop(goodbye: bool, configured_empty: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
 async fn onboarding_gateway_configured_empty_destinations_are_terminal_noops() {
     for goodbye in [false, true] {
         terminal_permission_noop(goodbye, true).await;
@@ -889,7 +894,6 @@ async fn onboarding_gateway_configured_empty_destinations_are_terminal_noops() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL; local mock Discord only"]
 async fn onboarding_gateway_interrupted_callback_is_token_free_and_requires_reselection() {
     let db = TestDb::new().await;
     let paused = Arc::new(AtomicBool::new(true));
@@ -1011,7 +1015,6 @@ fn durable_welcome() -> GatewayJob {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn onboarding_gateway_outbox_transaction_rollback_duplicate_and_capacity_32() {
     let db = TestDb::new().await;
     let result = bounded(async {

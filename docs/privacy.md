@@ -52,7 +52,9 @@ are outside this implementation's scope.
   when a serialized result names them); incidents go first because they
   reference their trigger event. An in-flight (`containing`) or `uncertain`
   incident is a replay/block guard and makes erasure refuse until it settles.
-- Tickets: `tickets` and `ticket_transcripts` (opener or claimer; 90-day transcript purge applies independently).
+- Tickets: `tickets` and `ticket_transcripts` (opener or claimer).
+  Each transcript is kept after close for the period in the ticket's opening
+  notice, which is 90 days unless `tickets.transcript_notice` is `2 years`.
 - Temporary voice rooms: each tracked room stores its current owner and original
   creator IDs (`voice_rooms`), erased by either. Each accepted room create also
   leaves a reservation row with the requesting member's ID and a timestamp
@@ -93,6 +95,11 @@ are outside this implementation's scope.
   nullable `message_id` for S1 message-row coexistence, timestamps and enum
   mute/deaf/video/stream flags, no audio, transcripts, tokens or endpoints);
   erasure already removes every row for the member.
+- The Member count ([member-count.md](member-count.md)), off by default, reads saved
+  voice sessions and stores nothing. While it is on, the bot keeps the member ID and time
+  of each voice join and leave in memory for a day. Older ones are removed at the next
+  voice event or count, which runs every 10 minutes. Its result has no IDs and no number
+  about fewer than five people.
 - Thread lifecycle and membership history (`event_store`: one row per
   THREAD_CREATE / UPDATE / DELETE, one row per listed thread per
   THREAD_LIST_SYNC fan-out, one row per THREAD_MEMBER_UPDATE / REMOVE delta).
@@ -112,7 +119,7 @@ are outside this implementation's scope.
   enum fields only, no free text, plus invite rows with the code hash and the
   inviter ID and scheduled-event rows with IDs and status/entity-type enums)
   stores actor/target/user/inviter member IDs, erased as any one of them.
-- Additional guild dispatches keep IDs, flags and counts, including daily typing counts. Opt-out and erasure remove attributed rows. See [event-store capture](event-store.md#additional-guild-dispatches).
+- Additional guild dispatches keep IDs, flags and counts. Opt-out and erasure remove attributed rows. See [event-store capture](event-store.md#additional-guild-dispatches).
 - Automod violation counts and once-per-message ledgers store member and message
   IDs and filter names, never content (`automod_violations`,
   `automod_processed_messages`). Per-delivery replay claims may keep a matched
@@ -184,7 +191,10 @@ can remove them on request.
 `/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
 clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
 boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboard preference.
-`/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
+A completed [analytics opt-out](#member-opt-out-per-user-per-guild) deletes your solo totals, streaks, badges,
+closed card records and every Spark that names you in either role, then stops new ones. A request under review
+deletes nothing. The other member keeps their own totals. Your open card closes on Discord and its record is
+deleted when it closes. While opted out you start no new cards.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
 analytics opt-out also hides your Sparks leaderboard entries.
 Use `/quiet` to control lobby cards.
@@ -198,8 +208,9 @@ Individual data stays in TWO's bot and member-only surfaces, outside ad platform
 
 ## Member opt-out (per-user, per-guild)
 
-**For members:** you can opt out of analytics persistence for one server
-(guild) at a time. Opting out in guild A changes nothing in guild B.
+**For members:** in production, `/privacy opt-out` asks for a review and changes
+nothing by itself. See [Asking for a review](#privacy-opt-out-asks-for-a-review).
+An approved opt-out covers one server (guild). It changes nothing in another one.
 When your opt-out runs, the bot:
 
 1. Deletes analytics records that identify you in that guild: your `events` rows
@@ -209,7 +220,15 @@ When your opt-out runs, the bot:
    your `community_facts` rows (message, voice and join facts, matched by
    actor plus metadata/source-event/idempotency-key like member erasure).
    It also deletes raw `event_store` analytics captures that name you as
-   the user, actor, target or inviter.
+   the user, actor, target or inviter, and your Steam links and games.
+   Your activity totals go too: XP and levels (`member_levels`), seasons
+   (`member_season_xp`), awards and cooldowns (`xp_awards`, `xp_cooldowns`),
+   Voice Seeding totals and streaks (`voice_seeding_daily`,
+   `member_voice_seeding_stats`), Sparks in either role
+   (`voice_spark_events`), badges (`member_badges`), member-list catch-up
+   rows (`member_catchup_members`), event voice presence (`event_voice_presence`,
+   `event_voice_sessions`) and closed lobby cards you started
+   (`lobby_beacons`). The age of a row makes no difference.
 2. Installs a suppression entry for your (guild, member) pair. From then
    on, every gated write seam drops future per-user persistence for that
    pair: event writes, activity/bot-flag upserts, onboarding prompt and
@@ -220,31 +239,47 @@ When your opt-out runs, the bot:
    (invite use counts keep counting, with the inviter field blanked), and
    the standalone capture's counter baseline. The raw `event_store` write
    guard drops attributed analytics rows for the suppressed pair, including
-   replayed or backfilled writes. Cached Discord audit entries retain their
-   separate safety purpose. A join attributed to your
-   invite keeps the joiner's row but with your inviter field blanked.
+   replayed or backfilled writes. Live audit entries are the one exception.
+   See [Audit entries](#audit-entries-live-capture-and-snapshots). A join
+   attributed to your invite keeps the joiner's row but with your inviter field blanked.
    Anonymous aggregate counters keep counting throughout.
+   XP awards, Voice Seeding credit, badges, lobby cards, event voice
+   presence, seasonal decay and the MEE6 import also skip the pair, and
+   `/rank` and the leaderboards leave you out.
+   Staff who use `/attendance` for you get the same reply as for a repeat, a full
+   event or a failed save. It does not say which one applied.
 3. Writes exactly one audit receipt: the guild/member scope plus the
    actor label and the database timestamp.
 
-Moderation, audit, XP/level, ticket, voice-room and settings rows are not
+Moderation, audit, ticket, voice-room and settings rows are not
 part of an opt-out: they serve safety, delivery and accountability, not
-analytics. A member who needs full removal should request erasure (see
-Procedure below), which is a separate reviewed operation.
+analytics. Your Discord roles stay, including a Member role that staff
+granted, and so does their `member_ranks` copy. Raid exclusions, RSVPs,
+music data and your saved preferences also stay. A member who needs full
+removal should request erasure (see Procedure below), which is a separate
+reviewed operation.
 
 Opting back in removes the suppression entry only; it does not restore
-already-purged rows. Afterwards the pair persists exactly as before, and
-the re-enable itself writes no purge receipt (the receipt table records
-purges, one row per purge).
+already-purged rows. XP, streaks and badges start again from zero. New
+activity persists, but XP and Voice Seeding refuse activity that began before
+the latest opt-out receipt, so a late or replayed write cannot bring deleted
+data back. An operator's `rollback-delta import` is an exception: it does not
+check opt-outs and can bring XP and other deleted rows back. The event
+attendance writer, which nothing calls yet, still accepts a join seen up to one
+minute earlier. The MEE6 import and `backfill-metadata` still leave the member out. The re-enable itself writes no
+purge receipt (the receipt table records purges, one row per purge).
 
-Members run this themselves with `/privacy opt-out` (`opt-in` to resume,
-`status` to check). The command acts only on the invoker in the invoking
-guild and writes the receipt with the fixed `member:self-serve` actor label.
-A server operator can still execute an assisted opt-out through the reviewed
+Members resume with `/privacy opt-in` and check with `/privacy status`. Where the
+opt-out policy is off, `/privacy opt-out` runs this at once. The command acts only
+on the invoker in the invoking guild and writes the receipt with the fixed
+`member:self-serve` actor label.
+A server operator can execute an approved opt-out through the reviewed
 `opt_out_member` service with an explicit operator actor label, against a
 disposable/staging binding first per the rollout gates. Either actor label
 carries attribution only: never put a member ID, content, count or secret
-in it.
+in it. The command for that is in [Opt-out requests](runbook.md#opt-out-requests).
+After a restore, use `two-bot repeat-privacy` instead, because `privacy-opt-out` purges
+nothing for a member who is already opted out.
 
 Opt-out and opt-in serialize per `(guild, member)` in the privacy service,
 including assisted operator calls. The transaction takes a pair-scoped
@@ -262,6 +297,38 @@ suppression or writing a receipt. Replies use the service's explicit
 outcome, not a preflight read or a zero-row purge count. Assisted operator
 calls remain exempt from the member cooldown.
 
+An opt-out made before XP, streaks, badges, Sparks and lobby cards joined the
+purge stays in force and keeps its rows until normal retention or
+`/privacy delete` removes them. They are hidden from `/rank` and the
+leaderboards while the member stays opted out.
+
+### `/privacy opt-out` asks for a review
+
+`OPT_OUT_POLICY_EFFECTIVE_AT` holds the one instant from which `/privacy opt-out` asks for
+a review, as Privacy Policy version 16 says. Production sets it to `2026-12-23T23:18:33Z`.
+Staging does not set it. Missing, invalid or not in UTC means off, and `/privacy opt-out`
+then opts the member out at once. What counts is when the member sent the
+command. The instant does not divide stored data into old and new, and nothing is deleted
+because of it. No other `/privacy` command changes, and `/privacy delete` stays the same
+for everyone.
+
+From that instant a member who is not opted out yet gets two choices, privately:
+
+| Choice | What the bot does | The member's data |
+| --- | --- | --- |
+| Keep counting | Says that nothing changed and names `/privacy delete` | Unchanged. Counting goes on |
+| Ask for a review | Asks the server owner to decide, through `DISCORD_STAFF_ALERT_CHANNEL_ID` | Unchanged while the request is open and if it is declined. Counting goes on |
+| Ask for a review, but the message to the owner fails | Tells the member that nobody has the request yet | Unchanged. Counting goes on |
+
+- **No automatic decision.** Neither choice writes to the database, changes a role or
+  affects membership. Only a person can opt the member out, with the steps in
+  [Opt-out requests](runbook.md#opt-out-requests).
+- **Location.** The bot does not ask where the member lives or which right they mean. The
+  message to the owner says only who asked.
+- **Existing opt-outs.** A member who is opted out does not get the choices, and an old
+  message with them changes nothing. `privacy_opt_outs` stays the only source of who is
+  opted out.
+
 **Policy note (verified 2026-10-12):** the live Discord Developer Policy
 now lives on Discord's developer support help center (the old
 `discord.com/developers/docs/...` URL redirects there). A direct fetch
@@ -269,6 +336,28 @@ from this sandbox on 2026-10-12 was blocked after the redirect chain
 (301, then 307, then 403 bot detection), so this document makes no claim
 about the policy's current text. Before citing Discord policy in a member
 answer, open the live page and quote what it says that day.
+
+### Audit entries: live capture and snapshots
+
+`event_store` holds Discord audit entries from two sources. Only live capture is
+exempt from opt-out, for safety. Both sources are off by default and need
+`TWO_RETENTION_MODE=execute`. Live capture also needs `TWO_EVENT_STORE_CAPTURE=1`,
+and snapshots need `TWO_DISCORD_SNAPSHOT_BACKFILL=1`. The table describes each
+source once it is on.
+
+| Rule | Live capture (`GUILD_AUDIT_LOG_ENTRY_CREATE`) | Historical snapshot (`SNAPSHOT_AUDIT_LOG`) |
+| --- | --- | --- |
+| Actor or target is opted out | Stored | Not stored |
+| Actor or target opted out before, then came back | Stored | Not stored |
+| Actor or target has a deletion request, pending or completed | Stored | Not stored |
+| Actor or target opts out after the entry was stored | Kept | Deleted |
+| Guild activity switch is off | Stored | The snapshot command stops with an error |
+| Retention window | Audit entry window | Audit entry window |
+| Full member erasure | Deleted | Deleted |
+
+Erasure deletes the entries stored at that time. It does not stop live capture,
+so a later audit entry that names the member is stored. Both sources share the
+[audit entry window](#retention-and-explicit-exceptions).
 
 ## Retention and explicit exceptions
 
@@ -280,7 +369,8 @@ scheduling records.
 
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling retention windows. The legacy settings use 30 days for raw
-presence and voice, and 45 days for the audit-log cache. The 72-hour receipt target
+presence and voice, and 45 days for the audit-log cache, which includes both
+live audit entries and audit snapshots. The 72-hour receipt target
 requires full schema coverage, scoped reservation deletion and settled replay
 guards. Migration `0489` gives the runtime a settled-only deletion operation
 while preserving the reservation ACL used by the prior release. A missing
@@ -440,7 +530,7 @@ Earlier commits in a failed tick appear in its per-batch logs. The
 reported presence, voice and audit classes, plus expired poll votes.
 
 The guild-scoped erasure manifest covers all four raw identity columns,
-including those on cached audit entries. Anonymous rows expire by age
+including those on live audit entries and audit snapshots. Anonymous rows expire by age
 and can also be purged for a departed guild. Capture stores IDs, timestamps
 and enums. See the [event-store wiring note](event-store.md) for each
 slice's data limits and backfill rules.
@@ -504,10 +594,12 @@ share one writer), the onboarding writers (including the prompt guard, which
 re-gates before the insert for opt-outs that land while the welcome is in
 flight), `touch_activity` / `mark_bot`, and the inactivity sweep (suppression-only:
 a suppressed pair is skipped inside the per-member transaction, so the sweep
-never recreates the purged `member_inactive` row). Every gated writer serializes
-with concurrent opt-outs (a shared table lock, so a write that passes the
-gate can never land after the purge), and `member_join` rows strip a
-suppressed inviter's `inviterId` from metadata while keeping the joiner's
+never recreates the purged `member_inactive` row), XP awards and seasonal
+decay, Voice Seeding credit and badges, lobby card reservations, event voice
+presence and attendance, and the MEE6 XP import. Every gated writer serializes
+with concurrent opt-outs (a shared table lock or the pair's advisory lock, so
+a write that passes the gate can never land after the purge), and
+`member_join` rows strip a suppressed inviter's `inviterId` from metadata while keeping the joiner's
 own row. Gateway activity timestamps carry their originating family
 (message/activity versus voice) through the timestamp buffer, and the
 batch commit applies the matching guild toggle inside the same
@@ -525,10 +617,16 @@ the observation-maximum path too.
 Backups follow the existing [backup runbook](backup.md): retention is measured
 in retained snapshots (default 14 newest), **not 14 days**. Historical snapshots
 can contain erased records. Restrict backup access and prevent reintroduction
-through a restore: re-apply separately authorized erasure requests before opening
-restored data to users. The erasure receipt deliberately does not retain a subject
-list. Backup destruction/rotation or a new retention policy is not authorized by
-this CLI.
+through a restore: repeat the later erasures and opt-outs before the gateway starts
+and before opening restored data to users. `two-bot repeat-privacy` repeats the
+opt-outs and the `/privacy delete` requests, and keeps each member's latest choice.
+It only reads the database that was in use until the restore, within the retention
+that this database already has, and prints totals without IDs. Repeat operator
+erasures by hand from the authorized requests, because the erasure receipt
+deliberately does not retain a subject list. If the evidence is gone, keep the
+restored data offline, or exclude it and start clean. The steps are in
+[Restored databases](onboarding-operator-guide.md#restored-databases). Backup
+destruction/rotation or a new retention policy is not authorized by this CLI.
 
 Logical bot archives exclude favorites, naming preferences, play history and private playlists. A logical
 restore clears those tables and merges the music fences, keeping the latest
@@ -547,7 +645,10 @@ music rows and require the same erasure reconciliation before use.
 2. Pause the guild's ingestion, command/internal-action workers and replay queues
    through the existing operational procedure. Erasure is not a suppression or
    opt-out tombstone: live activity/backfills/replays can recreate data after
-   commit. Resolve matching pending/unknown action intents through their existing
+   commit. From what it missed in the pause, the gateway itself records nobody who is
+   not on record as a member. That includes an erased member who had opted out, see
+   [Queued messages and `erase-member`](onboarding-operator-guide.md#queued-messages-and-erase-member).
+   Resolve matching pending/unknown action intents through their existing
    reconciliation path first; never relabel them completed just to run erasure.
 3. Dry run with the authorized database binding already supplied securely:
 

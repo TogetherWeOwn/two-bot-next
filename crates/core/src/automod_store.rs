@@ -387,41 +387,7 @@ impl AutomodStore {
                 "violation requires an active unmutated claim".into(),
             ));
         }
-        let inserted = sqlx::query(
-            "INSERT INTO automod_processed_messages (guild_id, message_id, user_id, processed_at)
-             VALUES ($1, $2, $3, $4) ON CONFLICT (guild_id, message_id) DO NOTHING",
-        )
-        .bind(&subject.guild_id)
-        .bind(&subject.message_id)
-        .bind(&subject.author_id)
-        .bind(at_iso)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        let count = if inserted {
-            let (count,): (i32,) = sqlx::query_as(
-                "INSERT INTO automod_violations
-                   (guild_id, user_id, violation_count, last_filter, last_message_id, updated_at)
-                 VALUES ($1, $2, 1, $3, $4, $5)
-                 ON CONFLICT (guild_id, user_id) DO UPDATE
-                   SET violation_count = automod_violations.violation_count + 1,
-                       last_filter = excluded.last_filter,
-                       last_message_id = excluded.last_message_id,
-                       updated_at = excluded.updated_at
-                 RETURNING violation_count",
-            )
-            .bind(&subject.guild_id)
-            .bind(&subject.author_id)
-            .bind(filter.as_str())
-            .bind(&subject.message_id)
-            .bind(at_iso)
-            .fetch_one(&mut *tx)
-            .await?;
-            count
-        } else {
-            existing_count(&mut tx, subject).await?
-        };
+        let violation = count_violation(&mut tx, subject, filter, at_iso).await?;
         sqlx::query(
             "UPDATE automod_delivery_claims SET counted = TRUE
              WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3",
@@ -432,11 +398,69 @@ impl AutomodStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(ViolationRecord {
-            count: count as u64,
-            inserted,
-        })
+        Ok(violation)
     }
+
+    /// Count a violation without a claim, for a delivery that must not be stored.
+    /// Only for an author whom the bot has on record.
+    pub async fn record_unclaimed_violation(
+        &self,
+        subject: &MessageSubject,
+        filter: AutomodFilter,
+        at_iso: &str,
+    ) -> Result<ViolationRecord, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let violation = count_violation(&mut tx, subject, filter, at_iso).await?;
+        tx.commit().await?;
+        Ok(violation)
+    }
+}
+
+async fn count_violation(
+    tx: &mut Transaction<'_, Postgres>,
+    subject: &MessageSubject,
+    filter: AutomodFilter,
+    at_iso: &str,
+) -> Result<ViolationRecord, sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO automod_processed_messages (guild_id, message_id, user_id, processed_at)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (guild_id, message_id) DO NOTHING",
+    )
+    .bind(&subject.guild_id)
+    .bind(&subject.message_id)
+    .bind(&subject.author_id)
+    .bind(at_iso)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1;
+    let count = if inserted {
+        let (count,): (i32,) = sqlx::query_as(
+            "INSERT INTO automod_violations
+               (guild_id, user_id, violation_count, last_filter, last_message_id, updated_at)
+             VALUES ($1, $2, 1, $3, $4, $5)
+             ON CONFLICT (guild_id, user_id) DO UPDATE
+               SET violation_count = automod_violations.violation_count + 1,
+                   last_filter = excluded.last_filter,
+                   last_message_id = excluded.last_message_id,
+                   updated_at = excluded.updated_at
+             RETURNING violation_count",
+        )
+        .bind(&subject.guild_id)
+        .bind(&subject.author_id)
+        .bind(filter.as_str())
+        .bind(&subject.message_id)
+        .bind(at_iso)
+        .fetch_one(&mut **tx)
+        .await?;
+        count
+    } else {
+        existing_count(tx, subject).await?
+    };
+    Ok(ViolationRecord {
+        count: count as u64,
+        inserted,
+    })
 }
 
 async fn existing_count(

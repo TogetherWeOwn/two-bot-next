@@ -1,4 +1,4 @@
-"""Production deploy build identity and the /readyz revision check."""
+"""Deploy build identity for production and previews, and the /readyz revision check."""
 
 import argparse
 import json
@@ -30,7 +30,7 @@ MAX_READYZ_DEPTH = 100
 CAPTURE_FLAGS = (
     "TWO_EVENT_STORE_CAPTURE", "TWO_EVENT_STORE_CHANNEL_ACTIVITY", "TWO_EVENT_STORE_LIFECYCLE",
     "TWO_VOICE_PRESENCE_CAPTURE", "TWO_EVENT_STORE_GUILD_METADATA", "TWO_EVENT_STORE_POLLS",
-    "TWO_EVENT_STORE_TYPING", "TWO_EVENT_STORE_VOICE_STATUS",
+    "TWO_EVENT_STORE_VOICE_STATUS",
 )
 
 class DuplicateKeyError(ValueError):
@@ -58,19 +58,15 @@ def _too_deeply_nested(record, limit=MAX_READYZ_DEPTH):
     return False
 
 
-def render(args):
-    if not (is_build_revision_shape(args.sha) and DIGITS.fullmatch(args.run_id) and DIGITS.fullmatch(args.attempt)
-            and is_deploy_id_shape(args.deploy_id)):
-        sys.exit("render: needs a 40-hex SHA, numeric run id and attempt, and a canonical deploy ID")
-    if parse_deploy_id(args.deploy_id)[2] != args.sha[:7]:
-        sys.exit("render: the deploy ID names a different commit")
-    source = Path(args.config).resolve()
+def load_config(path, environment):
+    """The Wrangler config with every local path absolute, and the environment's one container."""
+    source = Path(path).resolve()
     config = tomllib.loads(source.read_text())
     if config.get("name") != "two-bot-next":
         sys.exit("render: the Wrangler config is not the two-bot-next Worker")
-    containers = config.get("env", {}).get("production", {}).get("containers", [])
+    containers = config.get("env", {}).get(environment, {}).get("containers", [])
     if len(containers) != 1 or containers[0].get("class_name") != "TwoBotContainer" or containers[0].get("max_instances") != 1:
-        sys.exit("render: production needs exactly one TwoBotContainer with max_instances = 1")
+        sys.exit(f"render: {environment} needs exactly one TwoBotContainer with max_instances = 1")
     # Wrangler validates unused environment definitions too. Resolve every
     # local container path against the source TOML before relocating the JSON.
     declared = [
@@ -81,9 +77,28 @@ def render(args):
         container["image"] = str((source.parent / container["image"]).resolve())
         container["image_build_context"] = str(source.parent.parent)
     config["main"] = str((source.parent / config["main"]).resolve())
-    containers[0]["image_vars"] = {"BOT_BUILD_REVISION": args.sha,
-                                  "BOT_BUILD_ID": f"{args.run_id}-{args.attempt}",
-                                  "BOT_DEPLOY_ID": args.deploy_id}
+    return config, containers[0]
+
+
+def preview(args):
+    if not (is_build_revision_shape(args.sha) and DIGITS.fullmatch(args.run_id) and DIGITS.fullmatch(args.attempt)):
+        sys.exit("preview: needs a 40-hex SHA and a numeric run id and attempt")
+    config, container = load_config(args.config, "staging")
+    container["image_vars"] = {"BOT_BUILD_REVISION": args.sha, "BOT_BUILD_ID": f"{args.run_id}-{args.attempt}"}
+    Path(args.out).write_text(json.dumps(config, indent=2) + "\n")
+    return 0
+
+
+def render(args):
+    if not (is_build_revision_shape(args.sha) and DIGITS.fullmatch(args.run_id) and DIGITS.fullmatch(args.attempt)
+            and is_deploy_id_shape(args.deploy_id)):
+        sys.exit("render: needs a 40-hex SHA, numeric run id and attempt, and a canonical deploy ID")
+    if parse_deploy_id(args.deploy_id)[2] != args.sha[:7]:
+        sys.exit("render: the deploy ID names a different commit")
+    config, container = load_config(args.config, "production")
+    container["image_vars"] = {"BOT_BUILD_REVISION": args.sha,
+                               "BOT_BUILD_ID": f"{args.run_id}-{args.attempt}",
+                               "BOT_DEPLOY_ID": args.deploy_id}
     production_vars = config["env"]["production"].setdefault("vars", {})
     if not isinstance(production_vars, dict):
         sys.exit("render: production vars have the wrong shape")
@@ -226,6 +241,10 @@ def main(argv=None):
     render_cmd.add_argument("--attempt", required=True)
     render_cmd.add_argument("--deploy-id", required=True)
 
+    preview_cmd = commands.add_parser("preview", help="write the Wrangler config with the preview's build identity")
+    for flag in ("--config", "--out", "--sha", "--run-id", "--attempt"):
+        preview_cmd.add_argument(flag, required=True)
+
     readyz_cmd = commands.add_parser("readyz", help="judge one /readyz answer against the revision")
     readyz_cmd.add_argument("--require-fresh-identify", action="store_true")
     readyz_cmd.add_argument("--require-statbot-capture", action="store_true")
@@ -240,6 +259,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "render":
         return render(args)
+    if args.command == "preview":
+        return preview(args)
     return readyz(args)
 
 

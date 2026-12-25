@@ -3,6 +3,10 @@
 import contextlib
 import io
 import json
+import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -115,6 +119,16 @@ class Previews(unittest.TestCase):
         self.assertIn("head.repo.full_name == github.repository", condition)
         self.assertIn("'preview'", condition)
 
+    def test_preview_deploys_a_config_stamped_with_the_checked_out_commit(self):
+        steps = load("deploy-preview.yml")["jobs"]["deploy_preview"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        render = steps[names.index("Render the preview deploy config with the checked-out commit")]
+        self.assertIn('sha="$(git rev-parse HEAD)"', render["run"])
+        self.assertIn("production_deploy.py preview", render["run"])
+        deploy = steps[names.index("Deploy the PR head to staging")]
+        self.assertLess(names.index(render["name"]), names.index(deploy["name"]))
+        self.assertTrue(deploy["with"]["command"].startswith("deploy --config ${{ runner.temp }}/preview-deploy.json --env staging "))
+
     def test_cleanup_runs_default_branch_code_only(self):
         workflow = load("deploy-preview-cleanup.yml")
         self.assertEqual(set(workflow["on"]), {"pull_request_target", "workflow_dispatch"})
@@ -180,6 +194,23 @@ class DeployGateScript(unittest.TestCase):
         self.assertFalse(set(production["vars"]) & set(production_deploy.CAPTURE_FLAGS))
         self.assertTrue(Path(config["main"]).is_absolute())
 
+    def test_preview_stamps_only_the_staging_build_and_refuses_a_malformed_sha(self):
+        out = self.root / "preview.json"
+        code, message = self.call("preview", "--config", str(ROOT / "wrangler/wrangler.toml"), "--out", str(out),
+                                  "--sha", self.SHA, "--run-id", "900", "--attempt", "2")
+        self.assertEqual(code, 0, message)
+        config = json.loads(out.read_text())
+        self.assertEqual(config["env"]["staging"]["containers"][0]["image_vars"],
+                         {"BOT_BUILD_REVISION": self.SHA, "BOT_BUILD_ID": "900-2"})
+        self.assertNotIn("image_vars", config["env"]["production"]["containers"][0])
+        self.assertTrue(Path(config["env"]["staging"]["containers"][0]["image"]).is_absolute())
+        out.unlink()
+        for sha in ("unknown", self.SHA[:7], self.SHA.upper(), self.SHA + "a"):
+            code, _ = self.call("preview", "--config", str(ROOT / "wrangler/wrangler.toml"), "--out", str(out),
+                                "--sha", sha, "--run-id", "900", "--attempt", "2")
+            self.assertNotEqual(code, 0, sha)
+            self.assertFalse(out.exists(), sha)
+
     def test_render_refuses_a_deploy_id_for_another_commit(self):
         code, _ = self.call("render", "--config", str(ROOT / "wrangler/wrangler.toml"),
                             "--out", str(self.root / "deploy.json"), "--sha", "b" * 40,
@@ -206,6 +237,130 @@ class DeployGateScript(unittest.TestCase):
             with self.subTest(report=report):
                 code, message = self.readyz(report)
                 self.assertNotEqual(code, 0, message)
+
+
+FAKE_RUNNER = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_RUNNER_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\\n")
+value = lambda flag: args[args.index(flag) + 1]
+pending = [int(v) for v in os.environ["FAKE_PENDING"].split(",") if v]
+print(json.dumps({
+    "target": {"host": value("--production-host"), "database": value("--production-database"),
+               "branch_id": value("--production-branch-id")},
+    "pending_before": pending, "pending_store_before": [],
+    "plan_manifest_sha256": "a" * 64, "store_plan_manifest_sha256": "b" * 64,
+}))
+"""
+PLAN_VARS = {"vars.TWO_BOT_PRODUCTION_HOST": "db.example.test", "vars.TWO_BOT_PRODUCTION_DATABASE": "synthetic",
+             "vars.TWO_BOT_PRODUCTION_BRANCH_ID": "branch01"}
+EXPRESSION = re.compile(r"\$\{\{\s*([A-Za-z0-9_.]+)\s*\}\}")
+
+
+class MigrationStepsRun(unittest.TestCase):
+    """Runs the migrate_plan and migrate_apply step scripts with a stand-in runner.
+
+    Expressions resolve per job as GitHub resolves them: an absent secret, var or
+    job output is the empty string, and the apply environment holds no vars.
+    """
+
+    def setUp(self):
+        self.jobs = load("deploy-production.yml")["jobs"]
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        (tools / "apt-get").write_text("#!/bin/sh\nexit 0\n")
+        (tools / "apt-get").chmod(0o755)
+        self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "GITHUB_SHA": "c" * 40, "GITHUB_RUN_ID": "1",
+                    "FAKE_RUNNER_LOG": str(self.tmp / "calls.jsonl"), "FAKE_PENDING": "509,510"}
+
+    def run_step(self, job, name, cwd, settings):
+        step = next(s for s in self.jobs[job]["steps"] if s.get("name") == name)
+        self.assertEqual(step["shell"], "bash")
+        output = cwd / "github_output"
+        output.write_text("")
+        env = dict(self.env, GITHUB_OUTPUT=str(output))
+        for key, value in step.get("env", {}).items():
+            env[key] = EXPRESSION.sub(lambda m: settings.get(m.group(1), ""), str(value))
+        script = cwd / "step.sh"
+        script.write_text(step["run"])
+        done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+                              cwd=cwd, env=env, capture_output=True, text=True)
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return done.returncode, outputs
+
+    def plan(self):
+        work = self.tmp / "plan"
+        (work / "target/debug").mkdir(parents=True)
+        runner = work / "target/debug/staging-migrate"
+        runner.write_text(FAKE_RUNNER)
+        runner.chmod(0o755)
+        code, outputs = self.run_step("migrate_plan", "Plan (read-only)", work, PLAN_VARS)
+        self.assertEqual(code, 0)
+        return work, outputs
+
+    def apply(self, plan_work, outputs, change=None):
+        work = self.tmp / "apply"
+        (work / "plan/target/debug").mkdir(parents=True)
+        shutil.copyfile(plan_work / "production-migrate-manifest.json", work / "plan/production-migrate-manifest.json")
+        shutil.copyfile(plan_work / "target/debug/staging-migrate", work / "plan/target/debug/staging-migrate")
+        if change:
+            change(work / "plan")
+        settings = {"secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL": "postgres://synthetic"}
+        settings |= {f"needs.migrate_plan.outputs.{k}": v for k, v in outputs.items()}
+        code, _ = self.run_step("migrate_apply", "Apply the planned migrations", work, settings)
+        return code
+
+    def calls(self):
+        log = Path(self.env["FAKE_RUNNER_LOG"])
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def destination(self, call):
+        return [call[call.index(flag) + 1] for flag in
+                ("--production-host", "--production-database", "--production-branch-id")]
+
+    def test_apply_migrates_the_destination_its_plan_verified(self):
+        work, outputs = self.plan()
+        self.assertEqual(outputs["pending"], "true")
+        self.assertEqual(self.apply(work, outputs), 0)
+        plan_call, apply_call = self.calls()
+        self.assertIn("--apply", apply_call)
+        self.assertEqual(self.destination(apply_call), ["db.example.test", "synthetic", "branch01"])
+        self.assertEqual(self.destination(apply_call), self.destination(plan_call))
+
+    def test_apply_refuses_a_changed_plan_or_runner_before_running_it(self):
+        def retarget(plan):
+            manifest = plan / "production-migrate-manifest.json"
+            document = json.loads(manifest.read_text())
+            document["target"]["host"] = "db.elsewhere.test"
+            manifest.write_text(json.dumps(document))
+
+        def swap_runner(plan):
+            with (plan / "target/debug/staging-migrate").open("a") as runner:
+                runner.write("# changed\n")
+
+        for change in (retarget, swap_runner):
+            with self.subTest(change.__name__):
+                Path(self.env["FAKE_RUNNER_LOG"]).unlink(missing_ok=True)
+                shutil.rmtree(self.tmp / "plan", ignore_errors=True)
+                shutil.rmtree(self.tmp / "apply", ignore_errors=True)
+                work, outputs = self.plan()
+                self.assertNotEqual(self.apply(work, outputs, change), 0)
+                self.assertEqual(len(self.calls()), 1, "apply must not start the runner")
+
+    def test_apply_refuses_without_the_plan_jobs_digest(self):
+        work, outputs = self.plan()
+        outputs.pop("plan_sha256")
+        self.assertNotEqual(self.apply(work, outputs), 0)
+        self.assertEqual(len(self.calls()), 1, "apply must not start the runner")
+
+    def test_nothing_pending_skips_apply(self):
+        self.env["FAKE_PENDING"] = ""
+        _, outputs = self.plan()
+        self.assertEqual(outputs["pending"], "false")
+        self.assertIn("pending == 'true'", self.jobs["migrate_apply"]["if"])
 
 
 if __name__ == "__main__":

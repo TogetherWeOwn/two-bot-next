@@ -42,6 +42,3 @@ pub async fn apply_web_contract(pool: &Pool<Postgres>) -> Result<(), sqlx::Error
         .await?;
     tx.commit().await
 }
-
-/// Contract version published by the standalone Store migration chain.
-pub const CONTRACT_VERSION: &str = "1.1";
