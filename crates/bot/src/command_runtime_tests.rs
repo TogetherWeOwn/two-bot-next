@@ -45,6 +45,10 @@ mod moderation_recent_acceptance;
 mod sticky_lane_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
+#[path = "sticky_under_answer_tests.rs"]
+mod sticky_under_answer_tests;
+#[path = "sticky_under_message_tests.rs"]
+mod sticky_under_message_tests;
 #[path = "sticky_unsaved_preview_acceptance_tests.rs"]
 mod sticky_unsaved_preview_acceptance_tests;
 #[path = "tempban_inventory_acceptance_tests.rs"]
@@ -388,7 +392,7 @@ pub(crate) fn message(id: u64, channel: u64, bot: bool, guild: Option<u64>) -> M
         embeds: vec![],
         flags: Some(MessageFlags::empty()),
         guild_id: guild.map(Id::new),
-        id: Id::new(4_000_000_000_000_000_000 + id),
+        id: Id::new(9_100_000_000_000_000_000 + id),
         #[allow(deprecated)]
         interaction: None,
         interaction_metadata: None,

@@ -546,6 +546,21 @@ impl CustomCommandRuntime {
         text_commands_enabled: bool,
         guild_name: Option<&str>,
     ) -> Result<TextCommandOutcome, CustomCommandError> {
+        let enabled = text_commands_enabled;
+        self.answer_message(message, acceptance, enabled, guild_name, &mut None)
+            .await
+    }
+
+    /// [`Self::handle_message`], with the id of the bot's answer in `answer` as soon as
+    /// Discord has it. A later error does not take that message out of the channel.
+    pub async fn answer_message(
+        &self,
+        message: &Message,
+        acceptance: AutomationMessageAcceptance,
+        text_commands_enabled: bool,
+        guild_name: Option<&str>,
+        answer: &mut Option<u64>,
+    ) -> Result<TextCommandOutcome, CustomCommandError> {
         if !acceptance.permits_automations() {
             self.record_refused_prefix_trigger(message, text_commands_enabled);
             return Ok(TextCommandOutcome::Refused);
@@ -676,7 +691,10 @@ impl CustomCommandRuntime {
                     )
                     .await
                 {
-                    Ok(_) => (Ok(()), None),
+                    Ok(id) => {
+                        *answer = id.parse().ok();
+                        (Ok(()), None)
+                    }
                     Err(error) if error.is_admission_blocked() => {
                         (Err(CustomCommandError::NotSent), Some("not_sent"))
                     }
