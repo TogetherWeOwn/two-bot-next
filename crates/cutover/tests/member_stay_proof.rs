@@ -760,7 +760,7 @@ async fn checkpoint_save_round_trips_stay_minimal() {
         "SELECT session_id, seq, verified_checkpoint FROM gateway_sessions
          WHERE guild_id = $1 AND shard_id = 0",
     )
-    .bind(GUILD)
+    .bind(GUILD.to_string())
     .fetch_one(test_db.pool())
     .await
     .unwrap();
@@ -771,7 +771,7 @@ async fn checkpoint_save_round_trips_stay_minimal() {
         "SELECT count(*) FROM events
          WHERE guild_id = $1 AND event_type = 'second_message'",
     )
-    .bind(GUILD)
+    .bind(GUILD.to_string())
     .fetch_one(test_db.pool())
     .await
     .unwrap();
