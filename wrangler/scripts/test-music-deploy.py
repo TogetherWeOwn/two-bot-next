@@ -931,11 +931,10 @@ class MusicDeployTest(unittest.TestCase):
         old, newer = "b" * 40, "c" * 40
         cases = [
             ("first release", None, lambda a, b: False, lambda a, b: True, True),
-            ("changed inputs", ("production", old), lambda a, b: False, lambda a, b: True, True),
-            ("unrelated merge", ("production", old), lambda a, b: False, lambda a, b: False, False),
-            ("already live", ("production", SHA), lambda a, b: True, lambda a, b: True, False),
-            ("production is newer", ("production", newer), lambda a, b: True, lambda a, b: True, False),
-            ("operator drained", ("drain", old), lambda a, b: False, lambda a, b: True, False),
+            ("changed inputs", ("staging", old), lambda a, b: False, lambda a, b: True, True),
+            ("unrelated merge", ("staging", old), lambda a, b: False, lambda a, b: False, False),
+            ("already uploaded", ("release", SHA), lambda a, b: True, lambda a, b: True, False),
+            ("staging is newer", ("release", newer), lambda a, b: True, lambda a, b: True, False),
         ]
         for name, base, ancestor, changed, expected in cases:
             with self.subTest(name):
@@ -966,6 +965,18 @@ class MusicDeployTest(unittest.TestCase):
             self.assertEqual(music.last_release(REPO), ("drain", "2" * 40))
         with mock.patch.object(music.subprocess, "run", return_value=runs((f"music staging {SHA}", "2026-12-08T05:00:00Z", 1))):
             self.assertIsNone(music.last_release(REPO))
+            self.assertEqual(music.last_release(REPO, "staging"), ("staging", SHA))
+
+    def test_staging_uploads_never_hide_the_last_production_release(self):
+        def page(title, size):
+            rows = [{"display_title": title, "created_at": "2026-12-08T05:00:00Z", "run_attempt": 1}] * size
+            return mock.Mock(stdout=json.dumps({"workflow_runs": rows}))
+        staging, production = page(f"music staging {SHA}", 100), page(f"music production {'1' * 40}", 1)
+        with mock.patch.object(music.subprocess, "run", side_effect=[staging, staging, production]) as asked:
+            self.assertEqual(music.last_release(REPO), ("production", "1" * 40))
+            self.assertIn("page=3", asked.call_args.args[0])
+        with mock.patch.object(music.subprocess, "run", return_value=staging), self.assertRaises(music.Refused):
+            music.last_release(REPO)
 
     def test_release_inputs_cover_what_the_worker_and_image_build_from(self):
         root = HERE.parents[1]

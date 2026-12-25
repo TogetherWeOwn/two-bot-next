@@ -1,0 +1,327 @@
+name: Prepare release candidate
+run-name: release candidate ${{ inputs.scopes }} ${{ inputs.source_sha }}
+
+# Builds and dry-runs one release candidate. It changes nothing in production and
+# approves nothing. See docs/release-candidates.md.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full 40-hex commit on main with green CI
+        required: true
+        type: string
+      scopes:
+        description: "Comma-separated: worker, migrations, music, publication"
+        required: true
+        type: string
+      kind:
+        description: recovery also allows going back or draining Music
+        required: true
+        type: choice
+        options: [release, recovery]
+      urgency:
+        description: Shown to the approver; urgent releases pass the same gate
+        required: true
+        type: choice
+        options: [normal, urgent]
+      risk:
+        description: What could go wrong
+        required: true
+        type: string
+      recovery:
+        description: How to undo it
+        required: true
+        type: string
+      music_action:
+        description: Music only
+        type: choice
+        options: [release, production, drain]
+        default: release
+      channel:
+        description: Publication only
+        type: choice
+        options: [nightly, stable]
+        default: nightly
+      expires_hours:
+        description: Lifetime in hours, 1 to 168
+        type: string
+        default: "72"
+
+permissions: {}
+
+concurrency:
+  group: release-prepare
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  resolve:
+    name: Resolve the request
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      deployments: read
+      pull-requests: read
+    outputs:
+      worker: ${{ steps.resolve.outputs.worker }}
+      migrations: ${{ steps.resolve.outputs.migrations }}
+      music: ${{ steps.resolve.outputs.music }}
+      build_id: ${{ steps.resolve.outputs.build_id }}
+      deploy_id: ${{ steps.resolve.outputs.deploy_id }}
+    steps:
+      - name: Checkout the release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pin the source, baselines and pull requests
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SCOPES: ${{ inputs.scopes }}
+          KIND: ${{ inputs.kind }}
+          URGENCY: ${{ inputs.urgency }}
+          RISK: ${{ inputs.risk }}
+          RECOVERY: ${{ inputs.recovery }}
+          MUSIC_ACTION: ${{ inputs.music_action }}
+          CHANNEL: ${{ inputs.channel }}
+          EXPIRES_HOURS: ${{ inputs.expires_hours }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          TWO_MUSIC_LYRICS_ENABLED: ${{ vars.TWO_MUSIC_LYRICS_ENABLED }}
+        run: |
+          python3 scripts/release_candidate.py resolve --source-sha="$SOURCE_SHA" --scopes="$SCOPES" --kind="$KIND" \
+            --urgency="$URGENCY" --risk="$RISK" --recovery="$RECOVERY" --music-action="$MUSIC_ACTION" \
+            --channel="$CHANNEL" --expires-hours="$EXPIRES_HOURS" --out "$RUNNER_TEMP/part"
+
+      - name: Keep the draft
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-part-draft
+          path: ${{ runner.temp }}/part/
+          if-no-files-found: error
+          retention-days: 1
+
+  worker:
+    name: Build and dry-run the bot Worker
+    needs: resolve
+    if: needs.resolve.outputs.worker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      SHA: ${{ inputs.source_sha }}
+      BUILD_ID: ${{ needs.resolve.outputs.build_id }}
+      DEPLOY_ID: ${{ needs.resolve.outputs.deploy_id }}
+    steps:
+      - name: Checkout the pinned source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - run: npm ci
+        working-directory: wrangler
+
+      - name: Build and test the image
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/part/worker"
+          docker build --platform linux/amd64 --provenance=false --tag "two-bot-next:release-$GITHUB_RUN_ID" \
+            --build-arg "BOT_BUILD_REVISION=$SHA" --build-arg "BOT_BUILD_ID=$BUILD_ID" \
+            --build-arg "BOT_DEPLOY_ID=$DEPLOY_ID" .
+          python3 scripts/container-smoke.py "$(docker image inspect --format '{{.Id}}' "two-bot-next:release-$GITHUB_RUN_ID")"
+          docker image save "two-bot-next:release-$GITHUB_RUN_ID" | gzip -1 > "$RUNNER_TEMP/part/worker/image.tar.gz"
+
+      - name: Bundle the Worker and dry-run the deploy
+        working-directory: wrangler
+        run: |
+          set -euo pipefail
+          npx --no-install wrangler deploy --config wrangler.toml --env production --dry-run \
+            --containers-rollout=none --outdir "$RUNNER_TEMP/bundle"
+          cp "$RUNNER_TEMP/bundle/index.js" "$RUNNER_TEMP/part/worker/index.js"
+          python3 ../scripts/release_candidate.py image --archive "$RUNNER_TEMP/part/worker/image.tar.gz" \
+            --context "$RUNNER_TEMP/image" --sha "$SHA" --digest dry-run --build-id "$BUILD_ID" --deploy-id "$DEPLOY_ID"
+          python3 ../scripts/production_deploy.py render --config wrangler.toml --out "$RUNNER_TEMP/production-deploy.json" \
+            --sha "$SHA" --run-id "${BUILD_ID%-*}" --attempt "${BUILD_ID#*-}" --deploy-id "$DEPLOY_ID" \
+            --image-context "$RUNNER_TEMP/image"
+          npx --no-install wrangler deploy "$RUNNER_TEMP/part/worker/index.js" --no-bundle \
+            --config "$RUNNER_TEMP/production-deploy.json" --env production --dry-run
+
+      - name: Keep the Worker files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-part-worker
+          path: ${{ runner.temp }}/part/
+          if-no-files-found: error
+          retention-days: 1
+
+  migrations:
+    name: Plan production migrations
+    needs: resolve
+    if: needs.resolve.outputs.migrations == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    environment:
+      name: production-migrate-plan
+    container:
+      image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout the pinned source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Build the migration runner
+        run: cargo build -p two-bot-cutover --bin staging-migrate --locked
+
+      - name: Plan (read-only)
+        env:
+          TWO_BOT_PRODUCTION_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
+          PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
+          PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
+          PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
+          SHA: ${{ inputs.source_sha }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p part/migrations/target/debug
+          cp target/debug/staging-migrate part/migrations/target/debug/staging-migrate
+          ./target/debug/staging-migrate --target production --plan --source-sha "$SHA" \
+            --production-host "$PRODUCTION_HOST" \
+            --production-database "$PRODUCTION_DATABASE" \
+            --production-branch-id "$PRODUCTION_BRANCH_ID" \
+            --recovery-evidence-ref autodeploy-expand-contract --acl-plan-ref autodeploy-expand-contract \
+            --expected-pending "" | tee part/migrations/production-migrate-manifest.json
+
+      - name: Keep the plan and the runner
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-part-migrations
+          path: part/
+          if-no-files-found: error
+          retention-days: 1
+
+  music:
+    name: Build and dry-run Music
+    needs: resolve
+    if: needs.resolve.outputs.music == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      SHA: ${{ inputs.source_sha }}
+    steps:
+      - name: Checkout the pinned source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - run: npm ci --ignore-scripts
+        working-directory: wrangler
+
+      - name: Build the player image
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/part/music"
+          docker build --platform linux/amd64 --provenance=false --tag "two-music:release-$GITHUB_RUN_ID" \
+            --label "org.opencontainers.image.revision=$SHA" --file crates/music-worker/Dockerfile .
+          docker image save "two-music:release-$GITHUB_RUN_ID" | gzip -1 > "$RUNNER_TEMP/part/music/image.tar.gz"
+
+      - name: Bundle both Music Workers and dry-run the deploys
+        working-directory: wrangler
+        run: |
+          set -euo pipefail
+          for config in music music-followups; do
+            npx --no-install wrangler deploy --config "$config.wrangler.toml" --env production --dry-run \
+              --containers-rollout=none --outdir "$RUNNER_TEMP/bundle"
+          done
+          cp "$RUNNER_TEMP/bundle/index.js" "$RUNNER_TEMP/bundle/discord-followups.js" "$RUNNER_TEMP/part/music/"
+          python3 ../scripts/release_candidate.py image --archive "$RUNNER_TEMP/part/music/image.tar.gz" \
+            --context "$RUNNER_TEMP/image" --sha "$SHA" --digest dry-run
+          python3 ../scripts/release_candidate.py music-config --config music.wrangler.toml \
+            --context "$RUNNER_TEMP/image" --out music.release.json
+          for env in staging production; do
+            npx --no-install wrangler deploy "$RUNNER_TEMP/part/music/index.js" --no-bundle \
+              --config music.release.json --env "$env" --dry-run
+            npx --no-install wrangler deploy "$RUNNER_TEMP/part/music/discord-followups.js" --no-bundle \
+              --config music-followups.wrangler.toml --env "$env" --dry-run
+          done
+
+      - name: Keep the Music files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-part-music
+          path: ${{ runner.temp }}/part/
+          if-no-files-found: error
+          retention-days: 1
+
+  candidate:
+    name: Seal the candidate
+    needs: [resolve, worker, migrations, music]
+    if: ${{ !failure() && !cancelled() && needs.resolve.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Collect this run's files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-part-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+
+      - name: Seal the manifest
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1 # the gate accepts first attempts only
+          python3 scripts/release_candidate.py assemble --payload "$RUNNER_TEMP/release"
+
+      - name: Publish the payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-payload
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 14
+
+      # Last, so a listed candidate always has its payload. Inbox reads this artifact by name.
+      - name: Publish the candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/release/manifest.json
+          if-no-files-found: error
+          retention-days: 14

@@ -1,45 +1,36 @@
 # Production Worker deploy
 
-Every merge to `main` deploys production automatically. There is no staging
-soak, no required reviewer, and no SHA input: `.github/workflows/deploy-production.yml`
-runs on `push` to `main` and on `workflow_dispatch` (which redeploys `main`
-from whichever branch it is run on — only run it from `main`). It follows
-t3code's `deploy-relay.yml` shape.
+A merge to `main` does not deploy production. `.github/workflows/deploy-production.yml` ships one
+approved [release candidate](release-candidates.md), and refuses everything else. No approval key
+is enrolled yet, so it refuses every run today.
 
-Concurrency group `two-bot-production` never cancels an in-flight run
-(`cancel-in-progress: false`), but GitHub replaces an older **pending** run in
-the group with a newer one, so the latest push to `main` always ends up live
-even if several merges land close together.
+Concurrency group `two-bot-production` runs one promotion at a time, never cancels a running one,
+and keeps every waiting one in the queue. A waiting run whose baseline moved is refused by the gate.
 
 ## How a deploy works
 
-`deploy-production.yml` has four jobs:
+`deploy-production.yml` has five jobs:
 
-1. **`changes`** — compares `crates/cutover/migrations`, `crates/store/migrations`
-   and `migrations.lock` between the current live revision (read from
-   production `/readyz` via `scripts/digest_resolve.py`) and the pushed SHA.
-   If neither changed, migration planning is skipped.
-2. **`migrate_plan`** (environment `production-migrate-plan`) — builds the
-   `staging-migrate` binary at the pushed SHA and runs it `--target production
-   --plan`: a read-only report of migrations pending on both the cutover and
-   store chains. Only runs when `changes` found a migration diff.
-3. **`migrate_apply`** (environment `production-migrate-apply`) — runs
+1. **`gate`** — accepts the approved candidate, once. Every later job uses only the commit and
+   digests it returns.
+2. **`migrate_apply`** (environment `production-migrate-apply`) — runs
    `staging-migrate --target production --apply` with exactly the pending
-   versions the plan reported and the plan's manifest hash. No approval step;
-   it applies whatever the same run's plan already showed as pending. It
-   refuses unless the downloaded manifest and runner match the digest the plan
-   job reported as a job output, then takes the host, database and branch from
-   that manifest. So it applies only to the database the plan verified, and the
-   migrator login must point there.
-4. **`deploy`** (environment `production`, 15-minute timeout) — renders the
-   Wrangler config with `scripts/production_deploy.py render`, runs
-   `wrangler deploy --env production`, takes over the gateway with
+   versions of the approved plan and the plan's manifest hash. It
+   refuses unless the downloaded plan and runner match the digest from the gate,
+   then takes the host, database and branch from
+   that plan. So it applies only to the database the plan verified, and the
+   migrator login must point there. `release-prepare.yml` made the plan, in environment
+   `production-migrate-plan` with the read-only login.
+3. **`deploy`** (environment `production`, 15-minute timeout) — loads the approved image, renders the
+   Wrangler config with `scripts/production_deploy.py render`, uploads the approved Worker bundle
+   without building anything, takes over the gateway with
    `wrangler/scripts/production-ownership-control.mjs`, then checks `/health`
    and `/readyz` on the new build (see below). It posts the `deploy /
    production` commit status and records a GitHub Deployment.
+4. **`rollback`** — see [Recovery](#recovery).
+5. **`result`** — records what each scope did and what production answered.
 
-`deploy` needs `changes` and `migrate_apply` (or its skip) to succeed; a
-migration plan/apply failure blocks the deploy.
+A migration failure blocks the deploy.
 
 ## Environments, secrets and vars
 
@@ -50,25 +41,26 @@ migration plan/apply failure blocks the deploy.
 | `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — (the target comes from the plan's verified manifest) |
 
 The `production` Environment's only protection is a main-only deployment
-branch policy — no required reviewers. `production-migrate-apply` has no
-approval step either; the apply job trusts the plan it just ran in the same
-workflow run.
+branch policy — no required reviewers. `production-migrate-apply` has the same. That does not
+show who approved, so the gate asks for a signature. See
+[Turn promotion on](release-candidates.md#turn-promotion-on).
 
 ## Build identity and the `/readyz` gate
 
-The deploy computes a deploy ID (`YYYY.MM.DD.N+sha7`) and passes it and the
-run's `build_id` (`<run id>-<run attempt>`) to Wrangler as `image_vars`, which
+The prepare run computes a deploy ID (`YYYY.MM.DD.N+sha7`) and builds it and its
+own `build_id` (`<prepare run id>-1`) into the image. They
 land in `/readyz` as `build_revision`, `build_id` and `deploy_id`. After
 ownership takeover, the gate polls `/health` and `/readyz` every 10 seconds:
 first a passing answer (gateway `ready`, revision/build/deploy IDs matching
-this run) within ~5 minutes, then a run of 6 consecutive passing polls
+the candidate) within ~5 minutes, then a run of 6 consecutive passing polls
 (~1 minute stable) within a further ~5 minutes. `scripts/production_deploy.py
 readyz` grades each answer; a malformed, oversized or mismatched body fails
 the poll without echoing the remote value.
 
 ## Watching a deploy
 
-- Actions tab: the `Deploy production` workflow run for the merge commit.
+- Actions tab: the `Deploy production` workflow run.
+- Its `release-result-bot-<digest>` artifact.
 - The `deploy / production` commit status on the commit.
 - The run summary records the SHA and old/new Worker version IDs.
 - `/health` and `/readyz` on `PRODUCTION_WORKER_URL` directly.
@@ -83,7 +75,8 @@ still ends failed — the rollback restores service, it never certifies the
 failed build. No dispatch, input or reviewer is needed for this; the `rollback`
 job runs after `deploy` fails, times out or is cancelled, and does nothing when
 production still serves the pre-deploy version. If the rollback job itself
-fails, re-run it (it reads the snapshot its deploy attempt uploaded). It does not
+fails, a re-run refuses: its snapshot may be older than what production serves by then. See
+[Recover](release-candidates.md#recover). It does not
 undo migrations. The release that adds migration `0514` therefore needs its
 [rollback checks](runbook.md#before-migration-0514-and-any-rollback-past-it) before the merge.
 
@@ -93,32 +86,28 @@ a record that still fails warns instead of failing the job, so a GitHub outage
 never rolls back a healthy deploy.
 
 **Fix forward / redeploy.** There is no SHA or rollback input. To undo a bad
-change, merge a revert PR; it deploys automatically like any other merge. To
-redeploy the current `main` (for example after a transient Cloudflare error),
-run `workflow_dispatch` on `deploy-production.yml` from `main`.
+change, merge a revert and promote a candidate that contains it. To deploy the same commit again,
+prepare a new candidate for it.
 
 ## TWO Music
 
 The Music Worker and its container deploy separately from the bot, through
 `deploy-music-production.yml` (actions: `release`, `staging`, `production`,
 `drain`, `catalogue-*`). A merge to `main` that changes a Music input reaches
-Music production by itself: when CI finishes green on the push,
-`deploy-music-auto.yml` dispatches `release` for that SHA. `release` uploads
-staging and then production in one run, which holds the workflow's queue
+Music staging by itself: when CI finishes green on the push,
+`deploy-music-auto.yml` dispatches `staging` for that SHA. The inputs are `RELEASE_INPUTS` in
+`wrangler/scripts/music-deploy.py`. Disable that workflow to stop the uploads.
+
+`release`, `production` and `drain` change production, so each needs an approved
+[release candidate](release-candidates.md) for the same commit and action. `release` uploads
+the approved files to staging and then to production in one run, which holds the workflow's queue
 throughout, so no other staging upload can replace the build it promotes.
 It refuses a commit older than production's, and any commit after a drain.
-Use `release` for a hand deploy too; separate `staging` and `production`
-dispatches (needed to go back or to resume after a drain) can be split by
-another run, and `production` then refuses. A hand rollback to an older commit
-lasts only until the next merge, which releases `main` again: to stay back,
-merge a revert, or disable `deploy-music-auto.yml` first. Both have
-[limits](#go-back-without-losing-queues). The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
-A commit is skipped when production already serves it or a newer one, when no
-input changed since production's last release, and after an operator `drain`
-(a hand `production` dispatch resumes). Music has no `/readyz`: a release is
+`production` promotes a commit that staging already serves. Use it with a recovery candidate
+to go back or to resume after a drain. Going back has
+[limits](#go-back-without-losing-queues). Music has no `/readyz`: a release is
 proven when Cloudflare serves that run's upload, tagged with the SHA, at 100%
-with the committed pool (`music-deploy.py live`). Disable the workflow to stop
-automatic releases.
+with the committed pool (`music-deploy.py live`).
 
 A release replaces the container, which interrupts any song playing. The player
 saves its session to the Worker, and the Worker restores it in the same voice
@@ -126,8 +115,7 @@ channel when someone is still listening, without a member command; the log line
 is `music_session_restored`, with the milliseconds since the old player was
 released. A drain (pool 0) discards saves instead. A release whose old image
 cannot save (the first one with this feature) loses the queue, so members run
-`/play` again. Prefer a quiet moment for a hand release; the auto path does not
-wait for one.
+`/play` again. Prefer a quiet moment for a release.
 
 ### Go back without losing queues
 
@@ -171,11 +159,8 @@ known when its object holds stored data or Cloudflare lists an instance for it.
   application run, which is `active` plus `assigned`, and goes on when that is 0.
   Staging serves pool 0 during the check, so none can start.
 
-A release is never a diagnostic. Each attempt uploads `main` to staging again,
-and ships it to production if the check passes. Do not dispatch `release` to see
-what the check says now. A merge to `main` is also an attempt. While production
-lacks a Music change, `deploy-music-auto` dispatches `release` for every push to
-`main` that passes CI. Those runs show `github-actions[bot]` as the actor.
+A release is never a diagnostic. Each attempt uses up its approval, uploads to staging again,
+and ships to production if the check passes.
 
 | `Refusing music promote` says | Meaning | Before any further attempt |
 | --- | --- | --- |
@@ -252,13 +237,12 @@ Staging database migrations for a preview still go through `staging-migrate.yml`
 (unchanged); the preview workflow itself only deploys the Worker and
 container.
 
-`release.yml` (nightly/stable) only tags what is actually live: there is no
-"staging deploy succeeded" gate, and stable tagging still requires production
-to serve the release commit.
+`release.yml` never deploys. A stable release requires production
+to serve its commit.
 
 ## Removed
 
-As part of moving to deploy-on-merge, the previous gated-release machinery is
+The machinery from before December 2026 is
 gone: exact-SHA manual dispatch with `sha`/`rollback`/`image`/`allow_unstaged`
 inputs, writer windows and deploy slots, verify-release gating, the
 `workflow_run` promotion chain and daily backstop schedule, the release

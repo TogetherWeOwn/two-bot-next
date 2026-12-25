@@ -23,7 +23,8 @@ local claim:
             must belong to its own Discord app, none of them production's
   deploy-followups  upload and verify the private Discord delivery Worker
   catalogue    compare intended, account and published search fingerprints
-  needed    deploy-music-auto: does production still lack a main commit's Music inputs
+  needed    deploy-music-auto: does staging still lack a main commit's Music inputs
+  baseline  print the action and commit of production's last release, for a release candidate
   forward   a release run: refuse a SHA older than production, or any after a drain
 
 Run from wrangler/ with Cloudflare credentials in the environment.
@@ -71,7 +72,8 @@ RELEASE_INPUTS = (
     "crates/music-audio/", "crates/core/", "crates/voice-probe/",
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
 )
-PRODUCTION_TITLE = re.compile(r"music (release|production|drain) ([0-9a-f]{40})")
+RELEASE_TITLES = {"production": re.compile(r"music (release|production|drain) ([0-9a-f]{40})"),
+                  "staging": re.compile(r"music (release|staging) ([0-9a-f]{40})")}
 # A staging player that never started has no VM to stop: its record reads inactive
 # with no start time and no location, and the staging rollout that follows every
 # qualification run leaves exactly that.
@@ -758,31 +760,35 @@ def backwards(base: tuple[str, str] | None, sha: str, is_ancestor) -> str | None
 
 
 def release_needed(base: tuple[str, str] | None, sha: str, is_ancestor, changed) -> tuple[bool, str]:
-    """Whether `sha` should reach production by itself, and why not if it should not."""
+    """Whether `sha` should reach staging by itself, and why not if it should not."""
     if base is None:
-        return True, "no earlier production release"
-    if reason := backwards(base, sha, is_ancestor):
-        return False, reason
+        return True, "no earlier upload"
     live = base[1]
     if live == sha:
-        return False, "production already serves this commit"
+        return False, "this commit was already uploaded"
+    if is_ancestor(sha, live):
+        return False, f"{live} was uploaded, which is newer"
     if not changed(live, sha):
         return False, f"no Music input changed since {live}"
     return True, f"Music inputs changed since {live}"
 
 
-def last_release(repo: str) -> tuple[str, str] | None:
-    runs = json.loads(subprocess.run(
-        ["gh", "api", "--method", "GET", f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs",
-         "-f", "event=workflow_dispatch", "-f", "status=success", "-f", "per_page=100"],
-        check=True, capture_output=True, text=True).stdout).get("workflow_runs")
-    if not isinstance(runs, list):
-        raise Refused("could not read the Music production runs")
-    for run in sorted(runs, key=lambda run: str(run.get("created_at")), reverse=True):
-        match = PRODUCTION_TITLE.fullmatch(str(run.get("display_title")))
-        if match and run.get("run_attempt") == 1:
-            return match.group(1), match.group(2)
-    return None
+def last_release(repo: str, env: str = "production") -> tuple[str, str] | None:
+    # Staging uploads far outnumber production releases, so production's newest can be pages back.
+    for page in range(1, 11):
+        runs = json.loads(subprocess.run(
+            ["gh", "api", "--method", "GET", f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs",
+             "-f", "event=workflow_dispatch", "-f", "status=success", "-f", "per_page=100", "-f", f"page={page}"],
+            check=True, capture_output=True, text=True).stdout).get("workflow_runs")
+        if not isinstance(runs, list):
+            raise Refused("could not read the Music runs")
+        for run in sorted(runs, key=lambda run: str(run.get("created_at")), reverse=True):
+            match = RELEASE_TITLES[env].fullmatch(str(run.get("display_title")))
+            if match and run.get("run_attempt") == 1:
+                return match.group(1), match.group(2)
+        if len(runs) < 100:
+            return None
+    raise Refused(f"no {env} release in the newest 1000 Music runs, so the last one is unknown")
 
 
 def git_says(*args: str) -> int:
@@ -795,12 +801,13 @@ def is_ancestor(old: str, new: str) -> bool:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue", "needed", "forward"])
+    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue", "needed", "forward", "baseline"])
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--pool", help="live: also require this served pool size, or the committed one")
     parser.add_argument("--run", help="live: also require this exact upload message")
+    parser.add_argument("--module", help="deploy-followups: upload this saved module instead of bundling the source")
     parser.add_argument("--production-holds", type=int, choices=range(4), default=0,
                         help="qualify: the largest production pool tolerated; staging arms only identities above it")
     args = parser.parse_args(argv)
@@ -811,11 +818,17 @@ def main(argv: list[str]) -> int:
             require_separate_apps(os.environ.get("STAGING_APP_TOKENS", "").split(","), args.production_holds)
             print(f"production holds at most {args.production_holds} music identities, on other Discord apps than staging's")
             return 0
+        if args.check == "baseline":
+            base = last_release(args.repo)
+            if base is None:
+                raise Refused("production has no earlier release")
+            print(f"action={base[0]}\nsha={base[1]}")
+            return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
         if args.check == "needed":
             deploy, reason = release_needed(
-                last_release(args.repo), args.sha, is_ancestor,
+                last_release(args.repo, "staging"), args.sha, is_ancestor,
                 lambda old, new: git_says("diff", "--quiet", old, new, "--", *RELEASE_INPUTS) != 0)
             print(f"{'releasing' if deploy else 'skipping'} {args.sha}: {reason}")
             with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -829,7 +842,8 @@ def main(argv: list[str]) -> int:
         elif args.check == "deploy-followups":
             if not args.run:
                 raise Refused("deploy-followups requires the current upload message")
-            subprocess.run(["npx", "--no-install", "wrangler", "deploy", "--config", FOLLOWUPS_CONFIG,
+            saved = [args.module, "--no-bundle"] if args.module else []
+            subprocess.run(["npx", "--no-install", "wrangler", "deploy", *saved, "--config", FOLLOWUPS_CONFIG,
                             "--env", args.env, "--tag", args.sha, "--message", args.run], check=True)
             verify_followups(args.env, args.sha, args.run)
         elif args.check == "live":

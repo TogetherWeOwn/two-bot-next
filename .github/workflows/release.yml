@@ -1,32 +1,26 @@
 name: Release
 
+# Publishes one approved release candidate as a tag and GitHub Release, then
+# announces it. Nothing here runs on a push, a tag or a schedule, and nightlies
+# need the same approval as stable releases. See docs/release-candidates.md.
 on:
-  push:
-    tags:
-      - "v*.*.*"
-      - "!v*-nightly.*"
-      - "!v*-preview.*"
-  schedule:
-    # Avoid minute zero, when GitHub scheduled jobs are busiest.
-    - cron: "17 9 * * *"
   workflow_dispatch:
     inputs:
-      channel:
-        description: "Release channel"
-        required: false
-        default: preview
-        type: choice
-        options:
-          - preview
-          - stable
-          - nightly
-      version:
-        description: "Stable version override, written like the existing tags (1.2.3 or 2026.1204.0). Defaults to the version the latest nightly previewed."
-        required: false
+      candidate_run:
+        description: Run ID of the release-prepare run that built the candidate
+        required: true
+        type: string
+      manifest_sha256:
+        description: The candidate's manifest digest
+        required: true
+        type: string
+      approval:
+        description: Base64 signature of that manifest by an enrolled release key
+        required: true
         type: string
 
 concurrency:
-  group: release-${{ (github.event_name == 'schedule' || inputs.channel == 'nightly' || inputs.channel == 'preview') && 'nightly' || 'stable' }}
+  group: release
   cancel-in-progress: false
   queue: max
 
@@ -35,160 +29,31 @@ permissions:
   id-token: none
 
 jobs:
-  resolve_commit:
-    name: Resolve release commit
-    if: github.repository == 'TogetherWeOwn/two-bot-next' && (github.event_name != 'schedule' || vars.PAUSE_NIGHTLY != 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      ref: ${{ steps.resolve.outputs.ref }}
-      nightly_version: ${{ steps.resolve.outputs.nightly_version }}
-      has_changes: ${{ steps.resolve.outputs.has_changes }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          sparse-checkout: .github/scripts
-
-      - id: resolve
-        name: Resolve release commit
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
-        env:
-          DISPATCH_CHANNEL: ${{ inputs.channel }}
-        with:
-          retries: 3
-          script: |
-            const {
-              assertCommitOnDefaultBranch,
-              assertReleaseSource,
-              shouldReleaseNightly,
-              resolveLatestNightlyCommit,
-            } = require('./.github/scripts/check-nightly-release.cjs');
-
-            const dispatchChannel = process.env.DISPATCH_CHANNEL || 'preview';
-            const releaseChannel = context.eventName === 'schedule'
-              ? 'nightly'
-              : context.eventName === 'workflow_dispatch'
-                ? dispatchChannel
-                : 'stable';
-
-            await assertReleaseSource({ github, context, releaseChannel });
-
-            if (context.eventName === 'schedule') {
-              core.setOutput('has_changes', await shouldReleaseNightly({ github, context, core }));
-              core.setOutput('ref', context.sha);
-            } else if (context.eventName === 'workflow_dispatch' && dispatchChannel === 'stable') {
-              const { tag, sha, version } = await resolveLatestNightlyCommit({ github, context, core });
-              await assertCommitOnDefaultBranch({ github, context, sha });
-              core.notice(`Stable release builds ${sha}, the commit shipped by ${tag}.`);
-              core.setOutput('ref', sha);
-              core.setOutput('nightly_version', version);
-            } else {
-              core.setOutput('ref', context.sha);
-            }
-
-  preflight:
-    name: Preflight
-    needs: [resolve_commit]
-    if: |
-      needs.resolve_commit.result == 'success' &&
-      (github.event_name != 'schedule' || needs.resolve_commit.outputs.has_changes == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      release_channel: ${{ steps.release_meta.outputs.release_channel }}
-      version: ${{ steps.release_meta.outputs.version }}
-      package_version: ${{ steps.release_meta.outputs.package_version }}
-      tag: ${{ steps.release_meta.outputs.tag }}
-      release_name: ${{ steps.release_meta.outputs.name }}
-      short_sha: ${{ steps.release_meta.outputs.short_sha }}
-      previous_tag: ${{ steps.previous_tag.outputs.previous_tag }}
-      dist_tag: ${{ steps.release_meta.outputs.dist_tag }}
-      is_prerelease: ${{ steps.release_meta.outputs.is_prerelease }}
-      make_latest: ${{ steps.release_meta.outputs.make_latest }}
-      ref: ${{ needs.resolve_commit.outputs.ref }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          ref: ${{ needs.resolve_commit.outputs.ref }}
-          fetch-depth: 0
-
-      - id: release_meta
-        name: Resolve release version
-        shell: bash
-        env:
-          DISPATCH_CHANNEL: ${{ github.event.inputs.channel }}
-          DISPATCH_VERSION: ${{ github.event.inputs.version }}
-          NIGHTLY_VERSION: ${{ needs.resolve_commit.outputs.nightly_version }}
-          NIGHTLY_DATE: ${{ github.run_started_at }}
-          NIGHTLY_SHA: ${{ needs.resolve_commit.outputs.ref }}
-          NIGHTLY_RUN_NUMBER: ${{ github.run_number }}
-        run: |
-          # shellcheck disable=SC2129
-          if [[ "${GITHUB_EVENT_NAME}" == "schedule" || ( "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${DISPATCH_CHANNEL:-preview}" == "nightly" ) ]]; then
-            nightly_date="$(date -u -d "$NIGHTLY_DATE" +%Y%m%d)"
-
-            node .github/scripts/resolve-release.cjs version \
-              --channel nightly \
-              --date "$nightly_date" \
-              --run-number "$NIGHTLY_RUN_NUMBER" \
-              --sha "$NIGHTLY_SHA" \
-              --github-output
-
-            echo "release_channel=nightly" >> "$GITHUB_OUTPUT"
-            echo "dist_tag=nightly" >> "$GITHUB_OUTPUT"
-            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-            echo "make_latest=false" >> "$GITHUB_OUTPUT"
-          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${DISPATCH_CHANNEL:-preview}" == "preview" ]]; then
-            nightly_date="$(date -u -d "$NIGHTLY_DATE" +%Y%m%d)"
-
-            node .github/scripts/resolve-release.cjs version \
-              --channel preview \
-              --date "$nightly_date" \
-              --run-number "$NIGHTLY_RUN_NUMBER" \
-              --sha "$NIGHTLY_SHA" \
-              --github-output
-
-            echo "release_channel=preview" >> "$GITHUB_OUTPUT"
-            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-            echo "make_latest=false" >> "$GITHUB_OUTPUT"
-          else
-            if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-              raw="${DISPATCH_VERSION:-$NIGHTLY_VERSION}"
-              if [[ -z "$raw" ]]; then
-                echo "workflow_dispatch stable releases need a version input or a published nightly." >&2
-                exit 1
-              fi
-              node .github/scripts/resolve-release.cjs stable --version "$raw" --github-output
-            else
-              node .github/scripts/resolve-release.cjs stable \
-                --version "${GITHUB_REF_NAME#""}" --from-tag --github-output
-            fi
-
-            echo "release_channel=stable" >> "$GITHUB_OUTPUT"
-            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
-          fi
-
-      - id: previous_tag
-        name: Resolve previous release tag
-        run: |
-          node .github/scripts/resolve-release.cjs previous \
-            --channel "${{ steps.release_meta.outputs.release_channel }}" \
-            --current-tag "${{ steps.release_meta.outputs.tag }}" \
-            --github-output
+  gate:
+    name: Release gate
+    if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: read
+      deployments: read
+    uses: ./.github/workflows/release-gate.yml
+    with:
+      component: publication
+      candidate_run: ${{ inputs.candidate_run }}
+      manifest_sha256: ${{ inputs.manifest_sha256 }}
+      approval: ${{ inputs.approval }}
 
   quality:
     name: Release quality checks
-    needs: [preflight]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' }}
+    needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ needs.preflight.outputs.ref }}
+          ref: ${{ needs.gate.outputs.source_sha }}
+          persist-credentials: false
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -207,15 +72,14 @@ jobs:
 
   test:
     name: Release tests
-    needs: [preflight]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' }}
+    needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: read
       contents: read
     env:
-      RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
+      RELEASE_SHA: ${{ needs.gate.outputs.source_sha }}
     steps:
       - name: Require a green main CI run for the release commit
         env:
@@ -230,22 +94,22 @@ jobs:
           fi
           echo "CI passed on main for $RELEASE_SHA."
 
-  deploy_production:
-    name: Deploy to production
-    needs: [preflight, quality, test]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && needs.preflight.outputs.release_channel == 'stable' }}
+  production_serves:
+    name: Production serves the release commit
+    needs: gate
+    if: needs.gate.outputs.channel == 'stable'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       deployments: read
     env:
-      RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
+      RELEASE_SHA: ${{ needs.gate.outputs.source_sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: |
             /scripts/digest_resolve.py
@@ -265,95 +129,70 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$LIVE_SHA" != "$RELEASE_SHA" ]]; then
-            echo "Production serves ${LIVE_SHA:-an unknown commit}, not $RELEASE_SHA. Wait for that commit's deploy-production.yml run, or tag the commit production serves." >&2
+            echo "Production serves ${LIVE_SHA:-an unknown commit}, not $RELEASE_SHA. Promote that commit first." >&2
             exit 1
           fi
           echo "Production serves $RELEASE_SHA."
 
   release:
     name: Publish GitHub Release
-    needs: [preflight, quality, test, deploy_production]
-    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' && (needs.deploy_production.result == 'success' || needs.deploy_production.result == 'skipped') }}
+    needs: [gate, quality, test, production_serves]
+    if: >-
+      !cancelled() && needs.gate.result == 'success' && needs.quality.result == 'success' && needs.test.result == 'success' &&
+      (needs.production_serves.result == 'success' ||
+      (needs.production_serves.result == 'skipped' && needs.gate.outputs.channel == 'nightly'))
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Refuse a rerun
+        run: test "$GITHUB_RUN_ATTEMPT" = 1 # its approval is used up
+
+      - name: Fetch the approved notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ needs.preflight.outputs.ref }}
-          fetch-depth: 0
-          filter: blob:none
+          name: release-payload
+          path: ${{ runner.temp }}/release
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
 
-      - name: Write preview release notes
-        if: needs.preflight.outputs.release_channel == 'preview'
-        shell: bash
-        run: |
-          cat > release-notes.md <<'EOF'
-          > [!WARNING]
-          > **This is a preview build. Do not install it unless you know exactly why you are here.**
-          >
-          > Preview builds are cut by maintainers from unreleased branches to exercise the release pipeline. They can be broken, receive no fixes, and are not supported. If you want two-bot-next, use the [latest release](https://github.com/TogetherWeOwn/two-bot-next/releases/latest) or a nightly instead.
-
-          Built from `${{ needs.preflight.outputs.ref }}`.
-          EOF
-
-      - name: Publish release
-        if: needs.preflight.outputs.previous_tag != ''
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          tag_name: ${{ needs.preflight.outputs.tag }}
-          target_commitish: ${{ needs.preflight.outputs.ref }}
-          name: ${{ needs.preflight.outputs.release_name }}
-          generate_release_notes: ${{ needs.preflight.outputs.release_channel != 'preview' }}
-          body_path: ${{ needs.preflight.outputs.release_channel == 'preview' && 'release-notes.md' || '' }}
-          previous_tag: ${{ needs.preflight.outputs.previous_tag }}
-          prerelease: ${{ needs.preflight.outputs.is_prerelease }}
-          draft: ${{ needs.preflight.outputs.is_prerelease }}
-          make_latest: ${{ needs.preflight.outputs.make_latest }}
-          token: ${{ github.token }}
-
-      - name: Publish first release
-        if: needs.preflight.outputs.previous_tag == ''
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
-        with:
-          tag_name: ${{ needs.preflight.outputs.tag }}
-          target_commitish: ${{ needs.preflight.outputs.ref }}
-          name: ${{ needs.preflight.outputs.release_name }}
-          generate_release_notes: ${{ needs.preflight.outputs.release_channel != 'preview' }}
-          body_path: ${{ needs.preflight.outputs.release_channel == 'preview' && 'release-notes.md' || '' }}
-          prerelease: ${{ needs.preflight.outputs.is_prerelease }}
-          draft: ${{ needs.preflight.outputs.is_prerelease }}
-          make_latest: ${{ needs.preflight.outputs.make_latest }}
-          token: ${{ github.token }}
-
-      - name: Publish prerelease
-        if: needs.preflight.outputs.is_prerelease == 'true' && needs.preflight.outputs.release_channel != 'preview'
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
-        run: gh release edit "$RELEASE_TAG" --draft=false
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          NAME: ${{ needs.gate.outputs.name }}
+          PRERELEASE: ${{ needs.gate.outputs.prerelease }}
+          MAKE_LATEST: ${{ needs.gate.outputs.make_latest }}
+          NOTES_SHA256: ${{ needs.gate.outputs.notes_sha256 }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release/publication/notes.md"
+          echo "$NOTES_SHA256  $notes" | sha256sum --check --strict
+          # Creating the tag first fails when it exists, so a release never lands on another commit's tag.
+          gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SOURCE_SHA" --silent
+          gh release create "$TAG" --verify-tag --title "$NAME" --notes-file "$notes" \
+            "--prerelease=$PRERELEASE" "--latest=$MAKE_LATEST"
 
   announce_discord:
     name: Announce release on Discord
-    if: |
-      always() && !cancelled() &&
-      needs.preflight.result == 'success' &&
-      needs.preflight.outputs.release_channel != 'preview' &&
-      needs.release.result == 'success' &&
-      true
-    needs: [preflight, release]
+    needs: [gate, release]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Refuse a rerun
+        run: test "$GITHUB_RUN_ATTEMPT" = 1 # it would announce twice
+
       - name: Announce release on Discord
         continue-on-error: true
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK_URL }}
-          RELEASE_NAME: ${{ needs.preflight.outputs.release_name }}
-          RELEASE_URL: https://github.com/${{ github.repository }}/releases/tag/${{ needs.preflight.outputs.tag }}
+          RELEASE_NAME: ${{ needs.gate.outputs.name }}
+          RELEASE_URL: https://github.com/${{ github.repository }}/releases/tag/${{ needs.gate.outputs.tag }}
         run: |
           if [[ -z "${DISCORD_WEBHOOK_URL:-}" ]]; then
             echo "No Discord webhook configured; skipping."
@@ -361,3 +200,43 @@ jobs:
           fi
           payload="$(jq -n --arg content "$RELEASE_NAME is out: $RELEASE_URL" '{content: $content}')"
           curl --fail --silent --show-error --header 'Content-Type: application/json' --data "$payload" "$DISCORD_WEBHOOK_URL"
+
+  result:
+    name: Record the result
+    needs: [gate, quality, test, production_serves, release]
+    if: always() && needs.gate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout the release tooling
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Fetch the approved manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-claim-publication-${{ inputs.manifest_sha256 }}
+          path: ${{ runner.temp }}/release
+
+      - name: Compare the published release with the manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS: ${{ toJSON(needs) }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          python3 scripts/release_candidate.py result --component publication --digest="$MANIFEST_SHA256" \
+            --payload "$RUNNER_TEMP/release" --out "$RUNNER_TEMP/result.json"
+
+      - name: Keep the result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-result-publication-${{ inputs.manifest_sha256 }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true

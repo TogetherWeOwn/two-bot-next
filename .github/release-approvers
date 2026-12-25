@@ -1,0 +1,7 @@
+# Keys that may approve a production release (ssh-keygen allowed signers format).
+#
+# No key is enrolled, so every production promotion is refused. Enroll one hardware
+# security key that agents cannot use. One line, with no other options:
+#   release-owner namespaces="two-bot-next-release" sk-ssh-ed25519@openssh.com AAAA...
+# Read docs/release-candidates.md first: a key only proves who approved while agents
+# cannot change this file on their own.

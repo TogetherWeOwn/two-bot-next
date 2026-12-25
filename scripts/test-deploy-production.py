@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -17,6 +18,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import production_deploy  # noqa: E402
+import release_candidate  # noqa: E402
 
 WORKFLOWS = ROOT / ".github" / "workflows"
 REMOVED = (
@@ -37,15 +39,16 @@ class DeployProduction(unittest.TestCase):
         self.workflow = load("deploy-production.yml")
         self.deploy = self.workflow["jobs"]["deploy"]
 
-    def test_runs_on_push_to_main_and_manual_redeploy_only(self):
+    def test_runs_only_for_a_named_and_approved_candidate(self):
         triggers = self.workflow["on"]
-        self.assertEqual(set(triggers), {"push", "workflow_dispatch"})
-        self.assertEqual(triggers["push"], {"branches": ["main"]})
-        self.assertFalse((triggers["workflow_dispatch"] or {}).get("inputs"), "no SHA or rollback inputs")
+        self.assertEqual(set(triggers), {"workflow_dispatch"})
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"candidate_run", "manifest_sha256", "approval"}, "no SHA or rollback inputs")
+        self.assertTrue(all(value["required"] for value in inputs.values()))
 
     def test_serializes_without_cancelling_a_running_deploy(self):
         self.assertEqual(self.workflow["concurrency"],
-                         {"group": "two-bot-production", "cancel-in-progress": False})
+                         {"group": "two-bot-production", "cancel-in-progress": False, "queue": "max"})
 
     def test_deploy_job_is_main_only_with_one_branch_policy_environment(self):
         self.assertIn("github.ref == 'refs/heads/main'", self.deploy["if"])
@@ -59,39 +62,28 @@ class DeployProduction(unittest.TestCase):
         self.assertEqual(step["if"], "always()")
         self.assertEqual(self.deploy["permissions"]["statuses"], "write")
 
-    def test_no_manual_gate_or_input_survives(self):
-        text = yaml.safe_dump(self.workflow)
-        for gone in ("inputs.", "workflow_run", "schedule:", "reviewer", "deploy-staging",
-                     "production-soak", "release_plan", "allow_unstaged"):
-            self.assertNotIn(gone, text)
-
     def test_rollback_runs_in_its_own_job_so_a_timeout_cannot_skip_it(self):
         jobs = self.workflow["jobs"]
-        self.assertEqual(jobs["rollback"]["needs"], "deploy")
+        self.assertEqual(jobs["rollback"]["needs"], ["gate", "deploy"])
         self.assertNotIn("Roll back", " ".join(step.get("name", "") for step in self.deploy["steps"]))
         self.assertIn("cancelled", jobs["rollback"]["if"])
         upload = next(s for s in self.deploy["steps"] if "upload-artifact" in s.get("uses", ""))
-        self.assertIn("run_attempt", upload["with"]["name"], "a rerun must not read an earlier attempt's snapshot")
         download = next(s for s in jobs["rollback"]["steps"] if "download-artifact" in s.get("uses", ""))
-        self.assertEqual(download["with"]["name"], "${{ needs.deploy.outputs.snapshot }}")
-        self.assertIn("outputs.snapshot != ''", download["if"], "an empty name downloads every artifact")
+        self.assertEqual(download["with"]["name"], upload["with"]["name"])
+        self.assertIs(download["continue-on-error"], True, "a deploy that stopped before its snapshot changed nothing")
 
     def test_migrations_apply_before_the_deploy_job(self):
         jobs = self.workflow["jobs"]
         self.assertIn("migrate_apply", jobs["deploy"]["needs"])
-        self.assertEqual(jobs["migrate_apply"]["needs"], "migrate_plan")
-        self.assertEqual(jobs["migrate_plan"]["environment"], {"name": "production-migrate-plan"})
+        self.assertEqual(jobs["migrate_apply"]["needs"], "gate")
+        plan = load("release-prepare.yml")["jobs"]["migrations"]
+        self.assertEqual(plan["environment"], {"name": "production-migrate-plan"})
         self.assertEqual(jobs["migrate_apply"]["environment"], {"name": "production-migrate-apply"})
 
-    def test_a_rerun_of_an_older_push_refuses_before_anything_runs(self):
-        first = self.deploy["steps"][0]
-        self.assertEqual(first.get("if"), "github.run_attempt != '1'")
-        self.assertIn('if [ "$head" != "$SHA" ]', first["run"])
-        self.assertIn("exit 1", first["run"])
-
     def test_deploys_never_restore_caches_from_pull_request_checks(self):
-        for name, job in self.workflow["jobs"].items():
-            for step in job["steps"]:
+        jobs = {**self.workflow["jobs"], **load("release-prepare.yml")["jobs"], **load("release-gate.yml")["jobs"]}
+        for name, job in jobs.items():
+            for step in job.get("steps", []):
                 uses = step.get("uses", "")
                 self.assertFalse(uses.startswith("actions/cache"), name)
                 if uses.startswith("actions/setup-node@"):
@@ -194,6 +186,17 @@ class DeployGateScript(unittest.TestCase):
         self.assertFalse(set(production["vars"]) & set(production_deploy.CAPTURE_FLAGS))
         self.assertTrue(Path(config["main"]).is_absolute())
 
+    def test_render_ships_the_approved_image_without_building_another(self):
+        out = self.root / "deploy.json"
+        code, message = self.call("render", "--config", str(ROOT / "wrangler/wrangler.toml"), "--out", str(out),
+                                  "--sha", self.SHA, "--run-id", "900", "--attempt", "1",
+                                  "--deploy-id", self.DEPLOY_ID, "--image-context", str(self.root / "image"))
+        self.assertEqual(code, 0, message)
+        container = json.loads(out.read_text())["env"]["production"]["containers"][0]
+        self.assertEqual(container["image"], str(self.root.resolve() / "image/Dockerfile"))
+        self.assertEqual(container["image_build_context"], str(self.root.resolve() / "image"))
+        self.assertNotIn("image_vars", container)
+
     def test_preview_stamps_only_the_staging_build_and_refuses_a_malformed_sha(self):
         out = self.root / "preview.json"
         code, message = self.call("preview", "--config", str(ROOT / "wrangler/wrangler.toml"), "--out", str(out),
@@ -242,6 +245,7 @@ class DeployGateScript(unittest.TestCase):
 FAKE_RUNNER = """#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
+applied = "--apply" in args and not os.environ.get("FAKE_APPLIES_NOTHING")
 with open(os.environ["FAKE_RUNNER_LOG"], "a") as log:
     log.write(json.dumps(args) + "\\n")
 value = lambda flag: args[args.index(flag) + 1]
@@ -250,6 +254,8 @@ print(json.dumps({
     "target": {"host": value("--production-host"), "database": value("--production-database"),
                "branch_id": value("--production-branch-id")},
     "pending_before": pending, "pending_store_before": [],
+    "ledger_before": [{"version": 1, "success": True}], "ledger_store_before": [], "ledger_store_after": [],
+    "ledger_after": [{"version": v, "success": True} for v in [1, *(pending if applied else [])]],
     "plan_manifest_sha256": "a" * 64, "store_plan_manifest_sha256": "b" * 64,
 }))
 """
@@ -259,21 +265,21 @@ EXPRESSION = re.compile(r"\$\{\{\s*([A-Za-z0-9_.]+)\s*\}\}")
 
 
 class MigrationStepsRun(unittest.TestCase):
-    """Runs the migrate_plan and migrate_apply step scripts with a stand-in runner.
+    """Runs the prepared plan and the gated apply step scripts with a stand-in runner.
 
     Expressions resolve per job as GitHub resolves them: an absent secret, var or
     job output is the empty string, and the apply environment holds no vars.
     """
 
     def setUp(self):
-        self.jobs = load("deploy-production.yml")["jobs"]
+        self.jobs = {**load("deploy-production.yml")["jobs"], **load("release-prepare.yml")["jobs"]}
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         tools = self.tmp / "tools"
         tools.mkdir()
         (tools / "apt-get").write_text("#!/bin/sh\nexit 0\n")
         (tools / "apt-get").chmod(0o755)
-        self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "GITHUB_SHA": "c" * 40, "GITHUB_RUN_ID": "1",
+        self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "GITHUB_SHA": "d" * 40, "GITHUB_RUN_ID": "1",
                     "FAKE_RUNNER_LOG": str(self.tmp / "calls.jsonl"), "FAKE_PENDING": "509,510"}
 
     def run_step(self, job, name, cwd, settings):
@@ -297,20 +303,22 @@ class MigrationStepsRun(unittest.TestCase):
         runner = work / "target/debug/staging-migrate"
         runner.write_text(FAKE_RUNNER)
         runner.chmod(0o755)
-        code, outputs = self.run_step("migrate_plan", "Plan (read-only)", work, PLAN_VARS)
+        code, _ = self.run_step("migrations", "Plan (read-only)", work, PLAN_VARS | {"inputs.source_sha": "c" * 40})
         self.assertEqual(code, 0)
-        return work, outputs
+        files = {name: hashlib.sha256((work / "part" / name).read_bytes()).hexdigest()
+                 for name in release_candidate.SCOPE_FILES["migrations"]}
+        pending = json.loads((work / "part" / release_candidate.PLAN).read_text())["pending_before"]
+        return work / "part", release_candidate.gate_outputs(
+            {"source_sha": "c" * 40, "files": files, "components": {"migrations": {"pending": pending, "store_pending": []}}})
 
-    def apply(self, plan_work, outputs, change=None):
+    def apply(self, part, outputs, change=None):
         work = self.tmp / "apply"
-        (work / "plan/target/debug").mkdir(parents=True)
-        shutil.copyfile(plan_work / "production-migrate-manifest.json", work / "plan/production-migrate-manifest.json")
-        shutil.copyfile(plan_work / "target/debug/staging-migrate", work / "plan/target/debug/staging-migrate")
+        shutil.copytree(part, work / "release")
         if change:
-            change(work / "plan")
-        settings = {"secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL": "postgres://synthetic"}
-        settings |= {f"needs.migrate_plan.outputs.{k}": v for k, v in outputs.items()}
-        code, _ = self.run_step("migrate_apply", "Apply the planned migrations", work, settings)
+            change(work / "release/migrations")
+        settings = {"secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL": "postgres://synthetic", "inputs.candidate_run": "900"}
+        settings |= {f"needs.gate.outputs.{k}": v for k, v in outputs.items()}
+        code, self.reported = self.run_step("migrate_apply", "Apply the planned migrations", work, settings)
         return code
 
     def calls(self):
@@ -323,12 +331,24 @@ class MigrationStepsRun(unittest.TestCase):
 
     def test_apply_migrates_the_destination_its_plan_verified(self):
         work, outputs = self.plan()
-        self.assertEqual(outputs["pending"], "true")
+        self.assertIs(outputs["migrations_pending"], True)
         self.assertEqual(self.apply(work, outputs), 0)
         plan_call, apply_call = self.calls()
         self.assertIn("--apply", apply_call)
         self.assertEqual(self.destination(apply_call), ["db.example.test", "synthetic", "branch01"])
         self.assertEqual(self.destination(apply_call), self.destination(plan_call))
+        for call in (plan_call, apply_call):
+            self.assertEqual(call[call.index("--source-sha") + 1], "c" * 40, "the pinned source, not the dispatch commit")
+        self.assertEqual(apply_call[apply_call.index("--plan-run-id") + 1], "900")
+
+    def test_apply_reports_what_the_ledger_gained_not_what_was_planned(self):
+        part, outputs = self.plan()
+        self.assertEqual(self.apply(part, outputs), 0)
+        self.assertEqual(json.loads(self.reported["applied"]), {"cutover": [509, 510], "store": []})
+        shutil.rmtree(self.tmp / "apply")
+        self.env["FAKE_APPLIES_NOTHING"] = "1"
+        self.assertEqual(self.apply(part, outputs), 0)
+        self.assertEqual(json.loads(self.reported["applied"]), {"cutover": [], "store": []})
 
     def test_apply_refuses_a_changed_plan_or_runner_before_running_it(self):
         def retarget(plan):
@@ -350,7 +370,7 @@ class MigrationStepsRun(unittest.TestCase):
                 self.assertNotEqual(self.apply(work, outputs, change), 0)
                 self.assertEqual(len(self.calls()), 1, "apply must not start the runner")
 
-    def test_apply_refuses_without_the_plan_jobs_digest(self):
+    def test_apply_refuses_without_the_gates_digest(self):
         work, outputs = self.plan()
         outputs.pop("plan_sha256")
         self.assertNotEqual(self.apply(work, outputs), 0)
@@ -359,8 +379,8 @@ class MigrationStepsRun(unittest.TestCase):
     def test_nothing_pending_skips_apply(self):
         self.env["FAKE_PENDING"] = ""
         _, outputs = self.plan()
-        self.assertEqual(outputs["pending"], "false")
-        self.assertIn("pending == 'true'", self.jobs["migrate_apply"]["if"])
+        self.assertIs(outputs["migrations_pending"], False)
+        self.assertIn("migrations_pending == 'true'", self.jobs["migrate_apply"]["if"])
 
 
 if __name__ == "__main__":

@@ -1,13 +1,23 @@
 name: Deploy production
 
-# Every merge to main deploys production. This is the whole path: no staging
-# soak, no reviewer, no SHA input. It follows t3code's deploy-relay.yml.
-# A workflow_dispatch from main redeploys main; to undo a change, merge a revert.
+# Promotes one approved release candidate to the production Worker. A merge never
+# reaches production by itself. Undo a change with a candidate that contains its revert.
+# See docs/release-candidates.md.
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+    inputs:
+      candidate_run:
+        description: Run ID of the release-prepare run that built the candidate
+        required: true
+        type: string
+      manifest_sha256:
+        description: The candidate's manifest digest
+        required: true
+        type: string
+      approval:
+        description: Base64 signature of that manifest by an enrolled release key
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,108 +26,34 @@ permissions:
 concurrency:
   group: two-bot-production
   cancel-in-progress: false
+  queue: max
 
 jobs:
-  changes:
-    name: Detect migrations
+  gate:
+    name: Release gate
     if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       deployments: read
-    outputs:
-      migrations: ${{ steps.detect.outputs.migrations }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Compare migrations with the live revision
-        id: detect
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
-        run: |
-          set -euo pipefail
-          live=""
-          if GITHUB_OUTPUT="$RUNNER_TEMP/live.out" python3 scripts/digest_resolve.py >/dev/null 2>&1; then
-            live="$(sed -n 's/^live_sha=//p' "$RUNNER_TEMP/live.out" | head -n1)"
-          fi
-          changed=true
-          if [[ "$live" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$live" "$GITHUB_SHA"; then
-            if git diff --quiet "$live" "$GITHUB_SHA" -- crates/cutover/migrations crates/store/migrations migrations.lock; then
-              changed=false
-            fi
-          fi
-          echo "live=${live:-unknown} migrations=$changed"
-          echo "migrations=$changed" >> "$GITHUB_OUTPUT"
-
-  migrate_plan:
-    name: Plan production migrations
-    needs: changes
-    if: needs.changes.outputs.migrations == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment:
-      name: production-migrate-plan
-    container:
-      image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
-    outputs:
-      pending: ${{ steps.plan.outputs.pending }}
-      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Build the migration runner
-        run: cargo build -p two-bot-cutover --bin staging-migrate --locked
-
-      - name: Plan (read-only)
-        id: plan
-        env:
-          TWO_BOT_PRODUCTION_PLAN_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_PLAN_DATABASE_URL }}
-          PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
-          PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
-          PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
-        shell: bash
-        run: |
-          set -o pipefail
-          apt-get update -qq && apt-get install -y -qq --no-install-recommends jq >/dev/null
-          ./target/debug/staging-migrate --target production --plan --source-sha "$GITHUB_SHA" \
-            --production-host "$PRODUCTION_HOST" \
-            --production-database "$PRODUCTION_DATABASE" \
-            --production-branch-id "$PRODUCTION_BRANCH_ID" \
-            --recovery-evidence-ref autodeploy-expand-contract --acl-plan-ref autodeploy-expand-contract \
-            --expected-pending "" | tee production-migrate-manifest.json
-          pending="$(jq -r '((.pending_before | length) + (.pending_store_before | length)) > 0' production-migrate-manifest.json)"
-          echo "pending=$pending" >> "$GITHUB_OUTPUT"
-          echo "plan_sha256=$(sha256sum production-migrate-manifest.json target/debug/staging-migrate | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-
-      - name: Upload the plan and the runner
-        if: steps.plan.outputs.pending == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: production-migrate-plan
-          path: |
-            production-migrate-manifest.json
-            target/debug/staging-migrate
-          if-no-files-found: error
-          retention-days: 14
+    uses: ./.github/workflows/release-gate.yml
+    with:
+      component: bot
+      candidate_run: ${{ inputs.candidate_run }}
+      manifest_sha256: ${{ inputs.manifest_sha256 }}
+      approval: ${{ inputs.approval }}
 
   migrate_apply:
     name: Apply production migrations
-    needs: migrate_plan
-    if: needs.migrate_plan.outputs.pending == 'true'
+    needs: gate
+    if: needs.gate.outputs.migrations_pending == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      applied: ${{ steps.apply.outputs.applied }}
     environment:
       name: production-migrate-apply
     container:
@@ -126,30 +62,39 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Checkout
+      - name: Refuse a rerun
+        run: test "$GITHUB_RUN_ATTEMPT" = 1 # its approval is used up
+
+      - name: Checkout the pinned source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.source_sha }}
           persist-credentials: false
 
-      - name: Fetch this run's plan and runner
+      - name: Fetch the approved plan and runner
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: production-migrate-plan
-          path: plan
+          name: release-payload
+          path: release
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
 
       - name: Apply the planned migrations
+        id: apply
         env:
           TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL }}
-          PLAN_SHA256: ${{ needs.migrate_plan.outputs.plan_sha256 }}
+          PLAN_SHA256: ${{ needs.gate.outputs.plan_sha256 }}
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
         shell: bash
         run: |
           set -o pipefail
           apt-get update -qq && apt-get install -y -qq --no-install-recommends jq >/dev/null
-          manifest=plan/production-migrate-manifest.json
-          runner=plan/target/debug/staging-migrate
-          downloaded="$(cd plan && sha256sum production-migrate-manifest.json target/debug/staging-migrate | sha256sum | cut -d' ' -f1)"
+          manifest=release/migrations/production-migrate-manifest.json
+          runner=release/migrations/target/debug/staging-migrate
+          downloaded="$(cd release/migrations && sha256sum production-migrate-manifest.json target/debug/staging-migrate | sha256sum | cut -d' ' -f1)"
           if [ -z "$PLAN_SHA256" ] || [ "$downloaded" != "$PLAN_SHA256" ]; then
-            echo "::error::the downloaded plan and runner are not the ones the plan job produced"
+            echo "::error::the downloaded plan and runner are not the approved ones"
             exit 1
           fi
           chmod +x "$runner"
@@ -158,7 +103,7 @@ jobs:
           branch_id="$(jq -er .target.branch_id "$manifest")"
           pending="$(jq -r '.pending_before | join(",")' "$manifest")"
           store_pending="$(jq -r '.pending_store_before | join(",")' "$manifest")"
-          "$runner" --target production --apply --source-sha "$GITHUB_SHA" \
+          "$runner" --target production --apply --source-sha "$SOURCE_SHA" \
             --production-host "$host" \
             --production-database "$database" \
             --production-branch-id "$branch_id" \
@@ -166,50 +111,62 @@ jobs:
             --expected-pending "$pending" --expected-store-pending "$store_pending" \
             --plan-manifest-sha256 "$(jq -r .plan_manifest_sha256 "$manifest")" \
             --store-plan-manifest-sha256 "$(jq -r .store_plan_manifest_sha256 "$manifest")" \
-            --plan-run-id "$GITHUB_RUN_ID" --plan-manifest-path "$manifest"
+            --plan-run-id "$CANDIDATE_RUN" --plan-manifest-path "$manifest" | tee applied.json
+          applied="$(jq -ec '{cutover: ([.ledger_after[] | select(.success) | .version] - [.ledger_before[].version] | sort),
+            store: ([.ledger_store_after[] | select(.success) | .version] - [.ledger_store_before[].version] | sort)}' applied.json)"
+          echo "applied=$applied" >> "$GITHUB_OUTPUT"
 
   deploy:
     name: Deploy production
-    needs: [changes, migrate_plan, migrate_apply]
+    needs: [gate, migrate_apply]
     if: >-
       github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main' &&
-      !cancelled() && needs.changes.result == 'success' &&
-      (needs.migrate_plan.result == 'success' || needs.migrate_plan.result == 'skipped') &&
+      !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.worker == 'true' &&
       (needs.migrate_apply.result == 'success' || needs.migrate_apply.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    outputs:
-      snapshot: ${{ steps.snapshot_artifact.outputs.name }}
     permissions:
+      actions: read
       contents: read
       deployments: write
       statuses: write
     environment:
       name: production
     env:
-      SHA: ${{ github.sha }}
+      SHA: ${{ needs.gate.outputs.source_sha }}
+      BUILD_ID: ${{ needs.gate.outputs.build_id }}
+      DEPLOY_ID: ${{ needs.gate.outputs.deploy_id }}
       PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
       STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
     defaults:
       run:
         working-directory: wrangler
     steps:
-      - name: Refuse a rerun that is no longer the head of main
-        if: github.run_attempt != '1'
+      - name: Refuse a rerun
         working-directory: .
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          head="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
-          if [ "$head" != "$SHA" ]; then
-            echo "::error::$SHA is no longer the head of main ($head); merge or dispatch the newer commit instead"
-            exit 1
-          fi
+        run: test "$GITHUB_RUN_ATTEMPT" = 1 # its approval is used up
 
-      - name: Checkout
+      - name: Checkout the pinned source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.source_sha }}
           persist-credentials: false
+
+      - name: Fetch the approved payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-payload
+          path: ${{ runner.temp }}/release
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+
+      - name: Verify the payload and load its image
+        env:
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          python3 ../scripts/release_candidate.py payload --digest "$MANIFEST_SHA256" --payload "$RUNNER_TEMP/release"
+          python3 ../scripts/release_candidate.py image --archive "$RUNNER_TEMP/release/worker/image.tar.gz" \
+            --context "$RUNNER_TEMP/image" --sha "$SHA" --digest "$MANIFEST_SHA256" --build-id "$BUILD_ID" --deploy-id "$DEPLOY_ID"
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -234,12 +191,6 @@ jobs:
           fi
           node scripts/production-ownership-control.mjs preflight
 
-      - name: Compute the deploy ID
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: | # zizmor: ignore[github-env] the script prints only DEPLOY_ID=<canonical id> (shape-enforced, no newlines)
-          python3 ../scripts/deploy_id.py next --environment production --sha "$SHA" >> "$GITHUB_ENV"
-
       - name: Snapshot the pre-deploy rollback state
         id: snapshot
         env:
@@ -252,14 +203,10 @@ jobs:
       - name: Keep the rollback snapshot
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: production-rollback-snapshot-${{ github.run_attempt }}
+          name: production-rollback-snapshot
           path: ${{ runner.temp }}/production-rollback-snapshot.json
           retention-days: 1
           if-no-files-found: error
-
-      - name: Publish the snapshot artifact name
-        id: snapshot_artifact
-        run: echo "name=production-rollback-snapshot-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Render the production deploy config
         run: | # zizmor: ignore[github-env] fixed RUNNER_TEMP path only
@@ -267,8 +214,8 @@ jobs:
           config="$RUNNER_TEMP/production-deploy.json"
           python3 ../scripts/production_deploy.py render \
             --config wrangler.toml --out "$config" \
-            --sha "$SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
-            --deploy-id "$DEPLOY_ID"
+            --sha "$SHA" --run-id "${BUILD_ID%-*}" --attempt "${BUILD_ID#*-}" \
+            --deploy-id "$DEPLOY_ID" --image-context "$RUNNER_TEMP/image"
           echo "PRODUCTION_DEPLOY_CONFIG=$config" >> "$GITHUB_ENV"
 
       - name: Deploy to production
@@ -279,7 +226,7 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           environment: production
-          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ github.sha }} --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
+          command: deploy ${{ runner.temp }}/release/worker/index.js --no-bundle --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ needs.gate.outputs.source_sha }} --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
 
       - name: Read the new active production version
         id: after
@@ -295,7 +242,7 @@ jobs:
       - name: Take over production ownership
         env:
           AFTER: ${{ steps.after.outputs.command-output }}
-          OWNERSHIP_ACTOR: github-actions:${{ github.run_id }}:${{ github.sha }}
+          OWNERSHIP_ACTOR: github-actions:${{ github.run_id }}:${{ needs.gate.outputs.source_sha }}
           OWNERSHIP_RELEASE_FENCE: "true"
           OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
         run: |
@@ -330,7 +277,7 @@ jobs:
             if [ "$hcode" != "200" ]; then state="/health -> $hcode"; return 1; fi
             code=$(curl -s --max-time 10 --max-filesize 65536 -H "User-Agent: $agent" -o "$readyz" -w '%{http_code}' "$url/readyz") || code=000
             state=$(python3 ../scripts/production_deploy.py readyz --status "$code" --body "$readyz" --sha "$SHA" --mode deploy \
-              --build-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --deploy-id "$DEPLOY_ID" 2>&1) || return 1
+              --build-id "$BUILD_ID" --deploy-id "$DEPLOY_ID" 2>&1) || return 1
           }
           for i in $(seq 1 30); do
             if poll; then echo "first pass after ~$((i * 10))s: $state"; break; fi
@@ -375,7 +322,7 @@ jobs:
             await github.rest.repos.createCommitStatus({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              sha: context.sha,
+              sha: process.env.SHA,
               state: ok ? "success" : "failure",
               context: "deploy / production",
               description: ok ? "Production deploy completed." : "Production deploy failed.",
@@ -384,9 +331,9 @@ jobs:
 
   rollback:
     name: Roll back production
-    needs: deploy
+    needs: [gate, deploy]
     if: >-
-      always() && github.ref == 'refs/heads/main' &&
+      always() && github.ref == 'refs/heads/main' && needs.gate.result == 'success' &&
       (needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -401,9 +348,15 @@ jobs:
       run:
         working-directory: wrangler
     steps:
+      # The snapshot describes production before attempt 1. A later release may be live by now, even of this same commit.
+      - name: Refuse a rerun
+        working-directory: .
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.source_sha }}
           # The attendance-schema guard inspects the restore target's tree, not only the failed tip.
           fetch-depth: 0
           persist-credentials: false
@@ -416,14 +369,13 @@ jobs:
 
       - run: npm ci
 
-      # An empty name would download every artifact.
+      # A deploy that stopped before its snapshot changed nothing, so there is nothing to fetch.
       - name: Fetch the rollback snapshot
         id: snapshot
-        if: needs.deploy.outputs.snapshot != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.deploy.outputs.snapshot }}
+          name: production-rollback-snapshot
           path: ${{ runner.temp }}/snapshot
 
       - name: Read the active production version
@@ -456,7 +408,7 @@ jobs:
       - name: Roll back to the pre-deploy Worker version and image
         if: steps.changed.outputs.changed == 'true'
         env:
-          ROLLBACK_ACTOR: github-actions:${{ github.run_id }}:${{ github.sha }}
+          ROLLBACK_ACTOR: github-actions:${{ github.run_id }}:${{ needs.gate.outputs.source_sha }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           OWNERSHIP_CONTROL_TOKEN: ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN }}
@@ -470,3 +422,43 @@ jobs:
             --actor "$ROLLBACK_ACTOR" \
             --evidence "$RUNNER_TEMP/production-auto-rollback-evidence.json"
           echo "- Rolled back to the pre-deploy Worker version and image (the run still fails)" >> "$GITHUB_STEP_SUMMARY"
+
+  result:
+    name: Record the result
+    needs: [gate, migrate_apply, deploy, rollback]
+    if: always() && needs.gate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout the release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Fetch the approved manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-claim-bot-${{ inputs.manifest_sha256 }}
+          path: ${{ runner.temp }}/release
+
+      - name: Compare production with the manifest
+        env:
+          JOBS: ${{ toJSON(needs) }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+        run: |
+          python3 scripts/release_candidate.py result --component bot --digest="$MANIFEST_SHA256" \
+            --payload "$RUNNER_TEMP/release" --out "$RUNNER_TEMP/result.json"
+
+      - name: Keep the result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-result-bot-${{ inputs.manifest_sha256 }}
+          path: ${{ runner.temp }}/result.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true

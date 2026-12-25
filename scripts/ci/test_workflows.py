@@ -211,11 +211,10 @@ class WorkflowTests(unittest.TestCase):
 
     def test_production_deploys_one_at_a_time_from_main_only(self):
         workflow = self.workflows["deploy-production.yml"]
-        self.assertEqual(workflow["on"]["push"], {"branches": ["main"]})
-        self.assertEqual(set(workflow["on"]), {"push", "workflow_dispatch"})
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         self.assertEqual(workflow["concurrency"],
-                         {"group": "two-bot-production", "cancel-in-progress": "false"})
-        for name in ("changes", "deploy"):
+                         {"group": "two-bot-production", "cancel-in-progress": "false", "queue": "max"})
+        for name in ("gate", "deploy"):
             self.assertIn("github.ref == 'refs/heads/main'", workflow["jobs"][name]["if"], name)
 
     def test_production_keeps_secrets_out_of_checkouts_and_shared_env(self):
@@ -225,21 +224,22 @@ class WorkflowTests(unittest.TestCase):
         for name, job in workflow["jobs"].items():
             self.assertNotIn("secrets.", str(job.get("env", "")), f"{name}: job-level secret")
             self.assertNotIn("secrets", job, f"{name}: no inherited secrets")
-            for step in job["steps"]:
+            for step in job.get("steps", []):
                 if str(step.get("uses", "")).startswith("actions/checkout@"):
                     self.assertEqual(step["with"]["persist-credentials"], "false", name)
 
     def test_production_migration_failure_blocks_the_deploy(self):
         jobs = self.workflows["deploy-production.yml"]["jobs"]
-        self.assertEqual(jobs["migrate_apply"]["needs"], "migrate_plan")
-        self.assertIn("pending == 'true'", jobs["migrate_apply"]["if"])
+        self.assertEqual(jobs["migrate_apply"]["needs"], "gate")
+        self.assertIn("migrations_pending == 'true'", jobs["migrate_apply"]["if"])
         deploy = jobs["deploy"]
-        self.assertEqual(deploy["needs"], ["changes", "migrate_plan", "migrate_apply"])
-        for job in ("migrate_plan", "migrate_apply"):
-            self.assertIn(f"needs.{job}.result == 'success'", deploy["if"])
-            self.assertIn(f"needs.{job}.result == 'skipped'", deploy["if"])
-            self.assertNotIn(f"needs.{job}.result != ", deploy["if"])
-        self.assertEqual(jobs["rollback"]["needs"], "deploy")
+        self.assertEqual(deploy["needs"], ["gate", "migrate_apply"])
+        self.assertIn("needs.gate.result == 'success'", deploy["if"])
+        self.assertNotIn("needs.gate.result == 'skipped'", deploy["if"])
+        self.assertIn("needs.migrate_apply.result == 'success'", deploy["if"])
+        self.assertIn("needs.migrate_apply.result == 'skipped'", deploy["if"])
+        self.assertNotIn("result != ", deploy["if"])
+        self.assertEqual(jobs["rollback"]["needs"], ["gate", "deploy"])
 
     def test_duplicate_keys_cannot_hide_an_enabled_job(self):
         with self.assertRaises(ValueError):
@@ -492,7 +492,7 @@ sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[s
             ("music-staging-b3-probe.yml", "probe", 3,
              {"PLAYER_TOKEN": "S2", "LISTENER_TOKEN": "S3", "ADMIN_TOKEN": "R1", "REVISION": "candidate"}, "S2,S3,R1"),
             # The run cannot read the tokens already stored on staging, so it has none to compare.
-            ("deploy-music-production.yml", "staging", 6, {"STAGING_INTERACTIONS": "true", "GITHUB_RUN_ATTEMPT": "1"}, ""),
+            ("deploy-music-production.yml", "staging", 8, {"STAGING_INTERACTIONS": "true", "GITHUB_RUN_ATTEMPT": "1"}, ""),
         )
         # Every command that would leave the machine is a stub. Uploads, images and players land in `effects`.
         stub = """#!/bin/bash
