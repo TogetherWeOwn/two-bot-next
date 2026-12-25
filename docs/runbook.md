@@ -2058,7 +2058,8 @@ number of servers that two checks confirmed, or unknown if there is none:
 For a server without a removal in doubt, the connection decides, as for a purge. If READY
 lacks the server, two checks count it, even if Discord's API would still list it. The check
 never asks the API. When a retention run gets the API's list and the server is on it, the two
-checks start again.
+checks start again. While every run gets such a list, the server stays unknown and raises no
+alert.
 
 The first check runs about 8 minutes after a start and the next ones every 15 minutes. A
 restart forgets what was found, so a count takes about 23 minutes. No alert fires for a
