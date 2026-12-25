@@ -3449,7 +3449,16 @@ What closes the boards depends on the kind of backup:
 
 1. Stop the bot before you read the old database, and let no staff record a hide. A choice
    saved after that read would be lost.
-2. Replace the restored `leaderboard_hides` and `privacy_opt_outs` rows with the current
+2. First repeat the later erasures and opt-outs on the restored database, while it is
+   still isolated and before the gateway starts, as
+   [Restored databases](onboarding-operator-guide.md#restored-databases) says.
+   `two-bot repeat-privacy --execute` must end with `REPEATED AND VERIFIED` and exit
+   code 0, and every operator erasure it counts must be repeated by hand. Only then
+   copy the choices. An erasure deletes the member's hides, so a member who asked to be
+   deleted after the backup, came back and hid again would be shown if it ran after the
+   copy. Repeat nothing from before the restore once the copy has begun.
+
+   Replace the restored `leaderboard_hides` and `privacy_opt_outs` rows with the current
    rows from the old database. Compare both sides before the bot or the website uses the
    restored one. They must be the same, so a choice that a member cleared is gone too.
    Then queue a purge on the restored database for every server the old database
@@ -3479,6 +3488,11 @@ What closes the boards depends on the kind of backup:
     WHERE singleton;
    COMMIT;
    ```
+
+   If `repeat-privacy` or an erasure runs again after the copy, or the copy, the
+   comparison or the transaction is interrupted, the boards stay closed. Do not start
+   the gateway. Read the old database's current rows again, then replace, compare and
+   run the transaction again from them before you go on.
 3. Start the bot on the restored database and keep the website's Jobs Worker stopped.
    `/leaderboard` and `/rank` must answer "unavailable". Wait for the retention run after
    READY. `retention_guild_purge_queue` must hold no server ID, only rows that start with
