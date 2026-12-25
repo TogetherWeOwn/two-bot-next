@@ -403,6 +403,18 @@ windows, open beacons, and aggregate and badge lifecycles have their own
 rules. Member erasure and guild purge can remove detail early. The
 `voice_seeding_detail_expired` counter totals Spark and beacon detail.
 
+Community records (`community_facts`) age from `occurred_at` and follow the class
+of data they copy:
+
+| Fact | Class in the policy | Collected before v12 | Under v12 |
+| --- | --- | --- | --- |
+| Messages, voice starts and ends, joins, rules acceptance | Raw server events | 30 days | 13 calendar months |
+| Host check-ins (`event_attended`) | Detailed attendance | 90 elapsed days | 25 calendar months |
+
+The `community_facts_expired` counter totals them. A record whose time cannot be
+read is kept until it is repaired. Weekly scorecards hold totals and have no age
+limit.
+
 Long-term aggregates (counts, streaks) are not purged by age except for game
 activity and hourly voice heat. Game-activity guild aggregates
 (`game_activity_guild_aggregates`) expire by `updated_at` age on

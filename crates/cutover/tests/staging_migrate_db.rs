@@ -2736,7 +2736,10 @@ async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResul
 /// each class's own limit, name nobody, and never read a failure as zero.
 #[tokio::test]
 async fn community_facts_census_counts_what_the_first_expiry_deletes() -> TestResult {
-    use two_bot_cutover::staging_migrate::{community_facts_census, RunError, Target};
+    use two_bot_cutover::{
+        retention::{run_retention_with_cutover, RetentionMode, V12Cutover},
+        staging_migrate::{community_facts_census, RunError, Target},
+    };
 
     const FACTS: &str = "
         INSERT INTO community_facts (guild_id, event_type, source_event_id, actor_id, occurred_at,
@@ -2830,6 +2833,17 @@ async fn community_facts_census_counts_what_the_first_expiry_deletes() -> TestRe
         assert_eq!(report["v12_effective_at"], "2026-12-02T10:21:42Z");
         assert_eq!(report["classes"]["message_created"], counts(3, 2, 0));
         assert_eq!(report["classes"]["event_attended"], counts(4, 2, 0));
+        // A real run with the same v12 date deletes the counted rows and no others.
+        let v12 = V12Cutover::from_setting(report["v12_effective_at"].as_str());
+        let writer = login("agent_test").await?;
+        let sweep = run_retention_with_cutover(&writer, RetentionMode::Execute, v12, |_| HashSet::new())
+            .await
+            .map_err(|failure| format!("{failure:?}"))?;
+        writer.close().await;
+        assert_eq!((sweep.community_facts_expired, sweep.total_deleted()), (4, 4));
+        let after = community_facts_census(&reader, Target::Production, SHA).await?;
+        assert_eq!(after["classes"]["message_created"], counts(1, 0, 0));
+        assert_eq!(after["classes"]["event_attended"], counts(2, 0, 0));
         // deletion-status.yml pads to 1024 bytes. A longer report would show in the public size.
         for class in report["classes"].as_object_mut().expect("classes").values_mut() {
             *class = counts(i64::MAX as u64, i64::MAX as u64, i64::MAX as u64);
@@ -2858,7 +2872,7 @@ async fn community_facts_census_counts_what_the_first_expiry_deletes() -> TestRe
         assert_eq!(code, 2);
         assert!(err.contains("can write"), "{err}");
         let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM community_facts").fetch_one(&mut admin).await?;
-        assert_eq!(kept, 7);
+        assert_eq!(kept, 3);
         admin.close().await?;
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     }
