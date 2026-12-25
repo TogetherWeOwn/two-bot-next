@@ -48,6 +48,12 @@ pub enum RepeatError {
         "the restored database knows of later changes than the previous one. Are the URLs swapped?"
     )]
     NotLater,
+    #[error(
+        "a gateway has run on the restored database since the restore, or the URLs are swapped"
+    )]
+    GatewayRan,
+    #[error("the saved gateway position in the restored database was not reset")]
+    PositionNotReset,
     #[error("{0} of these changes could not be made or verified")]
     Unconfirmed(usize),
     #[error("database error (details redacted)")]
