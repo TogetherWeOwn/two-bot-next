@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <new>
 #include <utility>
 #include <vector>
@@ -117,6 +118,60 @@ void bounds_the_tree()
   std::printf("hostile tree: %zu nodes of %zu bytes, decode allocated %zu bytes\n",
               hostile, sizeof(OptionalNode), used);
   expect(used < hostile * sizeof(OptionalNode) / 8, "hostile tree allocates before the refusal");
+}
+
+// Four leaves, all blank but the last, under a root and a left parent that hold these lists.
+bytes listed_tree(const std::vector<LeafIndex>& root, const std::vector<LeafIndex>& left, const bytes& leaf_hash = {})
+{
+  const auto leaf = [](const bytes& parent_hash) {
+    auto node = LeafNode{};
+    node.credential = Credential::basic({});
+    node.content = ParentHash{ parent_hash };
+    return OptionalNode{ Node{ node } };
+  };
+  auto nodes = std::vector<OptionalNode>(7);
+  nodes[1].node = Node{ ParentNode{ {}, {}, left } };
+  nodes[3].node = Node{ ParentNode{ {}, {}, root } };
+  nodes[6] = leaf({});
+  if (!leaf_hash.empty()) {
+    nodes[0] = leaf(leaf_hash);
+  }
+  return tls::marshal(nodes);
+}
+
+void bounds_the_unmerged_leaves()
+{
+  using Leaves = std::vector<LeafIndex>;
+  size_t used = 0;
+  // Parent-hash validation compares the two lists entry by entry. Each repeats leaf 0
+  // for half of a 256 KiB message. The left parent is valid, so that validation goes on
+  // to the root: leaf 0 holds the hash of that parent and its blank sibling, leaf 1.
+  auto blank = tls::ostream();
+  blank << uint8_t(1) << uint32_t(1) << uint8_t(0);
+  auto input = tls::ostream();
+  input << bytes{} << bytes{} << suite.digest().hash(bytes(blank.bytes()));
+  const auto repeated = Leaves(32000, LeafIndex{ 0 });
+  const auto hostile = listed_tree(repeated, repeated, suite.digest().hash(bytes(input.bytes())));
+  const auto start = std::clock();
+  auto message = refusal([&] {
+    auto tree = tls::get<TreeKEMPublicKey>(hostile, suite);
+    tree.set_hash_all();
+    (void)tree.parent_hash_valid();
+  }, used);
+  std::printf("repeated unmerged leaves: %zu bytes, %.0f ms CPU\n", hostile.size(),
+              1000.0 * double(std::clock() - start) / CLOCKS_PER_SEC);
+  expect(message.find("Malformed unmerged leaves") != std::string::npos, "repeated leaves are refused", message);
+  // The first list is well-formed. Then: unsorted, not below the left parent, past the
+  // tree, and past it by so much that the node index wraps around to leaf 0.
+  tls::get<TreeKEMPublicKey>(listed_tree({ LeafIndex{ 0 }, LeafIndex{ 1 }, LeafIndex{ 3 } }, { LeafIndex{ 1 } }), suite);
+  const auto malformed = std::vector<Leaves>{
+    { LeafIndex{ 1 }, LeafIndex{ 0 } }, { LeafIndex{ 2 } }, { LeafIndex{ 4 } }, { LeafIndex{ 0x80000000 } },
+  };
+  for (const auto& left : malformed) {
+    const auto data = listed_tree({}, left);
+    message = refusal([&] { tls::get<TreeKEMPublicKey>(data, suite); }, used);
+    expect(message.find("Malformed unmerged leaves") != std::string::npos, "malformed leaves are refused", message);
+  }
 }
 
 // A plaintext commit from member 0 of a group with an empty id, holding `count` empty
@@ -253,6 +308,7 @@ void normal_join_and_commit_work()
 int main()
 {
   bounds_the_tree();
+  bounds_the_unmerged_leaves();
   bounds_the_commit_proposals();
   refuses_all_but_basic_credentials();
   normal_join_and_commit_work();

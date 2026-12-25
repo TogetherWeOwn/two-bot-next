@@ -13,16 +13,17 @@ RUN sed -Ei 's@http://deb.debian.org/(debian[^ ]*)@https://snapshot.debian.org/a
 # Discord libdave v1.3.0/cpp and the MLS++ revision in its OpenSSL 3 overlay.
 ADD --checksum=sha256:7e1e3950e3b87bec716db21a7ded4521674988b97319e8a192045127e4d601a3 https://codeload.github.com/discord/libdave/tar.gz/b5463c443df74db75a713c775b09a847621e6d62 libdave.tar.gz
 ADD --checksum=sha256:7a9d6318627e548903bc65c3dc5a4de4a90290983efea9a49af8561ed3f999f5 https://codeload.github.com/cisco/mlspp/tar.gz/1cc50a124a3bc4e143a787ec934280dc70c1034d mlspp.tar.gz
-# A Welcome's ratchet tree can be tens of MiB of native nodes in a few KiB of blank
-# bytes, a nested or JSON credential costs gigabytes or overflows the stack, and a Commit
-# of two-byte proposal references costs tens of MiB. The patch refuses a tree past 8191
-# nodes, every non-basic credential (#3019) and a Commit past 4096 proposals (#3331); the
-# test after the build proves all three.
-COPY crates/music-worker/native/mlspp-ratchet-tree-limit.patch /native-patches/
+# One 256 KiB voice gateway message can cost far more than its size to decode. The MLS++
+# patch refuses a tree past 8191 nodes, every non-basic credential (#3019), a Commit past
+# 4096 proposals (#3331) and malformed unmerged leaves, which are quadratic to validate.
+# The libdave patch checks each proposal before it decodes the next (#3669). The tests
+# after the build prove these bounds.
+COPY crates/music-worker/native/*.patch /native-patches/
 RUN mkdir mlspp libdave \
     && tar -xf mlspp.tar.gz --strip-components=1 -C mlspp \
     && tar -xf libdave.tar.gz --strip-components=1 -C libdave \
     && patch -p1 --fuzz=0 -d mlspp < /native-patches/mlspp-ratchet-tree-limit.patch \
+    && patch -p1 --fuzz=0 -d libdave < /native-patches/libdave-proposal-list-limit.patch \
     && sed -i '/^add_subdirectory(mls_\(ds\|vectors\))$/d' mlspp/lib/CMakeLists.txt \
     && cmake -S mlspp -B mls-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/dave \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DDISABLE_GREASE=ON -DMLS_CXX_NAMESPACE=mlspp \
@@ -36,6 +37,10 @@ COPY crates/music-worker/native/ratchet_tree_limit_test.cc /native-patches/
 RUN g++ -std=c++17 -I/opt/dave/include/mlspp /native-patches/ratchet_tree_limit_test.cc -o ratchet-tree-limit-test \
         -L/opt/dave/lib -L/opt/dave/lib64 -lmlspp -lbytes -lhpke -ltls_syntax -lssl -lcrypto \
     && ./ratchet-tree-limit-test
+COPY crates/music-worker/native/dave_proposal_list_test.cc /native-patches/
+RUN g++ -std=c++17 -I/opt/dave/include -I/opt/dave/include/mlspp /native-patches/dave_proposal_list_test.cc -o dave-proposal-list-test \
+        -L/opt/dave/lib -L/opt/dave/lib64 -ldave -lmlspp -lbytes -lhpke -ltls_syntax -lssl -lcrypto \
+    && LD_LIBRARY_PATH=/opt/dave/lib ./dave-proposal-list-test
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS base
 

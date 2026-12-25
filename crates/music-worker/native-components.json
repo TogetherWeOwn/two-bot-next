@@ -4,14 +4,24 @@
     "name": "libdave",
     "version": "b5463c443df74db75a713c775b09a847621e6d62",
     "purl": "pkg:github/discord/libdave@b5463c443df74db75a713c775b09a847621e6d62",
-    "licenses": [{"license": {"id": "MIT"}}]
+    "licenses": [{"license": {"id": "MIT"}}],
+    "pedigree": {
+      "patches": [
+        {"type": "unofficial", "diff": {"url": "crates/music-worker/native/libdave-proposal-list-limit.patch"}}
+      ]
+    }
   },
   {
     "type": "library",
     "name": "mlspp",
     "version": "1cc50a124a3bc4e143a787ec934280dc70c1034d",
     "purl": "pkg:github/cisco/mlspp@1cc50a124a3bc4e143a787ec934280dc70c1034d",
-    "licenses": [{"license": {"id": "BSD-2-Clause"}}]
+    "licenses": [{"license": {"id": "BSD-2-Clause"}}],
+    "pedigree": {
+      "patches": [
+        {"type": "unofficial", "diff": {"url": "crates/music-worker/native/mlspp-ratchet-tree-limit.patch"}}
+      ]
+    }
   },
   {
     "type": "library",
