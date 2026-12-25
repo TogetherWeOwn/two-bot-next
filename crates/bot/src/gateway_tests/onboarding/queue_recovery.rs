@@ -25,6 +25,7 @@ mod deletion;
 mod departures;
 mod erasure;
 mod gaps;
+mod handoff;
 mod lost_session;
 mod restart;
 mod round_trips;
