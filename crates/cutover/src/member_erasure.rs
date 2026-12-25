@@ -292,10 +292,21 @@ const REPLAY_GUARDS: &[(&str, &str)] = &[
     ("voice_create_reservations", "settled_at IS NULL"),
 ];
 
+/// Only the saved unban lifts a temporary ban, so without it the ban never ends.
+/// The bot cannot unban in a server it left, so there this holds nothing. That is
+/// also why it is no guard of the guild purge.
+const PENDING_UNBAN: (&str, &str) = (
+    "moderation_scheduled_unbans",
+    "(state NOT IN ('done', 'cancelled', 'superseded') OR dispatch_uncertain)
+     AND NOT EXISTS (SELECT 1 FROM retention_guild_purge_queue AS left_guild
+                      WHERE left_guild.guild_id = moderation_scheduled_unbans.guild_id)",
+);
+
 /// Shared unresolved replay-guard probe used by both `erase_member` and the
 /// retention user-deletion path. Returns true when any guard fence is
 /// unresolved for (guild, member): in-flight idempotency intents, unsettled
-/// self-role effects/leases, unsettled automod or voice-create claims, or active containment.
+/// self-role effects/leases, unsettled automod or voice-create claims, active
+/// containment, or a temporary ban whose unban is still to come.
 /// Callers must refuse deletion while this returns true, leaving rows untouched.
 pub async fn has_unresolved_guards(
     conn: &mut PgConnection,
@@ -303,7 +314,7 @@ pub async fn has_unresolved_guards(
     member: &str,
 ) -> Result<bool, sqlx::Error> {
     let plan = plan();
-    for &(table, unresolved_predicate) in REPLAY_GUARDS {
+    for &(table, unresolved_predicate) in REPLAY_GUARDS.iter().chain([&PENDING_UNBAN]) {
         let entry = plan
             .tables
             .iter()

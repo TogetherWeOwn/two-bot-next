@@ -127,6 +127,10 @@ are outside this implementation's scope.
   (result recorded) are erased with the member; an unsettled claim (in flight,
   started, counted or released without a result) is a replay guard and makes
   erasure refuse until it settles, so a gateway retry cannot sanction twice.
+- Temporary bans (`moderation_scheduled_unbans`, `moderation_member_bans`). Only the
+  saved unban lifts the ban, so erasure waits until the bot has unbanned the member or
+  a `/ban` has replaced the temporary one. A long ban can hold a deletion past its 72
+  hours. In a server that the bot left, nothing waits for an unban.
 - Self-role audit and panel claims store member IDs, role effects, lease/recovery
   state and outcomes. Settled member records are covered; unresolved role effects
   or active leases refuse erasure rather than discard reconciliation evidence.

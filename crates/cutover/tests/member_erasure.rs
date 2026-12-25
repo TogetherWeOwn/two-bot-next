@@ -3,6 +3,7 @@
 use sqlx::PgPool;
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::GatewaySession;
+use two_bot_core::member_moderation::MemberModerationStore;
 use two_bot_core::member_moderation_store::{PgMemberModerationStore, WarningHistoryEntry};
 use two_bot_core::{ChannelAuditRow, ChannelClaim, ChannelModerationStore, EventType, FunnelEvent};
 use two_bot_cutover::gateway_session::{FunnelDispatch, GatewayJob, GatewaySessionStore};
@@ -733,6 +734,81 @@ async fn unresolved_side_effect_guards_refuse_without_deleting_any_rows() {
         );
         assert_eq!(audit_count(db.pool()).await, 0);
     }
+    db.close().await.unwrap();
+}
+
+/// USER, banned until 26 December the way `/tempban` does it.
+async fn temporary_ban(pool: &PgPool) -> PgMemberModerationStore {
+    let store = PgMemberModerationStore::new(pool.clone(), GUILD);
+    let (now, until) = ("2026-12-25T00:00:00Z", "2026-12-26T00:00:00Z");
+    let attempt = store
+        .stage_unban(GUILD, USER, until, "fixture", "tempban", now)
+        .await
+        .unwrap();
+    store
+        .confirm_ban_attempt(GUILD, USER, "tempban", attempt, now)
+        .await
+        .unwrap();
+    store
+        .activate_staged_unban(GUILD, USER, "tempban", now)
+        .await
+        .unwrap();
+    store
+}
+
+/// Only the saved job lifts the ban. Without it the ban would never end.
+#[tokio::test]
+async fn a_temporary_ban_still_ends_when_its_member_asks_for_deletion() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let store = temporary_ban(pool).await;
+    request_user_deletion(pool, GUILD, USER).await.unwrap();
+    let waiting = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    let operator = ErasureMode::Execute { actor: ACTOR };
+    let refused = erase_member(pool, GUILD, USER, operator).await;
+
+    let due = store
+        .claim_due_unbans(GUILD, "2026-12-26T00:00:01Z", 25)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1, "the ban must still end");
+    assert_eq!(due[0].user_id, USER);
+    assert_eq!(
+        (waiting.deletions_completed, waiting.deletions_deferred),
+        (0, 1)
+    );
+    assert!(refused.is_err());
+
+    store
+        .complete_unban(&due[0].request_id, &due[0].claim_token)
+        .await
+        .unwrap();
+    let after = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(after.deletions_completed, 1);
+    for table in ["moderation_scheduled_unbans", "moderation_member_bans"] {
+        assert!(snapshot(pool, table).await.is_empty(), "{table}");
+    }
+    db.close().await.unwrap();
+}
+
+/// The bot cannot unban in a server it left, so nothing there may wait for it.
+#[tokio::test]
+async fn a_temporary_ban_holds_no_deletion_in_a_server_the_bot_left() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    temporary_ban(pool).await;
+    request_user_deletion(pool, GUILD, USER).await.unwrap();
+    sqlx::query("INSERT INTO retention_guild_purge_queue (guild_id) VALUES ($1)")
+        .bind(GUILD)
+        .execute(pool)
+        .await
+        .unwrap();
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(report.deletions_completed, 1);
+    assert_eq!(report.guild_purges_deferred, 0);
+    assert!(snapshot(pool, "retention_guild_purge_queue")
+        .await
+        .is_empty());
     db.close().await.unwrap();
 }
 
