@@ -98,7 +98,7 @@ def decode_legacy_json(
     *,
     max_depth: int | None = None,
     **options: Any,
-) -> Any:
+) -> object:
     if max_depth is not None:
         # Match json.loads' byte encoding detection, including UTF-16/32 BOMs.
         if isinstance(raw, (bytes, bytearray)):
@@ -108,7 +108,7 @@ def decode_legacy_json(
     return json.loads(raw, **options)
 
 
-def decode_json(raw: str | bytes | bytearray, *, max_depth: int | None = 64) -> Any:
+def decode_json(raw: str | bytes | bytearray, *, max_depth: int | None = 64) -> object:
     if max_depth is None:
         raise ValueError("missing JSON nesting limit")
     return decode_legacy_json(raw, max_depth=max_depth, object_pairs_hook=unique_object,

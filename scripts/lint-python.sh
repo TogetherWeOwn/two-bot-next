@@ -232,6 +232,13 @@ run_checks() {
         env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
       )
     fi
+    if [[ -f "$workdir/scripts/ci/check_json_reads.py" ]]; then
+      (
+        cd "$workdir"
+        python3 -I -B scripts/ci/check_json_reads.py --write-baseline
+        python3 -I -B scripts/ci/check_json_reads.py
+      )
+    fi
     run_rollback_probe_tests "$workdir"
     return 0
   fi
@@ -251,6 +258,7 @@ run_checks() {
     if [[ "$has_any_py" -eq 1 ]]; then
       [[ -f "$workdir/ruff.toml" ]] || { echo "lint-python: missing ruff.toml" >&2; return 1; }
       [[ -f "$workdir/pyrightconfig.json" ]] || { echo "lint-python: missing pyrightconfig.json" >&2; return 1; }
+      [[ -f "$workdir/scripts/ci/check_json_reads.py" ]] || { echo "lint-python: missing scripts/ci/check_json_reads.py" >&2; return 1; }
     fi
     (
       cd "$workdir"
@@ -262,6 +270,12 @@ run_checks() {
       (
         cd "$workdir/.github/scripts"
         env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py"
+      )
+    fi
+    if [[ "$has_any_py" -eq 1 ]]; then
+      (
+        cd "$workdir"
+        python3 -I -B scripts/ci/check_json_reads.py
       )
     fi
     run_rollback_probe_tests "$workdir"
@@ -284,6 +298,7 @@ run_checks() {
     esac
   done
 
+  [[ -f "$workdir/scripts/ci/check_json_reads.py" ]] || { echo "lint-python: missing scripts/ci/check_json_reads.py" >&2; return 1; }
   (
     cd "$workdir"
     "$ruff_bin" check --no-cache -- "$@"
@@ -297,6 +312,10 @@ run_checks() {
       env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" "${gh_py[@]}"
     )
   fi
+  (
+    cd "$workdir"
+    python3 -I -B scripts/ci/check_json_reads.py "$@"
+  )
   if [[ "$check_probe_tests" -eq 1 ]]; then
     run_rollback_probe_tests "$workdir"
   fi
@@ -344,7 +363,7 @@ if GIT_DIR="$git_dir" git rev-parse --verify -q HEAD >/dev/null 2>&1; then
   GIT_DIR="$git_dir" git diff-tree -r --no-renames --no-commit-id --name-status -z HEAD "$tree" > "$changed_list"
   while IFS= read -r -d '' status && IFS= read -r -d '' path; do
     case "$path" in
-      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
+      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh|scripts/ci/check_json_reads.py)
         config_changed=1
         ;;
       *.py)
@@ -359,7 +378,7 @@ else
   GIT_DIR="$git_dir" git ls-tree -r --name-only -z "$tree" > "$changed_list"
   while IFS= read -r -d '' path; do
     case "$path" in
-      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh)
+      ruff.toml|pyrightconfig.json|*/pyrightconfig.json|.basedpyright/*.json|scripts/lint-python.sh|scripts/ci/check_json_reads.py)
         config_changed=1
         ;;
       *.py)

@@ -17,6 +17,7 @@ const { test } = require("node:test");
 
 const ROOT = resolve(__dirname, "../..");
 const SCRIPT = join(ROOT, "scripts", "lint-python.sh");
+const CHECK_JSON_READS = join(ROOT, "scripts", "ci", "check_json_reads.py");
 const RUFF_TOML = join(ROOT, "ruff.toml");
 const SCRIPT_INTAKE = join(ROOT, "scripts", "script_intake.py");
 const ROLLBACK_PROBE = join(ROOT, "scripts", "rollback_readiness_probe.py");
@@ -343,10 +344,11 @@ function makeSyntheticRepo(files, { includeBaseline = false, customPyright = nul
   git(dir, ["config", "user.email", "test@example.com"]);
   git(dir, ["config", "user.name", "Test"]);
   git(dir, ["config", "commit.gpgsign", "false"]);
-  mkdirSync(join(dir, "scripts"), { recursive: true });
+  mkdirSync(join(dir, "scripts", "ci"), { recursive: true });
   mkdirSync(join(dir, ".github", "scripts"), { recursive: true });
   mkdirSync(join(dir, ".githooks"), { recursive: true });
   copyFileSync(SCRIPT, join(dir, "scripts", "lint-python.sh"));
+  copyFileSync(CHECK_JSON_READS, join(dir, "scripts", "ci", "check_json_reads.py"));
   copyFileSync(RUFF_TOML, join(dir, "ruff.toml"));
   writeFileSync(join(dir, "pyrightconfig.json"), `${customPyright || SYNTHETIC_PYRIGHT}\n`, "utf8");
   writeFileSync(
@@ -1591,11 +1593,11 @@ def _zz_read(raw: str) -> int:
     git(dir, ["add", "scripts/ci/music_room_audit.py"]);
     const auditCommit = gitCommit(dir, "bad: music_room_audit _zz_read");
     assert.notEqual(auditCommit.status, 0, "music_room_audit.py _zz_read must fail real git commit");
-    assert.match(auditCommit.stdout + auditCommit.stderr, /reportAny/);
+    assert.match(auditCommit.stdout + auditCommit.stderr, /unsafe-json-read/);
 
     const auditFull = runLint(dir);
     assert.notEqual(auditFull.status, 0, "music_room_audit.py _zz_read must fail full lint");
-    assert.match(auditFull.stdout + auditFull.stderr, /reportAny/);
+    assert.match(auditFull.stdout + auditFull.stderr, /unsafe-json-read/);
 
     // Valid typed control appended to scripts/ci/music_room_audit.py passes both commit and full lint.
     const auditGood = `${auditSrc}
@@ -1632,11 +1634,11 @@ def _zz_typed_read(raw: str) -> int | None:
       git(dir, ["add", "scripts/rollback_readiness_probe.py"]);
       const probeBadCommit = gitCommit(dir, `bad: rollback_readiness_probe ${label}`);
       assert.notEqual(probeBadCommit.status, 0, `rollback_readiness_probe.py ${label} must fail commit`);
-      assert.match(probeBadCommit.stdout + probeBadCommit.stderr, /reportAny/, label);
+      assert.match(probeBadCommit.stdout + probeBadCommit.stderr, /unsafe-json-read/, label);
 
       const probeBadFull = runLint(dir);
       assert.notEqual(probeBadFull.status, 0, `rollback_readiness_probe.py ${label} must fail full lint`);
-      assert.match(probeBadFull.stdout + probeBadFull.stderr, /reportAny/, label);
+      assert.match(probeBadFull.stdout + probeBadFull.stderr, /unsafe-json-read/, label);
     }
     writeFileSync(join(dir, "scripts", "rollback_readiness_probe.py"), probeSrc, "utf8");
     git(dir, ["add", "scripts/rollback_readiness_probe.py"]);
@@ -1714,6 +1716,193 @@ def _zz_typed_read(raw: str) -> int | None:
     assert.equal(validNewCommit.status, 0, `${validNewCommit.stdout}\n${validNewCommit.stderr}`);
     const validNewFull = runLint(dir);
     assert.equal(validNewFull.status, 0, `${validNewFull.stdout}\n${validNewFull.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("post-assignment reads, local union wrappers, guard removal, and same-column replacements fail with lint diagnostics", () => {
+  const prodSrc = readFileSync(join(ROOT, "scripts", "production_deploy.py"), "utf8");
+  const proofSrc = readFileSync(join(ROOT, "scripts", "rollback_proof.py"), "utf8");
+  const qaSrc = readFileSync(join(ROOT, "scripts", "qa_cutover_probes.py"), "utf8");
+  const burnSrc = readFileSync(join(ROOT, "scripts", "slow_burn_tracker.py"), "utf8");
+  const probeSrc = readFileSync(ROLLBACK_PROBE, "utf8");
+  const musicDeploySrc = readFileSync(join(ROOT, "wrangler", "scripts", "music-deploy.py"), "utf8");
+  const sweepSrc = readFileSync(join(ROOT, ".github", "scripts", "test_site_sweep.py"), "utf8");
+
+  const customPyright = JSON.stringify(
+    {
+      pythonVersion: "3.11",
+      pythonPlatform: "Linux",
+      typeCheckingMode: "basic",
+      extraPaths: ["scripts", "scripts/ci", ".github/scripts", "wrangler/scripts"],
+      reportAny: "error",
+      reportUnknownVariableType: "error",
+      reportUnknownArgumentType: "error",
+      reportUnknownMemberType: "error",
+      reportUnnecessaryComparison: "error",
+      reportUnreachable: "error",
+      baselineFile: ".basedpyright/baseline.json",
+      executionEnvironments: [
+        {
+          root: "scripts/script_intake.py",
+          reportAny: "none",
+          reportUnknownVariableType: "none",
+          reportUnknownArgumentType: "none",
+          reportUnknownMemberType: "none",
+        },
+      ],
+    },
+    null,
+    2,
+  );
+  const ghPyrightWithBaseline = JSON.stringify(
+    {
+      pythonVersion: "3.11",
+      pythonPlatform: "Linux",
+      typeCheckingMode: "basic",
+      extraPaths: [".", "../../scripts"],
+      reportAny: "error",
+      reportUnknownVariableType: "error",
+      reportUnknownArgumentType: "error",
+      reportUnknownMemberType: "error",
+      reportUnnecessaryComparison: "error",
+      reportUnreachable: "error",
+      baselineFile: "../../.basedpyright/github-scripts-baseline.json",
+    },
+    null,
+    2,
+  );
+
+  const dir = makeSyntheticRepo(
+    {
+      "scripts/production_deploy.py": prodSrc,
+      "scripts/rollback_proof.py": proofSrc,
+      "scripts/qa_cutover_probes.py": qaSrc,
+      "scripts/slow_burn_tracker.py": burnSrc,
+      "scripts/rollback_readiness_probe.py": probeSrc,
+      "wrangler/scripts/music-deploy.py": musicDeploySrc,
+      ".github/scripts/test_site_sweep.py": sweepSrc,
+    },
+    { includeBaseline: true, customPyright },
+  );
+  try {
+    writeFileSync(
+      join(dir, ".github", "scripts", "pyrightconfig.json"),
+      `${ghPyrightWithBaseline}\n`,
+      "utf8",
+    );
+    const refreshBase = runLint(dir, ["--update-baseline"]);
+    assert.equal(refreshBase.status, 0, `${refreshBase.stdout}\n${refreshBase.stderr}`);
+    git(dir, ["add", "."]);
+    const baseCommit = gitCommit(dir, "baseline with release scripts");
+    assert.equal(baseCommit.status, 0, `${baseCommit.stdout}\n${baseCommit.stderr}`);
+
+    // 1. Adding an unchecked read right after an existing decoder assignment in scripts/production_deploy.py.
+    const prodLine = "        report = decode_legacy_json(text, object_pairs_hook=_reject_duplicate_keys)\n";
+    assert.ok(prodSrc.includes(prodLine), "expected existing report assignment in production_deploy.py");
+    const prodBad = prodSrc.replace(
+      prodLine,
+      `${prodLine}        if isinstance(report, dict) and report["last_value"] is None:\n            print("no value yet")\n`,
+    );
+    writeFileSync(join(dir, "scripts", "production_deploy.py"), prodBad, "utf8");
+    git(dir, ["add", "scripts/production_deploy.py"]);
+    const prodBadCommit = gitCommit(dir, "bad: post-assignment unchecked read in production_deploy");
+    assert.notEqual(prodBadCommit.status, 0, "post-assignment unchecked read must fail commit");
+    assert.match(prodBadCommit.stdout + prodBadCommit.stderr, /unsafe-json-read/);
+    const prodBadFull = runLint(dir);
+    assert.notEqual(prodBadFull.status, 0, "post-assignment unchecked read must fail full lint");
+    assert.match(prodBadFull.stdout + prodBadFull.stderr, /unsafe-json-read/);
+
+    // Valid guarded control after the same existing assignment passes both commit and full lint.
+    const prodGood = prodSrc.replace(
+      prodLine,
+      `${prodLine}        if isinstance(report, dict) and "last_value" in report and report["last_value"] is None:\n            print("no value yet")\n`,
+    );
+    writeFileSync(join(dir, "scripts", "production_deploy.py"), prodGood, "utf8");
+    git(dir, ["add", "scripts/production_deploy.py"]);
+    const prodGoodCommit = gitCommit(dir, "valid: guarded post-assignment read in production_deploy");
+    assert.equal(prodGoodCommit.status, 0, `${prodGoodCommit.stdout}\n${prodGoodCommit.stderr}`);
+    const prodGoodFull = runLint(dir);
+    assert.equal(prodGoodFull.status, 0, `${prodGoodFull.stdout}\n${prodGoodFull.stderr}`);
+
+    // 2. Local wrappers returning union types: rollback_proof (read, gh, first_child_run),
+    // qa_cutover_probes (decode), slow_burn_tracker (_load_cache_json), music-deploy (complete_json),
+    // and hidden-tree test_site_sweep (http).
+    const wrapperChecks = [
+      ["scripts/rollback_proof.py", proofSrc, "read(path)", "ProofError"],
+      ["scripts/rollback_proof.py", proofSrc, "gh(path)", "ProofError"],
+      ["scripts/rollback_proof.py", proofSrc, "first_child_run(path, time.sleep)", "ProofError"],
+      ["scripts/qa_cutover_probes.py", qaSrc, "decode(path)", "ValueError"],
+      ["scripts/slow_burn_tracker.py", burnSrc, "_load_cache_json(path)", "ValueError"],
+      ["wrangler/scripts/music-deploy.py", musicDeploySrc, "complete_json(path)", "ValueError"],
+      [".github/scripts/test_site_sweep.py", sweepSrc, "http('GET', path, 'tok')[1]", "ValueError"],
+    ];
+    for (const [relPath, origSrc, callExpr, errCls] of wrapperChecks) {
+      const badSrc = `${origSrc}
+
+def _zz_read(path: str) -> int:
+    row = ${callExpr}
+    if isinstance(row, dict) and isinstance(row["last_value"], int):
+        return row["last_value"]
+    raise ${errCls}("bad row")
+`;
+      writeFileSync(join(dir, relPath), badSrc, "utf8");
+      git(dir, ["add", relPath]);
+      const cRes = gitCommit(dir, `bad wrapper ${relPath} ${callExpr}`);
+      assert.notEqual(cRes.status, 0, `${relPath} ${callExpr} must fail real commit`);
+      assert.match(cRes.stdout + cRes.stderr, /unsafe-json-read/, `${relPath} ${callExpr}`);
+      const fRes = runLint(dir);
+      assert.notEqual(fRes.status, 0, `${relPath} ${callExpr} must fail full lint`);
+      assert.match(fRes.stdout + fRes.stderr, /unsafe-json-read/, `${relPath} ${callExpr}`);
+      writeFileSync(join(dir, relPath), origSrc, "utf8");
+      git(dir, ["add", relPath]);
+    }
+
+    // 3. Removing `or "last_value" not in row` from rollback_readiness_probe.py fails via lint diagnostic
+    // directly (not only via probe unit tests, which are absent in this synthetic repo).
+    const guardLine = '                or "last_value" not in row\n';
+    assert.ok(probeSrc.includes(guardLine), "expected last_value guard in rollback_readiness_probe.py");
+    writeFileSync(join(dir, "scripts", "rollback_readiness_probe.py"), probeSrc.replace(guardLine, ""), "utf8");
+    git(dir, ["add", "scripts/rollback_readiness_probe.py"]);
+    const guardCommit = gitCommit(dir, "bad: drop last_value guard");
+    assert.notEqual(guardCommit.status, 0, "dropping last_value guard must fail commit via lint");
+    assert.match(guardCommit.stdout + guardCommit.stderr, /unsafe-json-read/);
+    const guardFull = runLint(dir);
+    assert.notEqual(guardFull.status, 0, "dropping last_value guard must fail full lint");
+    assert.match(guardFull.stdout + guardFull.stderr, /unsafe-json-read/);
+    writeFileSync(join(dir, "scripts", "rollback_readiness_probe.py"), probeSrc, "utf8");
+    git(dir, ["add", "scripts/rollback_readiness_probe.py"]);
+
+    // 4. Same-column replacement of a baselined key with an unchecked key still fails commit and full lint.
+    assert.ok(musicDeploySrc.includes('evidence["account"]'), "expected evidence['account'] in music-deploy.py");
+    writeFileSync(
+      join(dir, "wrangler", "scripts", "music-deploy.py"),
+      musicDeploySrc.replace('evidence["account"]', 'evidence["last_value"]'),
+      "utf8",
+    );
+    git(dir, ["add", "wrangler/scripts/music-deploy.py"]);
+    const sameColCommit = gitCommit(dir, "bad: same-column replacement");
+    assert.notEqual(sameColCommit.status, 0, "same-column replacement must fail commit");
+    assert.match(sameColCommit.stdout + sameColCommit.stderr, /unsafe-json-read/);
+    const sameColFull = runLint(dir);
+    assert.notEqual(sameColFull.status, 0, "same-column replacement must fail full lint");
+    assert.match(sameColFull.stdout + sameColFull.stderr, /unsafe-json-read/);
+    writeFileSync(join(dir, "wrangler", "scripts", "music-deploy.py"), musicDeploySrc, "utf8");
+    git(dir, ["add", "wrangler/scripts/music-deploy.py"]);
+
+    // 5. Deletion-only .basedpyright/json-reads-baseline.json and scripts/ci/check_json_reads.py fail closed.
+    git(dir, ["rm", "--cached", ".basedpyright/json-reads-baseline.json"]);
+    const delReadsBase = gitCommit(dir, "bad: delete json-reads baseline");
+    assert.notEqual(delReadsBase.status, 0, "deleting json-reads baseline must fail commit");
+    assert.match(delReadsBase.stdout + delReadsBase.stderr, /unsafe-json-read/);
+    git(dir, ["reset", "--", ".basedpyright/json-reads-baseline.json"]);
+
+    git(dir, ["rm", "--cached", "scripts/ci/check_json_reads.py"]);
+    const delChecker = gitCommit(dir, "bad: delete check_json_reads.py");
+    assert.notEqual(delChecker.status, 0, "deleting check_json_reads.py must fail commit");
+    assert.match(delChecker.stdout + delChecker.stderr, /missing scripts\/ci\/check_json_reads\.py/);
+    git(dir, ["reset", "--", "scripts/ci/check_json_reads.py"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
