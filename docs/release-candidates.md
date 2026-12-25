@@ -80,7 +80,8 @@ could report. A rerun does not replace it.
 - the run is a first attempt, dispatched on protected `main`
 - the candidate came from a successful first attempt of `release-prepare.yml` on `main`
 - the manifest is the named one, has not expired, and covers this component
-- production still serves the baseline, and the pull requests are exactly the approved ones
+- production still serves the baseline, and the pull requests are exactly the approved ones. With
+  migrations, `/readyz` itself has to name the baseline. Preparation asks the same
 - CI on the commit, the variables, and the gate and production workflows have not changed since. A
   drain skips the CI part only
 - every payload file matches its digest
@@ -132,11 +133,17 @@ state. A skipped job is never a success.
 | `music` | Cloudflare serves this run's upload of the commit, or for a drain the same version with pool 0 |
 | `publication` | the published release and its tag point to the commit |
 
-Other outcomes are `failed`, `rolled_back` (the old Worker answers again), `no_change` (nothing was
-pending) and `unverified` (nobody could read the evidence). Treat `unverified` as unknown and look at
-production. The result is a report. It never decides what counts as live. Music reads that from
-Cloudflare, and an unreadable or unproven answer stops the promotion. So a red report cannot make an
-older release look current.
+Other outcomes are `failed`, `rolled_back`, `no_change` (nothing was pending) and `unverified` (nobody
+could read the evidence). Treat `unverified` as unknown and look at production.
+
+`rolled_back` needs two things. The old commit answers again, and the rollback left proof that it put
+back the same Worker version and image that the snapshot recorded before the deploy. `observed.rollback`
+in the result names them. A green rollback job is no proof. It is also green when it found no snapshot
+or nothing to undo, and then the result is `failed`. Look at what production serves in that case.
+
+The result is a report. It never decides what counts as live. Music reads that from Cloudflare, and an
+unreadable or unproven answer stops the promotion. So a red report cannot make an older release look
+current.
 
 A rerun reports what the first attempt did. It keeps a result that exists. If the report itself
 failed, it reads the first attempt's jobs, because a job that runs again only refuses.
@@ -287,7 +294,9 @@ is a separate change.
 - The Music baseline needs `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN` in the `staging` environment. It
   exists and reads production Workers today. Nobody has used it yet for deployments and versions, which
   need the same Cloudflare permission.
-- When `/readyz` cannot be read, the Worker baseline comes from the newest Deployment record.
+- When `/readyz` cannot be read, a candidate with migrations is refused, in preparation and at the gate.
+  Without migrations, the Worker baseline then comes from the newest Deployment record, so a production
+  that is down can still get a fix. That record can be older than what runs. Check it before you sign.
 - `production-statbot-backfill.yml` changes production data by hand and is not a release. Its required
   reviewer is the shared login, so step 4 covers it too.
 - `catalogue-production` only reads, and stays ungated.

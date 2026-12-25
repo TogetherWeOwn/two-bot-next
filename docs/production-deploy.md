@@ -83,7 +83,7 @@ undo migrations. The release that adds migration `0514` therefore needs its
 **Recording failures.** Writing the Deployment record and the `deploy / production`
 commit status happens after the gate decided. GitHub 5xx answers are retried, and
 a record that still fails warns instead of failing the job, so a GitHub outage
-never rolls back a healthy deploy.
+never rolls back a healthy deploy. A re-run of the deploy job refuses and writes neither.
 
 **Fix forward / redeploy.** There is no SHA or rollback input. To undo a bad
 change, merge a revert and promote a candidate that contains it. To deploy the same commit again,

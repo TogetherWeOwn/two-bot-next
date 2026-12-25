@@ -92,6 +92,8 @@ FIELDS = {"schema", "repository", "repository_id", "source_sha", "kind", "urgenc
 PIPELINE = (APPROVERS, "scripts/release_candidate.py", "scripts/build_identity.py", "scripts/digest_resolve.py",
             "scripts/script_intake.py", "wrangler/scripts/music-deploy.py", ".github/workflows/release-gate.yml",
             *(f".github/workflows/{workflow}" for workflow, _ in COMPONENTS.values()))
+# What the rollback job of deploy-production.yml keeps, once its restore has passed every check.
+RESTORE_SNAPSHOT, RESTORE_EVIDENCE = "snapshot/production-rollback-snapshot.json", "production-auto-rollback-evidence.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 VERSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 PULL = re.compile(r"\(#([1-9][0-9]*)\)$")
@@ -276,7 +278,11 @@ def live_state(components, env):
     """What each scope's production serves now, in the manifest's own fields."""
     state = {}
     if {"worker", "migrations"} & set(components):
-        sha = live_revision(env.get("PRODUCTION_WORKER_URL", "")) or newest_success_deployment(REPO)
+        sha = live_revision(env.get("PRODUCTION_WORKER_URL", ""))
+        # Migrations have to be safe for the code that runs now. A Deployment record can miss the newest deploy, so it
+        # only stands in for a Worker release, which has to stay possible when production does not answer at all.
+        require(sha or "migrations" not in components, "the live production revision is unreadable, so no migration can be checked against it")
+        sha = sha or newest_success_deployment(REPO)
         require(sha, "the live production revision is unreadable")
         state |= {scope: {"baseline": sha} for scope in ("worker", "migrations") if scope in components}
     if "music" in components:
@@ -637,7 +643,7 @@ def outcome(manifest, component, results, observed):
     """The outcome of a promotion and of each of its scopes. Skipped or unread work is never a success."""
     scopes = {scope: scope_outcome(manifest, scope, results, observed)
               for scope in COMPONENTS[component][1] if scope in manifest["components"]}
-    if results.get("rollback") == "success" and "worker" in scopes:
+    if results.get("rollback") == "success" and observed.get("rollback") and "worker" in scopes:
         baseline = {"sha": manifest["components"]["worker"]["baseline"]}
         seen = observed.get("worker")
         scopes["worker"] = "rolled_back" if seen == baseline else "failed" if seen else "unverified"
@@ -647,10 +653,30 @@ def outcome(manifest, component, results, observed):
     return next(name for name in ("failed", "unverified", "succeeded", "no_change") if name in scopes.values()), scopes
 
 
-def observe(manifest, component, jobs, env):
+def restored_worker(manifest, directory):
+    """The Worker version and image that a rollback put back, when its own evidence names exactly what served before the deploy.
+
+    The job's colour proves nothing: it is also green when it found no snapshot or nothing to undo. Nor does the commit that
+    answers: a new build of the same commit gives the same answer."""
+    try:
+        before, after = (decode_json((Path(directory) / name).read_bytes()) for name in (RESTORE_SNAPSHOT, RESTORE_EVIDENCE))
+        previous = {"sha": before["serving_sha"], "version": before["serving_version"], "image": before["serving_image"].partition("@")[2]}
+        restored = {"sha": after["provenance_sha"], "version": after["restored_version"], "image": after["restored_image_digest"]}
+        proven = (restored == previous and previous["sha"] == manifest["components"]["worker"]["baseline"]
+                  and VERSION_ID.fullmatch(previous["version"]) and SHA256.fullmatch(previous["image"].removeprefix("sha256:"))
+                  and all(before[key] == after[key] for key in ("worker", "application"))
+                  and (after["variant"], after["provenance"], after["gate"]) == ("production", "validated", "stable-200-gateway-ready"))
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, Refused):
+        return None
+    return restored if proven else None
+
+
+def observe(manifest, component, jobs, env, restored):
     """What production reports now. A scope that cannot be read stays absent."""
     observed = {}
     if component == "bot":
+        if proof := restored_worker(manifest, restored):
+            observed["rollback"] = proof
         if sha := live_revision(env.get("PRODUCTION_WORKER_URL", "")):
             observed["worker"] = {"sha": sha}
         if applied := jobs.get("migrate_apply", {}).get("outputs", {}).get("applied"):
@@ -698,7 +724,7 @@ def command_result(args, env):
         write_outputs(env, {"recorded": True})
         print("the first attempt recorded its result, and that one stands")
         return
-    results, observed = {name: job["result"] for name, job in jobs.items()}, observe(manifest, args.component, jobs, env)
+    results, observed = {name: job["result"] for name, job in jobs.items()}, observe(manifest, args.component, jobs, env, args.restored)
     if rerun:
         results, observed = first_attempt(manifest, args.component, results, observed, run_id)
     overall, scopes = outcome(manifest, args.component, results, observed)
@@ -764,7 +790,7 @@ def main(argv=None, env=os.environ):
     command("payload", command_payload, "digest", "payload")
     command("image", command_image, "archive", "context", "sha", "digest", build_id="", deploy_id="")
     command("music-config", command_music_config, "config", "context", "out")
-    command("result", command_result, "component", "digest", "payload", "out")
+    command("result", command_result, "component", "digest", "payload", "out", restored="")
     command("list", command_list)
     args = parser.parse_args(argv)
     try:

@@ -59,7 +59,7 @@ class DeployProduction(unittest.TestCase):
     def test_posts_the_deploy_status_last(self):
         step = self.deploy["steps"][-1]
         self.assertIn("deploy / production", step["with"]["script"])
-        self.assertEqual(step["if"], "always()")
+        self.assertEqual(step["if"], "always() && github.run_attempt == '1'")
         self.assertEqual(self.deploy["permissions"]["statuses"], "write")
 
     def test_rollback_runs_in_its_own_job_so_a_timeout_cannot_skip_it(self):

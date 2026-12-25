@@ -619,7 +619,7 @@ print(json.dumps({{"status": "ahead"}} if "/compare/" in path else {{"branch_pol
         (keep,) = rollback[restore + 1:]
         self.assertEqual(keep["if"], rollback[restore]["if"], "no status function, so a failed restore keeps nothing")
         self.assertNotIn("continue-on-error", str(rollback[restore]) + str(keep))
-        kept = [path.removeprefix("${{ runner.temp }}/") for path in keep["with"]["path"].split()]
+        kept = [path.removeprefix("${{ runner.temp }}/") for path in keep["with"]["path"].splitlines()]
         self.assertEqual(kept, [rc.RESTORE_SNAPSHOT, rc.RESTORE_EVIDENCE])
         for path in kept:
             self.assertIn(f"$RUNNER_TEMP/{path}", rollback[restore]["run"])
