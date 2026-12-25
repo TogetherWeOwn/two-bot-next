@@ -2821,13 +2821,17 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     restart_replay,
                 } => {
                     if unverified {
-                        handle.block_on(checkpoint_io(
-                            &worker_state,
-                            &generation,
-                            &checkpoint_failures,
-                            deadline,
-                            store.unverify(),
-                        ))?;
+                        handle
+                            .block_on(checkpoint_io(
+                                &worker_state,
+                                &generation,
+                                &checkpoint_failures,
+                                deadline,
+                                store.unverify(),
+                            ))
+                            .inspect_err(|_| {
+                                two_bot_core::metrics::global().checkpoint_failure("commit");
+                            })?;
                     }
                     let returned = foreign_return
                         .as_deref()

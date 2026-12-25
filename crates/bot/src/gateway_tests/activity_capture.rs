@@ -1,7 +1,8 @@
 //! Real websocket acceptance for the poll collectors beside the other captures,
 //! and for the two flushes a poll vote can wait for when no ordinary dispatch
 //! commits after it: the session-clear flush and the five-second timer. Also
-//! what a store error during either flush counts, keeps and lets a new runner retry.
+//! what a store error during either flush, or in the gap marker before a dispatch,
+//! counts, keeps and lets a new runner retry.
 use super::*;
 use crate::gateway::{DispatchCapture, ShardState};
 use std::collections::BTreeMap;
@@ -340,20 +341,18 @@ fn checkpoint_failures() -> [u64; 2] {
     })
 }
 
-/// `end` picks the refused write: the timer when `None`, else the session clear
-/// or an ordinary dispatch. The store works again on return.
-async fn refused_votes(end: Option<Message>) -> Fixture {
-    let mut script = vec![vote(2, 1), vote(3, 2)];
-    script.extend(end);
+/// The store refuses the checkpoint writes that match `when`, which leaves the
+/// cursor at `kept`. It works again on return.
+async fn refused_write(script: Vec<Message>, when: &str, kept: u64) -> Fixture {
     let mut fixture = Fixture::start(script).await;
     fixture.identified().await;
     fixture.sequence_is(Some(1)).await;
-    sqlx::raw_sql(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION refuse_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'fixture checkpoint failure'; END $$;
          CREATE TRIGGER refuse_checkpoint BEFORE INSERT OR UPDATE ON gateway_sessions
-             FOR EACH ROW EXECUTE FUNCTION refuse_checkpoint();",
-    )
+             FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION refuse_checkpoint();",
+    )))
     .execute(fixture.db.pool())
     .await
     .expect("refusing trigger");
@@ -369,12 +368,21 @@ async fn refused_votes(end: Option<Message>) -> Fixture {
         "{error}"
     );
     assert_eq!(checkpoint_failures(), [pre_commit, commit + 1]);
-    assert_eq!(fixture.rows().await, Vec::<Value>::new());
-    assert_eq!(fixture.sequence().await, Some(1));
+    assert_eq!(fixture.sequence().await, Some(kept));
     sqlx::raw_sql("DROP TRIGGER refuse_checkpoint ON gateway_sessions")
         .execute(fixture.db.pool())
         .await
         .expect("store recovers");
+    fixture
+}
+
+/// `end` picks the refused write: the timer when `None`, else the session clear
+/// or an ordinary dispatch.
+async fn refused_votes(end: Option<Message>) -> Fixture {
+    let mut script = vec![vote(2, 1), vote(3, 2)];
+    script.extend(end);
+    let fixture = refused_write(script, "true", 1).await;
+    assert_eq!(fixture.rows().await, Vec::<Value>::new());
     fixture
 }
 
@@ -410,6 +418,30 @@ async fn a_refused_dispatch_with_votes_counts_once_and_replays() {
     }
     let dispatch = Message::text(leave(4).to_string());
     replay_stores_votes_once(refused_votes(Some(dispatch)).await).await;
+}
+
+/// The first leave commits a checkpoint without a gap. Sequence 3 never arrives,
+/// so the writer marks the gap on that checkpoint before it applies the next one.
+/// The RESUME starts before the gap.
+#[tokio::test]
+async fn a_refused_gap_marker_counts_once_and_replays() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
+    let leaves = |sequences: [u64; 2]| {
+        sequences
+            .map(|sequence| Message::text(leave(sequence).to_string()))
+            .to_vec()
+    };
+    let marks_gap = "NEW.verified_checkpoint LIKE '% gap'";
+    let fixture = refused_write(leaves([2, 4]), marks_gap, 2).await;
+    let counted = checkpoint_failures();
+    let mut fixture = fixture.restart(leaves([3, 4])).await;
+    fixture.resumed_from(2).await;
+    fixture.deliver();
+    fixture.sequence_is(Some(4)).await;
+    assert_eq!(checkpoint_failures(), counted);
+    fixture.close().await;
 }
 
 /// The session is over at Discord, so the next RESUME is refused and the clear
