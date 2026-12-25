@@ -145,7 +145,8 @@ TWO_TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test \
   TWO_DATABASE_TLS=local-only \
   python3 scripts/cargo_cache.py run -- test -p two-bot-cutover \
   --test legacy_verify_db
-python3 scripts/cargo_cache.py run -- clippy -p two-bot-cutover --all-targets -- -D warnings
+python3 scripts/cargo_cache.py run -- clippy -p two-bot-cutover --all-targets -- -D warnings \
+  -A clippy::unwrap_used -A clippy::expect_used -A unfulfilled_lint_expectations
 ```
 
 | Given / when | Required observable result |

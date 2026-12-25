@@ -188,14 +188,6 @@ impl MusicVoiceTap {
         }
     }
 
-    /// Log a completed handshake unless it repeats the last logged one.
-    ///
-    /// Discord re-emits self voice state on every mute/deafen/video toggle
-    /// with the same session and channel, and duplicate server halves
-    /// arrive on retries: without this, one handshake logs a line per
-    /// dispatch instead of one line per handshake. A half that actually
-    /// changed (a new endpoint after a region move) is a new handshake
-    /// and logs again.
     fn lock_pairing(&self) -> std::sync::MutexGuard<'_, VoicePairing> {
         #[expect(
             clippy::expect_used,
@@ -212,6 +204,14 @@ impl MusicVoiceTap {
         self.last_logged.lock().expect("music pairing lock")
     }
 
+    /// Log a completed handshake unless it repeats the last logged one.
+    ///
+    /// Discord re-emits self voice state on every mute/deafen/video toggle
+    /// with the same session and channel, and duplicate server halves
+    /// arrive on retries: without this, one handshake logs a line per
+    /// dispatch instead of one line per handshake. A half that actually
+    /// changed (a new endpoint after a region move) is a new handshake
+    /// and logs again.
     fn note_completed(&self, update: &PlayerVoiceUpdate) {
         let mut last_logged = self.lock_last_logged();
         if last_logged.get(&update.guild_id) == Some(update) {

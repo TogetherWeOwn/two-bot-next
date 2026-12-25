@@ -1426,12 +1426,6 @@ fn reconcile_join_budget(elapsed_since_latch: Duration) -> Duration {
         .min(eventsub_reconcile::SHUTDOWN_DRAIN)
 }
 
-/// Join-or-abort retained worker-supervisor handles within what is left of
-/// the service shutdown deadline, after [`eventsub_reconcile::join`]. The
-/// elapsed time is re-read before each supervisor so the joins share one
-/// remaining budget instead of stacking a fresh drain per worker. A zero
-/// budget still reaps an already-finished supervisor and only aborts one
-/// that outlived the deadline it already had concurrently.
 fn lock_latch_mark(
     latch_mark: &std::sync::Mutex<Option<Instant>>,
 ) -> std::sync::MutexGuard<'_, Option<Instant>> {
@@ -1452,6 +1446,12 @@ fn lock_worker_supervisors(
     supervisors.lock().expect("worker supervisors")
 }
 
+/// Join-or-abort retained worker-supervisor handles within what is left of
+/// the service shutdown deadline, after [`eventsub_reconcile::join`]. The
+/// elapsed time is re-read before each supervisor so the joins share one
+/// remaining budget instead of stacking a fresh drain per worker. A zero
+/// budget still reaps an already-finished supervisor and only aborts one
+/// that outlived the deadline it already had concurrently.
 async fn join_worker_supervisors(
     supervisors: Vec<tokio::task::JoinHandle<()>>,
     latch_mark: &std::sync::Mutex<Option<Instant>>,
