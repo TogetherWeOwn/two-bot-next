@@ -403,7 +403,11 @@ async fn an_empty_funnel_group_does_not_restore_proof_after_an_earlier_version()
     assert_eq!(actions, vec![DispatchAction::Apply]);
 
     let (_, joined_at) = gateway.leave(2).await;
-    assert_eq!(joined_at, Value::Null, "empty funnel group must not restore proof");
+    assert_eq!(
+        joined_at,
+        Value::Null,
+        "empty funnel group must not restore proof"
+    );
 
     gateway.test_db.close().await.expect("drop the database");
 }
@@ -447,7 +451,11 @@ async fn a_milestone_funnel_group_does_not_restore_proof_after_an_earlier_versio
     assert_eq!(actions, vec![DispatchAction::Apply]);
 
     let (_, joined_at) = gateway.leave(3).await;
-    assert_eq!(joined_at, Value::Null, "milestone funnel group must not restore proof");
+    assert_eq!(
+        joined_at,
+        Value::Null,
+        "milestone funnel group must not restore proof"
+    );
 
     gateway.test_db.close().await.expect("drop the database");
 }
@@ -502,6 +510,213 @@ async fn an_earlier_version_move_during_limited_replay_keeps_the_replay_limit() 
     );
 
     gateway.test_db.close().await.expect("drop the database");
+}
+
+#[tokio::test]
+async fn an_earlier_version_new_session_is_rejected_by_empty_funnel_group() {
+    let mut gateway = Gateway::new().await;
+
+    gateway.dated_join(1).await;
+    gateway
+        .sql("UPDATE gateway_sessions SET session_id = 'old-bot-session', seq = 5")
+        .await;
+    gateway.sequence = 5;
+
+    let session = gateway.next();
+    let batch = FunnelBatch::default();
+    let empty = vec![FunnelDispatch { session, batch }];
+    let reason = gateway
+        .store
+        .commit_funnel_group(empty)
+        .await
+        .expect_err("different session_id from earlier version must be rejected")
+        .to_string();
+    assert!(reason.contains("record changed from outside"), "{reason}");
+
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+#[tokio::test]
+async fn unverify_leaves_foreign_and_cleared_marks_untouched() {
+    let mut gateway = Gateway::new().await;
+    let pool = gateway.test_db.pool().clone();
+
+    gateway.dated_join(1).await;
+    gateway
+        .sql("UPDATE gateway_sessions SET seq = seq + 1")
+        .await;
+    gateway.sequence += 1;
+
+    gateway.store.unverify().await.unwrap();
+    assert_eq!(mark(&gateway).await.as_deref(), Some("first-session:1"));
+
+    let fresh = GatewaySessionStore::new(pool.clone(), GUILD.to_string(), 0);
+    fresh.unverify().await.unwrap();
+    assert_eq!(mark(&gateway).await.as_deref(), Some("first-session:1"));
+
+    let mut tx = pool.begin().await.unwrap();
+    end_stay_proofs(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    fresh.unverify().await.unwrap();
+    assert_eq!(mark(&gateway).await, None);
+
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+/// Counts PostgreSQL v3 `ReadyForQuery` (`'Z'`) frames in steady state so every
+/// client-server round trip on the wire is measured directly.
+#[tokio::test]
+async fn checkpoint_save_round_trips_stay_minimal() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+    let test_db = TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
+        .await
+        .expect("disposable migrated database");
+    two_bot_store::migrate(test_db.pool())
+        .await
+        .expect("the second migration chain");
+
+    let parsed = url::Url::parse(&url).unwrap();
+    let upstream_host = parsed.host_str().unwrap().to_owned();
+    let upstream_port = parsed.port().unwrap_or(5432);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let round_trips = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&round_trips);
+
+    let proxy = tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = TcpStream::connect((upstream_host.as_str(), upstream_port))
+                .await
+                .unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = upstream.into_split();
+            let count = Arc::clone(&counter);
+
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+            });
+            tokio::spawn(async move {
+                let mut header = [0_u8; 5];
+                let mut body = Vec::new();
+                while server_read.read_exact(&mut header).await.is_ok() {
+                    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+                    let payload_len = usize::try_from(len).unwrap().saturating_sub(4);
+                    body.resize(payload_len, 0);
+                    if server_read.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    if header[0] == b'Z' {
+                        count.fetch_add(1, Ordering::Release);
+                    }
+                    if client_write.write_all(&header).await.is_err()
+                        || client_write.write_all(&body).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let options = PgConnectOptions::new_without_pgpass()
+        .host("127.0.0.1")
+        .port(proxy_port)
+        .username("agent_test")
+        .password("")
+        .database(test_db.name())
+        .ssl_mode(PgSslMode::Disable);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.to_string(), 0);
+    let cursor = |sequence: u64| GatewaySession {
+        session_id: "rtt-session".into(),
+        sequence,
+        resume_url: "ws://member-stay-proof".into(),
+        updated_at_ms: NOON + sequence as i64,
+    };
+    let take_rtts = || round_trips.swap(0, Ordering::Acquire);
+
+    let join_batch = FunnelBatch {
+        events: vec![event(EventType::MemberJoin, at(1))],
+        discord_join: Some((MEMBER, at(1))),
+        ..Default::default()
+    };
+    let job = GatewayJob {
+        payload: json!({"Welcome": {"member_id": MEMBER}}).to_string(),
+        occurred_at_ms: NOON,
+    };
+    store
+        .commit_dispatch_with_job(&cursor(1), join_batch, Some(job))
+        .await
+        .unwrap();
+    let warm_empty = vec![FunnelDispatch {
+        session: cursor(2),
+        batch: FunnelBatch::default(),
+    }];
+    store.commit_funnel_group(warm_empty).await.unwrap();
+    assert!(store.advance(&cursor(3)).await.unwrap());
+    let warm_milestone = vec![FunnelDispatch {
+        session: cursor(4),
+        batch: FunnelBatch {
+            events: vec![event(EventType::FirstMessage, at(2))],
+            ..Default::default()
+        },
+    }];
+    store.commit_funnel_group(warm_milestone).await.unwrap();
+
+    take_rtts();
+    let one = vec![FunnelDispatch {
+        session: cursor(5),
+        batch: FunnelBatch::default(),
+    }];
+    assert_eq!(
+        store.commit_funnel_group(one).await.unwrap(),
+        vec![DispatchAction::Apply]
+    );
+    assert_eq!(take_rtts(), 3, "empty funnel group");
+
+    let four = (6..=9)
+        .map(|seq| FunnelDispatch {
+            session: cursor(seq),
+            batch: FunnelBatch::default(),
+        })
+        .collect();
+    assert_eq!(
+        store.commit_funnel_group(four).await.unwrap(),
+        vec![DispatchAction::Apply; 4]
+    );
+    assert_eq!(take_rtts(), 3, "four-event funnel group");
+
+    assert!(store.advance(&cursor(10)).await.unwrap());
+    assert_eq!(take_rtts(), 3, "cursor advance");
+
+    let second = vec![FunnelDispatch {
+        session: cursor(11),
+        batch: FunnelBatch {
+            events: vec![event(EventType::SecondMessage, at(3))],
+            ..Default::default()
+        },
+    }];
+    assert_eq!(
+        store.commit_funnel_group(second).await.unwrap(),
+        vec![DispatchAction::Apply]
+    );
+    assert_eq!(take_rtts(), 7, "milestone funnel group");
+
+    pool.close().await;
+    proxy.abort();
+    test_db.close().await.expect("drop the database");
 }
 
 /// What Discord sends again after a restore proves nothing, until it begins a new

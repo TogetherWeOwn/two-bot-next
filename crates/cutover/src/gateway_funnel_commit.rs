@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use time::OffsetDateTime;
@@ -13,8 +12,11 @@ use two_bot_core::{
     MessageLadder, Snowflake, MESSAGE_RUNGS,
 };
 
+use super::checkpoint::{
+    CheckedSave, CheckpointReply, Held, MismatchTrust, Row, SaveMode, SaveOutcome,
+};
 use super::{
-    decode_error, insert_event, milestone_event, only_messages, GatewaySessionStore, Held, Row,
+    decode_error, insert_event, milestone_event, only_messages, record_changed, GatewaySessionStore,
 };
 use crate::db::{move_milestone_earlier, FunnelWrite};
 
@@ -103,27 +105,6 @@ impl FunnelDispatch {
             }));
         }
         json!({"events": events, "touches": touches})
-    }
-}
-
-#[derive(Deserialize)]
-struct CheckpointReply {
-    previous_sequence: Option<u64>,
-    failures: Vec<(i64, String)>,
-    created: bool,
-}
-
-impl CheckpointReply {
-    fn warn_of_failures(&self) {
-        for (row_identity, error_code) in &self.failures {
-            tracing::warn!(
-                target: "two_bot_cutover::gateway_session",
-                table = "events",
-                row_identity,
-                error_code,
-                "rollback_journal record failed; primary gateway batch write kept",
-            );
-        }
     }
 }
 
@@ -408,13 +389,9 @@ impl GatewaySessionStore {
             .iter()
             .map(|write| write.session.sequence)
             .collect::<Vec<_>>();
-        let next = |row: &Row, place| {
-            let trust = row.trust_in(&cursor.session_id);
-            Held::saved(place, &cursor.session_id, sequence, trust)
-        };
         let receipts = |reply: &CheckpointReply| {
             let applied = |sequence| {
-                let previous = reply.previous_sequence;
+                let previous = reply.previous_sequence();
                 if previous.is_some_and(|previous| previous >= sequence) {
                     DispatchAction::Duplicate
                 } else {
@@ -426,7 +403,7 @@ impl GatewaySessionStore {
 
         // Only a dispatch with a milestone, and a save while another bot may run, take
         // the extra round trips further down.
-        let alone = row.held().is_none_or(|held| held.place == self.shard_id)
+        let alone = row.held().is_none_or(|held| held.place() == self.shard_id)
             && !row.begins(&cursor.session_id, self.shard_id);
         if alone
             && !writes
@@ -437,49 +414,57 @@ impl GatewaySessionStore {
             // the checkpoint is still blocked must leave the transaction open
             // for PostgreSQL to roll back on disconnect.
             let mut tx = self.pool.begin().await?;
-            self.hold(&mut row, &mut tx).await?;
-            let next = next(&row, self.shard_id);
-            let request = FunnelDispatch::request(&writes);
-            let reply = self
-                .write_group(&mut tx, &row, &next, &cursor, request)
-                .await?;
-            match (reply, row.held()) {
-                (Some(reply), held) if held.is_none() || !reply.created => {
+            let held = match &*row {
+                Row::Unread => self
+                    .checkpoint(self.shard_id, &mut tx)
+                    .await?
+                    .map(|found| Held::read(self.shard_id, true, found, MismatchTrust::Gap)),
+                Row::Held(held) => Some(held.clone()),
+                Row::Next(_) => None,
+            };
+            let save = match &held {
+                Some(held) => CheckedSave::from_held(held, &cursor.session_id, sequence),
+                None => CheckedSave::for_new_row(self.shard_id, &cursor.session_id, sequence),
+            };
+            let mode = SaveMode::FunnelGroup {
+                resume_url: self.resume_policy.normalize(&cursor.resume_url),
+                updated_at_ms: cursor.updated_at_ms,
+                request: FunnelDispatch::request(&writes),
+            };
+            match save.apply(&mut tx, &self.guild_id, mode).await? {
+                SaveOutcome::WrittenGroup(next, reply) => {
                     tx.commit().await?;
                     *row = Row::Held(next);
                     reply.warn_of_failures();
                     return Ok(receipts(&reply));
                 }
-                (None, held) => {
+                SaveOutcome::NotMatched => {
                     let found = self.checkpoint(self.shard_id, &mut tx).await?;
                     tx.rollback().await?;
-                    let stored = found.map(|(_, _, stored)| stored);
-                    if held.is_none_or(|held| stored.as_ref() == Some(&held.stored)) {
+                    let unchanged = match (&held, &found) {
+                        (Some(held), Some(found)) => found == held.image(),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if unchanged {
                         return Ok(vec![DispatchAction::Duplicate; sequences.len()]);
                     }
                 }
-                (Some(_), _) => tx.rollback().await?,
+                SaveOutcome::CreatedUnexpectedly | SaveOutcome::Written(_) => {
+                    tx.rollback().await?;
+                }
             }
-            // The row is not as this process left it. A newer bot may have moved it.
         }
 
         let mut tx = self.pool.begin().await?;
         self.lock_funnel_checkpoint(&mut tx, false).await?;
-        let place = self.place_for(&mut row, &mut tx, &cursor).await?;
-        if place != self.shard_id {
+        let slot = self.place_for(&row, &mut tx, &cursor).await?;
+        if slot.place() != self.shard_id {
             for write in &mut writes {
                 only_messages(&mut write.batch);
             }
         }
-        let applied: Option<i64> = sqlx::query_scalar(
-            "SELECT seq FROM gateway_sessions
-             WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3",
-        )
-        .bind(&self.guild_id)
-        .bind(place)
-        .bind(&cursor.session_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let applied = slot.prior_sequence_for(&cursor.session_id);
         // The checkpoint skips dispatches it already applied, so those
         // must not take a milestone here.
         let fresh = writes.iter_mut().filter(|write| {
@@ -489,62 +474,27 @@ impl GatewaySessionStore {
         });
         self.settle_message_milestones(&mut tx, fresh.map(|write| &mut write.batch))
             .await?;
-        let next = next(&row, place);
-        let request = FunnelDispatch::request(&writes);
-        let reply = self
-            .write_group(&mut tx, &row, &next, &cursor, request)
-            .await?;
-        let Some(reply) = reply else {
-            tx.rollback().await?;
-            return Ok(vec![DispatchAction::Duplicate; sequences.len()]);
+        let save = CheckedSave::from_slot(&slot, None, &cursor.session_id, sequence);
+        let mode = SaveMode::FunnelGroup {
+            resume_url: self.resume_policy.normalize(&cursor.resume_url),
+            updated_at_ms: cursor.updated_at_ms,
+            request: FunnelDispatch::request(&writes),
         };
-        tx.commit().await?;
-        *row = Row::Held(next);
-        reply.warn_of_failures();
-        Ok(receipts(&reply))
-    }
-
-    /// Save a group in the row of `next`, if that is still as in `row`.
-    async fn write_group(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        row: &Row,
-        next: &Held,
-        cursor: &GatewaySession,
-        request: Value,
-    ) -> Result<Option<CheckpointReply>, sqlx::Error> {
-        let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
-            "WITH gateway_funnel_input AS MATERIALIZED (
-                SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true),
-                       set_config('two_bot.gateway_funnel_lock_mode', 'inline', true)
-             )
-             INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at, verified_checkpoint)
-             SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000), $8 FROM gateway_funnel_input
-             ON CONFLICT (guild_id, shard_id) DO UPDATE SET
-                session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
-                resume_url = EXCLUDED.resume_url,
-                verified_checkpoint = EXCLUDED.verified_checkpoint,
-                updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
-                                  THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
-                                  ELSE EXCLUDED.updated_at END
-             WHERE gateway_sessions.verified_checkpoint IS NOT DISTINCT FROM $9
-             RETURNING coalesce(
-                CASE WHEN current_setting('two_bot.gateway_funnel_lock_mode', true) = 'locked'
-                     THEN nullif(current_setting('two_bot.gateway_funnel_reply', true), '') END,
-                'missing gateway funnel lock or receipt'
-             )::jsonb || jsonb_build_object('created', gateway_sessions.xmax = 0)",
-        )
-        .bind(&self.guild_id)
-        .bind(next.place)
-        .bind(&cursor.session_id)
-        .bind(i64::try_from(cursor.sequence).map_err(decode_error)?)
-        .bind(self.resume_policy.normalize(&cursor.resume_url))
-        .bind(cursor.updated_at_ms)
-        .bind(sqlx::types::Json(request))
-        .bind(&next.stored)
-        .bind(row.stored())
-        .fetch_optional(&mut **tx)
-        .await?;
-        Ok(reply.map(|sqlx::types::Json(reply)| reply))
+        match save.apply(&mut tx, &self.guild_id, mode).await? {
+            SaveOutcome::WrittenGroup(next, reply) => {
+                tx.commit().await?;
+                *row = Row::Held(next);
+                reply.warn_of_failures();
+                Ok(receipts(&reply))
+            }
+            SaveOutcome::NotMatched => {
+                tx.rollback().await?;
+                Ok(vec![DispatchAction::Duplicate; sequences.len()])
+            }
+            SaveOutcome::CreatedUnexpectedly | SaveOutcome::Written(_) => {
+                tx.rollback().await?;
+                Err(record_changed())
+            }
+        }
     }
 }
