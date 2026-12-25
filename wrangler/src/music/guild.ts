@@ -605,7 +605,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   async #endedPress(press: Press, marker: string, action: "restore" | "autoplay" | "join"): Promise<PressResult> {
     const kept = () => this.#rows<{ restore: string }>(
       `SELECT restore FROM cards WHERE marker = ? AND identity = ? AND channel = ? AND message = ?
-        AND ended IS NOT NULL AND restore IS NOT NULL`, marker, press.identity, press.channel, press.message)[0];
+        AND ended > ? AND restore IS NOT NULL`, marker, press.identity, press.channel, press.message, Date.now() - ENDED_CARD_MS)[0];
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
     if (!kept()) return ENDED;
     if (!token || !poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return UNAVAILABLE;
@@ -648,7 +648,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
     } catch { }
     if (done) this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
-    else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
+    // A card that began meanwhile found nothing to retire, because the press held the songs.
+    else if (this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL", press.channel).length) {
+      this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
+    } else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
     await this.#arm();
     return done ? { message: done } : refusal;
   }
