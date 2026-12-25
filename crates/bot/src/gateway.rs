@@ -2425,6 +2425,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             limited_replay = None;
                         }
                         if let Some(replay) = limited_replay.as_mut().filter(|replay| !replay.takes(&text)) {
+                            // Without this event, a real second one after it looks like a copy.
+                            liveness.fact_capture.gaps().add();
                             crate::roster_watch::RosterWatch::global().mark_dirty();
                             let unrecorded = replay.pass_over(text, &observed_at, automod_enabled)?;
                             received = Some(checkpoint.clone());

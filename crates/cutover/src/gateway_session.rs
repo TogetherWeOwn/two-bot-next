@@ -1528,7 +1528,7 @@ impl GatewaySessionStore {
              SELECT duplicate, checkpoint.session_id, checkpoint.seq,
                     (SELECT max(e.id) FROM events e JOIN members m USING (guild_id, member_id)
                      WHERE guild_id = $1 AND member_id = $5 AND e.event_type = 'member_leave'
-                       AND m.left_at IS NOT NULL
+                       AND m.left_at IS NOT NULL AND NOT m.is_bot
                        AND e.occurred_at >= to_timestamp($6::double precision / 1000)
                                             - $7 * interval '1 second') AS left_in,
                     CASE WHEN duplicate THEN '{}'::text[] ELSE ARRAY(
@@ -1581,6 +1581,7 @@ impl GatewaySessionStore {
         if state.left_in.is_some_and(|id| id > stretch.after_event) {
             // Joining again clears `left_at`, so this is the same leave. The first one ended
             // the proven stay, so only its goodbye is sent, and that needs `left_at` unchanged.
+            // No join of a bot is stored, so all its leaves count.
             batch
                 .events
                 .retain(|event| event.event_type != EventType::MemberLeave);
