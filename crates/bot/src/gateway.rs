@@ -257,6 +257,22 @@ pub async fn load_boot_session(
     .map_err(|_| sqlx::Error::InvalidArgument("gateway boot deadline exceeded".into()))?
 }
 
+/// Discord will not replay `session`, so events the bot had not read or saved
+/// may be gone, and nothing can say how many. The caller drops the session
+/// next, so each one is reported once. Without a session (an ordinary start, or
+/// another refusal before READY) there is nothing to lose. `code` is absent for
+/// opcode 9.
+fn report_refused_session(session: Option<&GatewaySession>, code: Option<u16>) {
+    if session.is_none() {
+        return;
+    }
+    two_bot_core::metrics::global().gateway_session_refused();
+    warn!(
+        msg = "gateway_session_refused",
+        code, "Discord refused to continue the gateway session; events may be lost"
+    );
+}
+
 fn record_resume_endpoint_policy_refusal(decision: BootDecision, configured: Option<&str>) {
     if decision.resume_endpoint_policy_refused && configured == Some("1") {
         info!(
@@ -2473,9 +2489,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             crate::logging::shard_closed(&message);
                             transport_disconnected(&state, &generation, &loss).await;
                             voice_disconnected(voice.as_ref());
-                            let rejected = matches!(message, Message::Close(Some(ref frame)) if matches!(frame.code, 4007 | 4009));
-                            let clear = rejected || shard.session().is_none();
-                            if rejected { shard = Shard::with_config(shard.id(), shard.config().clone()); }
+                            let refused = match &message {
+                                Message::Close(Some(frame)) if matches!(frame.code, 4007 | 4009) => Some(frame.code),
+                                _ => None,
+                            };
+                            let clear = refused.is_some() || shard.session().is_none();
+                            if let Some(code) = refused {
+                                report_refused_session(received.as_ref(), Some(code));
+                                shard = Shard::with_config(shard.id(), shard.config().clone());
+                            }
                             if clear {
                                 // The session is gone, so an IDENTIFY follows anyway.
                                 bootstrap = None;
@@ -2517,6 +2539,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             transport_disconnected(&state, &generation, &loss).await;
                             voice_disconnected(voice.as_ref());
                             if invalidates_session(resumable) {
+                                report_refused_session(received.as_ref(), None);
                                 bootstrap = None;
                                 return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity))));
                             }

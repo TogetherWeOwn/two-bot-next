@@ -40,6 +40,7 @@ mod dispatch_cause;
 mod duplicate_refusal;
 mod force_identify;
 mod guild_dispatch_capture;
+mod lost_session;
 mod member_journey;
 mod onboarding;
 mod persistent;
