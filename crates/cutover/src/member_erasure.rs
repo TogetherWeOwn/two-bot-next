@@ -271,6 +271,28 @@ async fn prove_empty_history(
         .await
 }
 
+/// A draw reads the entries first and saves the winners up to five minutes later.
+/// Without its claim it can no longer save them, so the member cannot come back as
+/// a winner. The next draw starts again from the entries that are left. Call this
+/// before the member's entries are deleted.
+pub(crate) async fn restart_giveaway_draws(
+    conn: &mut PgConnection,
+    guild: &str,
+    member: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE giveaways SET claim_token = NULL, claimed_at = NULL
+          WHERE guild_id = $1 AND status IN ('open', 'paused') AND claim_token IS NOT NULL
+            AND id IN (SELECT giveaway_id FROM giveaway_entries
+                        WHERE guild_id = $1 AND user_id = $2)",
+    )
+    .bind(guild)
+    .bind(member)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Guard fences shared by the per-member probe below and the guild-wide
 /// probe used by the guild-purge path. Every table here is guild-keyed, so
 /// the guild-wide probe scopes on `guild_id` alone.
@@ -438,6 +460,7 @@ pub async fn erase_member(
         if has_unresolved_guards(&mut tx, guild, member).await? {
             return Err(sqlx::Error::InvalidArgument(REPLAY_GUARD_REFUSAL.into()));
         }
+        restart_giveaway_draws(&mut tx, guild, member).await?;
         for (entry, count) in plan.tables.iter().zip(&counts) {
             let sql = format!("DELETE FROM {} WHERE {}", entry.table, entry.predicate);
             let deleted = sqlx::query(sqlx::AssertSqlSafe(sql))

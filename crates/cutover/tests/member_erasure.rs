@@ -1306,6 +1306,43 @@ async fn giveaway_erasure_is_guild_scoped_and_covers_reroll_kind() {
     db.close().await.unwrap();
 }
 
+/// A running draw has read the entries already. It may not save USER as a winner
+/// later, so it loses its claim. Draws that USER did not enter go on.
+#[tokio::test]
+async fn erasure_restarts_only_the_running_draws_that_the_member_entered() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::raw_sql(include_str!(
+        "fixtures/member_erasure_giveaway_collision.sql"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE giveaways SET claim_token = 'running', claimed_at = now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    erase_member(pool, GUILD, USER, ErasureMode::Execute { actor: ACTOR })
+        .await
+        .unwrap();
+    let running: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws(' ', guild_id, id) FROM giveaways
+          WHERE claim_token IS NOT NULL AND claimed_at IS NOT NULL ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        running,
+        [
+            format!("{GUILD} gw-reroll"),
+            format!("{GUILD} gw-v"),
+            "1545644954272137298 gw-collide".to_owned(),
+        ]
+    );
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn privacy_delete_erases_voice_seeding_in_the_requested_guild() {
     use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
