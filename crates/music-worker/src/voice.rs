@@ -11,12 +11,13 @@ use std::{
 /// Setup, DAVE readiness and a resume must each let a frame out within this time.
 const STALL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
+use axum::http::Uri;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{net::TcpStream, sync::watch, time};
 use tokio_websockets::{
-    ClientBuilder, Error as WsError, Limits, MaybeTlsStream, Message, WebSocketStream,
+    ClientBuilder, Connector, Error as WsError, Limits, MaybeTlsStream, Message, WebSocketStream,
 };
 use two_bot_core::Secret;
 
@@ -73,16 +74,30 @@ async fn send(socket: &mut Socket, message: Message) -> Result<(), Failure> {
         .map_err(|_| Failure::Socket)
 }
 
-async fn connect(uri: &str) -> Result<Socket, Failure> {
-    let builder = ClientBuilder::new()
-        .uri(uri)
-        .map_err(|_| Failure::Protocol)?
+pub(crate) async fn connect(uri: &str) -> Result<Socket, Failure> {
+    let uri: Uri = uri.parse().map_err(|_| Failure::Protocol)?;
+    let host = uri.host().ok_or(Failure::Protocol)?;
+    let secure = uri.scheme_str() == Some("wss");
+    let port = uri.port_u16().unwrap_or(443);
+    let builder = ClientBuilder::from_uri(uri.clone())
         .limits(Limits::default().max_payload_len(Some(256 * 1024)));
-    time::timeout(Duration::from_secs(5), builder.connect())
+    let connected = async {
+        let stream = TcpStream::connect((host, port)).await?;
+        // Voice setup is a chain of small messages. Without this the kernel keeps each one
+        // back until the server acknowledges the last, which it may delay by 40 ms.
+        stream.set_nodelay(true)?;
+        let tls = if secure {
+            Connector::new()?
+        } else {
+            Connector::Plain
+        };
+        builder.connect_on(tls.wrap(host, stream).await?).await
+    };
+    time::timeout(Duration::from_secs(5), connected)
         .await
         .map_err(|_| Failure::Timeout)?
         .map(|(socket, _)| socket)
-        .map_err(|_| Failure::Socket)
+        .map_err(|_: WsError| Failure::Socket)
 }
 
 /// Bound an awaited step by the stall deadline. `select!` polls that deadline

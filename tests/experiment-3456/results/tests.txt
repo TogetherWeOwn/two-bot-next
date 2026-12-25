@@ -1,0 +1,36 @@
+The player tests of main, parent and early (there called corrected) are in a452cdc14/tests.txt and b709b4df7/tests.txt.
+
+== fd3c02e67, deferred
+cargo test --offline --locked -p music-worker -p music-nntune
+     Running unittests src/lib.rs (/target/debug/build/music-nntune/1e2e7043fbf4e756/out/music_nntune-1e2e7043fbf4e756)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running unittests src/lib.rs (/target/debug/build/music-worker/783b5313be683ea0/out/music_worker-783b5313be683ea0)
+test tests::a_song_stopped_during_the_sign_in_never_joins ... ok
+test tests::gateway_joins_self_deafened_plays_and_confirms_the_leave ... ok
+test tests::gateway_ends_the_session_when_the_bot_is_moved ... ok
+test tests::voice_setup_messages_leave_without_waiting_for_an_acknowledgement ... ok
+test tests::gateway_reports_an_unconfirmed_leave_after_a_finished_play ... ok
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.68s
+     Running unittests src/main.rs (/target/debug/build/music-worker/167d04db5c03d07b/out/music_worker-167d04db5c03d07b)
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.24s
+     Running tests/provider_order.rs (/target/debug/build/music-worker/2ccac6d6c6a4926b/out/provider_order-2ccac6d6c6a4926b)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+exit 0
+
+== fd3c02e67 with the check before the join taken out (if false && stopped())
+cargo test --offline --locked -p music-worker --lib -- a_song_stopped
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.93s
+     Running unittests src/lib.rs (/target/debug/build/music-worker/783b5313be683ea0/out/music_worker-783b5313be683ea0)
+running 1 test
+test tests::a_song_stopped_during_the_sign_in_never_joins ... FAILED
+failures:
+---- tests::a_song_stopped_during_the_sign_in_never_joins stdout ----
+thread 'tests::a_song_stopped_during_the_sign_in_never_joins' (284) panicked at crates/music-worker/src/tests.rs:525:5:
+assertion `left == right` failed
+  left: "Err(Socket)"
+ right: "Ok(0)"
+failures:
+    tests::a_song_stopped_during_the_sign_in_never_joins
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 32 filtered out; finished in 0.10s
+error: test failed, to rerun pass `-p music-worker --lib`
+exit 101

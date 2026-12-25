@@ -16,6 +16,9 @@ use tokio::time::{sleep, timeout_at, Instant as TokioInstant};
 
 const RANGE: u64 = 4 * 1024 * 1024;
 const TIMEOUT: u64 = 10;
+/// Many songs outlast reqwest's 90 s, and then the next one starts by connecting again.
+/// Cloudflare, in front of NNTune, closes a connection that has been idle for 400 s.
+const KEEP_CONNECTED: Duration = Duration::from_secs(350);
 const RANGE_BUDGET: Duration = Duration::from_secs(15);
 const RANGE_BACKOFF_MS: [u64; 3] = [100, 200, 400];
 const LEASE_TTL: u64 = 45;
@@ -78,6 +81,7 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(TIMEOUT))
+            .pool_idle_timeout(KEEP_CONNECTED)
             .build()
             .map_err(|_| Error::Transport)?;
         Ok(Self {

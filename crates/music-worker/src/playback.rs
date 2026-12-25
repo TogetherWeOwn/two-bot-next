@@ -103,6 +103,7 @@ async fn soak_fixture(
         guild,
         channel,
         next,
+        || false,
         stats,
         false,
     )

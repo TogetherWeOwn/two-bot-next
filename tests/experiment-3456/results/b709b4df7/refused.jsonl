@@ -1,0 +1,40 @@
+{"player":"main","sha256":"51f81de72631e748bdf52cbca61a9d3216b7cb3e9587c78984f57cc1fc7e6cac","wrangler/src":"1227e252c19da6c1dd04d8d665ed1fec08f2fa78","isolated":true}
+{"player":"parent","sha256":"fcb24e6ae7ee227250a8d1c5eb732a83bdaf8cf81e49628a8d40ab916018093d","wrangler/src":"1227e252c19da6c1dd04d8d665ed1fec08f2fa78","isolated":true}
+{"player":"original","sha256":"57d8b90dbb5a1f716eb7f2487a364975785417a06aa75dd90ccc4c7d6a329006","wrangler/src":"1227e252c19da6c1dd04d8d665ed1fec08f2fa78","isolated":true}
+{"player":"corrected","sha256":"06b5e6cc58b924677d94cfe7069a9195ab6193dc6b5dc37ffead535a2e164a79","wrangler/src":"1227e252c19da6c1dd04d8d665ed1fec08f2fa78","isolated":true}
+{"scenario":"refused","player":"main","rtt":40,"round":0,"turn":0,"at":"2026-12-23T03:16:05.826Z","lock":null,"load":1,"reason":"elsewhere","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"main","rtt":40,"round":0,"turn":0,"at":"2026-12-23T03:16:06.877Z","lock":null,"load":1,"reason":"elsewhere","when":"allowed after","ok":true}
+{"scenario":"refused","player":"main","rtt":40,"round":0,"turn":0,"at":"2026-12-23T03:16:13.019Z","lock":null,"load":1,"reason":"elsewhere","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"main","rtt":40,"round":0,"turn":0,"at":"2026-12-23T03:16:18.237Z","lock":null,"load":1,"reason":"not in voice","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"main","rtt":40,"round":0,"turn":0,"at":"2026-12-23T03:16:19.261Z","lock":null,"load":1,"reason":"not in voice","when":"allowed after","ok":true}
+{"scenario":"refused","player":"main","rtt":40,"round":0,"turn":0,"at":"2026-12-23T03:16:25.407Z","lock":null,"load":1,"reason":"not in voice","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"main","rtt":40,"round":0,"turn":0,"at":"2026-12-23T03:16:30.623Z","lock":null,"load":0,"reason":"check failed","when":"cold","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"main","rtt":40,"round":0,"turn":0,"at":"2026-12-23T03:16:31.652Z","lock":null,"load":0,"reason":"check failed","when":"allowed after","ok":true}
+{"scenario":"refused","player":"main","rtt":40,"round":0,"turn":0,"at":"2026-12-23T03:16:37.796Z","lock":null,"load":0,"reason":"check failed","when":"warm","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"parent","rtt":40,"round":0,"turn":1,"at":"2026-12-23T03:16:43.023Z","lock":null,"load":0,"reason":"elsewhere","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"parent","rtt":40,"round":0,"turn":1,"at":"2026-12-23T03:16:44.070Z","lock":null,"load":0,"reason":"elsewhere","when":"allowed after","ok":true}
+{"scenario":"refused","player":"parent","rtt":40,"round":0,"turn":1,"at":"2026-12-23T03:16:50.216Z","lock":null,"load":0,"reason":"elsewhere","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"parent","rtt":40,"round":0,"turn":1,"at":"2026-12-23T03:16:55.446Z","lock":null,"load":0,"reason":"not in voice","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"parent","rtt":40,"round":0,"turn":1,"at":"2026-12-23T03:16:56.484Z","lock":null,"load":0,"reason":"not in voice","when":"allowed after","ok":true}
+{"scenario":"refused","player":"parent","rtt":40,"round":0,"turn":1,"at":"2026-12-23T03:17:02.630Z","lock":null,"load":0,"reason":"not in voice","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"parent","rtt":40,"round":0,"turn":1,"at":"2026-12-23T03:17:07.861Z","lock":null,"load":1,"reason":"check failed","when":"cold","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"parent","rtt":40,"round":0,"turn":1,"at":"2026-12-23T03:17:08.977Z","lock":null,"load":1,"reason":"check failed","when":"allowed after","ok":true}
+{"scenario":"refused","player":"parent","rtt":40,"round":0,"turn":1,"at":"2026-12-23T03:17:15.123Z","lock":null,"load":1,"reason":"check failed","when":"warm","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"corrected","rtt":40,"round":0,"turn":2,"at":"2026-12-23T03:17:20.348Z","lock":null,"load":1,"reason":"elsewhere","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"corrected","rtt":40,"round":0,"turn":2,"at":"2026-12-23T03:17:21.010Z","lock":null,"load":1,"reason":"elsewhere","when":"allowed after","ok":true}
+{"scenario":"refused","player":"corrected","rtt":40,"round":0,"turn":2,"at":"2026-12-23T03:17:27.155Z","lock":null,"load":0,"reason":"elsewhere","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"corrected","rtt":40,"round":0,"turn":2,"at":"2026-12-23T03:17:32.375Z","lock":null,"load":0,"reason":"not in voice","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"corrected","rtt":40,"round":0,"turn":2,"at":"2026-12-23T03:17:33.045Z","lock":null,"load":0,"reason":"not in voice","when":"allowed after","ok":true}
+{"scenario":"refused","player":"corrected","rtt":40,"round":0,"turn":2,"at":"2026-12-23T03:17:39.184Z","lock":null,"load":0,"reason":"not in voice","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"corrected","rtt":40,"round":0,"turn":2,"at":"2026-12-23T03:17:44.403Z","lock":null,"load":0,"reason":"check failed","when":"cold","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"corrected","rtt":40,"round":0,"turn":2,"at":"2026-12-23T03:17:45.059Z","lock":null,"load":0,"reason":"check failed","when":"allowed after","ok":true}
+{"scenario":"refused","player":"corrected","rtt":40,"round":0,"turn":2,"at":"2026-12-23T03:17:51.203Z","lock":null,"load":0,"reason":"check failed","when":"warm","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"original","rtt":40,"round":0,"turn":3,"at":"2026-12-23T03:17:56.434Z","lock":null,"load":0,"reason":"elsewhere","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"original","rtt":40,"round":0,"turn":3,"at":"2026-12-23T03:17:57.098Z","lock":null,"load":0,"reason":"elsewhere","when":"allowed after","ok":true}
+{"scenario":"refused","player":"original","rtt":40,"round":0,"turn":3,"at":"2026-12-23T03:18:03.245Z","lock":null,"load":0,"reason":"elsewhere","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"original","rtt":40,"round":0,"turn":3,"at":"2026-12-23T03:18:08.491Z","lock":null,"load":0,"reason":"not in voice","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"original","rtt":40,"round":0,"turn":3,"at":"2026-12-23T03:18:09.148Z","lock":null,"load":0,"reason":"not in voice","when":"allowed after","ok":true}
+{"scenario":"refused","player":"original","rtt":40,"round":0,"turn":3,"at":"2026-12-23T03:18:15.296Z","lock":null,"load":0,"reason":"not in voice","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"original","rtt":40,"round":0,"turn":3,"at":"2026-12-23T03:18:20.524Z","lock":null,"load":0,"reason":"check failed","when":"cold","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"original","rtt":40,"round":0,"turn":3,"at":"2026-12-23T03:18:21.183Z","lock":null,"load":0,"reason":"check failed","when":"allowed after","ok":true}
+{"scenario":"refused","player":"original","rtt":40,"round":0,"turn":3,"at":"2026-12-23T03:18:27.328Z","lock":null,"load":0,"reason":"check failed","when":"warm","status":503,"joins":0,"plays":0,"packets":0,"ok":true}

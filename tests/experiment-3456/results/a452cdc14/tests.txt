@@ -1,0 +1,66 @@
+== main 8110ad0bb
+Running unittests src/lib.rs
+test tests::a_body_is_handed_over_as_it_arrives_and_resumes_where_it_broke ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running unittests src/lib.rs
+test cadence::tests::a_deliberate_break_is_no_dropout ... ok
+test tests::listener_stop_and_a_resumable_close_ready_together_send_only_a_leave ... ok
+test tests::gateway_joins_self_deafened_plays_and_confirms_the_leave ... ok
+test tests::voice_session_keys_plays_resumes_and_drains ... ok
+test tests::voice_stall_deadline_cuts_awaited_discovery_and_reconnect ... ok
+test tests::gateway_reports_an_unconfirmed_leave_after_a_finished_play ... ok
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.07s
+Running unittests src/main.rs
+test session::seek_drops_buffered_audio_without_changing_the_play_and_previous_requeues ... ok
+test session::parked_play_releases_the_slot_and_resumes_at_its_saved_position ... ok
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.90s
+Running tests/provider_order.rs
+test shard_config_leaves_aws_lc_rs_installed_with_hybrid_first ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+== parent c14eb36db
+Running unittests src/lib.rs
+test tests::a_body_is_handed_over_as_it_arrives_and_resumes_where_it_broke ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running unittests src/lib.rs
+test cadence::tests::a_deliberate_break_is_no_dropout ... ok
+test tests::listener_stop_and_a_resumable_close_ready_together_send_only_a_leave ... ok
+test tests::gateway_joins_self_deafened_plays_and_confirms_the_leave ... ok
+test tests::voice_session_keys_plays_resumes_and_drains ... ok
+test tests::voice_stall_deadline_cuts_awaited_discovery_and_reconnect ... ok
+test tests::gateway_reports_an_unconfirmed_leave_after_a_finished_play ... ok
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.26s
+Running unittests src/main.rs
+test session::seek_drops_buffered_audio_without_changing_the_play_and_previous_requeues ... ok
+test session::parked_play_releases_the_slot_and_resumes_at_its_saved_position ... ok
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.47s
+Running tests/provider_order.rs
+test shard_config_leaves_aws_lc_rs_installed_with_hybrid_first ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+== head ce16d7c
+Running unittests src/lib.rs
+test tests::a_body_is_handed_over_as_it_arrives_and_resumes_where_it_broke ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running unittests src/lib.rs
+test cadence::tests::a_deliberate_break_is_no_dropout ... ok
+test tests::voice_setup_messages_leave_without_waiting_for_an_acknowledgement ... ok
+test tests::listener_stop_and_a_resumable_close_ready_together_send_only_a_leave ... ok
+test tests::gateway_joins_self_deafened_plays_and_confirms_the_leave ... ok
+test tests::a_player_signs_in_early_but_joins_only_once_a_command_is_accepted ... ok
+test tests::voice_session_keys_plays_resumes_and_drains ... ok
+test tests::voice_stall_deadline_cuts_awaited_discovery_and_reconnect ... ok
+test tests::a_player_that_lost_its_early_sign_in_signs_in_again_and_plays ... ok
+test tests::gateway_reports_an_unconfirmed_leave_after_a_finished_play ... ok
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.24s
+Running unittests src/main.rs
+test session::seek_drops_buffered_audio_without_changing_the_play_and_previous_requeues ... ok
+test session::parked_play_releases_the_slot_and_resumes_at_its_saved_position ... ok
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.29s
+Running tests/provider_order.rs
+test shard_config_leaves_aws_lc_rs_installed_with_hybrid_first ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

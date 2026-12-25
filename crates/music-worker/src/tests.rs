@@ -529,6 +529,22 @@ fn counter_overflow_is_an_invalid_measurement() {
 #[path = "../tests/fixtures/gateway.rs"]
 mod gateway_server;
 
+#[tokio::test]
+async fn voice_setup_messages_leave_without_waiting_for_an_acknowledgement() {
+    use tokio_websockets::MaybeTlsStream;
+    let server = voice_server::VoiceServer::bind().await;
+    let url = endpoint::voice_url(&server.endpoint).unwrap();
+    let (socket, _) = tokio::join!(
+        voice::connect(&url),
+        server.run(vec![voice_server::Step::Accept])
+    );
+    let socket = socket.unwrap();
+    let MaybeTlsStream::Plain(stream) = socket.get_ref() else {
+        panic!("the scripted server has no TLS");
+    };
+    assert!(stream.nodelay().unwrap());
+}
+
 use gateway_server::After;
 
 #[tokio::test]
@@ -544,6 +560,21 @@ async fn gateway_joins_self_deafened_plays_and_confirms_the_leave() {
     );
     assert!(!run.stats.unobserved);
     assert_eq!(run.joins, [Some(7), None]);
+}
+
+#[tokio::test]
+async fn a_song_stopped_during_the_sign_in_never_joins() {
+    use gateway_server::{Gateway, CHANNEL, GUILD};
+    let discord = Gateway::bind().await;
+    let config = gateway::config(&two_bot_core::Secret::new("token".into()))
+        .proxy_url(discord.url.clone())
+        .build();
+    let joins = tokio::spawn(discord.run("127.0.0.1:1".into(), After::Nothing));
+    let (next, stopped) = (|_| voice::Frame::End, || true);
+    let mut stats = Stats::default();
+    let played = gateway::run(config, GUILD, CHANNEL, next, stopped, &mut stats, false).await;
+    assert_eq!(format!("{played:?}"), "Ok(0)");
+    assert_eq!(joins.await.unwrap(), []);
 }
 
 #[tokio::test]
