@@ -1051,6 +1051,46 @@ class StagedCommitTests(unittest.TestCase):
                 self._add_migration(rel, f"DO $$ BEGIN EXECUTE {text}; END $$;\n")
                 self._assert_refused("[production-read-incompatible] drops, renames or tightens 'live_col'")
 
+    def test_issue_3776_format_and_concat_drops_are_refused_at_commit_and_in_ci(self):
+        rel = "crates/cutover/migrations/0002_drop.sql"
+        for sql, expected in (
+            (
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE %I DROP COLUMN live_col', 'members'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.members DROP COLUMN live_col', 'public'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'members'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'members'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE concat('ALTER TABLE members', ' DROP COLUMN live_col'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE members DROP COLUMN %I', 'live_col'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ DECLARE q text; BEGIN q := 'ALTER TABLE members'; q := q || ' DROP COLUMN live_col'; EXECUTE q; END $$;\n",
+                "[production-read-incompatible] cannot verify rollback safety of dynamic SQL",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                self._add_migration(rel, sql)
+                self._assert_refused(expected)
+
+        for sql in (
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.members ALTER COLUMN live_col DROP DEFAULT', current_schema()); END $$;\n",
+            "DO $$ BEGIN EXECUTE concat('ALTER TABLE members', ' ADD COLUMN extra text'); END $$;\n",
+        ):
+            with self.subTest(accepted=sql):
+                self._add_migration(rel, sql)
+                self._assert_accepted()
+
     def test_store_migrations_apply_after_cutover_migrations(self):
         self._edit_web_sql("SELECT 1 AS member_id;", "SELECT 2 AS member_id;")
         (self.root / "crates/store/migrations").mkdir()
