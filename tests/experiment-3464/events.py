@@ -127,10 +127,11 @@ def build(now_ms):
                 "again": [("GUILD_MEMBER_REMOVE", {"guild_id": GUILD, "user": user(m)}), ("GUILD_MEMBER_ADD", second)]}
     add("member joins", joined)
 
-    def left(new):
-        m = new("member", True)
+    def left(new):  # the bot says goodbye only to members whose join it saw
+        m = new("member")
+        came = lambda at: ("GUILD_MEMBER_ADD", {"guild_id": GUILD, **member(m, iso(at))})
         gone = ("GUILD_MEMBER_REMOVE", {"guild_id": GUILD, "user": user(m)})
-        return {"event": gone, "again": [("GUILD_MEMBER_ADD", {"guild_id": GUILD, **member(m, iso(now - 1000))}), gone]}
+        return {"before": [came(now - 4000)], "event": gone, "again": [came(now - 1000), gone]}
     add("member leaves", left)
 
     changed_back("member updated", "GUILD_MEMBER_UPDATE", lambda new, v: {

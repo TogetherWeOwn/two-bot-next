@@ -2,9 +2,9 @@
 
 Experiment for [#3464](https://github.com/TogetherWeOwn/two-bot-next/issues/3464).
 
-**Verdict: a smaller proven gain.** Sent twice in a row, 13 of 82 cases still leave something extra, down from 69 to 71. Nobody gets a second goodbye. Welcomes and XP were already safe. Every real repeat in the replay still counts. Eleven of the 13 are extra history rows kept on purpose, and two are an extra line in the role history.
+**Verdict: a smaller proven gain.** Sent twice in a row, 13 of 80 cases still leave something extra, down from 67. On `main` a leave that arrives twice in a row gets no goodbye at all. Here it gets one. Welcomes and XP were already safe. Every real repeat in the replay still counts. Eleven of the 13 are extra history rows kept on purpose, and two are an extra line in the role history. A copy that comes after a restart, or after anything the bot may have missed, [counts again](#correction-real-events-after-something-the-bot-missed).
 
-Earlier versions of this page missed six mistakes. All are fixed:
+Earlier versions of this page missed seven mistakes. All are fixed:
 
 - The first version of the change [lost real typing](#correction-typing-that-arrives-out-of-order).
 - A typing repeat after five quiet minutes [could count twice](#correction-a-repeat-after-five-quiet-minutes).
@@ -12,8 +12,9 @@ Earlier versions of this page missed six mistakes. All are fixed:
 - So was text from [message edits and polls](#correction-message-text-in-the-hash-of-edits-and-polls).
 - The same event with its JSON fields [in another order](#correction-the-order-of-json-fields) was stored again.
 - When the bot was removed from a server twice within five minutes, [the second removal was lost](#correction-two-removals-of-the-bot).
+- A real reaction or ban [was lost](#correction-real-events-after-something-the-bot-missed) when the clear or the unban before it was saved late or missed.
 
-The last four fixes are newer than the two full replays below. A [short replay](#short-replay-of-the-hash-fixes) covers the first three of them. No replay case removes the bot from a server.
+The last five fixes are newer than the two full replays below. A [short replay](#short-replay-of-the-hash-fixes) covers the first three of them, and a [full replay on `main`](#full-replay-on-main) covers all. No replay case removes the bot from a server.
 
 The bot no longer stores typing ([#3532](https://github.com/TogetherWeOwn/two-bot-next/pull/3532)). Every typing number on this page is from before that. The two typing cases, the typing tests and `quiet.py` are gone, so the replay now sends 80 cases.
 
@@ -81,13 +82,16 @@ Most of the extra effects with two bots are voice visits ([#3504](https://github
 
 An earlier run of the fixed version had one difference with every event sent once: automod left a bad message up. The old version does it as often when the same moment is forced, in 1 of 8 starts each. It is [#3512](https://github.com/TogetherWeOwn/two-bot-next/issues/3512) and has nothing to do with duplicates.
 
-The fix looks up the last 300 seconds before each write to the event history. On a made-up table of a million rows that takes about 0.5 ms, and 3 ms when those 300 seconds hold 6,000 rows of one kind.
+The fix looks up the last 300 seconds before each write to the event history. With one million rows, the current lookup takes 0.9 to 1.2 ms for one reaction and 1.5 to 1.7 ms for 50. For 50 presence changes on a busy server it takes 4.8 to 6.7 ms. These are prepared queries, as the bot sends them. The lookup up to `e7f90fd44` took 0.7 to 1.1, 1.6 to 1.7 and 7.6 to 8.2 ms. #3486 has no lookup.
 
 ### Changes to the replay since the first version
 
 - It has the case `typing, older second last`.
 - It waits until a join or leave is saved before it sends the next event. Without that, a busy computer could send the leave first, and then both versions rightly skip the welcome. Forced on purpose, that happened in 8 of 8 starts of each.
 - A hash with a long run of digits is no longer taken for an ID, and a typing row is no longer compared with a reaction row.
+- The fake Discord now takes members off its list when they leave. Since #3486 the bot looks there before it sends a welcome or a goodbye, so without this neither was sent.
+- `member leaves` now starts with a join. Since #3486 the bot says goodbye only to a member whose join it saw.
+- A bot that stops counts as one stop. The replay counted it again while the new one started, and gave up.
 
 ## Correction: typing that arrives out of order
 
@@ -218,6 +222,68 @@ Up to `15daea8b0` a removal of the bot from a server counted as a repeat when th
 
 A server snapshot lies between the two removals, but a restart records one too, so it can't tell a real removal from a copy. Now every removal keeps its row, as before #3500, and a repeat adds one.
 
+## Correction: real events after something the bot missed
+
+A repeat is known by the event before it. Up to `e7f90fd44` that was the event before it in the database, and a gap in the database looked like no gap at all. A moderator clears the reactions of a message, the clear waits to be saved, and a member reacts again. The bot then saw the same reaction twice in a row and dropped the second one. A missed unban did the same to a second ban.
+
+Ten rounds of a reaction, a clear and the same reaction, for each of the two kinds of clear, with every gateway save 2.5 seconds late:
+
+| Version | Real reactions | Stored |
+|---|---|---|
+| #3486, without this change | 40 | 40 |
+| `e7f90fd44` | 40 | **20** |
+| Now | 40 | 40 |
+
+Rows stored after other orders of events, the same on every run:
+
+| Sent | Real | #3486 | `e7f90fd44` | Now |
+|---|---|---|---|---|
+| a ban, its unban and a ban | 2 | 2 | 2 | 2 |
+| two bans or two reactions, and what undid the first was missed in a gap or an outage | 2 | 2 | **1** | 2 |
+| the same, with a new process and session in between | 2 | 2 | **1** | 2 |
+| a reaction again after a failed save | 2 | not run | **1** | 2 |
+| a leave, a return and a leave, with or without the return missed | 2 | 2 | 2 | 2 |
+| one ban, reaction or leave, delivered twice in a row | 1 | **2** | 1 | 1 |
+| one ban, delivered again after a gap | 1 | **2** | 1 | **2** |
+
+Now an event that can happen twice is compared only with what the same process got in the same session and saved, with no gap since. The reaction writer notes a clear as soon as it arrives. The last row is the price: a copy and a real second ban look the same there, so both stay.
+
+## Full replay on main
+
+`main` at `0162cca1a`, which has #3486, and this change on top of it at `76fb06876`, side by side, with 80 cases and two rounds. Cases that left something extra, the same in both rounds unless it says otherwise:
+
+| Delivery | `main` | Now |
+|---|---|---|
+| once again, resume | 0 | 0 |
+| back to back | 67 | **13** |
+| later | 69 | **47** |
+| later, without the case of a server outage, one round | 69 | **14** |
+| restart | 69 | **48** |
+| two bots | 1 | 1 |
+| real repeat, back to back | 67 to 68 | **13** |
+| real repeat, two bots | 1 | 1 |
+
+Goodbyes sent in the case `member leaves`, in the two rounds:
+
+| Delivery | Real leaves | `main` | Now |
+|---|---|---|---|
+| once | 1 | 1, 1 | 1, 1 |
+| back to back | 1 | **0, 0** | 1, 1 |
+| later, restart, two bots | 1 | 1, 1 | 1, 1 |
+| real repeat | 2 | 2, 2 | 2, 2 |
+| real repeat, back to back | 2 | **1, 0** | 2, 2 |
+| real repeat, two bots | 2 | 2, 2 | 2, 2 |
+
+A goodbye needs the stored leave that it belongs to. On `main` the copy gives that leave a new time before the goodbye goes out, so the goodbye no longer matches.
+
+Sent once, and with real repeats, both leave the same effects.
+
+`later` sends every copy after all the events. One of those is a server that comes back after an outage, so 33 more cases count again. Without that case they don't. After a restart nearly every copy that can happen twice counts again, up from 22 cases in the tables above.
+
+Some effects were lost on both sides, so this change doesn't cause it. `later` without the outage lost two invite snapshots at `invite deleted`. Real repeats with two bots lost the end of the voice visit and its XP at `voice left after a minute`. In one round `main` left a bad message up on `resume`, which is [#3512](https://github.com/TogetherWeOwn/two-bot-next/issues/3512).
+
+With two bots only the newest one writes, since #3486. That is why so little doubles there now.
+
 ## Short replay of the hash fixes
 
 The real bot at `3c791a6ce` and at `3d8f03390`, side by side, with the same 82 cases and two rounds. Cases that left something extra:
@@ -242,34 +308,38 @@ Every database was a throwaway PostgreSQL 18 with made-up data.
 | Run 1 and the typing tests of the first correction | a development server, in a network with no way out, with programs that GitHub Actions built |
 | Run 2, `quiet.py`, and the tests of the later corrections | Boat cloud machines, each in a network with no way out, with programs built there |
 | Capture tests, with all the typing tests | also in the `Test` job of the pull request |
-| Gateway tests | only on the two computers above. They were marked `#[ignore]` then, so pull request CI skipped them. |
+| Gateway tests | on the two computers above. They were marked `#[ignore]` then. Now the `Test` job runs them too. |
+| The full replay on `main` | a Boat cloud machine, in the same kind of network, with programs built there |
 
 ## The rule
 
-Discord sends no event ID, and a copy can have a new sequence. So a copy is known by its place. Everything that happens to one member, role or reaction is a history. The same event twice in a row, within 300 seconds, happened once. A real second time has something different in between.
+Discord sends no event ID, and a copy can have a new sequence. So a copy is known by its place. Everything that happens to one member, role or reaction is a history. The same event twice in a row, within 300 seconds, happened once. A real second time has something different in between. If the bot may have missed that, both count.
 
 [`docs/event-store.md`](../../docs/event-store.md) describes it. The code is in `crates/cutover/src/guild_dispatch_capture/event_identity.rs`.
 
 ## What still doubles
 
-Kept on purpose, because a copy and a real second event look exactly the same and dropping one could lose a real one. These add an extra row to the event history and nothing a member sees:
+Kept on purpose, because a copy and a real second event look exactly the same and dropping one could lose a real one. Each copy adds a row to the event history, and a leave adds one to the `events` table too. What a copy does to roles is under [#3505](#not-fixed-here).
 
 - webhook and integration list changes, pin changes, voice effects and thread list syncs
 - automod actions without a message ID
 - message updates without an edit time, as when someone pins a message that was never edited
 - server snapshots, and removals of the bot from the server
-- a leave after a restart, a new session or missed events. The member may have come back in between. The results above are from before this rule, so there a leave after a restart counts once.
-- cleared reactions, and a reaction on a message that was cleared within the 300 seconds
+- cleared reactions
+- anything that can happen twice, such as a ban, a reaction or a leave, when the copy comes after a restart, a new session, a gap, an outage or a failed save. What undid the first one may be missing.
+- the same for the copy that a second connection gets
 
-Not fixed here:
+### Not fixed here
 
 | What | Seen when | Issue |
 |---|---|---|
 | A voice visit is recorded twice | two bots overlap, or after a restart | [#3504](https://github.com/TogetherWeOwn/two-bot-next/issues/3504) |
-| The role history gets a second line. The role itself is right. | any repeat of a role-menu reaction | [#3505](https://github.com/TogetherWeOwn/two-bot-next/issues/3505) |
+| The role history gets a second line. The role stays right when nothing changed it before the copy. A late copy of an add can give back a role that the member has removed since. | any repeat of a role-menu reaction | [#3505](https://github.com/TogetherWeOwn/two-bot-next/issues/3505) |
 | A sticky message is posted again | a late copy of an old message | [#3506](https://github.com/TogetherWeOwn/two-bot-next/issues/3506), fixed by the patch in this folder |
 | A second-message milestone is lost, or a command answers twice | two bots overlap | [#3507](https://github.com/TogetherWeOwn/two-bot-next/issues/3507) |
 | The reply to a second press of the ticket button is lost | within a minute of opening a ticket | [#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497) |
+
+This replay never sends a role copy after the role has changed again. In `back to back`, `later` and `restart` nothing lies in between, so every run made only the real role requests. The [replay for #3505](https://github.com/TogetherWeOwn/two-bot-next/issues/3505) sent an add, a removal and a late copy of the add. The bot gave the role, took it and gave it again. This change doesn't fix that.
 
 After a restart the bot also deletes an own room that nobody is in. That is its normal cleanup, but a single delivery never gets that far, so the table counts it.
 
@@ -280,7 +350,7 @@ The work here also turned up [#3510](https://github.com/TogetherWeOwn/two-bot-ne
 You need Linux with `unshare`, Python 3 and PostgreSQL 18. Set `PG_BIN` if its programs are not in `/usr/lib/postgresql/18/bin`. Each run has its own network with no way out.
 
 ```bash
-git worktree add ../before 51d680972
+git worktree add ../before 0162cca1a
 (cd ../before && cargo build -p two-bot --bin two-bot --locked)
 cargo build -p two-bot --bin two-bot --locked
 cd tests/experiment-3464
@@ -300,14 +370,15 @@ python3 compare.py raw/second-run/before.json.xz raw/second-run/d5c06d0b.json.xz
 python3 compare.py raw/before.json.xz raw/after.json.xz      # run 1, where after is d5c06d0b
 python3 compare.py raw/before.json.xz raw/85b6ddeb.json.xz   # the typing that the first version lost
 python3 compare.py raw/edit-fix-run/3c791a6ce.json.xz raw/edit-fix-run/3d8f03390.json.xz   # the short replay
+python3 compare.py raw/main-run/main.json.xz raw/main-run/now.json.xz   # the full replay on main
 ```
 
 These tests cover the same rule in the test suite:
 
-- `redelivery_under_a_new_sequence_leaves_what_one_delivery_leaves`, `real_repeats_in_one_burst_all_count` and `onboarding_queue_one_goodbye_for_each_real_leave` in `crates/bot/src/gateway_tests`
+- all six tests in `crates/bot/src/gateway_tests/redelivery.rs`, and `onboarding_queue_one_goodbye_for_each_real_leave`
 - `each_removal_of_the_bot_is_stored` in `crates/bot/src/gateway_lifecycle_capture.rs`
 - the five tests in `crates/bot/src/gateway_edit_capture_tests.rs`, each for both parts of the bot that store edits
-- `field_order_is_not_part_of_the_stored_identity`, `poll_text_is_not_part_of_the_stored_identity`, `automod_text_is_not_part_of_the_stored_identity`, `different_automod_actions_are_all_kept`, `automod_actions_without_a_message_id_are_all_kept`, `two_connections_store_each_event_once`, `the_same_event_long_after_counts_again` and `events_that_cannot_be_told_apart_are_all_kept` in `crates/cutover/tests/guild_dispatch_capture.rs`
+- `field_order_is_not_part_of_the_stored_identity`, `poll_text_is_not_part_of_the_stored_identity`, `automod_text_is_not_part_of_the_stored_identity`, `different_automod_actions_are_all_kept`, `automod_actions_without_a_message_id_are_all_kept`, `only_the_newest_connection_stores_what_can_happen_twice`, `a_leave_or_ban_after_missed_events_counts_again`, `a_leave_or_ban_after_missed_events_counts_again_in_the_same_millisecond`, `a_ban_counts_again_while_the_clock_is_set_back`, `a_ban_counts_again_after_the_log_was_off`, `the_same_event_long_after_counts_again` and `events_that_cannot_be_told_apart_are_all_kept` in `crates/cutover/tests/guild_dispatch_capture.rs`
 
 ## Files
 
@@ -317,4 +388,6 @@ These tests cover the same rule in the test suite:
 - `raw/automod-tests.txt` has the output of the capture tests before and after the AutoMod fix. All IDs are made up.
 - `raw/edit-tests.txt` has the output of the tests of edits, polls and field order before and after those fixes, with the stored keys and rows. `raw/edit-fix-run/` has the short replay.
 - `raw/removal-tests.txt` has the output of the tests before and after the fix for two removals.
+- `raw/main-run/` has the full replay on `main`. The two files that end in `-without-outage` are `once` and `later` without the case `server unavailable and back`.
+- `raw/missed-events-tests.txt` has the output of the tests before and after the rule for missed events.
 - `late-sticky-copy.patch` fixes [#3506](https://github.com/TogetherWeOwn/two-bot-next/issues/3506) and has its own test. It is not applied because #3451 changes the same file.

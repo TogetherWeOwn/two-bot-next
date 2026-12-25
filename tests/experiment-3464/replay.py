@@ -174,7 +174,7 @@ class Replay:
         serve_rest(self.discord, 443, (self.work / "server.crt", self.work / "server.key"))
         relay(spec["sockets"])
         self.gateway = Gateway(8081, self.ready)
-        self.bots, self.connections, self.exits = [], [], []
+        self.bots, self.connections, self.exits, self.starting = [], [], [], False
 
     def ready(self, connection):
         connection.dispatch("READY", {
@@ -188,8 +188,10 @@ class Replay:
         log = open(self.work / f"bot{number}.log", "w")
         env = bot_env(9000 + number, self.name, self.work)
         self.bots.append(subprocess.Popen([self.spec["bot"]], env=env, stdout=log, stderr=log, cwd=self.work))
+        self.starting = True
         connection = self.gateway.wait(number)
         self.settle([connection])
+        self.starting = False
         time.sleep(1)
         return self.bots[-1], connection
 
@@ -237,6 +239,8 @@ class Replay:
 
     def alive(self):
         """A bot that stops itself is started again, as its container would be."""
+        if self.starting:  # the stopped bot keeps its place until the new one is up, and must not count twice
+            return
         for index, (bot, _) in enumerate(self.connections):
             if bot.poll() not in (None, 0):
                 self.exits.append(f"bot {index + 1} exited {bot.returncode}")
@@ -251,6 +255,7 @@ class Replay:
             self.connections.append(self.start_bot())
 
         def send(event, copies=1, roles=False):
+            self.discord.happened(*event)
             for _, connection in self.connections:
                 sequence = connection.dispatch(*event)
                 for _ in range(copies - 1):
@@ -258,7 +263,8 @@ class Replay:
             # Batched kinds save the cursor only at their next flush, so do not insist for them. A join must be
             # saved before the leave goes out: nobody is welcomed after they left.
             members = event[0] in ("GUILD_MEMBER_ADD", "GUILD_MEMBER_REMOVE")
-            self.settle([c for _, c in self.connections], timeout=15 if members else 0.5)
+            if not self.settle([c for _, c in self.connections], timeout=15 if members else 0.5) and members:
+                raise RuntimeError(f"{event[0]} was not saved in 15 s")
             self.quiet(roles, members)
 
         held = [case for case in self.cases if case.hold]

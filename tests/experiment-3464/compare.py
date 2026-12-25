@@ -99,8 +99,11 @@ def main():
     verbose = "-v" in sys.argv
     files = [load(p) for p in sys.argv[1:] if p != "-v"]
     all_cases = events.build(1_790_000_000_000)[1]
-    cases = [c.name for c in all_cases] + ["(shared)"]
-    header = ("Delivery", "Compared with", f"Events affected, of {len(all_cases)}", "Doubled", "Lost", "Changed")
+    # A result can be older than events.py and hold a case that is gone from it.
+    sent = dict.fromkeys([c.name for c in all_cases] + [c for data in files for r in data["runs"] for c in r.get("effects", {})])
+    sent.pop("(shared)", None)
+    cases = [*sent, "(shared)"]
+    header = ("Delivery", "Compared with", f"Events affected, of {len(sent)}", "Doubled", "Lost", "Changed")
     versions = []
     for data in files:
         runs = {(r["delivery"], r["round"]): r for r in data["runs"] if "effects" in r}

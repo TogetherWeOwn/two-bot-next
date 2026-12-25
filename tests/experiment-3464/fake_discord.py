@@ -29,6 +29,7 @@ class Discord:
         self.log = []
         self.unknown = set()
         self.members = {m["user"]["id"]: json.loads(json.dumps(m)) for m in world["members"]}
+        self.gone = set()
         self.channels = {c["id"]: dict(c) for c in world["guild"]["channels"]}
         self.messages = {}
         self.answered = set()
@@ -47,6 +48,16 @@ class Discord:
             "user": {"id": user, "username": f"u{user}", "discriminator": "0", "avatar": None, "global_name": None},
             "roles": [], "joined_at": "2026-01-01T00:00:00.000000+00:00", "deaf": False, "mute": False,
             "flags": 0, "pending": False, "nick": None, "avatar": None})
+
+    def happened(self, kind, data):
+        """Keeps the member list in step with the joins and leaves that the gateway sends."""
+        with self.lock:
+            if kind == "GUILD_MEMBER_ADD":
+                self.members[data["user"]["id"]] = {k: v for k, v in data.items() if k != "guild_id"}
+                self.gone.discard(data["user"]["id"])
+            elif kind == "GUILD_MEMBER_REMOVE":
+                self.members.pop(data["user"]["id"], None)
+                self.gone.add(data["user"]["id"])
 
     def handle(self, method, path, body):
         """Returns (status, payload). Mutations are appended to `calls`."""
@@ -95,6 +106,8 @@ class Discord:
             if path == g + "/members":
                 return 200, list(self.members.values()), False
             if m := hit(re.escape(g) + r"/members/(\d+)"):
+                if m[1] in self.gone:
+                    return 404, {"code": 10007, "message": "Unknown Member"}, False
                 return 200, self.member(m[1]), False
             if hit(r"/users/\d+"):
                 return 200, self.member(path.split("/")[2])["user"], False
