@@ -2,7 +2,7 @@
 //! checkpoints never wait for this writer.
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -17,6 +17,7 @@ use twilight_model::gateway::{
 };
 use twilight_model::id::Id;
 use two_bot_core::{gateway_session::GatewaySession, voice_rooms::VoiceRoom};
+use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_cutover::guild_dispatch_capture::event_identity::{
     self, EventIdentity, Gaps, Incoming, Place, Stretch,
 };
@@ -26,8 +27,12 @@ const BATCH: usize = 256;
 const CADENCE: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// The saved position. This writer starts before it is known.
+type Gateway = Arc<OnceLock<GatewaySessionStore>>;
+
 #[derive(Clone)]
 pub struct Capture {
+    gateway: Gateway,
     guild: u64,
     sender: mpsc::Sender<Row>,
     dropped: Arc<AtomicU64>,
@@ -212,8 +217,10 @@ impl Capture {
         let dropped = Arc::new(AtomicU64::new(0));
         let health = CaptureHealth::new("voice_presence");
         let writer = CaptureWriter(health.clone());
+        let gateway = Gateway::default();
         let task = tokio::spawn(write_loop(
             pool,
+            Arc::clone(&gateway),
             guild,
             receiver,
             dropped.clone(),
@@ -221,6 +228,7 @@ impl Capture {
             writer,
         ));
         let capture = Self {
+            gateway,
             guild,
             sender,
             dropped,
@@ -232,6 +240,11 @@ impl Capture {
 
     pub fn health(&self) -> CaptureHealth {
         self.health.clone()
+    }
+
+    /// From now on, rows are written only while the record is as `store` left it.
+    pub fn follow(&self, store: GatewaySessionStore) {
+        let _ = self.gateway.set(store);
     }
 
     pub fn gateway(&self, event: &Event, checkpoint: &GatewaySession) {
@@ -410,6 +423,7 @@ pub async fn rollup(
 
 async fn write_loop(
     pool: PgPool,
+    gateway: Gateway,
     guild: u64,
     mut receiver: mpsc::Receiver<Row>,
     dropped: Arc<AtomicU64>,
@@ -430,19 +444,29 @@ async fn write_loop(
                     let Ok(row) = receiver.try_recv() else { break };
                     batch.push(row);
                 }
-                flush(&pool, &guild, &mut batch, &mut stretch, &dropped, &writer.0).await;
+                flush(&pool, &gateway, &guild, &mut batch, &mut stretch, &dropped, &writer.0).await;
             }
         }
     }
     receiver.close();
     while receiver.recv_many(&mut batch, BATCH).await != 0 {
-        flush(&pool, &guild, &mut batch, &mut stretch, &dropped, &writer.0).await;
+        flush(
+            &pool,
+            &gateway,
+            &guild,
+            &mut batch,
+            &mut stretch,
+            &dropped,
+            &writer.0,
+        )
+        .await;
     }
     writer.0.retire();
 }
 
 async fn flush(
     pool: &PgPool,
+    gateway: &Gateway,
     guild: &str,
     batch: &mut Vec<Row>,
     stretch: &mut Stretch,
@@ -451,7 +475,9 @@ async fn flush(
 ) {
     let mut lost = dropped.swap(0, Ordering::Relaxed);
     if !batch.is_empty() {
-        match tokio::time::timeout(WRITE_TIMEOUT, insert(pool, guild, batch, stretch)).await {
+        match tokio::time::timeout(WRITE_TIMEOUT, insert(pool, gateway, guild, batch, stretch))
+            .await
+        {
             Ok(Ok(lag)) => {
                 health.committed();
                 if let Some(lag) = lag {
@@ -467,7 +493,7 @@ async fn flush(
         batch.clear();
     } else if health.pending() {
         if let Ok(Ok(_)) =
-            tokio::time::timeout(WRITE_TIMEOUT, insert(pool, guild, &[], stretch)).await
+            tokio::time::timeout(WRITE_TIMEOUT, insert(pool, gateway, guild, &[], stretch)).await
         {
             health.committed();
         }
@@ -479,13 +505,18 @@ async fn flush(
 
 async fn insert(
     pool: &PgPool,
+    gateway: &Gateway,
     guild: &str,
     batch: &[Row],
     stretch: &mut Stretch,
 ) -> Result<Option<f64>, sqlx::Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
+    let mut tx = match gateway.get() {
+        Some(store) => store.hold_record().await?,
+        None => {
+            pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .await?
+        }
+    };
     sqlx::query("SET LOCAL statement_timeout = '3s'")
         .execute(&mut *tx)
         .await?;
@@ -613,7 +644,12 @@ pub(crate) fn invalidation(logs: &tracing_capture::Capture, member: &str) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use two_bot_cutover::{db::CutoverDb, privacy};
+    use two_bot_core::gateway_funnel::FunnelBatch;
+    use two_bot_cutover::{
+        db::CutoverDb,
+        member_erasure::{erase_member, ErasureMode},
+        privacy,
+    };
     use two_bot_testsupport::TestDatabase;
 
     const GUILD: u64 = 100_000_000_000_000_001;
@@ -632,6 +668,7 @@ mod tests {
         health.committed();
         let dropped = Arc::default();
         let capture = Capture {
+            gateway: Gateway::default(),
             guild: GUILD,
             sender,
             dropped,
@@ -728,6 +765,7 @@ mod tests {
         let mut stretch = Stretch::default();
         flush(
             &pool,
+            &Gateway::default(),
             "1",
             &mut batch,
             &mut stretch,
@@ -744,6 +782,7 @@ mod tests {
         let health = CaptureHealth::new("voice_presence");
         flush(
             &pool,
+            &Gateway::default(),
             "1",
             &mut Vec::new(),
             &mut stretch,
@@ -786,6 +825,7 @@ mod tests {
         let guild = GUILD.to_string();
         let (sender, mut receiver) = mpsc::channel(3);
         let capture = Capture {
+            gateway: Gateway::default(),
             guild: GUILD,
             sender,
             dropped: Arc::default(),
@@ -819,8 +859,9 @@ mod tests {
         let mut rows = Vec::new();
         assert_eq!(receiver.recv_many(&mut rows, 4).await, 3);
         assert!(!serde_json::to_string(&rows).unwrap().contains("sentinel"));
+        let unknown = Gateway::default();
         let stretch = &mut Stretch::default();
-        assert!(insert(db.pool(), &guild, &rows, stretch)
+        assert!(insert(db.pool(), &unknown, &guild, &rows, stretch)
             .await
             .unwrap()
             .is_some());
@@ -839,33 +880,34 @@ mod tests {
         privacy::lock_analytics_settings(&mut settings, &guild)
             .await
             .expect("hold settings");
-        let (inserted, ()) = tokio::join!(insert(db.pool(), &guild, &rows, stretch), async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype = 'advisory'
+        let (inserted, ()) =
+            tokio::join!(insert(db.pool(), &unknown, &guild, &rows, stretch), async {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype = 'advisory'
                      AND NOT granted AND database =
                          (SELECT oid FROM pg_database WHERE datname = current_database()))",
-                )
-                .fetch_one(db.pool())
+                    )
+                    .fetch_one(db.pool())
+                    .await
+                    .expect("observe advisory wait")
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
                 .await
-                .expect("observe advisory wait")
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("capture reached settings lock");
-            privacy::opt_out_member(&db, &guild, MEMBER, "fixture")
-                .await
-                .expect("opt out");
-            settings.commit().await.expect("release settings");
-        });
+                .expect("capture reached settings lock");
+                privacy::opt_out_member(&db, &guild, MEMBER, "fixture")
+                    .await
+                    .expect("opt out");
+                settings.commit().await.expect("release settings");
+            });
         assert_eq!(inserted.expect("capture completed after opt-out"), None);
         privacy::opt_back_in(&db, &guild, MEMBER)
             .await
             .expect("opt in");
         assert_eq!(
-            insert(db.pool(), &guild, &rows, stretch)
+            insert(db.pool(), &unknown, &guild, &rows, stretch)
                 .await
                 .expect("pre-opt-out rows"),
             None
@@ -874,6 +916,7 @@ mod tests {
         assert!(!health.healthy());
         flush(
             db.pool(),
+            &unknown,
             &guild,
             &mut rows,
             stretch,
@@ -905,6 +948,29 @@ mod tests {
             .await
             .expect("only allowed family");
         assert_eq!(families, ["VOICE_STATE_UPDATE"]);
+
+        // The same frame, but the member is erased while it waits.
+        let store = GatewaySessionStore::new(db.pool().clone(), guild.clone(), 0);
+        store
+            .commit_dispatch(&cursor, FunnelBatch::default())
+            .await
+            .expect("saved position");
+        let (close, drained) = watch::channel(false);
+        let (capture, worker) = Capture::start(GUILD, db.pool().clone(), drained, Gaps::default());
+        capture.follow(store);
+        let mode = ErasureMode::Execute { actor: "fixture" };
+        erase_member(db.pool(), &guild, MEMBER, mode)
+            .await
+            .expect("erasure");
+        cursor.sequence += 1;
+        capture.gateway(&voice, &cursor);
+        close.send_replace(true);
+        worker.await.expect("writer drained");
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store")
+            .fetch_one(db.pool())
+            .await
+            .expect("rows after the erasure");
+        assert_eq!(left, 0);
         fixture.close().await.expect("drop disposable database");
     }
 }

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{types::Json, PgPool};
+use sqlx::types::Json;
 use std::{
     collections::HashMap,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -15,6 +15,7 @@ use twilight_model::{
 };
 use two_bot_core::metrics::{self, ChannelActivityDropReason, Metrics};
 use two_bot_cutover::{
+    gateway_session::GatewaySessionStore,
     guild_dispatch_capture::event_identity::{self, EventIdentity, Gaps, Incoming, Place, Stretch},
     privacy::lock_analytics_settings,
     retention::ANALYTICS_RAW_RETENTION_DAYS,
@@ -139,8 +140,9 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Rows are written only while the record is as `gateway` left it.
     pub fn start(
-        pool: PgPool,
+        gateway: GatewaySessionStore,
         guild: u64,
         flag: Option<&str>,
         gaps: Gaps,
@@ -154,7 +156,7 @@ impl Capture {
         let health = CaptureHealth::new("channel_activity");
         let writer = CaptureWriter(health.clone());
         let task = tokio::spawn(write_batches(
-            pool,
+            gateway,
             guild.to_string(),
             receiver,
             metrics,
@@ -344,7 +346,7 @@ fn row(
 }
 
 async fn write_batches(
-    pool: PgPool,
+    gateway: GatewaySessionStore,
     guild: String,
     mut receiver: mpsc::Receiver<Row>,
     metrics: &Metrics,
@@ -354,7 +356,7 @@ async fn write_batches(
     let mut stretch = Stretch::default();
     while writer.0.pending() && receiver.is_empty() && !receiver.is_closed() {
         let probe =
-            tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &[], &mut stretch)).await;
+            tokio::time::timeout(WRITE_TIMEOUT, insert(&gateway, &guild, &[], &mut stretch)).await;
         if matches!(probe, Ok(Ok(()))) {
             writer.0.committed();
         } else {
@@ -363,7 +365,8 @@ async fn write_batches(
     }
     while receive_batch(&mut receiver, &mut rows).await {
         let result =
-            tokio::time::timeout(WRITE_TIMEOUT, insert(&pool, &guild, &rows, &mut stretch)).await;
+            tokio::time::timeout(WRITE_TIMEOUT, insert(&gateway, &guild, &rows, &mut stretch))
+                .await;
         if matches!(result, Ok(Ok(()))) {
             writer.0.committed();
         } else {
@@ -400,14 +403,12 @@ async fn receive_batch(receiver: &mut mpsc::Receiver<Row>, rows: &mut Vec<Row>) 
 }
 
 async fn insert(
-    pool: &PgPool,
+    gateway: &GatewaySessionStore,
     guild: &str,
     rows: &[Row],
     stretch: &mut Stretch,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
+    let mut tx = gateway.hold_record().await?;
     lock_analytics_settings(&mut tx, guild).await?;
     event_identity::take_turns(&mut tx, guild).await?;
     let names: Vec<_> = rows.iter().map(|row| row.event_type.name()).collect();
@@ -465,6 +466,7 @@ mod tests {
     use serde_json::{json, Value};
     use std::pin::pin;
 
+    use sqlx::PgPool;
     use tokio::time::Instant;
     use two_bot_cutover::{
         privacy::{opt_out_member, set_analytics_settings},
@@ -542,9 +544,10 @@ mod tests {
 
     async fn exercise(pool: PgPool) {
         let guild = GUILD.parse().unwrap();
-        assert!(Capture::start(pool.clone(), guild, None, Gaps::default()).is_none());
-        assert!(Capture::start(pool.clone(), guild, Some("true"), Gaps::default()).is_none());
-        let start = || Capture::start(pool.clone(), guild, Some("1"), Gaps::default()).unwrap();
+        let gateway = GatewaySessionStore::new(pool.clone(), GUILD.to_owned(), 0);
+        assert!(Capture::start(gateway.clone(), guild, None, Gaps::default()).is_none());
+        assert!(Capture::start(gateway.clone(), guild, Some("true"), Gaps::default()).is_none());
+        let start = || Capture::start(gateway.clone(), guild, Some("1"), Gaps::default()).unwrap();
         let now = time::OffsetDateTime::now_utc();
         let at = now.unix_timestamp() * 1_000;
         let frames: Vec<(Kind, Value)> =

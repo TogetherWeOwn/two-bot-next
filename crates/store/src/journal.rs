@@ -15,6 +15,10 @@
 //!   a pre-image; without it a delete is unrestorable and an update is
 //!   irreversible. Inserts carry none: rollback of an insert is the row's
 //!   deletion, and there is no prior state to keep.
+//! * [`JournalOp::MilestoneMove`]: an `events` milestone that moved to an earlier
+//!   message or visit. It is not an update that can be undone: the backup has
+//!   the old value and the live row has the right one, so the entry holds only
+//!   the row id and copies no member data.
 //! * [`record`]: appends the entry to `rollback_journal` and advances that
 //!   table's watermark in the same transaction, so a committed write is
 //!   always journaled and the watermark never runs ahead of the journal.
@@ -108,13 +112,17 @@ pub fn is_covered(table: &str) -> bool {
     COVERED_TABLES.contains(&table)
 }
 
-/// The write operation a journal row records. Serializes to the exact
-/// strings the `rollback_journal.op` CHECK constraint admits.
+/// The write operation a journal row records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalOp {
     Insert,
     Update,
     Delete,
+    /// An `events` milestone moved to an earlier message or visit. Read the row
+    /// from the live database, as for an insert. There is nothing to undo.
+    /// Stored as an `update` without a pre-image, which no other entry can be:
+    /// the CHECK constraint has no fourth name.
+    MilestoneMove,
 }
 
 impl JournalOp {
@@ -123,13 +131,14 @@ impl JournalOp {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Insert => "insert",
-            Self::Update => "update",
+            Self::Update | Self::MilestoneMove => "update",
             Self::Delete => "delete",
         }
     }
 
-    /// Parse back exactly what [`JournalOp::as_str`] emits; anything else
-    /// (including case variants and padding) is refused.
+    /// Parse a name that the CHECK constraint admits; anything else (including
+    /// case variants and padding) is refused. [`entries_since`] tells an update
+    /// from a [`JournalOp::MilestoneMove`].
     pub fn parse(value: &str) -> Result<Self, JournalError> {
         match value {
             "insert" => Ok(Self::Insert),
@@ -142,7 +151,8 @@ impl JournalOp {
 
 /// One write to journal. `row_identity` pins the affected row (a primary key
 /// or a stable `part:part` composite from [`identity`]); `pre_image` is the
-/// row's pre-write JSON snapshot, required for updates and deletes.
+/// row's pre-write JSON snapshot, required for updates and deletes, and refused
+/// for a milestone move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalEntry {
     pub table_name: String,
@@ -152,8 +162,22 @@ pub struct JournalEntry {
 }
 
 impl JournalEntry {
+    /// The entry for a stored milestone that moved to an earlier message or
+    /// visit. Record it in the transaction that moves the row, and let an error
+    /// fail that transaction: a rollback can lose a move that has no entry.
+    #[must_use]
+    pub fn milestone_move(event_id: i64) -> Self {
+        Self {
+            table_name: "events".to_owned(),
+            row_identity: event_id.to_string(),
+            op: JournalOp::MilestoneMove,
+            pre_image: None,
+        }
+    }
+
     /// Check the entry before it touches the database: non-empty table and
-    /// identity, covered table, and a pre-image wherever rollback needs one.
+    /// identity, covered table, and a pre-image wherever rollback needs one. A
+    /// milestone move is an `events` row id and nothing else.
     pub fn validate(&self) -> Result<(), JournalError> {
         if self.table_name.trim().is_empty() || self.row_identity.trim().is_empty() {
             return Err(JournalError::Invalid("table and row identity are required"));
@@ -175,6 +199,19 @@ impl JournalEntry {
                 } else {
                     Err(JournalError::Invalid(
                         "updates and deletes require a pre-image",
+                    ))
+                }
+            }
+            JournalOp::MilestoneMove => {
+                let id = self.row_identity.parse::<i64>();
+                if self.table_name == "events"
+                    && id.is_ok_and(|id| id > 0 && id.to_string() == self.row_identity)
+                    && self.pre_image.is_none()
+                {
+                    Ok(())
+                } else {
+                    Err(JournalError::Invalid(
+                        "a milestone move is an events row id without a pre-image",
                     ))
                 }
             }
@@ -214,9 +251,15 @@ pub enum JournalError {
 /// Append `entry` and advance its table watermark atomically. The returned
 /// id is the entry's journal sequence; the table watermark equals it unless
 /// a concurrent writer committed a later row first, in which case the
-/// watermark holds that later id and stays monotonic either way.
+/// watermark holds that later id and stays monotonic either way. A milestone
+/// move is refused: it belongs in the transaction that moves the row.
 pub async fn record(pool: &Pool<Postgres>, entry: &JournalEntry) -> Result<i64, JournalError> {
     entry.validate()?;
+    if entry.op == JournalOp::MilestoneMove {
+        return Err(JournalError::Invalid(
+            "a milestone move is recorded with record_in",
+        ));
+    }
     let mut tx = pool.begin().await?;
     let id = record_in(&mut tx, entry).await?;
     tx.commit().await?;
@@ -379,6 +422,8 @@ pub async fn restorable_point(pool: &Pool<Postgres>) -> Result<i64, JournalError
 /// Every journal row for `table` after `since_id`, in journal order. This is
 /// the replay input: applying these rows (inserts re-applied, updates and
 /// deletes restored from pre-images) reconciles the table to the watermark.
+/// A [`JournalOp::MilestoneMove`] has no pre-image: read the row from the live
+/// database. A row that [`JournalEntry::validate`] refuses fails the read.
 pub async fn entries_since(
     pool: &Pool<Postgres>,
     table: &str,
@@ -396,12 +441,23 @@ pub async fn entries_since(
     .await?;
     rows.into_iter()
         .map(|(id, table_name, row_identity, op, pre_image)| {
-            Ok(JournalRow {
-                id,
+            let op = match JournalOp::parse(&op)? {
+                JournalOp::Update if pre_image.is_none() => JournalOp::MilestoneMove,
+                op => op,
+            };
+            let entry = JournalEntry {
                 table_name,
                 row_identity,
-                op: JournalOp::parse(&op)?,
+                op,
                 pre_image,
+            };
+            entry.validate()?;
+            Ok(JournalRow {
+                id,
+                table_name: entry.table_name,
+                row_identity: entry.row_identity,
+                op: entry.op,
+                pre_image: entry.pre_image,
             })
         })
         .collect()
@@ -457,6 +513,41 @@ mod tests {
                 table_name: "pg_stat_activity".to_owned(),
                 ..base.clone()
             },
+        ] {
+            assert!(bad.validate().is_err(), "entry must refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_milestone_move_is_an_events_row_id_and_nothing_else() {
+        let moved = JournalEntry::milestone_move(42);
+        assert!(moved.validate().is_ok());
+        for bad in [
+            JournalEntry {
+                op: JournalOp::Update,
+                ..moved.clone()
+            },
+            JournalEntry {
+                op: JournalOp::Delete,
+                ..moved.clone()
+            },
+            JournalEntry {
+                table_name: "members".to_owned(),
+                ..moved.clone()
+            },
+            JournalEntry {
+                row_identity: "042".to_owned(),
+                ..moved.clone()
+            },
+            JournalEntry {
+                row_identity: identity(&["42", "123"]),
+                ..moved.clone()
+            },
+            JournalEntry {
+                pre_image: Some("{}".to_owned()),
+                ..moved.clone()
+            },
+            JournalEntry::milestone_move(0),
         ] {
             assert!(bad.validate().is_err(), "entry must refuse {bad:?}");
         }

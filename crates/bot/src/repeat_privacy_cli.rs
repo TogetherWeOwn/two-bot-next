@@ -64,6 +64,12 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
                 "operator erasures to repeat by hand\t{}",
                 repeated.operator_erasures
             );
+            if repeated.kept_opt_outs > 0 {
+                println!(
+                    "opt-outs that stay although the previous database does not have them\t{}",
+                    repeated.kept_opt_outs
+                );
+            }
             println!(
                 "{}",
                 if execute {

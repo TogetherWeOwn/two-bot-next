@@ -56,9 +56,9 @@ impl Bot {
                     .expect("lifecycle commit");
             }
             Path::ChannelActivity => {
+                let store = GatewaySessionStore::new(self.pool.clone(), GUILD.to_string(), 0);
                 let (capture, writer) =
-                    Capture::start(self.pool.clone(), GUILD, Some("1"), Default::default())
-                        .unwrap();
+                    Capture::start(store, GUILD, Some("1"), Default::default()).unwrap();
                 let (id, at) = (&session.session_id, session.updated_at_ms);
                 assert!(capture.observe(Kind::MessageUpdate, &text, id, session.sequence, at));
                 drop(capture);

@@ -165,6 +165,9 @@ Nine endpoint families share one vocabulary
   page (`backfill-metadata --protected-history`) is the exception: it commits
   its own per-channel cursor in family `history-metadata:<guild>:<channel>`
   (see [Production](#production) below).
+- Families `late-message:<guild>:<events row id>:<message time in ms>` are not
+  cursors. Each is a message that waits for its milestone, with its channel as the
+  cursor. The gateway writes and deletes them (see [backup.md](backup.md)).
 - The `member_catchup_cursors` table has no code reader or writer; the
   `members` row in `backfill_cursors` is not a resume point.
 - The `backfill_cursors` SQL is byte-for-byte the acceptance target's

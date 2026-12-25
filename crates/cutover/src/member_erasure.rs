@@ -357,6 +357,19 @@ pub async fn has_unresolved_guild_guards(
     Ok(false)
 }
 
+fn record_lock(guild: &str) -> String {
+    format!("member_erasure:{guild}")
+}
+
+/// Let no erasure run in this server until the transaction ends. Waits for one that does.
+pub(crate) async fn hold_off(tx: &mut PgConnection, guild: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(record_lock(guild))
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 /// Execute takes bounded locks before counting so concurrent inserts/updates
 /// cannot slip between count and delete. Child tables precede parents in the
 /// plan; execute rejects any count mismatch and rolls back, including audit.
@@ -395,6 +408,11 @@ pub async fn erase_member(
         .await?;
     let plan = plan();
     if matches!(mode, ErasureMode::Execute { .. }) {
+        // Before the tables, so that a bot can still finish what it holds this for.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(record_lock(guild))
+            .execute(&mut *tx)
+            .await?;
         let mut tables: Vec<&str> = plan
             .tables
             .iter()

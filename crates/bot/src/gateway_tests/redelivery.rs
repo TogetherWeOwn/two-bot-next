@@ -87,6 +87,15 @@ struct Connection {
 impl Connection {
     /// The real shard runner with every collector on. The mock sends READY and a leave, then `dispatches`.
     async fn open(pool: &PgPool, dispatches: Vec<(&'static str, Value)>) -> Self {
+        Self::open_with(pool, dispatches, GatewaySessionStore::clone).await
+    }
+
+    /// `for_activity` picks the store of the activity writer. The bot has one store for everything.
+    async fn open_with(
+        pool: &PgPool,
+        dispatches: Vec<(&'static str, Value)>,
+        for_activity: impl FnOnce(&GatewaySessionStore) -> GatewaySessionStore,
+    ) -> Self {
         ensure_crypto_provider();
         let guild: u64 = GUILD.parse().unwrap();
         let last = dispatches.len() as u64 + 2;
@@ -97,7 +106,7 @@ impl Connection {
             .collect();
         let mut mock =
             MockGateway::scripted_with_dispatches(false, false, None, false, packets).await;
-        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0).with_resume_policy(
+        let store = store(pool).with_resume_policy(
             two_bot_core::gateway_session::ResumePolicy::for_bootstrap(Some("ws://127.0.0.1:1")),
         );
         let (drained, closed) = tokio::sync::watch::channel(false);
@@ -105,9 +114,14 @@ impl Connection {
         let gaps = || state.fact_capture.gaps();
         let (capture, presence_writer) =
             two_bot::event_capture::Capture::start(guild, pool.clone(), closed, gaps());
-        let (activity, activity_writer) =
-            two_bot::channel_activity::Capture::start(pool.clone(), guild, Some("1"), gaps())
-                .unwrap();
+        capture.follow(store.clone());
+        let (activity, activity_writer) = two_bot::channel_activity::Capture::start(
+            for_activity(&store),
+            guild,
+            Some("1"),
+            gaps(),
+        )
+        .unwrap();
         state.capture = Some(capture);
         state.channel_activity = Some(activity);
         state.capture_guild = GUILD.parse().ok();
@@ -271,7 +285,8 @@ async fn a_reaction_after_a_clear_counts_whichever_is_saved_first() {
                 reaction.clone(),
                 elsewhere,
             ];
-            let connection = Connection::open(db.pool(), events).await;
+            // In one store the reactions wait for a commit that is running, so this one has two.
+            let connection = Connection::open_with(db.pool(), events, |_| store(db.pool())).await;
             wait_until(saved_first, async || {
                 counts(db.pool()).await.contains_key(saved_first)
             })
@@ -287,9 +302,13 @@ async fn a_reaction_after_a_clear_counts_whichever_is_saved_first() {
     }
 }
 
+fn store(pool: &PgPool) -> GatewaySessionStore {
+    GatewaySessionStore::new(pool.clone(), GUILD.into(), 0)
+}
+
 fn start_activity(pool: &PgPool) -> (two_bot::channel_activity::Capture, JoinHandle<()>) {
     let guild = GUILD.parse().unwrap();
-    two_bot::channel_activity::Capture::start(pool.clone(), guild, Some("1"), Default::default())
+    two_bot::channel_activity::Capture::start(store(pool), guild, Some("1"), Default::default())
         .unwrap()
 }
 

@@ -15,6 +15,10 @@ use crate::automod_runtime::{
 };
 pub use crate::automod_runtime::{CompletionKind, StoredOutcome};
 
+/// The longest that one bot waits while another one checks the same message. The check is
+/// one statement after the claim, so it usually takes a few milliseconds.
+const VERDICT_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Debug, Clone)]
 pub struct AutomodStore {
     pool: PgPool,
@@ -122,7 +126,24 @@ impl AutomodStore {
         Self { pool }
     }
 
+    /// Claim a delivery. Next to another bot, that one can be checking the same message at
+    /// this moment. It may not be able to save the message, so this bot has to count it too
+    /// and needs the verdict (#3507). A bot that ended in between left none.
     pub async fn claim(&self, key: &DeliveryKey) -> Result<ClaimResult, sqlx::Error> {
+        let started = tokio::time::Instant::now();
+        loop {
+            if let Some(result) = self.try_claim(key).await? {
+                return Ok(result);
+            }
+            if started.elapsed() >= VERDICT_MAX {
+                return Ok(ClaimResult::InFlight);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `None` while the bot that has the claim is still checking the message.
+    async fn try_claim(&self, key: &DeliveryKey) -> Result<Option<ClaimResult>, sqlx::Error> {
         let inserted: Option<(String,)> = sqlx::query_as(
             "INSERT INTO automod_delivery_claims
                (guild_id, message_id, delivery_kind, dry_run, request_hash)
@@ -137,10 +158,10 @@ impl AutomodStore {
         .fetch_optional(&self.pool)
         .await?;
         if let Some((token,)) = inserted {
-            return Ok(ClaimResult::Acquired(DeliveryClaim {
+            return Ok(Some(ClaimResult::Acquired(DeliveryClaim {
                 key: key.clone(),
                 token: token.into(),
-            }));
+            })));
         }
         let row: Option<ClaimRow> = sqlx::query_as(
             "SELECT result_json, matched_filter, matched_guild_id, matched_channel_id,
@@ -156,8 +177,9 @@ impl AutomodStore {
         .bind(&key.request_hash)
         .fetch_optional(&self.pool)
         .await?;
-        match row {
-            Some((Some(result), _, _, _, _, _, _)) => Ok(ClaimResult::Replayed(result.0)),
+        Ok(Some(match row {
+            None | Some((None, None, ..)) => return Ok(None),
+            Some((Some(result), ..)) => ClaimResult::Replayed(result.0),
             Some((
                 None,
                 Some(filter_name),
@@ -171,7 +193,7 @@ impl AutomodStore {
                     // An unrecognised stored name is replayable state
                     // corruption, never an invented match: block the retry
                     // for explicit reconciliation instead of accepting fresh.
-                    return Ok(ClaimResult::InFlight);
+                    return Ok(Some(ClaimResult::InFlight));
                 };
                 let matched = AutomodMatch {
                     subject: MessageSubject {
@@ -204,18 +226,18 @@ impl AutomodStore {
                 .fetch_optional(&self.pool)
                 .await?;
                 match rotated {
-                    Some((token,)) => Ok(ClaimResult::Preserved(
+                    Some((token,)) => ClaimResult::Preserved(
                         DeliveryClaim {
                             key: key.clone(),
                             token: token.into(),
                         },
                         matched,
-                    )),
-                    None => Ok(ClaimResult::InFlight),
+                    ),
+                    None => ClaimResult::InFlight,
                 }
             }
-            _ => Ok(ClaimResult::InFlight),
-        }
+            _ => ClaimResult::InFlight,
+        }))
     }
 
     /// Preserve a pre-count match decision on the winning claim. The gateway

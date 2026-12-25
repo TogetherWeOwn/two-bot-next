@@ -54,6 +54,7 @@ pub mod retention;
 pub mod retention_alerts;
 pub mod rollback_candidate;
 pub mod rollback_delta;
+mod rollback_erasures;
 pub mod rollback_import;
 pub mod self_role_store;
 pub mod settings;

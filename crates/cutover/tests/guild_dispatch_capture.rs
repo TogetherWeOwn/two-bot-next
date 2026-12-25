@@ -190,14 +190,6 @@ async fn exercise(pool: PgPool) {
 /// checkpoint, with pending batched activity riding the next dispatch or a
 /// final standalone flush. Returns once the cursor covers the last frame.
 async fn feed(store: &GatewaySessionStore, frames: &[Frame], session: &mut GatewaySession) {
-    try_feed(store, frames, session).await.unwrap();
-}
-
-async fn try_feed(
-    store: &GatewaySessionStore,
-    frames: &[Frame],
-    session: &mut GatewaySession,
-) -> Result<(), sqlx::Error> {
     let mut activity = Vec::new();
     for (kind, fields, _, _) in frames {
         let text = frame_text(fields, GUILD);
@@ -218,12 +210,12 @@ async fn try_feed(
                     ..Default::default()
                 }),
             )
-            .await?;
+            .await
+            .unwrap();
     }
     if !activity.is_empty() {
-        store.commit_activity(session, activity).await?;
+        store.commit_activity(session, activity).await.unwrap();
     }
-    Ok(())
 }
 
 fn is_voice(kind: &str) -> bool {
@@ -372,9 +364,8 @@ async fn only_the_newest_connection_stores_what_can_happen_twice() {
         for frame in [ban("GUILD_BAN_REMOVE"), ban("GUILD_BAN_ADD")] {
             one.updated_at_ms += 10;
             two.updated_at_ms += 10;
-            let refused = try_feed(&first, std::slice::from_ref(&frame), &mut one).await;
-            let reason = refused.unwrap_err().to_string();
-            assert!(reason.contains("record changed from outside"), "{reason}");
+            // The older bot goes on, but only its messages are saved.
+            feed(&first, std::slice::from_ref(&frame), &mut one).await;
             feed(&second, &[frame], &mut two).await;
         }
         assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, 3);

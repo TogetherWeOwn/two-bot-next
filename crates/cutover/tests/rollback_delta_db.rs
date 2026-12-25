@@ -32,3 +32,19 @@ fn cli_refuses_missing_and_future_since_without_a_database() {
         );
     }
 }
+
+/// A backup file that cannot be used must not turn into an export by time.
+#[test]
+fn cli_refuses_an_unusable_backup_without_a_database() {
+    let not_a_backup = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    for backup in ["", "/nonexistent/backup.ndjson.gz", not_a_backup] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rollback-delta"))
+            .args(["--since", "2026-01-01T00:00:00Z", "--backup", backup])
+            .output()
+            .expect("rollback-delta binary");
+        assert_eq!(output.status.code(), Some(2), "{backup:?}");
+        assert!(output.stdout.is_empty(), "{backup:?}");
+        let message = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        assert!(message.contains("backup"), "{backup:?}: {message}");
+    }
+}

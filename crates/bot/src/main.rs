@@ -716,6 +716,9 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         gateway_url.as_deref(),
                     ))
                     .with_refresh_pool(pool.clone());
+                    if let Some(capture) = &capture {
+                        capture.follow(store.clone());
+                    }
                     let load_checkpoint = async {
                         logging::time_startup(
                             "checkpoint_boot_state",
@@ -1011,7 +1014,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     let capture_flag = std::env::var("TWO_EVENT_STORE_CHANNEL_ACTIVITY").ok();
                     let (channel_activity, capture_worker) =
                         two_bot::channel_activity::Capture::start(
-                            db.pool().clone(),
+                            store.clone(),
                             guild_id,
                             capture_flag.as_deref(),
                             community_jobs::CaptureSpan::global().gaps(),

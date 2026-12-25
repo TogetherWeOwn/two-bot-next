@@ -415,23 +415,42 @@ async fn an_answer_acts_only_on_whoever_gives_it_in_this_server() {
     fixture.close().await;
 }
 
+/// The bot tells a member who is opted out that they are, whenever they ask to be. A
+/// rollback import can only know that by the time of the opt-out, so that is all that
+/// changes. Whoever wants to go on counting asks for nothing.
 #[tokio::test]
-async fn an_opted_out_member_is_not_asked_and_an_old_question_changes_nothing() {
+async fn an_opted_out_member_is_not_asked_and_only_the_time_of_the_opt_out_changes() {
     let fixture = Fixture::new(Some(START), Some(STAFF_CHANNEL), Vec::new()).await;
     fixture.command("opt-out", START_MS - 1).await;
     assert!(fixture.blocked(MEMBER).await);
-    let before = fixture.everything_stored().await;
+    let stored = || async {
+        let since: time::OffsetDateTime =
+            sqlx::query_scalar("SELECT opted_out_at FROM privacy_opt_outs")
+                .fetch_one(fixture.test_db.pool())
+                .await
+                .unwrap();
+        let mut others = fixture.everything_stored().await;
+        others.retain(|row| !row.starts_with("privacy_opt_outs "));
+        (since, others)
+    };
+    let (mut since, others) = stored().await;
 
-    let requests = fixture.command("opt-out", START_MS).await;
-    assert!(json(&requests[1]).get("components").is_none());
-    assert!(reply(&requests).contains("already opted out"));
+    let command = fixture.command("opt-out", START_MS).await;
+    assert!(json(&command[1]).get("components").is_none());
+    let mut answers = vec![("opt-out", command)];
+    let mut times = vec![stored().await];
     for button in ANSWERS {
-        let requests = fixture.press(MEMBER, button).await;
-        assert!(reply(&requests).contains("already opted out"), "{button}");
-        assert!(staff_posts(&requests).is_empty(), "{button}");
+        answers.push((button, fixture.press(MEMBER, button).await));
+        times.push(stored().await);
+    }
+    for ((asked, requests), (now, rows)) in answers.iter().zip(times) {
+        assert!(reply(requests).contains("already opted out"), "{asked}");
+        assert!(staff_posts(requests).is_empty(), "{asked}");
+        assert_eq!(now > since, *asked != PRIVACY_OPT_OUT_KEEP_ID, "{asked}");
+        assert_eq!(rows, others, "{asked}");
+        since = now;
     }
     assert!(fixture.blocked(MEMBER).await);
-    assert_eq!(fixture.everything_stored().await, before);
     fixture.close().await;
 }
 
