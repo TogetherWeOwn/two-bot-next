@@ -231,15 +231,22 @@ The bot starts with a fresh IDENTIFY when it has no usable checkpoint, when the
 checkpoint was last refreshed more than 15 minutes ago, or when the one-shot
 directive is armed. It also does so when Discord refuses the RESUME.
 
-One case loses votes even after an accepted RESUME. If an erasure, a restore or an
-import changed the record, the bot passes over replayed events that name anyone
-without a `members` row, and the cursor moves past them.
+Two cases lose votes even after an accepted RESUME, and the counter misses these too:
 
-A fresh IDENTIFY loses three groups of votes:
+- **Every restart.** A new process does not know which servers the bot is in, and only a
+  new session lists them. So once the replay is saved, the bot drops the resumed
+  connection and sends IDENTIFY. Votes cast between the end of the replay and the new
+  session are lost.
+- **A changed record.** If an erasure, a restore or an import changed the record, the bot
+  passes over replayed events that name anyone without a `members` row, and the cursor
+  moves past them.
+
+When the next start does not resume, three groups of votes are lost:
 
 - **Waiting in memory:** at most 127, normally from the last five seconds.
 - **Queued but not committed:** normally one save or none. With a slow database, the queue
-  holds up to 64 entries of at most 128 votes each. Reading pauses when it is full.
+  holds up to 64 saves of at most 128 votes each. Two more can be outside it: the one
+  being written and the one that did not fit. Reading pauses when the queue is full.
 - **Cast while the bot had no session:** these never arrived. Only the length of the
   outage limits them.
 
