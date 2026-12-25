@@ -5,8 +5,8 @@
 //! With `--member` it only ever writes the support hide. A member's Discord,
 //! website and analytics choices are theirs to clear.
 //!
-//! Without it, `--confirm-coverage` records that server staff have checked that
-//! every earlier request is on record, and `--withdraw-coverage` takes that back.
+//! Without it, `--confirm-coverage` records that every request server staff know
+//! of is on record, and `--withdraw-coverage` takes that back.
 //! Both services withhold their boards until coverage is confirmed. Neither
 //! option changes a hide.
 //!
@@ -30,8 +30,9 @@ const USAGE: &str = "Usage: leaderboard-support-hide --guild <ID> --member <ID> 
     Env: GUILD_ID (configured guild; --guild must match), TWO_DATABASE_URL.\n\
     Exit codes: 0 ok, 1 database failure, 2 usage or refused target.";
 
-const COVERAGE_WARNING: &str = "The count is not proof, even at zero: it cannot show a request nobody recorded.\n\
-    Confirm only after server staff have checked where members asked to be hidden and every request is on record.";
+const COVERAGE_WARNING: &str =
+    "The count is not proof, even at zero: it cannot show a request nobody recorded.\n\
+    Confirm only after every request that server staff know of is on record.";
 
 fn headline(apply: bool) -> &'static str {
     if apply {

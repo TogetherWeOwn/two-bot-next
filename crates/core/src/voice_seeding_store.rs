@@ -597,7 +597,7 @@ pub async fn replace_web_hides(
 }
 
 /// Support hides recorded for the guild, and whether staff confirmed that they
-/// cover every earlier request. The count alone never means coverage.
+/// cover every request staff know of. The count alone never means coverage.
 pub async fn support_coverage(pool: &PgPool, guild: u64) -> Result<(i64, bool), sqlx::Error> {
     sqlx::query_as(
         "SELECT (SELECT count(*) FROM leaderboard_hides WHERE guild_id = $1 AND source = 'support'),

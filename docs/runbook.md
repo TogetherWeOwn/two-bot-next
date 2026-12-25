@@ -3297,12 +3297,17 @@ Never skip either check, apply 0511 another way, or move website traffic by hand
 
 ### Confirm support coverage
 
-Hides that members asked staff for before this release were never recorded. Until
-server staff say that every one is on record, both services withhold every
-leaderboard, rank and count. An empty or short table is not proof.
+Hides that members asked staff for before this release were never recorded. Both
+services withhold every leaderboard, rank and count until staff record the requests
+they know of and an operator confirms coverage. An empty or short table does not show
+that nobody asked.
+
+Nobody has to search old tickets. A request that was never recorded and that staff do
+not know of can be missed. That member then shows on the boards, as before this release.
+A member can hide at any time on the website or in Discord.
 
 A server purge before migration 0516 deleted that server's Discord hides and left no
-trace, and no check of the support sources finds them again. So before the first
+trace, and the requests that staff know of do not show them. So before the first
 confirmation on a database that ran an earlier release, show that the bot never left
 this server since a Discord hide could be stored: the bot's own `joined_at` in the server, which Discord
 shows on its member profile, is earlier than
@@ -3320,31 +3325,17 @@ UPDATE web_contract_meta
 Its boards, ranks, Sparks board and profile voice line then stay closed in this
 database, also for members who never hid. Nothing can show who did.
 
-Only server staff who may already read those requests do the check. They keep the
-list where the requests are, and nothing from it goes into GitHub, chat, a log or
-a commit: no names, IDs, quotes or links. The Privacy owner names who checks. No
-member is asked to send a request again.
+Only server staff who may already read those requests make the list. They keep it
+where the requests are, and nothing from it goes into GitHub, chat, a log or a commit:
+no names, IDs, quotes or links. No member is asked to send a request again.
 
-1. List every place where staff could have received a request to be hidden, such
-   as tickets, staff inboxes and moderator notes. For each one, write down the
-   period it was in use and the period that can still be read.
-2. Read each place for its whole period, up to today. Note every request, and
-   every later message that withdraws it. The latest message counts. A member who
-   withdrew is not on the final list.
-3. Look for gaps: a place or period that was deleted, expired, cannot be opened
-   or was not read, a request without a clear member, or an unclear withdrawal.
-   **With any gap, stop. Leave coverage unconfirmed** and tell the Privacy owner
-   which period is missing. The boards stay unavailable. Do not guess, and do not
-   read a gap as "no request".
-4. Compare the final list with the stored choices. For each member on it, run the
-   [dry run](#hide-a-member-from-leaderboards) with `--hide`. It prints which hides
-   are stored. Where the support hide is missing, apply it. A hide from another
-   source does not replace it, because the member can clear that one alone. Where
-   a withdrawn request still has a support hide, apply `--clear`.
-5. A second member of staff repeats steps 1 to 4 from the sources, not from the
-   first list, and both lists must match. The Privacy owner agrees that the check
-   is complete.
-6. Dry run. It prints how many support hides are on record and whether coverage
+1. List every member whose request to be hidden staff know of. The latest message from
+   the member counts. A member who withdrew is not on the list.
+2. For each member on the list, run the [dry run](#hide-a-member-from-leaderboards) with
+   `--hide`. It prints which hides are stored. Where the support hide is missing, apply
+   it. A hide from another source does not replace it, because the member can clear that
+   one alone. Where a withdrawn request still has a support hide, apply `--clear`.
+3. Dry run. It prints how many support hides are on record and whether coverage
    is confirmed, and writes nothing:
 
    ```sh
@@ -3352,23 +3343,24 @@ member is asked to send a request again.
      --guild "$GUILD_ID" --confirm-coverage
    ```
 
-7. That count must equal the number of members on the final list. If it is lower,
-   go back to step 4. If it is higher, read the stored IDs with
-   `SELECT member_id FROM leaderboard_hides WHERE source = 'support'` and keep them
-   with the list. One that no request explains means a source was missed: that is a
-   gap, so stop as in step 3 and do not clear it. If the numbers match, run it again
-   with `--apply` (the live guild also needs `--allow-live-guild`).
-8. Verify. Run the dry run again: it must say `coverage: confirmed`. Look up one
-   member from the list on both services: nobody else may see them. If the final
-   list is empty, check only that both services show their boards again. Zero is
-   valid because two people read every source, never because the count says so.
+4. That count must equal the number of members on the list. If it is lower, go back to
+   step 2. If it is higher, read the stored IDs with
+   `SELECT member_id FROM leaderboard_hides WHERE source = 'support'` and add the missing
+   members to the list. Do not clear a hide because nobody remembers the request.
+5. When the numbers match, run step 3 again with `--apply` (the live guild also needs
+   `--allow-live-guild`).
+6. Verify. Run the dry run again: it must say `coverage: confirmed`. Look up one
+   member from the list on both services: nobody else may see them. If the list is
+   empty, check only that both services show their boards again.
 
-Record only the sources and periods checked, the two counts, the gaps and who
-agreed, in the place the Privacy owner chooses.
+Record only the two counts and who confirmed, and keep them with the list.
+
+When a missed request turns up later, [hide that member](#hide-a-member-from-leaderboards)
+at once. Do not withdraw coverage for it, because that closes the boards for everyone.
 
 To withhold everything again, run the same command with `--withdraw-coverage`,
-first without and then with `--apply`. Do it as soon as a missed request turns
-up. It changes no hide, and clearing or adding a hide never changes coverage.
+first without and then with `--apply`. It changes no hide, and clearing or adding a
+hide never changes coverage.
 
 ### Roll back past migration 0511
 
@@ -3505,9 +3497,17 @@ What closes the boards depends on the kind of backup:
 4. Start the website. Its member board must answer "unavailable". Wait for its next
    10-minute list. `web_list` in `web_v1.leaderboard_visibility` must be later than the
    start, and the website's `/leaderboards/discord-sync` must answer that same time.
-5. Do all of [Confirm support coverage](#confirm-support-coverage) again, last. Two members
-   of staff read the sources again and the Privacy owner agrees again. A confirmation, list
-   or count from before the restore does not count. The boards open when you apply it.
+5. Confirm coverage again, last. A confirmation from before the restore does not count.
+   The support hides came over from the old database in step 2, so nobody searches old
+   tickets here either.
+   - If the restored database ran a release before this one, do the `joined_at` check in
+     [Confirm support coverage](#confirm-support-coverage) first.
+   - [Record](#hide-a-member-from-leaderboards) every request that reached staff after
+     step 1.
+   - Do steps 3 to 6 of [Confirm support coverage](#confirm-support-coverage). The count
+     must equal this server's support hides in the old database, changed only by the
+     requests you just recorded. If it does not, leave coverage unconfirmed, stop the bot
+     and start again at step 1.
 
 **If the old database cannot be read, the boards stay closed.** Keep the website's Jobs
 Worker stopped, leave coverage unconfirmed and ask the Privacy owner. Do not confirm
