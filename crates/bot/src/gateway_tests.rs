@@ -834,6 +834,422 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
     db.close().await;
 }
 
+/// Every event and presence the gateway handed to the voice sink, its room
+/// consumer. `apply_dispatch` passes the same dispatches to the audit
+/// translator, and the production sink passes presences to game activity.
+#[derive(Default)]
+struct ReachedRooms(std::sync::Mutex<Vec<twilight_model::gateway::event::Event>>);
+
+impl two_bot::voice_rooms::VoiceEventSink for ReachedRooms {
+    fn handle(&self, event: &twilight_model::gateway::event::Event, _: &DefaultInMemoryCache) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+    fn presence(&self, update: &twilight_model::gateway::payload::incoming::PresenceUpdate) {
+        let event = twilight_model::gateway::event::Event::PresenceUpdate(Box::new(update.clone()));
+        self.0.lock().unwrap().push(event);
+    }
+    fn disconnect(&self) {}
+    fn needs_bootstrap(&self, _: &DefaultInMemoryCache) -> bool {
+        false
+    }
+}
+
+type DefaultInMemoryCache = twilight_cache_inmemory::DefaultInMemoryCache;
+
+/// Typed dispatches `gateway_capture` stores for the configured guild.
+const CAPTURED_KINDS: [&str; 12] = [
+    "GUILD_MEMBER_UPDATE",
+    "INVITE_CREATE",
+    "INVITE_DELETE",
+    "STAGE_INSTANCE_CREATE",
+    "STAGE_INSTANCE_UPDATE",
+    "STAGE_INSTANCE_DELETE",
+    "GUILD_SCHEDULED_EVENT_CREATE",
+    "GUILD_SCHEDULED_EVENT_UPDATE",
+    "GUILD_SCHEDULED_EVENT_USER_ADD",
+    "GUILD_SCHEDULED_EVENT_USER_REMOVE",
+    "GUILD_SCHEDULED_EVENT_DELETE",
+    "GUILD_AUDIT_LOG_ENTRY_CREATE",
+];
+
+/// Every typed dispatch kind the funnel, audit, capture, lifecycle or room
+/// consumers act on, in one guild, ending on outage frames. Every id carries
+/// the guild's digits, so a stored foreign id is findable in any column.
+fn guild_dispatches(guild: &str, first: u64) -> Vec<Value> {
+    let message = |id: &str, edited: Option<&str>| {
+        json!({
+            "id": id, "guild_id": guild, "channel_id": format!("{guild}4"), "type": 0,
+            "author": {"id": "43", "username": "fixture", "discriminator": "0", "bot": false},
+            "content": "fixture", "timestamp": "2026-10-01T12:00:00+00:00",
+            "edited_timestamp": edited, "tts": false, "mention_everyone": false,
+            "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "pinned": false
+        })
+    };
+    let member = json!({"id": format!("{guild}1"), "username": "fixture-bot", "discriminator": "0", "bot": true});
+    let scheduled = |status: u8| {
+        json!({
+            "id": format!("{guild}9"), "guild_id": guild, "channel_id": format!("{guild}3"),
+            "entity_type": 2, "privacy_level": 2, "status": status, "name": "Fixture event",
+            "description": null, "entity_metadata": null, "recurrence_rule": null,
+            "scheduled_start_time": "2026-11-21T15:00:00+02:00", "scheduled_end_time": null,
+            "creator_id": "31", "user_count": 3
+        })
+    };
+    let stage = json!({
+        "id": format!("{guild}0"), "guild_id": guild, "channel_id": format!("{guild}3"),
+        "topic": "fixture", "privacy_level": 2, "guild_scheduled_event_id": null
+    });
+    let rsvp = json!({"guild_scheduled_event_id": format!("{guild}9"), "user_id": "47", "guild_id": guild});
+    let frames = [
+        (
+            "GUILD_MEMBER_ADD",
+            json!({
+                "guild_id": guild, "user": member,
+                "roles": [], "joined_at": "2026-09-30T12:00:00+00:00", "pending": false,
+                "deaf": false, "mute": false, "flags": 0
+            }),
+        ),
+        (
+            "GUILD_MEMBER_UPDATE",
+            json!({"guild_id": guild, "user": member, "roles": [format!("{guild}2")], "pending": false}),
+        ),
+        ("MESSAGE_CREATE", message(&format!("{guild}5"), None)),
+        (
+            "MESSAGE_UPDATE",
+            message(&format!("{guild}5"), Some("2026-10-01T12:00:01+00:00")),
+        ),
+        (
+            "MESSAGE_DELETE",
+            json!({"id": format!("{guild}5"), "channel_id": format!("{guild}4"), "guild_id": guild}),
+        ),
+        (
+            "PRESENCE_UPDATE",
+            json!({
+                "user": {"id": "42"}, "guild_id": guild, "status": "online",
+                "activities": [{"name": "Fixture Game", "type": 0, "created_at": 1790000000000_u64}],
+                "client_status": {"desktop": "online"}
+            }),
+        ),
+        (
+            "VOICE_STATE_UPDATE",
+            json!({
+                "guild_id": guild, "user_id": "44", "channel_id": format!("{guild}7"), "session_id": "fixture",
+                "deaf": false, "mute": false, "self_deaf": false, "self_mute": false,
+                "self_video": false, "suppress": false
+            }),
+        ),
+        (
+            "GUILD_AUDIT_LOG_ENTRY_CREATE",
+            json!({
+                "id": format!("{guild}6"), "guild_id": guild, "action_type": 72,
+                "user_id": "45", "target_id": "43", "changes": []
+            }),
+        ),
+        (
+            "CHANNEL_DELETE",
+            json!({
+                "id": format!("{guild}7"), "guild_id": guild, "type": 2, "name": "fixture room",
+                "position": 0, "permission_overwrites": [], "bitrate": 64000, "user_limit": 0
+            }),
+        ),
+        (
+            "INTERACTION_CREATE",
+            json!({
+                "application_id": "1111", "attachment_size_limit": 10485760,
+                "authorizing_integration_owners": {"0": guild},
+                "id": format!("{guild}8"), "token": "fixture", "type": 2, "version": 1, "guild_id": guild,
+                "member": {"permissions": "0", "roles": [], "deaf": false, "mute": false, "flags": 0,
+                    "user": {"id": "43", "username": "fixture", "discriminator": "0"}},
+                "data": {"id": "4444", "name": "fixture", "type": 1}
+            }),
+        ),
+        (
+            "INVITE_CREATE",
+            json!({
+                "guild_id": guild, "code": format!("fixture{guild}"), "uses": 0,
+                "channel_id": format!("{guild}3"), "created_at": "2026-10-01T12:00:00+00:00",
+                "inviter": {"id": "46", "username": "inviter", "discriminator": "0"},
+                "max_age": 0, "max_uses": 0, "temporary": false
+            }),
+        ),
+        (
+            "INVITE_DELETE",
+            json!({"guild_id": guild, "channel_id": format!("{guild}3"), "code": format!("fixture{guild}")}),
+        ),
+        ("STAGE_INSTANCE_CREATE", stage.clone()),
+        ("STAGE_INSTANCE_UPDATE", stage.clone()),
+        ("STAGE_INSTANCE_DELETE", stage),
+        ("GUILD_SCHEDULED_EVENT_CREATE", scheduled(1)),
+        ("GUILD_SCHEDULED_EVENT_UPDATE", scheduled(2)),
+        ("GUILD_SCHEDULED_EVENT_USER_ADD", rsvp.clone()),
+        ("GUILD_SCHEDULED_EVENT_USER_REMOVE", rsvp),
+        ("GUILD_SCHEDULED_EVENT_DELETE", scheduled(3)),
+        (
+            "GUILD_MEMBER_REMOVE",
+            json!({"guild_id": guild, "user": member}),
+        ),
+        ("GUILD_CREATE", json!({"id": guild, "unavailable": true})),
+        ("GUILD_DELETE", json!({"id": guild, "unavailable": true})),
+    ];
+    (first..)
+        .zip(frames)
+        .map(|(s, (t, d))| json!({"op": 0, "s": s, "t": t, "d": d}))
+        .collect()
+}
+
+fn kinds(frames: &[Value]) -> Vec<String> {
+    frames
+        .iter()
+        .map(|frame| frame["t"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Owen serves one server and Discord delivers every server on the shard.
+/// Another server's dispatches stay in the ordered checkpoint stream but
+/// reach no room, audit row, game activity, capture row or member row,
+/// except that server's own outage frames. Its return only cancels its own
+/// purge. The home server's dispatches, its return and guildless dispatches
+/// pass.
+async fn assert_server_isolation(db: &TestDb, home: &str, foreign: &str) {
+    let store = GatewaySessionStore::new(db.pool.clone(), home.to_owned(), 0).with_resume_policy(
+        two_bot_core::gateway_session::ResumePolicy::for_bootstrap(Some("ws://127.0.0.1:1")),
+    );
+    let available = |guild: &str, sequence: u64| {
+        let fixture = include_str!("../tests/fixtures/voice_guild.json")
+            .replace("\"100\"", &format!("\"{guild}\""));
+        json!({"op": 0, "s": sequence, "t": "GUILD_CREATE",
+            "d": serde_json::from_str::<Value>(&fixture).unwrap()})
+    };
+    // The opt-out trigger names `public.privacy_opt_outs`; point this
+    // schema's copy at its own table so attributed captures can be stored.
+    let opt_out: String =
+        sqlx::query_scalar("SELECT pg_get_functiondef('event_store_check_opt_out'::regproc)")
+            .fetch_one(&db.pool)
+            .await
+            .expect("opt-out trigger");
+    let local = opt_out.replace(
+        "public.privacy_opt_outs",
+        &format!("{}.privacy_opt_outs", db.schema),
+    );
+    assert_ne!(local, opt_out, "the trigger names the public opt-out table");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(local))
+        .execute(&db.pool)
+        .await
+        .expect("schema-local opt-out trigger");
+    let foreign_frames = guild_dispatches(foreign, 3);
+    let mut next = 3 + foreign_frames.len() as u64;
+    let mut frames = foreign_frames;
+    frames.push(available(foreign, next));
+    next += 1;
+    let home_frames = guild_dispatches(home, next);
+    next += home_frames.len() as u64;
+    frames.extend(home_frames.iter().cloned());
+    frames.push(available(home, next));
+    next += 1;
+    let mut direct = home_frames
+        .iter()
+        .find(|frame| frame["t"] == "MESSAGE_CREATE")
+        .unwrap()
+        .clone();
+    direct["s"] = json!(next);
+    direct["d"].as_object_mut().unwrap().remove("guild_id");
+    frames.push(direct);
+    let last = next;
+    let mut mock = MockGateway::scripted_with_dispatches(false, false, None, false, frames).await;
+    ensure_crypto_provider();
+    let saved = load_boot_session(&store).await.expect("load boot session");
+    let shard = transport::test_shard(saved.as_ref(), &mock.url, None).expect("loopback transport");
+    let rooms = Arc::new(ReachedRooms::default());
+    let home_id = home.parse::<u64>().unwrap();
+    let mut state = crate::gateway::ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
+    state.capture_guild = twilight_model::id::Id::new_checked(home_id);
+    state.lifecycle_guild = state.capture_guild;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let mut runner = tokio::spawn(run_shard(
+        shard,
+        Arc::new(build_pipeline(
+            store.milestones().await.expect("milestones"),
+            None,
+        )),
+        state,
+        store.clone(),
+        None,
+        None,
+        None,
+        None,
+        Some(rooms.clone() as Arc<dyn two_bot::voice_rooms::VoiceEventSink>),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    assert_eq!(mock.authentication().await["op"], 2);
+    let committed = || async {
+        store
+            .load()
+            .await
+            .ok()
+            .flatten()
+            .map(|saved| saved.sequence)
+    };
+    tokio::select! {
+        () = async { while committed().await != Some(last) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        } } => {}
+        stopped = &mut runner => {
+            panic!("gateway stopped at checkpoint {:?}: {stopped:?}", committed().await);
+        }
+        () = tokio::time::sleep(Duration::from_secs(20)) => {
+            panic!("checkpoint stalled at {:?}", committed().await);
+        }
+    }
+    let reached = rooms.0.lock().unwrap().clone();
+    let reached_from = |guild: Option<u64>| -> Vec<String> {
+        reached
+            .iter()
+            .filter(|event| event.guild_id().map(|id| id.get()) == guild)
+            .map(|event| event.kind().name().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    // The production sinks behind the spy are process globals or the full
+    // voice runtime, so replay what reached them through their real code:
+    // the audit translator and store, and the game-activity collector.
+    let audit = two_bot_core::audit_store::AuditStore::new(&db.pool);
+    let empty = DefaultInMemoryCache::new();
+    let mut audited = Vec::new();
+    for (sequence, event) in (0..).zip(&reached) {
+        for row in crate::audit_gateway::translate_with(
+            event,
+            &empty,
+            "2026-10-01T12:00:02.000Z",
+            sequence,
+            None,
+            None,
+        ) {
+            audit.record(&row, None).await.expect("audit row");
+            audited.push(row.guild_id);
+        }
+    }
+    let games = two_bot::voice_rooms::game_activity::GameActivityCollector::new();
+    let now_ms = two_bot_core::funnel::now_millis_for_test();
+    for event in &reached {
+        if let twilight_model::gateway::event::Event::PresenceUpdate(update) = event {
+            games.observe_presence(
+                update.guild_id.get(),
+                two_bot::voice_rooms::game_activity::presence_delta(update, now_ms - 60_000),
+            );
+        }
+    }
+    let playing = games.flush_guilds(true);
+    for guild in &playing {
+        two_bot::voice_rooms::game_activity::persist_guild(
+            &db.pool,
+            &games,
+            *guild,
+            15 * 60_000,
+            now_ms,
+        )
+        .await
+        .expect("game activity persists");
+    }
+
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables
+         WHERE table_schema = $1 AND table_type = 'BASE TABLE' ORDER BY 1",
+    )
+    .bind(&db.schema)
+    .fetch_all(&db.pool)
+    .await
+    .expect("schema tables");
+    let mut stored = Vec::new();
+    for table in &tables {
+        assert!(table
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+        let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM \"{table}\" t WHERE to_jsonb(t)::text LIKE '%' || $1 || '%'"
+        )))
+        .bind(foreign)
+        .fetch_one(&db.pool)
+        .await
+        .expect("foreign rows");
+        if rows > 0 {
+            stored.push(format!("{table}={rows}"));
+        }
+    }
+    let foreign_reached = reached_from(foreign.parse().ok());
+    assert!(
+        foreign_reached == ["GUILD_CREATE", "GUILD_DELETE"]
+            && playing == [home_id]
+            && stored.is_empty(),
+        "foreign server leaked. rooms: {foreign_reached:?}; game presence buffered for: \
+         {playing:?}; stored foreign ids: {stored:?}"
+    );
+
+    let mut home_kinds = kinds(&home_frames);
+    home_kinds.push("GUILD_CREATE".to_owned());
+    assert_eq!(
+        reached_from(Some(home_id)),
+        home_kinds,
+        "every home dispatch and the home return reach rooms"
+    );
+    assert!(
+        reached_from(None).contains(&"MESSAGE_CREATE".to_owned()),
+        "a guildless dispatch still passes"
+    );
+    assert!(
+        !audited.is_empty() && audited.iter().all(|guild| guild == home),
+        "home dispatches classify into home audit rows only: {audited:?}"
+    );
+    // Capture rows carry the checkpoint guild whatever the event's guild, so
+    // the content scan above, not this column, proves no foreign capture.
+    let captured: Vec<String> = sqlx::query_scalar("SELECT DISTINCT event_type FROM event_store")
+        .fetch_all(&db.pool)
+        .await
+        .expect("home capture rows");
+    let missing: Vec<_> = CAPTURED_KINDS
+        .iter()
+        .filter(|kind| !captured.iter().any(|stored| stored == *kind))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "home capture rows missing {missing:?}; stored {captured:?}"
+    );
+    let home_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM members WHERE guild_id = $1 AND member_id = $2")
+            .bind(home)
+            .bind(format!("{home}1"))
+            .fetch_one(&db.pool)
+            .await
+            .expect("home member");
+    assert_eq!(home_members, 1, "the home join writes its member");
+    stop.send(()).expect("stop gateway");
+    tokio::time::timeout(Duration::from_secs(5), runner)
+        .await
+        .expect("gateway shuts down")
+        .expect("gateway task joins")
+        .expect("gateway exits cleanly");
+    mock.task.abort();
+}
+
+/// Retention refuses ids that are not real-length snowflakes.
+const STAGING: &str = "222222222222222222";
+const PRODUCTION: &str = "333333333333333333";
+
+#[tokio::test]
+async fn gateway_isolates_the_staging_role_from_production_dispatches() {
+    let db = TestDb::new().await;
+    assert_server_isolation(&db, STAGING, PRODUCTION).await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn gateway_isolates_the_production_role_from_staging_dispatches() {
+    let db = TestDb::new().await;
+    assert_server_isolation(&db, PRODUCTION, STAGING).await;
+    db.close().await;
+}
+
 #[tokio::test]
 async fn gateway_invalid_session_falls_back_to_identify_and_replaces_checkpoint() {
     let db = TestDb::new().await;
