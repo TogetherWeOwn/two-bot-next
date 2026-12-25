@@ -43,6 +43,8 @@ mod member_strict_decode_acceptance;
 mod moderation_recent_acceptance;
 #[path = "sticky_lane_tests.rs"]
 mod sticky_lane_tests;
+#[path = "sticky_rate_limit_tests.rs"]
+mod sticky_rate_limit_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
 #[path = "sticky_under_answer_tests.rs"]

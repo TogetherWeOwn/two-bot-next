@@ -1195,7 +1195,7 @@ async fn a_later_post_refused_late_gets_one_new_post() {
 }
 
 #[tokio::test]
-async fn a_rate_limited_delayed_repost_waits_for_the_next_message() {
+async fn a_rate_limited_delayed_repost_is_made_after_the_limit() {
     fixture(|db| {
         Box::pin(async move {
             one_second_cooldown(db.pool()).await;
@@ -1207,11 +1207,9 @@ async fn a_rate_limited_delayed_repost_waits_for_the_next_message() {
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Held);
             tokio::time::sleep(Duration::from_secs(3)).await;
             assert_own_nonces(&discord, 2);
-            assert_eq!(Arc::strong_count(&runtime), idle, "no wait for a retry");
-            assert_eq!(runtime.sticky_channels(), 0);
 
             let limit = limit_ends_at(db.pool()).await;
-            let too_early = say(&discord, &runtime).await.1;
+            let (last, too_early) = say(&discord, &runtime).await;
             assert_eq!(too_early, ActivityOutcome::Held);
             assert!(now_millis_for_test() < limit, "the limit is still on");
             assert_own_nonces(&discord, 2);
@@ -1221,10 +1219,10 @@ async fn a_rate_limited_delayed_repost_waits_for_the_next_message() {
 
             sleep_until_ms(limit).await;
             assert_own_nonces(&discord, 2);
-            let (last, outcome) = say(&discord, &runtime).await;
-            assert_eq!(outcome, ActivityOutcome::Reposted);
+            nothing_is_running(&runtime, idle).await;
             assert_only_sticky_is_below(&discord, last);
             assert_own_nonces(&discord, 3);
+            assert_eq!(runtime.sticky_channels(), 0);
         })
     })
     .await;
@@ -1859,8 +1857,17 @@ async fn a_repost_refused_after_the_wait_for_a_turn_is_not_sent_again() {
 }
 
 #[tokio::test]
-async fn a_repost_rate_limited_after_the_wait_for_a_turn_is_not_sent_again() {
-    answered_after_the_wait_it_is_not_sent_again(FirstPost::RateLimited, false).await;
+async fn a_repost_rate_limited_after_the_wait_for_a_turn_is_made_after_the_limit() {
+    fixture(|db| {
+        Box::pin(async move {
+            let script = vec![FirstPost::Confirm, FirstPost::RateLimited];
+            let discord = Discord::scripted(script, Cleanup::Deleted).await;
+            let (quiet, other_call) = NoTurn::for_the_repost(&discord, db.pool()).await;
+            other_call.complete(None).await.expect("the lane is free");
+            quiet.ends_with(&discord, 3).await;
+        })
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1926,10 +1933,13 @@ async fn a_message_during_a_limit(before_its_end: Duration, expected: ActivityOu
             let idle = Arc::strong_count(&runtime);
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Reposted);
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Held);
-            nothing_is_running(&runtime, idle).await;
+            let mut limit = 0;
+            while limit <= now_millis_for_test() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                limit = limit_ends_at(db.pool()).await;
+            }
             assert_own_nonces(&discord, 2);
 
-            let limit = limit_ends_at(db.pool()).await;
             sleep_until_ms(limit - before_its_end.as_millis() as i64).await;
             let (last_message, outcome) = say(&discord, &runtime).await;
             assert_eq!(outcome, expected);
