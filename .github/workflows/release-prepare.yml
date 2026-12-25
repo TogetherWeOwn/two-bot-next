@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Full 40-hex commit on main with green CI
+        description: Full 40-hex commit on main with green CI. For a drain, the commit Music serves, whatever its CI says
         required: true
         type: string
       scopes:
-        description: "Comma-separated: worker, migrations, music, publication"
+        description: "Comma-separated: worker, migrations, music, publication. A drain takes music alone"
         required: true
         type: string
       kind:
@@ -33,7 +33,7 @@ on:
         required: true
         type: string
       music_action:
-        description: Music only
+        description: Music only. drain stops the live version and builds nothing
         type: choice
         options: [release, production, drain]
         default: release
@@ -55,8 +55,38 @@ concurrency:
   queue: max
 
 jobs:
+  # Cloudflare says what production serves. The colour of an earlier run does not.
+  music_live:
+    name: live music release
+    if: contains(inputs.scopes, 'music')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: staging # holds the read-only production probe token
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      live: ${{ steps.live.outputs.live }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the served version and prove its run
+        id: live
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          python3 wrangler/scripts/music-deploy.py baseline --repo "$GITHUB_REPOSITORY" | tee "$RUNNER_TEMP/live"
+          cat "$RUNNER_TEMP/live" >> "$GITHUB_OUTPUT"
+
   resolve:
     name: Resolve the request
+    needs: music_live
+    if: ${{ !cancelled() && (needs.music_live.result == 'success' || needs.music_live.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -93,6 +123,7 @@ jobs:
           MUSIC_ACTION: ${{ inputs.music_action }}
           CHANNEL: ${{ inputs.channel }}
           EXPIRES_HOURS: ${{ inputs.expires_hours }}
+          MUSIC_LIVE: ${{ needs.music_live.outputs.live }}
           PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
           STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
           TWO_MUSIC_LYRICS_ENABLED: ${{ vars.TWO_MUSIC_LYRICS_ENABLED }}

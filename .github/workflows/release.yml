@@ -174,8 +174,10 @@ jobs:
           PRERELEASE: ${{ needs.gate.outputs.prerelease }}
           MAKE_LATEST: ${{ needs.gate.outputs.make_latest }}
           NOTES_SHA256: ${{ needs.gate.outputs.notes_sha256 }}
+          EXPIRES: ${{ needs.gate.outputs.expires }}
         run: |
           set -euo pipefail
+          test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
           notes="$RUNNER_TEMP/release/publication/notes.md"
           echo "$NOTES_SHA256  $notes" | sha256sum --check --strict
           # Creating the tag first fails when it exists, so a release never lands on another commit's tag.
@@ -192,6 +194,11 @@ jobs:
     steps:
       - name: Refuse a rerun
         run: test "$GITHUB_RUN_ATTEMPT" = 1 # it would announce twice
+
+      - name: Refuse an expired approval
+        env:
+          EXPIRES: ${{ needs.gate.outputs.expires }}
+        run: test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
 
       - name: Announce release on Discord
         continue-on-error: true
@@ -230,6 +237,7 @@ jobs:
           path: ${{ runner.temp }}/release
 
       - name: Compare the published release with the manifest
+        id: compare
         env:
           GH_TOKEN: ${{ github.token }}
           JOBS: ${{ toJSON(needs) }}
@@ -239,10 +247,10 @@ jobs:
             --payload "$RUNNER_TEMP/release" --out "$RUNNER_TEMP/result.json"
 
       - name: Keep the result
+        if: steps.compare.outputs.recorded != 'true' # a rerun never replaces the first result
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-result-publication-${{ inputs.manifest_sha256 }}
           path: ${{ runner.temp }}/result.json
           if-no-files-found: error
           retention-days: 90
-          overwrite: true

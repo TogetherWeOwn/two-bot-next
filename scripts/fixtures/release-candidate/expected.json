@@ -34,6 +34,7 @@
     "removes": []
    },
    "music": {
+    "action": "release",
     "adds": [
      3660,
      3625,

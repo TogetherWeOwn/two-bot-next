@@ -309,7 +309,7 @@ class MigrationStepsRun(unittest.TestCase):
                  for name in release_candidate.SCOPE_FILES["migrations"]}
         pending = json.loads((work / "part" / release_candidate.PLAN).read_text())["pending_before"]
         return work / "part", release_candidate.gate_outputs(
-            {"source_sha": "c" * 40, "files": files, "components": {"migrations": {"pending": pending, "store_pending": []}}})
+            {"source_sha": "c" * 40, "expires_at": "2999-01-01T00:00:00Z", "files": files, "components": {"migrations": {"pending": pending, "store_pending": []}}})
 
     def apply(self, part, outputs, change=None):
         work = self.tmp / "apply"
@@ -317,7 +317,7 @@ class MigrationStepsRun(unittest.TestCase):
         if change:
             change(work / "release/migrations")
         settings = {"secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL": "postgres://synthetic", "inputs.candidate_run": "900"}
-        settings |= {f"needs.gate.outputs.{k}": v for k, v in outputs.items()}
+        settings |= {f"needs.gate.outputs.{k}": str(v) for k, v in outputs.items()}
         code, self.reported = self.run_step("migrate_apply", "Apply the planned migrations", work, settings)
         return code
 
@@ -369,6 +369,11 @@ class MigrationStepsRun(unittest.TestCase):
                 work, outputs = self.plan()
                 self.assertNotEqual(self.apply(work, outputs, change), 0)
                 self.assertEqual(len(self.calls()), 1, "apply must not start the runner")
+
+    def test_apply_refuses_an_approval_that_expired_while_it_waited(self):
+        work, outputs = self.plan()
+        self.assertNotEqual(self.apply(work, outputs | {"expires": 1}), 0)
+        self.assertEqual(len(self.calls()), 1, "only the plan ran")
 
     def test_apply_refuses_without_the_gates_digest(self):
         work, outputs = self.plan()

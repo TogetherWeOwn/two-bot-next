@@ -15,7 +15,7 @@ commit, the pull requests it adds, and the exact files that ship.
 | --- | --- | --- |
 | Prepare | `release-prepare.yml`, dispatched on `main` | No. It builds, plans migrations with the read-only login, and dry-runs the deploys |
 | Find | `python3 scripts/release_candidate.py list` | No |
-| Approve | The owner's own machine and hardware key | No |
+| Approve | The owner's own machine and security key | No |
 | Promote | `deploy-production.yml`, `deploy-music-production.yml` or `release.yml` | Yes, after `release-gate.yml` accepts the candidate |
 | Check | The `release-result-<component>-<digest>` artifact of that run | No |
 
@@ -32,7 +32,7 @@ reads cannot be dropped, even when a later merge already stopped using it.
 | --- | --- | --- |
 | `worker` | `deploy-production.yml` | container image, Worker bundle |
 | `migrations` | `deploy-production.yml`, before the Worker | plan, runner |
-| `music` | `deploy-music-production.yml` | player image, both Worker bundles |
+| `music` | `deploy-music-production.yml` | player image, both Worker bundles. A [drain](#stop-music) has none |
 | `publication` | `release.yml` (nightly and stable) | release notes |
 
 ## The candidate
@@ -48,13 +48,30 @@ The manifest (`two-bot-release/1`) holds:
 - per scope, the commit production served (`baseline`) and each pull request added or removed.
   GitHub confirmed that each one merged into `main` as that commit
 - the SHA-256 of every payload file, and the variables that change a deploy
-- the CI run and the dry runs that passed. A candidate exists only when all of them did
+- the CI run and the dry runs that passed. A candidate exists only when all of them did. Only a
+  [drain](#stop-music) names no CI run
 - the prepare run, and when the candidate was made and expires (72 hours by default, 168 at most)
 
-`scripts/fixtures/release-candidate/` holds one sealed candidate for offline tests.
-`expected.json` says what a reader must conclude from it. The commits and pull requests are real.
-The payload, run IDs and times are made up. Every reader of the contract tests the same bytes.
-Rewrite it with `python3 scripts/release_candidate_fixture.py`.
+`scripts/fixtures/release-candidate/` holds two sealed candidates for offline tests: a release and
+a drain. `expected.json` and `music-drain-expected.json` say what a reader must conclude from them.
+The commits and pull requests are real. The payload, run IDs, version ID and times are made up.
+Every reader of the contract tests the same bytes. Rewrite them with
+`python3 scripts/release_candidate_fixture.py`.
+
+### What the Inbox must read
+
+The schema is still `two-bot-release/1`, and a release manifest did not change. The drain is new:
+
+- `components` is only `music`, with `action: drain` and one more field, `version`. That is the ID of
+  the live Cloudflare version. `baseline` equals `source_sha`. `adds` and `removes` are empty.
+- `files` and `settings` are empty, and `dry_run.ci` is `null`. In any other candidate a missing CI
+  run is invalid.
+- Show it as "stop Music", never as a release without changes.
+
+In the output of `list`, `changes.music` now has `action`, and for a drain also `version`.
+`baseline_action` is still `release`, `production` or `drain`. It now describes what Cloudflare
+serves, not the newest green run. A run has one `release-result-*` artifact, from the first attempt that
+could report. A rerun does not replace it.
 
 ## The gate
 
@@ -64,10 +81,19 @@ Rewrite it with `python3 scripts/release_candidate_fixture.py`.
 - the candidate came from a successful first attempt of `release-prepare.yml` on `main`
 - the manifest is the named one, has not expired, and covers this component
 - production still serves the baseline, and the pull requests are exactly the approved ones
-- CI on the commit, the variables, and the gate and production workflows have not changed since
+- CI on the commit, the variables, and the gate and production workflows have not changed since. A
+  drain skips the CI part only
 - every payload file matches its digest
 - this component has not used this approval before
-- the approval signs these exact bytes with an enrolled hardware key
+- an enrolled security key signed these exact bytes for this purpose
+- the signature says that somebody touched the key when it signed. `ssh-keygen` accepts a signature
+  without a touch, so the gate reads the flag itself, from the same signature that `ssh-keygen`
+  verified. The key signs that flag, so nobody can add it later
+
+A job can wait hours for a reviewer, for the queue or for a staging player. So each job compares the
+expiry with the clock again, right before it changes something. Only the rollback of a failed deploy
+ignores it. When a candidate expires between its migrations and its Worker, the migrations stay.
+They are safe for the release that is live.
 
 A dispatch input, a comment, a green check, `PRODUCTION_AUTO_APPROVE` or the GitHub login of the
 person who dispatched is never an approval. Agents share that login. Urgent and recovery
@@ -80,7 +106,7 @@ when it fails. Prepare a new candidate to try again.
 ### Approve
 
 1. Download `release-candidate` from the prepare run and read `manifest.json`.
-2. `ssh-keygen -Y sign -f <hardware key> -n two-bot-next-release manifest.json`
+2. `ssh-keygen -Y sign -f <security key> -n two-bot-next-release manifest.json`, and touch the key
 3. Dispatch the production workflow with the run ID, `sha256sum manifest.json` and
    `base64 -w0 manifest.json.sig`.
 
@@ -103,13 +129,17 @@ state. A skipped job is never a success.
 | --- | --- |
 | `worker` | `/readyz` reports the source commit |
 | `migrations` | the ledger gained exactly the planned versions |
-| `music` | Cloudflare serves this run's upload of the commit |
+| `music` | Cloudflare serves this run's upload of the commit, or for a drain the same version with pool 0 |
 | `publication` | the published release and its tag point to the commit |
 
 Other outcomes are `failed`, `rolled_back` (the old Worker answers again), `no_change` (nothing was
 pending) and `unverified` (nobody could read the evidence). Treat `unverified` as unknown and look at
-production. The result is a report. It never turns the run red, because Music reads its last release
-from successful runs.
+production. The result is a report. It never decides what counts as live. Music reads that from
+Cloudflare, and an unreadable or unproven answer stops the promotion. So a red report cannot make an
+older release look current.
+
+A rerun reports what the first attempt did. It keeps a result that exists. If the report itself
+failed, it reads the first attempt's jobs, because a job that runs again only refuses.
 
 ## Recover
 
@@ -118,12 +148,37 @@ from successful runs.
   production may serve a later release by now, even of the same commit. Look at what production
   serves, then prepare a new candidate from there.
 - **A bad Worker release:** merge a revert and promote it. Migrations are never undone.
-- **Music:** prepare with `kind: recovery`. Use `music_action: production` to go back to a commit
-  that staging serves, or `drain` to stop Music. A recovery may start from a half-finished release,
-  so it skips the check that Cloudflare still serves the baseline.
+- **Music:** prepare with `kind: recovery` and `music_action: production` to go back to a commit that
+  staging serves. This also works after a half-finished release, because the baseline is what
+  Cloudflare serves. To stop Music at once, [drain it](#stop-music).
 - **A publication** that made its tag and then failed: prepare again. The version moves on.
 
-A commit older than this process cannot be a candidate.
+A commit older than this process cannot be a candidate. Only a drain can name one.
+
+### Stop Music
+
+A drain stops the Music version that is live, and nothing else. It works when CI on that commit is
+red or ran again, and when the commit is older than this process.
+
+1. Dispatch `release-prepare.yml` with scope `music`, `kind: recovery`, `music_action: drain` and the
+   commit that Music serves. It builds nothing, and it refuses any commit but the live one.
+2. Read and sign the manifest like any other. It names the commit and the Cloudflare version ID.
+3. Dispatch `deploy-music-production.yml` with `action: drain`. It waits its turn behind other Music
+   runs, also a staging qualification. Cancel those first when it cannot wait.
+
+The drain job runs the tooling on `main`, never code from the commit it stops. It checks that
+Cloudflare still serves exactly that version and that no newer upload waits. Then it changes one
+setting, `MUSIC_POOL_SIZE`, to 0. Cloudflare keeps the code and copies every other binding. The job
+reads the new version back and fails if the code, a binding or the runtime differs. Confirm that every
+Music container has exited.
+
+The live version ID changes with the drain, so the same approval cannot run twice. If Music moved on,
+prepare again. If Cloudflare cannot be read, or a person edited the Worker by hand, the drain refuses.
+Then only the Cloudflare dashboard can stop Music, from the owner's account.
+
+**A release never gets these exemptions.** The gate accepts a candidate without CI only when it is a
+drain, holds no file and names no other scope. To resume Music, promote a commit that staging serves
+with `music_action: production`.
 
 ## Turn promotion on
 
@@ -133,7 +188,8 @@ touch them. Do these steps in this order, from an account that agents cannot use
 
 1. Give agents a login without admin rights. Keep an owner-only account with its own second factor.
 2. Add `.github/CODEOWNERS` that gives the owner account `.github/`, `scripts/release_candidate.py`,
-   `scripts/build_identity.py`, `scripts/digest_resolve.py` and `scripts/script_intake.py`.
+   `scripts/build_identity.py`, `scripts/digest_resolve.py`, `scripts/script_intake.py` and
+   `wrangler/scripts/music-deploy.py`.
 3. Add an organization ruleset for `main` that requires a code owner review, dismisses it on a new
    push, and has no bypass, also not for admins. A repository ruleset is not enough, because a
    repository admin can edit it.
@@ -141,13 +197,19 @@ touch them. Do these steps in this order, from an account that agents cannot use
    reviewer, without admin bypass. Until then any workflow on `main` can read their secrets without
    calling the gate. Today the first two have only a branch policy.
 5. Add a tag ruleset for `v*` that only the release workflow and the owner can pass.
-6. Merge the key in its own pull request. The owner compares the fingerprint with the key in hand.
-   Delete the `Enrollment` test in `scripts/test_release_workflows.py` in that change.
+6. Create the key on the device:
+   `ssh-keygen -t ed25519-sk -O challenge=<file> -O write-attestation=<file>`. Check the attestation
+   against the maker's certificate. **The key type does not prove any of this.** `sk-` is only a
+   format, and the tests here make such keys in software. It also does not say whose key it is. The
+   owner confirms the fingerprint to the reviewer in person, or over a channel that agents cannot use.
+7. Merge the key in its own pull request. Delete the `Enrollment` test in
+   `scripts/test_release_workflows.py` in that change.
 
 An independent reviewer then confirms each setting, with a routine account that tries to change the
-signer list and fails. The gate refuses software keys and `no-touch-required`. It also refuses a
-candidate that was prepared before the signer list or the gate changed. That detects a change. It
-does not prevent one.
+signer list and fails. The gate refuses ordinary SSH keys, extra key options and signatures without a
+touch. The touch flag is only as honest as the device that sets it, and it never says who touched it.
+The gate also refuses a candidate that was prepared before the signer list or the gate changed. That
+detects a change. It does not prevent one.
 
 ## Cut over
 
@@ -187,8 +249,10 @@ The owner does one of these. Neither is done yet:
 - **Expiry.** Keep the owner's review on every merge until 30 days after the last run of an old file.
   The required reviewer from step 4 also covers old runs of jobs with an environment in that time.
 
-Publication has no credential of its own. Only the tag ruleset stops an old `release.yml` from
-publishing. It does not stop a re-run of only the old `announce_discord` job, which posts with the
+Publication has no credential of its own. The tag ruleset stops an old `release.yml` from making a
+tag. It does not stop a re-run that creates or edits the GitHub Release of a tag that exists. Only
+expiry covers that, or the repository setting that makes releases immutable, for releases made after
+it is on. The ruleset also does not stop a re-run of only the old `announce_discord` job, which posts with the
 repository secret `DISCORD_RELEASE_WEBHOOK_URL`. That secret is not set today. Keep it unset. To
 announce again, store a new webhook in a protected environment and give the new job that environment.
 
@@ -205,6 +269,11 @@ is a separate change.
 - The used-approval record is an artifact kept for 90 days. A repository admin can delete it. The
   baseline check still refuses a repeat after a successful release.
 - The candidate does not repeat `pr-verdict`. The branch rules enforce it before a merge.
+- A drain uses Cloudflare's settings patch for a Worker. Cloudflare marks that endpoint as deprecated
+  and names no end date. If it goes away, the drain fails and Music keeps running.
+- The Music baseline needs `PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN` in the `staging` environment. It
+  exists and reads production Workers today. Nobody has used it yet for deployments and versions, which
+  need the same Cloudflare permission.
 - When `/readyz` cannot be read, the Worker baseline comes from the newest Deployment record.
 - `production-statbot-backfill.yml` changes production data by hand and is not a release. Its required
   reviewer is the shared login, so step 4 covers it too.

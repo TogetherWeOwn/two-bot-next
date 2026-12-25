@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 import yaml
@@ -47,7 +48,8 @@ def evaluate(expression, facts):
     text = re.sub(r"'[^']*'|\b[a-z_]+(?:\.[\w-]+)+", lambda m: m[0] if m[0][0] == "'" else f"look({m[0]!r})", text)
     text = text.replace("!=", "<>").replace("!", " not ").replace("<>", "!=").replace("&&", " and ").replace("||", " or ")
     names = {"look": lambda name: facts.get(name, ""), "always": lambda: True, "cancelled": lambda: False,
-             "success": lambda: facts["success"], "failure": lambda: facts["failure"], "startsWith": lambda text, start: text.startswith(start)}
+             "success": lambda: facts["success"], "failure": lambda: facts["failure"], "startsWith": lambda text, start: text.startswith(start),
+             "contains": lambda text, part: part in text}
     return (not implicit or facts["success"]) and bool(eval(" ".join(text.split()), {"__builtins__": {}}, names))  # noqa: S307
 
 
@@ -104,8 +106,8 @@ class Merges(unittest.TestCase):
 
     def test_the_automatic_music_upload_changes_staging_only(self):
         done = simulate("deploy-music-production.yml", {"action": "staging", "sha": SHA})
-        self.assertEqual(done, {"guard": "success", "gate": "skipped", "staging": "success", "production": "skipped",
-                                "result": "skipped"})
+        self.assertEqual(done, {"guard": "success", "live": "skipped", "gate": "skipped", "staging": "success", "production": "skipped",
+                                "drain": "skipped", "result": "skipped"})
 
 
 class Preparation(unittest.TestCase):
@@ -116,6 +118,9 @@ class Preparation(unittest.TestCase):
     def test_only_resolve_reads_the_dispatch_inputs(self):
         jobs = WORKFLOWS[self.NAME]["jobs"]
         for name, job in jobs.items():
+            if name == "music_live":  # it only asks whether Music is wanted
+                self.assertEqual(job["if"], "contains(inputs.scopes, 'music')")
+                job = {key: value for key, value in job.items() if key != "if"}
             if name != "resolve":
                 self.assertNotRegex(str(job), r"\binputs\b|github\.event", name)
         self.assertEqual(jobs["resolve"]["outputs"]["source_sha"], "${{ steps.resolve.outputs.source_sha }}")
@@ -134,13 +139,23 @@ class Preparation(unittest.TestCase):
 
     def test_a_refused_source_builds_plans_and_seals_nothing(self):
         outputs = {"resolve": dict.fromkeys(("worker", "migrations", "music"), "true")}
-        done = simulate(self.NAME, {"source_sha": "main"}, {"resolve": "failure"}, outputs)
+        done = simulate(self.NAME, {"source_sha": "main", "scopes": "worker"}, {"resolve": "failure"}, outputs)
         self.assertEqual({done[job] for job in done if job != "resolve"}, {"skipped"})
-        self.assertEqual(set(simulate(self.NAME, {"source_sha": SHA}, outputs=outputs).values()), {"success"})
+        self.assertEqual(set(simulate(self.NAME, {"source_sha": SHA, "scopes": "worker, migrations, music"}, outputs=outputs).values()), {"success"})
+
+    def test_an_unknown_live_music_version_prepares_nothing_and_other_scopes_do_not_need_it(self):
+        done = simulate(self.NAME, {"scopes": "music"}, {"music_live": "failure"})
+        self.assertEqual({done[job] for job in done if job != "music_live"}, {"skipped"})
+        done = simulate(self.NAME, {"scopes": "worker"}, outputs={"resolve": {"worker": "true"}})
+        self.assertEqual((done["music_live"], done["resolve"], done["candidate"]), ("skipped", "success", "success"))
+
+    def test_a_drain_is_sealed_without_a_build(self):
+        done = simulate(self.NAME, {"scopes": "music", "music_action": "drain"}, outputs={"resolve": {"music": "false"}})
+        self.assertEqual({job for job in done if done[job] == "success"}, {"music_live", "resolve", "candidate"})
 
     def test_a_migration_that_breaks_the_live_release_seals_nothing(self):
         outputs = {"resolve": {"migrations": "true"}}
-        self.assertEqual(simulate(self.NAME, {}, {"migration_safety": "failure"}, outputs)["candidate"], "skipped")
+        self.assertEqual(simulate(self.NAME, {"scopes": "migrations"}, {"migration_safety": "failure"}, outputs)["candidate"], "skipped")
 
     def test_migrations_are_checked_against_production_not_against_the_merge_before(self):
         run = step(self.NAME, "migration_safety", "Check every added migration against the baseline")["run"]
@@ -250,7 +265,12 @@ class OldEntryPoints(unittest.TestCase):
     def test_an_unapproved_music_dispatch_changes_nothing_not_even_staging(self):
         for action in ("release", "production", "drain"):
             done = simulate("deploy-music-production.yml", {"action": action, "sha": SHA}, {"gate": "failure"})
-            self.assertEqual([done[job] for job in ("staging", "production", "result")], ["skipped"] * 3, action)
+            self.assertEqual([done[job] for job in ("staging", "production", "drain", "result")], ["skipped"] * 4, action)
+
+    def test_an_unproven_live_music_version_stops_every_music_action(self):
+        for action in ("release", "production", "drain"):
+            done = simulate("deploy-music-production.yml", CANDIDATE | {"action": action, "sha": SHA}, {"live": "failure"})
+            self.assertEqual({done[job] for job in done if job not in ("guard", "live")}, {"skipped"}, action)
 
     def test_a_refused_gate_stops_the_worker_its_migrations_and_its_rollback(self):
         done = simulate("deploy-production.yml", CANDIDATE, {"gate": "failure"},
@@ -276,7 +296,7 @@ class OldEntryPoints(unittest.TestCase):
         guarded = [(name, job_name, job) for name, _ in rc.COMPONENTS.values() for job_name, job in WORKFLOWS[name]["jobs"].items()
                    if changes_production(WORKFLOWS[name], job)]
         self.assertEqual({job_name for _, job_name, _ in guarded},
-                         {"migrate_apply", "deploy", "rollback", "production", "release", "announce_discord"})
+                         {"migrate_apply", "deploy", "rollback", "production", "drain", "release", "announce_discord"})
         for name, job_name, job in guarded:
             first = job["steps"][0]
             self.assertEqual(set(first) - {"name", "run", "working-directory"}, set(), "no condition, secret or ignored failure")
@@ -284,6 +304,37 @@ class OldEntryPoints(unittest.TestCase):
                 with self.subTest(name, job=job_name, attempt=attempt):
                     done = subprocess.run(["bash", "-e", "-c", first["run"]],
                                           env={"GITHUB_RUN_ATTEMPT": attempt, "PATH": os.environ["PATH"]})
+                    self.assertEqual(done.returncode, code)
+
+    def test_an_approval_that_expired_during_a_wait_acts_on_nothing(self):
+        """The gate checked the time once. A reviewer, a queue or a staging player can hold a job for hours after that."""
+        check = re.compile(r'^ *(test "\$\(date \+%s\)" -lt "\$EXPIRES").*$', re.M)
+        acts = {"migrate_apply": '"$runner" --target production --apply', "production": "music-deploy.py deploy-followups",
+                "staging": "music-deploy.py deploy-followups", "drain": "music-deploy.py drain", "release": "gh api --method POST"}
+        uses = {"deploy": "Deploy to production", "announce_discord": "Announce release on Discord"}
+        jobs = {(name, job_name): job for name, _ in rc.COMPONENTS.values() for job_name, job in WORKFLOWS[name]["jobs"].items()
+                if changes_production(WORKFLOWS[name], job) or job_name == "staging"}
+        # Going back to the version from before a failed deploy is part of the approved release.
+        self.assertEqual({job_name for _, job_name in jobs}, {*acts, *uses, "rollback"})
+        for (name, job_name), job in jobs.items():
+            with self.subTest(name, job=job_name):
+                if job_name == "rollback":
+                    self.assertNotIn("EXPIRES", str(job))
+                    continue
+                if job_name in uses:
+                    at = next(i for i, s in enumerate(job["steps"]) if s.get("name") == uses[job_name])
+                    s = job["steps"][at - 1]
+                    self.assertEqual(set(s), {"name", "env", "run"}, "no condition and no ignored failure")
+                    before = s["run"]
+                else:
+                    s = next(s for s in job["steps"] if acts[job_name] in str(s.get("run")))
+                    self.assertNotIn("continue-on-error", s)
+                    before = s["run"][:s["run"].index(acts[job_name])]
+                self.assertEqual(s["env"]["EXPIRES"], "${{ needs.gate.outputs.expires }}")
+                (line,) = check.findall(before)
+                now = int(time.time())
+                for expires, code in ((now + 60, 0), (now - 1, 1), ("", 2)):
+                    done = subprocess.run(["bash", "-e", "-c", line], env={"EXPIRES": str(expires), "PATH": os.environ["PATH"]}, capture_output=True)
                     self.assertEqual(done.returncode, code)
 
     def test_a_guard_before_the_checkout_starts_outside_the_missing_directory(self):
@@ -316,9 +367,9 @@ class Promotion(unittest.TestCase):
         self.assertEqual((only["migrate_apply"], only["deploy"]), ("success", "skipped"))
 
     def test_an_approved_music_action_runs_only_its_own_jobs(self):
-        for action, staging in (("release", "success"), ("production", "skipped"), ("drain", "skipped")):
+        for action, acts in (("release", {"staging", "production"}), ("production", {"production"}), ("drain", {"drain"})):
             done = simulate("deploy-music-production.yml", CANDIDATE | {"action": action, "sha": SHA})
-            self.assertEqual((done["staging"], done["production"], done["result"]), (staging, "success", "success"), action)
+            self.assertEqual({job for job in done if done[job] == "success"}, {"guard", "live", "gate", "result"} | acts, action)
         done = simulate("deploy-music-production.yml", CANDIDATE | {"action": "release", "sha": SHA}, {"staging": "failure"})
         self.assertEqual(done["production"], "skipped")
 
@@ -340,7 +391,7 @@ class Promotion(unittest.TestCase):
                     if str(s.get("uses", "")).startswith("actions/checkout@"):
                         allowed = {"${{ needs.gate.outputs.source_sha }}", "${{ needs.guard.outputs.sha }}", "${{ github.sha }}"}
                         self.assertIn(s["with"].get("ref"), allowed, f"{name}: {job_name}")
-                        if s["with"]["ref"] == "${{ github.sha }}":  # main's own tooling, or a build that switches
+                        if s["with"]["ref"] == "${{ github.sha }}" and job_name != "drain":  # main's own tooling, or a build that switches
                             self.assertFalse(changes_production(WORKFLOWS[name], job), f"{name}: {job_name}")
         deploy = step("deploy-production.yml", "deploy", "Deploy to production")["with"]["command"]
         self.assertIn("release/worker/index.js --no-bundle", deploy)
@@ -358,7 +409,49 @@ class Promotion(unittest.TestCase):
 
     def test_music_ships_only_over_the_baseline_that_was_approved(self):
         steps = [s.get("name") for s in WORKFLOWS["deploy-music-production.yml"]["jobs"]["production"]["steps"]]
-        self.assertLess(steps.index("Require production to still serve the approved baseline"), steps.index("Deploy"))
+        self.assertEqual(steps[steps.index("Staging first and single-deployment handoff") + 1:][:3],
+                         ["Require production to still serve the approved baseline",
+                          "Recheck that the admitted CI attempt is still current and green", "Deploy"], "after the wait for staging players")
+        baseline = step("deploy-music-production.yml", "production", "Require production to still serve the approved baseline")
+        self.assertEqual(baseline["if"], "env.ACTION == 'production'", "a recovery proves it too")
+
+    def test_a_drain_runs_no_code_of_the_version_it_stops_and_ships_no_file(self):
+        job = WORKFLOWS["deploy-music-production.yml"]["jobs"]["drain"]
+        self.assertEqual([s.get("uses", "").split("@")[0] for s in job["steps"]], ["", "actions/checkout", ""])
+        self.assertEqual(job["steps"][1]["with"], {"ref": "${{ github.sha }}", "persist-credentials": False})
+        self.assertNotRegex(str(job), r"npm|npx|inputs\.sha|release_candidate|download")
+        self.assertEqual(job["steps"][2]["env"]["VERSION"], "${{ needs.gate.outputs.music_version }}")
+        self.assertIn('--version "$VERSION"', job["steps"][2]["run"])
+
+    def test_only_a_drain_goes_past_the_ci_check(self):
+        """Runs the real guard with a stand-in GitHub whose CI on the commit is red."""
+        guard = step("deploy-music-production.yml", "guard", "Refuse an unverified SHA or unprotected Environment")["run"]
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            (tmp / "gh").write_text(f"""#!{sys.executable}
+import json, sys
+path = sys.argv[-1]
+print(json.dumps({{"status": "ahead"}} if "/compare/" in path else {{"branch_policies": [{{"name": "main"}}]}} if "policies" in path
+    else {{"protection_rules": [{{"type": "required_reviewers", "reviewers": [1]}}], "deployment_branch_policy": {{"custom_branch_policies": True}}}}
+    if "/environments/" in path else {{"workflow_runs": [{{"id": 1, "run_number": 1, "event": "push", "head_sha": "{SHA}"}}]}} if "ci.yml" in path
+    else {{"head_sha": "{SHA}", "status": "completed", "conclusion": "failure", "run_attempt": 2, "check_suite_id": 1, "id": 1}}))
+""")
+            (tmp / "gh").chmod(0o755)
+            for action, code in (("drain", 0), ("production", 1), ("release", 1), ("staging", 1)):
+                done = subprocess.run([sys.executable, "-c", guard], capture_output=True, text=True, env={
+                    "PATH": f"{tmp}:{os.environ['PATH']}", "GITHUB_REPOSITORY": rc.REPO, "SHA": SHA, "ACTION": action, "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_REF_PROTECTED": "true", "GITHUB_RUN_ATTEMPT": "1", "STAGING_INTERACTIONS": "false", "GITHUB_OUTPUT": str(tmp / "out")})
+                with self.subTest(action):
+                    self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                    if code:
+                        self.assertIn("latest ci.yml attempt", done.stdout)
+
+    def test_the_live_music_version_is_read_with_a_read_only_token(self):
+        for name, job_name in ((Path(rc.PREPARE).name, "music_live"), ("deploy-music-production.yml", "live")):
+            job = WORKFLOWS[name]["jobs"][job_name]
+            self.assertEqual(set(re.findall(r"secrets\.(\w+)", str(job))), {"PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"})
+            self.assertEqual((job["environment"], job["permissions"]), ("staging", {"actions": "read", "contents": "read"}))
+            self.assertEqual(job["steps"][0]["with"]["ref"], "${{ github.sha }}")
 
     def test_the_first_attempt_still_recovers_from_a_failed_deploy(self):
         steps = WORKFLOWS["deploy-production.yml"]["jobs"]["rollback"]["steps"]
@@ -376,6 +469,16 @@ class Promotion(unittest.TestCase):
             self.assertEqual(names, used)
             for scope in rc.COMPONENTS[component][1]:
                 self.assertIn(rc.SCOPE_JOBS[scope], needs(job), "an action job the result cannot see")
+            keep = job["steps"][-1]
+            self.assertEqual(keep["if"], "steps.compare.outputs.recorded != 'true'", "a rerun never replaces the first result")
+            self.assertNotIn("overwrite", keep["with"])
+            self.assertIn("GH_TOKEN", next(s for s in job["steps"] if s.get("id") == "compare")["env"])
+            for needed in needs(job):
+                title = str(WORKFLOWS[name]["jobs"][needed]["name"])
+                if needed == "gate":
+                    title += " / " + WORKFLOWS["release-gate.yml"]["jobs"]["admit"]["name"]
+                title = re.sub(r"\$\{\{.*\}\}", needed, title)
+                self.assertEqual(rc.JOB_TITLES[needed], title, "an earlier attempt's job is found by its name")
 
 
 class PublishStep(unittest.TestCase):
@@ -390,7 +493,7 @@ class PublishStep(unittest.TestCase):
             gh.write_text('#!/bin/bash\necho "$*" >> "$RUNNER_TEMP/calls"\n[[ "$1" != api || -z "$TAG_EXISTS" ]]\n')
             gh.chmod(0o755)
             values = {"SOURCE_SHA": SHA, "TAG": "v1", "NAME": "One", "PRERELEASE": "true", "MAKE_LATEST": "false",
-                      "GH_REPO": rc.REPO, "NOTES_SHA256": rc.sha256(approved)}
+                      "GH_REPO": rc.REPO, "NOTES_SHA256": rc.sha256(approved), "EXPIRES": str(int(time.time()) + 60)}
             done = subprocess.run(["bash", "-e", "-c", step("release.yml", "release", "Publish the release")["run"]], capture_output=True,
                                   env=values | {"PATH": f"{tmp}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp),
                                                 "TAG_EXISTS": "1" if tag_exists else ""})

@@ -3,6 +3,7 @@
 
 import contextlib
 from datetime import datetime, timedelta, timezone
+import email
 import hmac
 from http.client import BadStatusLine, HTTPResponse, IncompleteRead
 import importlib.util
@@ -175,7 +176,7 @@ def promote(changes, later=None):
     output = io.StringIO()
     with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", side_effect=read), \
             mock.patch.object(music, "served", side_effect=[serving, final]), \
-            mock.patch.object(music, "proven", return_value="42"), mock.patch.object(music, "verify_followups"), \
+            mock.patch.object(music, "proven", return_value={"id": 42}), mock.patch.object(music, "verify_followups"), \
             mock.patch.object(music, "committed_pool", return_value=1), \
             mock.patch.object(music.time, "sleep", side_effect=lambda _: answers.update(later or {})), \
             mock.patch.object(music, "CONFIG", str(HERE.parent / "music.wrangler.toml")), \
@@ -953,30 +954,18 @@ class MusicDeployTest(unittest.TestCase):
         with self.assertRaises(music.Refused):
             music.require_run(finished, "drain", "42", SHA, REPO)
 
-    def test_last_release_is_the_newest_first_attempt_production_or_drain(self):
+    def test_the_last_staging_upload_is_the_newest_first_attempt(self):
         def runs(*rows):
             out = {"workflow_runs": [{"display_title": title, "created_at": at, "run_attempt": attempt} for title, at, attempt in rows]}
             return mock.Mock(stdout=json.dumps(out))
         with mock.patch.object(music.subprocess, "run", return_value=runs(
-                (f"music staging {SHA}", "2026-12-08T05:00:00Z", 1),
-                (f"music production {'1' * 40}", "2026-12-07T05:00:00Z", 1),
-                (f"music drain {'2' * 40}", "2026-12-08T04:00:00Z", 1),
-                (f"music production {'3' * 40}", "2026-12-08T06:00:00Z", 2))):
-            self.assertEqual(music.last_release(REPO), ("drain", "2" * 40))
-        with mock.patch.object(music.subprocess, "run", return_value=runs((f"music staging {SHA}", "2026-12-08T05:00:00Z", 1))):
-            self.assertIsNone(music.last_release(REPO))
-            self.assertEqual(music.last_release(REPO, "staging"), ("staging", SHA))
-
-    def test_staging_uploads_never_hide_the_last_production_release(self):
-        def page(title, size):
-            rows = [{"display_title": title, "created_at": "2026-12-08T05:00:00Z", "run_attempt": 1}] * size
-            return mock.Mock(stdout=json.dumps({"workflow_runs": rows}))
-        staging, production = page(f"music staging {SHA}", 100), page(f"music production {'1' * 40}", 1)
-        with mock.patch.object(music.subprocess, "run", side_effect=[staging, staging, production]) as asked:
-            self.assertEqual(music.last_release(REPO), ("production", "1" * 40))
-            self.assertIn("page=3", asked.call_args.args[0])
-        with mock.patch.object(music.subprocess, "run", return_value=staging), self.assertRaises(music.Refused):
-            music.last_release(REPO)
+                (f"music staging {'1' * 40}", "2026-12-07T05:00:00Z", 1),
+                (f"music release {'2' * 40}", "2026-12-08T04:00:00Z", 1),
+                (f"music production {SHA}", "2026-12-08T05:00:00Z", 1),
+                (f"music staging {'3' * 40}", "2026-12-08T06:00:00Z", 2))):
+            self.assertEqual(music.last_staging_upload(REPO), ("release", "2" * 40))
+        with mock.patch.object(music.subprocess, "run", return_value=runs((f"music drain {SHA}", "2026-12-08T05:00:00Z", 1))):
+            self.assertIsNone(music.last_staging_upload(REPO))
 
     def test_release_inputs_cover_what_the_worker_and_image_build_from(self):
         root = HERE.parents[1]
@@ -1007,6 +996,185 @@ class MusicDeployTest(unittest.TestCase):
                 for dependency in manifest.get(table, {}).values():
                     if isinstance(dependency, dict) and "path" in dependency:
                         pending.append((crate / dependency["path"]).resolve())
+
+
+LEGACY = "4afd3763d0d25c3b2211f582d7b1085f27b0febd"
+DRAINED = "22222222-2222-4333-8444-555555555555"
+OTHER = "33333333-2222-4333-8444-555555555555"
+DRAIN = "music drain run 77"
+
+
+def live_version(version_id=VERSION, sha=LEGACY, message="music production run 42", size="1", **resources):
+    bindings = [pool(size), {"name": "MUSIC_BOT", "type": "durable_object_namespace", "class_name": "MusicBot", "namespace_id": NS},
+                {"name": "MUSIC_BOT_TOKEN_1", "type": "secret_text"}, {"name": "TWO_BOT", "type": "service", "service": "two-bot-next-production"}]
+    return {"id": version_id, "annotations": {"workers/tag": sha, "workers/message": message},
+            "resources": {"bindings": bindings, "script": {"etag": "e" * 64}, "script_runtime": {"compatibility_date": "2026-09-29"}} | resources}
+
+
+class Cloudflare:
+    """Production's versions behind the real endpoints. A settings patch copies the latest upload, as Cloudflare documents."""
+
+    def __init__(self, *versions, serves=None):
+        self.versions = list(versions or [live_version()])
+        self.serves = serves or self.versions[0]["id"]
+        self.split = self.lost = False
+        self.unread = None
+        self.calls = []
+        self.patched = lambda version: version
+
+    def open(self, request):
+        method, path = request.get_method(), request.full_url.split(f"/accounts/{ACCOUNT_ID}/workers/scripts/two-music-production")[1]
+        self.calls.append((method, path))
+        if self.unread is not None and method == "GET":
+            raise reply(self.unread)
+        if method == "PATCH":
+            return self.patch(request)
+        if path == "/deployments":
+            versions = [{"version_id": self.serves, "percentage": 50 if self.split else 100}]
+            return reply({"success": True, "errors": [], "result": {"deployments": [{"versions": versions}, {"versions": "older"}]}})
+        if path == "/versions?per_page=1":
+            return reply({"success": True, "errors": [], "result": {"items": [{"id": self.versions[0]["id"]}]}})
+        (version,) = [v for v in self.versions if path == f"/versions/{v['id']}"]
+        return reply({"success": True, "errors": [], "result": version})
+
+    def patch(self, request):
+        head = f"Content-Type: {request.get_header('Content-type')}\r\n\r\n".encode()
+        (part,) = email.message_from_bytes(head + request.data).get_payload()
+        assert part.get_param("name", header="content-disposition") == "settings"
+        self.sent = json.loads(part.get_payload())
+        latest = self.versions[0]
+        old = {b["name"]: b for b in latest["resources"]["bindings"]}
+        bindings = [old[b["name"]] if b["type"] == "inherit" else b for b in self.sent["bindings"]]
+        self.versions.insert(0, self.patched({"id": DRAINED, "annotations": self.sent["annotations"],
+                                              "resources": latest["resources"] | {"bindings": bindings}}))
+        self.serves = self.versions[0]["id"]
+        if self.lost:
+            raise TimeoutError
+        return reply({"success": True, "errors": [], "result": {"bindings": bindings}})
+
+
+ACCOUNT_ID = "c" * 32
+
+
+class Production(unittest.TestCase):
+    """What production serves, and the drain, against a stand-in Cloudflare and GitHub."""
+
+    def call(self, cloudflare, *argv, uploader=None, **env):
+        output = io.StringIO()
+        title = uploader or {"display_title": f"music release {LEGACY}"}
+        env = {"CLOUDFLARE_ACCOUNT_ID": ACCOUNT_ID, "CLOUDFLARE_API_TOKEN": "t" * 40, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40} | env
+        self.commands = []
+
+        def gh(command, **_):
+            self.commands.append(command)
+            return mock.Mock(stdout=json.dumps(run(**title)))
+        with (mock.patch.dict("os.environ", env, clear=True), mock.patch.object(music, "_open", cloudflare.open),
+              mock.patch.object(music.subprocess, "run", gh), mock.patch.object(music.time, "sleep"), contextlib.redirect_stdout(output)):
+            code = music.main([*argv, "--repo", REPO])
+        return code, output.getvalue()
+
+    def drain(self, cloudflare, sha=LEGACY, version_id=VERSION, **options):
+        return self.call(cloudflare, "drain", "--sha", sha, "--version", version_id, "--run", DRAIN, **options)
+
+    def refused(self, cloudflare, reason, **options):
+        code, output = self.drain(cloudflare, **options)
+        self.assertEqual(code, 1, output)
+        self.assertRegex(output, reason)
+
+    def test_a_drain_changes_only_the_pool_of_the_legacy_version_that_is_live(self):
+        cloudflare = Cloudflare()
+        code, output = self.drain(cloudflare)
+        self.assertEqual(code, 0, output)
+        self.assertEqual([call for call in cloudflare.calls if call[0] != "GET"], [("PATCH", "/settings")])
+        self.assertEqual(cloudflare.sent["bindings"], [{"type": "inherit", "name": name} for name in ("MUSIC_BOT", "MUSIC_BOT_TOKEN_1", "TWO_BOT")]
+                         + [pool("0")])
+        self.assertEqual(set(cloudflare.sent), {"bindings", "annotations"}, "no code, image, migration or other setting is sent")
+        self.assertEqual(cloudflare.sent["annotations"], {"workers/tag": LEGACY, "workers/message": DRAIN})
+        # The only command is GitHub's record of the run that uploaded the version: no Wrangler, no build and no CI result.
+        self.assertEqual(self.commands, [["gh", "api", f"repos/{REPO}/actions/runs/42/attempts/1"]])
+
+    def test_a_version_that_moved_or_is_unknown_is_never_patched(self):
+        newer = live_version(OTHER, SHA, "music production run 43")
+        cases = {
+            "a later release is live": (Cloudflare(newer, live_version()), "not the approved", {}),
+            "the same commit was uploaded again": (Cloudflare(live_version(OTHER), live_version()), "not the approved", {}),
+            "a newer upload is not served": (Cloudflare(newer, live_version(), serves=VERSION), "would ship it", {}),
+            "another commit was approved": (Cloudflare(), "not tagged", {"sha": SHA}),
+            "nobody can name the uploader": (Cloudflare(live_version(message="edited by hand")), "not uploaded by", {}),
+            "the uploader was not a production run": (Cloudflare(), "is not a finished production deploy",
+                                                      {"uploader": {"display_title": f"music staging {LEGACY}"}}),
+            "its code is unreadable": (Cloudflare(live_version(script={})), "what code and bindings", {}),
+            "its bindings are unreadable": (Cloudflare(live_version(bindings=None)), "what code and bindings", {}),
+        }
+        split, unread = Cloudflare(), Cloudflare()
+        split.split, unread.unread = True, 403
+        cases |= {"two versions share the traffic": (split, "100%", {}), "Cloudflare cannot be read": (unread, "HTTP 403", {})}
+        for name, (cloudflare, reason, options) in cases.items():
+            with self.subTest(name):
+                self.refused(cloudflare, reason, **options)
+                self.assertNotIn("PATCH", [method for method, _ in cloudflare.calls])
+
+    def test_a_used_drain_cannot_run_again(self):
+        cloudflare = Cloudflare()
+        self.assertEqual(self.drain(cloudflare)[0], 0)
+        self.refused(cloudflare, "not the approved")
+        self.assertEqual(len(cloudflare.versions), 2)
+
+    def test_the_readback_decides_and_not_the_answer_to_the_patch(self):
+        cloudflare = Cloudflare()
+        cloudflare.lost = True
+        code, output = self.drain(cloudflare)
+        self.assertEqual((code, "TimeoutError" in output), (0, True), output)
+        ignored = Cloudflare()
+        ignored.patch = lambda request: reply({"success": True, "errors": [], "result": {}})
+        self.refused(ignored, "still serves the approved version undrained")
+        denied = Cloudflare()
+        denied.patch = lambda request: (_ for _ in ()).throw(reply(403))
+        self.refused(denied, r"(?s)HTTP 403.*undrained")
+
+    def test_a_drain_that_changed_anything_else_fails(self):
+        def other(**resources):
+            return lambda version: version | {"resources": version["resources"] | resources}
+        lost = [pool("0")]
+        for name, change, reason in (
+                ("other code", other(script={"etag": "f" * 64}), "in more than its pool"), ("a lost binding", other(bindings=lost), "more than its pool"),
+                ("another runtime", other(script_runtime={"compatibility_date": "2027-01-01"}), "more than its pool"),
+                ("a full pool", other(bindings=live_version()["resources"]["bindings"]), "may still be running"),
+                ("another upload", lambda version: live_version(OTHER), "may still be running")):
+            cloudflare = Cloudflare()
+            cloudflare.patched = change
+            with self.subTest(name):
+                self.refused(cloudflare, reason)
+
+    def baseline(self, cloudflare=None, **options):
+        code, output = self.call(cloudflare or Cloudflare(), "baseline", **options)
+        return json.loads(output.removeprefix("live=")) if code == 0 else output
+
+    def test_the_baseline_is_what_production_serves_whatever_colour_its_run_has(self):
+        """A run whose upload is live can still fail in its report, and a rerun can turn it red or green later."""
+        for conclusion in ("success", "failure", "cancelled", "timed_out"):
+            uploader = {"display_title": f"music release {LEGACY}", "conclusion": conclusion}
+            self.assertEqual(self.baseline(uploader=uploader), {"action": "release", "sha": LEGACY, "version": VERSION}, conclusion)
+        self.assertEqual(self.commands, [["gh", "api", f"repos/{REPO}/actions/runs/42/attempts/1"]], "no list of runs is read")
+        drained = Cloudflare(live_version(DRAINED, message="music drain run 42", size="0"))
+        self.assertEqual(self.baseline(drained, uploader={"display_title": f"music drain {LEGACY}"})["action"], "drain")
+
+    def test_an_unproven_live_state_has_no_baseline(self):
+        unread, split = Cloudflare(), Cloudflare()
+        unread.unread, split.split = 404, True
+        for name, cloudflare, options in (
+                ("unreadable", unread, {}), ("split", split, {}), ("no commit", Cloudflare(live_version(sha="")), {}),
+                ("no known run", Cloudflare(live_version(message="")), {}), ("no probe token", Cloudflare(), {"PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": ""}),
+                ("a run that still works", Cloudflare(), {"uploader": {"display_title": f"music release {LEGACY}", "status": "in_progress"}})):
+            with self.subTest(name):
+                self.assertIn("::error::Refusing music baseline", self.baseline(cloudflare, **options))
+
+    def test_a_release_never_goes_back_or_undoes_a_drain(self):
+        drained = Cloudflare(live_version(DRAINED, message="music drain run 42", size="0"))
+        for name, cloudflare, title, older, code in (("newer", Cloudflare(), "release", False, 0), ("older", Cloudflare(), "release", True, 1),
+                                                     ("drained", drained, "drain", False, 1)):
+            with self.subTest(name), mock.patch.object(music, "is_ancestor", return_value=older):
+                self.assertEqual(self.call(cloudflare, "forward", "--sha", SHA, uploader={"display_title": f"music {title} {LEGACY}"})[0], code)
 
 
 if __name__ == "__main__":

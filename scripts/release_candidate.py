@@ -33,8 +33,12 @@ SCHEMA, RESULT_SCHEMA = "two-bot-release/1", "two-bot-release-result/1"
 PREPARE = ".github/workflows/release-prepare.yml"
 APPROVERS = ".github/release-approvers"
 NAMESPACE, PRINCIPAL = "two-bot-next-release", "release-owner"
-HARDWARE_KEY = re.compile(
+# A type name only says how a key signs. Software can make such a key too, so enrolling one needs the checks in the docs.
+SECURITY_KEY = re.compile(
     rf'{PRINCIPAL} namespaces="{NAMESPACE}" sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com [A-Za-z0-9+/]+=*(?: .*)?')
+SECURITY_KEY_TYPES = (b"sk-ssh-ed25519@openssh.com", b"sk-ecdsa-sha2-nistp256@openssh.com")
+ARMOR = re.compile(rb"-----BEGIN SSH SIGNATURE-----\n([A-Za-z0-9+/=\n]+)\n-----END SSH SIGNATURE-----\n?")
+USER_PRESENT = 0x01  # the FIDO flag for a touch, which the key signs
 MAX_LIFETIME = timedelta(hours=168)
 MAX_MANIFEST = 1024 * 1024
 
@@ -58,8 +62,16 @@ SCOPE_SETTINGS = {
     "music": ("TWO_MUSIC_LYRICS_ENABLED",),
     "publication": (),
 }
-# The job that changes production for a scope. Nothing else counts as having acted.
+# The job that changes production for a scope. Nothing else counts as having acted. A drain acts through DRAIN_JOB.
 SCOPE_JOBS = {"worker": "deploy", "migrations": "migrate_apply", "music": "production", "publication": "release"}
+DRAIN_JOB, DRAIN_CHECKS = "drain", ("live version read from Cloudflare",)
+# How GitHub names the jobs that a result needs, to look one up in an earlier attempt.
+JOB_TITLES = {
+    "gate": "Release gate / Admit an approved candidate", "migrate_apply": "Apply production migrations", "deploy": "Deploy production",
+    "rollback": "Roll back production", "guard": "sha guard", "live": "live music release", "staging": "music staging",
+    "production": "music production", "drain": "music drain", "quality": "Release quality checks", "test": "Release tests",
+    "production_serves": "Production serves the release commit", "release": "Publish GitHub Release",
+}
 # What release-prepare.yml proves for a scope before a candidate can exist.
 SCOPE_DRY_RUNS = {
     "worker": ("container smoke", "wrangler deploy --dry-run"),
@@ -78,9 +90,10 @@ MUSIC_ACTIONS = ("release", "production", "drain")
 FIELDS = {"schema", "repository", "repository_id", "source_sha", "kind", "urgency", "risk", "recovery", "components",
           "files", "settings", "pipeline_sha256", "dry_run", "prepared", "created_at", "expires_at"}
 PIPELINE = (APPROVERS, "scripts/release_candidate.py", "scripts/build_identity.py", "scripts/digest_resolve.py",
-            "scripts/script_intake.py", ".github/workflows/release-gate.yml",
+            "scripts/script_intake.py", "wrangler/scripts/music-deploy.py", ".github/workflows/release-gate.yml",
             *(f".github/workflows/{workflow}" for workflow, _ in COMPONENTS.values()))
 SHA256 = re.compile(r"[0-9a-f]{64}")
+VERSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 PULL = re.compile(r"\(#([1-9][0-9]*)\)$")
 
 
@@ -109,6 +122,19 @@ def moment(text):
     return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 
 
+def is_drain(components):
+    """A drain only stops the Music version that is live. It ships nothing, so it needs no build and no green CI."""
+    return components.get("music", {}).get("action") == "drain"
+
+
+def acting_job(components, scope):
+    return DRAIN_JOB if scope == "music" and is_drain(components) else SCOPE_JOBS[scope]
+
+
+def payload_files(components):
+    return [] if is_drain(components) else [path for scope in components for path in SCOPE_FILES[scope]]
+
+
 def parse(raw):
     """The manifest in `raw`, once its shape is exactly the contract's."""
     require(len(raw) <= MAX_MANIFEST, "the manifest is too large")
@@ -126,19 +152,22 @@ def parse(raw):
                 "the risk and recovery notes are required")
         components = manifest["components"]
         require(components and set(components) <= set(SCOPE_FILES), "the scopes are empty or unknown")
+        drain = is_drain(components)
+        require(not drain or set(components) == {"music"}, "a drain cannot share a candidate with a release")
         for scope, component in components.items():
-            require(set(component) == {"baseline", "adds", "removes"} | SCOPE_FIELDS[scope],
+            require(set(component) == {"baseline", "adds", "removes"} | SCOPE_FIELDS[scope] | ({"version"} if drain else set()),
                     f"the {scope} component has missing or unknown fields")
             require(component["baseline"] == "" and scope == "publication"
                     or is_build_revision_shape(component["baseline"]), f"the {scope} baseline is not a commit")
             for row in component["adds"] + component["removes"]:
                 require(set(row) == {"number", "title", "commit"} and type(row["number"]) is int
                         and is_build_revision_shape(row["commit"]), f"a {scope} pull request entry is malformed")
-        require(set(manifest["files"]) == {path for scope in components for path in SCOPE_FILES[scope]}
-                and all(SHA256.fullmatch(digest) for digest in manifest["files"].values()),
+        require(set(manifest["files"]) == set(payload_files(components)) and all(
+                SHA256.fullmatch(digest) for digest in manifest["files"].values()),
                 "the payload files do not match the scopes")
         require(moment(manifest["created_at"]) < moment(manifest["expires_at"]), "the lifetime is not positive")
         check_direction(manifest)
+        check_exemption(manifest)
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise Refused("the manifest is malformed") from error
     return manifest
@@ -155,6 +184,18 @@ def check_direction(manifest):
                     "going back or draining Music needs kind recovery")
         else:
             require(not component["removes"], f"{scope} cannot go back; merge a revert and release that")
+
+
+def check_exemption(manifest):
+    """Only a drain of exactly the live Music version may lack CI. Everything that ships code names its green run."""
+    components, ci = manifest["components"], manifest["dry_run"]["ci"]
+    if not is_drain(components):
+        require(set(ci) == {"run_id", "attempt"} and all(type(value) is int for value in ci.values()), "the CI run is missing")
+        return
+    music = components["music"]
+    require(ci is None and manifest["settings"] == {} and music["baseline"] == manifest["source_sha"]
+            and not music["adds"] + music["removes"] and VERSION_ID.fullmatch(music["version"]),
+            "a drain names the live version and nothing to ship")
 
 
 def git(*args):
@@ -215,8 +256,8 @@ def pipeline_digest(root=ROOT):
     return sha256("".join(f"{sha256((root / path).read_bytes())}  {path}\n" for path in PIPELINE).encode())
 
 
-def current_settings(scopes, env):
-    return {name: env.get(name, "") for scope in scopes for name in SCOPE_SETTINGS[scope]}
+def current_settings(components, env):
+    return {} if is_drain(components) else {name: env.get(name, "") for scope in components for name in SCOPE_SETTINGS[scope]}
 
 
 def script(*command):
@@ -238,8 +279,12 @@ def live_state(components, env):
         require(sha, "the live production revision is unreadable")
         state |= {scope: {"baseline": sha} for scope in ("worker", "migrations") if scope in components}
     if "music" in components:
-        music = script("python3", "wrangler/scripts/music-deploy.py", "baseline", "--repo", REPO)
+        # The workflow's own read of Cloudflare in this run, by `music-deploy.py baseline`. Without it nothing is known.
+        require(env.get("MUSIC_LIVE"), "the live Music version was not read from Cloudflare")
+        music = decode_json(env["MUSIC_LIVE"].encode())
         state["music"] = {"baseline": music["sha"], "baseline_action": music["action"]}
+        if is_drain(components):
+            state["music"]["version"] = music["version"]
     if "publication" in components:
         publication = components["publication"]
         require(not git("tag", "--list", publication["tag"]).strip(), f"{publication['tag']} already exists")
@@ -276,24 +321,54 @@ def check_files(manifest, payload):
 
 
 def check_enrolled(path):
-    """The approval key must live on hardware, so holding the shared GitHub login is not enough to approve."""
+    """Only security-key types are accepted. That is a rule about the format and does not prove where a key lives."""
     keys = [line for line in Path(path).read_text().splitlines() if line.strip() and not line.startswith("#")]
     require(keys, f"no release approval key is enrolled in {APPROVERS}, so nothing can be approved")
-    require(all(HARDWARE_KEY.fullmatch(key) for key in keys), f"{APPROVERS} may list hardware-backed {PRINCIPAL} keys only")
+    require(all(SECURITY_KEY.fullmatch(key) for key in keys), f"{APPROVERS} may list {PRINCIPAL} security keys only")
+
+
+def ssh_strings(data, count):
+    """The first `count` length-prefixed strings of `data`, and the bytes after them."""
+    found = []
+    for _ in range(count):
+        size = int.from_bytes(data[:4], "big")
+        require(len(data) >= 4 + size, "the approval signature is cut short")
+        found.append(data[4:4 + size])
+        data = data[4 + size:]
+    return found, data
+
+
+def user_present(blob):
+    """Whether the security key's signature in this SSHSIG says that somebody touched the key.
+
+    The layout is OpenSSH's PROTOCOL.sshsig and PROTOCOL.u2f. The flag means nothing until the signature over it is verified."""
+    require(blob[:10] == b"SSHSIG\0\0\0\1", "the approval is not a version 1 SSH signature")
+    (key, _namespace, _reserved, _hash, signature), rest = ssh_strings(blob[10:], 5)
+    (key_type,), _ = ssh_strings(key, 1)
+    (signature_type, _), flags_and_counter = ssh_strings(signature, 2)
+    require(not rest and key_type == signature_type and key_type in SECURITY_KEY_TYPES and len(flags_and_counter) == 5,
+            "the approval is not a plain security-key signature, so it cannot show a touch")
+    return bool(flags_and_counter[0] & USER_PRESENT)
 
 
 def check_signature(raw, approval, approvers):
+    """`ssh-keygen` proves the key, the namespace and the exact bytes. It accepts a signature without a touch, so that is checked here."""
+    require(approval, "the approval is missing")
     try:
-        signature = base64.b64decode(approval, validate=True)
+        armor = ARMOR.fullmatch(base64.b64decode(approval, validate=True))
+        require(armor, "the approval is not one SSH signature")
+        blob = base64.b64decode(armor[1].replace(b"\n", b""), validate=True)
     except (binascii.Error, ValueError) as error:
         raise Refused("the approval is not a base64 signature") from error
-    require(signature, "the approval is missing")
+    present = user_present(blob)
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "approval.sig"
-        path.write_bytes(signature)
+        # Written again from the parsed bytes, so ssh-keygen verifies the same signature whose flag was read.
+        path.write_bytes(b"-----BEGIN SSH SIGNATURE-----\n" + base64.encodebytes(blob) + b"-----END SSH SIGNATURE-----\n")
         done = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(approvers), "-I", PRINCIPAL, "-n", NAMESPACE,
                                "-s", str(path)], input=raw, capture_output=True, timeout=30)
     require(done.returncode == 0, "the approval does not sign this manifest with an enrolled key")
+    require(present, "the approval was signed without a touch of the key")
 
 
 def admit(raw, *, component, digest, approval, approvers, payload, now, live, run, ci, claims, settings, pipeline,
@@ -344,7 +419,9 @@ def write_outputs(env, values):
 
 def gate_outputs(manifest):
     components, files = manifest["components"], manifest["files"]
-    outputs = {"source_sha": manifest["source_sha"], "worker": "worker" in components}
+    outputs = {"source_sha": manifest["source_sha"], "worker": "worker" in components,
+               # Every job that acts compares this with the clock again, right before it acts.
+               "expires": int(moment(manifest["expires_at"]).timestamp())}
     if "worker" in components:
         outputs |= {key: components["worker"][key] for key in ("build_id", "deploy_id")}
     if migrations := components.get("migrations"):
@@ -353,8 +430,7 @@ def gate_outputs(manifest):
         outputs["plan_sha256"] = sha256("".join(
             f"{files[name]}  {name.removeprefix('migrations/')}\n" for name in (PLAN, RUNNER)).encode())
     if music := components.get("music"):
-        # Production must still serve this. A recovery may start from a half-finished release.
-        outputs["music_baseline"] = music["baseline"] if manifest["kind"] == "release" else ""
+        outputs |= {"music_baseline": music["baseline"], "music_version": music.get("version", "")}
     if publication := components.get("publication"):
         outputs |= {key: publication[key] for key in ("channel", "tag", "name", "prerelease", "make_latest")}
         outputs["notes_sha256"] = files[NOTES]
@@ -375,7 +451,8 @@ def command_admit(args, env):
         approvers=ROOT / APPROVERS, payload=args.payload, now=datetime.now(timezone.utc),
         live=live_state({scope: entry for scope, entry in proposed["components"].items()
                          if scope in COMPONENTS[args.component][1]}, env),
-        run=github(f"actions/runs/{args.candidate_run}"), ci=green_ci(proposed["source_sha"]),
+        run=github(f"actions/runs/{args.candidate_run}"),
+        ci=None if is_drain(proposed["components"]) else green_ci(proposed["source_sha"]),
         claims=count_claims(args.component, args.digest), settings=current_settings(proposed["components"], env),
         pipeline=pipeline_digest(), source=args.source_sha, action=args.music_action)
     write_outputs(env, gate_outputs(manifest))
@@ -400,22 +477,25 @@ def publication_entry(channel, sha, env):
 def command_resolve(args, env):
     """Turn a request into the manifest's fixed half, before anything is built."""
     check_dispatch(env, PREPARE)
-    sha, scopes = main_commit(args.source_sha), args.scopes.split(",")
+    sha, scopes = main_commit(args.source_sha), [scope.strip() for scope in args.scopes.split(",")]
     require(len(set(scopes)) == len(scopes) and set(scopes) <= set(SCOPE_FILES), "the scopes are repeated or unknown")
-    require(git("ls-tree", "--name-only", sha, "--", "scripts/release_candidate.py").strip(),
-            f"{sha} predates release candidates; merge a revert instead")
     entries = {scope: {} for scope in scopes}
     if "publication" in entries:
         entries["publication"] = publication_entry(args.channel, sha, env)
     if "music" in entries:
         entries["music"] = {"action": args.music_action}
+    drain = is_drain(entries)
+    require(drain or git("ls-tree", "--name-only", sha, "--", "scripts/release_candidate.py").strip(),
+            f"{sha} predates release candidates; merge a revert instead")
+    require(not drain or scopes == ["music"], "a drain cannot share a candidate with a release")
     if "worker" in entries:
         deploy = script("python3", "scripts/deploy_id.py", "next", "--environment", "production", "--sha", sha)
         entries["worker"] = {"build_id": f"{env['GITHUB_RUN_ID']}-1", "deploy_id": deploy["DEPLOY_ID"]}
         require(is_build_id_shape(entries["worker"]["build_id"]) and is_deploy_id_shape(entries["worker"]["deploy_id"]),
                 "the build identity is malformed")
-    pulls = {}
-    for scope, state in live_state(entries, env).items():
+    live, pulls = live_state(entries, env), {}
+    require(not drain or live["music"]["baseline"] == sha, "production does not serve this commit, so there is nothing of it to drain")
+    for scope, state in live.items():
         entry = entries[scope]
         entry |= state
         for side, span in (("adds", (entry["baseline"], sha)), ("removes", (sha, entry["baseline"]))):
@@ -432,7 +512,8 @@ def command_resolve(args, env):
         "schema": SCHEMA, "repository": REPO, "repository_id": REPOSITORY_ID, "source_sha": sha,
         "kind": args.kind, "urgency": args.urgency, "risk": args.risk, "recovery": args.recovery,
         "components": entries, "settings": current_settings(entries, env), "pipeline_sha256": pipeline_digest(),
-        "dry_run": {"ci": green_ci(sha), "checks": {scope: list(SCOPE_DRY_RUNS[scope]) for scope in entries}},
+        "dry_run": {"ci": None if drain else green_ci(sha),
+                    "checks": {scope: list(DRAIN_CHECKS if drain else SCOPE_DRY_RUNS[scope]) for scope in entries}},
         "prepared": {"run_id": int(env["GITHUB_RUN_ID"]), "workflow_sha": env["GITHUB_SHA"], "actor": env["GITHUB_ACTOR"]},
         "created_at": stamp(created), "expires_at": stamp(created + lifetime),
     }
@@ -446,7 +527,8 @@ def command_resolve(args, env):
         notes.write_text("\n".join(["## What's changed", "", *(f"- {row['title']} (#{row['number']})" for row in rows)]
                                    if rows else [f"Release of `{sha}`."]) + "\n")
     # The build jobs check out this output, never the dispatch input. It exists only when nothing above refused.
-    write_outputs(env, {"source_sha": sha, "migrations_baseline": entries.get("migrations", {}).get("baseline", "")} | {scope: scope in entries for scope in SCOPE_FILES}
+    write_outputs(env, {"source_sha": sha, "migrations_baseline": entries.get("migrations", {}).get("baseline", "")}
+                  | {scope: scope in entries and not drain for scope in SCOPE_FILES}  # what to build
                   | {key: entries.get("worker", {}).get(key, "") for key in ("build_id", "deploy_id")})
     print(f"resolved {','.join(entries)} at {sha}")
 
@@ -461,8 +543,7 @@ def assemble(payload):
         plan = decode_json((payload / PLAN).read_bytes())
         require(plan["source_sha"] == manifest["source_sha"], "the migration plan is for another commit")
         migrations |= {"pending": plan["pending_before"], "store_pending": plan["pending_store_before"]}
-    manifest["files"] = {name: sha256((payload / name).read_bytes())
-                         for scope in manifest["components"] for name in SCOPE_FILES[scope]}
+    manifest["files"] = {name: sha256((payload / name).read_bytes()) for name in payload_files(manifest["components"])}
     raw = canonical(manifest)
     (payload / "manifest.json").write_bytes(raw)
     check_files(parse(raw), payload)
@@ -472,7 +553,9 @@ def assemble(payload):
 def describe(manifest, digest):
     lines = [f"### Release candidate `{digest}`", "", f"- Source: `{manifest['source_sha']}`",
              f"- Kind: {manifest['kind']}, {manifest['urgency']}", f"- Expires: {manifest['expires_at']}"]
-    for scope, entry in manifest["components"].items():
+    if is_drain(manifest["components"]):
+        lines.append(f"- Stops Music: drains the live version `{manifest['components']['music']['version']}`. Ships no code")
+    for scope, entry in ({} if is_drain(manifest["components"]) else manifest["components"]).items():
         lines.append(f"- {scope}: {len(entry['adds'])} pull requests added, {len(entry['removes'])} removed, "
                      f"from `{entry['baseline'] or 'the first release'}`")
     return "\n".join([*lines, "", "This is not an approval. Nothing in production changed.", ""])
@@ -539,7 +622,7 @@ def expected_state(manifest, scope):
 def scope_outcome(manifest, scope, results, observed):
     """A scope succeeded only when its own job ran and production then reported the approved state."""
     expected, seen = expected_state(manifest, scope), observed.get(scope)
-    result = results.get(SCOPE_JOBS[scope], "skipped")
+    result = results.get(acting_job(manifest["components"], scope), "skipped")
     if result in ("failure", "cancelled"):
         return "failed"
     if scope == "migrations" and not any(expected.values()):
@@ -572,7 +655,7 @@ def observe(manifest, component, jobs, env):
         if applied := jobs.get("migrate_apply", {}).get("outputs", {}).get("applied"):
             observed["migrations"] = decode_json(applied)
     elif component == "music":
-        if served := jobs.get("production", {}).get("outputs", {}).get("served"):
+        if served := jobs.get(acting_job(manifest["components"], "music"), {}).get("outputs", {}).get("served"):
             action, sha = served.split(" ")
             observed["music"] = {"action": action, "sha": sha}
     else:
@@ -586,14 +669,40 @@ def observe(manifest, component, jobs, env):
     return observed
 
 
+def result_name(component, digest):
+    return f"release-result-{component}-{digest}"
+
+
+def first_attempt(manifest, component, results, observed, run_id):
+    """The results and evidence of attempt 1. In a later attempt the acting jobs only refuse, which says nothing about production."""
+    rows = github(f"actions/runs/{run_id}/attempts/1/jobs?per_page=100")["jobs"]
+    first = {row["name"]: row["conclusion"] for row in rows}
+    results = {name: first.get(JOB_TITLES[name], "skipped") for name in results}
+    if component == "music" and results.get(acting_job(manifest["components"], "music")) == "success":
+        observed["music"] = expected_state(manifest, "music")  # the job succeeds only after its own readback
+    if component == "bot" and "worker" in manifest["components"]:
+        baseline = manifest["components"]["worker"]["baseline"]
+        # A later release may answer by now, so another commit is no evidence against this one.
+        if observed.get("worker") != {"sha": baseline if results["rollback"] == "success" else manifest["source_sha"]}:
+            observed.pop("worker", None)
+    return results, observed
+
+
 def command_result(args, env):
     raw = (Path(args.payload) / "manifest.json").read_bytes()
     require(sha256(raw) == args.digest, "the manifest is not the approved one")
-    manifest, jobs = parse(raw), decode_json(env["JOBS"])
+    manifest, jobs, run_id = parse(raw), decode_json(env["JOBS"]), env["GITHUB_RUN_ID"]
+    rerun = env["GITHUB_RUN_ATTEMPT"] != "1"
+    if rerun and github(f"actions/runs/{run_id}/artifacts?name={result_name(args.component, args.digest)}")["total_count"]:
+        write_outputs(env, {"recorded": True})
+        print("the first attempt recorded its result, and that one stands")
+        return
     results, observed = {name: job["result"] for name, job in jobs.items()}, observe(manifest, args.component, jobs, env)
+    if rerun:
+        results, observed = first_attempt(manifest, args.component, results, observed, run_id)
     overall, scopes = outcome(manifest, args.component, results, observed)
     result = {"schema": RESULT_SCHEMA, "manifest_sha256": args.digest, "component": args.component,
-              "source_sha": manifest["source_sha"], "run_id": int(env["GITHUB_RUN_ID"]), "jobs": results,
+              "source_sha": manifest["source_sha"], "run_id": int(run_id), "jobs": results,
               "observed": observed, "scopes": scopes, "outcome": overall, "finished_at": stamp(datetime.now(timezone.utc))}
     Path(args.out).write_bytes(canonical(result))
     print(json.dumps(result, sort_keys=True))
@@ -618,8 +727,8 @@ def read_candidate(archive, run, used, now):
     return {"candidate_run": run["id"], "manifest_sha256": digest, "state": state, "used": spent, "approved": False,
             **{key: manifest[key] for key in ("source_sha", "kind", "urgency", "risk", "recovery", "dry_run", "created_at",
                                               "expires_at")},
-            "changes": {scope: {"baseline": entry["baseline"], **{side: [row["number"] for row in entry[side]]
-                                                                  for side in ("adds", "removes")}}
+            "changes": {scope: {**{key: entry[key] for key in ("baseline", "action", "version") if key in entry},
+                                **{side: [row["number"] for row in entry[side]] for side in ("adds", "removes")}}
                         for scope, entry in manifest["components"].items()}}
 
 

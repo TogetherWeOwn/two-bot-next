@@ -99,7 +99,8 @@ Music staging by itself: when CI finishes green on the push,
 `wrangler/scripts/music-deploy.py`. Disable that workflow to stop the uploads.
 
 `release`, `production` and `drain` change production, so each needs an approved
-[release candidate](release-candidates.md) for the same commit and action. `release` uploads
+[release candidate](release-candidates.md) for the same commit and action. `drain`
+[stops the live version](release-candidates.md#stop-music) without a build. `release` uploads
 the approved files to staging and then to production in one run, which holds the workflow's queue
 throughout, so no other staging upload can replace the build it promotes.
 It refuses a commit older than production's, and any commit after a drain.
@@ -113,7 +114,7 @@ A release replaces the container, which interrupts any song playing. The player
 saves its session to the Worker, and the Worker restores it in the same voice
 channel when someone is still listening, without a member command; the log line
 is `music_session_restored`, with the milliseconds since the old player was
-released. A drain (pool 0) discards saves instead. A release whose old image
+released. A drain (pool 0) discards saves instead. It ships no new code or container. A release whose old image
 cannot save (the first one with this feature) loses the queue, so members run
 `/play` again. Prefer a quiet moment for a release.
 
@@ -138,7 +139,8 @@ the commit and passes. Its reviewer must check that it keeps:
 - the Worker code that deletes saves
 
 To turn the feature off, stop the player from sending saves and keep the rest. If
-Music must stop at once, use `drain`.
+Music must stop at once, use [`drain`](release-candidates.md#stop-music). It needs an approval, but
+no green CI and no build.
 
 If a player already sits idle after it refused a command, `/music play` or
 `/music stop` in its voice channel frees or uses the slot. Do not make the Worker

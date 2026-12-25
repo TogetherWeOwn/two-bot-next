@@ -1,7 +1,8 @@
 # Keys that may approve a production release (ssh-keygen allowed signers format).
 #
-# No key is enrolled, so every production promotion is refused. Enroll one hardware
-# security key that agents cannot use. One line, with no other options:
+# No key is enrolled, so every production promotion is refused. Enroll one FIDO security
+# key that agents cannot use. One line, with no other options:
 #   release-owner namespaces="two-bot-next-release" sk-ssh-ed25519@openssh.com AAAA...
-# Read docs/release-candidates.md first: a key only proves who approved while agents
-# cannot change this file on their own.
+# Read docs/release-candidates.md first. The sk- type does not prove that a key lives on
+# hardware, or whose it is. Software can make such a key. The owner has to check both
+# before this line is merged, and agents must not be able to change this file.

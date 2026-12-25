@@ -7,8 +7,10 @@ files, run IDs and times are made up, and no approval exists for it.
 
   release-candidate.zip  the artifact archive: one manifest.json
   expected.json          GitHub's records for it, and what a reader must conclude
+  music-drain-candidate.zip, music-drain-expected.json
+                         the same for a drain, which ships nothing and names no CI run
 
-Run without arguments to rewrite both files after a contract change.
+Run without arguments to rewrite the files after a contract change.
 """
 
 import io
@@ -23,6 +25,7 @@ DIRECTORY = rc.ROOT / "scripts/fixtures/release-candidate"
 SOURCE = "0162cca1a3afd8b82a310aa18e4dd5f06790418f"
 NIGHTLY = "6b2e5923cfb3eda860bd259c91c4ef645dd04751"
 MUSIC = "4afd3763d0d25c3b2211f582d7b1085f27b0febd"
+MUSIC_VERSION = "11111111-2222-4333-8444-555555555555"
 WORKFLOW_SHA, RUN, ARTIFACT = "f" * 40, 20000000001, 7000000001
 CREATED, EXPIRES = "2026-12-25T00:00:00Z", "2026-12-28T00:00:00Z"
 # main from the source back to the nightly, newest first.
@@ -72,6 +75,17 @@ def draft():
     }
 
 
+def drain_draft():
+    """Stops the Music version that was live before release candidates existed."""
+    music = {"baseline": MUSIC, "baseline_action": "release", "adds": [], "removes": [], "action": "drain", "version": MUSIC_VERSION}
+    return draft() | {
+        "source_sha": MUSIC, "kind": "recovery", "urgency": "urgent", "risk": "Offline fixture. Stops every Music session.",
+        "recovery": "Offline fixture. Promote a commit that staging serves with action production.",
+        "components": {"music": music}, "settings": {},
+        "dry_run": {"ci": None, "checks": {"music": list(rc.DRAIN_CHECKS)}},
+    }
+
+
 def producer():
     repository = {"id": rc.REPOSITORY_ID, "full_name": rc.REPO}
     return {"id": RUN, "path": rc.PREPARE, "event": "workflow_dispatch", "head_branch": "main", "head_sha": WORKFLOW_SHA,
@@ -82,13 +96,12 @@ def producer():
 def seal(directory, manifest_draft):
     """Write a payload for `manifest_draft` and let the real `assemble` seal it."""
     directory = Path(directory)
-    for scope in manifest_draft["components"]:
-        for name in rc.SCOPE_FILES[scope]:
-            path = directory / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(json.dumps({"source_sha": manifest_draft["source_sha"], "pending_before": [509],
-                                         "pending_store_before": []}).encode() if name == rc.PLAN
-                             else f"offline fixture for {name}\n".encode())
+    for name in rc.payload_files(manifest_draft["components"]):
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(json.dumps({"source_sha": manifest_draft["source_sha"], "pending_before": [509],
+                                     "pending_store_before": []}).encode() if name == rc.PLAN
+                         else f"offline fixture for {name}\n".encode())
     (directory / "draft.json").write_bytes(rc.canonical(manifest_draft))
     return rc.assemble(directory)
 
@@ -100,9 +113,9 @@ def pack(raw):
     return out.getvalue()
 
 
-def build():
+def build_one(manifest_draft):
     with tempfile.TemporaryDirectory() as directory:
-        raw = seal(directory, draft())
+        raw = seal(directory, manifest_draft)
     archive = pack(raw)
     row = rc.read_candidate(archive, producer(), lambda *_: False, rc.moment(CREATED))
     expected = {
@@ -114,7 +127,15 @@ def build():
         "states": [{"at": CREATED, "state": "ready"}, {"at": "2026-12-27T23:59:59Z", "state": "ready"},
                    {"at": EXPIRES, "state": "expired"}],
     }
-    return {"release-candidate.zip": archive, "expected.json": (json.dumps(expected, indent=1, sort_keys=True) + "\n").encode()}
+    return archive, (json.dumps(expected, indent=1, sort_keys=True) + "\n").encode()
+
+
+def build():
+    files = {}
+    for prefix, manifest_draft in (("release-", draft()), ("music-drain-", drain_draft())):
+        archive, expected = build_one(manifest_draft)
+        files |= {f"{prefix}candidate.zip": archive, f"{prefix.removeprefix('release-')}expected.json": expected}
+    return files
 
 
 if __name__ == "__main__":

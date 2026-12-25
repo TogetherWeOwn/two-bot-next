@@ -86,6 +86,7 @@ jobs:
           PLAN_SHA256: ${{ needs.gate.outputs.plan_sha256 }}
           SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
           CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          EXPIRES: ${{ needs.gate.outputs.expires }}
         shell: bash
         run: |
           set -o pipefail
@@ -103,6 +104,7 @@ jobs:
           branch_id="$(jq -er .target.branch_id "$manifest")"
           pending="$(jq -r '.pending_before | join(",")' "$manifest")"
           store_pending="$(jq -r '.pending_store_before | join(",")' "$manifest")"
+          test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
           "$runner" --target production --apply --source-sha "$SOURCE_SHA" \
             --production-host "$host" \
             --production-database "$database" \
@@ -217,6 +219,11 @@ jobs:
             --sha "$SHA" --run-id "${BUILD_ID%-*}" --attempt "${BUILD_ID#*-}" \
             --deploy-id "$DEPLOY_ID" --image-context "$RUNNER_TEMP/image"
           echo "PRODUCTION_DEPLOY_CONFIG=$config" >> "$GITHUB_ENV"
+
+      - name: Refuse an expired approval
+        env:
+          EXPIRES: ${{ needs.gate.outputs.expires }}
+        run: test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
 
       - name: Deploy to production
         id: deploy
@@ -446,7 +453,9 @@ jobs:
           path: ${{ runner.temp }}/release
 
       - name: Compare production with the manifest
+        id: compare
         env:
+          GH_TOKEN: ${{ github.token }}
           JOBS: ${{ toJSON(needs) }}
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
           PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
@@ -455,10 +464,10 @@ jobs:
             --payload "$RUNNER_TEMP/release" --out "$RUNNER_TEMP/result.json"
 
       - name: Keep the result
+        if: steps.compare.outputs.recorded != 'true' # a rerun never replaces the first result
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-result-bot-${{ inputs.manifest_sha256 }}
           path: ${{ runner.temp }}/result.json
           if-no-files-found: error
           retention-days: 90
-          overwrite: true

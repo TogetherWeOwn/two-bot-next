@@ -12,8 +12,9 @@ local claim:
             committed production pool above zero needs that staging pool at
             zero with no staging player still running (the three Discord apps
             are shared)
-  drain     production serves SHA, uploaded by a first-attempt production or
-            drain run of the workflow on main, so drain never ships new code
+  drain     set the pool of the one approved, served production version to 0
+            through Cloudflare's settings, so no code, image or config ships,
+            and read back that nothing else changed
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
             structured 404/10007 for two-music-production (never uploaded), and
             main commits production pool 0; with --production-holds N, production
@@ -24,7 +25,8 @@ local claim:
   deploy-followups  upload and verify the private Discord delivery Worker
   catalogue    compare intended, account and published search fingerprints
   needed    deploy-music-auto: does staging still lack a main commit's Music inputs
-  baseline  print the action and commit of production's last release, for a release candidate
+  baseline  print the action, commit and version production serves, read from
+            Cloudflare with the read-only probe token and proven by its run
   forward   a release run: refuse a SHA older than production, or any after a drain
 
 Run from wrangler/ with Cloudflare credentials in the environment.
@@ -57,6 +59,7 @@ FOLLOWUPS_CONFIG = "music-followups.wrangler.toml"
 WORKFLOW = ".github/workflows/deploy-music-production.yml"
 POOL = "MUSIC_POOL_SIZE"
 RUN_MESSAGE = re.compile(r"music (staging|production|drain) run ([1-9][0-9]{0,19})")
+PRODUCTION_SCRIPT = "/workers/scripts/two-music-production"
 NAMESPACE_ID = re.compile(r"[0-9a-f]{32}")
 OBJECT_ID = re.compile(r"[0-9a-f]{64}")
 UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -72,8 +75,7 @@ RELEASE_INPUTS = (
     "crates/music-audio/", "crates/core/", "crates/voice-probe/",
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
 )
-RELEASE_TITLES = {"production": re.compile(r"music (release|production|drain) ([0-9a-f]{40})"),
-                  "staging": re.compile(r"music (release|staging) ([0-9a-f]{40})")}
+STAGING_TITLE = re.compile(r"music (release|staging) ([0-9a-f]{40})")
 # A staging player that never started has no VM to stop: its record reads inactive
 # with no start time and no location, and the staging rollout that follows every
 # qualification run leaves exactly that.
@@ -734,24 +736,119 @@ def verify_followups(env: str, sha: str, message: str) -> None:
     print(f"{env} Discord delivery serves {live.get('id')} tagged {sha} with telemetry disabled")
 
 
-def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
-    """The run ID that uploaded `version`, once GitHub confirms that run."""
+def proven(version: dict, actions: set[str], sha: str, repo: str) -> dict:
+    """The run that uploaded `version`, once GitHub confirms it."""
     action, run_id = uploader(require_tag(version, sha), actions)
     run = json.loads(subprocess.run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}/attempts/1"],
                                     check=True, capture_output=True, text=True).stdout)
     require_run(run, action, run_id, sha, repo, current=run_id == os.environ.get("GITHUB_RUN_ID"))
-    return run_id
+    return run
 
 
-def backwards(base: tuple[str, str] | None, sha: str, is_ancestor) -> str | None:
-    """Why releasing `sha` would undo production's newest (action, sha), if it would.
+def cloudflare_result(request: urllib.request.Request) -> dict:
+    """The result of one Cloudflare call about the production music Worker. Anything partial or ambiguous is refused."""
+    try:
+        with _response(request) as response:
+            payload = complete_json(response)
+    except (OSError, ValueError, RecursionError, HTTPException) as error:
+        why = f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+        raise Refused(f"Cloudflare gave no usable answer about the production music Worker ({why})") from None
+    if (not isinstance(payload, dict) or payload.get("success") is not True or payload.get("errors") not in (None, [])
+            or not isinstance(payload.get("result"), dict)):
+        raise Refused("Cloudflare gave no usable answer about the production music Worker")
+    return payload["result"]
+
+
+def production_served(token_variable: str = "CLOUDFLARE_API_TOKEN") -> dict:
+    """The version production serves, from Cloudflare's API alone, so it needs no Wrangler and no checkout of that version."""
+    deployments = cloudflare_result(cloudflare_request(f"{PRODUCTION_SCRIPT}/deployments", token_variable)).get("deployments")
+    # Cloudflare documents the first deployment as the one that serves traffic.
+    if not isinstance(deployments, list) or not deployments or not isinstance(deployments[0], dict):
+        raise Refused("production serves no known music Worker version")
+    version_id = single_version(deployments[0])
+    if not UUID_ID.fullmatch(version_id):
+        raise Refused("the serving production music version ID is malformed")
+    version = cloudflare_result(cloudflare_request(f"{PRODUCTION_SCRIPT}/versions/{version_id}", token_variable))
+    if version.get("id") != version_id:
+        raise Refused("Cloudflare returned a different production music Worker version")
+    return version
+
+
+def production_release(repo: str) -> dict:
+    """What production serves now. A GitHub run's colour never decides it: a run can fail after its upload is live."""
+    version = production_served(PRODUCTION_PROBE_TOKEN)
+    sha = (version.get("annotations") or {}).get("workers/tag")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise Refused("the serving production music version names no commit")
+    run = proven(version, {"production", "drain"}, sha, repo)
+    return {"action": run["display_title"].split(" ")[1], "sha": sha, "version": version["id"]}
+
+
+def unchanged_by_drain(version: dict) -> dict:
+    """Everything about a version that a drain must leave alone: its code, its bindings and its runtime."""
+    resources = version.get("resources") or {}
+    etag, runtime = (resources.get("script") or {}).get("etag"), resources.get("script_runtime") or {}
+    bindings = version_bindings(version)
+    if not isinstance(etag, str) or not etag or not bindings:
+        raise Refused("Cloudflare did not say what code and bindings the production music version has")
+    rest = {binding.get("name"): binding for binding in bindings if binding.get("name") != POOL}
+    if len(rest) != sum(binding.get("name") != POOL for binding in bindings) or not all(isinstance(name, str) for name in rest):
+        raise Refused("the production music version has an unnamed or repeated binding")
+    return {"etag": etag, "bindings": rest, **{key: runtime.get(key) for key in ("compatibility_date", "compatibility_flags")}}
+
+
+def drain_request(bindings: dict, sha: str, message: str) -> urllib.request.Request:
+    """Cloudflare's settings patch. It takes no code: the new version keeps the latest one's, and inherits each named binding."""
+    settings = {"bindings": [*({"type": "inherit", "name": name} for name in bindings),
+                             {"type": "plain_text", "name": POOL, "text": "0"}],
+                "annotations": {"workers/tag": sha, "workers/message": message}}
+    boundary = secrets.token_hex(16)
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="settings"\r\nContent-Type: application/json\r\n\r\n'
+            f"{json.dumps(settings)}\r\n--{boundary}--\r\n").encode()
+    request = cloudflare_request(f"{PRODUCTION_SCRIPT}/settings")
+    return urllib.request.Request(request.full_url, data=body, method="PATCH", headers={
+        **dict(request.header_items()), "Content-Type": f"multipart/form-data; boundary={boundary}"})
+
+
+def drain(sha: str, version_id: str, repo: str, message: str) -> dict:
+    """Stop Music on exactly the approved version: the same code and settings, with an empty pool."""
+    live = production_served()
+    if live["id"] != version_id:
+        raise Refused(f"production serves version {live['id']}, not the approved {version_id}")
+    proven(live, {"production", "drain"}, sha, repo)
+    kept = unchanged_by_drain(live)
+    uploaded = cloudflare_result(cloudflare_request(f"{PRODUCTION_SCRIPT}/versions?per_page=1")).get("items")
+    # The patch starts from the latest upload, which need not be the served one.
+    if not isinstance(uploaded, list) or not uploaded or not isinstance(uploaded[0], dict) or uploaded[0].get("id") != version_id:
+        raise Refused("a newer music version was uploaded but is not served, so a drain would ship it")
+    try:
+        cloudflare_result(drain_request(kept["bindings"], sha, message))
+    except Refused as error:
+        print(f"::warning::{error}; reading back what production serves")
+    for attempt in range(12):
+        try:
+            after = production_served()
+        except Refused:
+            after = live
+        if after["id"] != version_id:
+            break
+        if attempt < 11:
+            time.sleep(5)
+    else:
+        raise Refused("production still serves the approved version undrained, or cannot be read")
+    if require_tag(after, sha) != message or live_pool(after) != 0:
+        raise Refused("production serves another version than this drain; Music may still be running")
+    if unchanged_by_drain(after) != kept:
+        raise Refused(f"version {after['id']} has pool 0 but differs from the approved one in more than its pool")
+    return after
+
+
+def backwards(action: str, live: str, sha: str, is_ancestor) -> str | None:
+    """Why releasing `sha` would undo what production serves, the `live` commit put there by `action`, if it would.
 
     A drain is an operator stopping Music, so only a hand-dispatched
     `production` run ends it. Never ship an older commit over a newer one.
     """
-    if base is None:
-        return None
-    action, live = base
     if action == "drain":
         return f"production was last drained at {live}; dispatch a production run to resume"
     if live != sha and is_ancestor(sha, live):
@@ -773,22 +870,19 @@ def release_needed(base: tuple[str, str] | None, sha: str, is_ancestor, changed)
     return True, f"Music inputs changed since {live}"
 
 
-def last_release(repo: str, env: str = "production") -> tuple[str, str] | None:
-    # Staging uploads far outnumber production releases, so production's newest can be pages back.
-    for page in range(1, 11):
-        runs = json.loads(subprocess.run(
-            ["gh", "api", "--method", "GET", f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs",
-             "-f", "event=workflow_dispatch", "-f", "status=success", "-f", "per_page=100", "-f", f"page={page}"],
-            check=True, capture_output=True, text=True).stdout).get("workflow_runs")
-        if not isinstance(runs, list):
-            raise Refused("could not read the Music runs")
-        for run in sorted(runs, key=lambda run: str(run.get("created_at")), reverse=True):
-            match = RELEASE_TITLES[env].fullmatch(str(run.get("display_title")))
-            if match and run.get("run_attempt") == 1:
-                return match.group(1), match.group(2)
-        if len(runs) < 100:
-            return None
-    raise Refused(f"no {env} release in the newest 1000 Music runs, so the last one is unknown")
+def last_staging_upload(repo: str) -> tuple[str, str] | None:
+    """Only a hint that saves a repeated staging upload. Production's state comes from production_release."""
+    runs = json.loads(subprocess.run(
+        ["gh", "api", "--method", "GET", f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs",
+         "-f", "event=workflow_dispatch", "-f", "status=success", "-f", "per_page=100"],
+        check=True, capture_output=True, text=True).stdout).get("workflow_runs")
+    if not isinstance(runs, list):
+        raise Refused("could not read the Music runs")
+    for run in sorted(runs, key=lambda run: str(run.get("created_at")), reverse=True):
+        match = STAGING_TITLE.fullmatch(str(run.get("display_title")))
+        if match and run.get("run_attempt") == 1:
+            return match.group(1), match.group(2)
+    return None
 
 
 def git_says(*args: str) -> int:
@@ -806,7 +900,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
     parser.add_argument("--pool", help="live: also require this served pool size, or the committed one")
-    parser.add_argument("--run", help="live: also require this exact upload message")
+    parser.add_argument("--run", help="live: also require this exact upload message; drain: the message to upload with")
+    parser.add_argument("--version", help="drain: the approved Cloudflare version ID, which must still be served")
     parser.add_argument("--module", help="deploy-followups: upload this saved module instead of bundling the source")
     parser.add_argument("--production-holds", type=int, choices=range(4), default=0,
                         help="qualify: the largest production pool tolerated; staging arms only identities above it")
@@ -819,22 +914,20 @@ def main(argv: list[str]) -> int:
             print(f"production holds at most {args.production_holds} music identities, on other Discord apps than staging's")
             return 0
         if args.check == "baseline":
-            base = last_release(args.repo)
-            if base is None:
-                raise Refused("production has no earlier release")
-            print(f"action={base[0]}\nsha={base[1]}")
+            print(f"live={json.dumps(production_release(args.repo), sort_keys=True)}")
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
         if args.check == "needed":
             deploy, reason = release_needed(
-                last_release(args.repo, "staging"), args.sha, is_ancestor,
+                last_staging_upload(args.repo), args.sha, is_ancestor,
                 lambda old, new: git_says("diff", "--quiet", old, new, "--", *RELEASE_INPUTS) != 0)
             print(f"{'releasing' if deploy else 'skipping'} {args.sha}: {reason}")
             with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                 out.write(f"deploy={str(deploy).lower()}\n")
         elif args.check == "forward":
-            if reason := backwards(last_release(args.repo), args.sha, is_ancestor):
+            live = production_release(args.repo)
+            if reason := backwards(live["action"], live["sha"], args.sha, is_ancestor):
                 raise Refused(reason)
             print(f"releasing {args.sha} does not go backwards")
         elif args.check == "catalogue":
@@ -859,15 +952,16 @@ def main(argv: list[str]) -> int:
             print(f"{args.env} serves {version.get('id')} tagged {args.sha}")
         elif args.check == "promote":
             staging = served("staging")
-            run_id = proven(staging, {"staging"}, args.sha, args.repo)
+            run_id = proven(staging, {"staging"}, args.sha, args.repo)["id"]
             if Path(FOLLOWUPS_CONFIG).is_file():
                 verify_followups("staging", args.sha, f"music staging run {run_id}")
             pool = committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production")
             require_handoff(pool, staging)
             print(f"staging serves {args.sha} from run {run_id}; production pool {pool} handoff verified")
         else:
-            run_id = proven(served("production"), {"production", "drain"}, args.sha, args.repo)
-            print(f"production serves {args.sha} from run {run_id}")
+            if not args.version or not args.run:
+                raise Refused("drain requires the approved version and the current upload message")
+            print(f"production serves {drain(args.sha, args.version, args.repo, args.run)['id']}: {args.sha} with pool 0")
     except (Refused, subprocess.CalledProcessError, ValueError) as error:
         print(f"::error::Refusing music {args.check}: {error}")
         return 1
