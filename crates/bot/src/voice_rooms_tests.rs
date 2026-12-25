@@ -62,6 +62,8 @@ mod actor_inbox_backpressure_acceptance;
 mod admission_config_acceptance;
 #[path = "voice_boot_settings_acceptance_tests.rs"]
 mod boot_settings_acceptance;
+#[path = "voice_busy_reply_tests.rs"]
+mod busy_reply;
 #[path = "voice_cold_authority_tests.rs"]
 mod cold_authority;
 #[path = "voice_control_plane_overflow_acceptance_tests.rs"]
@@ -82,6 +84,8 @@ mod event_voice_category_acceptance;
 mod event_voice_channels_acceptance;
 #[path = "event_voice_channels_regression_tests.rs"]
 mod event_voice_channels_regression;
+#[path = "voice_failure_reference_tests.rs"]
+pub(super) mod failure_reference;
 #[path = "voice_actor_fair_scheduling_acceptance_tests.rs"]
 mod fair_scheduling_acceptance;
 #[path = "voice_config_full_diff_acceptance_tests.rs"]
@@ -131,7 +135,7 @@ mod snapshot_fence_acceptance;
 #[path = "voice_textchannels_reset_acceptance_tests.rs"]
 mod textchannels_reset_acceptance;
 #[path = "../../core/tests/support/tracing_capture.rs"]
-mod tracing_capture;
+pub(super) mod tracing_capture;
 #[path = "voice_votekick_ballot_truth_acceptance_tests.rs"]
 mod votekick_ballot_truth_acceptance;
 #[path = "voice_worker_reply_acceptance_tests.rs"]
@@ -9229,6 +9233,38 @@ async fn finish_detached_after(delay: Duration) {
     tokio::time::advance(delay).await;
     for _ in 0..4 {
         tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rename_that_timed_out_retries_within_seconds_not_minutes() {
+    const FIRST_RETRY_MS: u64 = 15_000;
+    // `Some` is a detached request that takes that long, as in production; `None` is awaited inline.
+    for request_ms in [None, Some(10_000)] {
+        let (live, store, http, trace) = fixture();
+        slow_rename_room(&live, &store);
+        *http.slow_renames.lock().unwrap() = request_ms;
+        http.rename_errors
+            .lock()
+            .unwrap()
+            .push_back(RoomHttpError::RenameDeferred);
+        let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+        worker.propose_name(700, "templated", 0);
+        dispatch(&mut worker, 0).await;
+
+        let timed_out_at = request_ms.unwrap_or(0);
+        let request = Duration::from_millis(timed_out_at);
+        finish_detached_after(request).await;
+        assert!(!worker.dispatch_one(timed_out_at).await);
+        assert!(!worker.dispatch_one(timed_out_at + FIRST_RETRY_MS - 1).await);
+        assert_eq!(renames_sent(&trace), ["rename:700:templated"]);
+
+        dispatch(&mut worker, timed_out_at + FIRST_RETRY_MS).await;
+        finish_detached_after(request).await;
+        assert_eq!(
+            renames_sent(&trace),
+            ["rename:700:templated", "rename:700:templated"]
+        );
     }
 }
 

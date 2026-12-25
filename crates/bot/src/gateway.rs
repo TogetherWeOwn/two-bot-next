@@ -26,7 +26,10 @@ use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
-use twilight_model::id::{marker::GuildMarker, Id};
+use twilight_model::{
+    gateway::payload::outgoing::RequestGuildMembers,
+    id::{marker::GuildMarker, Id},
+};
 use two_bot::live_gateway::LiveGateway;
 use two_bot::voice_rooms::{build_production_runtime, VoiceEventSink};
 use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
@@ -279,6 +282,8 @@ pub(crate) type DrainBegan = Arc<std::sync::OnceLock<tokio::time::Instant>>;
 const ACK_LIMIT: usize = 32;
 
 const CHECKPOINT_IO_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+/// The most that the optional voice room lookup can add to a start.
+const VOICE_ROOMS_READ_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct LiveInteraction {
     interaction: Box<twilight_model::application::interaction::Interaction>,
@@ -643,7 +648,7 @@ fn ingress_capacity_failure() -> sqlx::Error {
 /// Fatal-runner reason fence: at most 512 chars of the dispatch-supervisor
 /// reason reach the surfaced runner error (logs + `operation`). Log-volume
 /// class `session`: the runner fails at most a handful of times per process
-/// lifetime. Today every reason is one of six `&'static str` literals from
+/// lifetime. Today every reason is one of five `&'static str` literals from
 /// `dispatch_bounded` (the `JoinError` payload is discarded there), so the
 /// bound is defense in depth: it holds even if a future supervisor returns a
 /// larger payload. Char-boundary truncation keeps the surfaced string valid
@@ -1932,6 +1937,8 @@ impl DispatchCapture {
 pub struct ShardState {
     pub readiness: Arc<RwLock<GatewayState>>,
     pub snapshot_owner: Option<Arc<RwLock<LiveGateway>>>,
+    /// The website feed is on: list every member and follow scheduled events.
+    pub feeds_site: bool,
     pub capture: Option<two_bot::event_capture::Capture>,
     pub(crate) capture_guild:
         Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
@@ -1944,7 +1951,7 @@ pub struct ShardState {
 
 impl ShardState {
     pub fn intents(&self, mut base: Intents) -> Intents {
-        if self.snapshot_owner.is_some() || self.capture_guild.is_some() {
+        if self.snapshot_owner.is_some() || self.feeds_site || self.capture_guild.is_some() {
             base.insert(Intents::GUILD_SCHEDULED_EVENTS);
         }
         if self.guild_dispatch_capture.metadata {
@@ -1968,6 +1975,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
         Self {
             readiness,
             snapshot_owner: None,
+            feeds_site: false,
             capture: None,
             capture_guild: None,
             lifecycle_guild: None,
@@ -2013,6 +2021,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let ShardState {
         readiness: state,
         snapshot_owner: live,
+        feeds_site,
         capture,
         capture_guild,
         lifecycle_guild,
@@ -2136,6 +2145,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let writer_liveness = Arc::clone(&receive_liveness);
     let shutdown_store = store.clone();
     let receive_refresh_store = store.clone();
+    let receipts = crate::voice_receipts::of(receive_refresh_store.guild_id());
     let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     seeding_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut activity_tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -2511,6 +2521,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             false
                         });
+                        if let (true, Some(Event::GuildCreate(created))) = (feeds_site, &event) {
+                            // This frame lists only the bot and the members in voice.
+                            let everyone = RequestGuildMembers::builder(created.id()).query("", None);
+                            if shard.sender().command(&everyone).is_err() {
+                                warn!(msg = "member_list_request_failed", "member list request failed");
+                            }
+                        }
                         let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
@@ -2518,6 +2535,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
+                        }
+                        if let (Some(receipts), Some(dispatch)) = (receipts, &dispatch) {
+                            receipts.observe(&dispatch.event, &dispatch.observed_at);
                         }
                         if let (Some(runtime), Some(dispatch)) = (runtime.as_ref(), dispatch.as_ref()) {
                             if !(automod_enabled && matches!(dispatch.event, Event::MessageCreate(_))) {
@@ -3411,10 +3431,10 @@ pub async fn build_persistent_pipeline(
     leveling: Option<LevelingRuntime>,
     cache: Arc<two_bot_discord::SharedCache>,
 ) -> Result<GatewayPipeline<HttpInvites>, sqlx::Error> {
-    tokio::time::timeout(CHECKPOINT_IO_MAX, async {
+    let pipeline = tokio::time::timeout(CHECKPOINT_IO_MAX, async {
         let buffer = GatewayFunnelBuffer::from_milestones(store.milestones().await?);
         buffer.seed_snapshots(guild_id, store.invite_snapshots().await?);
-        Ok(OrderedLevelingPipeline::with_shared_cache(
+        Ok::<_, sqlx::Error>(OrderedLevelingPipeline::with_shared_cache(
             buffer.clone(),
             leveling,
             HttpInvites {
@@ -3426,7 +3446,17 @@ pub async fn build_persistent_pipeline(
         ))
     })
     .await
-    .map_err(|_| sqlx::Error::InvalidArgument("gateway baseline deadline exceeded".into()))?
+    .map_err(|_| sqlx::Error::InvalidArgument("gateway baseline deadline exceeded".into()))??;
+    // Outside the deadline above, because a start can do without these rooms. The voice
+    // frames that Discord replays then meet an empty cache: a leave saves nothing, a move
+    // saves no end, and a mute saves a false start.
+    match store.open_voice_rooms(VOICE_ROOMS_READ_MAX).await {
+        Ok(rooms) => pipeline.restore_voice_rooms(guild_id, rooms),
+        Err(_) => warn!(
+            "saved voice rooms unavailable; voice changes during this restart may be missing or wrong"
+        ),
+    }
+    Ok(pipeline)
 }
 
 /// Build the V1 voice sink, or `None` when voice stays off.
@@ -4462,9 +4492,9 @@ mod tests {
             "CaptureOnly prefix candidate is counted by the worker path"
         );
         assert_eq!(
-            runtime.lane_in_flight(crate::command_runtime::LANE_MESSAGES),
+            runtime.lane_in_flight(crate::command_runtime::LANE_TEXT_COMMANDS),
             0,
-            "refused prefix telemetry starts no message-lane work"
+            "refused prefix telemetry starts no text command work"
         );
         let accept_event = message_event("4000000000000000002", STAGING_GUILD_ID);
         assert_eq!(

@@ -32,9 +32,13 @@ async fn failed_welcome(discord_is_down: bool) -> String {
 #[tokio::test]
 async fn a_failed_welcome_says_why_it_failed() {
     let discord = failed_welcome(true).await;
+    assert!(
+        discord.contains("onboarding worker failed (discord)"),
+        "{discord}"
+    );
     let settings = failed_welcome(false).await;
-    for error in [&discord, &settings] {
-        assert!(error.contains("onboarding worker failed"), "{error}");
-    }
-    assert_ne!(discord, settings);
+    assert!(
+        settings.contains("onboarding worker failed (settings)"),
+        "{settings}"
+    );
 }

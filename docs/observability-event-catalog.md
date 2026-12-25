@@ -157,6 +157,7 @@ Additional gateway series pair with the labels above:
 | `two_bot_gateway_drain_skips_total` | Label-free auxiliary leveling drain skips for missing tables/grants; the `gateway_drain_skips` ticket consumes any increase. First sample and resets baseline, missing/invalid family is no window; see [bounded response](runbook.md#alert-gateway-drain-skips). No deployment is claimed |
 | `two_bot_gateway_missed_events_total` | Sequence gaps inside one session; any nonzero increase fails the zero-missed-events acceptance |
 | `two_bot_gateway_rsvp_refused_total` | RSVP interactions refused at reception because the in-flight RSVP bound (32) was exhausted: no prepare task spawned and nothing entered the serial drain. Non-RSVP interactions bypass admission and never increment it |
+| `two_bot_gateway_dispatch_waits_total` | Times the 64-event dispatch queue was full and reading paused until a slot freed. The matching `gateway_backlog_full` WARN carries `capacity` and the `waited_ms` of one pause, at most once a minute. Neither one reports lost events |
 | `two_bot_onboarding_start_opens_total` | Label-free process counter for successfully delivered private onboarding pickers opened from `#start-here` |
 | `two_bot_onboarding_start_completions_total` | Label-free process counter for delivered game-role applies, clears or reachable session routes from the `#start-here` picker |
 | `two_bot_gateway_latency_seconds` | Last heartbeat ACK round-trip; `NaN` until measured |
@@ -391,6 +392,7 @@ entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 | `retention` | `retention_jobs.rs` (`job`) | Retention pass every 15 min (`dry_run` or `execute` mode); a database failure aborts the pass and retries next cadence; formerly counted under `other` |
 | `event_social` | `event_social.rs` (`publisher_job`) | Event-social discovery and webhook delivery every 60 s; formerly counted under `other` |
 | `retention_alerts` | `retention_alerts.rs` (`delivery_job`) | Delivery of queued retention alerts every 60 s, registered only when the webhook is configured; fails while an alert is undelivered |
+| `member_count` | `member_count.rs` (`count_job`) | Private read-only Member count every 10 min, registered only with `TWO_MEMBER_COUNT=1` in the home guild; see [member-count.md](member-count.md) |
 | `giveaway_countdown` | `giveaway_runtime.rs` (`register`) | Giveaway countdown refresh every 15 s under the automations gate; formerly counted under `other` |
 | `giveaway_draw` | `giveaway_runtime.rs` (`register_draw`) | Giveaway due-scan draw every 15 s under the automations gate; formerly counted under `other` |
 
@@ -535,10 +537,11 @@ continue to use `receiver_bind_failed`.
 
 | Event | Callsite (stable anchor) | Level | Fields | Meaning |
 | --- | --- | --- | --- | --- |
-| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: cumulative refusals for this responder instance | All 16 responder permits are occupied. The refused interaction sends no callback and runs no command; no detached busy-response task is started. |
+| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: cumulative unanswered interactions for this responder instance | All 16 responder permits are occupied. The refused interaction sends no callback and runs no command. For a voice-room interaction, all 8 busy replies are occupied too, and each one also logs `interaction_completed` with `error_class` `voice_dropped`. |
+| `voice busy reply failed; not retried` | `crates/bot/src/voice_rooms.rs` (`VoiceResponder::refuse_busy`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `error`: the bounded `RoomHttpError` text | All 16 responder permits were occupied and Discord did not confirm the one busy reply. The command did not run. |
 
-The counter increments on every refusal. The warning is sampled at most once
-per 60-second wall-clock window per responder, shared across guilds and
+The counter increments on every unanswered interaction. The warning is sampled
+at most once per 60-second wall-clock window per responder, shared across guilds and
 interaction kinds; suppressed warnings do not extend the window. `dropped`
 is a log field, not a metrics series. No interaction token, command arguments,
 member name or response body is logged. This execution bound is distinct from

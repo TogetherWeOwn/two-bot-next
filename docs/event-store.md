@@ -170,6 +170,17 @@ both. `TWO_EVENT_STORE_VOICE_STATUS` reads only `VOICE_CHANNEL_STATUS_UPDATE`.
 so with that flag off it stores no row even while `voice_enabled` is on. Poll
 frames use `TWO_EVENT_STORE_POLLS`.
 
+### Overlapping captures
+
+One dispatch can reach several captures:
+
+- A new poll stores `MESSAGE_POLL_CREATE` here and `MESSAGE_CREATE` in channel
+  activity. Neither replaces the other. Edits and deletes of its message come from
+  the lifecycle capture, or from channel activity while the lifecycle flag is off.
+- If the `TWO_EVENT_STORE_CAPTURE` writer and a raw family above ever claim the
+  same dispatch, only the writer's row is stored. No dispatch does this today.
+- Poll votes that wait for a checkpoint are stored in every case.
+
 ### Reading `action_type`
 
 `event_store.action_type` is one numeric column shared by two meanings:

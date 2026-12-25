@@ -440,22 +440,6 @@ pub enum ContainmentSignal {
     Quiet,
 }
 
-impl ContainmentSignal {
-    #[must_use]
-    pub fn log_event(&self) -> Option<&'static str> {
-        match self {
-            Self::Alert(_) => Some(CONTAINMENT_ALERT_EVENT),
-            Self::Suppressed { .. } => Some(CONTAINMENT_SUPPRESSED_EVENT),
-            Self::Quiet => None,
-        }
-    }
-
-    #[must_use]
-    pub fn staff_post_required(&self) -> bool {
-        matches!(self, Self::Alert(_))
-    }
-}
-
 /// Staff-alert proposal, not permission to post. Mirrors legacy
 /// `formatContainmentAlert` (`src/discord/containmentAlert.ts`, blob
 /// `b3a0e19e6a4230748459b962ae6efd5829005c78`): the head, executor/action/

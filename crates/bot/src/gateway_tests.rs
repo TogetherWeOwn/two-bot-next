@@ -28,11 +28,13 @@ use crate::gateway::{
     build_pipeline, ensure_crypto_provider, load_boot_session, run_shard, GatewayState,
 };
 
+mod activity_capture;
 mod backpressure_acceptance;
 mod checkpoint_refresh_safety;
 mod checkpoint_touch;
 mod commands;
 mod custom_composition;
+mod dispatch_backlog;
 mod dispatch_cause;
 mod duplicate_refusal;
 mod force_identify;
@@ -46,6 +48,8 @@ mod rsvp;
 mod supervised_reconnect;
 mod transport;
 mod voice;
+mod voice_capture;
+mod voice_restore;
 
 const GUILD: &str = "2222";
 const RESUME_URL: &str = "wss://gateway.discord.gg";
@@ -678,7 +682,7 @@ async fn http_shutdown_stops_the_real_gateway_runner_and_preserves_checkpoint() 
     .await;
     assert_eq!(mock.authentication().await["op"], 2);
     wait_sequence(&db.store, 2).await;
-    assert_eq!(*state.read().await, GatewayState::Connected);
+    wait_connected(&state).await;
     tokio::time::timeout(
         Duration::from_secs(2),
         crate::supervise_gateway(runner, async { Ok(()) }, state.clone(), shutdown),

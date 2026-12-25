@@ -512,6 +512,7 @@ pub struct SharedCache {
     /// makes that guild eligible for a projection in the new session. A fresh
     /// arc gives each policy epoch a distinct identity while a proof holds it.
     complete_guilds: RwLock<GuildSnapshots>,
+    site_changes: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     before_twilight_update: Option<tests::CacheWriteProbe>,
 }
@@ -533,6 +534,7 @@ impl Default for SharedCache {
         Self {
             inner: build_cache(),
             complete_guilds: RwLock::default(),
+            site_changes: tokio::sync::watch::Sender::default(),
             #[cfg(test)]
             before_twilight_update: None,
         }
@@ -542,6 +544,26 @@ impl Default for SharedCache {
 impl SharedCache {
     /// Apply one gateway event atomically with respect to guild projections.
     pub fn update(&self, event: &Event) {
+        self.apply(event);
+        // After the fence is released, so a woken reader is not refused.
+        let scheduled_events = changes_scheduled_events(event);
+        if scheduled_events
+            || event
+                .guild_id()
+                .is_some_and(|guild| changes_voice_room_evidence(event, guild.get()))
+        {
+            self.site_changes
+                .send_modify(|changes| *changes += u64::from(scheduled_events));
+        }
+    }
+
+    /// Wakes after an event that changes what the website shows. The number
+    /// counts the times Discord's scheduled events may have changed.
+    pub fn site_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.site_changes.subscribe()
+    }
+
+    fn apply(&self, event: &Event) {
         let mut snapshots = self.complete_guilds.write().expect("cache snapshot fence");
         let complete = &mut snapshots.guilds;
         let policy_guild = voice_policy_guild(&self.inner, event);
@@ -669,6 +691,18 @@ pub fn changes_voice_room_evidence(event: &Event, guild: Snowflake) -> bool {
             ))
 }
 
+/// A new session may have missed a change, so its start counts as one.
+fn changes_scheduled_events(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Ready(_)
+            | Event::Resumed
+            | Event::GuildScheduledEventCreate(_)
+            | Event::GuildScheduledEventUpdate(_)
+            | Event::GuildScheduledEventDelete(_)
+    )
+}
+
 fn voice_policy_guild(cache: &InMemoryCache, event: &Event) -> Option<Snowflake> {
     let guild = event.guild_id()?;
     let changed = |user, roles: &[_], timeout| {
@@ -728,6 +762,9 @@ pub struct Pipeline<
     expected_joins: Mutex<ExpectedJoins>,
     classifier: C,
     voice_chains: VoiceChains,
+    /// Rooms saved before this process started, by guild and member. They stand in for
+    /// the cache until the first full guild snapshot.
+    saved_voice_rooms: Mutex<HashMap<(Snowflake, Snowflake), Snowflake>>,
     /// Voice/member effects hold a read guard; lifecycle gaps take the write
     /// guard through invalidation and cache update. A gap cannot overtake an
     /// in-flight start/end, and retiring chains cannot fork a member's lock.
@@ -831,6 +868,7 @@ impl<
             expected_joins: Mutex::new(ExpectedJoins::new()),
             classifier,
             voice_chains: VoiceChains::default(),
+            saved_voice_rooms: Mutex::default(),
             voice_continuity: RwLock::new(()),
             vanity_guilds: Mutex::new(HashSet::new()),
             join_observer: OnceLock::new(),
@@ -838,6 +876,16 @@ impl<
             voice_transition_observer: OnceLock::new(),
             message_content_delivered: AtomicBool::new(true),
         }
+    }
+
+    /// Give the rooms members were in at the last checkpoint, before the shard runs.
+    pub fn restore_voice_rooms(
+        &self,
+        guild_id: Snowflake,
+        rooms: impl IntoIterator<Item = (Snowflake, Snowflake)>,
+    ) {
+        let rooms = rooms.into_iter().map(|(m, room)| ((guild_id, m), room));
+        *self.saved_voice_rooms.lock().expect("saved voice rooms") = rooms.collect();
     }
 
     /// Declare whether the shard feeding this pipeline subscribed
@@ -922,15 +970,6 @@ impl<
         } else {
             set.remove(&guild_id);
         }
-    }
-
-    /// Stage a one-click expectation BEFORE the add call (see
-    /// [`ExpectedJoins::expect`]).
-    pub fn expect_join(&self, guild_id: Snowflake, member_id: Snowflake, source: String) {
-        self.expected_joins
-            .lock()
-            .expect("expected lock")
-            .expect(guild_id, member_id, source);
     }
 
     /// Take the connect-time invite snapshot (mirrors the legacy `ClientReady`
@@ -1101,12 +1140,24 @@ impl<
         match event {
             Event::Ready(_) | Event::Resumed => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
+                // A resumed session delivered everything since the checkpoint; a new one did not.
+                if matches!(event, Event::Ready(_)) {
+                    self.saved_voice_rooms
+                        .lock()
+                        .expect("saved voice rooms")
+                        .clear();
+                }
                 self.drop_sessions_on_reconnect();
                 self.reset_voice_occupancy(None, None);
                 self.cache.update(event);
             }
             Event::GuildCreate(gc) => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
+                // The snapshot says who is in a room of this guild now.
+                self.saved_voice_rooms
+                    .lock()
+                    .expect("saved voice rooms")
+                    .retain(|(guild, _), _| *guild != gc.id().get());
                 match gc.as_ref() {
                     twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
                         let gid = guild.id.get();
@@ -1316,6 +1367,12 @@ impl<
                     .voice_state(user_id_key(member_id), guild_id_key(guild_id))
                     .map(|v| v.channel_id().get())
                     .filter(|_| new_channel.is_none() || in_roster != Some(false));
+                let saved_channel = self
+                    .saved_voice_rooms
+                    .lock()
+                    .expect("saved voice rooms")
+                    .remove(&(guild_id, member_id));
+                let old_channel = old_channel.or(saved_channel);
                 if old_channel == new_channel {
                     self.cache.update(event);
                     return;

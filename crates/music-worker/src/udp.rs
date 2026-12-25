@@ -3,7 +3,7 @@ use std::{net::SocketAddr, time::Duration};
 use chacha20poly1305::{aead::AeadInPlace, KeyInit, XChaCha20Poly1305, XNonce};
 use music_worker_dave::Session;
 use tokio::net::UdpSocket;
-use two_bot_voice_probe::discovery::{decode_response, encode_request, DISCOVERY_LEN};
+use two_bot_voice_probe::discovery::{decode_response, encode_request};
 
 use crate::{
     cadence::{Metric, CADENCE},
@@ -16,12 +16,9 @@ pub const MODE: &str = "aead_xchacha20_poly1305_rtpsize";
 // XChaCha20-Poly1305 tag and the four-byte nonce suffix.
 const AEAD_OVERHEAD: usize = 16 + 4;
 
-/// Room for the largest discovery datagram plus one byte. A longer datagram is
-/// truncated by the kernel, so at most this much of any media is ever copied.
-const CONTROL: usize = DISCOVERY_LEN + 1;
-
-/// Room for an RTCP packet with a few report blocks. A datagram that fills it may have
-/// been truncated, so it is never taken for control.
+/// Room for a discovery reply or an RTCP packet with a few report blocks. The kernel
+/// truncates a longer datagram, so at most this much of any media is ever copied. A
+/// datagram that fills it may have been truncated, so it is never taken for control.
 const INBOUND: usize = 256;
 
 /// Discord's SRTCP packets (receiver reports, NACKs, other feedback) keep the first
@@ -34,6 +31,10 @@ fn rtcp(datagram: &[u8]) -> bool {
     };
     let bytes = (usize::from(u16::from_be_bytes([*high, *low])) + 1) * 4;
     flags & 0xe0 == 0x80 && datagram.len() < INBOUND && bytes + AEAD_OVERHEAD <= datagram.len()
+}
+
+fn is_media(datagram: &[u8], ssrc: u32) -> bool {
+    datagram != ssrc.to_be_bytes() && decode_response(datagram, ssrc).is_err() && !rtcp(datagram)
 }
 
 /// The clear SSRC of an RTP v2 Opus datagram that can hold a header, sealed payload, tag and nonce.
@@ -58,7 +59,7 @@ pub struct VoiceUdp {
 }
 
 impl VoiceUdp {
-    /// IP discovery. Any other datagram that arrives first counts in `media` and is dropped.
+    /// IP discovery. Media that arrives first counts in `media` and is dropped.
     pub async fn discover(
         peer: SocketAddr,
         ssrc: u32,
@@ -73,7 +74,7 @@ impl VoiceUdp {
         socket.connect(peer).await?;
         socket.send(&encode_request(ssrc)).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let mut datagram = [0; CONTROL];
+        let mut datagram = [0; INBOUND];
         let address = loop {
             let size = tokio::time::timeout_at(deadline, socket.recv(&mut datagram))
                 .await
@@ -82,11 +83,10 @@ impl VoiceUdp {
                 return Err(Failure::Socket);
             }
             let datagram = &datagram[..size];
-            match decode_response(datagram, ssrc) {
-                Ok(reply) => break reply.source,
-                _ if datagram == ssrc.to_be_bytes() => {}
-                _ => *media = media.saturating_add(1),
+            if let Ok(reply) = decode_response(datagram, ssrc) {
+                break reply.source;
             }
+            *media = media.saturating_add(u64::from(is_media(datagram, ssrc)));
         };
         Ok((
             Self {
@@ -108,16 +108,13 @@ impl VoiceUdp {
         Ok(())
     }
 
-    /// Reads one inbound datagram without decrypting or buffering it. Keepalive
-    /// echoes, discovery replies and RTCP are control. For other
-    /// datagrams, only a packet shaped like encrypted Opus RTP yields an SSRC.
+    /// Reads one inbound datagram without decrypting or buffering it. Control yields
+    /// `None`. For media, only a packet shaped like encrypted Opus RTP yields an SSRC.
     pub async fn ingress(&self) -> Result<Option<u32>, Failure> {
         let mut datagram = [0; INBOUND];
         let size = self.socket.recv(&mut datagram).await?;
         let datagram = &datagram[..size];
-        let media = datagram != self.ssrc.to_be_bytes()
-            && decode_response(datagram, self.ssrc).is_err()
-            && !rtcp(datagram);
+        let media = is_media(datagram, self.ssrc);
         if let (true, [first, kind @ 200..=207, ..]) = (media, datagram) {
             CADENCE.add(Metric::IngressRtcp, 1);
             CADENCE.set(Metric::IngressFirst, u64::from(*first));
