@@ -14,7 +14,7 @@
 //!
 //! Once a gateway has started on the restored database, the choices there can be the
 //! later ones, and an opt-in leaves no receipt that says so. The saved gateway position
-//! shows such a start, see [`gateway_has_run`], and then nothing is repeated.
+//! shows such a start, and then nothing is repeated.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
