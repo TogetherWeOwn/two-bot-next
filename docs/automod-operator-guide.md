@@ -185,6 +185,53 @@ stay as they are. If the database host does not notice that a worker's machine
 is gone, its lock stays until the connection times out, and the claim waits.
 Claims from before this lock existed are never taken over.
 
+### Crash recovery needs a direct connection
+
+The lock belongs to one Postgres session, so the bot's `DATABASE_URL` must connect
+directly to Postgres. A transaction pooler such as PgBouncer runs each
+transaction on any session it has free. Behind one:
+
+- The lock of a dead worker can stay behind on the pooler's session. Its claim then
+  looks owned, so replays do nothing and the message stays up.
+- Another worker can take over a claim whose owner is still alive. The first
+  owner's later writes are refused, so only one of them gets permission to send.
+
+The bot does not detect a pooler, so check the URL before you turn on automod.
+Run this in a terminal with Python 3 and paste the URL at the prompt. The URL is
+not shown, stored or sent, and the only output is `direct` or `not direct`:
+
+```sh
+python3 - <<'PY'
+from getpass import getpass
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+try:
+    url = urlsplit(getpass("DATABASE_URL (hidden): ").strip())
+    options = {key for key, _ in parse_qsl(url.query, keep_blank_values=True)}
+    direct = (
+        url.scheme in ("postgres", "postgresql")
+        and bool(url.hostname)
+        and "-pooler" not in url.hostname
+        and url.port in (None, 5432)
+        and "|" not in unquote(url.username or "")
+        and options <= {"sslmode", "channel_binding"}
+    )
+except ValueError:
+    direct = False
+print("direct" if direct else "not direct")
+PY
+```
+
+It knows the pooled forms of PlanetScale (port 6432, or `|` in the user name) and
+Neon (`-pooler` in the host). It refuses any URL option that could change the
+target. It does not connect, so it cannot see a pooler that listens on port 5432
+behind another host name.
+
+Cloudflare never returns a stored secret, so the check covers the deployed bot
+only if you checked the value that is stored. If you are not sure, store the
+checked value again, [the same way as the dashboard secrets](ops-dashboard.md#access-operator-setup).
+The production schema gate does not cover this: it reads its own plan URL.
+
 ## Guarded staging rehearsal checklist
 
 The private workflow is dormant. Its startup and recovery steps are unavailable
