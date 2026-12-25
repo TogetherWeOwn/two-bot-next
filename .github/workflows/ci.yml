@@ -705,6 +705,10 @@ jobs:
         run: python3 scripts/check-migrations.py --base-ref "$BASE_SHA"
       - name: Offline fixtures for the migration safety check
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_migration_rollback_safe.py
+      - name: Offline fixtures for the migration lock check
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-check-migrations.py
+      - name: Fixtures for the SQL lint
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_lint_migrations.py
 
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
