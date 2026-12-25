@@ -1393,6 +1393,26 @@ async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Opti
     }
 }
 
+fn is_home(store: &GatewaySessionStore, guild: Id<GuildMarker>) -> bool {
+    store.guild_id().parse() == Ok(guild.get())
+}
+
+/// Another guild's dispatches that still enter the ordered dispatch stream.
+/// Outage and removal frames touch only state keyed by that guild, so its
+/// leave is still recorded. Its return is taken out before this check, see
+/// `is_foreign_return`. A presence keeps its checkpoint skip, and
+/// `apply_dispatch` stops it before the voice sink.
+fn is_foreign_outage_or_presence(event: &Event) -> bool {
+    match event {
+        Event::GuildDelete(_) | Event::UnavailableGuild(_) | Event::PresenceUpdate(_) => true,
+        Event::GuildCreate(created) => matches!(
+            created.as_ref(),
+            twilight_model::gateway::payload::incoming::GuildCreate::Unavailable(_)
+        ),
+        _ => false,
+    }
+}
+
 /// True for a real guild removal (`unavailable != Some(true)`): the only
 /// dispatch that writes the purge queue, so the only skip that needs the
 /// Operator replay. Rejoin-cancels and outage payloads write nothing durable.
@@ -1485,7 +1505,7 @@ fn apply_dispatch<I: InviteSource>(
                 let transport = worker_state.blocking_read();
                 let intake = *transport != GatewayState::Draining
                     && generation.load(Ordering::Acquire) == observed_generation;
-                if intake {
+                if intake && is_home(store, update.guild_id) {
                     voice.presence(update);
                 }
                 intake
@@ -2484,25 +2504,20 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             parsed => (parsed, None),
                         };
                         let event = parsed.filter(|event| {
-                            let (dispatch_kind, guild, member) = match event {
-                                Event::MemberAdd(member) => ("GUILD_MEMBER_ADD", member.guild_id, true),
-                                Event::MemberUpdate(member) => ("GUILD_MEMBER_UPDATE", member.guild_id, true),
-                                Event::MemberRemove(member) => ("GUILD_MEMBER_REMOVE", member.guild_id, true),
-                                Event::VoiceStateUpdate(voice) => match voice.guild_id {
-                                    Some(guild) => ("VOICE_STATE_UPDATE", guild, false),
-                                    None => return true,
-                                },
-                                Event::MessageCreate(message) => match message.guild_id {
-                                    Some(guild) => ("MESSAGE_CREATE", guild, false),
-                                    None => return true,
-                                },
-                                Event::InviteCreate(invite) => ("INVITE_CREATE", invite.guild_id, false),
-                                _ => return true,
+                            let Some(guild) = event.guild_id() else {
+                                return true;
                             };
-                            if guild.get().to_string() == refresh_store.guild_id() {
+                            let member = matches!(
+                                event,
+                                Event::MemberAdd(_) | Event::MemberUpdate(_) | Event::MemberRemove(_)
+                            );
+                            if is_home(&refresh_store, guild) {
                                 if member {
                                     crate::roster_watch::RosterWatch::global().mark_dirty();
                                 }
+                                return true;
+                            }
+                            if is_foreign_outage_or_presence(event) {
                                 return true;
                             }
                             // Discord delivers every guild on the shard, and the
@@ -2512,7 +2527,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if member {
                                 tracing::warn!(
                                     msg = "gateway_member_dispatch_skipped",
-                                    dispatch_kind,
+                                    dispatch_kind = event.kind().name().unwrap_or_default(),
                                     source_guild_id = %guild,
                                     shard = ?shard.id(),
                                     sequence,
