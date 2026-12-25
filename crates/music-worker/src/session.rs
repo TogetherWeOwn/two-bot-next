@@ -30,7 +30,7 @@ use music_worker::{
     voice::{Frame, StartToAudio},
     Failure, Stats,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -51,7 +51,9 @@ const SEEK_FORWARD: Duration = Duration::from_secs(30);
 const SESSION: &str = "x-music-session";
 /// How stale a saved position can be when the player dies without a last save.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
-/// A full queue of live hints, with room to spare. wrangler bot.ts RESUME_BYTES matches it.
+/// The largest save, in bytes. wrangler bot.ts RESUME_BYTES matches it. A full queue of the longest
+/// live hints is larger: the Worker refuses that save and keeps the last one it stored, which can be
+/// restored if it was less than 3 minutes old when this player was interrupted.
 const MAX_RESUME_BYTES: usize = 256 * 1024;
 
 #[path = "session_autoplay.rs"]
@@ -100,7 +102,8 @@ impl From<LiveTrack> for LiveHint {
 /// What a replacement player needs to carry the session on.
 #[derive(Debug, Deserialize, Serialize)]
 struct Resume {
-    /// The first player's start, so a member erased since then stays unnamed.
+    /// The first player's start, so a member erased since then stays unnamed. A player that brings
+    /// this queue back takes it over, so no two saves that wait for a room have the same one.
     opened_ms: u64,
     paused: bool,
     queue: SavedQueue,
@@ -183,6 +186,7 @@ enum Control {
 enum Applied {
     Done,
     AlreadyQueued,
+    QueueFull,
 }
 
 struct Job {
@@ -203,7 +207,13 @@ struct Session {
     pick: Option<Pick>,
     attribution: Option<Option<u64>>,
     opened_ms: u128,
-    restored: bool,
+    /// The saved queues that came back, each known by its `opened_ms`.
+    restored: Vec<u64>,
+    /// The saved queues still to come back, as the last request told: `opened_ms` and songs of
+    /// each, and until when they can. Their songs keep their places.
+    awaited: Option<(Vec<(u64, u16)>, Instant)>,
+    /// The player is being replaced, so it takes no more songs. A waiting save is for the next one.
+    replaced: bool,
     /// The play that continues a song the previous player already reported.
     resumed_play: Option<u64>,
     paused: bool,
@@ -343,9 +353,22 @@ impl Session {
         }
     }
 
+    /// Whether one more song fits, beside the saved queues still to come back.
+    fn has_room(&self) -> bool {
+        let waiting = self.awaited.as_ref();
+        let waiting = waiting.filter(|(_, until)| Instant::now() < *until);
+        let awaited: usize = waiting
+            .into_iter()
+            .flat_map(|(saves, _)| saves)
+            .filter(|(opened_ms, _)| !self.restored.contains(opened_ms))
+            .map(|(_, songs)| usize::from(*songs))
+            .sum();
+        self.queue.song_count() + awaited <= MAX_UPCOMING
+    }
+
     /// Whether Previous would be accepted now.
     fn can_go_previous(&self) -> bool {
-        self.queue.upcoming().len() < MAX_UPCOMING && self.queue.has_previous()
+        self.has_room() && self.queue.has_previous()
     }
 
     fn new() -> Self {
@@ -361,7 +384,9 @@ impl Session {
             pick: None,
             attribution: None,
             opened_ms: UNIX_EPOCH.elapsed().unwrap_or_default().as_millis(),
-            restored: false,
+            restored: Vec::new(),
+            awaited: None,
+            replaced: false,
             resumed_play: None,
             stopped: false,
             activity: Instant::now(),
@@ -406,7 +431,7 @@ impl Session {
     }
 
     fn restore(&mut self, resume: Resume) -> Result<(), StatusCode> {
-        if self.restored {
+        if self.restored.contains(&resume.opened_ms) {
             return Ok(());
         }
         let valid = |id: &str| {
@@ -419,14 +444,13 @@ impl Session {
         if !resume.queue.recordings().all(valid) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let idle = self.queue.current().is_none();
-        self.queue.restore(resume.queue, MAX_UPCOMING);
+        let takes_over = self.queue.restore(resume.queue, MAX_UPCOMING);
         self.queue.start_next();
-        self.restored = true;
+        self.restored.push(resume.opened_ms);
         self.opened_ms = self.opened_ms.min(u128::from(resume.opened_ms));
-        if idle {
+        if takes_over {
             self.paused = resume.paused;
-            self.accept_current();
+            self.changed_track();
             self.start_to_audio = None;
             self.pending_start_play.store(0, Ordering::Relaxed);
             self.resumed_play = Some(self.play);
@@ -494,12 +518,12 @@ impl Session {
                     duration: Duration::from_millis(duration_ms),
                 };
                 music_nntune::recording_id(&track).map_err(|_| StatusCode::BAD_REQUEST)?;
-                if self.queue.upcoming().len() >= MAX_UPCOMING
+                if !self.has_room()
                     && !self
                         .queue
                         .has_pending_request(requester, &track.recording_mbid)
                 {
-                    return Err(StatusCode::CONFLICT);
+                    return Ok(Applied::QueueFull);
                 }
                 match self
                     .queue
@@ -700,6 +724,11 @@ impl Session {
         };
         self.apply(command)?;
         Ok(StatusCode::NO_CONTENT.into_response())
+    }
+
+    /// A player that a member stopped has nothing for the next one.
+    fn replace(&mut self) {
+        self.replaced = !self.stopped;
     }
 
     fn stop(&mut self) {
@@ -1177,23 +1206,33 @@ struct Saves {
 }
 
 impl Saves {
-    async fn post(&self, shared: &Shared, body: &impl Serialize) -> bool {
+    fn request(&self, shared: &Shared, body: &impl Serialize) -> reqwest::RequestBuilder {
         self.http
             .post(self.endpoint.as_str())
             .header("x-music-epoch", self.epoch.clone())
             .header(SESSION, shared.key.expose().clone())
             .json(body)
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
     }
 
-    /// `null` when there is no song to bring back.
+    async fn post(request: reqwest::RequestBuilder) -> bool {
+        let response = request.send().await;
+        response.is_ok_and(|response| response.status().is_success())
+    }
+
+    /// `null` when there is no song to bring back. The header names the saved queues that had come
+    /// back by then, because the Worker may not have heard so.
+    fn save_request(&self, shared: &Shared) -> Result<reqwest::RequestBuilder, StatusCode> {
+        let session = shared.lock()?;
+        let (resume, holds) = (session.resume_point(), json!(session.restored));
+        drop(session);
+        let request = self.request(shared, &resume);
+        Ok(request.header("x-music-holds", holds.to_string()))
+    }
+
     async fn save(&self, shared: &Shared) {
-        let Ok(resume) = shared.lock().map(|session| session.resume_point()) else {
-            return;
-        };
-        self.post(shared, &resume).await;
+        if let Ok(request) = self.save_request(shared) {
+            Self::post(request).await;
+        }
     }
 
     async fn keep(&self, shared: &Shared) {
@@ -1206,7 +1245,7 @@ impl Saves {
     /// A lost "replaced" costs members their queue, so try again.
     async fn finish(&self, shared: &Shared, outcome: &str) {
         for _ in 0..3 {
-            if self.post(shared, &outcome).await {
+            if Self::post(self.request(shared, &outcome)).await {
                 return;
             }
             sleep(Duration::from_millis(500)).await;
@@ -1231,6 +1270,20 @@ fn authorize(shared: &Shared, request: &Request) -> Result<(), StatusCode> {
         .ok_or(StatusCode::UNAUTHORIZED)
 }
 
+/// The saved queues still to come back to the room, and for how long they can.
+#[derive(Deserialize)]
+struct Awaited {
+    saves: Vec<(u64, u16)>,
+    ms: u64,
+}
+
+/// A header that holds JSON.
+fn header<T: DeserializeOwned>(request: &Request, name: &str) -> Result<Option<T>, StatusCode> {
+    let value = request.headers().get(name);
+    let read = value.map(|value| serde_json::from_slice(value.as_bytes()));
+    read.transpose().map_err(|_| StatusCode::BAD_REQUEST)
+}
+
 /// The saved session of the player this one replaces, as that player wrote it.
 async fn restore(
     State(shared): State<Arc<Shared>>,
@@ -1246,6 +1299,10 @@ async fn restore(
     .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let resume = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let mut session = shared.lock()?;
+    if session.replaced {
+        // After a 410 the Worker would delete the save.
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if session.stopped {
         return Err(StatusCode::GONE);
     }
@@ -1261,17 +1318,8 @@ async fn control(
     request: Request,
 ) -> Result<Response, StatusCode> {
     authorize(&shared, &request)?;
-    let expires = request
-        .headers()
-        .get("x-music-command-expires")
-        .map(|value| {
-            value
-                .to_str()
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or(StatusCode::BAD_REQUEST)
-        })
-        .transpose()?;
+    let expires: Option<u64> = header(&request, "x-music-command-expires")?;
+    let awaited = header(&request, "x-music-saved")?;
     let body = timeout(
         Duration::from_secs(2),
         to_bytes(request.into_body(), CONTROL_BYTES),
@@ -1329,7 +1377,7 @@ async fn control(
     }) {
         return Err(StatusCode::REQUEST_TIMEOUT);
     }
-    if session.stopped {
+    if session.stopped || session.replaced {
         return Err(StatusCode::GONE);
     }
     if matches!(command, Control::Status) {
@@ -1344,6 +1392,14 @@ async fn control(
             "upcoming": session.queue.upcoming().map(|track| &track.recording_mbid).collect::<Vec<_>>(),
         })).into_response());
     }
+    if matches!(command, Control::Enqueue { .. }) {
+        session.awaited = awaited.and_then(|Awaited { saves, ms }| {
+            Some((
+                saves,
+                Instant::now().checked_add(Duration::from_millis(ms))?,
+            ))
+        });
+    }
     let before = session.autoplay_revision();
     let joining = matches!(command, Control::Join);
     let response = if let Control::Card {
@@ -1354,12 +1410,13 @@ async fn control(
     {
         session.card_command(&revision, button, history)?
     } else {
-        if session.apply(command)? == Applied::AlreadyQueued {
-            return Ok((
-                StatusCode::OK,
-                [("x-music-enqueue-result", "already_queued")],
-            )
-                .into_response());
+        let (status, result) = match session.apply(command)? {
+            Applied::Done => (StatusCode::NO_CONTENT, None),
+            Applied::AlreadyQueued => (StatusCode::OK, Some("already_queued")),
+            Applied::QueueFull => (StatusCode::CONFLICT, Some("queue_full")),
+        };
+        if let Some(result) = result {
+            return Ok((status, [("x-music-enqueue-result", result)]).into_response());
         }
         StatusCode::NO_CONTENT.into_response()
     };
@@ -1488,6 +1545,7 @@ pub async fn serve(
         };
         if shared.session.lock().map_or(true, |mut s| {
             if !ready {
+                s.replace();
                 s.stop();
             }
             s.stopped || (s.queue.current().is_none() && !s.joined)
@@ -1584,6 +1642,10 @@ pub async fn serve(
             () = saves.keep(&shared) => true,
         };
         if interrupted {
+            // First, so nothing is accepted that the last save would miss.
+            if let Ok(mut session) = shared.session.lock() {
+                session.replace();
+            }
             saves.save(&shared).await;
         }
         if let Ok(mut session) = shared.session.lock() {
