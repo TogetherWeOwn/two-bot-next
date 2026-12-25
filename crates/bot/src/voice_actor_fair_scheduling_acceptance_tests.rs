@@ -242,7 +242,9 @@ async fn attendance_repair_runs_on_time_during_slow_db_flood() {
         att.write_delay = Some(Duration::from_millis(10));
         att.write_errors.push_back(StoreError::Unavailable);
     }
-    let mut worker = GuildRoomWorker::load(live.clone(), store, http).await.unwrap();
+    let mut worker = GuildRoomWorker::load(live.clone(), store, http)
+        .await
+        .unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
     tx.send(ActorCommand::EventVoicePresence {
         member_id: MEMBER,
@@ -304,7 +306,10 @@ async fn fast_inbox_flood_still_runs_due_timer_and_maintenance() {
     let (live, store, http, _) = fixture();
     let creators = Arc::clone(&store.creators);
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    creators.lock().unwrap().push(CreatorChannel::new(GUILD, 201));
+    creators
+        .lock()
+        .unwrap()
+        .push(CreatorChannel::new(GUILD, 201));
     let (tx, rx) = mpsc::unbounded_channel();
     tx.send(ActorCommand::RefreshCreators).unwrap();
     send_churn(&tx, CHURN_BASE, 64);
@@ -320,4 +325,238 @@ async fn fast_inbox_flood_still_runs_due_timer_and_maintenance() {
         found.contains(&201),
         "maintenance must merge the refreshed creator during a fast inbox flood: {found:?}"
     );
+}
+
+#[test]
+fn scheduler_bounds_every_branch_across_all_reachable_orders() {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct Node {
+        scheduler: ActorScheduler,
+        inbox_due: bool,
+        timer_due: bool,
+    }
+
+    fn is_due(node: Node, branch: ActorBranch) -> bool {
+        match branch {
+            ActorBranch::Inbox => node.inbox_due,
+            ActorBranch::Dispatch => node.scheduler.dispatch_ready,
+            ActorBranch::Maintenance => node.scheduler.maintenance_ready,
+            ActorBranch::Timer => node.timer_due,
+        }
+    }
+
+    fn step_edges(node: Node) -> Vec<(Option<ActorBranch>, Node)> {
+        let picked = node.scheduler.next_turn(node.inbox_due, node.timer_due);
+        let mut out = Vec::new();
+        match picked {
+            Some(ActorBranch::Inbox) => {
+                for next_inbox in [false, true] {
+                    for accepted in [false, true] {
+                        for tick_elapsed in [false, true] {
+                            let mut next = node.scheduler;
+                            next.record_inbox(accepted);
+                            out.push((
+                                picked,
+                                Node {
+                                    scheduler: next,
+                                    inbox_due: next_inbox,
+                                    timer_due: node.timer_due || tick_elapsed,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(ActorBranch::Dispatch) => {
+                for progressed in [false, true] {
+                    for new_pair in [false, true] {
+                        for arrival in [false, true] {
+                            for tick_elapsed in [false, true] {
+                                let mut next = node.scheduler;
+                                next.record_dispatch(progressed, new_pair);
+                                out.push((
+                                    picked,
+                                    Node {
+                                        scheduler: next,
+                                        inbox_due: node.inbox_due || arrival,
+                                        timer_due: node.timer_due || tick_elapsed,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(ActorBranch::Maintenance) => {
+                for arrival in [false, true] {
+                    for tick_elapsed in [false, true] {
+                        let mut next = node.scheduler;
+                        next.record_maintenance();
+                        out.push((
+                            picked,
+                            Node {
+                                scheduler: next,
+                                inbox_due: node.inbox_due || arrival,
+                                timer_due: node.timer_due || tick_elapsed,
+                            },
+                        ));
+                    }
+                }
+            }
+            Some(ActorBranch::Timer) => {
+                for has_pending in [false, true] {
+                    for arrival in [false, true] {
+                        for tick_elapsed in [false, true] {
+                            let mut next = node.scheduler;
+                            next.record_timer(has_pending);
+                            out.push((
+                                picked,
+                                Node {
+                                    scheduler: next,
+                                    inbox_due: node.inbox_due || arrival,
+                                    timer_due: tick_elapsed,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            None => {
+                for arrival in [false, true] {
+                    for tick_elapsed in [false, true] {
+                        if arrival || tick_elapsed {
+                            out.push((
+                                None,
+                                Node {
+                                    scheduler: node.scheduler,
+                                    inbox_due: node.inbox_due || arrival,
+                                    timer_due: node.timer_due || tick_elapsed,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    let mut index = HashMap::new();
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    let mut queue = VecDeque::new();
+
+    for inbox_due in [false, true] {
+        for dispatch_ready in [false, true] {
+            let mut scheduler = ActorScheduler::new();
+            scheduler.dispatch_ready = dispatch_ready;
+            let start = Node {
+                scheduler,
+                inbox_due,
+                timer_due: true,
+            };
+            if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(start) {
+                let id = nodes.len();
+                slot.insert(id);
+                nodes.push(start);
+                edges.push(Vec::new());
+                queue.push_back(id);
+            }
+        }
+    }
+
+    while let Some(id) = queue.pop_front() {
+        let node = nodes[id];
+        let picked = node.scheduler.next_turn(node.inbox_due, node.timer_due);
+        if node.scheduler.complete_join_pair {
+            assert_eq!(
+                picked,
+                Some(ActorBranch::Dispatch),
+                "join-pair priority move must run next"
+            );
+        }
+        if node.scheduler.maintenance_ready {
+            assert_ne!(
+                picked,
+                Some(ActorBranch::Timer),
+                "timer must never preempt already-due maintenance"
+            );
+        }
+        if node.inbox_due
+            || node.scheduler.dispatch_ready
+            || node.scheduler.maintenance_ready
+            || node.timer_due
+        {
+            assert!(picked.is_some(), "due work must never wait for idle wake");
+        }
+        for (branch, next) in step_edges(node) {
+            let next_id = match index.entry(next) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let next_id = nodes.len();
+                    slot.insert(next_id);
+                    nodes.push(next);
+                    edges.push(Vec::new());
+                    queue.push_back(next_id);
+                    next_id
+                }
+            };
+            edges[id].push((branch, next_id));
+        }
+    }
+
+    let max_inbox = usize::from(VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS);
+    let max_dispatch = usize::from(VOICE_ACTOR_DISPATCH_BUDGET);
+    let limits = [
+        (ActorBranch::Inbox, max_dispatch + 3),
+        (ActorBranch::Dispatch, max_inbox + 2),
+        (ActorBranch::Maintenance, max_inbox + max_dispatch + 1),
+        (ActorBranch::Timer, max_inbox + max_dispatch + 2),
+    ];
+
+    for (branch, expected_limit) in limits {
+        let mut adj = vec![Vec::new(); nodes.len()];
+        let mut indegree = vec![0usize; nodes.len()];
+        for (u, outgoing) in edges.iter().enumerate() {
+            if !is_due(nodes[u], branch) {
+                continue;
+            }
+            for &(picked, v) in outgoing {
+                if picked != Some(branch) {
+                    adj[u].push(v);
+                    indegree[v] += 1;
+                }
+            }
+        }
+        let mut topo = VecDeque::new();
+        for (id, &deg) in indegree.iter().enumerate() {
+            if deg == 0 {
+                topo.push_back(id);
+            }
+        }
+        let mut visited = 0usize;
+        let mut dist = vec![0usize; nodes.len()];
+        let mut max_wait = 0usize;
+        while let Some(u) = topo.pop_front() {
+            visited += 1;
+            for &v in &adj[u] {
+                let candidate = dist[u] + 1;
+                dist[v] = dist[v].max(candidate);
+                max_wait = max_wait.max(candidate);
+                indegree[v] -= 1;
+                if indegree[v] == 0 {
+                    topo.push_back(v);
+                }
+            }
+        }
+        assert_eq!(
+            visited,
+            nodes.len(),
+            "{branch:?} has a starvation cycle in the reachable state graph"
+        );
+        assert_eq!(
+            max_wait, expected_limit,
+            "worst-case wait for {branch:?} changed from {expected_limit} to {max_wait}"
+        );
+    }
 }

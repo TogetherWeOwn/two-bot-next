@@ -9426,17 +9426,205 @@ async fn load_actor_worker<S: RoomPersistence, H: RoomWrites>(
     }
 }
 
-/// Fair-scheduling bound for the per-guild actor loop: at most this many
-/// consecutive inbox turns before a ready dispatch, timer or maintenance
-/// branch runs. The inbox branch is parked once the count is reached, so
-/// sustained benign churn cannot starve already-ready dispatch or due
-/// maintenance; the count resets on any timer or maintenance turn, when no
-/// other branch is ready, or on a dispatch turn that neither progresses nor
-/// leaves maintenance due, while a progressing dispatch keeps the inbox
-/// parked so a create runs with its priority move. Exposed as the
-/// `two_bot_voice_actor_inbox_turn_bound` gauge; the inbox/dispatch turn
-/// counters beside it tell inbox activity apart from dispatch progress.
+/// Fair-scheduling cap for the per-guild actor loop: at most this many
+/// consecutive inbox turns before the round advances to ready dispatch,
+/// maintenance, or timer work. Exposed as the
+/// `two_bot_voice_actor_inbox_turn_bound` gauge.
 const VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS: u8 = 32;
+const VOICE_ACTOR_DISPATCH_BUDGET: u8 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ActorBranch {
+    Inbox,
+    Dispatch,
+    Maintenance,
+    Timer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ActorScheduler {
+    next_branch: ActorBranch,
+    inbox_turns: u8,
+    dispatch_turns: u8,
+    dispatch_ready: bool,
+    maintenance_ready: bool,
+    complete_join_pair: bool,
+}
+
+impl ActorScheduler {
+    const fn new() -> Self {
+        Self {
+            next_branch: ActorBranch::Inbox,
+            inbox_turns: 0,
+            dispatch_turns: 0,
+            dispatch_ready: false,
+            maintenance_ready: false,
+            complete_join_pair: false,
+        }
+    }
+
+    const fn turn_order(&self) -> [ActorBranch; 4] {
+        if self.complete_join_pair && self.dispatch_ready {
+            return [
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+                ActorBranch::Inbox,
+            ];
+        }
+        match self.next_branch {
+            ActorBranch::Inbox => [
+                ActorBranch::Inbox,
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+            ],
+            ActorBranch::Dispatch => [
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+                ActorBranch::Inbox,
+            ],
+            ActorBranch::Maintenance => [
+                ActorBranch::Maintenance,
+                ActorBranch::Timer,
+                ActorBranch::Inbox,
+                ActorBranch::Dispatch,
+            ],
+            ActorBranch::Timer => [
+                ActorBranch::Timer,
+                ActorBranch::Inbox,
+                ActorBranch::Dispatch,
+                ActorBranch::Maintenance,
+            ],
+        }
+    }
+
+    #[cfg(test)]
+    fn next_turn(&self, inbox_ready: bool, timer_ready: bool) -> Option<ActorBranch> {
+        for branch in self.turn_order() {
+            let ready = match branch {
+                ActorBranch::Inbox => inbox_ready,
+                ActorBranch::Dispatch => self.dispatch_ready,
+                ActorBranch::Maintenance => self.maintenance_ready,
+                ActorBranch::Timer => timer_ready,
+            };
+            if ready {
+                return Some(branch);
+            }
+        }
+        None
+    }
+
+    fn record_inbox(&mut self, accepted: bool) -> bool {
+        self.dispatch_ready |= accepted;
+        self.dispatch_turns = 0;
+        let count = if self.next_branch == ActorBranch::Inbox {
+            self.inbox_turns.saturating_add(1)
+        } else {
+            1
+        };
+        if count >= VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS {
+            self.inbox_turns = 0;
+            self.next_branch = ActorBranch::Dispatch;
+            true
+        } else {
+            self.inbox_turns = count;
+            self.next_branch = ActorBranch::Inbox;
+            false
+        }
+    }
+
+    fn record_dispatch(&mut self, progressed: bool, join_pair_queued: bool) -> bool {
+        let was_join_pair = self.complete_join_pair;
+        self.dispatch_ready = progressed;
+        self.inbox_turns = 0;
+        self.complete_join_pair = progressed && join_pair_queued && !was_join_pair;
+        let count = if self.next_branch == ActorBranch::Dispatch {
+            self.dispatch_turns.saturating_add(1)
+        } else {
+            1
+        };
+        let done_burst =
+            !self.complete_join_pair && (!progressed || count >= VOICE_ACTOR_DISPATCH_BUDGET);
+        if done_burst {
+            self.dispatch_turns = 0;
+            self.next_branch = ActorBranch::Maintenance;
+            progressed
+        } else {
+            self.dispatch_turns = count;
+            self.next_branch = ActorBranch::Dispatch;
+            false
+        }
+    }
+
+    fn record_maintenance(&mut self) {
+        self.maintenance_ready = false;
+        self.inbox_turns = 0;
+        self.dispatch_turns = 0;
+        self.next_branch = ActorBranch::Timer;
+    }
+
+    fn record_timer(&mut self, has_pending_dispatch: bool) {
+        self.dispatch_ready = has_pending_dispatch;
+        self.maintenance_ready = true;
+        self.inbox_turns = 0;
+        self.dispatch_turns = 0;
+        self.next_branch = ActorBranch::Inbox;
+    }
+}
+
+struct PolledActorTurn {
+    branch: ActorBranch,
+    command: Option<ActorCommand>,
+}
+
+async fn next_actor_turn(
+    scheduler: &ActorScheduler,
+    inbox: &mut mpsc::UnboundedReceiver<ActorCommand>,
+    timer: &mut tokio::time::Interval,
+) -> PolledActorTurn {
+    std::future::poll_fn(|cx| {
+        for branch in scheduler.turn_order() {
+            match branch {
+                ActorBranch::Inbox => {
+                    if let std::task::Poll::Ready(command) = inbox.poll_recv(cx) {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Inbox,
+                            command,
+                        });
+                    }
+                }
+                ActorBranch::Dispatch => {
+                    if scheduler.dispatch_ready {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Dispatch,
+                            command: None,
+                        });
+                    }
+                }
+                ActorBranch::Maintenance => {
+                    if scheduler.maintenance_ready {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Maintenance,
+                            command: None,
+                        });
+                    }
+                }
+                ActorBranch::Timer => {
+                    if timer.poll_tick(cx).is_ready() {
+                        return std::task::Poll::Ready(PolledActorTurn {
+                            branch: ActorBranch::Timer,
+                            command: None,
+                        });
+                    }
+                }
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
 
 #[cfg(test)]
 async fn run_actor<S: RoomPersistence, H: RoomWrites + 'static>(
@@ -9786,12 +9974,8 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     let start = tokio::time::Instant::now();
     let mut timer = tokio::time::interval(tick);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut dispatch_ready = false;
-    let mut maintenance_ready = false;
+    let mut scheduler = ActorScheduler::new();
     let mut ev_repair_due_ms: u64 = 0;
-    let mut dispatch_budget = 8u8;
-    let mut consecutive_inbox_turns = 0u8;
-    let mut complete_join_pair = false;
     let mut last_progress = tokio::time::Instant::now();
     let mut last_halt_probe = tokio::time::Instant::now();
     let stall = Arc::new(StallShared {
@@ -9870,7 +10054,7 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
         if accepted {
             last_progress = tokio::time::Instant::now();
         }
-        dispatch_ready |= accepted;
+        scheduler.dispatch_ready |= accepted;
     }
     let snapshot_occupants: Vec<(Snowflake, Snowflake)> = {
         let live = worker.live.read_state();
@@ -9889,19 +10073,16 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
     .await;
     stall.snapshot(worker, last_progress);
     loop {
-        tokio::select! {
-            biased;
-            command = inbox.recv(), if consecutive_inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS => {
-                let Some(command) = command else { break };
+        let turn = next_actor_turn(&scheduler, &mut inbox, &mut timer).await;
+        match turn.branch {
+            ActorBranch::Inbox => {
+                let Some(command) = turn.command else { break };
                 backpressure.release_for(&command);
                 last_active = tokio::time::Instant::now();
                 if resting.send_replace(false) {
                     timer.reset_immediately();
                 }
-                let now_ms = start
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64;
+                let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 if let ActorCommand::Join { ticket, .. } = &command {
                     worker.revalidate_creator(ticket.creator_id).await;
                 }
@@ -9922,15 +10103,16 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 }
                 let accepted = apply_command(worker, command, now_ms, backpressure);
                 worker.drive_staged_ownership(now_ms).await;
-                consecutive_inbox_turns = consecutive_inbox_turns.saturating_add(1);
                 metrics::global().voice_actor_inbox_turn();
                 if accepted {
                     last_progress = tokio::time::Instant::now();
                 }
                 stall.snapshot(worker, last_progress);
-                dispatch_ready |= accepted;
+                if scheduler.record_inbox(accepted) {
+                    tokio::task::yield_now().await;
+                }
             }
-            _ = std::future::ready(()), if dispatch_ready && (dispatch_budget > 0 || complete_join_pair) => {
+            ActorBranch::Dispatch => {
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 let pending_moves = worker.moves.len();
                 let dispatch_started = tokio::time::Instant::now();
@@ -9947,21 +10129,19 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     last_progress = tokio::time::Instant::now();
                 }
                 stall.snapshot(worker, last_progress);
-                dispatch_ready = progressed;
-                complete_join_pair = worker.moves.len() > pending_moves;
-                dispatch_budget = dispatch_budget.saturating_sub(1);
                 metrics::global().voice_actor_dispatch_turn();
-                if !progressed && !maintenance_ready {
-                    consecutive_inbox_turns = 0;
+                if scheduler.record_dispatch(progressed, worker.moves.len() > pending_moves) {
+                    tokio::task::yield_now().await;
                 }
             }
-            _ = timer.tick() => {
+            ActorBranch::Timer => {
                 resting.send_replace(false);
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 publish_voice_gauges(worker, generation, now_ms);
                 let now = tokio::time::Instant::now();
                 if worker.halted()
-                    && now.saturating_duration_since(last_halt_probe) >= limits.halt_reprobe_interval
+                    && now.saturating_duration_since(last_halt_probe)
+                        >= limits.halt_reprobe_interval
                 {
                     last_halt_probe = now;
                     let guild = worker.live.guild_id;
@@ -9972,50 +10152,41 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                         );
                     } else {
                         match tokio::time::timeout(
-                        limits.halt_probe_timeout,
-                        worker.store.creators(guild),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => {
-                            worker.clear_halt();
-                            metrics::global().voice_halt_recovered();
-                            info!(
-                                guild = guild.to_string(),
-                                "voice worker halt cleared: store credentials healthy"
-                            );
-                            last_progress = tokio::time::Instant::now();
-                        }
-                        Ok(Err(error)) => {
-                            debug!(
-                                guild = guild.to_string(),
-                                ?error,
-                                "voice halt re-probe: store still refusing"
-                            );
-                        }
-                        Err(_) => {
-                            debug!(
-                                guild = guild.to_string(),
-                                "voice halt re-probe timed out"
-                            );
-                        }
+                            limits.halt_probe_timeout,
+                            worker.store.creators(guild),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                worker.clear_halt();
+                                metrics::global().voice_halt_recovered();
+                                info!(
+                                    guild = guild.to_string(),
+                                    "voice worker halt cleared: store credentials healthy"
+                                );
+                                last_progress = tokio::time::Instant::now();
+                            }
+                            Ok(Err(error)) => {
+                                debug!(
+                                    guild = guild.to_string(),
+                                    ?error,
+                                    "voice halt re-probe: store still refusing"
+                                );
+                            }
+                            Err(_) => {
+                                debug!(guild = guild.to_string(), "voice halt re-probe timed out");
+                            }
                         }
                     }
                 }
                 worker.reconcile();
-                let now_ms = start
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64;
+                let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 worker.kick_refresh(now_ms);
                 worker.refresh_template_names(now_ms);
                 stall.snapshot(worker, last_progress);
-                dispatch_ready = worker.has_pending_dispatch();
-                maintenance_ready = true;
-                consecutive_inbox_turns = 0;
+                scheduler.record_timer(worker.has_pending_dispatch());
             }
-            _ = std::future::ready(()), if maintenance_ready => {
-                maintenance_ready = false;
+            ActorBranch::Maintenance => {
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 worker.reload_creators(now_ms).await;
                 stall.snapshot(worker, last_progress);
@@ -10043,8 +10214,7 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     )
                     .await;
                 }
-                dispatch_budget = 8;
-                consecutive_inbox_turns = 0;
+                scheduler.record_maintenance();
                 let now = tokio::time::Instant::now();
                 if !worker.is_resting() {
                     last_active = now;
@@ -10054,14 +10224,6 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     timer.reset_at(repair_due.min(now + limits.resting_tick));
                     resting.send_replace(true);
                 }
-            }
-            _ = std::future::ready(()), if !dispatch_ready
-                && consecutive_inbox_turns >= VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS =>
-            {
-                consecutive_inbox_turns = 0;
-            }
-            _ = tokio::task::yield_now(), if dispatch_ready => {
-                dispatch_budget = 8;
             }
         }
     }
