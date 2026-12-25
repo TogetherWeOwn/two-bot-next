@@ -213,6 +213,15 @@ impl Entry {
     fn live(&self) -> Option<&LiveHint> {
         self.request.as_ref()?.live.as_deref()
     }
+
+    /// Whether the same member asked for the same song.
+    fn repeats(&self, other: &Self) -> bool {
+        self.requester() == other.requester()
+            && self
+                .track
+                .recording_mbid
+                .eq_ignore_ascii_case(&other.track.recording_mbid)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -505,7 +514,13 @@ impl Queue {
             {
                 return Some(self.start(finished));
             }
-            if loop_mode == LoopMode::Queue && finished.request.is_some() {
+            // The front song starts below, so only a repeat behind it still waits.
+            let waits = self
+                .upcoming
+                .iter()
+                .skip(1)
+                .any(|queued| queued.repeats(&finished));
+            if loop_mode == LoopMode::Queue && finished.request.is_some() && !waits {
                 self.push(Entry {
                     priority: false,
                     ..finished.clone()
@@ -540,6 +555,7 @@ impl Queue {
         self.upcoming
             .retain(|queued| !Arc::ptr_eq(&queued.track, &entry.track));
         if let Some(Playing { entry, .. }) = self.current.take() {
+            self.upcoming.retain(|queued| !queued.repeats(&entry));
             self.upcoming.push_front(Entry {
                 priority: true,
                 ..entry

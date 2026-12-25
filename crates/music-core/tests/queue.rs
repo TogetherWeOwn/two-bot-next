@@ -33,6 +33,11 @@ fn order(queue: &Queue) -> Vec<&str> {
         .collect()
 }
 
+/// Each waiting song with the member who asked for it.
+fn requests(queue: &Queue) -> impl Iterator<Item = (Option<u64>, &str)> {
+    queue.upcoming_requesters().zip(order(queue))
+}
+
 #[test]
 fn queue_edits_and_limits() {
     let mut queue = queue(true);
@@ -373,4 +378,85 @@ fn the_position_ends_with_its_song() {
         (&saved["current"], &saved["position_ms"]),
         (&Value::Null, &json!(0))
     );
+}
+
+/// Every six-step sequence, so shorter ones, looping off and Previous count too.
+#[test]
+fn a_member_never_waits_for_the_same_song_twice() {
+    type Step = (&'static str, fn(&mut Queue));
+    let steps: [Step; 6] = [
+        ("1 adds x", |queue| {
+            drop(queue.add(by(1), track("x"), false))
+        }),
+        ("2 adds y", |queue| {
+            drop(queue.add(by(2), track("y"), false))
+        }),
+        ("start", |queue| drop(queue.start_next().cloned())),
+        ("loop queue", |queue| queue.set_loop(LoopMode::Queue)),
+        ("finish", |queue| drop(queue.finish().cloned())),
+        ("previous", |queue| drop(queue.previous().cloned())),
+    ];
+    for sequence in 0..steps.len().pow(6) {
+        let mut queue = queue(false);
+        let mut trace = Vec::new();
+        for place in (0..6).rev() {
+            let (name, step) = steps[sequence / steps.len().pow(place) % steps.len()];
+            step(&mut queue);
+            trace.push(name);
+            let copies = requests(&queue).filter(|request| *request == (Some(1), "x"));
+            assert!(copies.count() <= 1, "1 waits for x twice: {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn a_repeated_song_waits_once_and_keeps_everyone_elses_place() {
+    for (mode, after) in [
+        (LoopMode::Off, vec![(Some(3), "x")]),
+        (LoopMode::Queue, vec![(Some(3), "x"), (Some(2), "y")]),
+    ] {
+        let mut playing = queue(false);
+        playing.set_loop(mode);
+        playing.add(by(1), track("x"), false).unwrap();
+        playing.start_next();
+        for (member, id) in [(2, "y"), (1, "X"), (3, "x")] {
+            playing.add(by(member), track(id), false).unwrap();
+        }
+        assert_eq!(playing.finish(), Some(&track("y")));
+        let mut restored = queue(false);
+        restored.restore(playing.save().unwrap(), 100);
+        for mut queue in [playing, restored] {
+            assert_eq!(queue.current(), Some(&track("y")));
+            assert!(requests(&queue).eq([(Some(1), "X"), (Some(3), "x")]));
+            assert_eq!(queue.finish(), Some(&track("X")));
+            assert!(requests(&queue).eq(after.iter().copied()));
+        }
+    }
+}
+
+#[test]
+fn a_looping_song_goes_back_when_its_repeat_starts() {
+    let mut queue = queue(false);
+    queue.set_loop(LoopMode::Queue);
+    queue.add(by(1), track("x"), false).unwrap();
+    queue.start_next();
+    for (member, id) in [(1, "X"), (2, "y"), (3, "x")] {
+        queue.add(by(member), track(id), false).unwrap();
+    }
+    assert_eq!(queue.finish(), Some(&track("X")));
+    assert!(requests(&queue).eq([(Some(2), "y"), (Some(3), "x"), (Some(1), "x")]));
+}
+
+#[test]
+fn previous_moves_a_repeated_song_to_the_front() {
+    let mut queue = queue(false);
+    queue.add(by(2), track("y"), false).unwrap();
+    queue.add(by(1), track("x"), false).unwrap();
+    queue.start_next();
+    queue.finish();
+    for (member, id) in [(3, "x"), (2, "z"), (1, "X")] {
+        queue.add(by(member), track(id), false).unwrap();
+    }
+    assert_eq!(queue.previous(), Some(&track("y")));
+    assert!(requests(&queue).eq([(Some(1), "x"), (Some(3), "x"), (Some(2), "z")]));
 }
