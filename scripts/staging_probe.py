@@ -198,7 +198,7 @@ class Probe:
         return out
 
 
-def parse_json(reply: Reply) -> object:
+def parse_json(reply: Reply) -> Any:
     try:
         return decode_legacy_json(reply.body, object_pairs_hook=_reject_duplicate_keys)
     except DuplicateKeyError:

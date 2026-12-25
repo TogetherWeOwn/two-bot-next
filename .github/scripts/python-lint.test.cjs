@@ -1506,3 +1506,215 @@ test("fixture helpers strip an inherited GIT_INDEX_FILE so external staged state
     rmSync(probe, { recursive: true, force: true });
   }
 });
+
+test("legacy exempted scripts, local wrappers, live sweeper, and new smoke/test/acceptance files refuse unchecked JSON lookups", () => {
+  const auditPath = join(ROOT, "scripts", "ci", "music_room_audit.py");
+  const auditSrc = readFileSync(auditPath, "utf8");
+  const probeSrc = readFileSync(ROLLBACK_PROBE, "utf8");
+  const sweepPath = join(ROOT, ".github", "scripts", "test_site_sweep.py");
+  const sweepSrc = readFileSync(sweepPath, "utf8");
+
+  const customPyright = JSON.stringify(
+    {
+      pythonVersion: "3.11",
+      pythonPlatform: "Linux",
+      typeCheckingMode: "basic",
+      extraPaths: ["scripts", "scripts/ci", ".github/scripts"],
+      reportAny: "error",
+      reportUnknownVariableType: "error",
+      reportUnknownArgumentType: "error",
+      reportUnknownMemberType: "error",
+      reportUnnecessaryComparison: "error",
+      reportUnreachable: "error",
+      baselineFile: ".basedpyright/baseline.json",
+      executionEnvironments: [
+        {
+          root: "scripts/script_intake.py",
+          reportAny: "none",
+          reportUnknownVariableType: "none",
+          reportUnknownArgumentType: "none",
+          reportUnknownMemberType: "none",
+        },
+      ],
+    },
+    null,
+    2,
+  );
+  const ghPyrightWithBaseline = JSON.stringify(
+    {
+      pythonVersion: "3.11",
+      pythonPlatform: "Linux",
+      typeCheckingMode: "basic",
+      extraPaths: [".", "../../scripts"],
+      reportAny: "error",
+      reportUnknownVariableType: "error",
+      reportUnknownArgumentType: "error",
+      reportUnknownMemberType: "error",
+      reportUnnecessaryComparison: "error",
+      reportUnreachable: "error",
+      baselineFile: "../../.basedpyright/github-scripts-baseline.json",
+    },
+    null,
+    2,
+  );
+
+  const dir = makeSyntheticRepo(
+    {
+      "scripts/ci/music_room_audit.py": auditSrc,
+      "scripts/rollback_readiness_probe.py": probeSrc,
+      ".github/scripts/test_site_sweep.py": sweepSrc,
+    },
+    { includeBaseline: true, customPyright },
+  );
+  try {
+    writeFileSync(
+      join(dir, ".github", "scripts", "pyrightconfig.json"),
+      `${ghPyrightWithBaseline}\n`,
+      "utf8",
+    );
+    const refreshBase = runLint(dir, ["--update-baseline"]);
+    assert.equal(refreshBase.status, 0, `${refreshBase.stdout}\n${refreshBase.stderr}`);
+    git(dir, ["add", "."]);
+    const baseCommit = gitCommit(dir, "baseline with github scripts config");
+    assert.equal(baseCommit.status, 0, `${baseCommit.stdout}\n${baseCommit.stderr}`);
+
+    // 1. Existing TID251-exempted decode_json caller (scripts/ci/music_room_audit.py): exact #8061770486 reproducer.
+    const auditBad = `${auditSrc}
+
+def _zz_read(raw: str) -> int:
+    row = decode_json(raw)
+    if isinstance(row, dict) and isinstance(row["last_value"], int):
+        return row["last_value"]
+    raise ValueError("bad row")
+`;
+    writeFileSync(join(dir, "scripts", "ci", "music_room_audit.py"), auditBad, "utf8");
+    git(dir, ["add", "scripts/ci/music_room_audit.py"]);
+    const auditCommit = gitCommit(dir, "bad: music_room_audit _zz_read");
+    assert.notEqual(auditCommit.status, 0, "music_room_audit.py _zz_read must fail real git commit");
+    assert.match(auditCommit.stdout + auditCommit.stderr, /reportAny/);
+
+    const auditFull = runLint(dir);
+    assert.notEqual(auditFull.status, 0, "music_room_audit.py _zz_read must fail full lint");
+    assert.match(auditFull.stdout + auditFull.stderr, /reportAny/);
+
+    // Valid typed control appended to scripts/ci/music_room_audit.py passes both commit and full lint.
+    const auditGood = `${auditSrc}
+
+def _zz_typed_read(raw: str) -> int | None:
+    from script_intake import expect_object, parse_json, require_nullable_int
+
+    row = expect_object(parse_json(raw), label="row")
+    return require_nullable_int(row, "last_value", label="row")
+`;
+    writeFileSync(join(dir, "scripts", "ci", "music_room_audit.py"), auditGood, "utf8");
+    git(dir, ["add", "scripts/ci/music_room_audit.py"]);
+    const auditGoodCommit = gitCommit(dir, "valid: music_room_audit typed control");
+    assert.equal(auditGoodCommit.status, 0, `${auditGoodCommit.stdout}\n${auditGoodCommit.stderr}`);
+    const auditGoodFull = runLint(dir);
+    assert.equal(auditGoodFull.status, 0, `${auditGoodFull.stdout}\n${auditGoodFull.stderr}`);
+
+    // 2. Existing decode_legacy_json caller + local _loads_bounded wrapper (scripts/rollback_readiness_probe.py).
+    for (const [label, fnBody] of [
+      [
+        "direct decode_legacy_json",
+        `def _zz_read(raw: str) -> int:\n    row = decode_legacy_json(raw)\n    if isinstance(row, dict) and isinstance(row["last_value"], int):\n        return row["last_value"]\n    raise ValueError("bad row")\n`,
+      ],
+      [
+        "local _loads_bounded wrapper",
+        `def _zz_read(raw: str) -> int:\n    row = _loads_bounded(raw)\n    if isinstance(row, dict) and isinstance(row["last_value"], int):\n        return row["last_value"]\n    raise ValueError("bad row")\n`,
+      ],
+    ]) {
+      writeFileSync(
+        join(dir, "scripts", "rollback_readiness_probe.py"),
+        `${probeSrc}\n\n${fnBody}`,
+        "utf8",
+      );
+      git(dir, ["add", "scripts/rollback_readiness_probe.py"]);
+      const probeBadCommit = gitCommit(dir, `bad: rollback_readiness_probe ${label}`);
+      assert.notEqual(probeBadCommit.status, 0, `rollback_readiness_probe.py ${label} must fail commit`);
+      assert.match(probeBadCommit.stdout + probeBadCommit.stderr, /reportAny/, label);
+
+      const probeBadFull = runLint(dir);
+      assert.notEqual(probeBadFull.status, 0, `rollback_readiness_probe.py ${label} must fail full lint`);
+      assert.match(probeBadFull.stdout + probeBadFull.stderr, /reportAny/, label);
+    }
+    writeFileSync(join(dir, "scripts", "rollback_readiness_probe.py"), probeSrc, "utf8");
+    git(dir, ["add", "scripts/rollback_readiness_probe.py"]);
+
+    // 3. Live sweeper (.github/scripts/test_site_sweep.py) must not be exempted by test_* globs.
+    for (const [label, snippet, pattern] of [
+      [
+        "importing decode_json",
+        `def _zz_read(raw: str) -> int:\n    from script_intake import decode_json\n    row = decode_json(raw)\n    if isinstance(row, dict) and isinstance(row["last_value"], int):\n        return row["last_value"]\n    raise ValueError("bad row")\n`,
+        /TID251/,
+      ],
+      [
+        "calling json.loads",
+        `def _zz_read(raw: str) -> int:\n    row = json.loads(raw)\n    if isinstance(row, dict) and isinstance(row["last_value"], int):\n        return row["last_value"]\n    raise ValueError("bad row")\n`,
+        /TID251/,
+      ],
+      [
+        "unchecked parse_json dict lookup",
+        `def _zz_read(raw: str) -> int:\n    row = parse_json(raw)\n    if isinstance(row, dict) and isinstance(row["last_value"], int):\n        return row["last_value"]\n    raise ValueError("bad row")\n`,
+        /reportUnnecessaryComparison|reportUnreachable|reportArgumentType|reportCallIssue/,
+      ],
+    ]) {
+      writeFileSync(
+        join(dir, ".github", "scripts", "test_site_sweep.py"),
+        `${sweepSrc}\n\n${snippet}`,
+        "utf8",
+      );
+      git(dir, ["add", ".github/scripts/test_site_sweep.py"]);
+      const sweepCommit = gitCommit(dir, `bad: test_site_sweep ${label}`);
+      assert.notEqual(sweepCommit.status, 0, `test_site_sweep.py ${label} must fail commit`);
+      assert.match(sweepCommit.stdout + sweepCommit.stderr, pattern, label);
+
+      const sweepFull = runLint(dir);
+      assert.notEqual(sweepFull.status, 0, `test_site_sweep.py ${label} must fail full lint`);
+      assert.match(sweepFull.stdout + sweepFull.stderr, pattern, label);
+    }
+    writeFileSync(join(dir, ".github", "scripts", "test_site_sweep.py"), sweepSrc, "utf8");
+    git(dir, ["add", ".github/scripts/test_site_sweep.py"]);
+
+    // 4. New *_smoke.py, *_acceptance.py, *_selftest.py, and test_*.py files in both trees refuse legacy decoders.
+    const newPaths = [
+      "scripts/zz_smoke.py",
+      ".github/scripts/zz_smoke.py",
+      "scripts/zz_acceptance.py",
+      "scripts/zz_selftest.py",
+      "scripts/test_zz_new.py",
+      ".github/scripts/tests/test_zz_new.py",
+    ];
+    for (const relPath of newPaths) {
+      const absPath = join(dir, relPath);
+      mkdirSync(resolve(absPath, ".."), { recursive: true });
+      writeFileSync(absPath, UNSAFE_LEGACY_DECODE_JSON_SINGLE, "utf8");
+      git(dir, ["add", relPath]);
+      const badNewCommit = gitCommit(dir, `bad new file ${relPath}`);
+      assert.notEqual(badNewCommit.status, 0, `new ${relPath} with decode_json must fail commit`);
+      assert.match(badNewCommit.stdout + badNewCommit.stderr, /TID251/, relPath);
+
+      const badNewFull = runLint(dir);
+      assert.notEqual(badNewFull.status, 0, `new ${relPath} with decode_json must fail full lint`);
+      assert.match(badNewFull.stdout + badNewFull.stderr, /TID251/, relPath);
+
+      git(dir, ["rm", "-f", relPath]);
+    }
+
+    // Valid new smoke and test files (including assert in test_*.py) pass both commit and full lint.
+    writeFileSync(join(dir, "scripts", "zz_smoke.py"), VALID_PROBE, "utf8");
+    writeFileSync(join(dir, ".github", "scripts", "zz_smoke.py"), VALID_PROBE, "utf8");
+    writeFileSync(
+      join(dir, "scripts", "test_zz_new.py"),
+      `${VALID_PROBE}\n\ndef test_smoke() -> None:\n    assert len(parse_live_sequences('[{"table":"t","readable":true,"last_value":null}]')) == 1\n`,
+      "utf8",
+    );
+    git(dir, ["add", "scripts/zz_smoke.py", ".github/scripts/zz_smoke.py", "scripts/test_zz_new.py"]);
+    const validNewCommit = gitCommit(dir, "valid new smoke and test files");
+    assert.equal(validNewCommit.status, 0, `${validNewCommit.stdout}\n${validNewCommit.stderr}`);
+    const validNewFull = runLint(dir);
+    assert.equal(validNewFull.status, 0, `${validNewFull.stdout}\n${validNewFull.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
