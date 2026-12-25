@@ -6,7 +6,7 @@ Can TWO Bot stop at any instruction without losing work or doing it twice?
 
 ## What holds now
 
-Measured on 24 December with `run.sh`, one kill per run and then four restarts. Both columns ran the same test code, database and settings. "Main" is the product code of main `36aac1601`.
+Measured with `run.sh`, main on 24 December and this version on 25 December, one kill per run and then four restarts. Both columns ran the same test code, database and settings. "Main" is the product code of main `36aac1601`.
 
 | Job | Main `36aac1601` | This version |
 | --- | --- | --- |
@@ -22,16 +22,16 @@ Measured on 24 December with `run.sh`, one kill per run and then four restarts. 
 | LFG: create | 4 once, 7 unsaved, **5 lost**, **4 wrong** | 8 once, 8 unsaved, **4 lost** |
 | LFG: join | 4 once, 3 unsaved, **7 wrong** | 4 once, 3 unsaved, **7 wrong** |
 | LFG: close | 13 once, 3 unsaved | 13 once, 3 unsaved |
-| LFG: time is over | **14 wrong** | 18 once |
+| LFG: time is over | **14 wrong** | 20 once |
 | Level-up role | 13 once, **11 lost** | 13 once, **11 lost** |
 | Go-live post | 10 once, **4 lost** | 10 once, **4 lost** |
 | Scheduled message, once | 14 once, 4 held | 14 once, 4 held |
 | Scheduled message, hourly | 10 once, 8 held | 10 once, 8 held |
 | Event reminder | 11 once, 5 held | 11 once, 5 held |
 | Feed item | 13 once, 5 held | 14 once, 4 held |
-| All 19 jobs | 216 once, 48 unsaved, 57 held, **20 lost**, **53 wrong** | 267 once, 49 unsaved, 56 held, **19 lost**, **7 wrong** |
+| All 19 jobs | 216 once, 48 unsaved, 57 held, **20 lost**, **53 wrong** | 269 once, 49 unsaved, 56 held, **19 lost**, **7 wrong** |
 
-In the twelve jobs that were also measured below, work that ended lost or wrong fell from 35 of 248 runs (14%) on main to 26 of 248 runs (10%). The other seven jobs are new. Six of them lose the message of a giveaway in one more way each, so they raise the number of wrong runs on main, and the last row is not a rate of failure. Nothing was done twice in any job. LFG create, LFG join, the level-up role and the go-live post still lose work or leave it wrong, as below.
+In the twelve jobs that were also measured below, work that ended lost or wrong fell from 35 of 248 runs (14%) on main to 26 of 250 runs (10%). The other seven jobs are new. Six of them lose the message of a giveaway in one more way each, so they raise the number of wrong runs on main, and the last row is not a rate of failure. Nothing was done twice in any job. LFG create, LFG join, the level-up role and the go-live post still lose work or leave it wrong, as below.
 
 ### Out of date in the text below
 
@@ -52,7 +52,7 @@ tests/experiment-3465/run.sh /tmp/main
 git checkout HEAD -- crates/core/src crates/discord/src crates/bot/src/feed_jobs.rs
 ```
 
-With `CRASH_LATE=1` the giveaway draws end as below, with 24 of 68 runs held and 44 done once. Two kills per run and a hidden channel history were not counted again.
+With `CRASH_LATE=1` the giveaway draws end as below, with 24 of 68 runs held and 44 done once. Two kills per run and a hidden channel history were counted again for the LFG jobs only. Nothing was done twice there. With a hidden history the bot can't turn off the menu of a post that is over, so that job ends wrong each time.
 
 ### Published tests that changed
 
