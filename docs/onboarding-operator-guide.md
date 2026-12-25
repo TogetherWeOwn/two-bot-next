@@ -482,8 +482,9 @@ Before the gateway starts on the restored database:
 1. Stop the bot on the previous database, and let nobody write to it.
 2. After a native PostgreSQL restore, import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
-   import adds no rows, but it ends the proofs and the trust. Run it from an operator
-   checkout, with `TWO_DATABASE_URL` set to the restored database:
+   import adds no rows, but it ends the proofs and the trust. Without it,
+   `repeat-privacy` refuses to run. After `two-bot restore` you do not need it. Run it
+   from an operator checkout, with `TWO_DATABASE_URL` set to the restored database:
 
    ```sh
    : > empty.ndjson
@@ -515,7 +516,11 @@ Before the gateway starts on the restored database:
    [Rollback](#rollback).
 
 Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
-the choices in the previous database for the latest.
+the choices in the previous database for the latest. It refuses and changes nothing once
+the gateway has saved a position on the restored database. Do not import an empty file
+to get past that. If the gateway started before you repeated everything, stop it,
+restore the backup into another database and begin again at step 1. That loses what was
+stored since the start, also later choices.
 
 `repeat-privacy` does this:
 
@@ -537,11 +542,16 @@ the choices in the previous database for the latest.
   it and run the command again. A second run repeats only what is left.
 - It refuses to run if both URLs name one database, or if the restored database has
   later opt-outs than the previous one.
+- It also refuses if the restored database has a later gateway position than the
+  previous one, or a position that was not reset since the restore. It cannot tell if
+  the gateway dropped its position again and stopped before it saved a new one.
 
-For a rollback to a database from before a cutover, run steps 3 to 5 **before**
-`rollback-delta import`. The import also brings the later receipts and completed
-requests, and then nothing shows that the older database still has the data. Import
-after that, and run step 3 again. It must show no opt-outs and no requested deletions.
+For a rollback to a database from before a cutover, run steps 2 to 5 **before** you
+import the rows since then with `rollback-delta import`. Step 2 is needed because the
+gateway ran on that database before. The import of the rows also brings the later
+receipts and completed requests, and then nothing shows that the older database still
+has the data. After that import, run step 3 again. It must show no opt-outs and no
+requested deletions.
 The import reports rows of `steam_member_erasure_fences` and
 `music_member_erasure_fences` as divergent. That is expected, because the database
 keeps its own later times.
