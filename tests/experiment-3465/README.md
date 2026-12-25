@@ -40,7 +40,7 @@ The six jobs from "ends after 1 minute" to "staff cancel it" lose the message of
 
 Other settings, for the jobs that they change:
 
-- **Two kills.** The recovery is killed too, at each of its own changes. Nothing was repeated. "LFG: create" lost 36 of 104 runs, all of them posts that were never sent. "Staff cancel it" ended wrong in 40 of 884 runs. The giveaway is cancelled, but its button stays on, because nothing repeats the edit of a cancel.
+- **Two kills.** The recovery is killed too, at each of its own changes. Nothing was repeated. "LFG: create" lost 36 of 112 runs, all of them posts that were never sent. "Staff cancel it" ended wrong in 40 of 884 runs. The giveaway is cancelled, but its button stays on, because nothing repeats the edit of a cancel.
 - **A restart ten minutes late.** Discord no longer recognizes the nonce of a winners post by then. 24 of the 68 winners runs were held for staff and 44 were done once.
 - **A hidden channel history.** A bot without Read Message History or View Channel can't find its own message. The button or menu of a lost message then refuses everyone, as on main. Nothing was repeated.
 
