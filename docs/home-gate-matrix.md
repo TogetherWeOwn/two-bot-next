@@ -107,5 +107,8 @@ Nothing here is changed. Each step is its own reviewed change.
    `TWO_SELF_ROLE_PANELS`.
 6. **`member_unban_sweep`.** Clear `moderation`, admit the live guild in the member
    list, then set `TWO_MODERATION=1`. Critical tier: opens bans, kicks and purges.
-7. **`automod_expiry`.** Clear `automod`, then set `TWO_AUTOMOD=1`. Critical tier:
-   the gateway only fills the job's slot once `automod` is permitted.
+7. **`automod_expiry`.** First confirm that the deployed bot's `DATABASE_URL` is
+   direct, with [the check that never prints it](automod-operator-guide.md#crash-recovery-needs-a-direct-connection).
+   Behind a transaction pooler, crash recovery can miss messages. Then clear
+   `automod` and set `TWO_AUTOMOD=1`. Critical tier: the gateway only fills the
+   job's slot once `automod` is permitted.
