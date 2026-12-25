@@ -56,9 +56,10 @@ pub fn live() -> Option<LiveSettings> {
 
 /// The supervised job: fixed-phase `POLL_SECONDS` cadence, jittered start,
 /// per-attempt [`TIMEOUT`], panic-isolated by the supervisor like every job.
+/// It reads through `open`, so one small query does not keep its own connection.
 #[must_use]
-pub fn job(database_url: &str) -> Job {
-    let poll = Arc::new(Poll::new(database_url));
+pub fn job(database_url: &str, open: Option<PgPool>) -> Job {
+    let poll = Arc::new(Poll::new(database_url, open));
     let cadence = cadence();
     Job {
         name: NAME,
@@ -88,8 +89,8 @@ fn cadence() -> Duration {
 
 struct Poll {
     url: String,
-    /// Lazily connected on the first tick so a parked/misconfigured process
-    /// never opens a pool.
+    /// Without an open pool, connected on the first tick so a parked/misconfigured
+    /// process never opens one.
     pool: OnceCell<PgPool>,
     guild: Mutex<GuildPoll>,
 }
@@ -103,12 +104,12 @@ struct GuildPoll {
 }
 
 impl Poll {
-    fn new(url: &str) -> Self {
+    fn new(url: &str, open: Option<PgPool>) -> Self {
         let (writer, reader) = live_channel();
         let _ = LIVE.set(reader);
         Self {
             url: url.to_owned(),
-            pool: OnceCell::new(),
+            pool: OnceCell::new_with(open),
             guild: Mutex::new(GuildPoll {
                 writer,
                 last_count: None,
