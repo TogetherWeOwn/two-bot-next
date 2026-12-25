@@ -31,6 +31,8 @@ use two_bot_core::{
 };
 
 use two_bot_core::automod_runtime::FunnelDisposition;
+use two_bot_core::voice::SavedRooms;
+use two_bot_core::voice_visits::LastRows;
 
 use crate::{
     pipeline::MessageEligibility, ActionExecutor, DiscordError, InviteSource, NoInvites, Pipeline,
@@ -727,7 +729,7 @@ impl FactsSink for DeferredCommunityFacts {
             None,
             verdict,
         );
-        state.pending.push(write);
+        state.pending.push(write.with_seen(fact.seen));
         Some(key)
     }
 
@@ -740,7 +742,7 @@ impl FactsSink for DeferredCommunityFacts {
         }
         let (input, verdict) =
             voice_classify(&state.config, fact.guild_id, fact.member_id, fact.is_bot);
-        state.pending.push(voice_ended_fact(
+        let end = voice_ended_fact(
             &input.guild_id,
             &input,
             &fact.session_key,
@@ -749,7 +751,8 @@ impl FactsSink for DeferredCommunityFacts {
             fact.started_at,
             fact.duration_seconds,
             verdict,
-        ));
+        );
+        state.pending.push(end.with_seen(fact.seen));
     }
 }
 
@@ -1165,12 +1168,13 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
     }
 
     /// See [`Pipeline::restore_voice_rooms`].
-    pub fn restore_voice_rooms(
-        &self,
-        guild_id: Snowflake,
-        rooms: impl IntoIterator<Item = (Snowflake, Snowflake)>,
-    ) {
-        self.pipeline.restore_voice_rooms(guild_id, rooms);
+    pub fn restore_voice_rooms(&self, guild_id: Snowflake, saved: SavedRooms) {
+        self.pipeline.restore_voice_rooms(guild_id, saved);
+    }
+
+    /// See [`Pipeline::start_without_voice_rooms`].
+    pub fn start_without_voice_rooms(&self) {
+        self.pipeline.start_without_voice_rooms();
     }
 
     /// Declare whether the shard feeding this pipeline subscribed
@@ -1251,6 +1255,11 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
     #[must_use]
     pub fn shared_cache(&self) -> &crate::pipeline::SharedCache {
         self.pipeline.shared_cache()
+    }
+
+    /// See [`crate::pipeline::Pipeline::voice_session_follows`].
+    pub fn voice_session_follows(&self, rows: LastRows) {
+        self.pipeline.voice_session_follows(rows);
     }
 
     /// Register the post-funnel join observer (raid watch). First wins.

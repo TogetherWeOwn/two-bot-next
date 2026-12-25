@@ -39,6 +39,8 @@ use twilight_cache_inmemory::{DefaultInMemoryCache, InMemoryCache};
 use twilight_model::gateway::event::Event;
 use twilight_model::util::Timestamp;
 use two_bot_core::automod_runtime::FunnelDisposition;
+use two_bot_core::voice::SavedRooms;
+use two_bot_core::voice_visits::LastRows;
 use two_bot_core::{
     ChannelClass, ClassifierConfig, ExpectedJoins, FactsSink, FunnelHandlers, FunnelStore,
     GateClearedInput, InviteSnapshotStore, InviteState, InviteTracker, JoinInput, LevelingHook,
@@ -762,8 +764,8 @@ pub struct Pipeline<
     expected_joins: Mutex<ExpectedJoins>,
     classifier: C,
     voice_chains: VoiceChains,
-    /// Rooms saved before this process started, by guild and member. They stand in for
-    /// the cache until the first full guild snapshot.
+    /// Rooms of the last rows before this process started, by guild and member. They stand
+    /// in for the cache until the first full guild snapshot.
     saved_voice_rooms: Mutex<HashMap<(Snowflake, Snowflake), Snowflake>>,
     /// Voice/member effects hold a read guard; lifecycle gaps take the write
     /// guard through invalidation and cache update. A gap cannot overtake an
@@ -878,14 +880,16 @@ impl<
         }
     }
 
-    /// Give the rooms members were in at the last checkpoint, before the shard runs.
-    pub fn restore_voice_rooms(
-        &self,
-        guild_id: Snowflake,
-        rooms: impl IntoIterator<Item = (Snowflake, Snowflake)>,
-    ) {
-        let rooms = rooms.into_iter().map(|(m, room)| ((guild_id, m), room));
+    /// Give the rooms of the last rows before the checkpoint, before the shard runs. One can
+    /// be an old room, see [`SavedRooms`].
+    pub fn restore_voice_rooms(&self, guild_id: Snowflake, saved: SavedRooms) {
+        self.voice_sessions().restore(guild_id, &saved);
+        let rooms = (saved.rooms.into_iter()).map(|(m, room)| ((guild_id, m), room));
         *self.saved_voice_rooms.lock().expect("saved voice rooms") = rooms.collect();
+    }
+
+    pub fn start_without_voice_rooms(&self) {
+        self.voice_sessions().lose_sight();
     }
 
     /// Declare whether the shard feeding this pipeline subscribed
@@ -956,6 +960,11 @@ impl<
         &self.cache
     }
 
+    /// See [`two_bot_core::voice::VoiceSessionTracker::session_follows`].
+    pub fn voice_session_follows(&self, rows: LastRows) {
+        self.voice_sessions().session_follows(rows);
+    }
+
     /// Access the invite source (replay tests queue scripted snapshots).
     #[must_use]
     pub fn invite_source(&self) -> &I {
@@ -1018,15 +1027,17 @@ impl<
         );
     }
 
-    /// Drop open voice sessions on (re)connect. Both recovery paths (TOG-6123):
-    /// RESUMED after a successful resume, READY after a fresh session.
-    fn drop_sessions_on_reconnect(&self) {
-        self.handlers
-            .voice_sessions
-            .lock()
-            .expect("voice lock")
-            .clear();
-        self.voice_chains.inner.lock().expect("chains lock").clear();
+    fn voice_sessions(&self) -> MutexGuard<'_, two_bot_core::voice::VoiceSessionTracker> {
+        self.handlers.voice_sessions.lock().expect("voice lock")
+    }
+
+    /// RESUMED means that every missed frame came, in order. That is not so after
+    /// a sequence gap, or if the voice states of the server were never complete.
+    fn drop_unproven_starts(&self, guild_id: Snowflake) {
+        let complete = self.cache.with_continuous_voice_snapshot(guild_id, |_| ());
+        if complete.is_none() {
+            self.voice_sessions().invalidate_resumed(guild_id);
+        }
     }
 
     /// Caller holds the lifecycle write guard, so no voice/member frame can
@@ -1140,14 +1151,20 @@ impl<
         match event {
             Event::Ready(_) | Event::Resumed => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
-                // A resumed session delivered everything since the checkpoint; a new one did not.
+                // Both recovery paths (TOG-6123): RESUMED after a successful
+                // resume, READY after a fresh session.
                 if matches!(event, Event::Ready(_)) {
+                    // A resumed session delivered everything since the checkpoint; a new one did not.
                     self.saved_voice_rooms
                         .lock()
                         .expect("saved voice rooms")
                         .clear();
+                    self.voice_sessions()
+                        .ready(two_bot_core::parse_iso_millis(observed_at));
+                } else {
+                    self.voice_sessions().resume();
                 }
-                self.drop_sessions_on_reconnect();
+                self.voice_chains.inner.lock().expect("chains lock").clear();
                 self.reset_voice_occupancy(None, None);
                 self.cache.update(event);
             }
@@ -1162,6 +1179,14 @@ impl<
                     twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
                         let gid = guild.id.get();
                         self.reset_voice_occupancy(Some(gid), None);
+                        let in_voice = guild.voice_states.iter();
+                        let channels = in_voice
+                            .filter_map(|v| Some((v.user_id.get(), v.channel_id?.get())))
+                            .collect();
+                        let at_ms = two_bot_core::parse_iso_millis(observed_at);
+                        // Without a time it shows nothing.
+                        self.voice_sessions()
+                            .snapshot(gid, at_ms.unwrap_or(i64::MIN), channels);
                         self.set_guild_vanity(gid, guild.vanity_url_code.is_some());
                         self.snapshot_invites(gid, observed_at);
                     }
@@ -1247,6 +1272,12 @@ impl<
                 let is_bot = add.user.bot;
                 let observed_source = source.clone();
                 self.cache.update(event);
+                self.voice_sessions().joined_server(
+                    guild_id,
+                    member_id,
+                    (add.member.joined_at).map(|at| at.as_micros().div_euclid(1000)),
+                    two_bot_core::parse_iso_millis(observed_at),
+                );
                 self.handlers.on_join(JoinInput {
                     guild_id,
                     member_id,
@@ -1309,6 +1340,10 @@ impl<
                 {
                     let _guard = chain.lock();
                     self.cache.update(event);
+                    self.drop_unproven_starts(guild_id);
+                    let generation = self.cache.voice_generation();
+                    self.voice_sessions()
+                        .left_server(guild_id, member_id, generation);
                     self.handlers.on_leave(
                         guild_id,
                         member_id,
@@ -1373,11 +1408,24 @@ impl<
                     .expect("saved voice rooms")
                     .remove(&(guild_id, member_id));
                 let old_channel = old_channel.or(saved_channel);
+                let generation = self.cache.voice_generation();
+                let ended = self
+                    .voice_sessions()
+                    .ended_by_server_leave(guild_id, member_id, generation);
+                if new_channel.is_none() || old_channel == new_channel {
+                    // Before the first READY of this process, these are old frames
+                    // of the session that it resumes.
+                    let absent_ms = two_bot_core::parse_iso_millis(observed_at)
+                        .filter(|_| old_channel.is_none() && self.cache().current_user().is_some());
+                    self.voice_sessions()
+                        .located(guild_id, member_id, new_channel, absent_ms);
+                }
                 if old_channel == new_channel {
                     self.cache.update(event);
                     return;
                 }
                 let is_bot = update.member.as_ref().is_some_and(|m| m.user.bot);
+                self.drop_unproven_starts(guild_id);
                 let observation = self.voice_transition_observer.get().map(|observer| {
                     let previous_channel_confirmed = old_channel.is_some()
                         && in_roster == Some(true)
@@ -1394,7 +1442,10 @@ impl<
                 {
                     let _guard = chain.lock();
                     let at = observed_at.to_owned();
-                    if let Some(old) = old_channel {
+                    if new_channel.is_some() {
+                        self.voice_sessions().moves(guild_id, member_id);
+                    }
+                    if let Some(old) = old_channel.filter(|_| !ended) {
                         self.handlers.on_voice_leave(VoiceInput {
                             guild_id,
                             member_id,
@@ -1411,6 +1462,8 @@ impl<
                             channel_id: channel,
                             occurred_at: Some(at.clone()),
                         });
+                        self.voice_sessions()
+                            .located(guild_id, member_id, new_channel, None);
                     }
                 }
                 // Last, after the funnel rows: an observer problem must never

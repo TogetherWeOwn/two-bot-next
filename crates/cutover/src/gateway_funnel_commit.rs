@@ -14,6 +14,7 @@ use two_bot_core::{
 };
 
 use super::two_bots::{only_messages, Turn};
+use super::voice_visits;
 use super::{decode_error, insert_event, milestone_event, GatewaySessionStore, Held, Row};
 use crate::db::{move_milestone_earlier, FunnelWrite};
 
@@ -103,6 +104,20 @@ impl FunnelDispatch {
         }
         json!({"events": events, "touches": touches})
     }
+}
+
+fn events_in(writes: &mut [FunnelDispatch]) -> Vec<&mut Vec<FunnelEvent>> {
+    writes
+        .iter_mut()
+        .map(|write| &mut write.batch.events)
+        .collect()
+}
+
+fn events_of(writes: &[FunnelDispatch]) -> Vec<Vec<FunnelEvent>> {
+    writes
+        .iter()
+        .map(|write| write.batch.events.clone())
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -438,6 +453,9 @@ impl GatewaySessionStore {
             let mut tx = self.pool.begin().await?;
             self.hold(&mut row, &mut tx).await?;
             let next = next(&row, self.shard_id);
+            let received = events_of(&writes);
+            let mut batches = events_in(&mut writes);
+            voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut batches).await?;
             let request = FunnelDispatch::request(&writes);
             let reply = self
                 .write_group(&mut tx, &row, &next, &cursor, request)
@@ -460,6 +478,9 @@ impl GatewaySessionStore {
                 (Some(_), _) => tx.rollback().await?,
             }
             // The row is not as this process left it. A newer bot may have moved it.
+            for (events, received) in events_in(&mut writes).into_iter().zip(received) {
+                *events = received;
+            }
         }
 
         let mut tx = self.pool.begin().await?;
@@ -489,6 +510,8 @@ impl GatewaySessionStore {
         });
         self.settle_message_milestones(&mut tx, fresh.map(|write| &mut write.batch))
             .await?;
+        let mut batches = events_in(&mut writes);
+        voice_visits::keep_one_row_per_half(&mut tx, &self.guild_id, &mut batches).await?;
         let next = next(&row, place);
         let request = FunnelDispatch::request(&writes);
         let reply = self
