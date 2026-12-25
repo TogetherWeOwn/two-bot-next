@@ -5,5 +5,5 @@
     "member_badges",
     "lobby_beacons",
     "member_beacon_opt_outs",
-    "member_leaderboard_opt_outs",
+    "leaderboard_hides",
 ]

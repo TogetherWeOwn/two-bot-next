@@ -3,6 +3,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use time::{Date, OffsetDateTime};
 
+use crate::funnel::format_iso_millis;
 use crate::leveling::{season_id_for_ms, XpAward};
 use crate::leveling_store::{credit_voice_seeding, lock_member_row, LevelingStoreError};
 use crate::privacy::{analytics_refused_in, lock_member_change, suppressed_in};
@@ -446,27 +447,50 @@ pub async fn grant_founding_regular(
     Ok(result.rows_affected() == 1)
 }
 
-/// Read the member's leaderboard preference. Readers also apply analytics
-/// suppression and member exclusions.
+/// Who asked for a leaderboard hide. A member stays hidden while any source
+/// holds, so clearing one never clears another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HideSource {
+    Discord,
+    Web,
+    Support,
+}
+
+impl HideSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::Web => "web",
+            Self::Support => "support",
+        }
+    }
+}
+
+/// Read one source of the member's leaderboard hide. Boards apply every
+/// source, analytics suppression and member exclusions.
 pub async fn leaderboard_opted_out(
     pool: &PgPool,
     guild: u64,
     member: u64,
+    source: HideSource,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2)",
+        "SELECT EXISTS (SELECT FROM leaderboard_hides
+                        WHERE guild_id = $1 AND member_id = $2 AND source = $3)",
     )
     .bind(guild.to_string())
     .bind(member.to_string())
+    .bind(source.as_str())
     .fetch_one(pool)
     .await
 }
 
-/// Set or clear the leaderboard preference and report whether it changed.
+/// Set or clear one source of the hide and report whether it changed.
 pub async fn set_leaderboard_opt_out<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     guild: u64,
     member: u64,
+    source: HideSource,
     opted_out: bool,
 ) -> Result<bool, sqlx::Error> {
     if guild == 0 || member == 0 {
@@ -475,14 +499,139 @@ pub async fn set_leaderboard_opt_out<'e>(
         ));
     }
     let statement = if opted_out {
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
     } else {
-        "DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2"
+        "DELETE FROM leaderboard_hides
+         WHERE guild_id = $1 AND member_id = $2 AND source = $3"
     };
     let result = sqlx::query(statement)
         .bind(guild.to_string())
         .bind(member.to_string())
+        .bind(source.as_str())
         .execute(executor)
         .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// What became of a website list. Only [`WebHides::Applied`] stored it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebHides {
+    /// The list is now the stored one.
+    Applied,
+    /// This guild already holds a list at least as new. Nothing changed.
+    Superseded,
+    /// A guild purge emptied this guild here. Nothing changed, so no member ID
+    /// of a purged guild comes back.
+    GuildPurged,
+    /// Another guild's database, or a time over a minute ahead, which would
+    /// refuse every correct list until then. Nothing changed.
+    Refused,
+}
+
+/// Replace every website hide with the website's full list as of `as_of_ms`.
+/// It decides under the same row lock a guild purge takes first, so a purge that
+/// commits first refuses the list, and one that commits after deletes it. A list
+/// or staff confirmation given for another guild no longer counts.
+pub async fn replace_web_hides(
+    pool: &PgPool,
+    guild: u64,
+    as_of_ms: i64,
+    members: &[String],
+) -> Result<WebHides, sqlx::Error> {
+    let guild = guild.to_string();
+    let as_of = format_iso_millis(as_of_ms);
+    let mut tx = pool.begin().await?;
+    let state: Option<(bool, bool, bool)> = sqlx::query_as(
+        "SELECT $1 = ANY (purged_guild_ids),
+                COALESCE(guild_id, $1) = $1
+                    AND $2::text::timestamptz <= now() + interval '1 minute',
+                COALESCE(hides_guild_id = $1 AND web_hides_synced_at >= $2::text::timestamptz, false)
+         FROM web_contract_meta WHERE singleton FOR UPDATE",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .fetch_optional(&mut *tx)
+    .await?;
+    match state {
+        Some((true, _, _)) => return Ok(WebHides::GuildPurged),
+        None | Some((false, false, _)) => return Ok(WebHides::Refused),
+        Some((false, true, true)) => return Ok(WebHides::Superseded),
+        Some((false, true, false)) => {}
+    }
+    sqlx::query(
+        "UPDATE web_contract_meta
+         SET web_hides_synced_at = $2::text::timestamptz, hides_guild_id = $1,
+             support_hides_confirmed_at = CASE WHEN hides_guild_id = $1
+                                               THEN support_hides_confirmed_at END
+         WHERE singleton",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .execute(&mut *tx)
+    .await?;
+    // A hide saved after the list was read is not missing from it.
+    sqlx::query(
+        "DELETE FROM leaderboard_hides
+         WHERE guild_id = $1 AND source = 'web' AND member_id <> ALL($3)
+           AND opted_out_at <= $2::text::timestamptz",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .bind(members)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source, opted_out_at)
+         SELECT $1, member_id, 'web', $2::text::timestamptz
+         FROM unnest($3::text[]) AS hidden(member_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .bind(members)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(WebHides::Applied)
+}
+
+/// Support hides recorded for the guild, and whether staff confirmed that they
+/// cover every request staff know of. The count alone never means coverage.
+pub async fn support_coverage(pool: &PgPool, guild: u64) -> Result<(i64, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM leaderboard_hides WHERE guild_id = $1 AND source = 'support'),
+                EXISTS (SELECT FROM web_contract_meta
+                        WHERE singleton AND COALESCE(guild_id, $1) = $1
+                          AND hides_guild_id = $1
+                          AND support_hides_confirmed_at IS NOT NULL)",
+    )
+    .bind(guild.to_string())
+    .fetch_one(pool)
+    .await
+}
+
+/// Confirm or withdraw that coverage. Both services withhold their boards until
+/// it is confirmed. No hide changes either way. Returns false for another
+/// guild's database, and refuses to confirm once a guild purge deleted this
+/// guild's hides here. A website list given for another guild no longer counts.
+pub async fn set_support_coverage(
+    pool: &PgPool,
+    guild: u64,
+    confirmed: bool,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE web_contract_meta
+         SET support_hides_confirmed_at = CASE WHEN $2 THEN now() END,
+             hides_guild_id = CASE WHEN $2 THEN $1 ELSE hides_guild_id END,
+             web_hides_synced_at = CASE WHEN NOT $2 OR hides_guild_id = $1
+                                        THEN web_hides_synced_at END
+         WHERE singleton AND COALESCE(guild_id, $1) = $1
+           AND NOT ($2 AND $1 = ANY (purged_guild_ids))",
+    )
+    .bind(guild.to_string())
+    .bind(confirmed)
+    .execute(pool)
+    .await?;
     Ok(result.rows_affected() == 1)
 }

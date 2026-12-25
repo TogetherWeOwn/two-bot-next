@@ -653,6 +653,10 @@
       "sha256": "972d888b96fce9cc818a8c900d06d81425e286ac245152ebc42acc21f3350851",
       "justification": "Note on the member row whether the bot saw the whole current stay, and on the gateway checkpoint whether it missed member events, so a goodbye after a completed deletion can prove its stay (#3485)."
     },
+    "crates/cutover/migrations/0511_leaderboard_hide_sources.sql": {
+      "sha256": "4cc9eaced47a9465535a17cb96bd41e10a3077c8d68898b54a7a218bd411a423",
+      "justification": "Track each leaderboard hide by source under a new table name, so clearing one keeps the others and an older release cannot read or clear any. Record which website list is stored and whether staff confirmed earlier support hides, so an unknown state is withheld."
+    },
     "crates/cutover/migrations/0513_retention_alerts.sql": {
       "sha256": "f150878f1267ab505bf5549b7d692b1036d35a0505f7e87cf6b47293d55ea6fd",
       "justification": "Creates empty retention_alerts and retention_purge_checks; adds three defaulted columns that older builds ignore and clears one of them on requests that were completed with time to spare. Grants both tables to the runtime role only, so the bot can use them before the role plan is applied again (#3310)."
@@ -660,6 +664,10 @@
     "crates/cutover/migrations/0515_two_rank_web_views.sql": {
       "sha256": "c19862eb30f5689578a1a898d506de66cc055b40c863d28e9d34705be6b6544e",
       "justification": "Replaces web_v1.rank_counts, rank_ladder and members in place so existing databases publish Prospect and Member only (#3581). No table, stored row, owner or grant changes, and it does nothing where the views do not exist yet."
+    },
+    "crates/cutover/migrations/0516_guild_purge_hide_hold.sql": {
+      "sha256": "1978564e691dc91afdba3f9e34f2112bd84aa636675cd059570e4fbb2a3cd91b",
+      "justification": "Adds two web_contract_meta columns: the guilds whose purge deleted every leaderboard hide, which names no member, and the guild the website list and staff confirmation were given for. Both services withhold a listed guild's boards for good and take steps given for one guild for no other. Replaces web_v1.member_voice_seeding and web_v1.leaderboard_visibility in place with the same holds, and the voice view also waits for staff confirmation for its guild, since an older purge left no trace; no new table, owner or grant."
     }
   }
 }

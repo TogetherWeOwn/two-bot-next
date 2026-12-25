@@ -108,6 +108,9 @@ fn runtime(pool: PgPool, mock: &MockRest) -> LevelingRuntime {
             dry_run: false,
         },
     )
+    .with_website(two_bot_discord::website_hides::WebsiteHides::new(
+        two_bot_testsupport::confirming_website(),
+    ))
 }
 
 struct TestDb {
@@ -123,6 +126,11 @@ impl TestDb {
             .await
             .expect("create migrated test database; no credential fallback");
         let pool = fixture.pool().clone();
+        sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+            .bind(GUILD.to_string())
+            .execute(&pool)
+            .await
+            .expect("known website hides");
         Self { fixture, pool }
     }
 

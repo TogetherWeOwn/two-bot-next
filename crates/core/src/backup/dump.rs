@@ -456,6 +456,11 @@ pub struct RestoreReport {
     /// `voice_access_controls` rows the 0469/0470 replays inserted for
     /// guilds whose restrictions only the legacy stores held.
     pub voice_access_controls_added: u64,
+    /// Guilds the target had purged or queued for a purge, all queued after the
+    /// restore whatever the archive held. Retention still asks Discord first.
+    pub queued_guild_purges: u64,
+    /// Of those, queue rows the archive lacked.
+    queue_rows_added: u64,
     erasure_fence_counts: BTreeMap<&'static str, u64>,
     pub ok: bool,
 }
@@ -479,6 +484,7 @@ impl RestoreReport {
                 archived.saturating_sub(self.translated_voice_command_role_members)
             }
             "voice_access_controls" => archived + self.voice_access_controls_added,
+            "retention_guild_purge_queue" => archived + self.queue_rows_added,
             _ => self
                 .erasure_fence_counts
                 .get(table)
@@ -588,6 +594,25 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     } else {
         None
     };
+    // Rows from before a guild purge do not undo it: the guilds this target lists
+    // stay listed beside the archive's (migration 0516). Read through JSON, because
+    // an older target lacks the column.
+    let purged_guilds: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT guild FROM web_contract_meta meta,
+             jsonb_array_elements_text(COALESCE(to_jsonb(meta) -> 'purged_guild_ids', '[]')) AS guild",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    // Removals the target had queued, with their times: the archive may predate them.
+    let (pending_guilds, pending_since): (Vec<String>, Vec<String>) =
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT guild_id, enqueued_at::text FROM retention_guild_purge_queue
+             WHERE guild_id ~ '^[0-9]{17,20}$'",
+        )
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .unzip();
     let mut suspended = Vec::new();
     for (table, trigger) in [
         ("guild_settings", "trg_guild_settings_revision"),
@@ -986,6 +1011,57 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         .await?;
     }
 
+    // The archive may be older than any purge or removal the target knows, whether or
+    // not the archive lists the guild too: a guild can return, be backed up, then leave
+    // and be purged again. Queue every one. The target's own queue time wins over the
+    // archive's, so a deadline keeps running; a guild only listed keeps any archived
+    // time. The bot's retention deletes the rows once Discord confirms the bot is out,
+    // holds them while that is unknown, and the gateway cancels the purge of a guild the
+    // bot is in. The list alone never purges.
+    let pending: Vec<bool> = sqlx::query_scalar(
+        "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+         SELECT guild, since::timestamptz FROM unnest($1::text[], $2::text[]) AS p(guild, since)
+         ON CONFLICT (guild_id) DO UPDATE SET enqueued_at = EXCLUDED.enqueued_at
+         RETURNING xmax = 0",
+    )
+    .bind(&pending_guilds)
+    .bind(&pending_since)
+    .fetch_all(&mut *tx)
+    .await?;
+    let listed: Vec<bool> = sqlx::query_scalar(
+        "INSERT INTO retention_guild_purge_queue (guild_id)
+         SELECT guild FROM unnest($1::text[]) AS listed(guild)
+         ON CONFLICT (guild_id) DO NOTHING
+         RETURNING xmax = 0",
+    )
+    .bind(&purged_guilds)
+    .fetch_all(&mut *tx)
+    .await?;
+    let queue_rows_added = pending
+        .iter()
+        .chain(&listed)
+        .filter(|&&added| added)
+        .count() as u64;
+    let mut queued: Vec<&String> = pending_guilds.iter().chain(&purged_guilds).collect();
+    queued.sort();
+    queued.dedup();
+    let queued_guild_purges = queued.len() as u64;
+    if !purged_guilds.is_empty() {
+        let kept = sqlx::query(
+            "UPDATE web_contract_meta
+             SET purged_guild_ids = ARRAY(SELECT DISTINCT unnest(purged_guild_ids || $1::text[]) ORDER BY 1)
+             WHERE singleton",
+        )
+        .bind(&purged_guilds)
+        .execute(&mut *tx)
+        .await?;
+        if kept.rows_affected() != 1 {
+            return Err(DbDumpError::Refused(
+                "the target lists purged guilds, and the restore left no web contract row to keep them in".into(),
+            ));
+        }
+    }
+
     if missing.contains(&"guild_settings_revision") {
         let columns = columns_of(&mut tx, "guild_settings_revision").await?;
         if columns.iter().any(|(name, _)| name == "singleton")
@@ -1057,6 +1133,8 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         translated_voice_command_role_members,
         translated_voice_creation_gates,
         voice_access_controls_added,
+        queued_guild_purges,
+        queue_rows_added,
         erasure_fence_counts,
         ok: true,
     };

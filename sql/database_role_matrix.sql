@@ -141,7 +141,8 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'member_badges', 'table'),
     ('public', 'lobby_beacons', 'table'),
     ('public', 'member_beacon_opt_outs', 'table'),
-    ('public', 'member_leaderboard_opt_outs', 'table'),
+    ('public', 'leaderboard_hides', 'table'),
+    ('public', 'member_leaderboard_opt_outs', 'legacy_view'),
     ('public', 'admin_api_tokens', 'table'),
     ('public', 'starboard_config', 'table'),
     ('public', 'starboard_starrers', 'table'),
@@ -189,6 +190,8 @@ SELECT schema_name, name, kind FROM (VALUES
     ('web_v1', 'voice_seeding_leaderboard', 'view'),
     ('web_v1', 'voice_seeding_guild_summary', 'view'),
     ('web_v1', 'guild_game_activity', 'view'),
+    ('web_v1', 'leaderboard_hidden_members', 'view'),
+    ('web_v1', 'leaderboard_visibility', 'view'),
     ('web_v1', '_ts(text)', 'function'),
     ('web_v1', '_iso(timestamp with time zone)', 'function'),
     ('web_v1', '_json(text)', 'function')

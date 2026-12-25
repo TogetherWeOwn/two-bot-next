@@ -683,7 +683,14 @@ impl CommandRuntime {
             Arc::new(executor.clone()),
             guild_id,
             onboarding,
-        );
+        )
+        .with_website(two_bot_discord::website_hides::WebsiteHides::new(
+            if std::env::var("TWO_DEPLOY_ENV").is_ok_and(|value| value == "staging") {
+                "https://next.togetherweown.com"
+            } else {
+                "https://togetherweown.com"
+            },
+        ));
         let mut router = router_with_commands(gates);
         if let Some(application_id) = activation.application_id() {
             router.enable_mod_preflight(application_id);
@@ -790,7 +797,10 @@ impl CommandRuntime {
                 mode: two_bot_core::OnboardingMode::Legacy,
                 dry_run: false,
             },
-        );
+        )
+        .with_website(two_bot_discord::website_hides::WebsiteHides::new(
+            two_bot_testsupport::confirming_website(),
+        ));
         let runtime = Self::build(
             pool,
             executor,

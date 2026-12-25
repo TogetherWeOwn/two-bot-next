@@ -33,8 +33,8 @@ use two_bot_core::{
 use two_bot_core::automod_runtime::FunnelDisposition;
 
 use crate::{
-    pipeline::MessageEligibility, ActionExecutor, DiscordError, InviteSource, NoInvites, Pipeline,
-    PipelineSnapshots, SettingsChannelClassifier,
+    pipeline::MessageEligibility, website_hides::WebsiteHides, ActionExecutor, DiscordError,
+    InviteSource, NoInvites, Pipeline, PipelineSnapshots, SettingsChannelClassifier,
 };
 
 /// Stable reason codes for poisoned deferred capture buffers. These literals
@@ -760,11 +760,15 @@ const RANK_UNAVAILABLE_REPLY: &str = "Rank is unavailable right now; try again."
 /// Sanitized completion for an acknowledged `/leaderboard` store failure:
 /// same shape as [`RANK_UNAVAILABLE_REPLY`].
 const LEADERBOARD_UNAVAILABLE_REPLY: &str = "Leaderboard is unavailable right now; try again.";
+/// Both commands while ranks are paused: the website's list is not confirmed
+/// current, or staff have not confirmed support hides. Retrying does not help.
+const VISIBILITY_UNKNOWN_REPLY: &str = "Ranks are currently unavailable.";
 
 /// Validated store read awaiting its acknowledgement: built from the
 /// interaction alone (no store touch) so the defer can precede the read.
 enum PendingRead {
     Rank {
+        viewer_id: String,
         member_id: String,
         display_name: String,
     },
@@ -781,6 +785,7 @@ pub struct LevelingRuntime {
     executor: Arc<ActionExecutor>,
     configured_guild: u64,
     onboarding: two_bot_core::OnboardingGates,
+    website: Option<WebsiteHides>,
 }
 
 impl LevelingRuntime {
@@ -795,7 +800,16 @@ impl LevelingRuntime {
             executor,
             configured_guild,
             onboarding,
+            website: None,
         }
+    }
+
+    /// The website that must confirm its hides before each board read. Without
+    /// one, `/rank` and `/leaderboard` answer unavailable.
+    #[must_use]
+    pub fn with_website(mut self, website: Option<WebsiteHides>) -> Self {
+        self.website = website;
+        self
     }
 
     async fn award(&self, request: AwardRequest) -> Result<Option<XpAward>, LevelingRuntimeError> {
@@ -941,7 +955,11 @@ impl LevelingRuntime {
                         .or(interaction.user.as_ref())
                 }
                 .ok_or(LevelingRuntimeError::InvalidInteraction)?;
+                let viewer = interaction
+                    .author_id()
+                    .ok_or(LevelingRuntimeError::InvalidInteraction)?;
                 PendingRead::Rank {
+                    viewer_id: viewer.get().to_string(),
                     member_id: user.id.get().to_string(),
                     display_name: user.global_name.as_deref().unwrap_or(&user.name).to_owned(),
                 }
@@ -981,22 +999,32 @@ impl LevelingRuntime {
                     .as_deref(),
                 std::env::var("TWO_RETENTION_MODE").ok().as_deref(),
             );
+        // Ask first, then read. The read refuses unless it sees that same list,
+        // so every hide the website just vouched for is applied.
+        let confirmed = match &self.website {
+            Some(website) => website.confirmed_list().await,
+            None => None,
+        };
+        let confirmed = confirmed.as_deref();
         let content = match read {
             PendingRead::Rank {
+                viewer_id,
                 member_id,
                 display_name,
-            } => leveling_store::visible_rank(&self.pool, &guild, &member_id, at_ms)
-                .await
-                .map(|rank| {
-                    let Some((xp, rank, count, progress)) = rank else {
-                        return "This member's rank is private.".to_owned();
-                    };
-                    let mut content = rank_text(&display_name, level_for_xp(xp), rank, count, xp);
-                    if seeding_visible {
-                        progress.append_to(&mut content);
-                    }
-                    content
-                }),
+            } => leveling_store::visible_rank(
+                &self.pool, &guild, &viewer_id, &member_id, at_ms, confirmed,
+            )
+            .await
+            .map(|rank| {
+                let Some((xp, rank, count, progress)) = rank else {
+                    return "This member's rank is private.".to_owned();
+                };
+                let mut content = rank_text(&display_name, level_for_xp(xp), rank, count, xp);
+                if seeding_visible {
+                    progress.append_to(&mut content);
+                }
+                content
+            }),
             PendingRead::Leaderboard { sparks: true, .. } if !seeding_visible => {
                 Ok("The Rooms Sparked board is unavailable.".to_owned())
             }
@@ -1008,6 +1036,7 @@ impl LevelingRuntime {
                 &guild,
                 &season,
                 LEADERBOARD_DEFAULT_LIMIT,
+                confirmed,
             )
             .await
             .map(|entries| sparks_leaderboard_reply(&entries, &season).content),
@@ -1019,6 +1048,7 @@ impl LevelingRuntime {
                 &guild,
                 &season,
                 LEADERBOARD_DEFAULT_LIMIT,
+                confirmed,
             )
             .await
             .map(|entries| leaderboard_reply_for_season(&entries, &season).content),
@@ -1036,7 +1066,9 @@ impl LevelingRuntime {
                 Ok(true)
             }
             Err(store) => {
-                let unavailable = if ephemeral {
+                let unavailable = if matches!(store, LevelingStoreError::VisibilityUnknown) {
+                    VISIBILITY_UNKNOWN_REPLY
+                } else if ephemeral {
                     RANK_UNAVAILABLE_REPLY
                 } else {
                     LEADERBOARD_UNAVAILABLE_REPLY

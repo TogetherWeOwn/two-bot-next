@@ -1323,7 +1323,7 @@ async fn privacy_delete_erases_voice_seeding_in_the_requested_guild() {
         "member_badges",
         "lobby_beacons",
         "member_beacon_opt_outs",
-        "member_leaderboard_opt_outs",
+        "leaderboard_hides",
     ];
     request_user_deletion(pool, GUILD, USER).await.unwrap();
     let erasure = run_retention(pool, RetentionMode::Execute).await.unwrap();

@@ -2,7 +2,7 @@
 
 //! Database proof restricted to the named disposable agent-testdb service.
 //! Create an empty two_bot_test_local bootstrap as described in CONTRIBUTING.md,
-//! then run all 15 tests:
+//! then run the tests:
 //! TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_local \
 //! python3 scripts/cargo_cache.py run -- test -p two-bot-core --features db --test leveling_store
 //! No DATABASE_URL or inherited application credentials are consulted.
@@ -11,15 +11,21 @@
 //! sqlx store in `leveling_store` (message cooldown, voice minutes +
 //! cooldown, tie-breaks, ceiling behaviour, reward replacement, rank text).
 
+use time::OffsetDateTime;
 use two_bot_core::leveling::{
     leaderboard_reply, rank_reply, total_xp_for_level, LevelRoleReward, VoiceSeedingRank,
     MAX_STORED_XP,
 };
 use two_bot_core::leveling_store as store;
+use two_bot_core::voice_seeding_store::{
+    leaderboard_opted_out, replace_web_hides, set_leaderboard_opt_out, set_support_coverage,
+    support_coverage, HideSource, WebHides,
+};
 use two_bot_testsupport::TestDatabase;
 
 const MIGRATION: &str = include_str!("../../cutover/migrations/0002_leveling.sql");
 const GUILD: &str = "1545644954272137297";
+const CONFIRMED: Option<&str> = Some(two_bot_testsupport::KNOWN_LIST);
 const A: &str = "100000000000000001";
 const B: &str = "100000000000000002";
 
@@ -39,6 +45,11 @@ async fn database() -> TestDatabase {
             .await
             .expect("migration re-runs cleanly");
     }
+    sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .bind(GUILD)
+        .execute(fixture.pool())
+        .await
+        .expect("known website hides");
     fixture
 }
 
@@ -140,7 +151,7 @@ async fn profile_without_xp_row_is_unranked_on_empty_and_populated_boards(
         assert_eq!(profile.rank, None);
         assert_eq!(profile.member_count, member_count);
         assert_eq!(
-            store::visible_rank(&pool, GUILD, A, now).await?,
+            store::visible_rank(&pool, GUILD, A, A, now, CONFIRMED).await?,
             Some((0, None, member_count, VoiceSeedingRank::default()))
         );
         assert_eq!(
@@ -243,7 +254,7 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id)
+        "INSERT INTO leaderboard_hides (guild_id, member_id)
          VALUES ($1, $2), ('other-guild', $3)",
     )
     .bind(GUILD)
@@ -252,14 +263,27 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
     .execute(pool)
     .await?;
 
-    // A's stored XP predates their opt-out: it is neither shown nor counted.
-    for (member, rank) in [(A, None), (B, Some(1))] {
+    // A's stored XP predates their opt-out: B neither sees nor counts it, and
+    // `higher` is hidden in Discord. Each still privately reads their own rank,
+    // counting themselves.
+    assert_eq!(
+        store::visible_rank(pool, GUILD, B, B, now, CONFIRMED).await?,
+        Some((0, Some(1), 1, VoiceSeedingRank::default()))
+    );
+    assert_eq!(
+        store::visible_rank(pool, GUILD, A, A, now, CONFIRMED).await?,
+        Some((0, Some(1), 2, VoiceSeedingRank::default()))
+    );
+    assert_eq!(
+        store::visible_rank(pool, GUILD, higher, higher, now, CONFIRMED).await?,
+        Some((awarded.total_xp, Some(1), 2, VoiceSeedingRank::default()))
+    );
+    for hidden in [A, higher] {
         assert_eq!(
-            store::visible_rank(pool, GUILD, member, now).await?,
-            Some((0, rank, 1, VoiceSeedingRank::default()))
+            store::visible_rank(pool, GUILD, B, hidden, now, CONFIRMED).await?,
+            None
         );
     }
-    assert_eq!(store::visible_rank(pool, GUILD, higher, now).await?, None);
 
     sqlx::query("DELETE FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2")
         .bind(GUILD)
@@ -272,22 +296,343 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
         founding_regular: true,
     };
     assert_eq!(
-        store::visible_rank(pool, GUILD, A, now).await?,
+        store::visible_rank(pool, GUILD, A, A, now, CONFIRMED).await?,
         Some((0, Some(1), 2, progress))
     );
-    sqlx::query("DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2")
+    sqlx::query("DELETE FROM leaderboard_hides WHERE guild_id = $1 AND member_id = $2")
         .bind(GUILD)
         .bind(higher)
         .execute(pool)
         .await?;
     assert_eq!(
-        store::visible_rank(pool, GUILD, higher, now).await?,
+        store::visible_rank(pool, GUILD, higher, higher, now, CONFIRMED).await?,
         Some((awarded.total_xp, Some(1), 3, VoiceSeedingRank::default()))
     );
     assert_eq!(
-        store::visible_rank(pool, GUILD, B, now).await?,
+        store::visible_rank(pool, GUILD, B, B, now, CONFIRMED).await?,
         Some((0, Some(3), 3, VoiceSeedingRank::default()))
     );
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+/// What everyone sees: the seasonal rows, another member's rank and count, and
+/// whether the target's XP can be looked up.
+async fn board_seen_by_others(
+    pool: &sqlx::PgPool,
+    now: i64,
+) -> Result<(Vec<String>, Option<(Option<u64>, u64)>, Option<u64>), two_bot_core::LevelingStoreError>
+{
+    let board = store::seasonal_leaderboard(pool, GUILD, "2026-Q4", 10, CONFIRMED).await?;
+    let other = store::visible_rank(pool, GUILD, B, B, now, CONFIRMED).await?;
+    let target = store::visible_rank(pool, GUILD, B, A, now, CONFIRMED).await?;
+    Ok((
+        board.into_iter().map(|entry| entry.member_id).collect(),
+        other.map(|(_, rank, count, _)| (rank, count)),
+        target.map(|(xp, ..)| xp),
+    ))
+}
+
+#[tokio::test]
+async fn each_hide_removes_a_member_from_xp_rows_counts_and_lookups_until_all_clear(
+) -> Result<(), two_bot_core::LevelingStoreError> {
+    let fixture = database().await;
+    let pool = fixture.pool();
+    for (member, xp) in [(A, 900), (B, 400)] {
+        sqlx::query(
+            "INSERT INTO member_levels (guild_id, member_id, xp, imported_xp, updated_at)
+             VALUES ($1, $2, $3, $3, now())",
+        )
+        .bind(GUILD)
+        .bind(member)
+        .bind(xp)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO member_season_xp (guild_id, member_id, season_id, seasonal_xp, updated_at)
+             VALUES ($1, $2, '2026-Q4', $3, now())",
+        )
+        .bind(GUILD)
+        .bind(member)
+        .bind(xp)
+        .execute(pool)
+        .await?;
+    }
+    let now = two_bot_core::parse_iso_millis("2026-12-01T00:00:00.000Z").expect("fixture time");
+    let (guild, member) = (GUILD.parse().unwrap(), A.parse().unwrap());
+    let shown = (
+        vec![A.to_owned(), B.to_owned()],
+        Some((Some(2), 2)),
+        Some(900),
+    );
+    let hidden = (vec![B.to_owned()], Some((Some(1), 1)), None);
+    assert_eq!(board_seen_by_others(pool, now).await?, shown);
+
+    let set = async |hide: &str, on: bool| -> Result<(), sqlx::Error> {
+        let source = match hide {
+            "discord" => HideSource::Discord,
+            "web" => HideSource::Web,
+            "support" => HideSource::Support,
+            _ => {
+                let statement = if on {
+                    "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)"
+                } else {
+                    "DELETE FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2"
+                };
+                sqlx::query(statement)
+                    .bind(GUILD)
+                    .bind(A)
+                    .execute(pool)
+                    .await?;
+                return Ok(());
+            }
+        };
+        set_leaderboard_opt_out(pool, guild, member, source, on).await?;
+        Ok(())
+    };
+    // Whichever hides hold, alone or together, the member privately reads
+    // their own XP and the rank they would have, counting themselves.
+    let own = async || {
+        store::visible_rank(pool, GUILD, A, A, now, CONFIRMED)
+            .await
+            .map(|own| own.map(|(xp, rank, count, _)| (xp, rank, count)))
+    };
+    let mine = Some((900, Some(1), 2));
+    assert_eq!(own().await?, mine, "shown");
+    let hides = ["discord", "web", "support", "analytics"];
+    for first in hides {
+        for second in hides {
+            set(first, true).await?;
+            assert_eq!(board_seen_by_others(pool, now).await?, hidden, "{first}");
+            assert_eq!(own().await?, mine, "{first}");
+            if second != first {
+                set(second, true).await?;
+                assert_eq!(
+                    board_seen_by_others(pool, now).await?,
+                    hidden,
+                    "{first} and {second}"
+                );
+                assert_eq!(own().await?, mine, "{first} and {second}");
+                set(first, false).await?;
+                assert_eq!(
+                    board_seen_by_others(pool, now).await?,
+                    hidden,
+                    "{second} must outlive {first}"
+                );
+            }
+            assert_eq!(own().await?, mine, "{second}");
+            set(second, false).await?;
+            assert_eq!(board_seen_by_others(pool, now).await?, shown, "{second}");
+        }
+    }
+    for hide in hides {
+        set(hide, true).await?;
+    }
+    assert_eq!(board_seen_by_others(pool, now).await?, hidden, "all four");
+    assert_eq!(own().await?, mine, "all four");
+    for hide in hides {
+        set(hide, false).await?;
+    }
+    assert_eq!(board_seen_by_others(pool, now).await?, shown, "none");
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+#[tokio::test]
+async fn boards_need_the_confirmed_website_list_and_confirmed_support_coverage(
+) -> Result<(), two_bot_core::LevelingStoreError> {
+    let fixture = database().await;
+    let pool = fixture.pool();
+    let guild = GUILD.parse().unwrap();
+    let member = A.parse().unwrap();
+    let clock = OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let hidden = async || leaderboard_opted_out(pool, guild, member, HideSource::Web).await;
+    let withheld = async |list: Option<i64>| {
+        let list = list.map(two_bot_core::format_iso_millis);
+        let list = list.as_deref();
+        let answers = [
+            store::seasonal_leaderboard(pool, GUILD, "2026-Q4", 10, list)
+                .await
+                .err(),
+            store::seasonal_sparks(pool, GUILD, "2026-Q4", 10, list)
+                .await
+                .err(),
+            store::visible_rank(pool, GUILD, B, A, clock, list)
+                .await
+                .err(),
+            // A member's own rank waits for both checks too.
+            store::visible_rank(pool, GUILD, A, A, clock, list)
+                .await
+                .err(),
+        ];
+        let unknown = answers
+            .iter()
+            .filter(|error| {
+                matches!(
+                    error,
+                    Some(two_bot_core::LevelingStoreError::VisibilityUnknown)
+                )
+            })
+            .count();
+        let answered = answers.iter().filter(|error| error.is_none()).count();
+        assert!(unknown == 4 || answered == 4, "{answers:?}");
+        unknown == 4
+    };
+    sqlx::raw_sql("UPDATE web_contract_meta SET web_hides_synced_at = NULL")
+        .execute(pool)
+        .await?;
+    assert!(withheld(None).await, "never synced");
+
+    let list = [A.to_owned(), A.to_owned()];
+    assert_eq!(
+        replace_web_hides(pool, guild, clock + 120_000, &list).await?,
+        WebHides::Refused,
+        "a list from the future would block every correct one"
+    );
+    assert_eq!(
+        replace_web_hides(pool, guild, clock - 5_000, &list).await?,
+        WebHides::Applied
+    );
+    assert!(hidden().await? && !withheld(Some(clock - 5_000)).await);
+    assert!(withheld(None).await, "the website did not confirm the list");
+    assert!(
+        withheld(Some(clock - 6_000)).await,
+        "it confirmed another list"
+    );
+    for late in [clock - 5_000, clock - 9_000] {
+        assert_eq!(
+            replace_web_hides(pool, guild, late, &[]).await?,
+            WebHides::Superseded,
+            "a repeated or older list is skipped, never applied"
+        );
+    }
+    assert!(
+        hidden().await? && !withheld(Some(clock - 5_000)).await,
+        "neither changed anything"
+    );
+    assert_eq!(
+        replace_web_hides(pool, guild, clock - 1_000, &[]).await?,
+        WebHides::Applied
+    );
+    assert!(!hidden().await?);
+
+    set_leaderboard_opt_out(pool, guild, member, HideSource::Web, true).await?;
+    assert_eq!(
+        replace_web_hides(pool, guild, clock - 500, &[]).await?,
+        WebHides::Applied
+    );
+    assert!(hidden().await?, "a hide saved after the read survives it");
+
+    assert!(set_support_coverage(pool, guild, false).await?);
+    assert_eq!(support_coverage(pool, guild).await?, (0, false));
+    assert!(
+        withheld(Some(clock - 500)).await,
+        "no support hides on record proves nothing"
+    );
+    assert!(set_support_coverage(pool, guild, true).await?);
+    assert!(!withheld(Some(clock - 500)).await);
+    assert!(hidden().await?, "coverage changes no hide");
+
+    sqlx::raw_sql("UPDATE web_contract_meta SET guild_id = '2'")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        replace_web_hides(pool, guild, clock, &[]).await?,
+        WebHides::Refused
+    );
+    assert!(!set_support_coverage(pool, guild, true).await?);
+    assert!(
+        withheld(Some(clock - 500)).await,
+        "another guild's database"
+    );
+
+    // Once a purge emptied the guild, no list of it lands again: fresh, repeated
+    // or older, unbound, bound to it or to another guild. Another guild's list
+    // still lands.
+    sqlx::query("DELETE FROM leaderboard_hides")
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE web_contract_meta SET purged_guild_ids = ARRAY[$1]")
+        .bind(GUILD)
+        .execute(pool)
+        .await?;
+    for bound in [None, Some("2"), Some(GUILD)] {
+        sqlx::query("UPDATE web_contract_meta SET guild_id = $1")
+            .bind(bound)
+            .execute(pool)
+            .await?;
+        for at in [clock, clock - 500, clock - 9_000] {
+            assert_eq!(
+                replace_web_hides(pool, guild, at, &list).await?,
+                WebHides::GuildPurged
+            );
+        }
+    }
+    assert!(
+        !hidden().await?,
+        "no member ID of the purged guild came back"
+    );
+    sqlx::query("UPDATE web_contract_meta SET guild_id = NULL")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        replace_web_hides(pool, guild + 1, clock, &list).await?,
+        WebHides::Applied,
+        "another guild"
+    );
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_outdated_list_landing_mid_read_shows_nobody_it_would_unhide(
+) -> Result<(), two_bot_core::LevelingStoreError> {
+    let fixture = database().await;
+    let pool = fixture.pool();
+    let guild = GUILD.parse().unwrap();
+    sqlx::query(
+        "INSERT INTO member_season_xp (guild_id, season_id, member_id, seasonal_xp, updated_at)
+         VALUES ($1, '2026-Q4', $2, 900, now())",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .execute(pool)
+    .await?;
+    let clock = OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    assert_eq!(
+        replace_web_hides(pool, guild, clock - 5_000, &[A.to_owned()]).await?,
+        WebHides::Applied
+    );
+    let confirmed = two_bot_core::format_iso_millis(clock - 5_000);
+
+    // The website read this list while the member was shown for a moment. It
+    // commits after the board passed its check and before it reads the rows.
+    let mut late = pool.begin().await?;
+    sqlx::raw_sql("LOCK TABLE leaderboard_hides IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *late)
+        .await?;
+    sqlx::raw_sql(
+        "DELETE FROM leaderboard_hides;
+         UPDATE web_contract_meta SET web_hides_synced_at = now()",
+    )
+    .execute(&mut *late)
+    .await?;
+    let reader = pool.clone();
+    let board = tokio::spawn(async move {
+        store::seasonal_leaderboard(&reader, GUILD, "2026-Q4", 10, Some(&confirmed)).await
+    });
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_locks
+                        WHERE NOT granted AND relation = 'leaderboard_hides'::regclass)",
+    )
+    .fetch_one(pool)
+    .await?
+    {
+        assert!(!board.is_finished(), "the board did not wait for the list");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    late.commit().await?;
+    assert_eq!(board.await.expect("board task")?, []);
     fixture.close().await.expect("drop test database");
     Ok(())
 }

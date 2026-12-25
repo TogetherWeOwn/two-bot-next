@@ -88,7 +88,7 @@ pub async fn read(pool: &PgPool, guild: u64) -> Result<Evidence, sqlx::Error> {
          WHERE m.guild_id = $1 AND NOT m.is_bot
            AND NOT EXISTS (SELECT FROM member_exclusions x WHERE (x.guild_id, x.member_id) = (m.guild_id, m.member_id))
            AND NOT EXISTS (SELECT FROM privacy_opt_outs x WHERE (x.guild_id, x.member_id) = (m.guild_id, m.member_id))
-           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs x WHERE (x.guild_id, x.member_id) = (m.guild_id, m.member_id))
+           AND NOT EXISTS (SELECT FROM leaderboard_hides x WHERE (x.guild_id, x.member_id) = (m.guild_id, m.member_id))
            AND NOT EXISTS (SELECT FROM member_beacon_opt_outs x WHERE (x.guild_id, x.member_id) = (m.guild_id, m.member_id))
            AND NOT EXISTS (SELECT FROM retention_deletion_requests d
              WHERE d.guild_id = m.guild_id AND d.user_id = m.member_id AND d.status = 'pending')",

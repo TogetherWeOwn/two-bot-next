@@ -15,6 +15,15 @@ use super::{accepted_unban, ban_state, cleanup, database, generation, unban_stat
 
 async fn backup_database() -> (PgPool, PgPool, String) {
     let (admin, pool, schema) = database().await;
+    // A restore reads and writes the purge queue by its real columns (0438, 0513).
+    sqlx::raw_sql(
+        "CREATE TABLE retention_guild_purge_queue (guild_id TEXT PRIMARY KEY, \
+         enqueued_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), \
+         removal_id UUID NOT NULL DEFAULT gen_random_uuid())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     for table in dump_file::DUMP_TABLES {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(*table)

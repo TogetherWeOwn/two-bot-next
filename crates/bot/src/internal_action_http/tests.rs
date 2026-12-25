@@ -1416,8 +1416,26 @@ async fn web_jobs_receiver_authenticates_and_only_mutates_events_in_its_guild() 
     .await;
     assert_eq!(replay["error"]["code"], "replayed");
     let cancel = r#"{"action":"event.cancel","event_key":"web-jobs-fixture"}"#;
-    let (status, _, _) = answer(app, request(cancel, &nonce(), "scope-cancel", now)).await;
+    let (status, _, _) = answer(app.clone(), request(cancel, &nonce(), "scope-cancel", now)).await;
     assert_eq!(status, StatusCode::OK);
+    for (guild, expected) in [
+        (live, StatusCode::OK),
+        (staging_guild(), StatusCode::FORBIDDEN),
+    ] {
+        let hides = json!({"action": LEADERBOARD_HIDES_SYNC_ACTION, "guild_id": guild,
+            "as_of": two_bot_core::format_iso_millis(now_ms() as i64), "member_ids": []});
+        let (status, _, _) = answer(
+            app.clone(),
+            request(
+                &hides.to_string(),
+                &nonce(),
+                "unused-for-a-keyless-action",
+                now,
+            ),
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
     let store = InternalActionStore::new(db.pool().clone());
     assert!(store
         .event_id_for_key(staging_guild(), "web-jobs-fixture")

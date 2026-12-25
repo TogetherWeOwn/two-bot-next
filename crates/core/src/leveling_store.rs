@@ -60,6 +60,9 @@ pub enum LevelingStoreError {
     InvalidTimestamp(String),
     #[error("invalid reward configuration: {0}")]
     InvalidRewards(#[from] RewardConfigError),
+    /// Nobody can say who is hidden right now, so no one is ranked.
+    #[error("leaderboard visibility is unknown")]
+    VisibilityUnknown,
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
 }
@@ -1019,18 +1022,73 @@ pub async fn profile(
     })
 }
 
-/// Read the command's lifetime rank and seeding line under the same visibility
-/// snapshot. Hidden and opted-out members also disappear from the visible rank
-/// denominator. An opted-out member reads as having no stored activity.
+/// The one rule for who a board may show, count or look up: no leaderboard
+/// hide from any source and no analytics opt-out. Expects the guild in `$1`.
+macro_rules! shown_on_boards {
+    ($member:literal) => {
+        concat!(
+            "(NOT EXISTS (SELECT FROM leaderboard_hides h
+                          WHERE h.guild_id = $1 AND h.member_id = ",
+            $member,
+            ") AND NOT EXISTS (SELECT FROM privacy_opt_outs a
+                               WHERE a.guild_id = $1 AND a.member_id = ",
+            $member,
+            "))"
+        )
+    };
+}
+
+/// Open the one snapshot a board read runs in, or refuse unless every source of
+/// hides is known there. `confirmed_list` is the list the website just said
+/// matches its members' choices, and it must be the list stored here. Staff must
+/// also have confirmed that earlier support hides are recorded: an empty table
+/// does not say so. Both must have been given for this guild, and a guild purge
+/// that deleted its hides here refuses it for good (migration 0516). Read the
+/// board from the returned transaction. A list that
+/// lands after this check may already be out of date, and could drop a hide.
+async fn known_visibility(
+    pool: &PgPool,
+    guild_id: &str,
+    confirmed_list: Option<&str>,
+) -> Result<Transaction<'static, Postgres>, LevelingStoreError> {
+    let mut snapshot = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM web_contract_meta
+                        WHERE singleton AND COALESCE(guild_id, $1) = $1
+                          AND hides_guild_id = $1 AND $1 <> ALL (purged_guild_ids)
+                          AND web_hides_synced_at = $2::text::timestamptz
+                          AND support_hides_confirmed_at IS NOT NULL)",
+    )
+    .bind(guild_id)
+    .bind(confirmed_list)
+    .fetch_one(&mut *snapshot)
+    .await?;
+    if known {
+        Ok(snapshot)
+    } else {
+        Err(LevelingStoreError::VisibilityUnknown)
+    }
+}
+
+/// Read the command's lifetime rank and seeding line. Anyone else gets `None`
+/// for a member hidden by any source. Members looking themselves up get their
+/// XP and the rank they would have under any of the four hides, and count
+/// themselves; hidden members disappear from everyone else's rank and count.
+/// An analytics opt-out still drops the member's seeding line, as its data is deleted.
 /// A point lookup supplies the target XP while one pass counts visible members
 /// and the subset that ranks ahead of the target.
 pub async fn visible_rank(
     pool: &PgPool,
     guild_id: &str,
+    viewer_id: &str,
     member_id: &str,
     at_ms: i64,
+    confirmed_list: Option<&str>,
 ) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
-    let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
+    let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(concat!(
         "WITH visibility AS (
              SELECT NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
                 AND NOT EXISTS (SELECT FROM member_exclusions WHERE guild_id = $1 AND member_id = $2)
@@ -1046,24 +1104,23 @@ pub async fn visible_rank(
                         WHERE guild_id = $1 AND member_id = $2 AND badge_key = 'founding_regular')
          FROM visibility
          LEFT JOIN member_levels m ON m.guild_id = $1 AND m.member_id = $2
-           AND NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
          CROSS JOIN LATERAL (
              SELECT COUNT(*) FILTER (WHERE l.xp > m.xp OR (l.xp = m.xp AND l.member_id < $2)) AS ahead,
                     COUNT(*) AS member_count
              FROM member_levels l WHERE l.guild_id = $1
-               AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs h
-                               WHERE h.guild_id = $1 AND h.member_id = l.member_id)
-               AND NOT EXISTS (SELECT FROM privacy_opt_outs p
-                               WHERE p.guild_id = $1 AND p.member_id = l.member_id)
+               AND (($4 AND l.member_id = m.member_id) OR ",
+        shown_on_boards!("l.member_id"),
+        ")
          ) AS tally
          LEFT JOIN member_voice_seeding_stats s ON s.guild_id = $1 AND s.member_id = $2 AND show_seeding
-         WHERE NOT EXISTS (SELECT FROM member_leaderboard_opt_outs
-                           WHERE guild_id = $1 AND member_id = $2)",
-    )
+         WHERE $4 OR ",
+        shown_on_boards!("$2"),
+    ))
     .bind(guild_id)
     .bind(member_id)
     .bind(format_iso_millis(at_ms))
-    .fetch_optional(pool)
+    .bind(viewer_id == member_id)
+    .fetch_optional(&mut *snapshot)
     .await?;
     Ok(row.map(|(xp, rank, count, sparks, streak, badge)| {
         (
@@ -1122,20 +1179,19 @@ pub async fn seasonal_leaderboard(
     guild_id: &str,
     season_id: &str,
     limit: u64,
+    confirmed_list: Option<&str>,
 ) -> Result<Vec<LeaderboardEntry>, LevelingStoreError> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
+    let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
         "SELECT xp.member_id, xp.seasonal_xp FROM member_season_xp xp
-         WHERE xp.guild_id = $1 AND xp.season_id = $2
-           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
-                           WHERE o.guild_id = $1 AND o.member_id = xp.member_id)
-           AND NOT EXISTS (SELECT FROM privacy_opt_outs p
-                           WHERE p.guild_id = $1 AND p.member_id = xp.member_id)
-         ORDER BY xp.seasonal_xp DESC, xp.member_id ASC LIMIT $3",
-    )
+         WHERE xp.guild_id = $1 AND xp.season_id = $2 AND ",
+        shown_on_boards!("xp.member_id"),
+        " ORDER BY xp.seasonal_xp DESC, xp.member_id ASC LIMIT $3",
+    ))
     .bind(guild_id)
     .bind(season_id)
     .bind(clamp_leaderboard_limit(limit) as i64)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     Ok(rows
         .into_iter()
@@ -1158,22 +1214,22 @@ pub async fn seasonal_sparks(
     guild_id: &str,
     season: &str,
     limit: u64,
+    confirmed_list: Option<&str>,
 ) -> Result<Vec<(String, i64)>, LevelingStoreError> {
-    Ok(sqlx::query_as(
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
+    Ok(sqlx::query_as(concat!(
         "SELECT d.member_id, SUM(d.sparks_started) AS sparks FROM voice_seeding_daily d
-         WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0
-           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
-                           WHERE o.guild_id = $1 AND o.member_id = d.member_id)
-           AND NOT EXISTS (SELECT FROM privacy_opt_outs p
-                           WHERE p.guild_id = $1 AND p.member_id = d.member_id)
+         WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0 AND ",
+        shown_on_boards!("d.member_id"),
+        "
            AND NOT EXISTS (SELECT FROM member_exclusions e
                            WHERE e.guild_id = $1 AND e.member_id = d.member_id)
          GROUP BY d.member_id ORDER BY sparks DESC, d.member_id ASC LIMIT $3",
-    )
+    ))
     .bind(guild_id)
     .bind(season)
     .bind(clamp_leaderboard_limit(limit) as i64)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?)
 }
 

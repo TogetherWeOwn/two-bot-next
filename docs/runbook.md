@@ -3227,6 +3227,311 @@ An old build posts its own 90-day notice in any open ticket whose channel is in 
 
 TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 
+## Leaderboard hides
+
+`/leaderboard` and `/rank` answer "unavailable" with the log reason
+`visibility_unknown` while either of these holds:
+
+- The website does not confirm that the hides stored here are the ones its
+  members have saved. The bot asks `/leaderboards/discord-sync` before every
+  read, so a hide counts for every command sent after it is saved. Any change on the website
+  withholds the boards until its 10-minute job delivers the new list. That job
+  pages `scheduled.failing` for `leaderboard:hides` when the bot refuses. A retry
+  or late delivery of a list the bot already holds is skipped, not refused, and
+  does not page. Fix that delivery, or the website if it is down.
+- Staff have not [confirmed support coverage](#confirm-support-coverage). Until
+  then the website's Sparks board and profile voice line are withheld as well.
+- A server purge deleted this server's hides here (the server is in
+  `web_contract_meta.purged_guild_ids`). Nothing shows whose they were, so both services'
+  boards, ranks and the website's profile voice line for that server stay closed in this
+  database for good. Confirming coverage is refused, and no website list, restart or
+  restore opens them. Other servers are not affected. The website's list and its single
+  hides for that server are refused before anything is stored. The website logs
+  `leaderboard_hides.guild_purged` at most once per run and does not page.
+- The website's list or the staff confirmation was given while the database served
+  another server (`web_contract_meta.hides_guild_id`). Both steps count again once given
+  for this one.
+
+Never edit `leaderboard_hides` or `web_contract_meta` by hand to bring the
+boards back: it would show members who chose to be hidden.
+
+#### First rollout
+
+The older boards of each service miss hides made on the other one. Migration 0511
+closes them on both services in its one commit. It takes the table away that older bots
+rank from, and the website's gate looks for that table on every request. The gate has to
+be there first, so the website goes first. No step touches both databases, needs the
+other service's login, or has a deadline.
+
+1. Confirm the production [Web Jobs secret](internal-actions-receiver.md#web-jobs-event-sync-ingress-default-dark)
+   is installed on both ends. Without it the boards stay unavailable.
+2. Merge the website. **Its deploy stops on purpose**, after the gate is on. Nothing
+   changes for members yet: the gate passes the old board on as `waiting` while it reads
+   in this bot's database that 0511 has not run. From a checkout of the website's `main`,
+   `scripts/leaderboard-gate.sh verify` must pass. If it does not, stop here: do not
+   merge the bot.
+3. Merge the bot. The deploy checks the gate on the public site again and refuses
+   0511 without it. When 0511 commits, `/leaderboard`, `/rank` and the website's member
+   board answer "unavailable" whichever releases run. `/privacy`, event pages, sign-ups,
+   XP and rewards go on.
+4. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members` and `web_v1.leaderboard_visibility`.
+5. Run the website's `Deploy production` workflow again from `main`. It now finds the
+   proof and finishes. If it stops at the same place, step 3 or 4 is not done.
+6. [Confirm support coverage](#confirm-support-coverage). The website's boards return at once, and the boards here return after its next 10-minute job.
+
+A job that dies at any point needs no cleanup. Before 0511 commits, both services are as
+they were before the rollout. After it, both are closed. A runner that loses its
+connection during 0511 holds its locks, on this database only, for at most 15 seconds.
+Fix the cause and repeat the step:
+
+| What failed | State | Do |
+| --- | --- | --- |
+| Website deploy, before or while the gate attaches | Nothing changed for members on either service. | Fix and deploy the website again. Do not merge the bot. |
+| Website deploy, after the gate, before 0511 | Expected. Both services are as before the rollout. If the gate cannot read this database, the member board answers 503. | Go on with step 3. To give up instead, revert the website. Its gate stays. |
+| The gate check in `migrate_apply` | 0511 is not applied, the old bot serves, and the website cannot move on. | Run `scripts/leaderboard-gate.sh verify` from the website's `main`. Fix what it names, then re-run the failed job. |
+| 0511 itself, or the bot deploy after it | Either nothing changed, or the boards of both services are closed. See [Roll back past migration 0511](#roll-back-past-migration-0511). | Fix forward. |
+| 0516, after 0511 committed | 0511 is applied and 0516 is not. The boards of both services are closed, and `deploy` did not run, so the old bot serves. The older website's profile voice line still leaves out every recorded hide, but it does not wait for staff, so it can show a member whose request to staff is not on record yet. Until 0516 is in, the coverage dry run fails with `SQLSTATE 42703`. | Go no further in the rollout. Run the migration again at once. In the failed `Deploy production` run choose **Re-run all jobs**, or run the workflow from `main` if `main` has moved. It applies 0516 and then deploys the bot, as step 3 would have. **Re-run failed jobs** keeps the old plan, which still lists 0511, and the runner refuses it. 0516 waits at most 5 seconds for a lock, so a website read can make it fail again. Then run it again. Before step 4, `SELECT version, success FROM _sqlx_migrations WHERE version IN (511, 516)` must return both with `success` true, and the [coverage dry run](#confirm-support-coverage) must print `coverage: not confirmed`. The profile voice line is then withheld until step 6. |
+| Website deploy in step 5, or a website rollback | Both services withhold their boards. | Fix and deploy the website again. |
+
+Never skip either check, apply 0511 another way, or move website traffic by hand.
+
+### Confirm support coverage
+
+Hides that members asked staff for before this release were never recorded. Both
+services withhold every leaderboard, rank and count until staff record the requests
+they know of and an operator confirms coverage. An empty or short table does not show
+that nobody asked.
+
+Nobody has to search old tickets. A request that was never recorded and that staff do
+not know of can be missed. That member then shows on the boards, as before this release.
+A member can hide at any time on the website or in Discord.
+
+A server purge before migration 0516 deleted that server's Discord hides and left no
+trace, and the requests that staff know of do not show them. So before the first
+confirmation on a database that ran an earlier release, show that the bot never left
+this server since a Discord hide could be stored: the bot's own `joined_at` in the server, which Discord
+shows on its member profile, is earlier than
+`SELECT installed_on FROM _sqlx_migrations WHERE version = 483`, the first release that
+stored a Discord hide. Check that time on this database and on every database it was
+restored or copied from. If it is not earlier, or cannot be read, do not confirm. Close
+the server here for good instead, with the operator's database role:
+
+```sql
+UPDATE web_contract_meta
+   SET purged_guild_ids = array_append(purged_guild_ids, '<server id>')
+ WHERE singleton AND '<server id>' <> ALL (purged_guild_ids);
+```
+
+Its boards, ranks, Sparks board and profile voice line then stay closed in this
+database, also for members who never hid. Nothing can show who did.
+
+Only server staff who may already read those requests make the list. They keep it
+where the requests are, and nothing from it goes into GitHub, chat, a log or a commit:
+no names, IDs, quotes or links. No member is asked to send a request again.
+
+1. List every member whose request to be hidden staff know of. The latest message from
+   the member counts. A member who withdrew is not on the list.
+2. For each member on the list, run the [dry run](#hide-a-member-from-leaderboards) with
+   `--hide`. It prints which hides are stored. Where the support hide is missing, apply
+   it. A hide from another source does not replace it, because the member can clear that
+   one alone. Where a withdrawn request still has a support hide, apply `--clear`.
+3. Dry run. It prints how many support hides are on record and whether coverage
+   is confirmed, and writes nothing:
+
+   ```sh
+   cargo run -p two-bot-cutover --bin leaderboard-support-hide --locked -- \
+     --guild "$GUILD_ID" --confirm-coverage
+   ```
+
+4. That count must equal the number of members on the list. If it is lower, go back to
+   step 2. If it is higher, read the stored IDs with
+   `SELECT member_id FROM leaderboard_hides WHERE source = 'support'` and add the missing
+   members to the list. Do not clear a hide because nobody remembers the request.
+5. When the numbers match, run step 3 again with `--apply` (the live guild also needs
+   `--allow-live-guild`).
+6. Verify. Run the dry run again: it must say `coverage: confirmed`. Look up one
+   member from the list on both services: nobody else may see them. If the list is
+   empty, check only that both services show their boards again.
+
+Record only the two counts and who confirmed, and keep them with the list.
+
+When a missed request turns up later, [hide that member](#hide-a-member-from-leaderboards)
+at once. Do not withdraw coverage for it, because that closes the boards for everyone.
+
+To withhold everything again, run the same command with `--withdraw-coverage`,
+first without and then with `--apply`. It changes no hide, and clearing or adding a
+hide never changes coverage.
+
+### Roll back past migration 0511
+
+Migration 0511 renames the table that holds the hides. Under the old name it leaves the
+view `member_leaderboard_opt_outs`, which answers nothing but the older `/privacy`
+statements. Every older build fails its leaderboard queries on purpose, because it would
+show members this release hides. This covers a restart, automatic rollback, a hand
+rollback and a merged revert. While an older build runs:
+
+- `/leaderboard` and `/rank` answer "unavailable".
+- `/privacy status` and the `/privacy leaderboard-*` commands work on the member's
+  Discord choice. They cannot show or clear a website or support hide.
+- Saving a hide on the website still hides the member there. The bot receives
+  it after it rolls forward.
+- Member erasure, server data purges and the nightly backup refuse without
+  changing anything. Run them again after rolling forward, and do not stay
+  rolled back longer than a fix needs.
+- The gateway, voice rooms, XP and role rewards keep working.
+
+Losing that view shows nobody: older builds then have no table to rank from, and their
+leaderboard privacy commands fail too. Never replace it with a table, loosen it or undo
+0511 to bring the boards back. That shows hidden members at once.
+
+Builds from before 29 November 2026 (`f08c323b3`) know no leaderboard hides, so the view
+cannot stop them. Never roll back that far. A merged revert cannot: the migration runner
+of a checkout without 0511 refuses this database, and the deploy stops before the bot.
+
+To recover, fix forward:
+
+1. Merge the fix. The hides need no repair and nothing is entered again. A hide
+   saved on the website meanwhile withholds the boards until its next list.
+2. Check that `/leaderboard` answers within 10 minutes.
+
+The website can be rolled back or reverted at any time without an extra step. Its
+gate withholds the member board until a version that applies every hide serves
+again. Never remove that gate. See "Leaderboard gate" in the website's runbook.
+
+### Restore a backup
+
+Every backup returns Discord, support and analytics choices only as they were when it
+was made. A choice saved later is missing, and nothing in the restored database says so.
+What closes the boards depends on the kind of backup:
+
+- **The bot's own archive**, restored with `two-bot restore`. The restore clears the
+  website's list time and the support coverage, so both services withhold their boards.
+  It keeps every purged server the target already lists, beside those in the archive.
+  The archive may be older than any purge or removal the target knows, even for a
+  server the archive lists too: a server can return, be backed up, then leave and be
+  purged again. So the restore queues a purge for every server the target listed or
+  had queued, keeping the target's queue time, and prints how many. Go to
+  [Reconcile and reopen](#reconcile-and-reopen).
+- **A copy of the whole database**, such as a provider backup, a point-in-time recovery, a
+  restored branch or a `pg_dump`. It keeps the list time and the old confirmation. The
+  website opens its boards as soon as it reads the copy. The boards here open too, at once
+  or after the website's next list. Close the copy first.
+
+#### Close a copy of the whole database
+
+1. Restore into a new database that no setting of the bot or the website names. Never
+   restore over the database in use: the boards would open before you can close them.
+2. Withdraw the old confirmation on the copy. `TWO_DATABASE_URL` must be the copy's. Run
+   it first without and then with `--apply` (the live guild also needs `--allow-live-guild`):
+
+   ```sh
+   TWO_DATABASE_URL="$COPY_DATABASE_URL" cargo run -p two-bot-cutover \
+     --bin leaderboard-support-hide --locked -- --guild "$GUILD_ID" --withdraw-coverage
+   ```
+
+   If it asks whether migration 0511 is applied, the copy may be older than 0511. Apply the
+   migrations, `sql/web_v1.sql` and the role plan to the copy, then run it again.
+3. Check the copy with the website's login. Both services withhold only while this
+   returns one row with `f`. With any other answer, keep the copy isolated.
+
+   ```sql
+   SELECT support_hides_confirmed FROM web_v1.leaderboard_visibility;
+   ```
+
+#### Reconcile and reopen
+
+1. Stop the bot before you read the old database, and let no staff record a hide. A choice
+   saved after that read would be lost.
+2. First repeat the later erasures and opt-outs on the restored database, while it is
+   still isolated and before the gateway starts, as
+   [Restored databases](onboarding-operator-guide.md#restored-databases) says.
+   `two-bot repeat-privacy --execute` must end with `REPEATED AND VERIFIED` and exit
+   code 0, and every operator erasure it counts must be repeated by hand. Only then
+   copy the choices. An erasure deletes the member's hides, so a member who asked to be
+   deleted after the backup, came back and hid again would be shown if it ran after the
+   copy. Repeat nothing from before the restore once the copy has begun.
+
+   Replace the restored `leaderboard_hides` and `privacy_opt_outs` rows with the current
+   rows from the old database. Compare both sides before the bot or the website uses the
+   restored one. They must be the same, so a choice that a member cleared is gone too.
+   Then queue a purge on the restored database for every server the old database
+   purged or had queued, even one the restored database already lists: the restored rows
+   may predate a later purge. Read the old database's value, then run the transaction on
+   the restored database with it. A queue time from the old database wins, and a server
+   already queued keeps its place:
+
+   ```sql
+   -- On the old database.
+   SELECT jsonb_build_object(
+            'purged', COALESCE(to_jsonb(meta) -> 'purged_guild_ids', '[]'),
+            'queued', (SELECT COALESCE(jsonb_object_agg(guild_id, enqueued_at), '{}')
+                         FROM retention_guild_purge_queue WHERE guild_id ~ '^[0-9]{17,20}$'))
+     FROM web_contract_meta meta WHERE singleton;
+   -- On the restored database, with that value.
+   BEGIN;
+   INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+   SELECT key, value::timestamptz FROM jsonb_each_text('<old>'::jsonb -> 'queued')
+   ON CONFLICT (guild_id) DO UPDATE SET enqueued_at = EXCLUDED.enqueued_at;
+   INSERT INTO retention_guild_purge_queue (guild_id)
+   SELECT jsonb_array_elements_text('<old>'::jsonb -> 'purged')
+   ON CONFLICT (guild_id) DO NOTHING;
+   UPDATE web_contract_meta
+      SET purged_guild_ids = ARRAY(SELECT DISTINCT unnest(purged_guild_ids || ARRAY(
+            SELECT jsonb_array_elements_text('<old>'::jsonb -> 'purged'))) ORDER BY 1)
+    WHERE singleton;
+   COMMIT;
+   ```
+
+   If `repeat-privacy` or an erasure runs again after the copy, or the copy, the
+   comparison or the transaction is interrupted, the boards stay closed. Do not start
+   the gateway. Read the old database's current rows again, then replace, compare and
+   run the transaction again from them before you go on.
+3. Start the bot on the restored database and keep the website's Jobs Worker stopped.
+   `/leaderboard` and `/rank` must answer "unavailable". Wait for the retention run after
+   READY. `retention_guild_purge_queue` must hold no server ID, only rows that start with
+   `returned:`, which the next run removes. The run purges a server once Discord confirms that the
+   bot is out of it. A server the bot is in again is cancelled when Discord lists it after
+   the start. Its rows stay, as after any return, but its boards stay closed. The list
+   alone never purges a server. A server still queued is [a held
+   purge](#a-purge-that-waits-for-a-server-the-bot-is-in). Do not go on until it is resolved.
+4. Start the website. Its member board must answer "unavailable". Wait for its next
+   10-minute list. `web_list` in `web_v1.leaderboard_visibility` must be later than the
+   start, and the website's `/leaderboards/discord-sync` must answer that same time.
+5. Confirm coverage again, last. A confirmation from before the restore does not count.
+   The support hides came over from the old database in step 2, so nobody searches old
+   tickets here either.
+   - If the restored database ran a release before this one, do the `joined_at` check in
+     [Confirm support coverage](#confirm-support-coverage) first.
+   - [Record](#hide-a-member-from-leaderboards) every request that reached staff since you
+     first stopped the bot in step 1. If you started again, record those from the earlier
+     tries again too, because step 2 replaced them.
+   - Do steps 3 to 6 of [Confirm support coverage](#confirm-support-coverage). The count
+     must equal this server's support hides in the old database, changed only by the
+     requests you just recorded. If it does not, leave coverage unconfirmed, stop the bot
+     and start again at step 1.
+
+**If the old database cannot be read, the boards stay closed.** Keep the website's Jobs
+Worker stopped, leave coverage unconfirmed and ask the Privacy owner. Do not confirm
+coverage to reopen them. It speaks for support requests only, and the boards would show
+members whose later Discord or analytics choice is lost.
+
+On staging, hides the website mirrored before migration 0511 count as Discord
+hides. A tester stuck behind one clears it with `/privacy leaderboard-opt-in`.
+
+### Hide a member from leaderboards
+
+When a member asks staff to hide them, record it from an operator checkout.
+Verify the request is theirs first. This sets or clears only the support hide:
+
+```sh
+# Dry run (default): prints which hides apply; writes nothing.
+cargo run -p two-bot-cutover --bin leaderboard-support-hide --locked -- \
+  --guild "$GUILD_ID" --member "$MEMBER_ID" --hide
+# Apply. The live guild also needs --allow-live-guild. Use --clear to undo.
+cargo run -p two-bot-cutover --bin leaderboard-support-hide --locked -- \
+  --guild "$GUILD_ID" --member "$MEMBER_ID" --hide --apply --allow-live-guild
+```
+
 ## Opt-out requests
 
 [`/privacy opt-out` asks for a review](privacy.md#privacy-opt-out-asks-for-a-review) in

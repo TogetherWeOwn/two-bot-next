@@ -189,14 +189,20 @@ records and Spark detail expire after 90 elapsed days. Posted cards stay in Disc
 can remove them on request.
 
 `/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
-clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
-boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboard preference.
-A completed [analytics opt-out](#member-opt-out-per-user-per-guild) deletes your solo totals, streaks, badges,
-closed card records and every Spark that names you in either role, then stops new ones. A request under review
-deletes nothing. The other member keeps their own totals. Your open card closes on Discord and its record is
-deleted when it closes. While opted out you start no new cards.
-The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
-analytics opt-out also hides your Sparks leaderboard entries.
+clears it. `/privacy leaderboard-opt-out` hides you on `/leaderboard`, the website's leaderboards and
+other members' `/rank` lookups, and leaves you out of their counts. Hiding on your website profile or
+asking server staff to hide you does the same. Each choice is kept apart in `leaderboard_hides`:
+`/privacy leaderboard-opt-in` clears only the Discord one, and you stay hidden while any other holds.
+XP, levels, roles and rewards are unchanged.
+A completed [analytics opt-out](#member-opt-out-per-user-per-guild) hides you the same way. It also deletes
+your solo totals, streaks, badges, closed card records and every Spark that names you in either role, then
+stops new ones. A request under review deletes and hides nothing. The other member keeps their own totals.
+Your open card closes on Discord and its record is deleted when it closes. While opted out you start no new cards.
+However you hide, when ranks are available, only you can see your own rank with `/rank`, in a private
+reply: your XP and the position you would have, counted with the members shown. While ranks are
+unavailable, they are unavailable to you too, and `/rank` and `/leaderboard` say "Ranks are currently unavailable."
+The private `/privacy status` reply shows your analytics setting and your Discord leaderboard choice for this
+server. It does not say whether you appear, because the website and staff can also hide you.
 Use `/quiet` to control lobby cards.
 
 `/privacy delete` erases guild-scoped totals, badges, beacons, preferences and Spark detail for either role,

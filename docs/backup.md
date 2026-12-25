@@ -213,6 +213,17 @@ a fallback. Before applying 0480, qualify a compatible recovery build and
 archive on a migrated test database (restore, erasure and guild purge). Use
 that build for forward recovery if no compatible rollback image exists.
 
+**0511 rollback:** A pre-0511 binary cannot dump, run member erasure or drain
+guild purges, because 0511 renames `member_leaderboard_opt_outs` to
+`leaderboard_hides`. The break is deliberate: see
+[Roll back past migration 0511](runbook.md#roll-back-past-migration-0511).
+Archives made before 0511 still restore, with each row as a Discord hide.
+
+**Whole database copies:** A provider backup or another copy of the whole database
+keeps the old leaderboard confirmation, which this archive leaves out. Close the copy
+before either service reads it: see
+[Close a copy of the whole database](runbook.md#close-a-copy-of-the-whole-database).
+
 The manifest carries per-table `{name, columns, column_types, count}` taken
 inside one `REPEATABLE READ` transaction, the `events` high-water mark, the
 source's applied migrations and `sequenceMarks`: for every serial, identity and

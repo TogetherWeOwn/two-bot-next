@@ -158,6 +158,10 @@ jobs:
           branch_id="$(jq -er .target.branch_id "$manifest")"
           pending="$(jq -r '.pending_before | join(",")' "$manifest")"
           store_pending="$(jq -r '.pending_store_before | join(",")' "$manifest")"
+          needs_web_gate="$(jq -r '.pending_before | index(511) != null' "$manifest")"
+          if [ "$needs_web_gate" != false ]; then
+            scripts/require-web-leaderboard-gate.sh
+          fi
           "$runner" --target production --apply --source-sha "$GITHUB_SHA" \
             --production-host "$host" \
             --production-database "$database" \

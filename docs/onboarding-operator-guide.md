@@ -514,8 +514,14 @@ Before the gateway starts on the restored database:
 6. Check that the queue has no open rows if you also go back to an older version. See
    [Rollback](#rollback).
 
-Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
-the choices in the previous database for the latest.
+Then copy the current leaderboard choices from the previous database, as step 2 of
+[Reconcile and reopen](runbook.md#reconcile-and-reopen) says, and start the gateway only
+at its step 3. The copy comes after every step above and the rollback import below,
+because an erasure deletes the member's hides. An erasure run after the copy would
+remove a hide that a member saved after their deletion request. After the copy, do not run
+`repeat-privacy` again or repeat an erasure from before the restore. `repeat-privacy`
+also takes the choices in the previous database for the latest. If one runs anyway,
+keep the boards closed and do that step 2 again.
 
 `repeat-privacy` does this:
 
