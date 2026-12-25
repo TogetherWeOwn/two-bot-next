@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
   EVENT_STORE_CAPTURE_FLAGS,
@@ -47,6 +48,14 @@ test("event-store capture bindings reach managed Containers but cannot be set by
     assert.equal(containerEnv({ [flag]: "1" })[flag], "1");
     assert.equal(containerEnv({})[flag], undefined);
     assert.equal(parseConfigPut({ overrides: { [flag]: "1" }, expectedEpoch: 0, actor: "fixture" }), null);
+  }
+});
+
+test("poll capture config reaches the Container as configured, prerequisites included", () => {
+  const fixture = new URL("fixtures/event-store-polls.json", import.meta.url);
+  const cases = JSON.parse(readFileSync(fixture, "utf8")) as { name: string; env: Record<string, string> }[];
+  for (const { name, env } of cases) {
+    assert.deepEqual(containerEnv(env as Partial<Env>), { ...env, LISTEN_ADDR: "0.0.0.0:8080" }, name);
   }
 });
 

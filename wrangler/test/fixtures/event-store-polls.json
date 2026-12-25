@@ -1,0 +1,129 @@
+[
+  {
+    "name": "unset stays off",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "111222333444555666",
+      "TWO_RETENTION_MODE": "execute"
+    },
+    "polls": false
+  },
+  {
+    "name": "explicit 0 stays off",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "111222333444555666",
+      "TWO_RETENTION_MODE": "execute",
+      "TWO_EVENT_STORE_POLLS": "0"
+    },
+    "polls": false
+  },
+  {
+    "name": "empty value stays off",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "111222333444555666",
+      "TWO_RETENTION_MODE": "execute",
+      "TWO_EVENT_STORE_POLLS": ""
+    },
+    "polls": false
+  },
+  {
+    "name": "only the exact value 1 turns it on",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "111222333444555666",
+      "TWO_RETENTION_MODE": "execute",
+      "TWO_EVENT_STORE_POLLS": "true"
+    },
+    "polls": false
+  },
+  {
+    "name": "another capture flag does not turn it on",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "111222333444555666",
+      "TWO_RETENTION_MODE": "execute",
+      "TWO_EVENT_STORE_CAPTURE": "1"
+    },
+    "polls": false
+  },
+  {
+    "name": "enabled with every prerequisite",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "111222333444555666",
+      "TWO_RETENTION_MODE": "execute",
+      "TWO_EVENT_STORE_POLLS": "1"
+    },
+    "polls": true
+  },
+  {
+    "name": "missing retention mode",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "111222333444555666",
+      "TWO_EVENT_STORE_POLLS": "1"
+    },
+    "polls": false
+  },
+  {
+    "name": "retention in dry-run",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "111222333444555666",
+      "TWO_RETENTION_MODE": "dry-run",
+      "TWO_EVENT_STORE_POLLS": "1"
+    },
+    "polls": false
+  },
+  {
+    "name": "missing guild",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "TWO_RETENTION_MODE": "execute",
+      "TWO_EVENT_STORE_POLLS": "1"
+    },
+    "polls": false
+  },
+  {
+    "name": "zero guild",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "0",
+      "TWO_RETENTION_MODE": "execute",
+      "TWO_EVENT_STORE_POLLS": "1"
+    },
+    "polls": false
+  },
+  {
+    "name": "missing database",
+    "env": {
+      "DISCORD_TOKEN": "synthetic-discord-token",
+      "GUILD_ID": "111222333444555666",
+      "TWO_RETENTION_MODE": "execute",
+      "TWO_EVENT_STORE_POLLS": "1"
+    },
+    "polls": false
+  },
+  {
+    "name": "missing token",
+    "env": {
+      "DATABASE_URL": "synthetic-database-value",
+      "GUILD_ID": "111222333444555666",
+      "TWO_RETENTION_MODE": "execute",
+      "TWO_EVENT_STORE_POLLS": "1"
+    },
+    "polls": false
+  }
+]

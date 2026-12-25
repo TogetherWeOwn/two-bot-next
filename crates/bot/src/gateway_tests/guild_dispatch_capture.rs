@@ -136,3 +136,52 @@ async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
     mock.task.abort();
     db.close().await;
 }
+
+#[test]
+fn poll_capture_gate_follows_the_deployment_config() {
+    const CHILD: &str = "POLL_CAPTURE_CONFIG_CHILD";
+    const NAME: &str =
+        "gateway_tests::guild_dispatch_capture::poll_capture_gate_follows_the_deployment_config";
+    if let Ok(polls) = std::env::var(CHILD) {
+        let config = two_bot_core::Config::from_env().expect("synthetic config parses");
+        let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
+        if let Ok((_, _, guild)) = crate::gateway_prerequisites(&config) {
+            state.guild_dispatch_capture = DispatchCapture::from_env(guild);
+        }
+        let expected = if polls == "true" {
+            Intents::GUILD_MESSAGE_POLLS
+        } else {
+            Intents::empty()
+        };
+        assert_eq!(state.intents(Intents::empty()), expected);
+        return;
+    }
+
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../wrangler/test/fixtures/event-store-polls.json"
+    ))
+    .expect("poll config fixture");
+    for on in [false, true] {
+        assert!(cases.iter().any(|case| case["polls"] == on), "polls {on}");
+    }
+    for case in &cases {
+        let env = case["env"].as_object().expect("case env");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture"])
+            .env_clear()
+            .env(CHILD, case["polls"].to_string())
+            .envs(
+                env.iter()
+                    .map(|(name, value)| (name, value.as_str().unwrap())),
+            )
+            .output()
+            .expect("run the isolated config probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{}: {stdout}{stderr}",
+            case["name"]
+        );
+    }
+}

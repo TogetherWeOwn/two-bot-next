@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -193,6 +194,36 @@ class DeployGateScript(unittest.TestCase):
         self.assertEqual(production["vars"]["CONTAINER_RELEASE"], self.SHA)
         self.assertFalse(set(production["vars"]) & set(production_deploy.CAPTURE_FLAGS))
         self.assertTrue(Path(config["main"]).is_absolute())
+
+    def test_no_committed_environment_turns_on_poll_capture(self):
+        config = tomllib.loads((ROOT / "wrangler/wrangler.toml").read_text())
+        self.assertLessEqual({"staging", "production"}, set(config["env"]))
+        self.assertNotIn("TWO_EVENT_STORE_POLLS", config.get("vars", {}))
+        for name, environment in config["env"].items():
+            with self.subTest(environment=name):
+                self.assertNotIn("TWO_EVENT_STORE_POLLS", environment.get("vars", {}))
+
+    def test_production_render_strips_poll_capture(self):
+        source, out = self.root / "wrangler.toml", self.root / "deploy.json"
+        for value in ("0", "1"):
+            with self.subTest(value=value):
+                source.write_text(f"""
+name = "two-bot-next"
+main = "src/index.ts"
+[[env.production.containers]]
+class_name = "TwoBotContainer"
+image = "../Dockerfile"
+max_instances = 1
+[env.production.vars]
+TWO_RETENTION_MODE = "execute"
+TWO_EVENT_STORE_POLLS = "{value}"
+""")
+                code, message = self.call("render", "--config", str(source), "--out", str(out),
+                                          "--sha", self.SHA, "--run-id", "900", "--attempt", "1",
+                                          "--deploy-id", self.DEPLOY_ID)
+                self.assertEqual(code, 0, message)
+                self.assertEqual(json.loads(out.read_text())["env"]["production"]["vars"],
+                                 {"TWO_RETENTION_MODE": "execute", "CONTAINER_RELEASE": self.SHA})
 
     def test_preview_stamps_only_the_staging_build_and_refuses_a_malformed_sha(self):
         out = self.root / "preview.json"
