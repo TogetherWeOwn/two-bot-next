@@ -112,7 +112,7 @@ function playFixture(t: TestContext) {
   t.mock.method(Date, "now", () => now);
   const build = () => setup(t, {
     MUSIC_POOL_SIZE: "2", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
-    NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT: { getByName: () => ({ enqueue, stopAndConfirm: stop }) } as never,
+    NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT_TOKEN_2: "token-2", MUSIC_BOT: { getByName: () => ({ enqueue, stopAndConfirm: stop }) } as never,
   }, { shared: database });
   let music = build();
   const env = (music as unknown as { env: MusicEnv }).env;

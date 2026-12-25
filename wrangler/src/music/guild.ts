@@ -272,25 +272,31 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     ).map((row) => row.channel) };
   }
 
-  async lease(guild: string, channel: string): Promise<{ identity: number; epoch: number } | { busy: string[] }> {
-    this.#bind(guild);
-    if (!SNOWFLAKE.test(channel)) throw RangeError("invalid channel");
+  /** The slots `lease` tries for `channel`, in order. One that is live there is the only choice. */
+  #candidates(channel: string): Slot[] {
     const pool = poolSize(this.env);
     for (let identity = 1; identity <= pool; identity++) this.sql.exec("INSERT OR IGNORE INTO slots VALUES (?, 0, NULL, NULL, 0)", identity);
     const now = Date.now();
     const slots = this.#rows<Slot>("SELECT * FROM slots ORDER BY identity");
     const same = slots.find((slot) => slot.channel === channel);
-    if (same && same.expires! > now && same.stopping === 0) {
-      return same.identity <= pool ? { identity: same.identity, epoch: same.epoch } : this.#busy();
-    }
+    if (same && same.expires! > now && same.stopping === 0) return same.identity <= pool ? [same] : [];
     const grantable = slots.filter((slot) => slot.identity <= pool && slot !== same);
-    const candidates = [...(same ? [same] : []),
+    return [...(same ? [same] : []),
       ...grantable.filter((slot) => slot.expires === null && slot.stopping === 0),
       ...grantable.filter((slot) => slot.expires !== null && slot.expires <= now && slot.stopping <= now - STOP_CLAIM_MS),
     ];
-    for (const slot of candidates) {
+  }
+
+  async lease(guild: string, channel: string): Promise<{ identity: number; epoch: number } | { busy: string[] }> {
+    this.#bind(guild);
+    if (!SNOWFLAKE.test(channel)) throw RangeError("invalid channel");
+    const pool = poolSize(this.env);
+    const now = Date.now();
+    for (const slot of this.#candidates(channel)) {
+      const same = slot.channel === channel;
+      if (same && slot.expires! > now && slot.stopping === 0) return { identity: slot.identity, epoch: slot.epoch };
       if (slot.expires !== null && !await this.#reap(slot)) {
-        if (slot === same) break;
+        if (same) break;
         continue;
       }
       const held = this.#held(channel, pool);
@@ -729,7 +735,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   async #startRefusal(guild: string, channel: string, user: string, until: number): Promise<403 | 503 | undefined> {
-    const token = this.env.MUSIC_BOT_TOKEN_1;
+    // Ask as the player that would serve the room: another may not be able to see it. A full pool has none, so player 1 answers.
+    const token = this.env[`MUSIC_BOT_TOKEN_${this.#candidates(channel)[0]?.identity ?? 1}`];
     if (!token) return 503;
     const voice = await this.#voiceChannel(token, { guild, user, until }, Date.now());
     if (voice === undefined) return 503;
