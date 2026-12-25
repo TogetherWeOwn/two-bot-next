@@ -202,8 +202,8 @@ def serve_rest(discord, port, tls=None):
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             kind = self.headers.get("Content-Type") or ""
             if "multipart" in kind:
-                part = re.search(rb'name="payload_json".*?\r\n\r\n(.*?)\r\n--', raw, re.S)
-                raw = part[1] if part else b""
+                part = raw.partition(b'name="payload_json"')[2]
+                raw = part.partition(b"\r\n\r\n")[2].partition(b"\r\n--")[0]
             try:
                 body = json.loads(raw) if raw else None
             except ValueError:
@@ -225,6 +225,7 @@ def serve_rest(discord, port, tls=None):
     server.daemon_threads = True
     if tls:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(*tls)
         server.socket = context.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
