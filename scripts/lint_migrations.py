@@ -25,6 +25,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 import check_migration_rollback_safe as rollback_safe  # noqa: E402
+from check_migration_rollback_safe import LITERAL_RE, blank_lines, strip_sql_comments, unquote_literal  # noqa: E402
 from script_intake import decode_json  # noqa: E402
 
 ROOT = SCRIPT_DIR.parent
@@ -114,14 +115,6 @@ EXEMPT_SQL_FILES = frozenset({
 
 IDENT = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
-LITERAL = (
-    r"(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'"
-    r"|'[^']*(?:''[^']*)*'"
-    r'|"[^"]*(?:""[^"]*)*"'
-    r"|(?<![\w$])(\$(?:[A-Za-z_]\w*)?\$).*?\1"
-)
-LITERAL_RE = re.compile(LITERAL, re.S)
-LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
 BLANK = "\x01"
 
 CREATE_TABLE_RE = re.compile(
@@ -370,36 +363,6 @@ def is_sqlx_no_transaction(sql):
 def git_blob_sha1(data):
     header = f"blob {len(data)}\0".encode("ascii")
     return hashlib.sha1(header + data).hexdigest()
-
-
-def blank_lines(text):
-    return re.sub(r"[^\n]", " ", text)
-
-
-def strip_sql_comments(sql):
-    """Blank -- and nested /* ... */ comments without moving any other character. Literals stay intact."""
-    out = []
-    pos = 0
-    while True:
-        token = LITERAL_OR_COMMENT_RE.search(sql, pos)
-        if not token:
-            out.append(sql[pos:])
-            return "".join(out)
-        out.append(sql[pos : token.start()])
-        pos = token.end()
-        if token.group() == "/*":
-            depth = 1
-            for mark in re.compile(r"/\*|\*/").finditer(sql, pos):
-                depth += 1 if mark.group() == "/*" else -1
-                if depth == 0:
-                    pos = mark.end()
-                    break
-            else:
-                pos = len(sql)
-        if token.group() == "/*" or token.group().startswith("--"):
-            out.append(blank_lines(sql[token.start() : pos]))
-        else:
-            out.append(token.group())
 
 
 def strip_string_literals_for_scan(sql):
@@ -922,16 +885,6 @@ def parse_create_index(stmt, default_schema="public"):
         where_expr=where_expr,
     )
     return spec, if_not_exists
-
-
-def unquote_literal(literal):
-    """The text of a '...' or $tag$...$tag$ literal, or None for other forms."""
-    if literal.startswith("'"):
-        return literal[1:-1].replace("''", "'")
-    if literal.startswith("$"):
-        tag_end = literal.index("$", 1) + 1
-        return literal[tag_end:-tag_end]
-    return None
 
 
 def _quote_ident(text):
