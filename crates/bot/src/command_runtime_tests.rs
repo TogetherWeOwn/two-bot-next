@@ -92,6 +92,8 @@ mod schedule_absolute_correction_tests;
 mod schedule_delivery_truth_acceptance_tests;
 #[path = "schedule_preview_dispatch_acceptance.rs"]
 mod schedule_preview_dispatch_acceptance;
+#[path = "schedule_refused_run_tests.rs"]
+mod schedule_refused_run_tests;
 #[path = "schedule_strict_decode_acceptance_tests.rs"]
 mod schedule_strict_decode_acceptance_tests;
 
