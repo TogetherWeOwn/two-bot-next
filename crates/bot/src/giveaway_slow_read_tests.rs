@@ -196,6 +196,31 @@ impl World {
     }
 
     async fn click(&self, id: u64) -> Click {
+        self.clicks(vec![(id, MEMBER)]).await.remove(0)
+    }
+
+    /// Clicks at the same moment, each with its id and its member.
+    async fn clicks(&self, clicks: Vec<(u64, u64)>) -> Vec<Click> {
+        let clicked = Instant::now();
+        let handlers: Vec<_> = clicks
+            .iter()
+            .map(|&(id, member)| self.handle_click(id, member))
+            .collect();
+        assert!(
+            self.pass_until(DISCORD_WAITS * 2, || {
+                handlers.iter().all(JoinHandle::is_finished)
+            })
+            .await,
+            "the click handlers end"
+        );
+        for handler in handlers {
+            handler.await.unwrap();
+        }
+        let outcome = |&(id, _): &(u64, u64)| self.outcome(id, clicked);
+        clicks.iter().map(outcome).collect()
+    }
+
+    fn handle_click(&self, id: u64, member: u64) -> JoinHandle<()> {
         let mut interaction = slash("giveaway", Some(self.channel), Vec::new());
         interaction.kind = InteractionType::MessageComponent;
         interaction.data = Some(InteractionData::MessageComponent(Box::new(
@@ -206,19 +231,14 @@ impl World {
                 values: Vec::new(),
             },
         )));
-        let mut interaction = from_member(interaction, MEMBER, Permissions::empty());
+        let mut interaction = from_member(interaction, member, Permissions::empty());
         interaction.id = Id::new(id);
         interaction.token = format!("click-{id}");
         let runtime = Arc::clone(&self.runtime);
-        let clicked = Instant::now();
-        let handler = tokio::spawn(async move { runtime.on_interaction(&interaction).await });
-        assert!(
-            self.pass_until(DISCORD_WAITS * 2, || handler.is_finished())
-                .await,
-            "the click handler ends"
-        );
-        handler.await.unwrap();
+        tokio::spawn(async move { runtime.on_interaction(&interaction).await })
+    }
 
+    fn outcome(&self, id: u64, clicked: Instant) -> Click {
         let requests = self.discord.requests();
         let to = |path: String| {
             let mut found = requests.iter().filter(move |r| r.path.ends_with(&path));
@@ -298,6 +318,65 @@ async fn a_slow_recovery_search_does_not_cost_a_click() {
 async fn a_slow_server_list_does_not_cost_a_click() {
     let servers = Answer::json(200, json!([{"id": "8000"}]));
     three_clicks(Read::Servers, vec![servers]).await;
+}
+
+#[tokio::test]
+async fn a_slow_read_does_not_cost_a_click_of_a_group() {
+    for (read, page) in [
+        (Read::Ordinary, history(CHANNEL, 8_000..8_001, None)),
+        (Read::Servers, Answer::json(200, json!([{"id": "8000"}]))),
+    ] {
+        let Some(world) = World::start(CHANNEL, vec![page]).await else {
+            return;
+        };
+        let _reading = world.read(read).await;
+        let group = (0..5).map(|n| (1 + n, MEMBER + n)).collect();
+        let clicks = world.clicks(group).await;
+        let entries = world.entries().await;
+        world.close().await;
+        let unanswered = clicks.iter().filter(|click| !click.acknowledged).count();
+        assert_eq!((unanswered, entries), (0, 5), "{read:?}: {clicks:?}");
+    }
+}
+
+/// These callers send a reply once and do not try again themselves.
+#[tokio::test]
+async fn replies_at_the_same_moment_do_not_wait_for_a_slow_server_list() {
+    use two_bot_core::router::replies::{InteractionReply, ReplyOperation};
+    let servers = Answer::json(200, json!([{"id": "8000"}]));
+    let Some(world) = World::start(CHANNEL, vec![servers]).await else {
+        return;
+    };
+    let reading = world.read(Read::Servers).await;
+    let content = || "Done.".to_owned();
+    let reply = || InteractionReply::new(content(), true);
+    let operations = [
+        ReplyOperation::Defer { ephemeral: true },
+        ReplyOperation::Respond(reply()),
+        ReplyOperation::EditOriginal { content: content() },
+        ReplyOperation::Followup(reply()),
+        ReplyOperation::DeleteOriginal,
+    ];
+    let replies: Vec<_> = (1..)
+        .zip(operations)
+        .map(|(id, operation)| {
+            let jobs = world.jobs.clone();
+            let token = format!("reply-{id}");
+            tokio::spawn(
+                async move { jobs.execute_reply_operation(1, id, &token, operation).await },
+            )
+        })
+        .collect();
+    let sent = || replies.iter().all(JoinHandle::is_finished);
+    let in_time = world.pass_until(DISCORD_WAITS, sent).await;
+    let still_reading = !reading.is_finished();
+    assert!(world.pass_until(SLOW * 2, sent).await);
+    let mut refused = Vec::new();
+    for reply in replies {
+        refused.extend(reply.await.unwrap().err());
+    }
+    world.close().await;
+    assert_eq!((in_time, still_reading, refused), (true, true, vec![]));
 }
 
 #[tokio::test]
