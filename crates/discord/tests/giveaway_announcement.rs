@@ -27,6 +27,7 @@ use two_bot_core::{
     giveaway_store::{self as store, NewDraw, NewGiveaway},
     send_admission::{PgSendAdmission, SendAdmission},
 };
+use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
 use two_bot_discord::{giveaway::GiveawayRuntime, ActionExecutor};
 use two_bot_testsupport::TestDatabase;
 
@@ -89,6 +90,8 @@ struct Discord {
     post_replies: VecDeque<Reply>,
     edit_replies: VecDeque<u16>,
     honours_nonce: bool,
+    /// How long each membership check takes.
+    member_delay: Duration,
 }
 
 impl Discord {
@@ -96,7 +99,8 @@ impl Discord {
         let messages = format!("/api/v10/channels/{CHANNEL}/messages");
         if request.path.contains("/members/") {
             let user = request.path.rsplit('/').next().unwrap();
-            return ScriptedResponse::json(200, json!({"user": {"id": user}, "roles": []}));
+            return ScriptedResponse::json(200, json!({"user": {"id": user}, "roles": []}))
+                .delayed(self.member_delay);
         }
         if request.method == "PATCH" && request.path == format!("{messages}/{CARD}") {
             return match self.edit_replies.pop_front() {
@@ -168,6 +172,7 @@ impl World {
             post_replies: VecDeque::new(),
             edit_replies: VecDeque::new(),
             honours_nonce: true,
+            member_delay: Duration::ZERO,
         }));
         let double = Arc::clone(&discord);
         let rest =
@@ -507,6 +512,55 @@ async fn one_tick_draws_edits_the_card_and_posts_the_winner() {
     assert!(!lane_taken, "other Discord calls must not have to wait");
     assert!(world.tick().await);
     assert_eq!(world.writes(), expected, "a finished giveaway stays quiet");
+    world.close().await;
+}
+
+/// A draw checks up to 1000 entrants one by one, so a deletion can finish meanwhile.
+#[tokio::test]
+async fn an_entrant_whose_data_is_deleted_during_the_draw_does_not_win() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let leaver = FIRST_MEMBER.to_string();
+    for (id, by_staff) in [("tick", false), ("end", true)] {
+        world.giveaway(id).await;
+        world.discord.lock().unwrap().member_delay = Duration::from_secs(3);
+        let before = world.rest.requests().len();
+        let draw = async {
+            if by_staff {
+                let end = staff_command("end", id);
+                world.runtime().command(&end).await;
+            } else {
+                world.tick().await;
+            }
+        };
+        let deletion = async {
+            while world.rest.requests().len() == before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            request_user_deletion(world.pool(), GUILD, &leaver)
+                .await
+                .unwrap();
+            run_retention(world.pool(), RetentionMode::Execute)
+                .await
+                .unwrap()
+        };
+        let ((), report) = tokio::join!(draw, deletion);
+        assert_eq!(report.deletions_completed, 1);
+        if by_staff {
+            let requests = world.rest.requests();
+            let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+            assert!(
+                reply.contains("Giveaway was not drawn; try again."),
+                "{reply}"
+            );
+        }
+
+        assert!(world.tick().await);
+        assert_eq!(world.named(1), [0], "{id}");
+        assert!(!world.saved().await.to_string().contains(&leaver), "{id}");
+        assert!(world.announced(id).await);
+    }
     world.close().await;
 }
 

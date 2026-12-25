@@ -341,7 +341,13 @@ impl GiveawayRuntime {
             return Ok("Giveaway is unknown, already closed, or mid-draw.".into());
         };
         match self.draw_under_claim(&row, &claim, Some(actor)).await {
-            Ok(report) if report.kind == DrawKind::Raced => Ok("Giveaway drawn.".into()),
+            Ok(report) if report.kind == DrawKind::Raced => {
+                let row = store::get_giveaway(&self.pool, guild, id).await?;
+                if row.is_some_and(|row| matches!(row.status.as_str(), "open" | "paused")) {
+                    return Ok("Giveaway was not drawn; try again.".into());
+                }
+                Ok("Giveaway drawn.".into())
+            }
             Ok(report) if report.announced => Ok("Giveaway drawn.".into()),
             Ok(_) => {
                 let status = store::get_giveaway(&self.pool, guild, id)
