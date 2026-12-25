@@ -47,7 +47,7 @@ migration plan/apply failure blocks the deploy.
 
 | Environment | Secrets | Vars |
 | --- | --- | --- |
-| `production` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PRODUCTION_OWNERSHIP_CONTROL_TOKEN` | repo vars `PRODUCTION_WORKER_URL`, `STAGING_WORKER_URL` (deploy refuses if either is unset, not `https://`, or equal); `TWO_MUSIC_LYRICS_ENABLED` (optional, defaults off) |
+| `production` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PRODUCTION_OWNERSHIP_CONTROL_TOKEN`, `PRODUCTION_METRICS_SCRAPE_TOKEN` (only `production-metrics-readback.yml`) | repo vars `PRODUCTION_WORKER_URL`, `STAGING_WORKER_URL` (deploy refuses if either is unset, not `https://`, or equal); `TWO_MUSIC_LYRICS_ENABLED` (optional, defaults off) |
 | `production-migrate-plan` | `TWO_BOT_PRODUCTION_PLAN_DATABASE_URL` (read-only `two_bot_migrator_ro`) | `TWO_BOT_PRODUCTION_HOST`, `TWO_BOT_PRODUCTION_DATABASE`, `TWO_BOT_PRODUCTION_BRANCH_ID` |
 | `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — (the target comes from the plan's verified manifest) |
 
@@ -113,7 +113,8 @@ Use `release` for a hand deploy too; separate `staging` and `production`
 dispatches (needed to go back or to resume after a drain) can be split by
 another run, and `production` then refuses. A hand rollback to an older commit
 lasts only until the next merge, which releases `main` again: to stay back,
-merge a revert, or disable `deploy-music-auto.yml` first. The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
+merge a revert, or disable `deploy-music-auto.yml` first. Both have
+[limits](#go-back-without-losing-queues). The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
 A commit is skipped when production already serves it or a newer one, when no
 input changed since production's last release, and after an operator `drain`
 (a hand `production` dispatch resumes). Music has no `/readyz`: a release is
@@ -126,15 +127,36 @@ saves its session to the Worker, and the Worker restores it in the same voice
 channel when someone is still listening, without a member command; the log line
 is `music_session_restored`, with the milliseconds since the old player was
 released. A drain (pool 0) discards saves instead. A release whose old image
-cannot save (the first one with this feature, or the one after a rollback past
-it) loses the queue, so members run `/play` again. Prefer a quiet moment for a
-hand release; the auto path does not wait for one.
+cannot save (the first one with this feature) loses the queue, so members run
+`/play` again. Prefer a quiet moment for a hand release; the auto path does not
+wait for one.
 
-To revert the resume feature, revert the player change first, let that release
-finish and wait 3 minutes, then revert the Worker change. The Worker code is what
-deletes saves, which hold requester IDs, so reverting it first can strand them. A
-hand dispatch of a commit older than the Worker change rolls both back at once
-and leaves saves stored until a release with it returns, so keep that short.
+### Go back without losing queues
+
+`release`, `staging` and `production` refuse a commit that does not contain
+`42672a4ca8310d3bf000183af439db2499ac66b1` (#3366), the first whose Worker and
+player both hand over a saved queue. They also refuse when GitHub cannot say
+whether it does. `drain` and `catalogue-*` are not limited. Before that commit:
+
+- **The player has no `/restore` route.** A Worker that calls it drops the saved
+  queue, and the idle player holds its slot for 5 minutes. Production has one
+  slot, so no other room can play.
+- **A Worker older than #3365 never deletes saves,** which hold requester IDs.
+
+To go back further, or to revert part of the resume feature, merge a forward
+change. The guard checks history, not behavior: a revert merged today contains
+the commit and passes. Its reviewer must check that it keeps:
+
+- the player's `join` command and `/restore` route, which the Worker calls on a
+  new player
+- the Worker code that deletes saves
+
+To turn the feature off, stop the player from sending saves and keep the rest. If
+Music must stop at once, use `drain`.
+
+If a player already sits idle after it refused a command, `/music play` or
+`/music stop` in its voice channel frees or uses the slot. Do not make the Worker
+stop every player that refuses: a song another member just queued would stop too.
 
 ### When a release refuses because of a staging player
 

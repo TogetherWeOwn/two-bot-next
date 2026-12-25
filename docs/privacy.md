@@ -280,7 +280,9 @@ A server operator can execute an approved opt-out through the reviewed
 `opt_out_member` service with an explicit operator actor label, against a
 disposable/staging binding first per the rollout gates. Either actor label
 carries attribution only: never put a member ID, content, count or secret
-in it.
+in it. The command for that is in [Opt-out requests](runbook.md#opt-out-requests).
+After a restore, use `two-bot repeat-privacy` instead, because `privacy-opt-out` purges
+nothing for a member who is already opted out.
 
 Opt-out and opt-in serialize per `(guild, member)` in the privacy service,
 including assisted operator calls. The transaction takes a pair-scoped
@@ -618,10 +620,16 @@ the observation-maximum path too.
 Backups follow the existing [backup runbook](backup.md): retention is measured
 in retained snapshots (default 14 newest), **not 14 days**. Historical snapshots
 can contain erased records. Restrict backup access and prevent reintroduction
-through a restore: re-apply separately authorized erasure requests before opening
-restored data to users. The erasure receipt deliberately does not retain a subject
-list. Backup destruction/rotation or a new retention policy is not authorized by
-this CLI.
+through a restore: repeat the later erasures and opt-outs before the gateway starts
+and before opening restored data to users. `two-bot repeat-privacy` repeats the
+opt-outs and the `/privacy delete` requests, and keeps each member's latest choice.
+It only reads the database that was in use until the restore, within the retention
+that this database already has, and prints totals without IDs. Repeat operator
+erasures by hand from the authorized requests, because the erasure receipt
+deliberately does not retain a subject list. If the evidence is gone, keep the
+restored data offline, or exclude it and start clean. The steps are in
+[Restored databases](onboarding-operator-guide.md#restored-databases). Backup
+destruction/rotation or a new retention policy is not authorized by this CLI.
 
 Logical bot archives exclude favorites, naming preferences, play history and private playlists. A logical
 restore clears those tables and merges the music fences, keeping the latest
@@ -640,7 +648,10 @@ music rows and require the same erasure reconciliation before use.
 2. Pause the guild's ingestion, command/internal-action workers and replay queues
    through the existing operational procedure. Erasure is not a suppression or
    opt-out tombstone: live activity/backfills/replays can recreate data after
-   commit. Resolve matching pending/unknown action intents through their existing
+   commit. From what it missed in the pause, the gateway itself records nobody who is
+   not on record as a member. That includes an erased member who had opted out, see
+   [Queued messages and `erase-member`](onboarding-operator-guide.md#queued-messages-and-erase-member).
+   Resolve matching pending/unknown action intents through their existing
    reconciliation path first; never relabel them completed just to run erasure.
 3. Dry run with the authorized database binding already supplied securely:
 

@@ -325,7 +325,7 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "_two_bot_migrations",
 ];
 
-/// Columns the destination allocates itself: never archived, never restored.
+/// Columns whose value only holds in the destination: never archived, never restored.
 pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     // CAS tokens come from the never-reseeded guild_settings_cas_seq, and
     // trg_guild_settings_version replaces supplied tokens on every write. A
@@ -340,6 +340,11 @@ pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     ("web_contract_meta", "support_hides_confirmed_at"),
     // The guild those two were given for goes with them.
     ("web_contract_meta", "hides_guild_id"),
+    // Says that the bot has missed no member event since a join. An archive
+    // cannot say that about the time after it was written.
+    ("members", "stay_proven"),
+    // Says that the record has not changed without the bot.
+    ("gateway_sessions", "verified_checkpoint"),
     // Names a row of retention_purge_checks, which is not archived. A restored purge
     // must raise its alert again rather than count on one that may be lost.
     ("retention_guild_purge_queue", "removal_id"),

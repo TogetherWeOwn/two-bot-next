@@ -75,7 +75,11 @@ logs, strip `RAY0000000` and lowercase the remainder. Sampled HTTP root spans
 carry the full `request_id` attribute. Every small plain-text GET error from the bot Worker (404, 401, 429, 5xx)
 shows `Ref:` with the response ID; `withRequestId` adds it, so signed POST
 bodies, JSON and larger bodies stay unchanged. `container_probe_failed` logs the
-same `request_id`. Unexpected HTTP exceptions and dashboard polls show `Ref:`
+same `request_id`. So do `ownership_refused`, `ops_control_refused`, `ops_proxy_failed` and the accepted
+ops change lines (`ops_config_put`, `ops_kill_switch`, `deletion_review_closed`). `ops_proxy_failed` is a 502 or 504
+on an ops read: `path` is the container route and `reason` is `fetch_failed`, `timeout`,
+`upstream_status` (with `upstream_status`), `body_failed` or `body_too_large`. An `ownership_refused` line from
+startup, a scheduled tick or a Music callback has no `request_id`. Unexpected HTTP exceptions and dashboard polls show `Ref:`
 too, as do Music Lyrics; a card refusal shows plain text and logs `music_interaction_refused`, which carries a
 bounded `reason` (`refused` or `rpc_failure`).
 Redirect failure logs and `worker_request_failed` include the full ID and a

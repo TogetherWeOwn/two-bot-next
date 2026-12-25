@@ -41,15 +41,21 @@ mod member_dispatch_authority_acceptance;
 mod member_strict_decode_acceptance;
 #[path = "moderation_recent_acceptance.rs"]
 mod moderation_recent_acceptance;
+#[path = "sticky_lane_tests.rs"]
+mod sticky_lane_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
 #[path = "sticky_unsaved_preview_acceptance_tests.rs"]
 mod sticky_unsaved_preview_acceptance_tests;
 #[path = "tempban_inventory_acceptance_tests.rs"]
 mod tempban_inventory_acceptance_tests;
+#[path = "text_command_burst_tests.rs"]
+mod text_command_burst_tests;
 
 #[path = "custom_command_list_pages_acceptance.rs"]
 mod custom_command_list_pages_acceptance;
+#[path = "help_delivery_lane_tests.rs"]
+mod help_delivery_lane_tests;
 #[path = "help_detail_acceptance.rs"]
 mod help_detail_acceptance;
 #[path = "help_focus_acceptance.rs"]
@@ -5628,7 +5634,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     use two_bot_core::custom_commands::PutCommandInput;
 
     use crate::automod_gateway::WorkerVerdict;
-    use crate::command_runtime::LANE_MESSAGES;
+    use crate::command_runtime::LANE_TEXT_COMMANDS;
     use crate::gateway::worker_prefix_trigger;
     use crate::gateway_commands::GatewayCommandConfig;
 
@@ -5733,7 +5739,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     );
     assert!(
         runtime.dispatch_with_verdict(&accept_event, accept_trigger.expect("accept dispatches")),
-        "accept admits on the message lane"
+        "accept admits on the text command lane"
     );
     assert!(
         runtime.dispatch_with_verdict(
@@ -5743,7 +5749,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
         "unscreened create still admits; the missing verdict refuses it"
     );
     wait_for(
-        || runtime.lane_in_flight(LANE_MESSAGES) == 0,
+        || runtime.lane_in_flight(LANE_TEXT_COMMANDS) == 0,
         "verdict prefix work settles",
     )
     .await;

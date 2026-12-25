@@ -25,6 +25,7 @@ use crate::event_capture::{Capture, RoomEvent};
 use crate::voice_room_plan::{
     category_room_ids, plan_room_diagnosed, RoomPlanError, RoomPlanInput, BOT_ROOM_ACCESS,
 };
+use futures_util::FutureExt;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tracing::{debug, error, info, warn};
@@ -15238,9 +15239,9 @@ impl InteractionReplies for RoomHttp {
 /// the responder reserves a permit synchronously after recognition, before
 /// cloning the interaction, building cache snapshots, or spawning any task.
 /// The owned permit moves into the task and covers the whole `respond_named`
-/// future. Excess interactions are dropped without acknowledgement (counted,
-/// log-sampled), never queued, so even an unpolled burst cannot accumulate
-/// unbounded responder tasks or snapshots.
+/// future. Excess interactions never run and are never queued, so even an
+/// unpolled burst cannot accumulate unbounded responder tasks or snapshots.
+/// Each gets one busy reply from [`VOICE_BUSY_MAX_IN_FLIGHT`].
 ///
 /// The value matches the shared router's 16-slot interaction lane: a saturated
 /// voice responder sheds the same pressure the router would. Permits release
@@ -15249,15 +15250,27 @@ impl InteractionReplies for RoomHttp {
 /// interactions can always run once in-flight executions settle.
 const VOICE_RESPONDER_MAX_IN_FLIGHT: usize = 16;
 
+/// Busy replies in flight at once. They need their own permits: the responder's
+/// are all held when one is due, possibly past Discord's three-second deadline.
+/// Each is a single callback bounded by [`RoomHttp::respond_interaction`]. An
+/// interaction above this limit too gets no reply. The value matches the shared
+/// router's busy lane.
+const VOICE_BUSY_MAX_IN_FLIGHT: usize = 8;
+
+/// Reply to an interaction refused because its lane is full.
+pub const BUSY_REPLY: &str = "The bot is busy right now. Try again in a few seconds.";
+
 /// Seconds between saturation `warn!` lines per responder. The drop counter
-/// increments on every refused interaction; the log samples the first drop in
-/// each window so a burst is O(1) lines.
+/// increments on every unanswered interaction; the warning samples the first
+/// drop in each window.
 const VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS: u64 = 60;
 
 /// Non-waiting admission state shared by a responder's spawned tasks: one
-/// execution bound plus a counted, log-sampled saturation drop path.
+/// execution bound, one busy-reply bound, and a counted, log-sampled
+/// saturation drop path.
 struct ResponderAdmission {
     permits: Arc<Semaphore>,
+    busy: Arc<Semaphore>,
     drops: AtomicU64,
     drop_warn_last_secs: AtomicU64,
 }
@@ -15266,6 +15279,7 @@ impl Default for ResponderAdmission {
     fn default() -> Self {
         Self {
             permits: Arc::new(Semaphore::new(VOICE_RESPONDER_MAX_IN_FLIGHT)),
+            busy: Arc::new(Semaphore::new(VOICE_BUSY_MAX_IN_FLIGHT)),
             drops: AtomicU64::new(0),
             drop_warn_last_secs: AtomicU64::new(0),
         }
@@ -15277,10 +15291,8 @@ impl ResponderAdmission {
         Self::default()
     }
 
-    /// Record a refused interaction: count every drop, warn at most once per
-    /// [`VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS`]. The refused interaction
-    /// sends no callback at all: a busy acknowledgement per refusal would be
-    /// a second detached-task flood under the same burst.
+    /// Record an interaction that gets no callback: count every drop, warn at
+    /// most once per [`VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS`].
     fn record_drop(&self, interaction_id: u64) {
         let dropped = self.drops.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let now_secs = SystemTime::now()
@@ -15328,6 +15340,30 @@ where
             lobby_beacon: None,
             seeding: None,
         }
+    }
+
+    /// Answer an interaction refused at saturation, without running it. It
+    /// finishes as one failed flow whether or not a busy reply can be sent.
+    fn refuse_busy(&self, interaction: &Interaction) {
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        let Ok(permit) = Arc::clone(&self.admission.busy).try_acquire_owned() else {
+            self.admission.record_drop(interaction.id.get());
+            // Ready on its first poll, so the record needs no task.
+            let dropped = async { record_failure("voice_dropped") };
+            let _ = two_bot_discord::flow::in_flow(flow, dropped).now_or_never();
+            return;
+        };
+        let interaction = interaction.clone();
+        let replies = Arc::clone(&self.replies);
+        tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
+            let _permit = permit;
+            record_failure("voice_busy");
+            let response = with_failure_reference(ephemeral_response(BUSY_REPLY));
+            if let Err(error) = replies.respond(&interaction, response).await {
+                warn!(interaction_id = interaction.id.get().to_string(), %error,
+                    "voice busy reply failed; not retried");
+            }
+        }));
     }
 
     /// The wrapped lifecycle runtime, for boot-owned background work (the
@@ -15606,7 +15642,7 @@ where
             });
             if let Event::InteractionCreate(created) = event {
                 if let Ok(identities) = self.runtime.command_identities.read() {
-                    if beacon.dispatch(&created.0, &identities, &self.admission) {
+                    if beacon.dispatch(&created.0, &identities, &self.admission, received) {
                         return;
                     }
                 }
@@ -15628,7 +15664,7 @@ where
                 return;
             }
             let Ok(permit) = Arc::clone(&self.admission.permits).try_acquire_owned() else {
-                self.admission.record_drop(created.0.id.get());
+                self.refuse_busy(&created.0);
                 return;
             };
             let interaction = created.0.clone();

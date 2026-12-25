@@ -1,7 +1,7 @@
 //! Bounded event reminder reads and a durable pre-wire delivery fence.
 //!
 //! The existing scheduler supplies timing and confirmed channel transport. As
-//! with its uncertainty fence and `claim_text_attempt`, admission commits BEFORE
+//! with its uncertainty fence and `start_text_attempt`, admission commits BEFORE
 //! one POST; a crash or lost database/Discord reply never grants another send.
 //! The immutable system-actor audit fact survives mirror replacement, member
 //! erasure and backup/restore. Never prune these facts: they are replay guards,

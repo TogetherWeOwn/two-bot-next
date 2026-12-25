@@ -6,7 +6,7 @@ use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{idempotency_key, EventType};
 
-use super::GatewaySessionStore;
+use super::{record_changed, GatewaySessionStore, Held};
 
 pub struct FunnelDispatch {
     pub session: GatewaySession,
@@ -54,6 +54,7 @@ impl FunnelDispatch {
 struct CheckpointReply {
     previous_sequence: Option<u64>,
     failures: Vec<(i64, String)>,
+    created: bool,
 }
 
 impl GatewaySessionStore {
@@ -63,7 +64,7 @@ impl GatewaySessionStore {
         &self,
         writes: Vec<FunnelDispatch>,
     ) -> Result<Vec<DispatchAction>, sqlx::Error> {
-        let _turn = self.writer.lock().await;
+        let mut held = self.writer.lock().await;
         let Some(last) = writes.last() else {
             return Ok(Vec::new());
         };
@@ -97,24 +98,29 @@ impl GatewaySessionStore {
         // the checkpoint is still blocked must leave the transaction open
         // for PostgreSQL to roll back on disconnect.
         let mut tx = self.pool.begin().await?;
+        self.hold(&mut held, &mut tx).await?;
+        let trust = Held::trust_in(held.as_ref(), &cursor.session_id);
+        let next = Held::new(&cursor.session_id, sequence, trust);
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
             "WITH gateway_funnel_input AS MATERIALIZED (
                 SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true),
                        set_config('two_bot.gateway_funnel_lock_mode', 'inline', true)
              )
-             INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
-             SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000) FROM gateway_funnel_input
+             INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at, verified_checkpoint)
+             SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000), $8 FROM gateway_funnel_input
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
                 session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
                 resume_url = EXCLUDED.resume_url,
+                verified_checkpoint = EXCLUDED.verified_checkpoint,
                 updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
                                   THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
                                   ELSE EXCLUDED.updated_at END
+             WHERE gateway_sessions.verified_checkpoint IS NOT DISTINCT FROM $9
              RETURNING coalesce(
                 CASE WHEN current_setting('two_bot.gateway_funnel_lock_mode', true) = 'locked'
                      THEN nullif(current_setting('two_bot.gateway_funnel_reply', true), '') END,
                 'missing gateway funnel lock or receipt'
-             )::jsonb",
+             )::jsonb || jsonb_build_object('created', gateway_sessions.xmax = 0)",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)
@@ -123,13 +129,28 @@ impl GatewaySessionStore {
         .bind(self.resume_policy.normalize(&cursor.resume_url))
         .bind(cursor.updated_at_ms)
         .bind(sqlx::types::Json(json!({"events": events, "touches": touches})))
+        .bind(&next.stored)
+        .bind(held.as_ref().and_then(|held| held.stored.as_deref()))
         .fetch_optional(&mut *tx)
         .await?;
         let Some(sqlx::types::Json(reply)) = reply else {
+            let row = self.checkpoint(&mut tx).await?;
             tx.rollback().await?;
+            let stored = row.map(|(_, _, stored)| stored);
+            if held
+                .as_ref()
+                .is_some_and(|held| stored.as_ref() != Some(&held.stored))
+            {
+                return Err(record_changed());
+            }
             return Ok(vec![DispatchAction::Duplicate; sequences.len()]);
         };
+        if held.is_some() && reply.created {
+            tx.rollback().await?;
+            return Err(record_changed());
+        }
         tx.commit().await?;
+        *held = Some(next);
         for (row_identity, error_code) in reply.failures {
             tracing::warn!(
                 target: "two_bot_cutover::gateway_session",

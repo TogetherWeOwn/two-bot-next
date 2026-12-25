@@ -1276,6 +1276,22 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.pipeline.set_join_observer(observer);
     }
 
+    /// See [`crate::pipeline::JoinObserver::observe_unrecorded_join`].
+    pub fn observe_unrecorded_join(&self, guild_id: u64, joined_at_ms: i64) {
+        self.pipeline
+            .observe_unrecorded_join(guild_id, joined_at_ms);
+    }
+
+    /// See [`crate::pipeline::AuditEntryObserver::observe_unrecorded_audit_entry`].
+    pub fn observe_unrecorded_audit_entry(
+        &self,
+        entry: crate::pipeline::AuditLogObservation,
+        executor_on_record: bool,
+    ) {
+        self.pipeline
+            .observe_unrecorded_audit_entry(entry, executor_on_record);
+    }
+
     /// Register the audit-entry observer (containment watch). First wins.
     pub fn set_audit_entry_observer(
         &self,

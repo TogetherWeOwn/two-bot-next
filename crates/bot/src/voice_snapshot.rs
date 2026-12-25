@@ -135,7 +135,7 @@ impl VoiceOccupancyClock {
         rooms.insert(key, OccupiedRoom { members, since_ms });
     }
 
-    fn stamp_rooms(&self, guild_id: Snowflake, drafts: &mut [RoomDraft]) {
+    pub(crate) fn stamp_rooms(&self, guild_id: Snowflake, drafts: &mut [RoomDraft]) {
         let rooms = self.rooms.lock().expect("voice occupancy clock");
         // Drafts may predate a gateway mutation. Reads must not delete newer
         // evidence; witnessed leaves and lifecycle resets own all pruning.
@@ -327,7 +327,7 @@ pub(crate) mod heat {
 }
 
 /// Whole-second Zulu timestamp (`YYYY-MM-DDTHH:MM:SSZ`) for `observed_at`.
-fn observed_at_now() -> String {
+pub(crate) fn observed_at_now() -> String {
     let now = time::OffsetDateTime::now_utc();
     format_whole_second_zulu_parts(
         now.year(),
@@ -386,7 +386,10 @@ pub(crate) fn new_shared_cache() -> Arc<two_bot_discord::SharedCache> {
 ///   missing set means "nobody in voice", not "not loaded yet";
 /// - any listed occupant's voice state failing lookup → `None` (an
 ///   incomplete roster; retryable, never a half-moved member).
-fn collect_rooms(cache: &DefaultInMemoryCache, guild_id: Snowflake) -> Option<Vec<RoomDraft>> {
+pub(crate) fn collect_rooms(
+    cache: &DefaultInMemoryCache,
+    guild_id: Snowflake,
+) -> Option<Vec<RoomDraft>> {
     let guild_key: Id<GuildMarker> = Id::new(guild_id);
     let guild = cache.guild(guild_key)?;
     if guild.unavailable() == Some(true) {

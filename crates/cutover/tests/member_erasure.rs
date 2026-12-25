@@ -1,9 +1,13 @@
 //! Full-schema erasure acceptance, only on the guarded disposable test service.
 
 use sqlx::PgPool;
+use two_bot_core::gateway_funnel::FunnelBatch;
+use two_bot_core::gateway_session::GatewaySession;
 use two_bot_core::member_moderation_store::{PgMemberModerationStore, WarningHistoryEntry};
-use two_bot_core::{ChannelAuditRow, ChannelClaim, ChannelModerationStore};
+use two_bot_core::{ChannelAuditRow, ChannelClaim, ChannelModerationStore, EventType, FunnelEvent};
+use two_bot_cutover::gateway_session::{FunnelDispatch, GatewayJob, GatewaySessionStore};
 use two_bot_cutover::member_erasure::{erase_member, plan, schema_gaps, ErasureMode};
+use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
@@ -379,6 +383,276 @@ async fn dry_run_execute_counts_scope_survivors_and_second_run_zero() {
         assert_eq!(json.as_object().unwrap().len(), 2);
         assert_eq!(json["actor"], ACTOR);
         assert!(!audit.contains(USER) && !audit.contains(GUILD) && !audit.contains(OTHER));
+    }
+    db.close().await.unwrap();
+}
+
+/// Queue rows by sequence: 1 to 4 are goodbyes that do not say who left, 5 to 8
+/// belong to somebody else or to nobody, 9 is a nameless goodbye elsewhere.
+async fn seed_goodbyes(pool: &PgPool) {
+    let goodbye = |more: &str| {
+        format!(r#"{{"Goodbye":{{"guild_id":1,"username":"fixture","bot":false{more}}}}}"#)
+    };
+    let marked = goodbye("").replacen('{', r#"{"interrupted_interaction":"send","#, 1);
+    let quoted = goodbye("").replace("fixture", r#"\"member_id\":5"#);
+    let named = goodbye(&format!(r#","member_id":{OTHER}"#));
+    let welcome = format!(r#"{{"Welcome":{{"guild_id":1,"member_id":{OTHER}}}}}"#);
+    let interaction = r#"{"interrupted_interaction":"5"}"#.to_owned();
+    let rows = [
+        (GUILD, "pending", 0, Some(goodbye(""))),
+        (GUILD, "failed", 3, Some(goodbye(r#","member_id":null"#))),
+        (GUILD, "running", 1, Some(marked)),
+        (GUILD, "pending", 2, Some(quoted)),
+        (GUILD, "pending", 0, Some(named)),
+        (GUILD, "pending", 1, Some(welcome)),
+        (GUILD, "running", 1, Some(interaction)),
+        (GUILD, "completed", 1, None),
+        ("1", "pending", 0, Some(goodbye(""))),
+    ];
+    for (seq, (guild, state, attempts, payload)) in (1_i64..).zip(rows) {
+        sqlx::query(
+            "INSERT INTO gateway_onboarding_jobs
+               (guild_id, shard_id, session_id, seq, occurred_at_ms, payload, state, attempts)
+             VALUES ($1, 0, 'fixture', $2, 0, $3, $4, $5)",
+        )
+        .bind(guild)
+        .bind(seq)
+        .bind(payload)
+        .bind(state)
+        .bind(attempts)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn queue_rows(pool: &PgPool) -> Vec<i64> {
+    sqlx::query_scalar("SELECT seq FROM gateway_onboarding_jobs ORDER BY seq")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Until 21 October 2026 a queued goodbye did not say who left. Nobody can rule
+/// out that it names the erased member, so an erasure takes all of its server.
+#[tokio::test]
+async fn erasure_takes_the_goodbyes_that_do_not_say_who_left() {
+    let Some(db) = database().await else { return };
+    seed_goodbyes(db.pool()).await;
+    let queue = |counts: Vec<two_bot_cutover::member_erasure::TableCount>| {
+        let row = counts
+            .into_iter()
+            .find(|row| row.table == "gateway_onboarding_jobs");
+        row.unwrap().rows
+    };
+    let dry = erase_member(db.pool(), GUILD, USER, ErasureMode::DryRun).await;
+    assert_eq!(queue(dry.unwrap()), 4);
+    let execute = || {
+        erase_member(
+            db.pool(),
+            GUILD,
+            USER,
+            ErasureMode::Execute { actor: ACTOR },
+        )
+    };
+
+    let deny = "ALTER TABLE member_erasure_audit ADD CONSTRAINT deny CHECK (false) NOT VALID";
+    sqlx::query(deny).execute(db.pool()).await.unwrap();
+    assert!(execute().await.is_err());
+    assert_eq!(queue_rows(db.pool()).await, Vec::from_iter(1..=9));
+    let allow = "ALTER TABLE member_erasure_audit DROP CONSTRAINT deny";
+    sqlx::query(allow).execute(db.pool()).await.unwrap();
+
+    assert_eq!(queue(execute().await.unwrap()), 4);
+    assert_eq!(queue_rows(db.pool()).await, [5, 6, 7, 8, 9]);
+    assert_eq!(queue(execute().await.unwrap()), 0);
+    db.close().await.unwrap();
+}
+
+/// The same for a `/privacy delete` request that is almost 72 hours old. No
+/// gateway runs, and the queue is stuck behind a failed job.
+#[tokio::test]
+async fn requested_deletion_takes_them_within_72_hours() {
+    let Some(db) = database().await else { return };
+    seed_goodbyes(db.pool()).await;
+    request_user_deletion(db.pool(), GUILD, USER).await.unwrap();
+    sqlx::query(
+        "UPDATE retention_deletion_requests SET requested_at = now() - interval '71 hours 50 minutes'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let dry = run_retention(db.pool(), RetentionMode::DryRun)
+        .await
+        .unwrap();
+    assert_eq!((dry.deletions_completed, dry.deletions_overdue), (1, 0));
+    assert_eq!(queue_rows(db.pool()).await, Vec::from_iter(1..=9));
+
+    let run = run_retention(db.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!((run.deletions_completed, run.deletions_overdue), (1, 0));
+    assert_eq!(queue_rows(db.pool()).await, [5, 6, 7, 8, 9]);
+    let in_time: bool = sqlx::query_scalar(
+        "SELECT completed_at - requested_at < interval '72 hours' FROM retention_deletion_requests",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(in_time);
+    db.close().await.unwrap();
+}
+
+/// Each saved session, and whether nothing vouches for it.
+async fn saved_sessions(pool: &PgPool) -> Vec<(String, i32, bool)> {
+    sqlx::query_as(
+        "SELECT guild_id, shard_id, verified_checkpoint IS NULL FROM gateway_sessions ORDER BY 1, 2",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn session(id: &str, sequence: u64) -> GatewaySession {
+    GatewaySession {
+        session_id: id.into(),
+        sequence,
+        resume_url: "wss://gateway-us-east1-b.discord.gg".into(),
+        updated_at_ms: 1_790_000_000_000,
+    }
+}
+
+/// Discord sends a resumed session what the bot missed, also what happened
+/// before the erasure. The next start has to know that.
+#[tokio::test]
+async fn erasure_limits_the_replay_of_its_server() {
+    let Some(db) = database().await else { return };
+    for (guild, shard) in [(GUILD, 0), (GUILD, 1), ("1", 0)] {
+        GatewaySessionStore::new(db.pool().clone(), guild.into(), shard)
+            .commit_dispatch(&session("fixture", 5), FunnelBatch::default())
+            .await
+            .unwrap();
+    }
+    let all = |limited| {
+        [("1", 0, false), (GUILD, 0, limited), (GUILD, 1, limited)]
+            .map(|(guild, shard, limited)| (guild.to_owned(), shard, limited))
+    };
+    let erase = |mode| erase_member(db.pool(), GUILD, USER, mode);
+    let execute = ErasureMode::Execute { actor: ACTOR };
+
+    erase(ErasureMode::DryRun).await.unwrap();
+    assert_eq!(saved_sessions(db.pool()).await, all(false), "a dry run");
+    let deny = "ALTER TABLE member_erasure_audit ADD CONSTRAINT deny CHECK (false) NOT VALID";
+    sqlx::query(deny).execute(db.pool()).await.unwrap();
+    assert!(erase(execute).await.is_err());
+    assert_eq!(saved_sessions(db.pool()).await, all(false), "a failed one");
+    let allow = "ALTER TABLE member_erasure_audit DROP CONSTRAINT deny";
+    sqlx::query(allow).execute(db.pool()).await.unwrap();
+
+    erase(execute).await.unwrap();
+    assert_eq!(saved_sessions(db.pool()).await, all(true), "the erasure");
+    // PostgreSQL keeps in each row which transaction wrote it.
+    let servers_of_receipts: Vec<String> = sqlx::query_scalar(
+        "SELECT guild_id FROM gateway_sessions JOIN member_erasure_audit
+         ON gateway_sessions.xmin = member_erasure_audit.xmin",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert!(servers_of_receipts.is_empty(), "{servers_of_receipts:?}");
+    db.close().await.unwrap();
+}
+
+/// A bot that ran through the erasure may hold events from before it. It must not
+/// save them, also if it has begun another session since.
+#[tokio::test]
+async fn running_bot_saves_nothing_after_an_erasure() {
+    let Some(db) = database().await else { return };
+    let new_store = || GatewaySessionStore::new(db.pool().clone(), GUILD.into(), 0);
+    let join = || FunnelBatch {
+        events: vec![FunnelEvent {
+            guild_id: GUILD.parse().unwrap(),
+            member_id: Some(USER.parse().unwrap()),
+            event_type: EventType::MemberJoin,
+            occurred_at: "2026-09-21T10:00:00.000Z".into(),
+            source: "gateway".into(),
+            metadata: None,
+            dedupe_token: None,
+        }],
+        ..Default::default()
+    };
+    let save = async |store: &GatewaySessionStore, session: GatewaySession, with_job: bool| {
+        if with_job {
+            let job = GatewayJob {
+                payload: format!(r#"{{"Welcome":{{"guild_id":{GUILD},"member_id":{USER}}}}}"#),
+                occurred_at_ms: session.updated_at_ms,
+            };
+            let saved = store.commit_dispatch_with_job(&session, join(), Some(job));
+            saved.await.map(|_| ())
+        } else {
+            let batch = join();
+            let saved = store.commit_funnel_group(vec![FunnelDispatch { session, batch }]);
+            saved.await.map(|_| ())
+        }
+    };
+    let about_member = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM events WHERE member_id = $1)
+                  + (SELECT count(*) FROM members WHERE member_id = $1)
+                  + (SELECT count(*) FROM gateway_onboarding_jobs WHERE payload IS NOT NULL)",
+        )
+        .bind(USER)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+    };
+
+    for (resumed, with_job) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("resumed {resumed}, with a job {with_job}");
+        let mut store = new_store();
+        save(&store, session("before", 5), with_job).await.unwrap();
+        if resumed {
+            store = new_store();
+            assert!(store.load_for_boot().await.unwrap().0.is_some(), "{case}");
+        }
+        let execute = ErasureMode::Execute { actor: ACTOR };
+        erase_member(db.pool(), GUILD, USER, execute).await.unwrap();
+
+        for sequence in [6, 7] {
+            let refused = save(&store, session("before", sequence), with_job).await;
+            let reason = refused.expect_err(&case).to_string();
+            assert!(
+                reason.contains("record changed from outside"),
+                "{case}: {reason}"
+            );
+        }
+        assert_eq!(about_member().await, 0, "{case}");
+
+        // One start still catches up when the next erasure and the next start come.
+        let earlier = new_store();
+        earlier.load_for_boot().await.unwrap();
+        erase_member(db.pool(), GUILD, USER, execute).await.unwrap();
+
+        let store = new_store();
+        assert!(store.limits_replay_to().await.unwrap().is_none(), "{case}");
+        let saved = store.load_for_boot().await.unwrap().0.unwrap();
+        assert_eq!((saved.session_id.as_str(), saved.sequence), ("before", 5));
+        assert!(store.limits_replay_to().await.unwrap().is_some(), "{case}");
+        let refused = save(&earlier, session("before", 6), with_job).await;
+        let reason = refused.expect_err(&case).to_string();
+        assert!(
+            reason.contains("record changed from outside"),
+            "{case}, the earlier start: {reason}"
+        );
+        assert_eq!(about_member().await, 0, "{case}, the earlier start");
+        save(&store, session("before", 6), with_job).await.unwrap();
+        assert!(store.limits_replay_to().await.unwrap().is_some(), "{case}");
+        save(&store, session("after", 1), with_job).await.unwrap();
+        assert!(store.limits_replay_to().await.unwrap().is_none(), "{case}");
+        store.clear().await.unwrap();
+        save(&store, session("own", 1), with_job).await.unwrap();
+        store.clear().await.unwrap();
+        erase_member(db.pool(), GUILD, USER, execute).await.unwrap();
     }
     db.close().await.unwrap();
 }

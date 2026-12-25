@@ -44,6 +44,7 @@ use std::collections::BTreeMap;
 
 use sqlx::{Executor, PgPool};
 use thiserror::Error;
+use two_bot_core::backup::dump::end_stay_proofs;
 use two_bot_core::backup::dump_file::{
     is_canonical_tombstone_timestamp, DESTINATION_OWNED_COLUMNS,
 };
@@ -340,8 +341,11 @@ pub async fn primary_key_columns<'e>(
     Ok(cols)
 }
 
-/// Destination-owned columns for `table`: values the target allocates itself
-/// (see [`DESTINATION_OWNED_COLUMNS`]), never restored.
+/// Destination-owned columns for `table`: values that only hold in the target
+/// (see [`DESTINATION_OWNED_COLUMNS`]), never restored. A row trigger replaces
+/// any supplied `guild_settings.cas_version` with the target's own sequence
+/// value, and [`end_stay_proofs`] unsets `members.stay_proven` and
+/// `gateway_sessions.verified_checkpoint`.
 #[must_use]
 pub fn destination_owned_columns(table: &str) -> Vec<&'static str> {
     DESTINATION_OWNED_COLUMNS
@@ -518,7 +522,8 @@ async fn advance_owned_sequences(
 /// Returns inserted vs skipped counts plus the divergent subset: skipped rows
 /// with no identical match (primary-keyed `target @> incoming` fails,
 /// destination-owned columns excluded) keep
-/// the target values and must be reconciled by hand. A failed insert names
+/// the target values and must be reconciled by hand. Afterwards the target has no
+/// proof of any stay, see [`end_stay_proofs`]. A failed insert names
 /// its table and constraint for integrity violations; other server errors
 /// stay redacted database errors.
 pub async fn apply_import(
@@ -633,6 +638,7 @@ pub async fn apply_import(
         }
     }
     advance_owned_sequences(&mut tx, &seen).await?;
+    end_stay_proofs(&mut tx).await?;
     tx.commit().await?;
     Ok(ApplyOutcome {
         inserted,

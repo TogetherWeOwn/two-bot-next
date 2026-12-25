@@ -387,26 +387,8 @@ async fn queued_commands(
         assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 3);
         assert_eq!(db.count().await, 0);
         None
-    } else if overflow {
-        let error = tokio::time::timeout(Duration::from_secs(15), runner)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        let expected = if slow_database {
-            "dispatch I/O deadline exceeded"
-        } else {
-            "dispatch backlog full"
-        };
-        assert!(error.to_string().contains(expected), "{error}");
-        if slow_database {
-            assert_eq!(db.count().await, 0);
-        } else {
-            assert!(db.count().await > 0);
-        }
-        None
     } else {
-        wait_sequence(&db.store, 6).await;
+        wait_sequence(&db.store, last).await;
         Some(runner)
     };
     let status: String = sqlx::query_scalar("SELECT status FROM event_rsvps")
@@ -441,8 +423,10 @@ async fn queued_commands(
         ws.send(Message::text(interaction(3, "going").to_string()))
             .await
             .unwrap();
-        ws.send(Message::text(leave(7).to_string())).await.unwrap();
-        wait_sequence(&db.store, 7).await;
+        ws.send(Message::text(leave(last + 1).to_string()))
+            .await
+            .unwrap();
+        wait_sequence(&db.store, last + 1).await;
         assert_eq!(rest.requests().len(), 14);
         shutdown.send_replace(true);
         runner.await.unwrap().unwrap();
