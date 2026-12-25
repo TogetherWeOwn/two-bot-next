@@ -155,10 +155,12 @@ It adds no `.await` or I/O to the dispatch path.
 - After a restart or a reconnect Discord can repeat a `/help` that the bot already
   answered. The bot answers again, because the first reply may be lost. If Discord says
   that the use already has a reply, the repeat finishes as `already_answered`: the member
-  sees one reply, and no metric or analytics row counts the repeat. So one
-  `interaction_id` can have two lines, one per attempt. A repeat that never reaches
+  sees one reply, and no metric or analytics row counts the repeat. There is one
+  exception: a repeated `/help command:…` above the member's or the shared limit on
+  running commands gets the busy reply. If Discord refuses that one too, the repeat still
+  finishes as `failed` with `dispatch_busy` and is counted. A repeat that never reaches
   Discord still finishes as `help_dropped` or `help_delivery`, also when the first
-  attempt was `ok`.
+  attempt was `ok`. One `interaction_id` can therefore have two lines, one per attempt.
 - `set_completion_hook` lets one in-process observer count completions. Its
   `command_static` is a bounded label for metric dimensions: a built-in slash
   name or a fixed component label, never a custom command name.
