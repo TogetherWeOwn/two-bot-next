@@ -41,6 +41,10 @@ impl State {
     }
 
     fn answer(&mut self, request: &RestRequest) -> ScriptedResponse {
+        if !request.path.contains("/channels/") {
+            // An answer to a command.
+            return ScriptedResponse::json(200, json!({"id": "1"}));
+        }
         if request.method == "DELETE" {
             if let Some(answer) = self.delete_answers.pop_front() {
                 return answer;
@@ -120,6 +124,13 @@ impl World {
         self.bot.on_message(&chat).await
     }
 
+    pub(super) async fn other_bot_says(&self, text: &str) {
+        let id = self.state.lock().unwrap().add(text);
+        let mut chat = message(1, CHANNEL, true, Some(GUILD));
+        chat.id = Id::new(id);
+        assert_eq!(self.bot.on_message(&chat).await, ActivityOutcome::None);
+    }
+
     /// The bot's repost of a sticky whose cooldown is over gets the first answer.
     async fn say_when_due(&self) {
         due_again(self.pool()).await;
@@ -142,7 +153,7 @@ impl World {
         wait_for_timeout(done, "the sticky below the last message", 2 * SETTLED).await;
     }
 
-    async fn audit(&self) -> Vec<String> {
+    pub(super) async fn audit(&self) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT outcome FROM automation_audit_log WHERE action = 'sticky.run'
               ORDER BY created_at",
@@ -282,6 +293,37 @@ async fn a_change_during_the_limit_ends_or_replaces_the_wait() {
         world.end(&["rules", "chat"], 1).await;
     };
     tokio::join!(removed, replaced, stopped);
+}
+
+/// Meanwhile an attempt ends that had lost the sticky before. Nobody knows whether it posted.
+#[tokio::test]
+async fn a_limit_never_ends_the_lock_of_an_unknown_post() {
+    let locked = async || {
+        let world = World::new([rate_limited(1.0)]).await;
+        let unknown = async {
+            let posted = || world.posts().len() == 1;
+            wait_for_timeout(posted, "the post", SETTLED).await;
+            store::mark_sticky_delivery_uncertain(
+                world.pool(),
+                super::GUILD_S,
+                super::CHANNEL_S,
+                "older",
+            )
+            .await
+            .unwrap();
+        };
+        tokio::join!(world.say_when_due(), unknown);
+        world
+    };
+    let nobody_looks = async {
+        locked().await.end(&["rules", "chat"], 1).await;
+    };
+    let after_a_look = async {
+        let world = locked().await;
+        put_sticky(world.pool(), "new rules").await;
+        world.end(&["chat", "new rules"], 2).await;
+    };
+    tokio::join!(nobody_looks, after_a_look);
 }
 
 #[tokio::test]

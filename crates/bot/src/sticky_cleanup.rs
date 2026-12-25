@@ -34,9 +34,10 @@ const DATABASE_PAUSE: Duration = Duration::from_secs(60);
 /// The task looks at the table at least this often. A row can come from a scheduled job, or
 /// from the last save of a process that has stopped.
 const LOOK_AGAIN: Duration = Duration::from_secs(15);
-/// Pause before the bot asks the database again what became of a posted sticky. It doubles up
-/// to the second value.
-const SAVE_PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
+/// Pause before the bot asks the database again what became of a claim or a posted sticky. It
+/// doubles up to the second value.
+pub(crate) const SAVE_PAUSE: (Duration, Duration) =
+    (Duration::from_secs(1), Duration::from_secs(60));
 
 pub(crate) struct StickyCleanup {
     pool: PgPool,
@@ -230,7 +231,8 @@ impl StickyCleanup {
                 .await?;
             if settled.is_none() {
                 if let Some(runtime) = runtime.upgrade() {
-                    runtime.sticky_cleaned_up(&old.channel_id, &old.message_id);
+                    // This message never became the sticky, which can still be above it.
+                    runtime.repost_sticky_below(&old.channel_id, &old.message_id);
                 }
             }
             if settled == Some(CleanupFailure::NotTaken) {

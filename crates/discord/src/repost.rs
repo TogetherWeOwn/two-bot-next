@@ -4,12 +4,19 @@
 //! posted again, so it takes proof that the first post left nothing in the channel.
 //! Without that proof the message can appear twice (#1572, #1584). Only this module
 //! can make the proof.
+//!
+//! An administrator's change lifts the fence of a sticky too. So a post of that sticky must
+//! not start between the first answer to the command and the write. That answer had the send
+//! lane, which all processes share, so no earlier post is on its way then. A post that comes
+//! after it sees a lock in the database until the write, and then that its claim is gone.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sqlx::{Pool, Postgres};
+use sqlx::{Pool, Postgres, Transaction};
 use tokio::time::Instant;
 use two_bot_core::send_admission::AdmissionError;
+use two_bot_core::sticky::{store, ClaimGrant};
 
 use crate::executor::{ActionExecutor, DiscordError, BLOCKED_RETRY_SLEEP_MS};
 use crate::ratelimit_guard::GuardError;
@@ -18,15 +25,83 @@ use crate::ratelimit_guard::GuardError;
 /// meet the pause between two calls of a busy bot.
 pub const REFUSED_STICKY_WAIT_MS: u64 = 500;
 
+/// For how long a sticky keeps the send lane for a question to the database.
+const STICKY_LANE_STEP: Duration = Duration::from_secs(1);
+
+/// For how long the database waits for the next statement of a change.
+const CHANGE_CUT_OFF: &str = "3s";
+
+/// An administrator's change of one sticky, from the first answer to the command until the
+/// write. See [`ActionExecutor::for_sticky_change`].
+#[derive(Clone, Default)]
+pub struct StickyChange(Arc<Mutex<Option<ChangeTransaction>>>);
+type ChangeTransaction = Result<Transaction<'static, Postgres>, sqlx::Error>;
+
+impl StickyChange {
+    /// The transaction for the write. It has the lock that stops the posts of the sticky, and
+    /// without it nothing may be written.
+    pub fn transaction(&self) -> ChangeTransaction {
+        let begun = self.0.lock().expect("sticky change").take();
+        begun.unwrap_or(Err(sqlx::Error::PoolTimedOut))
+    }
+}
+
+fn change_lock(guild_id: &str, channel_id: &str) -> String {
+    format!("sticky_change:{guild_id}:{channel_id}")
+}
+
+/// Changes share the lock, so they never wait for each other. If the connection dies without
+/// notice, PostgreSQL ends the transaction after [`CHANGE_CUT_OFF`].
+async fn begin_change(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    channel_id: &str,
+) -> ChangeTransaction {
+    let mut change = pool.begin().await?;
+    sqlx::query(
+        "SELECT set_config('idle_in_transaction_session_timeout', $1, true),
+                pg_advisory_xact_lock_shared(hashtextextended($2, 0))",
+    )
+    .bind(CHANGE_CUT_OFF)
+    .bind(change_lock(guild_id, channel_id))
+    .execute(&mut *change)
+    .await?;
+    Ok(change)
+}
+
+/// Whether a post still has its claim, and nobody is changing the sticky. `FOR SHARE` reads
+/// the claim again if a change ended while this statement ran.
+async fn is_wanted(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    channel_id: &str,
+    claim_token: &str,
+) -> Result<bool, sqlx::Error> {
+    let claim = sqlx::query(
+        "SELECT FROM sticky_messages
+          WHERE guild_id = $1 AND channel_id = $2 AND claim_token = $3
+            AND pg_try_advisory_xact_lock(hashtextextended($4, 0))
+            FOR SHARE",
+    )
+    .bind(guild_id)
+    .bind(channel_id)
+    .bind(claim_token)
+    .bind(change_lock(guild_id, channel_id))
+    .fetch_optional(pool)
+    .await?;
+    Ok(claim.is_some())
+}
+
 /// Proof that the post made under one claim is not in the channel.
 ///
-/// It lifts the fence of that claim only, and only once. Code outside this module
-/// can't make one:
+/// It lifts the fence of that claim only. No other post is made under the claim, so the
+/// proof stays true. Code outside this module can't make one:
 ///
 /// ```compile_fail,E0451
 /// use two_bot_discord::repost::NotPosted;
 /// let forged = NotPosted { claim_token: "claim".to_owned() };
 /// ```
+#[derive(Clone)]
 pub struct NotPosted {
     claim_token: String,
 }
@@ -69,9 +144,61 @@ impl FailedPost {
         );
         paused || self.error.is_admission_blocked()
     }
+
+    /// An administrator changed the sticky while the post waited for the send lane.
+    #[must_use]
+    pub fn was_unwanted(&self) -> bool {
+        matches!(&self.error, DiscordError::Unavailable(detail)
+            if *detail == AdmissionError::StaleClaim.to_string())
+    }
 }
 
 impl ActionExecutor {
+    /// For the first answer to a command that changes a sticky. `change` begins before another
+    /// call can get the send lane. Until it ends, [`Self::for_sticky_post`] sends no post of
+    /// that sticky, in no process.
+    #[must_use]
+    pub fn for_sticky_change(
+        &self,
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+        channel_id: &str,
+        change: &StickyChange,
+    ) -> Self {
+        let (pool, change) = (pool.clone(), change.clone());
+        let key = [guild_id, channel_id].map(str::to_owned);
+        self.before_release(move || {
+            let (pool, change, [guild, channel]) = (pool.clone(), change.clone(), key.clone());
+            async move {
+                let begun = begin_change(&pool, &guild, &channel);
+                let begun = tokio::time::timeout(STICKY_LANE_STEP, begun).await;
+                *change.0.lock().expect("sticky change") = begun.ok();
+            }
+        })
+    }
+
+    /// For the post of a sticky under `claim_token`. If an administrator changes the sticky
+    /// before the request leaves, it fails, and [`FailedPost::was_unwanted`] is true.
+    #[must_use]
+    pub fn for_sticky_post(
+        &self,
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+        channel_id: &str,
+        claim_token: &str,
+    ) -> Self {
+        let pool = pool.clone();
+        let key = [guild_id, channel_id, claim_token].map(str::to_owned);
+        self.sending_if(move || {
+            let (pool, [guild, channel, claim]) = (pool.clone(), key.clone());
+            async move {
+                let wanted = is_wanted(&pool, &guild, &channel, &claim);
+                let wanted = tokio::time::timeout(STICKY_LANE_STEP, wanted).await;
+                matches!(wanted, Ok(Ok(true)))
+            }
+        })
+    }
+
     /// Post a sticky under its claim, and wait for a busy send lane like
     /// [`Self::post_message_with_blocked_retry`]. The lane reports only refusals here,
     /// so each of its named errors means the request never left.
@@ -176,17 +303,43 @@ fn refused_by_lane(error: &DiscordError) -> bool {
     .any(|refusal| detail == &refusal.to_string()))
 }
 
+/// The database did not say whether it gave the claim. The caller posts only after it has the
+/// claim, so nothing was posted under this one.
+pub struct UnclearClaim {
+    pub error: sqlx::Error,
+    pub not_posted: NotPosted,
+}
+
+/// Claim a sticky for the only post under a new `claim_token`.
+pub async fn claim_sticky(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    channel_id: &str,
+    claim_token: &str,
+    now_ms: i64,
+) -> Result<Option<ClaimGrant>, UnclearClaim> {
+    store::claim_sticky_post(pool, guild_id, channel_id, claim_token, now_ms)
+        .await
+        .map_err(|error| UnclearClaim {
+            error,
+            not_posted: NotPosted::under(claim_token),
+        })
+}
+
 /// Release the sticky claim that `not_posted` was made under, so the next message in
-/// the channel can post the sticky again. A newer claim is left alone.
+/// the channel can post the sticky again. A newer claim is left alone. The proof says
+/// nothing about an older attempt: without `claimed_at`, the outcome of its post is
+/// unknown, and the sticky stays locked for an administrator. Returns whether the claim was
+/// still there. After an error, call it again.
 pub async fn release_sticky_post(
     pool: &Pool<Postgres>,
     guild_id: &str,
     channel_id: &str,
     not_posted: NotPosted,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<bool, sqlx::Error> {
+    let released = sqlx::query(
         "UPDATE sticky_messages SET claim_token = NULL, claimed_at = NULL,
-           delivery_uncertain = FALSE
+           delivery_uncertain = claimed_at IS NULL
           WHERE guild_id = $1 AND channel_id = $2 AND claim_token = $3",
     )
     .bind(guild_id)
@@ -194,7 +347,7 @@ pub async fn release_sticky_post(
     .bind(not_posted.claim_token)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(released.rows_affected() > 0)
 }
 
 /// End the cleanup of a message that is gone, and the wait for it. A sticky that waited only

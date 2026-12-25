@@ -110,7 +110,8 @@ impl Ticker<'_> {
         tx.commit().await?;
         // 53 bits, so that no JSON reader rounds it.
         let nonce = rand::random::<u64>() >> 11;
-        let posted = self.rest.post_sticky(channel, &grant.body, nonce, &claim);
+        let rest = self.rest.for_sticky_post(pool, guild, channel, &claim);
+        let posted = rest.post_sticky(channel, &grant.body, nonce, &claim);
         let id = match posted.await {
             Ok(id) if is_message_id(&id) => id,
             Ok(_) => {

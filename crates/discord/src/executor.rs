@@ -69,7 +69,10 @@ use two_bot_core::{
     KickStatus, ModerationExecution, PurgeReport, PurgeStopReason, MAX_HTTP_TRIES,
     MAX_RETRY_AFTER_MS, SEND_MESSAGES_BIT,
 };
-use two_bot_core::{game_night::RsvpWebhook, send_admission::AdmissionPermit};
+use two_bot_core::{
+    game_night::RsvpWebhook,
+    send_admission::{AdmissionError, AdmissionPermit},
+};
 
 /// Minimum gap between paced requests, ms (legacy `rest.ts` default).
 pub const PACE_INTERVAL_MS: u64 = 110;
@@ -350,11 +353,33 @@ pub struct RawResponse {
     pub(crate) completion: Option<two_bot_core::send_admission::AdmissionPermit>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum CallbackAdmission {
     RecoverReady,
     /// See [`ActionExecutor::starting_by`]. Retried callbacks use it too.
     StartBy(Instant),
+    /// See [`ActionExecutor::sending_if`].
+    If(LaneStep<bool>),
+}
+
+/// What a call does besides its request while it has the send lane.
+#[derive(Clone)]
+struct LaneStep<T>(Arc<dyn Fn() -> LaneStepFuture<T> + Send + Sync>);
+type LaneStepFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+impl<T> LaneStep<T> {
+    fn new<F>(step: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(step())))
+    }
+}
+
+impl<T> std::fmt::Debug for LaneStep<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LaneStep")
+    }
 }
 
 enum SendBudget {
@@ -952,11 +977,20 @@ impl HyperTransport {
                 })
             }
         };
-        if matches!(callback_admission, CallbackAdmission::StartBy(at) if Instant::now() >= at) {
-            if let Some(permit) = permit {
-                complete_early_release(permit, "start_by").await;
+        let refusal = match &callback_admission {
+            CallbackAdmission::StartBy(at) if Instant::now() >= *at => {
+                Some((AdmissionError::Blocked, "start_by"))
             }
-            return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
+            CallbackAdmission::If(LaneStep(wanted)) if !wanted().await => {
+                Some((AdmissionError::StaleClaim, "not_wanted"))
+            }
+            _ => None,
+        };
+        if let Some((refusal, site)) = refusal {
+            if let Some(permit) = permit {
+                complete_early_release(permit, site).await;
+            }
+            return Err(refusal.into());
         }
         let mut unsent = UnsentStrict(if strict {
             permit
@@ -1468,6 +1502,8 @@ pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
     pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
     start_by: Option<Instant>,
+    send_if: Option<LaneStep<bool>>,
+    before_release: Option<LaneStep<()>>,
     /// See [`ActionExecutor::self_roles_waiting_until`].
     self_roles_wait_until: Option<Instant>,
 }
@@ -1608,6 +1644,8 @@ impl ActionExecutor {
         Ok(Self {
             rsvp_webhook: None,
             start_by: None,
+            send_if: None,
+            before_release: None,
             self_roles_wait_until: None,
             inner: Arc::new(ExecutorInner {
                 transport,
@@ -1645,6 +1683,31 @@ impl ActionExecutor {
     pub fn starting_by(&self, end: Instant) -> Self {
         Self {
             start_by: Some(end),
+            ..self.clone()
+        }
+    }
+
+    /// For a call that can become unwanted while it waits for the send lane. Once it has the
+    /// lane, it asks `wanted`. If the answer is no, it gives the lane back, sends nothing and
+    /// fails with [`AdmissionError::StaleClaim`].
+    pub(crate) fn sending_if<F>(&self, wanted: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = bool> + Send + 'static,
+    {
+        Self {
+            send_if: Some(LaneStep::new(wanted)),
+            ..self.clone()
+        }
+    }
+
+    /// For the answer to an interaction. Between Discord's receipt and `step`, no other call
+    /// gets the send lane.
+    pub(crate) fn before_release<F>(&self, step: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            before_release: Some(LaneStep::new(step)),
             ..self.clone()
         }
     }
@@ -1900,13 +1963,19 @@ impl ActionExecutor {
                     .min(self.turn_wait()),
                 CallbackAdmission::StartBy(end),
             ),
-            None => (self.turn_wait(), CallbackAdmission::RecoverReady),
+            None => {
+                let send_if = self.send_if.clone().map(CallbackAdmission::If);
+                (
+                    self.turn_wait(),
+                    send_if.unwrap_or(CallbackAdmission::RecoverReady),
+                )
+            }
         };
         let turns = &self.inner.transport.turns;
         turns
             .call(wait, || {
                 let deadline = Instant::now() + self.inner.moderation_timeout;
-                self.send_with_deadline(request, lane, deadline, admission)
+                self.send_with_deadline(request, lane, deadline, admission.clone())
             })
             .await
     }
@@ -4325,13 +4394,13 @@ impl ActionExecutor {
         let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
         let start_by = match callback_admission {
             CallbackAdmission::StartBy(end) => end.min(deadline),
-            CallbackAdmission::RecoverReady => deadline,
+            _ => deadline,
         };
         let turns = &self.inner.transport.turns;
         let (mut res, _) = turns
             .call(
                 budget.min(start_by.saturating_duration_since(Instant::now())),
-                || self.send_with_deadline(&req, None, deadline, callback_admission),
+                || self.send_with_deadline(&req, None, deadline, callback_admission.clone()),
             )
             .await?;
         match res.status {
@@ -4345,6 +4414,9 @@ impl ActionExecutor {
         InteractionAck::confirmed(interaction_id.get());
         if let Some((kind, elapsed)) = discovery_ack {
             kind.record_accepted(&response, elapsed);
+        }
+        if let Some(LaneStep(step)) = &self.before_release {
+            step().await;
         }
         res.complete().await;
         Ok(())
