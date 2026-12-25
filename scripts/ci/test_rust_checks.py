@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import pty
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -102,6 +103,35 @@ class SharedDefinitionContractTests(unittest.TestCase):
 
         setup_wt = (ROOT / "scripts/setup-worktree.sh").read_text(encoding="utf-8")
         self.assertIn(".githooks/install.sh", setup_wt)
+
+    def test_clippy_and_rustdoc_deny_warnings(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "cargo.log"
+            write_exec(
+                Path(td) / "bin/cargo",
+                f"#!/usr/bin/env bash\necho \"RUSTDOCFLAGS=${{RUSTDOCFLAGS:-}} cargo $*\" >> {log}\n",
+            )
+            env = clean_git_env({"PATH": f"{td}/bin:{os.environ['PATH']}"})
+            env.pop("RUSTDOCFLAGS", None)
+            without_flag = Path(td) / "rust-checks.sh"
+            script = (ROOT / ".config/rust-checks.sh").read_text(encoding="utf-8")
+            without_flag.write_text(
+                script.replace(" -- -D warnings\n", "\n").replace('RUSTDOCFLAGS="-D warnings" ', ""), encoding="utf-8"
+            )
+            for check, denied in (
+                ("clippy-workspace", r"cargo clippy .* -- -D warnings\b"),
+                ("clippy-core-db", r"cargo clippy .* -- -D warnings\b"),
+                ("rustdoc", r"RUSTDOCFLAGS=-D warnings cargo doc "),
+            ):
+                with self.subTest(check=check):
+                    log.write_text("", encoding="utf-8")
+                    subprocess.run(
+                        ["bash", str(without_flag), check], cwd=td, env=env, check=True, timeout=30
+                    )
+                    commands = log.read_text(encoding="utf-8").splitlines()
+                    self.assertTrue(commands)
+                    for command in commands:
+                        self.assertRegex(command, denied)
 
     def test_keep_only_rust_retains_shared_rust_checks_script(self):
         with tempfile.TemporaryDirectory() as td:
@@ -301,6 +331,122 @@ fi
                         log.read_text(encoding="utf-8").splitlines(),
                         ["default-post-commit", "default-pre-push", "rust-check"],
                     )
+
+    def make_bare_repo_with_worktree(self, base):
+        seed, bare, wt = base / "seed", base / "bare.git", base / "wt"
+        write_exec(base / "upstream/commit-msg", "#!/bin/sh\nexit 0\n")
+        git(base, "init", "-q", "-b", "main", str(seed))
+        for rel in (".githooks/install.sh", ".githooks/pre-push", "scripts/prepush"):
+            (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, seed / rel)
+        git(seed, "add", "--all")
+        git(seed, "commit", "-q", "-m", "init")
+        git(base, "clone", "--bare", "-q", str(seed), str(bare))
+        git(bare, "config", "core.hooksPath", str(base / "upstream"))
+        git(bare, "worktree", "add", "-q", "-b", "feat/wt", str(wt), "main")
+        return bare, wt
+
+    def install(self, checkout, **env):
+        return subprocess.run(
+            ["bash", ".githooks/install.sh"],
+            cwd=checkout,
+            env=clean_git_env(env),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def installed_state(self, bare):
+        paths = [bare / "config", bare / "config.worktree", bare / "worktrees/wt/config.worktree"]
+        paths += (bare / "worktrees/wt/two-bot-chained-hooks").glob("*")
+        paths += (bare / "worktrees/wt/two-bot-chained-hooks").glob(".*")
+        return {
+            str(path.relative_to(bare)): (path.stat().st_mode, sorted(path.read_text(encoding="utf-8").splitlines()))
+            for path in paths
+            if path.is_file()
+        }
+
+    def test_next_install_repairs_one_killed_before_any_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bare, wt = self.make_bare_repo_with_worktree(base)
+            killer = base / "kill.sh"
+            killer.write_text(
+                """step=0
+kill_at_step() {
+  [ "$BASH_SUBSHELL" -eq 0 ] || return 0
+  step=$((step + 1))
+  if [ "$step" -eq "$KILL_AT_STEP" ]; then kill -KILL $$; fi
+}
+set -T
+trap kill_at_step DEBUG
+""",
+                encoding="utf-8",
+            )
+            shutil.copytree(bare, base / "first install")
+            self.assertEqual(self.install(wt).returncode, 0)
+            shutil.copytree(bare, base / "reinstall")
+            clean = self.installed_state(bare)
+
+            for start in ("first install", "reinstall"):
+                with self.subTest(start=start):
+                    unrepaired = []
+                    for step in range(1, 1000):
+                        shutil.rmtree(bare)
+                        shutil.copytree(base / start, bare)
+                        killed = self.install(wt, BASH_ENV=str(killer), KILL_AT_STEP=str(step))
+                        if killed.returncode == 0:
+                            break
+                        self.assertEqual(killed.returncode, -signal.SIGKILL, killed.stderr)
+                        repair = self.install(wt)
+                        if repair.returncode != 0 or self.installed_state(bare) != clean:
+                            unrepaired.append(f"step {step}: exit {repair.returncode} {repair.stderr}")
+                    self.assertGreater(step, 20)
+                    self.assertEqual(unrepaired, [])
+
+    def test_install_repairs_a_worktree_whose_upstream_path_was_lost(self):
+        for lost in ("missing", "empty"):
+            with self.subTest(upstream_path=lost), tempfile.TemporaryDirectory() as td:
+                bare, wt = self.make_bare_repo_with_worktree(Path(td))
+                self.install(wt).check_returncode()
+                clean = self.installed_state(bare)
+                chained = bare / "worktrees/wt/two-bot-chained-hooks"
+                for path in chained.glob("*"):
+                    path.unlink()
+                (chained / ".upstream-hooks-path").unlink()
+                if lost == "empty":
+                    (chained / ".upstream-hooks-path").touch()
+                repair = self.install(wt)
+                self.assertEqual(repair.returncode, 0, repair.stderr)
+                self.assertEqual(self.installed_state(bare), clean)
+
+    def test_push_is_refused_when_its_branch_moves_after_the_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            log = base / "checked.log"
+            repo, remote = self.make_repo_with_remote(td, f"#!/usr/bin/env bash\ncat >> {log}\n")
+            git(repo, "branch", "feat/moves")
+            (repo / "README.md").write_text("later\n", encoding="utf-8")
+            git(repo, "commit", "-q", "-a", "-m", "later")
+            later = git(repo, "rev-parse", "HEAD").stdout.strip()
+            write_exec(
+                base / "upstream/pre-push",
+                f'#!/bin/sh\n.githooks/pre-push "$@" || exit 1\ngit update-ref refs/heads/feat/moves {later}\n',
+            )
+            git(repo, "config", "core.hooksPath", str(base / "upstream"))
+            self.install(repo).check_returncode()
+
+            moved = git(repo, "push", "origin", "feat/moves", check=False)
+            self.assertNotEqual(moved.returncode, 0, moved.stderr)
+            self.assertIn("refs/heads/feat/moves moved", moved.stderr)
+            self.assertNotIn(later, log.read_text(encoding="utf-8"))
+            self.assertEqual(git(remote, "branch", "--list", "feat/moves").stdout.strip(), "")
+
+            git(repo, "push", "-q", "origin", "feat/moves")
+            self.assertIn(later, log.read_text(encoding="utf-8"))
+            self.assertEqual(git(remote, "rev-parse", "feat/moves").stdout.strip(), later)
+            git(repo, "push", "-q", "origin", ":feat/moves")
+            self.assertEqual(git(remote, "branch", "--list", "feat/moves").stdout.strip(), "")
 
     def test_failed_repository_check_blocks_push_when_upstream_hook_loses_its_result(self):
         upstream_hooks = {
@@ -848,6 +994,47 @@ printf '%s\\n' "$*" >> {invocations}
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertTrue(invocations.is_file())
             self.assertIn("clippy", invocations.read_text(encoding="utf-8"))
+
+    def test_prepush_by_hand_without_a_terminal_fails_when_it_checked_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self.make_synthetic_repo(td)
+            for command in (
+                ["scripts/prepush"],
+                ["scripts/prepush", "origin"],
+                ["scripts/prepush", "--base", "main"],
+            ):
+                with self.subTest(command=command):
+                    proc = subprocess.run(
+                        command,
+                        cwd=repo,
+                        env=clean_git_env(),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("Nothing was checked", proc.stderr)
+
+            for command in (["--commit", "HEAD", "--base", "HEAD"], ["--base", "HEAD", "--commit", "HEAD"]):
+                with self.subTest(command=command):
+                    proc = subprocess.run(
+                        ["scripts/prepush", *command],
+                        cwd=repo,
+                        env=clean_git_env(),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("touches only non-Rust CI inputs", proc.stderr)
+
+            write_exec(repo / "legacy-hooks/pre-push", "#!/bin/sh\nscripts/prepush --push\n")
+            for hooks in (".githooks", "legacy-hooks"):
+                with self.subTest(up_to_date_push_through=hooks):
+                    git(repo, "config", "core.hooksPath", hooks)
+                    self.assertIn("Everything up-to-date", git(repo, "push", "origin", "main").stderr)
 
     def test_parallel_lanes_retries_sequentially_on_single_slot_exit_75(self):
         with tempfile.TemporaryDirectory() as td:
