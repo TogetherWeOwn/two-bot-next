@@ -57,7 +57,7 @@ impl Drop for RsvpPermit {
 }
 
 /// Until this long before Discord forgets an old press, its acknowledgement gives way.
-const OLD_ACK_MARGIN: Duration = Duration::from_millis(1_500);
+const OLD_ACK_MARGIN: Duration = Duration::from_secs(2);
 
 /// When a press may be acknowledged.
 pub(crate) enum Turn {
@@ -71,19 +71,21 @@ pub(crate) enum Turn {
 /// Each acknowledgement that waits for the send lane polls it, and all of them hold up
 /// the one that has it. So old ones go one at a time, and new RSVPs go first.
 pub(crate) struct OldTurn {
+    urgent: Arc<watch::Sender<Urgent>>,
     way: GiveWay,
     queue: Arc<tokio::sync::Mutex<()>>,
     until: Instant,
 }
 
 impl OldTurn {
-    /// Lasts until the guard is dropped.
-    pub(crate) async fn take(self) -> tokio::sync::OwnedMutexGuard<()> {
+    /// Lasts until the guards are dropped.
+    pub(crate) async fn take(self) -> (tokio::sync::OwnedMutexGuard<()>, Urgency) {
+        let waits = Urgency::acknowledgement(&self.urgent);
         loop {
             let _ = tokio::time::timeout_at(self.until, self.way.clear()).await;
             let turn = Arc::clone(&self.queue).lock_owned().await;
             if self.way.is_clear() || Instant::now() >= self.until {
-                return turn;
+                return (turn, waits);
             }
         }
     }
@@ -107,9 +109,15 @@ struct Accepted {
 }
 
 /// Counts in [`Urgent`] for as long as it lives.
-struct Urgency {
+pub(crate) struct Urgency {
     urgent: Arc<watch::Sender<Urgent>>,
-    member: Option<u64>,
+    counts: Counts,
+}
+
+enum Counts {
+    Work,
+    Acknowledgement,
+    Member(u64),
 }
 
 impl Urgency {
@@ -117,7 +125,15 @@ impl Urgency {
         urgent.send_modify(|urgent| urgent.work += 1);
         Self {
             urgent: Arc::clone(urgent),
-            member: None,
+            counts: Counts::Work,
+        }
+    }
+
+    fn acknowledgement(urgent: &Arc<watch::Sender<Urgent>>) -> Self {
+        urgent.send_modify(|urgent| urgent.acknowledgements += 1);
+        Self {
+            urgent: Arc::clone(urgent),
+            counts: Counts::Acknowledgement,
         }
     }
 
@@ -126,7 +142,7 @@ impl Urgency {
         urgent.send_modify(|urgent| *urgent.members.entry(member).or_default() += 1);
         Self {
             urgent: Arc::clone(urgent),
-            member: Some(member),
+            counts: Counts::Member(member),
         }
     }
 }
@@ -134,9 +150,16 @@ impl Urgency {
 impl Drop for Urgency {
     fn drop(&mut self) {
         self.urgent.send_modify(|urgent| {
-            let Some(member) = self.member else {
-                urgent.work -= 1;
-                return;
+            let member = match self.counts {
+                Counts::Work => {
+                    urgent.work -= 1;
+                    return;
+                }
+                Counts::Acknowledgement => {
+                    urgent.acknowledgements -= 1;
+                    return;
+                }
+                Counts::Member(member) => member,
             };
             if let Some(count) = urgent.members.get_mut(&member) {
                 *count -= 1;
@@ -242,7 +265,8 @@ impl RsvpLines {
         match (old, member.zip(after.clone())) {
             (true, _) => {
                 let turn = Turn::Old(OldTurn {
-                    way: GiveWay::new(self.urgent.subscribe(), member),
+                    urgent: Arc::clone(&self.urgent),
+                    way: GiveWay::new(self.urgent.subscribe(), member).acknowledging(),
                     queue: Arc::clone(&self.old_acks),
                     until: expires - OLD_ACK_MARGIN,
                 });

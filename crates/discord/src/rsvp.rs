@@ -37,6 +37,9 @@ use crate::{
 #[derive(Debug, Default)]
 pub struct Urgent {
     pub work: usize,
+    /// Presses that wait for their acknowledgement and give way only to `work`. Discord
+    /// forgets them soon, so everything else gives way to them too.
+    pub acknowledgements: usize,
     /// How much urgent work waits for what these members pressed before.
     pub members: HashMap<u64, usize>,
 }
@@ -46,6 +49,7 @@ pub struct Urgent {
 pub struct GiveWay {
     urgent: watch::Receiver<Urgent>,
     member: Option<u64>,
+    acknowledges: bool,
 }
 
 /// Steady or stuck urgent work slows the rest down to one step in this time. Discord
@@ -57,12 +61,27 @@ const LOCKED_RETRY: Duration = Duration::from_millis(250);
 impl GiveWay {
     #[must_use]
     pub fn new(urgent: watch::Receiver<Urgent>, member: Option<u64>) -> Self {
-        Self { urgent, member }
+        Self {
+            urgent,
+            member,
+            acknowledges: false,
+        }
+    }
+
+    /// For an acknowledgement, which does not wait for others.
+    #[must_use]
+    pub fn acknowledging(self) -> Self {
+        Self {
+            acknowledges: true,
+            ..self
+        }
     }
 
     fn may_go(&self, urgent: &Urgent) -> bool {
         let member = self.member.as_ref();
-        urgent.work == 0 || member.is_some_and(|member| urgent.members.contains_key(member))
+        let first = self.acknowledges || urgent.acknowledgements == 0;
+        (urgent.work == 0 && first)
+            || member.is_some_and(|member| urgent.members.contains_key(member))
     }
 
     #[must_use]

@@ -3668,8 +3668,8 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   Discord tells the member that it failed. Without a full queue the bot acknowledges
   presses as it reads them. RSVPs finish one after another. Those from the old session
   have a line of their own and give way, so one from the new session does not wait for
-  them, even if one of them hangs. Their acknowledgements give way too, for up to 1.5
-  seconds. The exception is a member who pressed on both
+  them, even if one of them hangs. Their acknowledgements give way too, for up to
+  one second. The exception is a member who pressed on both
   sessions: the new press is acknowledged only once the old one is finished, and fails
   if that takes longer than three seconds.
 
