@@ -74,15 +74,17 @@ const PACES: [Pace; 6] = [
 ];
 
 struct Bot {
+    guild: u64,
     store: GatewaySessionStore,
     session: &'static str,
     sequence: u64,
 }
 
 impl Bot {
-    fn new(pool: &PgPool, session: &'static str) -> Self {
+    fn new(pool: &PgPool, guild: u64, session: &'static str) -> Self {
         Self {
-            store: GatewaySessionStore::new(pool.clone(), GUILD.to_string(), 0),
+            guild,
+            store: GatewaySessionStore::new(pool.clone(), guild.to_string(), 0),
             session,
             sequence: 0,
         }
@@ -139,7 +141,7 @@ impl Bot {
             Leave => (EventType::MemberLeave, received_ms, "Goodbye"),
         };
         let event = FunnelEvent {
-            guild_id: GUILD,
+            guild_id: self.guild,
             member_id: Some(MEMBER),
             event_type,
             occurred_at: format_iso_millis(at_ms),
@@ -153,7 +155,8 @@ impl Bot {
             events: vec![event],
             ..Default::default()
         };
-        let job = format!(r#"{{"{kind}":{{"guild_id":{GUILD},"member_id":{MEMBER}}}}}"#);
+        let guild = self.guild;
+        let job = format!(r#"{{"{kind}":{{"guild_id":{guild},"member_id":{MEMBER}}}}}"#);
         self.save(received_ms, batch, Some(job)).await
     }
 }
@@ -178,10 +181,10 @@ async fn database() -> Option<TestDatabase> {
 }
 
 /// Discord refused the RESUME of the new bot, and it has saved READY.
-async fn two_bots(pool: &PgPool) -> [Bot; 2] {
-    let mut old = Bot::new(pool, "old");
+async fn two_bots(pool: &PgPool, guild: u64) -> [Bot; 2] {
+    let mut old = Bot::new(pool, guild, "old");
     old.nothing(T - 2_000).await;
-    let mut new = Bot::new(pool, "new");
+    let mut new = Bot::new(pool, guild, "new");
     assert!(new.store.load_for_boot().await.unwrap().0.is_some());
     new.store.session_ended().await.unwrap();
     new.nothing(T - 1_000).await;
@@ -189,15 +192,16 @@ async fn two_bots(pool: &PgPool) -> [Bot; 2] {
 }
 
 /// Joins, leaves, queued jobs, and when the member joined, if they are here.
-async fn stored(pool: &PgPool) -> (i64, i64, i64, Option<i64>) {
+async fn stored(pool: &PgPool, guild: u64) -> (i64, i64, i64, Option<i64>) {
     sqlx::query_as(
         "SELECT count(*) FILTER (WHERE event_type = 'member_join'),
                 count(*) FILTER (WHERE event_type = 'member_leave'),
-                (SELECT count(*) FROM gateway_onboarding_jobs),
+                (SELECT count(*) FROM gateway_onboarding_jobs WHERE guild_id = $1),
                 (SELECT (extract(epoch FROM joined_at) * 1000)::bigint FROM members
-                 WHERE left_at IS NULL AND joined_at IS NOT NULL)
-         FROM events",
+                 WHERE guild_id = $1 AND left_at IS NULL AND joined_at IS NOT NULL)
+         FROM events WHERE guild_id = $1",
     )
+    .bind(guild.to_string())
     .fetch_one(pool)
     .await
     .unwrap()
@@ -232,14 +236,10 @@ async fn each_counts_once(history: &[Did]) {
         let right = (count(Join), count(Leave), history.len() as i64, here);
         for before_list in 0..=history.len() {
             for order in orders(history.len(), history.len() - before_list + 1) {
-                sqlx::raw_sql(
-                    "TRUNCATE events, members, gateway_sessions, gateway_onboarding_jobs CASCADE;
-                     DELETE FROM backfill_cursors",
-                )
-                .execute(pool)
-                .await
-                .unwrap();
-                let [mut old, mut new] = two_bots(pool).await;
+                // Each case has a server of its own.
+                cases += 1;
+                let guild = GUILD + cases;
+                let [mut old, mut new] = two_bots(pool, guild).await;
                 let (mut next_old, mut next_new) = (0, None);
                 for is_old in &order {
                     let (bot, event, received) = if *is_old {
@@ -258,8 +258,7 @@ async fn each_counts_once(history: &[Did]) {
                         .await
                         .unwrap();
                 }
-                cases += 1;
-                let found = stored(pool).await;
+                let found = stored(pool, guild).await;
                 if found != right {
                     wrong.push(format!(
                         "{pace:?}, list before event {before_list}, old bot {order:?}: {found:?}"
@@ -316,7 +315,7 @@ async fn two_joins_with_a_short_stay_both_count() {
 #[tokio::test]
 async fn the_old_bot_stops_saving_joins_and_leaves_after_the_list() {
     let Some(db) = database().await else { return };
-    let [mut old, mut new] = two_bots(db.pool()).await;
+    let [mut old, mut new] = two_bots(db.pool(), GUILD).await;
     let minute = 60_000;
     // However long the list takes.
     assert!(old.member(Leave, 0, T + minute, None).await.unwrap());
@@ -340,7 +339,7 @@ async fn the_old_bot_stops_saving_joins_and_leaves_after_the_list() {
 #[tokio::test]
 async fn one_bot_alone_compares_nothing() {
     let Some(db) = database().await else { return };
-    let mut bot = Bot::new(db.pool(), "only");
+    let mut bot = Bot::new(db.pool(), GUILD, "only");
     bot.nothing(T).await;
     bot.list(T + 1).await;
     for received in [T + 1_000, T + 2_000] {
@@ -351,6 +350,6 @@ async fn one_bot_alone_compares_nothing() {
         .await
         .unwrap();
     assert_eq!(notes, 0, "nobody has to know about the list");
-    assert_eq!(stored(db.pool()).await.1, 2);
+    assert_eq!(stored(db.pool(), GUILD).await.1, 2);
     db.close().await.expect("drop only the owned test database");
 }
