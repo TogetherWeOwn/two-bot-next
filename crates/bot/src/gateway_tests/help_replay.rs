@@ -4,6 +4,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use two_bot_core::metrics::Metrics;
+
 use super::*;
 
 const HELP: &str = "60";
@@ -71,14 +73,34 @@ async fn discord(first: First, callbacks: Arc<Mutex<Callbacks>>) -> MockRest {
 }
 
 /// Boot like production: the command list is published before the gateway connects.
-async fn start(db: &TestDb, rest: &MockRest) -> Arc<crate::command_runtime::CommandRuntime> {
+/// Each start counts from zero, like a new process.
+async fn start(
+    db: &TestDb,
+    rest: &MockRest,
+) -> (
+    Arc<crate::command_runtime::CommandRuntime>,
+    &'static Metrics,
+) {
     let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(rest.origin())).unwrap();
     let config = GatewayCommandConfig::from_map_for_activation(2222, &vars(Some("0")), true);
     let commands = GatewayCommands::bootstrap(db.pool.clone(), executor, config.unwrap());
     let commands = commands.await.expect("bootstrap context");
     let published = commands.publish_registry_checked(Some(1111)).await;
     published.expect("command list");
-    commands
+    let metrics: &'static Metrics = Box::leak(Box::default());
+    assert!(commands.interaction_ack_metrics.set(metrics).is_ok());
+    (commands, metrics)
+}
+
+/// `/help` counts of one process: handled, errored, missed_3s_deadline.
+fn counts(metrics: &Metrics) -> [u64; 3] {
+    let text = metrics.render(None);
+    ["handled", "errored", "missed_3s_deadline"].map(|outcome| {
+        let series =
+            format!("two_bot_command_invocations_total{{command=\"help\",outcome=\"{outcome}\"}} ");
+        let line = text.lines().find_map(|line| line.strip_prefix(&series));
+        line.expect("help series").parse().unwrap()
+    })
 }
 
 struct Seen {
@@ -86,6 +108,8 @@ struct Seen {
     visible: usize,
     /// `outcome/error_class` of each completion line of the one `/help`.
     completions: Vec<String>,
+    /// Counts of the first and the second process.
+    counts: [[u64; 3]; 2],
 }
 
 /// Answer one `/help`, die before its position is saved, resume and get it again.
@@ -121,7 +145,7 @@ async fn killed_before_its_position_is_saved(options: Value, first: First) -> Se
     let rest = discord(first, callbacks.clone()).await;
     let db = TestDb::new().await;
 
-    let commands = start(&db, &rest).await;
+    let (commands, before) = start(&db, &rest).await;
     let mut gateway = CommandGateway::start(45000).await;
     let (runner, state) = spawn_runner_with_commands(&db, &gateway.url, Some(commands)).await;
     gateway.authentication().await;
@@ -160,7 +184,7 @@ async fn killed_before_its_position_is_saved(options: Value, first: First) -> Se
     gateway.stop().await;
     assert_eq!(db.store.load().await.unwrap().unwrap().sequence, 1);
 
-    let commands = start(&db, &rest).await;
+    let (commands, after) = start(&db, &rest).await;
     let mut gateway = CommandGateway::start(45000).await;
     let (runner, _state) = spawn_runner_with_commands(&db, &gateway.url, Some(commands)).await;
     let resume = gateway.authentication().await;
@@ -177,16 +201,22 @@ async fn killed_before_its_position_is_saved(options: Value, first: First) -> Se
         statuses: callbacks.statuses.clone(),
         visible: callbacks.visible,
         completions,
+        counts: [counts(before), counts(after)],
     }
 }
 
-async fn check(first: First, statuses: [u16; 2], completions: [&str; 2]) {
+async fn check(first: First, statuses: [u16; 2], completions: [&str; 2], counts: [[u64; 3]; 2]) {
     let focused = json!([{"name": "command", "type": 3, "value": "help"}]);
     for options in [json!([]), focused] {
         let seen = killed_before_its_position_is_saved(options.clone(), first).await;
         assert_eq!(seen.visible, 1, "replies the member sees, {options}");
         assert_eq!(seen.statuses, statuses, "callback attempts, {options}");
-        assert_eq!(seen.completions, completions, "{options}");
+        let logged: Vec<&str> = seen.completions.iter().map(String::as_str).collect();
+        assert_eq!(
+            (logged, seen.counts),
+            (completions.to_vec(), counts),
+            "{options}"
+        );
     }
 }
 
@@ -196,6 +226,7 @@ async fn a_repeat_of_an_answered_help_is_not_logged_as_a_failure() {
         First::Confirmed,
         [204, 400],
         ["ok/none", "already_answered/none"],
+        [[1, 0, 0], [0, 0, 0]],
     )
     .await;
 }
@@ -206,6 +237,7 @@ async fn a_repeat_shows_that_an_unconfirmed_help_reply_arrived() {
         First::ShownUnconfirmed,
         [500, 400],
         ["failed/help_delivery", "already_answered/none"],
+        [[0, 1, 1], [0, 0, 0]],
     )
     .await;
 }
@@ -214,6 +246,7 @@ async fn a_repeat_shows_that_an_unconfirmed_help_reply_arrived() {
 #[tokio::test]
 async fn a_repeat_answers_a_help_whose_first_reply_was_lost() {
     let completions = ["failed/help_delivery", "ok/none"];
-    check(First::LostUnconfirmed, [500, 204], completions).await;
-    check(First::Invalid, [400, 204], completions).await;
+    let counts = [[0, 1, 1], [1, 0, 0]];
+    check(First::LostUnconfirmed, [500, 204], completions, counts).await;
+    check(First::Invalid, [400, 204], completions, counts).await;
 }
