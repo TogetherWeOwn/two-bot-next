@@ -156,6 +156,35 @@ async fn conflict_or_lost_ack_requires_a_new_covering_baseline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_refused_member_list_keeps_the_baseline_open_until_the_second_answer() {
+    let wait = Duration::from_secs(30);
+    for (postponed, published) in [(None, false), (Some("other"), false), (Some("own"), true)] {
+        let (mut live, _receiver) = LiveGateway::for_guild(GUILD, FakeWatermark::new(0));
+        receive(&mut live, READY);
+        let nonce = begin(&mut live);
+        if let Some(whose) = postponed {
+            let refused = if whose == "own" { &nonce } else { whose };
+            live.postpone_member_list(refused, Instant::now() + wait);
+        }
+        tokio::time::advance(wait + Duration::from_secs(1)).await;
+        receive(&mut live, VOICE);
+        complete(&mut live, &nonce);
+        assert_eq!(active(&live).is_some(), published, "{postponed:?}");
+
+        // The second answer has as long as the first one had.
+        if !published {
+            continue;
+        }
+        let nonce = begin(&mut live);
+        live.postpone_member_list(&nonce, Instant::now() + wait);
+        tokio::time::advance(wait + BASELINE_TIMEOUT).await;
+        receive(&mut live, VOICE);
+        complete(&mut live, &nonce);
+        assert!(active(&live).is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn voice_only_is_encoded_once_in_receive_order_and_retried_unchanged() {
     let (mut live, receiver) = LiveGateway::for_guild(GUILD, FakeWatermark::new(38));
     receive(&mut live, VOICE);

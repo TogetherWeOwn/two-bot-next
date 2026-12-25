@@ -199,6 +199,8 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `live_feed_down` | The first failed post after a good one; `reason` is `rejected`, `unavailable` or `timeout`. Retries go on without more lines |
 | `live_feed_restored` | A post was accepted again; `failures` |
 | `live_feed_too_large` | More rooms or people than the contract allows; nothing is posted |
+| `gateway_request_refused` | Discord sent `RATE_LIMITED`; `opcode` of the refused request (8 is the member list), `wait_ms` until Discord takes it again, and `asks_again`, which is true when the bot repeats it then |
+| `member_list_request_failed` | The member list request could not be handed to the gateway connection |
 | `http_listening` | Listener bound; `addr` (bind address only) |
 | `startup_phase_finished` | Boot step finished; `startup_phase` and monotonic `duration_ms` |
 | `command_registry_published` | Discord stored the guild command set; `count`, and `/music`'s `music_subcommands` and `music_lyrics`, read from its receipt |
