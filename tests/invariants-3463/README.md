@@ -90,7 +90,7 @@ Use a disposable Linux machine with Docker, Rust, Node 22, Python 3.12 and `psql
 
 ```sh
 cd tests/invariants-3463
-./run.sh check /tmp/check       # every rule, 10 to 15 minutes after the first build
+./run.sh check /tmp/check       # every rule, about 15 minutes
 ./run.sh suite /tmp/suite       # today's whole suite, set up like CI
 ./run.sh compare /tmp/compare   # one slip per rule, about 4 hours
 python3 inventory.py > evidence/inventory.tsv
@@ -104,8 +104,10 @@ row and remove its message.
 
 - On `8110ad0bb` the whole suite gives the same counts without this folder (2 runs) and with it (3 runs). Nothing failed.
   [suites.tsv](evidence/suites.tsv) has the counts.
-- `check` ran 3 times on the final code, on 3 machines of the same size. The verdicts and the 44,967,383 cases were the
-  same each time.
+- `check` ran once on `0162cca1a` in 15 minutes, with 47,358,587 cases. On `8110ad0bb` it ran 3 times, on 3 machines of
+  the same size, and gave the same verdicts and cases each time.
+- With the 3 fixes undone, their 3 checks fail again. The 5 slips in `queue.rs` were rewritten for the current code, and
+  each is noticed by the check of its own rule.
 - Deleting the folder gives back main's exact tree. `git write-tree` returns `8cc062319f` for both.
 
 ## What the proofs rest on

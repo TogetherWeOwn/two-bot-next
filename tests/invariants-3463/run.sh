@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prove the rules, replay the broken ones, and compare with today's tests.
 #
-#   run.sh check OUT      every rule in claims.tsv against this checkout, 10 to 15 minutes after the first build
+#   run.sh check OUT      every rule in claims.tsv against this checkout, about 15 minutes
 #   run.sh suite OUT      today's whole test suite against this checkout, or against the one in $TREE
 #   run.sh compare OUT    one slip per rule: which does today's suite notice, which do the new checks notice?
 #

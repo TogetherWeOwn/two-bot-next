@@ -37,7 +37,7 @@ level_total_is_the_sum_of_its_awards	bounded	ok	ok	9330
 decay_is_the_same_however_the_weeks_are_split	bounded	ok	ok	129024
 seasons_change_only_on_a_monday_and_never_repeat	universal	ok	ok	84006
 stored_times_round_trip_and_sort_as_text	universal	ok	ok	6124994
-time_zones_match_the_iana_database_until_2037	universal	ok	ok	21459168
+time_zones_match_the_iana_database_until_2037	universal	ok	ok	21879936
 repeating_post_is_never_early_and_never_twice	bounded	ok	ok	240004
 exact_schedule_id_always_resolves	bounded	ok	ok	1024
 schedule_list_shows_every_row_once_in_order	bounded	ok	ok	15488
@@ -61,7 +61,7 @@ leave_report_counts_every_joined_member_once	bounded	ok	ok	336
 next_event_is_the_next_sunday_at_8pm_in_new_york	bounded	ok	ok	421875
 game_menu_leaves_exactly_the_picked_games	bounded	ok	ok	131072
 role_panel_leaves_exactly_what_was_picked	bounded	ok	ok	224
-ticket_channel_is_deleted_only_after_its_transcript_is_saved	bounded	ok	ok	1948716
+ticket_channel_is_deleted_only_after_its_transcript_is_saved	bounded	ok	ok	3897432
 feed_post_fits_and_keeps_its_whole_link	bounded	ok	ok	90000
 feed_poll_never_overlaps_or_runs_early	bounded	ok	ok	2015538
 feed_item_is_posted_once	bounded	ok	ok	37448
@@ -69,14 +69,13 @@ event_answer_is_the_last_one_each_member_gave	bounded	ok	ok	7380
 room_changes_happen_in_order_and_none_is_lost	bounded	ok	ok	1111110
 room_is_renamed_every_five_minutes_at_most_and_ends_with_the_last_name	bounded	ok	ok	2015538
 command_list_shows_every_command_once_in_order	bounded	ok	ok	1936
+extended_giveaway_is_not_drawn_before_its_new_end	bounded	ok	ok	120
+welcome_says_happening_now_only_during_the_event	bounded	ok	ok	21600
 event_reminder_goes_out_before_each_start	broken	FAILED	FAILED	-
-extended_giveaway_is_not_drawn_before_its_new_end	broken	FAILED	FAILED	-
 daily_post_keeps_its_time_of_day	broken	FAILED	FAILED	-
 quiet_member_is_flagged_once_per_quiet_spell	broken	FAILED	FAILED	-
 sticky_ends_up_below_the_last_message	broken	FAILED	FAILED	-
 group_card_shows_every_role	broken	FAILED	FAILED	-
 leave_report_never_counts_a_present_member_as_gone	broken	FAILED	FAILED	-
 queue_member_never_holds_the_same_song_twice	broken	FAILED	FAILED	-
-winnipeg_rooms_show_the_right_hour	broken	FAILED	FAILED	-
-welcome_says_happening_now_only_during_the_event	broken	FAILED	FAILED	-
 failed_room_rename_is_tried_again	broken	FAILED	FAILED	-

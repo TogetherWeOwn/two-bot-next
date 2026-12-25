@@ -8,7 +8,8 @@
     mutants.py swap ID FILE    make one slip in FILE for good, for the proofs
 
 In each slip the text inside ⟦ ⟧ is replaced. `sql:` marks text inside an SQL string. All slips were
-written before either side ran. Nothing may notice the `harmless-*` controls.
+written before either side ran. Those in queue.rs were later rewritten for new code. Nothing may notice the
+`harmless-*` controls.
 """
 import sys
 from pathlib import Path
