@@ -463,23 +463,22 @@ async fn a_join_whose_own_edit_failed_is_shown_later() {
 #[tokio::test]
 async fn a_staff_edit_whose_refresh_failed_is_shown_by_the_next_sweep() {
     let start = start_line(NEW_TIME);
-    let cases: [(fn() -> LfgRequest, &str); 3] = [
-        (retitle, "Renamed raid"),
-        (reschedule, &start),
-        (add_seats, "**Tank** 0/3"),
-    ];
-    for (request, shown) in cases {
+    for (request, repeated, shown) in [
+        (retitle(), retitle(), "Renamed raid"),
+        (reschedule(), reschedule(), start.as_str()),
+        (add_seats(), add_seats(), "**Tank** 0/3"),
+    ] {
         let bot = Fixture::new(Some(CARD)).await;
         bot.answer_edits_with(500);
         let executor = governed(bot.db.pool(), bot.rest.origin());
         let service = LfgInteractions::new(bot.db.pool().clone());
         let id = BOT.parse().unwrap();
-        let saved = service.execute(&executor, request(), GUILD, STAFF, CLICK, id);
+        let saved = service.execute(&executor, request, GUILD, STAFF, CLICK, id);
         let reply = saved.await.unwrap();
         assert!(reply.contains("could not be refreshed"), "{reply}");
         bot.answer_edits_with(200);
         free_send_lane(bot.db.pool()).await;
-        let again = service.execute(&executor, request(), GUILD, STAFF, CLICK + 1, id);
+        let again = service.execute(&executor, repeated, GUILD, STAFF, CLICK + 1, id);
         let reply = again.await.unwrap();
         assert!(reply.contains("unchanged"), "{reply}");
         assert_eq!(bot.edits().len(), 1, "{shown}: only the refused edit");
