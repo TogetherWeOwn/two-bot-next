@@ -17,6 +17,8 @@
 
 #![cfg(test)]
 
+#[path = "event_tools_reschedule_tests.rs"]
+mod event_tools_reschedule_tests;
 #[path = "feed_read_strict_decode_acceptance_tests.rs"]
 mod feed_read_strict_decode_acceptance_tests;
 #[path = "feed_sticky_strict_decode_acceptance_tests.rs"]
@@ -6972,8 +6974,16 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
             ..RestResponse::status(201)
         },
         RestResponse {
+            body: Some(response.to_string()),
+            ..RestResponse::status(200)
+        },
+        RestResponse {
             body: Some(unmirrored.to_string()),
             ..RestResponse::status(201)
+        },
+        RestResponse {
+            body: Some(unmirrored.to_string()),
+            ..RestResponse::status(200)
         },
         RestResponse::status(201),
     ])
@@ -7031,7 +7041,8 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     retry.id = Id::new(7000);
     assert_eq!(submit(&retry).await.unwrap(), receipt);
     let requests = mock.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].method, "GET");
     let path = format!("/api/v10/guilds/{GUILD}/scheduled-events");
     assert_eq!(requests[2].path, path);
     let body: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
@@ -7064,7 +7075,7 @@ async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
             .expect_err("unconfirmed event")
             .contains("Check Discord Events"));
     }
-    assert_eq!(mock.requests().len(), 5);
+    assert_eq!(mock.requests().len(), 7);
 
     mock.shutdown().await;
     db.close().await;
