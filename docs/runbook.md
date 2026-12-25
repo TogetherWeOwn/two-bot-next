@@ -3656,7 +3656,10 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   have happened (`unobserved_ms`). An RSVP that was acknowledged but not finished
   (`unfinished_rsvps` in `gateway_refresh_started`) is lost if the bot dies then. So
   is an acknowledged press from the new session that is not finished, if the bot dies
-  before the writer has saved the end of the old one: the next start resumes that.
+  before the start of that session is saved: the next start resumes the old one. The
+  bot therefore does not acknowledge a press that it only reached by reading past a
+  full queue until the new session is saved or the press has a place in the queue. If
+  that takes more than three seconds, Discord tells the member that it failed.
 
 Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
 only gaps inside one session and those skipped events.

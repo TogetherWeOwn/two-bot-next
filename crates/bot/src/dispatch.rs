@@ -101,16 +101,38 @@ impl<T> DispatchWorker<T> {
 /// Lets [`dispatch_reading_ahead`] read past a full queue for as long as a
 /// [`ReadingAhead`] exists, and after that until the worker has caught up.
 #[derive(Clone, Default)]
-pub struct ReadAhead(Arc<AtomicUsize>);
+pub struct ReadAhead {
+    readers: Arc<AtomicUsize>,
+    held: Arc<watch::Sender<Held>>,
+}
+
+/// How many events ever had to wait for room in the queue, and got it.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    joined: u64,
+    left: u64,
+}
 
 impl ReadAhead {
     pub fn start(&self) -> ReadingAhead {
-        self.0.fetch_add(1, Ordering::AcqRel);
+        self.readers.fetch_add(1, Ordering::AcqRel);
         ReadingAhead(self.clone())
     }
 
     fn active(&self) -> bool {
-        self.0.load(Ordering::Acquire) > 0
+        self.readers.load(Ordering::Acquire) > 0
+    }
+
+    /// For the event that reception is reading now: resolves once it would also
+    /// have been read without reading ahead. `None`: it would be read now.
+    pub fn turn(&self) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let mut held = self.held.subscribe();
+        let Held { joined, left } = *held.borrow_and_update();
+        (left < joined).then_some(async move {
+            if held.wait_for(|held| held.left >= joined).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
     }
 }
 
@@ -118,7 +140,7 @@ pub struct ReadingAhead(ReadAhead);
 
 impl Drop for ReadingAhead {
     fn drop(&mut self) {
-        self.0 .0.fetch_sub(1, Ordering::AcqRel);
+        self.0.readers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -252,16 +274,21 @@ where
                     break Err("dispatch worker unavailable");
                 };
                 slot.send(event);
+                read_ahead.held.send_modify(|held| held.left += 1);
             }
             item = stream.next(), if held.len() < room => {
                 let Some(event) = item else { break Ok(()) };
-                if !held.is_empty() {
-                    held.push_back(event);
-                    continue;
-                }
-                match tx.try_send(event) {
+                let event = if held.is_empty() {
+                    tx.try_send(event)
+                } else {
+                    Err(mpsc::error::TrySendError::Full(event))
+                };
+                match event {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(event)) => held.push_back(event),
+                    Err(mpsc::error::TrySendError::Full(event)) => {
+                        held.push_back(event);
+                        read_ahead.held.send_modify(|held| held.joined += 1);
+                    }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         break Err("dispatch worker unavailable");
                     }
@@ -282,6 +309,7 @@ where
                     if tx.send(event).await.is_err() {
                         break;
                     }
+                    read_ahead.held.send_modify(|held| held.left += 1);
                 }
             })
             .await;
@@ -493,6 +521,24 @@ mod tests {
         stop.send(()).unwrap();
         assert_eq!(task.await.unwrap(), Ok(()));
         assert_eq!(*ran.lock().unwrap(), (0..sent).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_read_early_has_its_turn_once_those_before_it_are_queued() {
+        let read_ahead = ReadAhead::default();
+        let _reading = read_ahead.start();
+        assert!(read_ahead.turn().is_none(), "nothing is held");
+        let stuck = stuck_worker(10, read_ahead.clone());
+        reads_exactly(&stuck.read, 10).await;
+        let mut turn = Box::pin(read_ahead.turn().expect("others are held"));
+        assert!(futures_util::poll!(&mut turn).is_pending());
+        stuck.release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .expect("those before it are queued");
+        assert!(read_ahead.turn().is_none());
+        stuck.stop.send(()).unwrap();
+        assert_eq!(stuck.task.await.unwrap(), Ok(()));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

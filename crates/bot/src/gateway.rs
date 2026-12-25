@@ -1005,6 +1005,33 @@ impl ColdResume {
     }
 }
 
+/// Discord takes no reply to a press after this long.
+const PRESS_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Resolves once the new session of a cold resume is saved, or fails with the writer.
+type SessionSaved = futures_util::future::Shared<tokio::sync::oneshot::Receiver<()>>;
+
+/// Until that session is saved, a crash resumes the old one and nobody replays what
+/// came with the new one. So a press there that reading ahead reached early is
+/// acknowledged only once the session is saved, or once its turn comes as it would
+/// without reading ahead. `false`: too late for Discord, which tells the member.
+async fn may_acknowledge(
+    saved: SessionSaved,
+    turn: impl std::future::Future<Output = ()>,
+    received: tokio::time::Instant,
+) -> bool {
+    let replayable = async {
+        if saved.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        () = replayable => true,
+        () = turn => true,
+        () = tokio::time::sleep_until(received + PRESS_MAX) => false,
+    }
+}
+
 type LifecycleMessage = (Id<GuildMarker>, LifecycleCapture);
 const ACTIVITY_BATCH: usize = 128;
 /// Bound for the optional checkpoint refresh, well inside one heartbeat.
@@ -1332,10 +1359,17 @@ enum ReceivedWork {
         /// Cold RESUME: reception waits for this commit before IDENTIFY.
         committed: Option<tokio::sync::oneshot::Sender<()>>,
         restart_replay: Option<crate::gateway_restart::RestartReplay>,
-        /// Reception reads ahead until this is saved.
-        caught_up: Option<crate::dispatch::ReadingAhead>,
+        refreshed: Option<Refreshed>,
     },
     Failed(sqlx::Error),
+}
+
+/// What waits for a dispatch of the new session of a cold resume to be saved.
+enum Refreshed {
+    /// READY: the presses that reading ahead reached early.
+    Session(tokio::sync::oneshot::Sender<()>),
+    /// The server snapshot: reception reads ahead until then.
+    Snapshot(crate::dispatch::ReadingAhead),
 }
 
 impl ReceivedWork {
@@ -1355,7 +1389,7 @@ impl ReceivedWork {
                 acknowledgement: None,
                 committed: None,
                 restart_replay: None,
-                caught_up: None,
+                refreshed: None,
                 ..
             } if dispatch.completion.is_none()
                 && ((group_messages && matches!(dispatch.event, Event::MessageCreate(_)))
@@ -2313,6 +2347,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_state = Arc::clone(&state);
     let receive_onboarding = onboarding.clone();
     let in_flight_acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let waiting_acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let behind_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let read_ahead = crate::dispatch::ReadAhead::default();
@@ -2350,6 +2385,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             restart,
             None::<ColdResume>,
             None::<crate::dispatch::ReadingAhead>,
+            None::<SessionSaved>,
             live,
             seeding_tick,
             activity_tick,
@@ -2364,6 +2400,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut restart,
             mut bootstrap,
             mut reading_ahead,
+            mut new_session,
             live,
             mut seeding_tick,
             mut activity_tick,
@@ -2379,6 +2416,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let ack_tracker = Arc::clone(&receive_acks);
             let onboarding = receive_onboarding.clone();
             let in_flight_acks = Arc::clone(&in_flight_acks);
+            let waiting_acks = Arc::clone(&waiting_acks);
             let in_flight_rsvp = Arc::clone(&in_flight_rsvp);
             let behind_refresh = Arc::clone(&behind_refresh);
             let read_ahead = receive_ahead.clone();
@@ -2797,6 +2835,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 }
                             }
                         }
+                        let early = || {
+                            let saved = new_session.clone().filter(|saved| saved.peek() != Some(&Ok(())))?;
+                            Some(may_acknowledge(saved, read_ahead.turn()?, received_at))
+                        };
                         if let (Some(runtime), Some(sender), Some(dispatch)) = (interactions.as_ref(), rsvp_sender.as_ref(), dispatch.as_mut()) {
                             if let Event::InteractionCreate(interaction) = &dispatch.event {
                                 let candidate = runtime.is_rsvp_candidate(&interaction.0);
@@ -2818,7 +2860,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                             crate::feed_jobs::live_announcements_with(
                                                 &guild, boot, live.as_ref(),
                                             );
-                                        let acknowledgement = tokio::spawn(async move { runtime.prepare(interaction, announcements_live).await });
+                                        let early = early();
+                                        let acknowledgement = tokio::spawn(async move {
+                                            if let Some(early) = early {
+                                                if !early.await {
+                                                    return Err(two_bot_discord::DiscordError::Timeout);
+                                                }
+                                            }
+                                            runtime.prepare(interaction, announcements_live).await
+                                        });
                                         if let Ok(mut owned) = ack_tracker.lock() {
                                             owned.retain(|handle| !handle.is_finished());
                                             owned.push(acknowledgement.abort_handle());
@@ -2860,15 +2910,22 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 match runtime.resolve_interaction(&interaction.0).map(|resolved| resolved.into_owned()) {
                                     Some(resolved) => {
                                         interaction.0 = resolved.clone();
-                                        let permit = match AckPermit::try_acquire(&in_flight_acks) {
-                                            Some(permit) => permit,
-                                            None => return Err(ingress_capacity_failure()),
-                                        };
+                                        let early = early();
+                                        let acks = if early.is_some() { &waiting_acks } else { &in_flight_acks };
+                                        let permit = AckPermit::try_acquire(acks);
+                                        // Too many waiting for their turn: Discord tells the member.
+                                        if permit.is_none() && early.is_none() {
+                                            return Err(ingress_capacity_failure());
+                                        }
                                         let (send, receive) = tokio::sync::oneshot::channel();
                                         let runtime = Arc::clone(runtime);
                                         tokio::spawn(async move {
-                                            let _permit = permit;
-                                            let confirmed = runtime.acknowledge(&resolved, received_at).await;
+                                            let (ready, received_at) = match early {
+                                                Some(early) => (permit.is_some() && early.await, tokio::time::Instant::now()),
+                                                None => (true, received_at),
+                                            };
+                                            let confirmed = ready && runtime.acknowledge(&resolved, received_at).await;
+                                            drop(permit);
                                             let _ = send.send(confirmed);
                                         });
                                         Some(receive)
@@ -2893,10 +2950,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         } else if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::Resumed)) {
                             reading_ahead = None;
                         }
+                        let mut refreshed = None;
+                        if reading_ahead.is_some() && dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::Ready(_))) {
+                            let (sender, receiver) = tokio::sync::oneshot::channel();
+                            refreshed = Some(Refreshed::Session(sender));
+                            new_session = Some(receiver.shared());
+                        }
                         let snapshot = bootstrap.is_none()
                             && matches!(dispatch.as_ref().map(|d| &d.event), Some(Event::GuildCreate(created))
                                 if created.id().get().to_string() == refresh_store.guild_id());
-                        let caught_up = if snapshot { reading_ahead.take() } else { None };
+                        if snapshot {
+                            refreshed = reading_ahead.take().map(Refreshed::Snapshot);
+                        }
                         let extra_capture = (extra_capture.is_some() || (!activity.is_empty()
                             && !dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))))
                             .then(|| Box::new(GatewayCapture { extra: extra_capture,
@@ -2908,7 +2973,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             liveness.covered()
                                 || dispatch.as_ref().is_some_and(|d| hides_member_events(&d.event, refresh_store.guild_id()))
                         };
-                        return Ok(Some(ReceivedWork::Dispatch { dispatch, foreign_return, edit, lifecycle_message, extra_capture, checkpoint, unverified, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay, caught_up }));
+                        return Ok(Some(ReceivedWork::Dispatch { dispatch, foreign_return, edit, lifecycle_message, extra_capture, checkpoint, unverified, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay, refreshed }));
                     }
                     Ok(None)
                 }.await;
@@ -2924,6 +2989,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     restart,
                     bootstrap,
                     reading_ahead,
+                    new_session,
                     live,
                     seeding_tick,
                     activity_tick,
@@ -3073,7 +3139,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     acknowledgement,
                     committed,
                     restart_replay,
-                    caught_up: _caught_up,
+                    refreshed,
                 } => {
                     if unverified {
                         handle.block_on(checkpoint_io(
@@ -3133,6 +3199,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         group,
                         Some(&*writer_liveness),
                     );
+                    match refreshed {
+                        Some(Refreshed::Session(saved)) if result.is_ok() => {
+                            let _ = saved.send(());
+                        }
+                        Some(Refreshed::Snapshot(reading_ahead)) => drop(reading_ahead),
+                        _ => {}
+                    }
                     if let (Ok(()), Some(membership), Some(guild)) =
                         (&result, &writer_membership, returned)
                     {

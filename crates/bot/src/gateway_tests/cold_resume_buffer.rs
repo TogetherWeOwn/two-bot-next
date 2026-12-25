@@ -1234,7 +1234,6 @@ async fn a_crash_during_the_save_repeats_no_effect() {
         .await;
 }
 
-/// More dispatches than the bot can keep up with do not hold up the new session.
 /// The process dies while the writer stands still before the end of the old session.
 /// The next one resumes that session, so nobody replays what came with the new one.
 /// A press there that waited behind a full queue has no acknowledgement, and Discord
@@ -1264,6 +1263,7 @@ async fn a_crash_before_the_new_session_is_saved_abandons_no_acknowledged_press(
     });
     // Discord takes no acknowledgement after three seconds.
     tokio::time::sleep(Duration::from_secs(3)).await;
+    down.answered(301..=301).await;
     assert_eq!(down.saved_sequence().await, 11, "the writer stands still");
     down.crash(bot, [stuck, unfinished]).await;
     let memory = Memory::cold(&down.db);
@@ -1286,6 +1286,7 @@ async fn a_crash_before_the_new_session_is_saved_abandons_no_acknowledged_press(
     down.close().await;
 }
 
+/// More dispatches than the bot can keep up with do not hold up the new session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steady_input_does_not_postpone_the_new_session() {
     let down = Down::new().await;
@@ -1438,15 +1439,17 @@ async fn a_full_queue_during_the_save_does_not_hold_up_a_press() {
 }
 
 /// RESUMED is saved, and then the writer stands still behind a full queue. The bot
-/// still reads the old session to its end, opens the new one, and acknowledges the
-/// presses there. When the writer goes on, nothing is missing and all is in order.
+/// still reads the old session to its end, acknowledges the press there, and opens
+/// the new one. A press there waits: a crash now would lose it. When the writer goes
+/// on in time, nothing is missing and all is in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_writer_that_stands_still_holds_up_neither_the_switch_nor_a_press() {
     let down = Down::alone().await;
     down.log_checkpoints().await;
     let memory = Memory::cold(&down.db);
     let (bot, [hold, stuck]) = down.start_with_a_stuck_writer(&memory).await;
-    let crowd = 2 * crate::dispatch::DISPATCH_BACKLOG as u64;
+    // More than the queue takes, but soon saved: the press must still be in time.
+    let crowd = crate::dispatch::DISPATCH_BACKLOG as u64 + 16;
     down.discord.change(|world| {
         for id in 0..crowd {
             world.say(0, 1_000 + id);
@@ -1457,14 +1460,15 @@ async fn a_writer_that_stands_still_holds_up_neither_the_switch_nor_a_press() {
     hold.rollback().await.unwrap();
     until("the new session", || down.discord.identifies() == 2).await;
     down.discord.change(|world| {
-        for id in 0..crowd {
+        for id in 0..16 {
             world.say(1, 2_000 + id);
         }
         world.press(1, 302..=302);
         world.join(1, 627);
     });
     down.acknowledged(301).await;
-    down.acknowledged(302).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!answers(&down.rest).contains_key(&302), "a crash loses it");
     assert!(down.saved_sequence().await <= 11, "the writer stands still");
     stuck.rollback().await.unwrap();
     memory.recovered().await;
