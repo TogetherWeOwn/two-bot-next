@@ -1291,6 +1291,33 @@ fi
                 self.assertIn("feat/child", git(remote, "branch", "--list", "feat/child").stdout)
                 self.assertEqual(git(repo, "for-each-ref", "refs/two-bot-prepush").stdout, "")
 
+    def test_prepush_refuses_a_branch_that_moves_during_the_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, remote = self.make_synthetic_repo(td)
+            git(repo, "config", "core.hooksPath", ".githooks")
+            git(repo, "checkout", "-q", "-b", "feat/later")
+            (repo / "src/lib.rs").write_text("pub fn later() {}\n", encoding="utf-8")
+            git(repo, "commit", "-q", "--no-verify", "-a", "-m", "later")
+            later = git(repo, "rev-parse", "HEAD").stdout.strip()
+            git(repo, "branch", "feat/moves", "main")
+            bin_dir = self.make_stub_bin(
+                td,
+                f"""#!/usr/bin/env bash
+if [ "${{1:-}}" = "metadata" ]; then
+  git --git-dir={repo}/.git update-ref refs/heads/feat/moves {later}
+  printf '{{"packages":[{{"name":"demo"}}]}}\\n'
+fi
+""",
+            )
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}", "TWO_BOT_BASE_REF": "none"})
+
+            moved = git(repo, "push", "origin", "feat/moves", env=env, check=False)
+            self.assertNotEqual(moved.returncode, 0, moved.stderr)
+            self.assertEqual(git(remote, "branch", "--list", "feat/moves").stdout.strip(), "")
+
+            git(repo, "push", "-q", "origin", "feat/moves", env=env)
+            self.assertEqual(git(remote, "rev-parse", "feat/moves").stdout.strip(), later)
+
     def test_prepush_trial_merge_ignores_git_trace_output(self):
         with tempfile.TemporaryDirectory() as td:
             repo, _ = self.make_synthetic_repo(td)
