@@ -222,12 +222,13 @@ pub fn classify_leave_gaps(
 
     for ((guild_id, member_id), (guild, times)) in joins_by_member {
         let key = (guild_id.clone(), member_id.clone());
-        if left_members.contains(&key) {
-            result.resolved += 1;
-            continue;
-        }
+        // The roster is current. A leave row only says they left once.
         if on_roster.contains(&key) {
             result.present += 1;
+            continue;
+        }
+        if left_members.contains(&key) {
+            result.resolved += 1;
             continue;
         }
         let mut times = times;
