@@ -237,11 +237,13 @@ async function playing(t: TestContext) {
     TWO_BOT: { fetch: async () => Response.json({ presence: room.presence }) },
     MUSIC_BOT: { getByName: () => player },
   });
-  const grant = await music.lease(GUILD, A) as { identity: number; epoch: number };
-  await player.launch({ guild: GUILD, channel: A, ...grant });
-  const send = async (body: unknown) => {
+  const launch = async () => player.launch({ guild: GUILD, channel: A, ...await music.lease(GUILD, A) as { identity: number; epoch: number } });
+  await launch();
+  /** With headers, `body` goes out as it is. */
+  const send = async (body: unknown, headers?: HeadersInit) => {
     const { epoch, key } = values.get("session") as { epoch: number; key: string };
-    const request = new Request("http://music.internal/resume", { method: "POST", body: JSON.stringify(body) });
+    const request = new Request("http://music.internal/resume", { method: "POST", body: headers ? body as BodyInit : JSON.stringify(body),
+      ...(headers && { headers, duplex: "half" }) });
     const response = await player.checkpoint(epoch, key, request);
     await Promise.all(pending.splice(0));
     return response.status;
@@ -267,7 +269,7 @@ async function playing(t: TestContext) {
     container.running = false;
     await player.onStop({ exitCode });
   };
-  return { music, internals, room, started, commands, send, exit, later, stop, state, time, reply };
+  return { music, internals, room, started, commands, launch, send, exit, later, stop, state, time, reply };
 }
 
 const SAVE = { opened_ms: 1, paused: false, queue: { current: { recording_mbid: "first" }, position_ms: 42_000, upcoming: [] } };
@@ -319,28 +321,164 @@ test("a replaced queue stays gone after an ended session, a drain or with nobody
   }
 });
 
-test("a save the replacement player can read back is accepted, and a larger one is refused", async (t) => {
+const LIMIT = (() => {
   const session = readFileSync(new URL("../../crates/music-worker/src/session.rs", import.meta.url), "utf8");
-  const cap = Number(/const MAX_RESUME_BYTES: usize = (\d+) \* 1024;/.exec(session)?.[1]) * 1024;
-  assert.ok(cap > 0, "music-worker restore cap not found");
-  const { send } = await playing(t);
-  const padded = (bytes: number) => ({ pad: "x".repeat(bytes - JSON.stringify({ pad: "" }).length) });
-  assert.equal(await send(padded(cap)), 204);
-  assert.equal(await send(padded(cap + 1)), 400);
+  return Number(/const MAX_RESUME_BYTES: usize = (\d+) \* 1024;/.exec(session)?.[1]) * 1024;
+})();
+
+/** A full queue whose live hints, written in `char`, bring the save to exactly `size` bytes. */
+function fullSave(size: number, char: string) {
+  const songs = Array.from({ length: 101 }, (_, n) => ({
+    recording_mbid: `10000000-0000-4000-8000-${String(n).padStart(12, "0")}`, duration_ms: 60_000, requester: "500000000000000001",
+    priority: false, requested_at_ms: 1, live: { title: "", artist: "", release: "", art_url: "" },
+  }));
+  const save = { opened_ms: 1, paused: false, queue: { current: songs[0], position_ms: 42_000, upcoming: songs.slice(1), loop_mode: "off", shuffle: false } };
+  let left = size - Buffer.byteLength(JSON.stringify(save));
+  for (const { live } of songs) {
+    for (const field of ["title", "artist", "release", "art_url"] as const) {
+      const wide = Math.min(1024 / char.length, Math.floor(left / Buffer.byteLength(char)));
+      live[field] = wide ? char.repeat(wide) : "x".repeat(left);
+      left -= Buffer.byteLength(live[field]);
+    }
+  }
+  assert.equal(Buffer.byteLength(JSON.stringify(save)), size);
+  return save;
+}
+
+test("the save limit counts bytes, and a refused save is logged and leaves the last stored one usable", async (t) => {
+  assert.ok(LIMIT > 0, "music-worker restore cap not found");
+  const warnings: unknown[][] = [];
+  t.mock.method(console, "warn", (...line: unknown[]) => warnings.push(line));
+  const lines = () => warnings.splice(0);
+  const refused = (reason: string) => [JSON.stringify({ event: "music_save_refused", reason })];
+  for (const char of ["x", "歌", "🎵"]) {
+    await t.test(char, async (t) => {
+      const fits = fullSave(LIMIT, char), over = fullSave(LIMIT + 1, char);
+      if (char !== "x") assert.ok(JSON.stringify(over).length < LIMIT / 1.5, "far under the limit in characters");
+      const kept = await playing(t);
+      assert.equal(await kept.send(fits), 204);
+      await kept.send("replaced");
+      await kept.later();
+      assert.deepEqual(kept.commands, [["http://music/restore", fits]]);
+      assert.deepEqual(lines(), []);
+
+      const { commands, send, later } = await playing(t);
+      await send(SAVE);
+      assert.equal(await send(over), 400);
+      assert.equal(await send(over), 400);
+      assert.deepEqual(lines(), [refused("too_large")], "logged once while it lasts, with nothing from the save");
+      await send("replaced");
+      await later();
+      assert.deepEqual(commands, [["http://music/restore", SAVE]]);
+    });
+  }
+  await t.test("each reason", async (t) => {
+    const { send } = await playing(t);
+    const broken = () => new ReadableStream({ pull: () => { throw Error("lost"); } });
+    for (const [body, reason, headers] of [
+      ["{", "malformed"], ["[]", "malformed"], [new Uint8Array([0x22, 0xff, 0x22]), "malformed"], [broken(), "unreadable"],
+      ["{}", "too_large", { "content-length": String(LIMIT + 1) }],
+    ] as [BodyInit, string, HeadersInit?][]) {
+      assert.equal(await send(SAVE), 204);
+      assert.equal(await send(body, headers ?? {}), 400);
+      assert.deepEqual(lines(), [refused(reason)]);
+    }
+  });
+  await t.test("refusals in a row", async (t) => {
+    const { started, commands, send, exit, later } = await playing(t);
+    const refuse = async (...reasons: ("malformed" | "too_large")[]) => {
+      for (const reason of reasons) assert.equal(await send(reason === "malformed" ? [] : fullSave(LIMIT + 1, "x")), 400);
+      return lines().map(([line]) => JSON.parse(String(line)).reason);
+    };
+    assert.equal(await send(SAVE), 204);
+    assert.deepEqual(await refuse("malformed", "malformed", "too_large", "too_large", "malformed"), ["malformed", "too_large", "malformed"],
+      "a reason that returns is logged again, though no save was stored");
+    await exit(137);
+    await later();
+    assert.deepEqual([started, commands], [[1, 2], [["http://music/restore", SAVE]]]);
+    assert.deepEqual(await refuse("malformed", "malformed"), ["malformed"], "a new player");
+    for (const accepted of [null, "ended"]) {
+      assert.equal(await send(accepted), 204);
+      assert.deepEqual(await refuse("malformed", "malformed"), ["malformed"], `after ${accepted}, which stores no queue`);
+    }
+  });
+  await t.test("a body that stalls", async (t) => {
+    const { commands, send, later } = await playing(t);
+    assert.equal(await send(SAVE), 204);
+    let stalled!: ReturnType<typeof setTimeout>, cancelled = 0;
+    const body = new ReadableStream({
+      start(stream) {
+        stream.enqueue(new TextEncoder().encode(JSON.stringify(SAVE).slice(0, -1)));
+        stalled = setTimeout(() => stream.error(Error("the read timeout did not fire")), 10_000);
+      },
+      cancel() { cancelled++; clearTimeout(stalled); },
+    });
+    const asked = performance.now();
+    assert.equal(await send(body, {}), 400);
+    const waited = performance.now() - asked;
+    assert.ok(waited > 1_900 && waited < 9_000, `refused after ${waited} ms`);
+    assert.equal(cancelled, 1);
+    assert.deepEqual(lines(), [refused("unreadable")]);
+    await send("replaced");
+    await later();
+    assert.deepEqual(commands, [["http://music/restore", SAVE]]);
+  });
+  for (const [age, back] of [[RESUME_STALE_MS - 1, true], [RESUME_STALE_MS, false]] as const) {
+    await t.test(`last stored ${age} ms before the interruption`, async (t) => {
+      const { music, commands, send, exit, later, time } = await playing(t);
+      const stored = time.now;
+      assert.equal(await send(SAVE), 204);
+      for (const at of [60_000, 120_000, age]) {
+        time.now = stored + at;
+        assert.equal(await music.renew(1, 1), true);
+        assert.equal(await send(fullSave(LIMIT + 1, "x")), 400);
+      }
+      await exit(137);
+      await later();
+      assert.deepEqual(commands, back ? [["http://music/restore", SAVE]] : []);
+    });
+  }
 });
 
-test("an older image after a rollback refuses the save once, and its player stays", async (t) => {
-  for (const status of [400, 404]) {
-    await t.test(String(status), async (t) => {
-      const { music, commands, send, later, reply } = await playing(t);
+test("a save may name the older saves it holds, and only by their starts", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const { commands, send, later } = await playing(t);
+  for (const [holds, status] of [["[]", 204], ["[1800000000000]", 204], ["7", 400], ['["7"]', 400], ["[7", 400]] as const) {
+    const save = status === 204 ? SAVE : { ...SAVE, paused: true };
+    assert.equal(await send(JSON.stringify(save), { "x-music-holds": holds }), status, holds);
+    assert.deepEqual(warn.mock.calls.map(({ arguments: args }) => args),
+      status === 204 ? [] : [[JSON.stringify({ event: "music_save_refused", reason: "malformed" })]], "logged once in a row");
+  }
+  await send("replaced");
+  await later();
+  assert.deepEqual(commands, [["http://music/restore", SAVE]], "the last stored save stays usable");
+});
+
+test("a refused restore is deleted, logged and never retried, and the songs queued since survive", async (t) => {
+  for (const [status, reason] of [[400, "malformed"], [404, "unsupported"]] as const) {
+    await t.test(reason, async (t) => {
+      const warn = t.mock.method(console, "warn", () => {});
+      const { music, room, commands, launch, send, later, reply } = await playing(t);
+      const next = { ...SAVE, queue: { ...SAVE.queue, current: { recording_mbid: "second" } } };
       reply.status = status;
+      room.presence = "unverifiable";
       await send(SAVE);
       await send("replaced");
       await later();
-      assert.equal(commands.length, 1);
+      assert.deepEqual(commands, []);
+      await launch();
+      assert.equal(await send(next), 204, "a member queued a song before the retry");
+      room.presence = "occupied";
+      await later(10_000);
+      assert.deepEqual(commands, [["http://music/restore", SAVE]]);
+      assert.deepEqual(warn.mock.calls.map(({ arguments: args }) => args), [[JSON.stringify({ event: "music_restore_refused", reason })]]);
       await later(10_000);
       assert.equal(commands.length, 1, "a refused save is forgotten, never retried");
       assert.deepEqual(await music.lease(GUILD, A), { identity: 1, epoch: 2 }, "the player a member may have queued on stays");
+      reply.status = 204;
+      await send("replaced");
+      await later();
+      assert.deepEqual(commands.slice(1), [["http://music/restore", next]]);
     });
   }
 });

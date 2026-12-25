@@ -34,27 +34,33 @@ function hex(value: string | null, length: number): Uint8Array | undefined {
   return Uint8Array.from(value.match(/../g) ?? [], (byte) => parseInt(byte, 16));
 }
 
-export async function boundedBody(
-  message: { headers: Headers; body: ReadableStream<Uint8Array> | null }, limit = MAX_CONTROL_BODY, signal?: AbortSignal,
-): Promise<Uint8Array | undefined> {
+type Message = { headers: Headers; body: ReadableStream<Uint8Array> | null };
+
+export async function boundedBody(message: Message, limit = MAX_CONTROL_BODY, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+  const body = await readBody(message, limit, signal);
+  return typeof body === "string" ? undefined : body;
+}
+
+/** The body, or why it was not read. */
+export async function readBody(message: Message, limit: number, signal?: AbortSignal): Promise<Uint8Array | "too_large" | "unreadable"> {
   const declared = message.headers.get("content-length");
-  if (declared !== null && !(/^\d{1,9}$/.test(declared) && Number(declared) <= limit)) return;
+  if (declared !== null && !(/^\d{1,9}$/.test(declared) && Number(declared) <= limit)) return "too_large";
   const body = new Uint8Array(limit);
   let size = 0;
   const reader = message.body?.getReader();
   const aborted = new Promise<undefined>((resolve) => signal?.addEventListener("abort", () => resolve(undefined), { once: true }));
   try {
     for (;;) {
-      if (signal?.aborted) return;
+      if (signal?.aborted) return "unreadable";
       const chunk = reader && await Promise.race([reader.read(), aborted]);
-      if (reader && !chunk) return;
+      if (reader && !chunk) return "unreadable";
       if (!chunk || chunk.done) return body.slice(0, size);
-      if (size + chunk.value.byteLength > limit) return;
+      if (size + chunk.value.byteLength > limit) return "too_large";
       body.set(chunk.value, size);
       size += chunk.value.byteLength;
     }
   } catch {
-    return;
+    return "unreadable";
   } finally {
     reader?.cancel().catch(() => {});
   }
