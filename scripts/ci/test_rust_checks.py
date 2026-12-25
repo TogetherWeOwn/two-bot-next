@@ -114,8 +114,8 @@ class SharedDefinitionContractTests(unittest.TestCase):
             env = clean_git_env({"PATH": f"{td}/bin:{os.environ['PATH']}"})
             env.pop("RUSTDOCFLAGS", None)
             for check, denied in (
-                ("clippy-workspace", r"cargo clippy .* -- -D warnings\b"),
-                ("clippy-core-db", r"cargo clippy .* -- -D warnings\b"),
+                ("clippy-workspace", r"cargo clippy .* -- (?:.* )?-D warnings(?:\s|$)"),
+                ("clippy-core-db", r"cargo clippy .* -- (?:.* )?-D warnings(?:\s|$)"),
                 ("rustdoc", r"RUSTDOCFLAGS=-D warnings cargo doc "),
             ):
                 with self.subTest(check=check):
@@ -995,6 +995,7 @@ printf '%s\\n' "$*" >> {invocations}
                 ["scripts/prepush"],
                 ["scripts/prepush", "origin"],
                 ["scripts/prepush", "--base", "main"],
+                ["scripts/prepush", "origin", "--base", "main"],
             ):
                 with self.subTest(command=command):
                     proc = subprocess.run(

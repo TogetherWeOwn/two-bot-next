@@ -1,33 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root="$(git rev-parse --show-toplevel)"
 git_dir="$(git rev-parse --absolute-git-dir)"
-common_dir="$(cd "$root" && cd "$(git -C "$root" rev-parse --git-common-dir)" && pwd)"
+common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd)"
 chained="$git_dir/two-bot-chained-hooks"
 upstream_marker="$chained/.upstream-hooks-path"
 
+worktree_config_enabled() {
+  [ "$(git config --file "$common_dir/config" --bool --get extensions.worktreeConfig 2>/dev/null || true)" = "true" ]
+}
+
+# Once the extension is on, the main checkout's own value already wins over the shared one.
+move_to_main_config() {
+  if ! worktree_config_enabled || ! git config --file "$common_dir/config.worktree" --get "$1" >/dev/null 2>&1; then
+    git config --file "$common_dir/config.worktree" "$1" "$2"
+  fi
+}
+
+# Every step can run again, so the next install finishes one that was killed here.
 enable_worktree_config() {
   local common_cfg="$common_dir/config"
-  local main_wt_cfg="$common_dir/config.worktree"
-
-  if [ "$(git config --file "$common_cfg" --bool --get extensions.worktreeConfig 2>/dev/null || true)" = "true" ]; then
-    return 0
-  fi
 
   local bare_val=""
   bare_val="$(git config --file "$common_cfg" --bool --get core.bare 2>/dev/null || true)"
   if [ "$bare_val" = "true" ]; then
-    git config --file "$main_wt_cfg" core.bare true
+    move_to_main_config core.bare true
   fi
 
   local worktree_val=""
   worktree_val="$(git config --file "$common_cfg" --get core.worktree 2>/dev/null || true)"
   if [ -n "$worktree_val" ]; then
-    git config --file "$main_wt_cfg" core.worktree "$worktree_val"
+    move_to_main_config core.worktree "$worktree_val"
   fi
 
-  git config --file "$common_cfg" extensions.worktreeConfig true
+  if ! worktree_config_enabled; then
+    git config --file "$common_cfg" extensions.worktreeConfig true
+  fi
 
   if [ "$bare_val" = "true" ]; then
     git config --file "$common_cfg" --unset-all core.bare
@@ -36,6 +44,12 @@ enable_worktree_config() {
     git config --file "$common_cfg" --unset-all core.worktree
   fi
 }
+
+# Git finds no work tree in a linked worktree while a killed install leaves core.bare shared.
+if worktree_config_enabled; then
+  enable_worktree_config
+fi
+root="$(git rev-parse --show-toplevel)"
 
 current="$(git config --type=path --get core.hooksPath 2>/dev/null || true)"
 
@@ -81,8 +95,10 @@ while [ -f "$current/.upstream-hooks-path" ]; do
   fi
 done
 
+# An older installer killed midway lost the upstream path, so start over from the shared setting.
 if [ "$current" = "$chained" ]; then
-  exit 0
+  git config --worktree --unset-all core.hooksPath
+  exec bash "${BASH_SOURCE[0]}"
 fi
 
 mkdir -p "$chained"
@@ -90,8 +106,9 @@ for existing in "$chained"/*; do
   [ -f "$existing" ] || [ -L "$existing" ] || continue
   rm -f -- "$existing"
 done
-rm -f -- "$upstream_marker"
-printf '%s\n' "$current" > "$upstream_marker"
+# Renamed into place, because the next install finds the upstream hooks only through this file.
+printf '%s\n' "$current" > "$chained/upstream-hooks-path.new"
+mv -f -- "$chained/upstream-hooks-path.new" "$upstream_marker"
 
 if [ -d "$current" ]; then
   for entry in "$current"/*; do

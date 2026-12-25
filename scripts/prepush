@@ -4,11 +4,11 @@ set -euo pipefail
 if [ "${1:-}" = "--push" ]; then
   shift
 elif [ ! -t 0 ] && [ -z "${TWO_BOT_PREPUSH_REMOTE:-}" ] && [[ " $* " != *" --commit "* ]] \
-  && { [ "$#" -lt 2 ] || [[ "$1" == --* ]]; }; then
+  && { [ "$#" -ne 2 ] || [[ "$1" == --* ]] || [[ "$2" == --* ]]; }; then
   # Git always passes the remote's name and URL, so someone ran this by hand. With both, or
   # with --push, no updates means that everything is up to date.
   updates="$(cat)"
-  if [ -z "$updates" ]; then
+  if [ -z "${updates//[[:space:]]/}" ]; then
     echo "Nothing was checked: no terminal and no pushed refs on stdin." >&2
     echo "To check a commit by hand, run: scripts/prepush --commit HEAD" >&2
     exit 2
@@ -35,4 +35,18 @@ if [ ! -s "$TWO_BOT_PREPUSH_STAMP" ]; then
   bash .config/rust-checks.sh prepush "$@" || status=$?
   printf '%s\n' "$status" > "$TWO_BOT_PREPUSH_STAMP"
 fi
-exit "$(cat "$TWO_BOT_PREPUSH_STAMP")"
+status="$(cat "$TWO_BOT_PREPUSH_STAMP")"
+[ "$status" = 0 ] || exit "$status"
+
+# An upstream hook can keep running after the check, and git over HTTP(S) pushes what the
+# local ref holds once every hook is done.
+[ -n "${TWO_BOT_PREPUSH_UPDATES:-}" ] || exit 0
+while IFS=' ' read -r local_ref local_oid _ || [ -n "${local_oid:-}" ]; do
+  case "$local_oid" in
+    ""|0000000000000000000000000000000000000000) continue ;;
+  esac
+  if [ "$(git rev-parse --verify -q "$local_ref" || true)" != "$local_oid" ]; then
+    printf 'Push refused: %s moved from %s after the check. Push again.\n' "$local_ref" "${local_oid:0:10}" >&2
+    exit 1
+  fi
+done < "$TWO_BOT_PREPUSH_UPDATES"
