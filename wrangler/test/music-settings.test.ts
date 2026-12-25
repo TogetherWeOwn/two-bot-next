@@ -6,6 +6,7 @@ import { GuildMusic, LEASE_MS, SETTINGS_ROUTE, type MusicEnv } from "../src/musi
 import { MusicControl } from "../src/music/index.ts";
 import { PLAY_ROUTE, SESSION_ROUTE } from "../src/music/control.ts";
 import { forwardControl } from "../src/music-bridge.ts";
+import { discordAnswer } from "./fixtures/music-discord.ts";
 
 const GUILD = "100000000000000001";
 const KEY = Buffer.alloc(32, 7);
@@ -61,11 +62,13 @@ test("signed play admits one channel lease and passes only track metadata and th
   let outcome: number | "already_queued" = 204;
   const music = setup(t, {
     MUSIC_POOL_SIZE: "1", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
-    NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT: { getByName: (name: string) => ({
+    NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT: { getByName: (name: string) => ({
       enqueue: (...args: unknown[]) => (calls.push([name, ...args]), outcome),
     }) } as never,
   });
   t.mock.method(globalThis, "fetch", async (url: URL) => {
+    const answer = discordAnswer(url, { guild: GUILD, voice: { [member_id]: channel_id } });
+    if (answer) return answer;
     assert.equal(url.href, `https://api.nntune.com/v1/tracks/${recording_mbid}`);
     return Response.json({ mbid: recording_mbid, title: "Title", artist: "Artist", duration_ms: 1000 });
   });
@@ -109,16 +112,19 @@ function playFixture(t: TestContext) {
   t.mock.method(Date, "now", () => now);
   const build = () => setup(t, {
     MUSIC_POOL_SIZE: "2", NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
-    NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT: { getByName: () => ({ enqueue, stopAndConfirm: stop }) } as never,
+    NNTUNE_API_KEY: "ntk_fixture", MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT_TOKEN_2: "token-2", MUSIC_BOT: { getByName: () => ({ enqueue, stopAndConfirm: stop }) } as never,
   }, { shared: database });
   let music = build();
   const env = (music as unknown as { env: MusicEnv }).env;
   const control = new MusicControl({} as ExecutionContext, {
     MUSIC_GUILD_ID: GUILD, GUILD_MUSIC: { getByName: () => music },
   } as never);
-  const metadata = t.mock.method(globalThis, "fetch", async () =>
+  const metadata = t.mock.fn<(url: URL, init: RequestInit) => Promise<Response>>(async () =>
     Response.json({ mbid: recording_mbid, title: "Title", artist: "Artist", duration_ms: 1000 }));
+  const voice: Record<string, string> = {};
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => discordAnswer(url, { guild: GUILD, voice }) ?? metadata(url, init));
   const play = (channel_id: string, play_next = false, key = KEY, live = false, live_limit?: number) => {
+    voice[member_id] = channel_id;
     const body = JSON.stringify({ guild_id: GUILD, channel_id, member_id, recording_mbid, play_next, expires_at_ms: now + 50_000,
       ...(live && { live }), ...(live_limit !== undefined && { live_limit }) });
     const request = signed(body, { key, target: PLAY_ROUTE, time: Math.floor(now / 1000) });
