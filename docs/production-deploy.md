@@ -129,6 +129,18 @@ cannot save (the first one with this feature) loses the queue, so members run
 `/play` again. Prefer a quiet moment for a hand release; the auto path does not
 wait for one.
 
+Two warnings say why a queue did not come back. Neither names a song or a member.
+
+- `music_save_refused`: the Worker did not store the player's save. The last one it
+  stored can be restored if it was less than 3 minutes old when the player was
+  interrupted, however recent the refusal. `reason` is `too_large` (over 256 KiB),
+  `unreadable` (the body broke off or took over 2 seconds) or `malformed`. Refusals in
+  a row with the same reason from the same player are logged once. A different reason
+  starts a new row. So does a Worker restart, or anything the Worker accepts from the
+  player: a save, "nothing queued", or its ended or replaced notice.
+- `music_restore_refused`: the new player refused the stored save, and the Worker
+  deleted it. `reason` is `malformed`, or `unsupported` when the image cannot restore.
+
 ### Go back without losing queues
 
 `release`, `staging` and `production` refuse a commit that does not contain

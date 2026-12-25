@@ -574,9 +574,16 @@ impl Queue {
         })
     }
 
+    /// The playing song and the waiting ones.
+    pub fn song_count(&self) -> usize {
+        usize::from(self.current.is_some()) + self.upcoming.len()
+    }
+
     /// Rebuild a saved queue, keeping its order and the playing song's position.
     /// A song queued before the restore arrived keeps playing, ahead of the saved ones.
-    pub fn restore(&mut self, saved: SavedQueue, max_upcoming: usize) {
+    /// Only what autoplay picked gives way, when the saved songs would not fit beside it.
+    /// Returns whether the saved queue took over, with no song ahead of it.
+    pub fn restore(&mut self, saved: SavedQueue, max_upcoming: usize) -> bool {
         let SavedQueue {
             current,
             mut upcoming,
@@ -586,7 +593,15 @@ impl Queue {
         let fits = |entry: &Entry| self.check_length(&entry.track).is_ok();
         upcoming.retain(fits);
         let current = current.filter(|playing| fits(&playing.entry));
-        if self.current.is_some() || !self.upcoming.is_empty() {
+        let saved_count = usize::from(current.is_some()) + upcoming.len();
+        let mut live = self.playing().into_iter().chain(&self.upcoming);
+        let requested = live.any(|entry| entry.request.is_some());
+        if !requested && self.song_count() + saved_count > max_upcoming + 1 {
+            self.current = None;
+            self.upcoming.clear();
+        }
+        let takes_over = self.song_count() == 0;
+        if !takes_over {
             let current = current.map(|playing| playing.entry);
             self.upcoming.extend(current.into_iter().chain(upcoming));
         } else {
@@ -600,6 +615,7 @@ impl Queue {
         }
         self.upcoming.truncate(max_upcoming);
         self.bump();
+        takes_over
     }
 
     pub fn autoplay_revision(&self) -> Option<u64> {

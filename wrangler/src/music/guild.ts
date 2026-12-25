@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { MusicBot } from "./bot.ts";
+import type { Awaited, MusicBot } from "./bot.ts";
 import type { Catalogue } from "./index.ts";
 import { humansPresent } from "./autoplay.ts";
 import { cardMessage, MARKER, scrubCard, sendCard, visibleRequesters, type CardResult, type CardUpdate, type Restore } from "./card.ts";
@@ -116,6 +116,7 @@ const DJ_ONLY = "Only a DJ, server manager, or sole listener can manage the queu
 export const NOT_IN_VOICE = "Please join a voice channel first.";
 export const STAFF_ONLY = "Autoplay is a server setting: only server staff can turn it on.";
 const BUSY = "Every music player is in use right now.";
+const QUEUE_FULL = "The queue is full, so nothing was added. Try again when a song ends.";
 export const ENDED_CARD_MS = 10 * 60_000;
 const ENDED_PRESS_MS = 25_000;
 
@@ -238,6 +239,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         this.sql.exec(`ALTER TABLE settings ADD COLUMN ${column} INTEGER NOT NULL DEFAULT ${value}`);
       }
     }
+    if (!this.#rows("SELECT name FROM pragma_table_info('resume') WHERE name = 'holds'").length) this.sql.exec("ALTER TABLE resume ADD COLUMN holds TEXT");
     for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"], ["restore", "TEXT"]] as const) {
       if (!this.#rows("SELECT name FROM pragma_table_info('cards') WHERE name = ?", column).length) {
         this.sql.exec(`ALTER TABLE cards ADD COLUMN ${column} ${type}`);
@@ -361,19 +363,26 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     this.sql.exec(`UPDATE resume SET ended = ?, due = ? WHERE identity = ? AND epoch = ? AND due IS NULL AND state IS NOT NULL AND interrupted = 1
       AND saved > ? AND coalesce(restored, 0) <= ? AND identity <= ?`,
       now, now + RESUME_SETTLE_MS, identity, epoch, now - RESUME_STALE_MS, now - RESUME_AGAIN_MS, poolSize(this.env));
+    // The save that counts now, also an empty one, names the older saves it holds, whose answers may have got lost.
+    // One from an older player only took over the start of the one it holds.
+    this.sql.exec(`DELETE FROM resume WHERE due IS NOT NULL AND NOT (identity = ? AND epoch = ?) AND json_extract(state, '$.opened_ms') IN (
+      SELECT value FROM resume AS last, json_each(coalesce(last.holds, json_array(json_extract(last.state, '$.opened_ms'))))
+      WHERE last.identity = ? AND last.epoch = ? AND last.channel = resume.channel AND (last.due IS NOT NULL OR last.state IS NULL AND last.interrupted = 1))`,
+      identity, epoch, identity, epoch);
     this.sql.exec("DELETE FROM resume WHERE identity = ? AND epoch = ? AND due IS NULL", identity, epoch);
     this.sql.exec("UPDATE cards SET ended = ?, due = CASE WHEN restore IS NULL THEN ? ELSE ? END WHERE identity = ? AND epoch = ? AND ended IS NULL",
       now, now, now + ENDED_CARD_MS, identity, epoch);
   }
 
-  async saveResume(identity: number, epoch: number, state: string | null): Promise<void> {
+  /** `holds` names the older saves that this one contains, each by its `opened_ms`. */
+  async saveResume(identity: number, epoch: number, state: string | null, holds: number[] | null = null): Promise<void> {
     const now = Date.now();
     const [slot] = this.#rows<Slot>("SELECT * FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ? AND identity <= ?",
       identity, epoch, now, poolSize(this.env));
     if (!slot) return;
-    this.sql.exec(`INSERT INTO resume (identity, epoch, channel, state, saved) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (identity, epoch) DO UPDATE SET state = excluded.state, saved = excluded.saved WHERE due IS NULL`,
-      identity, epoch, slot.channel, state, now);
+    this.sql.exec(`INSERT INTO resume (identity, epoch, channel, state, holds, saved) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (identity, epoch) DO UPDATE SET state = excluded.state, holds = excluded.holds, saved = excluded.saved WHERE due IS NULL`,
+      identity, epoch, slot.channel, state, holds && JSON.stringify(holds), now);
   }
 
   async interruptResume(identity: number, epoch: number): Promise<void> {
@@ -391,6 +400,17 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   #waiting(channel: string): Resume | undefined {
     return this.#rows<Resume>("SELECT * FROM resume WHERE channel = ? AND due IS NOT NULL ORDER BY ended", channel)[0];
+  }
+
+  /** The queues still to come back to the channel. The player keeps their places free a minute longer than
+   * a save can wait, because a restore may have started just before that. */
+  #awaited(channel: string): Awaited | undefined {
+    const waiting = this.#rows<{ opened: number; songs: number; ended: number }>(`SELECT ended, json_extract(state, '$.opened_ms') AS opened,
+      (json_extract(state, '$.queue.current') IS NOT NULL) + json_array_length(state, '$.queue.upcoming') AS songs
+      FROM resume WHERE channel = ? AND due IS NOT NULL AND opened AND songs ORDER BY ended`, channel);
+    const last = waiting.at(-1);
+    return last && { saves: waiting.map(({ opened, songs }) => [opened, songs]),
+      ms: Math.max(0, last.ended + RESUME_STALE_MS - Date.now()) + MINUTE };
   }
 
   async #restoreFirst(channel: string, until: number) {
@@ -429,24 +449,34 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if ("busy" in grant) return;
     const status = waiting()
       ? await this.#bot(grant.identity).restore({ guild, channel, ...grant }, state, Date.now() + RESUME_ATTEMPT_MS) : 409;
+    // Once the player ended, its last save decides what came back. An answer after that decides nothing.
+    if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires > ?",
+      grant.identity, grant.epoch, Date.now()).length) return;
     if (!waiting() || status === 410) {
       forget();
       if (await this.#bot(grant.identity).stopAndConfirm(grant.epoch)) await this.release(grant.identity, grant.epoch);
       return;
     }
-    if (status === 400 || status === 404) return void forget();
+    if (status === 400 || status === 404) {
+      forget();
+      // 404 is an image from before restores.
+      console.warn(JSON.stringify({ event: "music_restore_refused", reason: status === 400 ? "malformed" : "unsupported" }));
+      return;
+    }
     if (status !== 204) return;
     forget();
     const now = Date.now();
     this.sql.exec(`INSERT INTO resume (identity, epoch, channel, saved, restored) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT (identity, epoch) DO UPDATE SET restored = excluded.restored`, grant.identity, grant.epoch, channel, now, now);
-    await this.#retireEndedCard(channel);
+    // While another save waits, a member can still ask for it on its card.
+    await this.#retireEndedCard(channel, this.#waiting(channel) && { identity, epoch });
     console.log(JSON.stringify({ event: "music_session_restored", after_ms: now - ended }));
   }
 
-  async #retireEndedCard(channel: string) {
-    if (this.#rows("UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL RETURNING marker",
-      Date.now(), channel).length) await this.#arm();
+  async #retireEndedCard(channel: string, of?: { identity: number; epoch: number }) {
+    if (this.#rows(`UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL
+      AND identity = coalesce(?, identity) AND epoch = coalesce(?, epoch) RETURNING marker`,
+      Date.now(), channel, of?.identity ?? null, of?.epoch ?? null).length) await this.#arm();
   }
 
   async cardBegin(identity: number, epoch: number, marker: string): Promise<boolean> {
@@ -639,9 +669,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         } else {
           let added = 0;
           for (const [recording, duration] of JSON.parse(card.restore) as Restore) {
-            const result = await bot.enqueue(room, press.user, recording, duration, expires);
+            const result = await bot.enqueue(room, press.user, recording, duration, expires, false, undefined, undefined,
+              this.#awaited(channel));
             if (result === 204) added++;
-            else if (result !== "already_queued") break;
+            else if (result !== "already_queued") {
+              if (result === "queue_full") refusal = QUEUE_FULL;
+              break;
+            }
           }
           if (added) done = `Restored ${added === 1 ? "1 song" : `${added} songs`} in <#${channel}>.`;
         }
@@ -769,9 +803,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         grant.identity, channel, grant.epoch, Date.now());
       if (!slot) return reply(409);
       const result = await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration,
-        Math.min(expires, slot.expires!), play_next, requested_at_ms, fetching);
+        Math.min(expires, slot.expires!), play_next, requested_at_ms, fetching, this.#awaited(channel));
       if (result === 204 && fetching) return Response.json({ kind: "live_started" }, { headers });
-      return result === "already_queued" ? Response.json({ kind: result }, { headers }) : reply(result);
+      return typeof result === "string" ? Response.json({ kind: result }, { headers }) : reply(result);
     } catch { return reply(503); }
   }
 
