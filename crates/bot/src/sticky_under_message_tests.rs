@@ -11,7 +11,7 @@ use std::ops::RangeInclusive;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -1440,7 +1440,9 @@ async fn busy_channels_end_with_the_sticky_last_and_nothing_in_memory() {
 
 #[derive(Default)]
 struct QueryGate {
+    /// Without those of the clean-up of old messages, which has nothing to do with a repost.
     queries: AtomicUsize,
+    clean_up: OnceLock<tokio::task::Id>,
     stop_at: AtomicUsize,
     stopped: Notify,
     go_on: Notify,
@@ -1455,6 +1457,9 @@ impl QueryGate {
             .before_acquire(move |_, _| {
                 let gate = gate.clone();
                 Box::pin(async move {
+                    if tokio::task::try_id().is_some_and(|id| gate.clean_up.get() == Some(&id)) {
+                        return Ok(true);
+                    }
                     let query = gate.queries.fetch_add(1, Ordering::SeqCst) + 1;
                     if query == gate.stop_at.load(Ordering::SeqCst) {
                         gate.stopped.notify_one();
@@ -1506,6 +1511,10 @@ async fn an_older_post_overtakes_the_newest_message(
     discord.entered().await;
     let older = discord.next_id();
 
+    let clean_up = runtime
+        .sticky_cleanup_task()
+        .expect("it runs since the first repost");
+    gate.clean_up.set(clean_up).expect("one clean-up task");
     let before = gate.queries();
     gate.stop_at.store(before + 1 + stopped, Ordering::SeqCst);
     let (newest, outcome) = say(discord, &runtime).await;

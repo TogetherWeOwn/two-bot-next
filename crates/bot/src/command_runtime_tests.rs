@@ -41,10 +41,16 @@ mod member_dispatch_authority_acceptance;
 mod member_strict_decode_acceptance;
 #[path = "moderation_recent_acceptance.rs"]
 mod moderation_recent_acceptance;
+#[path = "sticky_cleanup_tests.rs"]
+mod sticky_cleanup_tests;
 #[path = "sticky_lane_tests.rs"]
 mod sticky_lane_tests;
+#[path = "sticky_lock_tests.rs"]
+mod sticky_lock_tests;
 #[path = "sticky_rate_limit_tests.rs"]
 mod sticky_rate_limit_tests;
+#[path = "sticky_save_tests.rs"]
+mod sticky_save_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
 #[path = "sticky_under_answer_tests.rs"]
