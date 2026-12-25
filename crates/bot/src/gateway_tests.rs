@@ -49,6 +49,7 @@ mod transport;
 mod voice;
 mod voice_capture;
 mod voice_restore;
+mod voice_visits;
 
 const GUILD: &str = "2222";
 const RESUME_URL: &str = "wss://gateway.discord.gg";
