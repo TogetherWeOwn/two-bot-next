@@ -21,8 +21,9 @@ use crate::{
 const JOIN_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long Discord may take to confirm a leave.
 const LEAVE_DEADLINE: Duration = Duration::from_secs(2);
-/// Join commands one `play` call may send. The first join, one voice resume and
-/// one retry draw on this one budget, so a flapping link cannot multiply joins.
+/// Join commands one `play` call may send. The first join, a repeat of a join the
+/// gateway lost, one voice resume and one retry draw on this one budget, so a
+/// flapping link cannot multiply joins.
 const JOIN_BUDGET: u8 = 3;
 
 const EVENTS: EventTypeFlags = EventTypeFlags::RESUMED
@@ -260,7 +261,7 @@ async fn run_with(
         // Only an attempt whose credentials both arrived may be retried: after a
         // partial exchange, a late server update could pair with the next join.
         let (result, confirmed, paired) =
-            match timeout(JOIN_DEADLINE, credentials(link, &target)).await {
+            match timeout(JOIN_DEADLINE, credentials(link, &target, &joins)).await {
                 Ok(Ok(join)) => {
                     let (result, confirmed) =
                         session(link, &target, &join, &joins, &mut next, role.clone(), stats).await;
@@ -297,7 +298,7 @@ async fn run_with(
 }
 
 /// Wait for the bot's own self-deafened voice state in the channel and the guild's voice server.
-async fn credentials(link: &mut Link, target: &Target) -> Result<Join, Failure> {
+async fn credentials(link: &mut Link, target: &Target, joins: &Joins) -> Result<Join, Failure> {
     let mut state = None;
     let mut server = None;
     loop {
@@ -313,6 +314,13 @@ async fn credentials(link: &mut Link, target: &Target) -> Result<Join, Failure> 
                 server = update
                     .endpoint
                     .map(|endpoint| (endpoint, Secret::new(update.token)));
+            }
+            // Discord replays what the bot missed before RESUMED, and Twilight sends nothing again.
+            // With no voice state by then, the join was lost with the old connection, or Discord
+            // has yet to act on it. The two look the same here, and only a repeat saves a lost one.
+            Event::Resumed if state.is_none() && joins.left() => {
+                joins.spend();
+                link.shard.command(&target.state(Some(target.channel)));
             }
             // A fresh gateway session must not pair with half the old credentials.
             Event::Ready(_) => return Err(Failure::Gateway),

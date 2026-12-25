@@ -547,6 +547,44 @@ async fn gateway_joins_self_deafened_plays_and_confirms_the_leave() {
 }
 
 #[tokio::test]
+async fn a_join_lost_with_the_gateway_connection_is_sent_again_and_plays_once() {
+    use voice_server::Step::*;
+    let script = |ready| voice_server::keyed(ready, [Frames(6), Until]);
+    for (after, accepted) in [
+        (After::LoseJoin(1), &[Some(7), None][..]),
+        (After::LoseJoin(2), &[Some(7), None]),
+        // Discord took the join and replays its voice state: a second one would be a duplicate.
+        (After::LoseAnswer, &[Some(7), None]),
+        // Until Discord acts on it, a late join looks like a lost one. It is repeated, and the
+        // repeat changes nothing for a bot that is already in the channel.
+        (After::LateJoin, &[Some(7), Some(7), None]),
+    ] {
+        let run = gateway_server::session(script, after, 1).await;
+        assert_eq!(format!("{:?}", run.played), "Ok(1)", "{after:?}");
+        let seen = run.seen.unwrap();
+        assert_eq!((seen.frames, seen.tokens.len()), (6, 1), "{after:?}");
+        assert!(!run.stats.unobserved, "{after:?}");
+        assert_eq!(run.joins, accepted, "{after:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_join_is_not_repeated_past_the_budget_or_after_a_refusal() {
+    use voice_server::Step::*;
+    let script = |ready| voice_server::keyed(ready, [Until]);
+    for (after, accepted) in [
+        (After::LoseJoin(3), &[None][..]),
+        (After::LoseJoinThenIgnore, &[Some(7), None]),
+    ] {
+        let run = gateway_server::session(script, after, 1).await;
+        assert_eq!(format!("{:?}", run.played), "Err(Timeout)", "{after:?}");
+        assert_eq!(run.joins, accepted, "{after:?}");
+        let silent = run.seen.is_none() && run.stats.first_audio_sent_at.is_none();
+        assert!(silent, "{after:?}");
+    }
+}
+
+#[tokio::test]
 async fn gateway_reports_an_unconfirmed_leave_after_a_finished_play() {
     use voice_server::Step::*;
     let script = |ready| voice_server::keyed(ready, [Frames(6), Until]);

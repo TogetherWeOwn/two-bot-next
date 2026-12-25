@@ -25,7 +25,7 @@ pub struct Gateway {
 }
 
 /// How the gateway answers voice-state commands.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum After {
     Nothing,
     /// Move the bot to another channel shortly after it joins.
@@ -40,6 +40,15 @@ pub enum After {
     SilentLeave,
     /// Drop the connection shortly after the join, then accept the resume.
     Drop,
+    /// Close right after READY, and after RESUMED until this many joins are lost. Answer the next.
+    LoseJoin(u8),
+    /// Lose one join in the same way, then never answer a join.
+    LoseJoinThenIgnore,
+    /// Take the join, then drop the connection. Replay the voice state on the resume, and name
+    /// the voice server only after it.
+    LoseAnswer,
+    /// Take the join, then drop the connection. Act on that join only after the resume.
+    LateJoin,
 }
 
 impl Gateway {
@@ -56,6 +65,11 @@ impl Gateway {
         let mut sequence = 0;
         let mut joins = Vec::new();
         let mut resumed = false;
+        let mut to_lose = match after {
+            After::LoseJoin(count) => count,
+            After::LoseJoinThenIgnore => 1,
+            _ => 0,
+        };
         // Like Discord, answer a join of the channel the bot is already in with its state alone.
         let mut inside = false;
         let moved = tokio::time::sleep(Duration::from_secs(86_400));
@@ -86,12 +100,33 @@ impl Gateway {
                     let ack = json!({"op": 11, "d": null}).to_string();
                     ws.send(Message::text(ack)).await.unwrap();
                 }
-                Some(2) => dispatch(&mut ws, &mut sequence, "READY", ready(&self.url)).await,
-                Some(6) => dispatch(&mut ws, &mut sequence, "RESUMED", Value::Null).await,
+                Some(op @ (2 | 6)) => {
+                    let joined = ("VOICE_STATE_UPDATE", state(Some(CHANNEL)));
+                    let named = ("VOICE_SERVER_UPDATE", server(&endpoint, joins.len()));
+                    let resume = ("RESUMED", Value::Null);
+                    let events = match after {
+                        _ if op == 2 => vec![("READY", ready(&self.url))],
+                        After::LoseAnswer => vec![joined, resume, named],
+                        After::LateJoin => vec![resume, joined, named],
+                        _ => vec![resume],
+                    };
+                    inside |= events.len() > 1;
+                    for (kind, d) in events {
+                        dispatch(&mut ws, &mut sequence, kind, d).await;
+                    }
+                    if to_lose > 0 {
+                        to_lose -= 1;
+                        let lost = self.reconnect(&mut ws).await;
+                        assert_eq!(lost, [Some(CHANNEL)], "one join after each close");
+                    }
+                }
                 Some(4) => {
-                    let channel = command["d"]["channel_id"].as_str();
-                    let channel = channel.map(|id| id.parse().unwrap());
+                    let channel = channel(&command);
                     joins.push(channel);
+                    if let (After::LoseAnswer | After::LateJoin, 1) = (after, joins.len()) {
+                        assert_eq!(self.reconnect(&mut ws).await, []);
+                        continue;
+                    }
                     if channel.is_none() && after == After::ResumeOnLeave && !resumed {
                         resumed = true;
                         let close = Message::close(Some(CloseCode::try_from(4000).unwrap()), "");
@@ -100,7 +135,7 @@ impl Gateway {
                         continue;
                     }
                     let silent = match channel {
-                        Some(_) => after == After::Ignore,
+                        Some(_) => matches!(after, After::Ignore | After::LoseJoinThenIgnore),
                         None => after == After::SilentLeave,
                     };
                     if silent {
@@ -114,10 +149,7 @@ impl Gateway {
                     dispatch(&mut ws, &mut sequence, "VOICE_STATE_UPDATE", update).await;
                     let was_inside = std::mem::replace(&mut inside, channel.is_some());
                     if channel.is_some() && !was_inside {
-                        let server = json!({
-                            "endpoint": endpoint, "guild_id": GUILD.to_string(),
-                            "token": format!("voice-token-{}", joins.len()),
-                        });
+                        let server = server(&endpoint, joins.len());
                         dispatch(&mut ws, &mut sequence, "VOICE_SERVER_UPDATE", server).await;
                         if let After::Move | After::Drop = after {
                             let at = tokio::time::Instant::now() + Duration::from_millis(300);
@@ -128,6 +160,23 @@ impl Gateway {
                 _ => {}
             }
         }
+    }
+
+    /// Close the connection and accept the next one. Returns the voice-state commands that
+    /// arrived after the close, which nothing acts on.
+    async fn reconnect(&self, ws: &mut WebSocketStream<TcpStream>) -> Vec<Option<u64>> {
+        let close = Message::close(Some(CloseCode::try_from(4000).unwrap()), "");
+        ws.send(close).await.unwrap();
+        let mut lost = Vec::new();
+        while let Some(Ok(message)) = ws.next().await {
+            let text = message.as_text().unwrap_or("null");
+            let command: Value = serde_json::from_str(text).unwrap();
+            if command["op"] == 4 {
+                lost.push(channel(&command));
+            }
+        }
+        *ws = self.accept().await;
+        lost
     }
 
     /// Accept one shard connection and say Hello.
@@ -154,6 +203,19 @@ fn ready(url: &str) -> Value {
         "resume_gateway_url": url,
         "guilds": [],
         "application": {"id": "11", "flags": 0},
+    })
+}
+
+/// The channel of a voice-state command, or `None` for a leave.
+fn channel(command: &Value) -> Option<u64> {
+    let channel = command["d"]["channel_id"].as_str();
+    channel.map(|id| id.parse().unwrap())
+}
+
+fn server(endpoint: &str, join: usize) -> Value {
+    json!({
+        "endpoint": endpoint, "guild_id": GUILD.to_string(),
+        "token": format!("voice-token-{join}"),
     })
 }
 
