@@ -117,24 +117,29 @@ mod music_queue {
     #[test]
     fn queue_member_stays_within_their_limit() {
         for (fair, limit) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
-            every_sequence(
-                4,
-                OPS,
-                || limited(fair, limit),
-                |queue, op| {
-                    apply(queue, op);
-                    for member in [1, 2] {
-                        let held = songs(queue)
-                            .iter()
-                            .filter(|(who, _)| *who == Some(member))
-                            .count();
-                        ensure(held <= limit, || {
-                            format!("member {member} holds {held} songs")
-                        })?;
-                    }
-                    Ok(())
-                },
-            );
+            let check = |queue: &mut Queue, op| {
+                apply(queue, op);
+                for member in [1, 2] {
+                    let held = songs(queue)
+                        .iter()
+                        .filter(|(who, _)| *who == Some(member))
+                        .count();
+                    ensure(held <= limit, || {
+                        format!("member {member} holds {held} songs")
+                    })?;
+                }
+                Ok(())
+            };
+            // From an empty queue it takes 5 actions to finish a song and then try Previous at cap.
+            let finished = || {
+                let mut queue = limited(fair, limit);
+                for op in [Op::Add(1, "x"), Op::Start, Op::Finish] {
+                    apply(&mut queue, op);
+                }
+                queue
+            };
+            every_sequence(4, OPS, || limited(fair, limit), &check);
+            every_sequence(3, OPS, finished, &check);
         }
     }
 

@@ -604,7 +604,7 @@ mod levels {
                                 .await
                         }
                         Op::Voice => {
-                            award_voice(db.pool(), guild, MEMBER, 600, &when, channel).await
+                            award_voice(db.pool(), guild, MEMBER, 1_200, &when, channel).await
                         }
                     }
                     .map(|_| ())
