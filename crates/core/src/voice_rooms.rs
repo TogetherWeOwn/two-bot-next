@@ -1003,11 +1003,16 @@ impl QueueInner {
             Lane::Deferred => &mut self.deferred,
         };
         let queue = lanes.entry(action.guild_id).or_default();
+        // Only a newer rename supersedes a failed one. The lane also holds the
+        // room's reorder, which must run after the retry, not replace it.
         if let RoomAction::RenameRoom { channel_id, .. } = &action.action {
-            if let Some(index) = queue
-                .iter()
-                .position(|q| q.action.channel_id() == Some(*channel_id))
-            {
+            if let Some(index) = queue.iter().position(|q| {
+                matches!(
+                    &q.action,
+                    RoomAction::RenameRoom { channel_id: id, .. }
+                    if id == channel_id
+                )
+            }) {
                 if let Some(removed) = queue.remove(index) {
                     action.action = removed.action;
                 }
@@ -2099,6 +2104,67 @@ mod tests {
         );
         assert_eq!(q.drop_for_channel(GUILD, 502), 1);
         assert_eq!(q.pending_counts(GUILD), (0, 0));
+    }
+
+    /// The deferred actions the queue still runs, in order, once every backoff
+    /// has passed.
+    fn drain(q: &ActionQueue) -> Vec<RoomAction> {
+        std::iter::from_fn(|| {
+            let next = q.pop_due(GUILD, u64::MAX)?;
+            assert!(q.mark_succeeded(&next));
+            Some(next.action)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn unsent_rename_is_retried_before_the_rooms_waiting_reorder() {
+        let rename = RoomAction::RenameRoom {
+            channel_id: 500,
+            name: "Ark".to_owned(),
+        };
+        let reorder = RoomAction::RespaceChannels {
+            room_channel_id: 500,
+        };
+        for rate_limited in [false, true] {
+            let q = ActionQueue::new();
+            q.enqueue(GUILD, rename.clone());
+            q.enqueue(GUILD, reorder.clone());
+            let sent = q.pop_due(GUILD, 0).expect("rename due");
+            assert_eq!(sent.action, rename);
+            let due = if rate_limited {
+                assert!(q.mark_rate_limited(GUILD, 5_000, 0, sent));
+                5_000
+            } else {
+                assert!(q.mark_failed(sent, "Discord said no".to_owned(), 0));
+                fail_backoff_ms(1)
+            };
+            assert_eq!(q.pop_due(GUILD, due - 1), None);
+            assert_eq!(drain(&q), [rename.clone(), reorder.clone()]);
+        }
+    }
+
+    #[test]
+    fn newer_rename_supersedes_a_failed_one_and_keeps_other_waiting_work() {
+        let rename = |channel_id, name: &str| RoomAction::RenameRoom {
+            channel_id,
+            name: name.to_owned(),
+        };
+        let reorder = RoomAction::RespaceChannels {
+            room_channel_id: 500,
+        };
+        let q = ActionQueue::new();
+        q.enqueue(GUILD, rename(500, "old"));
+        let sent = q.pop_due(GUILD, 0).expect("rename due");
+        q.enqueue(GUILD, rename(501, "other room"));
+        q.enqueue(GUILD, reorder.clone());
+        q.enqueue(GUILD, rename(500, "new"));
+        assert!(q.mark_failed(sent, "Discord said no".to_owned(), 0));
+        assert_eq!(q.queued_rename_for(GUILD, 500).as_deref(), Some("new"));
+        assert_eq!(
+            drain(&q),
+            [rename(500, "new"), rename(501, "other room"), reorder]
+        );
     }
 
     #[test]
