@@ -214,7 +214,8 @@ def main_commit(sha):
     found = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{sha}^{{commit}}"],
                            cwd=ROOT, capture_output=True, text=True, timeout=60)
     require(found.returncode == 0 and found.stdout.strip() == sha, "the source is not the ID of a known commit")
-    require(is_ancestor(sha, "origin/main"), "the source commit is not on main")
+    # The full name, because a tag called origin/main would win over the short one.
+    require(is_ancestor(sha, "refs/remotes/origin/main"), "the source commit is not on main")
     return sha
 
 

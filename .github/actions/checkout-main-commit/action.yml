@@ -19,8 +19,9 @@ runs:
         set -euo pipefail
         # A container job runs as another user than the checkout, so git needs to be told to trust it.
         trusted() { git -c "safe.directory=$GITHUB_WORKSPACE" "$@"; }
+        # The full name of main, because a tag called origin/main would win over the short one.
         if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || [ "$(trusted rev-parse --verify --quiet "$SHA^{commit}")" != "$SHA" ] ||
-          ! trusted merge-base --is-ancestor "$SHA" origin/main; then
+          ! trusted merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
           echo "::error::the source is not the full ID of a commit on main"
           exit 1
         fi

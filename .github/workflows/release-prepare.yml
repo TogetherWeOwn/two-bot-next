@@ -365,7 +365,13 @@ jobs:
   candidate:
     name: Seal the candidate
     needs: [resolve, worker, migration_safety, migrations, music]
-    if: ${{ !failure() && !cancelled() && needs.resolve.result == 'success' }}
+    # Every requested job must have succeeded. One that timed out counts as cancelled, which failure() does not see.
+    if: >-
+      !failure() && !cancelled() && needs.resolve.result == 'success' &&
+      (needs.resolve.outputs.migrations != 'true' ||
+      (needs.migration_safety.result == 'success' && needs.migrations.result == 'success')) &&
+      (needs.resolve.outputs.worker != 'true' || needs.worker.result == 'success') &&
+      (needs.resolve.outputs.music != 'true' || needs.music.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

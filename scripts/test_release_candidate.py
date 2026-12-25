@@ -312,6 +312,13 @@ class Gate(World):
         draft["components"]["worker"]["adds"].insert(0, {"number": 4, "title": "fix: hot", "commit": self.side})
         self.refuse("not on main", *self.seal(draft))
 
+    def test_a_tag_named_like_the_remote_branch_does_not_put_a_commit_on_main(self):
+        self.git("tag", "origin/main", self.side)
+        self.addCleanup(self.git, "tag", "-d", "origin/main")
+        self.assertEqual(self.git("rev-parse", "origin/main"), self.side, "git prefers the tag")
+        self.refuse("not on main", *self.seal(self.draft(["worker"], source_sha=self.side)))
+        self.admit(*self.seal())
+
     def test_the_gate_refuses_a_tag_object_that_names_an_approved_commit(self):
         self.git("tag", "-f", "-a", "-m", "annotated", "gate", self.source)
         self.refuse("not the ID of a known commit", *self.seal(self.draft(["worker"], source_sha=self.git("rev-parse", "gate"))))

@@ -187,9 +187,21 @@ Whoever can merge can replace both. A key therefore proves nothing until a routi
 touch them. Do these steps in this order, from an account that agents cannot use:
 
 1. Give agents a login without admin rights. Keep an owner-only account with its own second factor.
-2. Add `.github/CODEOWNERS` that gives the owner account `.github/`, `scripts/release_candidate.py`,
-   `scripts/build_identity.py`, `scripts/digest_resolve.py`, `scripts/script_intake.py` and
-   `wrangler/scripts/music-deploy.py`.
+2. Add `.github/CODEOWNERS` with these lines last, because the last match wins. Use the login of the
+   owner-only account:
+
+   ```text
+   /.github/           @OWNER-ACCOUNT
+   /scripts/           @OWNER-ACCOUNT
+   /wrangler/scripts/  @OWNER-ACCOUNT
+   .gitattributes      @OWNER-ACCOUNT
+   ```
+
+   Whole folders, also for files that do not exist yet. A list of files is not enough: Python looks
+   in the script's own folder first, so a new `scripts/tempfile.py` would run inside the gate and
+   could admit anything. `.gitattributes`, in any folder, can change the bytes that a checkout writes.
+   A test follows what the release workflows run and fails when a file is outside these lines. Files that
+   a job takes from the approved commit are covered by the approval of that commit.
 3. Add an organization ruleset for `main` that requires a code owner review, dismisses it on a new
    push, and has no bypass, also not for admins. A repository ruleset is not enough, because a
    repository admin can edit it.
@@ -205,8 +217,8 @@ touch them. Do these steps in this order, from an account that agents cannot use
 7. Merge the key in its own pull request. Delete the `Enrollment` test in
    `scripts/test_release_workflows.py` in that change.
 
-An independent reviewer then confirms each setting, with a routine account that tries to change the
-signer list and fails. The gate refuses ordinary SSH keys, extra key options and signatures without a
+An independent reviewer then confirms each setting, with a routine account that tries to merge a
+change to the signer list, and a new file in each of the three folders, and fails. The gate refuses ordinary SSH keys, extra key options and signatures without a
 touch. The touch flag is only as honest as the device that sets it, and it never says who touched it.
 The gate also refuses a candidate that was prepared before the signer list or the gate changed. That
 detects a change. It does not prevent one.

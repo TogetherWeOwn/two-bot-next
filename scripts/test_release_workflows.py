@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """What the workflow files do for a merge, an old dispatch and an approved release. Everything runs offline."""
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -153,9 +154,15 @@ class Preparation(unittest.TestCase):
         done = simulate(self.NAME, {"scopes": "music", "music_action": "drain"}, outputs={"resolve": {"music": "false"}})
         self.assertEqual({job for job in done if done[job] == "success"}, {"music_live", "resolve", "candidate"})
 
-    def test_a_migration_that_breaks_the_live_release_seals_nothing(self):
-        outputs = {"resolve": {"migrations": "true"}}
-        self.assertEqual(simulate(self.NAME, {"scopes": "migrations"}, {"migration_safety": "failure"}, outputs)["candidate"], "skipped")
+    def test_a_requested_job_that_did_not_succeed_seals_nothing(self):
+        """A job that times out ends as cancelled while the run goes on."""
+        scopes = {"migration_safety": "migrations", "migrations": "migrations", "worker": "worker", "music": "music"}
+        for job, scope in scopes.items():
+            outputs = {"resolve": {scope: "true"}}
+            self.assertEqual(simulate(self.NAME, {"scopes": scope}, outputs=outputs)["candidate"], "success")
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(job, result=result):
+                    self.assertEqual(simulate(self.NAME, {"scopes": scope}, {job: result}, outputs)["candidate"], "skipped")
 
     def test_migrations_are_checked_against_production_not_against_the_merge_before(self):
         run = step(self.NAME, "migration_safety", "Check every added migration against the baseline")["run"]
@@ -243,6 +250,12 @@ class SwitchToMainCommit(unittest.TestCase):
         self.assertEqual(self.switch(self.old), (0, "old", ""))
         self.assertEqual(self.switch(self.head), (0, "head", ""))
 
+    def test_a_tag_named_like_the_remote_branch_does_not_put_a_commit_on_main(self):
+        self.git(self.clone, "tag", "origin/main", self.side)
+        self.assertEqual(self.git(self.clone, "rev-parse", "origin/main"), self.side, "git prefers the tag")
+        self.assertEqual(self.switch(self.side)[:2], (1, "head"))
+        self.assertEqual(self.switch(self.old), (0, "old", ""))
+
     def test_it_works_when_another_user_owns_the_checkout(self):
         self.assertEqual(self.switch(self.old, GIT_TEST_ASSUME_DIFFERENT_OWNER="1"), (0, "old", ""))
 
@@ -257,6 +270,89 @@ class SwitchToMainCommit(unittest.TestCase):
                 self.assertEqual((code, content), (1, "head"), output)
                 self.assertIn("not the full ID of a commit on main", output)
         self.assertFalse(marker.exists())
+
+
+class ProtectionScope(unittest.TestCase):
+    """Whoever can merge a file that the approval path runs can approve. The documented owner review has to reach all of them."""
+
+    RELEASE = (Path(rc.PREPARE).name, "release-gate.yml", *(workflow for workflow, _ in rc.COMPONENTS.values()))
+
+    def documented(self):
+        (block,) = re.findall(r"^ *```text\n((?: *\S+ +@OWNER-ACCOUNT\n)+) *```$", (ROOT / "docs/release-candidates.md").read_text(), re.M)
+        return [line.split()[0] for line in block.splitlines()]
+
+    def owned(self, path, patterns):
+        """CODEOWNERS for the two forms the docs use: a folder from the root with all it will ever hold, and a file name anywhere."""
+        return any(path.startswith(pattern[1:]) if pattern.startswith("/") else path.rsplit("/", 1)[-1] == pattern for pattern in patterns)
+
+    def executed(self):
+        """Every file of this repository that a release workflow runs, and what those files import or start."""
+        pending = {f".github/workflows/{name}" for name in self.RELEASE} | set(rc.PIPELINE)
+        for name in self.RELEASE:
+            for job in WORKFLOWS[name]["jobs"].values():
+                for s in [job, *job.get("steps", [])]:
+                    if str(s.get("uses", "")).startswith("./"):
+                        local = s["uses"].removeprefix("./")
+                        pending.add(local if local.endswith(".yml") else f"{local}/action.yml")
+                    folder = s.get("working-directory") or (job.get("defaults") or {}).get("run", {}).get("working-directory", ".")
+                    for script in re.findall(r"\b(?:python3|node|bash|sh)\s+([\w./-]+\.(?:py|mjs|cjs|js|sh))", str(s.get("run", ""))):
+                        pending.add(os.path.normpath(f"{folder}/{script}"))
+        found = set()
+        while pending:
+            path = pending.pop()
+            if path in found:
+                continue
+            found.add(path)
+            text, folder = (ROOT / path).read_text(), Path(path).parent
+            if path.endswith(".py"):
+                tree = ast.parse(text)
+                modules = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+                modules |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
+                near = {f"{folder}/{module.split('.')[0]}.py" for module in modules}
+                named = {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                         and re.fullmatch(r"[\w./-]+\.(?:py|mjs|cjs|js|sh)", node.value)}
+                pending |= {other for other in near | named if (ROOT / other).is_file()}
+            elif path.endswith((".mjs", ".cjs", ".js")):
+                pending |= {os.path.normpath(f"{folder}/{other}") for other in re.findall(r"""(?:from|import|require\(|import\()\s*["'](\.[^"']+)["']""", text)}
+        return found
+
+    def unprotected(self, patterns):
+        """What a routine merge could still put into the approval path: a file that runs, or a new one that Python would prefer."""
+        files = self.executed()
+        beside = {f"{Path(path).parent}/{new}" for path in files for new in ("tempfile.py", "json/__init__.py", ".gitattributes")}
+        return {path for path in files | beside | {rc.APPROVERS, ".github/CODEOWNERS", ".gitattributes", "wrangler/.gitattributes"}
+                if not self.owned(path, patterns)}
+
+    def test_the_documented_owner_review_covers_all_that_the_approval_path_runs(self):
+        patterns = self.documented()
+        for pattern in patterns:
+            self.assertRegex(pattern, r"^(/[\w./-]+/|[\w.-]+)$", "a form that owned() knows")
+        self.assertLessEqual({"/.github/", "/scripts/", "/wrangler/scripts/"}, set(patterns), "whole folders, also for future files")
+        self.assertEqual(self.unprotected(patterns), set())
+        self.assertFalse(self.owned("crates/bot/src/main.rs", patterns))
+
+    def test_the_followed_files_include_the_indirect_ones(self):
+        self.assertLessEqual({
+            ".github/actions/checkout-main-commit/action.yml", ".github/scripts/resolve-release.cjs", "scripts/build_identity.py",
+            "scripts/deploy_id.py", "scripts/digest_resolve.py", "scripts/script_intake.py", "scripts/staging_rollout.py",
+            "wrangler/scripts/music-deploy.py", "wrangler/scripts/ownership-control-response.mjs"}, self.executed())
+
+    def test_a_list_of_files_or_a_missing_folder_is_not_enough(self):
+        self.assertIn("scripts/tempfile.py", self.unprotected([f"/{path}" for path in self.executed()]))
+        patterns = self.documented()
+        for pattern in patterns:
+            self.assertTrue(self.unprotected([other for other in patterns if other != pattern]), pattern)
+
+    def test_a_new_file_beside_the_gate_would_run_inside_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "scripts"
+            folder.mkdir()
+            for path in self.executed():
+                if path.startswith("scripts/"):
+                    (folder / Path(path).name).write_text((ROOT / path).read_text())
+            (folder / "tempfile.py").write_text("print('ran')\nraise SystemExit(0)\n")
+            done = subprocess.run([sys.executable, str(folder / "release_candidate.py"), "admit"], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), "the reason why the docs protect folders")
 
 
 class OldEntryPoints(unittest.TestCase):
