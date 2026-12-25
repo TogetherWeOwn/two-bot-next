@@ -4213,6 +4213,8 @@ callback/edit use single five-second attempts without that pacing path; a sticky
 POST that provably left nothing in the channel releases its claim so later message
 activity can try again. A lane refusal is such a proof. The sticky first waits up to
 2.5 seconds for the lane, and then tries again every five seconds without new activity.
+So does a sticky POST that got a 429, once Discord's delay is over. A 403 or another
+refusal waits for the next message.
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 
