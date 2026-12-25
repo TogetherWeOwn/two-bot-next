@@ -17,6 +17,7 @@
 use std::{sync::Arc, time::Duration};
 
 use sqlx::PgPool;
+use tokio::sync::watch;
 use two_bot_core::{
     activation::LiveCapability, audit_scheduled, begin_scheduled_delivery, claim_due,
     clamp_retry_delay_ms, complete_run, format_iso_ms, lease_until_ms, neutralize_scheduled_body,
@@ -32,13 +33,14 @@ use crate::{
     activation::BootActivation,
     db_log::db_class,
     jobs::{self, ErrorClass, Job, JobAction},
-    website_jobs::Context,
+    website_jobs::{snapshot_events_once, Context},
 };
 
 pub const NAMES: [&str; 1] = ["scheduled_messages"];
 
 const AUDIT_ACTION: &str = "scheduled.run";
 const ORPHAN_REASON: &str = "Scheduled message run was not recorded";
+const EVENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 #[path = "scheduled_jobs_tests.rs"]
@@ -56,13 +58,21 @@ mod store_failure_acceptance_tests;
 #[path = "scheduled_confirmed_cleanup_tests.rs"]
 mod confirmed_cleanup_tests;
 
+#[cfg(test)]
+#[path = "event_reminder_refresh_tests.rs"]
+mod event_reminder_refresh_tests;
+
 /// The supervised ticker for the configured guild, or `None` while
 /// `TWO_AUTOMATIONS` is off (legacy only started the scheduler when automations
 /// were enabled, and a disabled scheduler fired zero jobs) or the boot
 /// identity does not permit automations (the live-identity fence, TOG-15758).
 /// A disabled, refused or misconfigured gate builds no job, so no row is
 /// claimed, posted or audited.
-pub(crate) fn register(context: Arc<Context>, activation: &BootActivation) -> Option<Job> {
+pub(crate) fn register(
+    context: Arc<Context>,
+    shutdown: watch::Receiver<bool>,
+    activation: &BootActivation,
+) -> Option<Job> {
     let gates = match FeatureGates::from_env() {
         Ok(gates) => gates,
         Err(_) => {
@@ -77,12 +87,35 @@ pub(crate) fn register(context: Arc<Context>, activation: &BootActivation) -> Op
         gates,
         activation,
         Arc::new(move || {
-            let context = context.clone();
-            Box::pin(async move {
-                tick(context.pool().await?, &context.rest, &context.guild, now_ms).await
-            })
+            let (context, shutdown) = (context.clone(), shutdown.clone());
+            Box::pin(async move { run(&context, &shutdown).await })
         }),
     )
+}
+
+async fn run(context: &Context, shutdown: &watch::Receiver<bool>) -> Result<(), ErrorClass> {
+    let pool = context.pool().await?;
+    refresh_due_events(pool, context, shutdown).await;
+    tick(pool, &context.rest, &context.guild, now_ms).await
+}
+
+/// The stored events are as old as the last poll, or older after downtime. Before a
+/// reminder goes out, store Discord's current list, so a cancelled or moved event pings
+/// nobody. If Discord does not answer in time, the reminder uses the stored event.
+async fn refresh_due_events(pool: &PgPool, context: &Context, shutdown: &watch::Receiver<bool>) {
+    use two_bot_core::{event_reminder_store::due_event_reminders, now_iso};
+
+    let guild = &context.guild;
+    let due = due_event_reminders(pool, guild, now_ms()).await;
+    if !due.is_ok_and(|events| !events.is_empty()) {
+        return;
+    }
+    let now = now_iso();
+    let refresh = snapshot_events_once(pool, &context.rest, guild, shutdown, &now);
+    let refreshed = tokio::time::timeout(EVENT_REFRESH_TIMEOUT, refresh).await;
+    if !matches!(refreshed, Ok(Ok(()))) {
+        tracing::warn!("events not refreshed; the reminder uses the stored event");
+    }
 }
 
 /// Identity can only narrow the env gate: the ticker posts under the token's

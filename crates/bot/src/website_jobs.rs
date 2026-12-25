@@ -451,7 +451,8 @@ pub async fn serve(
                         }),
                     });
                 }
-                let scheduled = scheduled_jobs::register(context.clone(), &activation);
+                let scheduled =
+                    scheduled_jobs::register(context.clone(), shutdown.subscribe(), &activation);
                 let scheduled_parked = scheduled.is_none();
                 registered.extend(scheduled);
                 if let Some(job) = crate::giveaway_runtime::register(context.clone(), &activation) {
