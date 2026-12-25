@@ -1178,7 +1178,32 @@ mod tests {
             extreme.evidence_retention_ms(),
             i128::from(i64::MAX) + i128::from(i64::MAX)
         );
-        assert!(extreme.retains_evidence(i64::MIN, i64::MAX));
+        assert!(!extreme.retains_evidence(i64::MIN, i64::MAX));
+        assert!(!extreme.retains_evidence(i64::MIN + 1, i64::MAX));
+        assert!(extreme.retains_evidence(i64::MIN + 2, i64::MAX));
+        let extreme_trigger = claimed("extreme-trigger", DestructiveAction::MemberBan, 0);
+        assert_eq!(
+            extreme.occurrence_heat(
+                &extreme_trigger,
+                &[
+                    claimed("extreme-cutoff", DestructiveAction::MemberBan, i64::MIN + 1),
+                    extreme_trigger.clone(),
+                ],
+                i64::MAX,
+            ),
+            1
+        );
+        assert_eq!(
+            extreme.occurrence_heat(
+                &extreme_trigger,
+                &[
+                    claimed("extreme-kept", DestructiveAction::MemberBan, i64::MIN + 2),
+                    extreme_trigger.clone(),
+                ],
+                i64::MAX,
+            ),
+            2
+        );
 
         let mut memory = UnrecordedContainment::default();
         let early = event("e1", DestructiveAction::MemberBan, 850_000);
