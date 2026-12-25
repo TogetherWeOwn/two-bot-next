@@ -122,7 +122,7 @@ class Preparation(unittest.TestCase):
         self.assertEqual(jobs["resolve"]["steps"][0]["with"]["ref"], "${{ github.sha }}", "validation runs main's own code")
 
     def test_every_build_proves_its_commit_is_on_main_before_it_runs_any_of_it(self):
-        builds = [(self.NAME, name, "${{ needs.resolve.outputs.source_sha }}") for name in ("worker", "migrations", "music")]
+        builds = [(self.NAME, name, "${{ needs.resolve.outputs.source_sha }}") for name in ("worker", "migration_safety", "migrations", "music")]
         for workflow, name, sha in [*builds, ("release.yml", "quality", "${{ needs.gate.outputs.source_sha }}")]:
             job = WORKFLOWS[workflow]["jobs"][name]
             main, switch = job["steps"][:2]
@@ -138,10 +138,36 @@ class Preparation(unittest.TestCase):
         self.assertEqual({done[job] for job in done if job != "resolve"}, {"skipped"})
         self.assertEqual(set(simulate(self.NAME, {"source_sha": SHA}, outputs=outputs).values()), {"success"})
 
+    def test_a_migration_that_breaks_the_live_release_seals_nothing(self):
+        outputs = {"resolve": {"migrations": "true"}}
+        self.assertEqual(simulate(self.NAME, {}, {"migration_safety": "failure"}, outputs)["candidate"], "skipped")
+
+    def test_migrations_are_checked_against_production_not_against_the_merge_before(self):
+        run = step(self.NAME, "migration_safety", "Check every added migration against the baseline")["run"]
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            env = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": "/dev/null", "PYTHONDONTWRITEBYTECODE": "1",
+                   **{f"GIT_{role}_{key}": "t" for role in ("AUTHOR", "COMMITTER") for key in ("NAME", "EMAIL")}}
+
+            def commit(path, text):
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / path).write_text(text)
+                subprocess.run("git add -A && git commit -q -m x", shell=True, cwd=repo, env=env, check=True)
+                return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, env=env, check=True)
+            commit("scripts/check_migration_rollback_safe.py", (ROOT / "scripts/check_migration_rollback_safe.py").read_text())
+            production = commit("crates/bot/lib.rs", "legacy_value")
+            unused = commit("crates/bot/lib.rs", "nothing")
+            commit("crates/store/migrations/2_drop.sql", "ALTER TABLE t DROP COLUMN legacy_value;")
+            for baseline, safe in ((unused, True), (production, False), ("", False), ("e" * 40, False)):
+                done = subprocess.run(["bash", "-e", "-c", run], cwd=repo, env=env | {"BASELINE": baseline}, capture_output=True, text=True)
+                self.assertEqual(done.returncode == 0, safe, (baseline, done.stdout + done.stderr))
+
     def test_builds_hold_no_write_permission_and_no_cache(self):
         workflow = WORKFLOWS[self.NAME]
         self.assertEqual(workflow["permissions"], {})
-        for name in ("worker", "migrations", "music"):
+        for name in ("worker", "migration_safety", "migrations", "music"):
             job = workflow["jobs"][name]
             self.assertEqual(job["permissions"], {"contents": "read"}, name)
             for s in job["steps"]:

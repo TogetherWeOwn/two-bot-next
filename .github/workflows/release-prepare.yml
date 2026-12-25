@@ -68,6 +68,7 @@ jobs:
       source_sha: ${{ steps.resolve.outputs.source_sha }}
       worker: ${{ steps.resolve.outputs.worker }}
       migrations: ${{ steps.resolve.outputs.migrations }}
+      migrations_baseline: ${{ steps.resolve.outputs.migrations_baseline }}
       music: ${{ steps.resolve.outputs.music }}
       build_id: ${{ steps.resolve.outputs.build_id }}
       deploy_id: ${{ steps.resolve.outputs.deploy_id }}
@@ -174,6 +175,35 @@ jobs:
           path: ${{ runner.temp }}/part/
           if-no-files-found: error
           retention-days: 1
+
+  # CI compared each pull request with the one before it. Production can be many merges behind that.
+  migration_safety:
+    name: Migrations are safe for the live release
+    needs: resolve
+    if: needs.resolve.outputs.migrations == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Switch to the resolved commit
+        uses: ./.github/actions/checkout-main-commit
+        with:
+          sha: ${{ needs.resolve.outputs.source_sha }}
+
+      - name: Check every added migration against the baseline
+        env:
+          BASELINE: ${{ needs.resolve.outputs.migrations_baseline }}
+        run: |
+          git cat-file -e "$BASELINE^{commit}" # the checker passes when it has no base
+          python3 scripts/check_migration_rollback_safe.py --base "$BASELINE"
 
   migrations:
     name: Plan production migrations
@@ -303,7 +333,7 @@ jobs:
 
   candidate:
     name: Seal the candidate
-    needs: [resolve, worker, migrations, music]
+    needs: [resolve, worker, migration_safety, migrations, music]
     if: ${{ !failure() && !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10

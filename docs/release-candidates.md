@@ -24,6 +24,10 @@ of that commit's code until it has proved that the ID is a commit on `main`. A b
 tag object, a branch commit and a fork's commit are refused. Each build job starts from `main` and
 proves it again (`.github/actions/checkout-main-commit`).
 
+Production can be many merges behind `main`. So prepare also checks every added migration against the
+release production serves, not only against the merge before it. A column that the live release still
+reads cannot be dropped, even when a later merge already stopped using it.
+
 | Scope | Ships through | Files |
 | --- | --- | --- |
 | `worker` | `deploy-production.yml` | container image, Worker bundle |
@@ -183,7 +187,10 @@ The owner does one of these. Neither is done yet:
 - **Expiry.** Keep the owner's review on every merge until 30 days after the last run of an old file.
   The required reviewer from step 4 also covers old runs of jobs with an environment in that time.
 
-Publication has no credential of its own. Only the tag ruleset stops an old `release.yml`.
+Publication has no credential of its own. Only the tag ruleset stops an old `release.yml` from
+publishing. It does not stop a re-run of only the old `announce_discord` job, which posts with the
+repository secret `DISCORD_RELEASE_WEBHOOK_URL`. That secret is not set today. Keep it unset. To
+announce again, store a new webhook in a protected environment and give the new job that environment.
 
 ## Cadence
 

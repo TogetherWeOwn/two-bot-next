@@ -446,7 +446,7 @@ def command_resolve(args, env):
         notes.write_text("\n".join(["## What's changed", "", *(f"- {row['title']} (#{row['number']})" for row in rows)]
                                    if rows else [f"Release of `{sha}`."]) + "\n")
     # The build jobs check out this output, never the dispatch input. It exists only when nothing above refused.
-    write_outputs(env, {"source_sha": sha} | {scope: scope in entries for scope in SCOPE_FILES}
+    write_outputs(env, {"source_sha": sha, "migrations_baseline": entries.get("migrations", {}).get("baseline", "")} | {scope: scope in entries for scope in SCOPE_FILES}
                   | {key: entries.get("worker", {}).get(key, "") for key in ("build_id", "deploy_id")})
     print(f"resolved {','.join(entries)} at {sha}")
 

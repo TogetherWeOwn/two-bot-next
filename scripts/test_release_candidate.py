@@ -317,8 +317,11 @@ class Command(World):
     def admission(self, **env):
         return self.call("admit", "--component=bot", f"--candidate-run={RUN}", f"--digest={'0' * 64}", "--payload=/nonexistent", **env)
 
-    def test_enrollment_is_disabled_so_every_admission_refuses_whoever_asks(self):
-        with mock.patch.object(rc, "ROOT", Path(__file__).resolve().parents[1]):
+    def test_without_an_enrolled_key_every_admission_refuses_whoever_asks(self):
+        root = Path(self.tmp.name)
+        (root / rc.APPROVERS).parent.mkdir()
+        (root / rc.APPROVERS).write_text("# nobody\n")
+        with mock.patch.object(rc, "ROOT", root):
             code, message = self.admission(RELEASE_APPROVAL="approved by Rick")
         self.assertEqual(code, 1)
         self.assertIn("no release approval key is enrolled", message)
