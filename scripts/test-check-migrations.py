@@ -55,7 +55,14 @@ class MigrationTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def cli(self, *args, success=True):
-        result = subprocess.run([sys.executable, str(SCRIPT), "--root", str(self.root), *args], capture_output=True, text=True)
+        stub_dir = Path(self.temp.name) / ".stub-bin"
+        stub_dir.mkdir(exist_ok=True)
+        stub = stub_dir / "squawk"
+        if not stub.exists():
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+        env = {**os.environ, "SQUAWK_BIN": str(stub)}
+        result = subprocess.run([sys.executable, str(SCRIPT), "--root", str(self.root), *args], capture_output=True, text=True, env=env)
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
         return result.stdout + result.stderr
 

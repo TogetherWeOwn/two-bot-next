@@ -40,76 +40,120 @@ locked without changing their contents; this is a source-control baseline, **not
 an attestation that a database has applied them**. CI never queries migration
 history in staging or production.
 
-## Risky-statement lint (required, with one advisory rule)
+<a id="risky-statement-lint-required-with-one-advisory-rule"></a>
+## SQL migration lint
 
-`python3 scripts/ci/check-squawk-migrations.py --base-ref <sha>` lints the
-migration files changed since the baseline (CI passes the PR base SHA, the
-push-before SHA, or `origin/main`; without `--base-ref` it lints every
-file). It is a deterministic squawk subset: standard library only, no
-database, no network. CI runs with `--strict`: `adding-required-field`,
-`creating-index`, `adding-check-constraint`, and `changing-column-type` findings
-fail the PR. `dropping-object` remains a warning because safe, coordinated
-removal still ends with a `DROP TABLE` or `DROP COLUMN`. The four documented
-transactional index exceptions below are matched by exact migration path and
-complete normalized statement. Omit `--strict` for a local advisory preview of
-all five rules.
+`scripts/check-migrations.py` runs `scripts/lint_migrations.py` on every new or
+changed migration and every changed non-migration contract SQL file. The same
+check runs at commit through `make staged-migrations` (invoked by
+`.githooks/pre-commit`) and in CI (`migration-safety`, with `--base-ref`).
+
+It combines pinned `squawk` 2.69.0 (configured in `.squawk.toml` with
+`pg_version = "18.0"` and `assume_in_transaction = true`) with three custom
+rules:
+
+- **Kept squawk rules (14):** `adding-required-field`, `adding-not-nullable-field`,
+  `adding-foreign-key-constraint`, `adding-serial-primary-key-field`,
+  `ban-concurrent-index-creation-in-transaction`, `ban-drop-database`,
+  `ban-truncate-cascade`, `ban-uncommitted-transaction`, `changing-column-type`,
+  `constraint-missing-not-valid`, `require-concurrent-index-deletion`,
+  `require-concurrent-reindex`, `transaction-nesting`, and `unused-ignore`.
+  Style, timeout, Postgres 19-only, and blanket drop/rename rules are excluded
+  in `.squawk.toml` because they produced no historical fixes or conflicted with
+  expand/contract steps.
+- **`DO` blocks:** the squawk and large-table rules also read the statements
+  inside a `DO` block, in every branch, whether or not a guard would skip them.
+  They read `EXECUTE` text built from constants with `||`, `format`, `replace`
+  and `quote_ident`. When the whole statement comes from a variable, or the
+  block cannot be parsed, it fails as `unreadable-do-block`: write its SQL as
+  plain statements, or put the text directly in the `EXECUTE`. Not checked:
+  - A column type, default or reference that `EXECUTE` takes from a variable.
+  - The large-table rules, when `EXECUTE` takes the table name from a variable.
+  - SQL inside a function that a migration creates and calls.
+- **Unapplied SQL file (`unapplied-sql-file`):** editing or deleting DDL, grants or
+  `web_contract_meta.contract_version` updates in `sql/web_v1.sql`,
+  `crates/store/sql/web_v1.sql`, or any non-exempt file under `sql/` or
+  `crates/*/sql/` fails unless the change's migrations provably produce the
+  exact final definition. The lint runs the migrations in production order (all
+  of `crates/cutover`, then all of `crates/store`) on top of the old file and
+  compares the result with the new file, preserving whitespace inside SQL
+  literals and quoted identifiers. What it cannot prove, it refuses:
+  - Views, functions (with every option and argument type), tables, indexes and
+    comments must end up equal to the file. A later rename, drop, `ROLLBACK` or
+    stale replacement undoes an earlier match.
+  - In a `DO` block, only statements that certainly run count. `IF`, `CASE`,
+    loops, `EXCEPTION` blocks and anything after `RETURN` or `EXIT` do not. The
+    exceptions are a loop over literal `VALUES` rows and the existence guards
+    below. `EXECUTE` counts when its text is built from constants with `||`,
+    `format`, `replace` and `quote_ident`.
+  - A `contract_version` update must match the version before it.
+  - A new `GRANT` needs the same privilege, object and grantee in a migration.
+    Removing a `GRANT` from the file needs the matching `REVOKE`.
+  - A view that selects `*` from a view with new columns must be replaced after
+    it, because PostgreSQL expands `*` when it creates the view.
+  - Any other changed statement must be in a migration word for word.
+  - When a change edits such a file, CI also refuses migrations that change a
+    definition the edit leaves alone. The commit hook skips this, because the
+    matching file edit may follow in a later commit.
+  - A file whose definitions the migrations drop can be deleted. Neither
+    `web_v1.sql` mirror can.
+- **Supported commit workflows:** stage the watched SQL edit and its applying
+  migration in the same commit (works on every branch, including a standalone
+  local `main`). On a feature branch ahead of `origin/main` or `main`,
+  migration-first split commits (migration in an earlier commit, matching
+  watched SQL in a later commit) and `git commit --amend` also align with CI
+  because the hook folds unmerged branch migrations against the branch base.
+  SQL-first split commits (editing watched SQL without an applying migration)
+  are always refused at commit.
+- **Large-table index (`large-table-index-not-concurrent`):** `CREATE [UNIQUE]
+  INDEX` without `CONCURRENTLY` on an existing table listed in `LARGE_TABLES` in
+  `scripts/lint_migrations.py` fails. Indexes on brand-new tables created for
+  the first time in the same migration pass. For existing large tables, start
+  a standalone **single-statement** migration at byte 0 with
+  `-- no-transaction` (exact lowercase prefix required by `sqlx`) and use
+  `CREATE INDEX CONCURRENTLY`. Multi-statement `-- no-transaction` files are
+  refused because `sqlx` sends the file in one PostgreSQL simple-protocol query,
+  which executes inside an implicit transaction block.
+- **Large-table volatile default (`large-table-volatile-default`):** adding a
+  column with a volatile `DEFAULT` (including nested calls after commas such as
+  `DEFAULT concat('evt_', gen_random_uuid())`), `SERIAL`/`IDENTITY`, or
+  `GENERATED ... STORED` to an existing table in `LARGE_TABLES` fails because
+  PostgreSQL rewrites the table under an `ACCESS EXCLUSIVE` lock.
+- **Production-read compatibility (`production-read-incompatible`):** runs
+  `scripts/check_migration_rollback_safe.py` on new and changed migrations
+  against `HEAD` at commit and against the PR base in CI.
 
 Write migrations that stay silent:
 
 - New required column: `ADD COLUMN x bigint DEFAULT 0`, backfill existing
-  rows, then `ALTER TABLE ... ALTER COLUMN x SET NOT NULL` in a later
-  migration.
-- New index on an existing table: `CREATE INDEX CONCURRENTLY` in a
-  separate migration run outside a transaction (sqlx no-transaction;
-  `CONCURRENTLY` cannot run inside a transaction block). An index on the
-  same qualified relation (schema and table; an unqualified name means
-  `public`) created unconditionally earlier in the same migration file
-  targets an empty table and is not flagged. `CREATE TABLE IF NOT EXISTS`
-  earns no such exemption: when the relation already exists it is a no-op
-  and the table may hold data. Creating a same-named table in a different
-  schema does not exempt the index.
-- If a concurrent index migration fails before it is recorded, the interrupted
-  build may leave an invalid index, and a successful build may be unrecorded.
-  Do not retry blindly: inspect the named index and migration ledger first. If
-  the migration is unapplied and the index exists, remove that index with a
-  standalone `DROP INDEX CONCURRENTLY IF EXISTS <schema>.<index>` command, then
-  retry through the normal migration runner. Do not bundle the drop with the
-  create in one migration query; PostgreSQL rejects concurrent index operations
-  inside a transaction block.
-- New check: `ADD CONSTRAINT ... CHECK (...) NOT VALID`, then
-  `VALIDATE CONSTRAINT` separately.
-- Type change or drop: prefer an additive migration (new column, backfill,
-  swap) and coordinate removal across deploys.
-
-Four exact `creating-index` findings are waived: the transactional event-store
-indexes in migrations 0444 and 0445, and the same-file new-table live-lookup
-indexes in migrations 0456 and 0457. The waiver matches only each migration path
-and the complete normalized `CREATE INDEX` statement; any changed statement,
-additional index in any of these files, or index in another migration remains
-subject to strict lint. This exception is documented beside the checker
-configuration and is grounded in the observed CI deadlock: `CREATE INDEX
-CONCURRENTLY` waits on open snapshots while parallel disposable-database test
-migrators wait on SQLx's advisory lock, producing PostgreSQL `40P01`, and it
-cannot run inside the migration transaction at all. The 0456/0457 tables are
-empty at first apply, and the `IF NOT EXISTS` re-apply no-ops both statements.
-It does not relax any other migration check or the required lint gate.
-
-The checker discovers `crates/*/migrations/*.sql` dynamically with
-`--migration-glob` and `--exclude` overrides and no hardcoded crate list,
-so the same script can be adopted 1:1 by a central reusable workflow called
-from every repo. The remaining org rollout follow-up is a central repo plus
-an org-ruleset required workflow; `--strict` is already enabled here.
+  rows, then add `CHECK (x IS NOT NULL) NOT VALID` and validate in a later
+  migration. For volatile values on a large table, add the column nullable,
+  backfill in batches, then set the default.
+- New index on an existing large table: `-- no-transaction` at byte 0 with a
+  single `CREATE INDEX CONCURRENTLY` statement (configure `lock_timeout` at the
+  role or connection level, not as a second statement in the file). If an
+  interrupted build fails before it is recorded, it may leave an invalid index,
+  and a completed build may be unrecorded. Inspect both the named qualified
+  index and the migration ledger before retrying: only if the migration is
+  unapplied and the index exists, drop it with a standalone
+  `DROP INDEX CONCURRENTLY IF EXISTS <schema>.<index>` command before retrying.
+- New check or foreign key: `ADD CONSTRAINT ... NOT VALID`, then
+  `VALIDATE CONSTRAINT` in a separate migration.
+- Type change or drop: ship an additive expand migration and code change first,
+  then contract in a later release.
 
 ## Rollback compatibility
 
 A production rollback restores the previous Worker version and container
-image, never the schema. The `migration safety` CI job
-(`scripts/check_migration_rollback_safe.py`) refuses a new migration that drops,
-renames or tightens a name the live source still uses, or adds a `NOT NULL`
-column without a default. Ship expand first, contract later. When the check
-matches an unrelated use of a generic name, acknowledge it in the migration with
-`-- rollback-safe-drop: <name>`. The check reads only this repository; a column
-two-web-next still reads needs the same care.
+image, never the schema. `scripts/check_migration_rollback_safe.py` runs both
+at commit (through `scripts/check-migrations.py`) and in the `migration-safety`
+CI job. It refuses a new or changed migration that drops, renames, or tightens
+a table, column, view, materialized view, function, type, or enum value that
+the live source still references, or adds a `NOT NULL` column without a default.
+Ship expand first, contract later. When the check matches an unrelated use of a
+generic name, acknowledge it in the migration with `-- rollback-safe-drop: <name>`.
+The check reads only this repository; a column `two-web-next` still reads needs
+the same care.
 
 ## Website views
 
@@ -120,6 +164,11 @@ keeps the old one. `0515_two_rank_web_views.sql` is the pattern: `CREATE OR REPL
 VIEW`, only where the view exists, so owner, grants and columns stay. A test in
 `crates/cutover/tests/support/two_rank_web_views.rs` compares its three views with
 both files.
+
+A database that has not applied the contract yet has no `web_v1` schema, so guard the
+replacement. For an existing view, copy the `pg_class` guard from `0515` or use
+`IF to_regclass('web_v1.<view>') IS NOT NULL THEN`. That guard skips a view that does not
+exist yet, so a new view or function needs `IF to_regnamespace('web_v1') IS NOT NULL THEN`.
 
 ## Existing migration changes
 
