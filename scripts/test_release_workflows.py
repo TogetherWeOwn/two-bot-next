@@ -599,11 +599,31 @@ class Promotion(unittest.TestCase):
                 "wrangler/scripts/music-deploy.py", "drain", "--sha", "a" * 40, "--version", "v", "--expires", expires,
                 "--repo", rc.REPO, "--run", "music drain run 77"])
 
+    def test_everything_the_gate_decides_reaches_the_jobs_that_ask_for_it(self):
+        gate = WORKFLOWS["release-gate.yml"]
+        returned = {key: value["value"] for key, value in gate.get("on", gate.get(True))["workflow_call"]["outputs"].items()}
+        for key, value in gate["jobs"]["admit"]["outputs"].items():
+            self.assertEqual((value, returned[key]), (f"${{{{ steps.admit.outputs.{key} }}}}", f"${{{{ jobs.admit.outputs.{key} }}}}"))
+        for name, _ in rc.COMPONENTS.values():
+            asked = set(re.findall(r"needs\.gate\.outputs\.(\w+)", str(WORKFLOWS[name])))
+            self.assertLessEqual(asked, set(returned), name)
+            self.assertLessEqual(asked, set(gate["jobs"]["admit"]["outputs"]), name)
+
+    def test_an_approval_is_bound_to_every_script_that_reads_what_is_live(self):
+        """A changed reader has to make the candidate stale, like a changed gate does."""
+        pending, seen = {"scripts/release_candidate.py", "scripts/worker_container_rollback.py", "wrangler/scripts/music-deploy.py"}, set()
+        while pending - seen:
+            path = (pending - seen).pop()
+            seen.add(path)
+            modules = re.findall(r"^(?:from|import) (\w+)", (ROOT / path).read_text(), re.M)
+            pending |= {f"scripts/{module}.py" for module in modules if (ROOT / f"scripts/{module}.py").is_file()}
+        self.assertLessEqual(seen, set(rc.PIPELINE))
+
     def test_the_deploy_job_replaces_only_the_version_that_was_approved(self):
         """The step right before the upload runs the real script against a stand-in Cloudflare."""
         steps = WORKFLOWS["deploy-production.yml"]["jobs"]["deploy"]["steps"]
         last = steps[next(i for i, s in enumerate(steps) if s.get("name") == "Deploy to production") - 1]
-        for name, serves, expires, code in (("unchanged", [[OLD, 100]], 60, 0), ("a new build of the same commit", [[NEW, 100]], 60, 1),
+        for name, serves, expires, code in (("unchanged", [[OLD, 100]], 60, 0), ("a version that names no commit", [[OLD, 100, "hand edit"]], 60, 1), ("a new build of the same commit", [[NEW, 100]], 60, 1),
                                             ("split traffic", [[OLD, 50], [NEW, 50]], 60, 1), ("nothing serves", [], 60, 1),
                                             ("no answer", None, 60, 1), ("expired", [[OLD, 100]], -1, 1)):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
@@ -616,8 +636,8 @@ def api(self, path):
     if serves is None:
         raise rollback.GateError("api_transport_failure")
     if path.endswith("/deployments"):
-        return {{"deployments": [{{"versions": [{{"version_id": v, "percentage": p}} for v, p in serves]}}] if serves else []}}
-    return {{"id": path.rsplit("/", 1)[1], "annotations": {{"workers/message": {BASE!r}}}}}
+        return {{"deployments": [{{"versions": [{{"version_id": v, "percentage": p}} for v, p, *_ in serves]}}] if serves else []}}
+    return {{"id": path.rsplit("/", 1)[1], "annotations": {{"workers/message": (serves[0][2:] or [{BASE!r}])[0]}}}}
 rollback.RollbackClient.api = api
 assert sys.argv[1] == "../scripts/worker_container_rollback.py"
 sys.exit(rollback.main(sys.argv[2:]))""")
@@ -635,7 +655,7 @@ sys.exit(rollback.main(sys.argv[2:]))""")
                 ("a new build of the same commit", good | {"headers": good["headers"].replace(OLD, NEW)}, 60, False),
                 ("another commit", good | {"body": json.dumps({"build_revision": SHA})}, 60, False), ("no version", good | {"headers": "HTTP/2 200\r\n\r\n"}, 60, False),
                 ("no revision", good | {"body": "{}"}, 60, False), ("not JSON", good | {"body": "<html>"}, 60, False), ("no answer", None, 60, False),
-                ("expired", good, -1, False)):
+                ("nothing approved", good | {"headers": "HTTP/2 200\r\n\r\n"}, 60, False), ("expired", good, -1, False)):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 shell = Shell(directory, curl="""
 import json, os, sys
@@ -654,7 +674,7 @@ for flag, key in (("-D", "headers"), ("-o", "body")):
                     (shell.root / "release/migrations" / path).parent.mkdir(parents=True, exist_ok=True)
                     (shell.root / "release/migrations" / path).write_text(text)
                 plan = rc.sha256("".join(f"{rc.sha256(text.encode())}  {path}\n" for path, text in files.items()).encode())
-                done = shell.run(apply, ANSWER=json.dumps(answer), PLAN_SHA256=plan, SOURCE_SHA=SHA, CANDIDATE_RUN="900", VERSION=OLD, BASELINE=BASE,
+                done = shell.run(apply, ANSWER=json.dumps(answer), PLAN_SHA256=plan, SOURCE_SHA=SHA, CANDIDATE_RUN="900", BASELINE=BASE, VERSION="" if name == "nothing approved" else OLD,
                                  EXPIRES=str(int(time.time()) + expires), PRODUCTION_WORKER_URL="https://production.example.test/")
                 self.assertEqual(((shell.root / "applied").exists(), done.returncode == 0), (applied, applied), done.stdout + done.stderr)
         self.assertEqual({key: apply["env"].get(key) for key in ("VERSION", "BASELINE", "PRODUCTION_WORKER_URL")},
