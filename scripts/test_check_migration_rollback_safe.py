@@ -45,6 +45,38 @@ class Findings(unittest.TestCase):
         self.assertEqual(self.kinds("DROP TYPE IF EXISTS rank_kind;"), [("drop", "rank_kind")])
         self.assertEqual(self.kinds("ALTER TYPE rank_kind RENAME VALUE 'prospect' TO 'rookie';"), [("drop", "prospect")])
 
+    def test_comment_markers_inside_strings_do_not_hide_a_drop(self):
+        drop = "ALTER TABLE t DROP COLUMN a;"
+        for sql in (
+            f"SELECT '--'; {drop}",
+            f"SELECT '/*'; {drop} SELECT '*/';",
+            f"SELECT 'it''s --'; {drop}",
+            f"SELECT E'\\'--'; {drop}",
+            f"SELECT $$--$$; {drop}",
+            f"SELECT $q$/*$q$; {drop} SELECT '*/';",
+            f'SELECT 1 AS "--"; {drop}',
+            f"-- /*\n{drop}\n-- */",
+            f"DO $$ BEGIN PERFORM '--'; {drop} END $$;",
+            f"DO $$ BEGIN EXECUTE 'SELECT ''--''; {drop}'; END $$;",
+            f"DO $$ BEGIN EXECUTE E'-- note\\n{drop}'; END $$;",
+            "DO $$ BEGIN EXECUTE 'ALTER TABLE t DROP /* old */ COLUMN a'; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [("drop", "a")])
+
+    def test_real_comments_stay_ignored(self):
+        drop = "ALTER TABLE t DROP COLUMN a;"
+        for sql in (
+            f"-- don't {drop}\nSELECT 'x';",
+            f"/* it's\n{drop} */ SELECT 1;",
+            f"/* outer /* inner */ {drop} */ SELECT 1;",
+            f"SELECT '--'; -- {drop}",
+            f"DO $$ BEGIN\n  -- don't {drop}\n  /* {drop} */ NULL;\nEND $$;",
+            f"DO $$ BEGIN EXECUTE 'SELECT 1 -- {drop}'; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [])
+
     def test_safe_statements(self):
         for sql in (
             "CREATE TABLE t (id BIGINT NOT NULL, name TEXT NOT NULL);",
@@ -89,6 +121,12 @@ class Repo(unittest.TestCase):
 
     def test_dropping_a_name_the_live_release_uses_fails(self):
         self.assertEqual(self.check("ALTER TABLE things DROP COLUMN live_col;\n"), 1)
+
+    def test_a_live_drop_after_a_string_with_a_comment_marker_fails(self):
+        drop = "ALTER TABLE things DROP COLUMN live_col;"
+        self.assertEqual(self.check(f"SELECT '--'; {drop}\n"), 1)
+        self.assertEqual(self.check(f"SELECT '/*'; {drop} SELECT '*/';\n"), 1)
+        self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\nSELECT '--'; {drop}\n"), 0)
 
     def test_dropping_an_unused_name_passes(self):
         self.assertEqual(self.check("ALTER TABLE things DROP COLUMN dead_col;\n"), 0)

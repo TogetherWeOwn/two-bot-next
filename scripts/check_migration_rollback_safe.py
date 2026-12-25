@@ -32,6 +32,14 @@ GIT_TIMEOUT_SECONDS = 30
 
 IDENT = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
+LITERAL = (
+    r"(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'"
+    r"|'[^']*(?:''[^']*)*'"
+    r'|"[^"]*(?:""[^"]*)*"'
+    r"|(?<![\w$])(\$(?:[A-Za-z_]\w*)?\$).*?\1"
+)
+LITERAL_RE = re.compile(LITERAL, re.S)
+LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
     rf"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
@@ -70,9 +78,62 @@ def git(*args, cwd=None, check=True):
     ).stdout
 
 
+def blank_lines(text):
+    return re.sub(r"[^\n]", " ", text)
+
+
+def strip_sql_comments(sql):
+    """Blank -- and nested /* ... */ comments without moving any other character. Literals stay intact."""
+    out = []
+    pos = 0
+    while True:
+        token = LITERAL_OR_COMMENT_RE.search(sql, pos)
+        if not token:
+            out.append(sql[pos:])
+            return "".join(out)
+        out.append(sql[pos : token.start()])
+        pos = token.end()
+        if token.group() == "/*":
+            depth = 1
+            for mark in re.compile(r"/\*|\*/").finditer(sql, pos):
+                depth += 1 if mark.group() == "/*" else -1
+                if depth == 0:
+                    pos = mark.end()
+                    break
+            else:
+                pos = len(sql)
+        if token.group() == "/*" or token.group().startswith("--"):
+            out.append(blank_lines(sql[token.start() : pos]))
+        else:
+            out.append(token.group())
+
+
+def unquote_literal(literal):
+    """The text of a '...' or $tag$...$tag$ literal, or None for other forms."""
+    if literal.startswith("'"):
+        return literal[1:-1].replace("''", "'")
+    if literal.startswith("$"):
+        tag_end = literal.index("$", 1) + 1
+        return literal[tag_end:-tag_end]
+    return None
+
+
+def _strip_inside_literal(literal):
+    text = literal.group()
+    if text.startswith('"'):
+        return text
+    if text[0] in "eE":
+        escapes = {"n": "\n", "r": "\r", "t": "\t", "'": "''"}
+        text = re.sub(r"\\(.)", lambda e: escapes.get(e.group(1), e.group(1)), text[1:], flags=re.S)
+    return "'" + strip_comments(unquote_literal(text)) + "'"
+
+
 def strip_comments(sql):
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
-    return re.sub(r"--[^\n]*", " ", sql)
+    """Blank comments, also those inside strings: a DO body or EXECUTE text is SQL too.
+
+    A comment marker inside a string never hides the SQL after that string.
+    """
+    return LITERAL_RE.sub(_strip_inside_literal, strip_sql_comments(sql))
 
 
 def bare(name):
