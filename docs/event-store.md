@@ -73,7 +73,8 @@ was unbanned first.
 That is only true if nothing in between is missing. So an event that can happen twice,
 such as a ban, a reaction or a leave, repeats only an event that the running bot got in
 the same session and saved, with no break since. A break is a restart, a new session,
-a hole in the sequence, an outage of the server, a full queue or a failed save. After a
+a hole in the sequence, an outage of the server, a full queue, a failed save, or an event
+that the bot passes over because it catches up after an erasure or a restore. After a
 break the event counts again, because the bot may have missed the unban. A copy then
 counts again too, and so does the copy that a second connection gets. An event with an
 ID or time of its own, such as a new channel, a deletion or an edit, is known after a
