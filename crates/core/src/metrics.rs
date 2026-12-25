@@ -887,6 +887,7 @@ struct Values {
     game_price_link_renders: u64,
     rsvp_refused: u64,
     dispatch_waits: u64,
+    sessions_refused: u64,
     onboarding_start: [u64; 2],
     latency_micros: Option<u64>,
     handler: Histogram,
@@ -1300,6 +1301,16 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.dispatch_waits = values.dispatch_waits.saturating_add(1);
+    }
+
+    /// Discord refused to continue a gateway session, so events may be lost.
+    /// Counts sessions, never events.
+    pub fn gateway_session_refused(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.sessions_refused = values.sessions_refused.saturating_add(1);
     }
 
     pub fn onboarding_start(&self, completed: bool) {
@@ -2372,6 +2383,12 @@ impl Metrics {
             "two_bot_gateway_dispatch_waits_total",
             "counter",
             values.dispatch_waits,
+        );
+        scalar(
+            &mut out,
+            "two_bot_gateway_sessions_refused_total",
+            "counter",
+            values.sessions_refused,
         );
         header(
             &mut out,
@@ -5081,13 +5098,16 @@ mod tests {
         assert!(text.contains("two_bot_gateway_disconnects_total 0\n"));
         assert!(text.contains("two_bot_gateway_missed_events_total 0\n"));
         assert!(text.contains("two_bot_gateway_rsvp_refused_total 0\n"));
+        assert!(text.contains("two_bot_gateway_sessions_refused_total 0\n"));
         metrics.gateway_disconnect();
         metrics.gateway_missed_events(0);
         metrics.gateway_missed_events(3);
         metrics.gateway_rsvp_refused();
         metrics.gateway_dispatch_wait();
+        metrics.gateway_session_refused();
         let text = metrics.render(None);
         assert!(text.contains("two_bot_gateway_dispatch_waits_total 1\n"));
+        assert!(text.contains("two_bot_gateway_sessions_refused_total 1\n"));
         assert!(text.contains("two_bot_gateway_disconnects_total 1\n"));
         assert!(text.contains("two_bot_gateway_missed_events_total 3\n"));
         assert!(text.contains("two_bot_gateway_rsvp_refused_total 1\n"));

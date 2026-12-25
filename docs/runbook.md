@@ -3673,13 +3673,21 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   sessions: the new press is acknowledged only once the old one is finished, and fails
   if that takes longer than three seconds.
 
+When Discord refuses the session, the bot logs `gateway_session_refused` and
+raises `two_bot_gateway_sessions_refused_total`, once per session. Events may be
+lost. Nothing can tell how many, or whether any were, so report possible loss
+without a number.
+
+That signal is silent when the bot itself starts a new session: after an accepted
+RESUME (`gateway_refresh_finished` covers that one), with a checkpoint that is too
+old or unusable at startup, or on an operator's forced IDENTIFY. Those can lose
+events too. A rise in `two_bot_gateway_events_total{event="READY"}` shows every new
+session.
+
 Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
 only gaps inside one session and those skipped events.
-`two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
-`two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
-loss possible but does not prove it. A restart resets all three. Report possible
-loss without a number. [#3629](https://github.com/TogetherWeOwn/two-bot-next/issues/3629)
-tracks a dedicated signal.
+`two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A restart
+resets these counters.
 
 Close codes **4007/4009** discard the checkpoint and construct a fresh shard;
 opcode 9 `d:false` also clears durable state. Twilight owns transport fallback.
