@@ -2,9 +2,10 @@
 
 `rollback-delta` measures the full captured Next delta from the `T_f`
 baseline, read-only. It answers the cutover rollback question: how many rows were inserted or updated after `T_f`, per
-bot-owned table. It never copies rows forward and never imports anything
-back: a reverse import stays out of scope. Code:
-`crates/cutover/src/rollback_delta.rs`, CLI:
+bot-owned table. The report and the export never write to the database. The
+separate `rollback-delta import` command puts an export into a restored
+database, see [What an import changes](#what-an-import-changes). Code:
+`crates/cutover/src/rollback_delta.rs` and `rollback_import.rs`, CLI:
 `crates/cutover/src/bin/rollback_delta.rs`.
 
 ## Invocation
@@ -17,17 +18,24 @@ python3 scripts/cargo_cache.py run -- build -p two-bot-cutover --bin rollback-de
 <admitted-slot>/target/debug/rollback-delta \
   --since 2026-09-30T12:00:00Z \
   > <run-scratch>/rollback-delta.json
-# With an NDJSON export of every post-T_f row (one {"table", "row"} per line):
+# With an NDJSON export of every post-T_f row (one {"table", "row"} per line),
+# for a rollback to this backup file:
 <admitted-slot>/target/debug/rollback-delta \
-  --since 2026-09-30T12:00:00Z --export <run-scratch>/rollback-rows.ndjson \
+  --since 2026-09-30T12:00:00Z --backup <the backup file> \
+  --export <run-scratch>/rollback-rows.ndjson \
   > <run-scratch>/rollback-delta.json
 ```
+
+`--backup` takes the file that the rollback restores. Give it with every export.
+`T_f` alone is right only if no bot wrote to the database while the backup was
+taken. The file also shows who was opted out in it and since when. See
+[What the backup file adds](#what-the-backup-file-adds).
 
 `--since` is required, RFC3339, and must not be in the future; a missing,
 malformed, or future value exits 2 with no database connection attempt.
 `TWO_DATABASE_URL` is required; no migrations are applied. Exit **0** means a
-complete summary was written; **2** means refused arguments or an export-cap
-refusal; **1** means the database could not be opened. Database errors and
+complete summary was written; **2** means refused arguments, a refused backup
+file or an export-cap refusal; **1** means the database could not be opened. Database errors and
 URLs are not printed.
 
 ## What the report proves
@@ -52,9 +60,308 @@ entry that appears in neither list.
   casts to `timestamptz`: a no-op on real timestamps, and a parse of the
   canonical ISO-8601 UTC text in the legacy-shaped TEXT columns (e.g.
   `tickets.created_at`).
+- An `events` row counts with `--backup` unless the file has it with the same
+  message time. Without `--backup` it counts by `recorded_at`, or by the journal
+  entry of its move, from the millisecond of `T_f` on. A milestone can move to an
+  earlier message that arrives late, and its row then keeps its `recorded_at`.
+- A `members` row also counts if one of the member's `events` rows counts. Its
+  columns hold message times, not write times. A message that was sent before
+  `T_f` and stored after it does not show in them.
+- A late message that waits for its milestone (see [backup.md](backup.md)) counts
+  whenever it was noted, also before `T_f`, because no backup has these notes. It
+  counts only while its `events` row exists, so not after its member was removed.
+  They are the families `late-message:` in `backfill_cursors`. The other families
+  there count by `updated_at`.
 - The NDJSON export refuses rather than truncates when any table exceeds
   50,000 post-`T_f` rows, so a mis-set `--since` cannot silently spill a
   partial window into a rollback decision.
+- Some rows are in every export, whatever their time, and the report does not count
+  them. They are all rows of the tables that show a removal or who is opted out:
+  `steam_member_erasure_fences`, `member_erasure_audit`, `retention_deletion_requests`,
+  `privacy_opt_out_audit` and `privacy_opt_outs`. Each receipt of an opt-out also says
+  whether the member is still opted out (`still_opted_out`), since when
+  (`opted_out_since`) and when the live bot last saved its position (`bot_ran_until`).
+  With `--backup` it also has two values from that file: since when the member is opted
+  out there (`opted_out_in_backup`), and when the bot had last saved its position
+  (`bot_ran_until_backup`).
+  It also repeats the newest receipt of the member, if that is another one (`newest`).
+  The row of an opt-out has the same notes and that receipt.
+  Each receipt of an erasure repeats the row of `steam_member_erasure_fences` that was
+  stored right before it (`fence`). The export also has every row that the
+  live database still has of a member who was removed after `T_f`. The import needs
+  them, see [Members who were erased or opted out](#members-who-were-erased-or-opted-out).
+  So the file names members who asked for a deletion or opted out, as the backup does.
+  Keep it like a backup, and delete it when the rollback is done.
+
+## What an import changes
+
+`rollback-delta import` adds the rows that the target lacks. A row that the target
+already has keeps its values, with these exceptions. The first two only fill an empty
+time or move a time earlier:
+
+- A stored milestone takes the message time, source and metadata of the file if id,
+  key and `recorded_at` are the same. The milestones are the first, second and third
+  message and the first voice visit.
+- A `members` row takes the first message, third message and first voice visit from
+  the events of the file that the target now holds. This completes a member who
+  joined before the backup and wrote after it.
+- A row of `steam_member_erasure_fences` or `music_member_erasure_fences` takes the
+  later time, as in a restore.
+- An opt-out of the target ends if the member opted in again on the live database, see
+  [Members who opted in again](#members-who-opted-in-again).
+
+A waiting late message names its `events` row only by the id, and in another
+database that id can be another member's row. So the export adds a fingerprint of
+the row (`waits_for_row`, a hash of its key and `recorded_at`), and the import adds
+the message only if the target has that very row. If not, because the member was
+removed there or the row is another one, it is reported as divergent and left out.
+It also goes when the import removes its row.
+
+A second import of the same file changes nothing, and the order of the lines does not
+matter. After a part of a file, import the whole one, see
+[Files that are cut off](#files-that-are-cut-off). Rows of members who were erased or
+opted out can also go, see below. The exit code says what happened:
+
+| Exit | Meaning |
+|---|---|
+| 0 | Everything in the file is now in the target. |
+| 1 | Nothing was changed. The database is not reachable, refused a row, or the bot already ran on it and it is not clear what is newer (see [If the import is refused](#if-the-import-is-refused)). |
+| 2 | Nothing was changed. The arguments or the file are wrong. |
+| 3 | The import is done and stays. Some rows of the file were not taken, and the output names up to 50 of them. |
+
+**Exit 3 is normal after a rollback.** The target keeps its own value of a row that
+the backup already had, so at least the bot's saved position (`gateway_sessions`) and
+`last_active_at` in `members` differ. Read the lines that start with `divergent`:
+
+- `<table>:<key>` is a row that the target has with other values. Decide for each
+  table if the value of the live database matters, and set it by hand if it does.
+- `<table>:<number> rows removed here since` are rows of members who were erased or
+  opted out in the target after the file was made, or an opt-out that was taken back
+  there. They were left out on purpose. Do not put them back.
+- `privacy_opt_outs:<number> members are still opted out here, but not in this file`
+  names up to 50 members. The bot stores no activity of them. See
+  [Members who opted in again](#members-who-opted-in-again) for what to do.
+
+`--acknowledge-divergent` only turns exit 3 into exit 0. It changes no row.
+
+### Members who were erased or opted out
+
+The backup still has the rows of a member who was erased or opted out after it. An
+export from before that has the member's later rows too. The import takes neither.
+
+A removal deletes what it covers and stores a receipt, in one transaction. The receipt
+of an opt-out is in `privacy_opt_out_audit`. An erasure by an operator has it in
+`member_erasure_audit`, and one that the member asked for has it in
+`retention_deletion_requests`. `steam_member_erasure_fences` tells whom an erasure was
+for. Every export has all of these rows. For each member the import looks for the
+receipt of the newest removal in the file:
+
+- **The target has the receipt:** its rows of the member were stored after the
+  removal, so nothing is deleted. That is also so when a row has an older time. A
+  message can arrive long after it was sent, and its time is when it was sent.
+- **The target lacks the receipt:** the backup is from before the removal, also when it
+  was restored again after an earlier import. The import deletes the member's rows from
+  the target, with the same rules as `erase-member` or the opt-out, and then adds what
+  the live database had of the member. It prints how many rows it deleted. The removal
+  keeps its time.
+- **The target lacks the receipt, but has something from after the removal:** a row of
+  the member with a later time that the file does not have, or a bot has run there
+  since. Then some rows may be old and some new, and nothing tells them apart. The
+  import changes nothing, names the members and ends with exit 1. See
+  [If the import is refused](#if-the-import-is-refused).
+- **The target has a newer removal than the file:** the file is too old for this
+  member. The import leaves the member's rows out, reports them as divergent and ends
+  with exit 3. It can also refuse the whole file, if a row belongs to a removed one.
+
+A member who came back keeps the rows since then, also a message that was sent before
+the removal and stored after it.
+
+This needs the last export, so follow the [order of a rollback](#order-of-a-rollback).
+What the import cannot see:
+
+- **Only an old export.** If neither the file nor the target shows a removal, nobody
+  can tell that there was one, and the member's old rows stay. That is so when the
+  backup is restored again and only an export from before the removal is imported, or
+  when the live database is lost. Import the last export after it, or repeat the
+  [authorized erasures](privacy.md) on the target before the bot starts. In the same way
+  an old export can show an opt-in, although the member opted out again after it. So the
+  import asks for the last export whenever it ends an opt-out.
+- **A target that was restored again.** An opt-out that somebody asked for in the target
+  is only there. If the backup is restored once more, repeat that opt-out before the
+  import, see [Requests during a rollback](#requests-during-a-rollback).
+- **An opt-out that was repeated with an older version.** An older bot and an older
+  `privacy-opt-out` answer that the member is opted out already, and store nothing. If
+  that bot has saved its position on the target, or has deleted the one from the backup
+  for a new session, the import can be refused. If it was stopped before that, or if it was
+  the older command, nothing shows the request. If the member had opted in again on the
+  live database, **the import then ends the opt-out and does not refuse**. It only prints
+  how many opt-outs ended. Repeat such a request with this version before the import.
+- **Two versions.** Use the same version for the export and the import. An older export
+  lacks receipts, or does not say who opted in again. An older import adds the receipt
+  without deleting the rows, and a later import then takes them for new ones. An older
+  import of a part of a file can add the receipt of an opt-out without the opt-out, and
+  a later import then takes that for an opt-in. Restore the backup again after one.
+- **Other rows that the live database deleted after the backup.** They are back, and
+  nothing reports them. For example, a member who used `/privacy leaderboard-opt-in`
+  after the backup is hidden on the leaderboards again until they repeat it.
+- **Rows that somebody adds by hand** for a removed member before the import, with only
+  times from before the removal. They go with the member's old rows.
+- **A bot that ran on the target while the live bot was still running, or whose clock
+  is far behind.** For an erased or opted-out member, the import compares the time of the
+  last saved position on the target with the one from the live database. If the live one
+  is later, it does not see that a bot has run on the target. A new row of the member
+  still shows it. If the member has only a late message there, it goes with the old rows.
+  So stop the live bot first.
+- `music_member_erasure_fences` does not count as a removal, because leaving the server
+  writes it too.
+
+### Members who opted in again
+
+A member can be opted out when the backup is made, and opt in again on the live database
+after it. An opt-in deletes the opt-out and leaves no receipt. So each receipt of an
+opt-out in the export says whether the member is still opted out. The import ends the
+opt-out in the target if all of this is so:
+
+- The file has a receipt for it and says that the member is not opted out any more.
+- The file has every receipt of that member that the target has. A new opt-out has a
+  receipt of its own, so an older file cannot end it.
+- Nobody asked for the opt-out again in the target. Such a request gets no new receipt,
+  because the member is opted out already. But the opt-out takes a time that is later than
+  every receipt and every saved position in the target, whatever the clock says. This
+  version does that with `/privacy opt-out` and with `privacy-opt-out --execute`. An
+  opt-out with such a time stays, also if the live bot has gone on since, and also if the
+  target was moved since with a backup and a restore.
+- That time is not the one in the backup file. Somebody can have asked again on the live
+  database before the backup, and an opt-in after the backup is newer than that. The export
+  takes the time from the file that `--backup` names. Without `--backup` the import keeps
+  such an opt-out, names the member and ends with exit 3.
+- No bot has saved its position on the target since the backup, and the position from the
+  backup is still there. A bot of an older version does not store that somebody asked
+  again. So after a bot ran, nobody can tell which choice is the newer one, and the import
+  is refused as a whole. Without `--backup` it compares with the last position on the live
+  database. It is then also refused if the backup had no saved position, for example because
+  it is from before the first start of the bot. With `--backup` that is no problem.
+
+It prints how many opt-outs ended. This holds for each server on its own. Everybody else
+who is opted out in the target stays so, and the import leaves their rows out. If the
+file does not show the opt-out, the import names the member and ends with exit 3. Either
+somebody asked for the opt-out in the target, and then there is nothing to do. Or the
+file is old, incomplete, from an older version or made without `--backup`. Then import the
+last export of this version, or the member uses `/privacy opt-in` after the rollback.
+Never delete the row by hand.
+
+### Requests during a rollback
+
+Stop the live bot first and keep it stopped. Then nobody can ask for anything on the live
+database after the last export. An opt-out that is [approved](runbook.md#opt-out-requests)
+before the bot is back goes to the restored database, with the `privacy-opt-out` of this
+version and `TWO_DATABASE_URL` set to that database:
+
+```sh
+privacy-opt-out --guild "$GUILD" --member "$MEMBER" \
+  --actor operator:owner-approved --execute --allow-live-guild
+```
+
+Run it also if the member is `opted out` there already. Only that stores that the opt-out
+was asked for again. Run it once more for each such request, right before the import, if
+one of these is so:
+
+- The backup was restored again.
+- An older bot ran on the restored database, or an older `privacy-opt-out` was used there.
+- The database was moved in another way than with `two-bot backup` and `restore`, or with
+  `pg_dump` and a restore of its output. These two keep the times.
+
+One run too many changes nothing for a member who wants to stay out. If a member has
+changed their mind and wants to be in, do not run it. If they are still opted out after the
+import, they use `/privacy opt-in` when the bot is back.
+
+### If the import is refused
+
+The message starts with `nothing was imported` and names the members. It means that a
+bot already ran on the target, or that somebody stored something there, before the last
+export was imported. Stop that bot. Then restore again, or keep the refused database:
+
+1. Restore the backup into an empty database, and import the last export before a bot
+   starts there. This is the normal way. What the bot stored in the refused database is
+   not in the new one, and neither is an opt-out that somebody asked for there. Repeat
+   those before the import, see [Requests during a rollback](#requests-during-a-rollback).
+2. To keep the refused database when the message says `erased or opted out`, run
+   `erase-member` there for each of the named members, and import again. The import then
+   ends with exit 3, because the newer removal leaves out the rows of the file. These
+   members lose what both databases have of them, also what they did since they came
+   back. Other members can lose rows too: if the bot has already used the id of a row
+   here, the row of the file is left out. The output names these rows, so check it before
+   you go on.
+3. To keep the refused database when the message says `opted in again`, start the bot
+   there again and ask each of the named members to use `/privacy opt-in`, or
+   `/privacy opt-out` once more to stay out. Then stop the bot and import again. For the
+   second choice the bot has to be of this version. With an older one the import is refused
+   again. An operator can also store it with `privacy-opt-out --execute` of this version.
+   `erase-member` does not help here, because it keeps an opt-out.
+
+### Files that are cut off
+
+A file can lose its last lines, for example because the disk was full, and nothing in it
+shows that. So the line of a receipt also has the opt-out or the erasure fence that was
+stored with it, and the newest receipt of the member. The line of an opt-out also has its
+receipt. If a row itself is missing, the import takes it from there. The removal is then
+complete, and nobody is in again because of the missing lines. If the row of an opt-out
+was missing, the import names the member and ends with exit 3. In a file of an older
+version the receipt does not say that. Then the member is opted out in the target and
+named too, because they may have opted in again or not.
+
+Import the whole file after it, before a bot starts. The target then has the same rows as
+if the part had never been imported. Never start a bot after a part of a file: a removal
+whose receipt was cut off is unknown there. If a bot did start, or a newer export comes
+after the part, the import can be refused, see above.
+
+## What the backup file adds
+
+The database stores when a transaction began, not when it ended. A transaction
+that begins before the backup and ends after it is missing from the backup, and
+its time is before `T_f`. No `T_f` finds it without a guess. The backup file has
+the row id and the message time of each event that it holds, so the comparison is
+exact, also for a backup that was taken while two bots were writing. The file
+needs no new field, and old backups work too.
+
+It also shows which opt-outs the backup had and since when, see
+[Members who opted in again](#members-who-opted-in-again).
+
+This covers `events`, `members` and the opt-outs. The other tables still count by time,
+so for them the bot must be stopped during the backup, as [backup.md](backup.md) says for
+a recovery dump.
+
+## Order of a rollback
+
+1. Stop every bot that writes to the live database, and do not start one there again.
+   This comes first, because an export has nothing that the live database gets later. Late
+   messages that wait for their milestone come along with the export in step 3, and the
+   bot on the restored database settles them. A bot from before #3507 ignores them.
+2. Restore the backup file into the other database with `two-bot restore`. That
+   database needs the full [role plan](database-roles.md), because an
+   [erasure](privacy.md) refuses if the schema `public` and the bot's tables have
+   different owners. A new PostgreSQL database gives `public` to `pg_database_owner`,
+   and the plan changes that. A dry run of the erasure shows now if it would refuse. If a
+   member asks for something before step 6, see
+   [Requests during a rollback](#requests-during-a-rollback).
+3. Export from the live database, with `--backup` and that same file. As `T_f`, use
+   the time right before the backup began. The other tables count by it.
+4. Import the export. This also repeats every erasure, opt-out and opt-in since the backup. If
+   an older export was imported too, import the last one after it. An older one alone
+   shows no later removal, and the member is back until then.
+5. Read the exit code and the output, see
+   [What an import changes](#what-an-import-changes). Exit 1 and exit 2 mean that
+   nothing was imported, so do not go on.
+6. Start the bot on the restored database, and only one bot. From here on, do not
+   import. The same file again keeps what the bot has stored since, but it brings back
+   rows that the bot has deleted since, for example a sign-up that was withdrawn. A file
+   that was not imported before can be refused.
+
+Do not run `erase-member` on the restored database for the members of step 4, neither
+before nor after the import. It stores the current time, like an erasure that somebody
+asks for after the rollback. It deletes what a member who came back has stored, and the
+import then leaves that out. If it happened, start again with an empty database. The one
+exception is a [refused import](#if-the-import-is-refused).
 
 ## Dispositions for unmeasurable tables
 
@@ -162,6 +469,11 @@ rollback execution requires its own authorized endpoint/credential context.
 
 Unit coverage (no database): `--since` validation, matrix/allowlist
 classification, predicate shape. Real-SQL acceptance:
+`crates/cutover/tests/rollback_delta_members.rs` restores members with their
+events and runs the report with 150,000 of them.
+`crates/cutover/tests/rollback_erased_members.rs` erases and opts out members between
+two exports, lets them opt in again and imports the files in every order, cut at every
+line, and after somebody asked for an opt-out again.
 `crates/cutover/tests/rollback_delta_db.rs` seeds rows before and after `T_f`
 across `events`, `members`, `member_levels`, `tickets`, and
 `guild_settings`, asserts exact counts, unmeasurable/missing reporting, the

@@ -67,7 +67,8 @@ async fn seed_opening(case: &Case, url: &str, resume: bool) {
     seed(case, url, 2).await;
     if !resume {
         case.store().clear().await.unwrap();
-        assert!(case.store().load().await.unwrap().is_none());
+        let left = case.store().load().await.unwrap();
+        assert_eq!(left.unwrap().resume_url, "", "no start can resume it");
     }
     assert_eq!(
         row(case, 2).await,

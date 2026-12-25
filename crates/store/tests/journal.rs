@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Pool, Postgres};
 use two_bot_store::journal::{
-    advance_watermark, entries_since, identity, record, restorable_point, watermark_for,
+    advance_watermark, entries_since, identity, record, record_in, restorable_point, watermark_for,
     JournalEntry, JournalOp,
 };
 use two_bot_store::{migrate, DB_POOL_MAX};
@@ -212,5 +212,69 @@ async fn validation_refuses_uncovered_and_imageless_writes_before_any_sql() {
     assert!(record(&f.pool, &no_image).await.is_err());
     assert_eq!(f.journal_count().await, 0);
     assert_eq!(watermark_for(&f.pool, "members").await.unwrap(), None);
+    f.finish().await;
+}
+
+/// A milestone move is stored with its event or not at all, and is read back as
+/// what it was. The same stored shape anywhere else is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_milestone_move_round_trips_with_its_event() {
+    let f = Fixture::new().await;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, idempotency_key)
+         VALUES ('third_message', '123', '42', '2026-01-02T00:00:00Z', 'test', 'third') RETURNING id",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let moved = JournalEntry::milestone_move(id);
+    assert!(record(&f.pool, &moved).await.is_err(), "not on its own");
+    for keep in [false, true] {
+        let mut tx = f.pool.begin().await.unwrap();
+        sqlx::query("UPDATE events SET occurred_at = '2026-01-01T00:00:00Z' WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let journal_id = record_in(&mut tx, &moved).await.unwrap();
+        if keep {
+            tx.commit().await.unwrap();
+        } else {
+            tx.rollback().await.unwrap();
+        }
+        let is_moved: bool =
+            sqlx::query_scalar("SELECT occurred_at = '2026-01-01T00:00:00Z' FROM events")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        let read = entries_since(&f.pool, "events", 0).await.unwrap();
+        let watermark = watermark_for(&f.pool, "events").await.unwrap();
+        assert_eq!((is_moved, read.len()), (keep, usize::from(keep)));
+        assert_eq!(watermark, keep.then_some(journal_id));
+    }
+    let read = entries_since(&f.pool, "events", 0).await.unwrap().remove(0);
+    assert_eq!(read.op, JournalOp::MilestoneMove);
+    let again = JournalEntry {
+        table_name: read.table_name,
+        row_identity: read.row_identity,
+        op: read.op,
+        pre_image: read.pre_image,
+    };
+    assert_eq!(again, moved);
+
+    for (table, op) in [("members", "update"), ("events", "delete")] {
+        sqlx::query(
+            "INSERT INTO rollback_journal (table_name, row_identity, op) VALUES ($1, '7', $2)",
+        )
+        .bind(table)
+        .bind(op)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        assert!(
+            entries_since(&f.pool, table, 0).await.is_err(),
+            "{table} {op}"
+        );
+    }
     f.finish().await;
 }

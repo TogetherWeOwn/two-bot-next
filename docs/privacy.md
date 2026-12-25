@@ -40,7 +40,12 @@ are outside this implementation's scope.
   It is deleted when the session ends or the queue has been restored, and no
   later than about 3 minutes after the player stops saving.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
-  and event metadata (`members`, `events`, `invite_snapshots`).
+  and event metadata (`members`, `events`, `invite_snapshots`). A late message whose
+  milestone could not be corrected waits in `backfill_cursors`: its time, its channel
+  ID and the row ID of one of the member's milestones, without the member ID. A rollback
+  export adds a hash of that row's key and time. After an
+  erasure or opt-out that row is gone. The running bot deletes the note within about
+  30 seconds, or when it starts next.
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
   (`member_levels`, `member_season_xp`, `xp_awards`, `xp_cooldowns`, `member_ranks`, `member_exclusions`).
 - Join-risk evidence copied from legacy anti-raid scoring: member ID, account
@@ -263,8 +268,10 @@ Opting back in removes the suppression entry only; it does not restore
 already-purged rows. XP, streaks and badges start again from zero. New
 activity persists, but XP and Voice Seeding refuse activity that began before
 the latest opt-out receipt, so a late or replayed write cannot bring deleted
-data back. An operator's `rollback-delta import` is an exception: it does not
-check opt-outs and can bring XP and other deleted rows back. The event
+data back. An operator's `rollback-delta import` keeps such rows out too, as long as it
+gets the [last export](rollback-delta.md#members-who-were-erased-or-opted-out). It also
+ends an opt-out that a member took back
+[after the backup](rollback-delta.md#members-who-opted-in-again). The event
 attendance writer, which nothing calls yet, still accepts a join seen up to one
 minute earlier. The MEE6 import and `backfill-metadata` still leave the member out. The re-enable itself writes no
 purge receipt (the receipt table records purges, one row per purge).
@@ -279,14 +286,20 @@ disposable/staging binding first per the rollout gates. Either actor label
 carries attribution only: never put a member ID, content, count or secret
 in it. The command for that is in [Opt-out requests](runbook.md#opt-out-requests).
 After a restore, use `two-bot repeat-privacy` instead, because `privacy-opt-out` purges
-nothing for a member who is already opted out.
+nothing for a member who is already opted out. It only stores that somebody asked again.
+An older version does not store that either, so do not use one on a restored database (see
+[Requests during a rollback](rollback-delta.md#requests-during-a-rollback)).
 
 Opt-out and opt-in serialize per `(guild, member)` in the privacy service,
 including assisted operator calls. The transaction takes a pair-scoped
 advisory lock before checking suppression or taking the existing purge
 locks (5-second lock timeout, 15-second statement timeout). Concurrent
 opt-outs produce one purge and receipt; already-suppressed calls take no
-purge lock and write no receipt. A first opt-out with no stored activity
+purge lock and write no receipt. They only move the time of the opt-out to now,
+or right after the newest receipt and the last saved position of the bot if the clock is
+behind these. So an import after a rollback does not end an opt-out that was asked for
+again in the restored database (see [Members who opted in again](rollback-delta.md#members-who-opted-in-again)).
+A first opt-out with no stored activity
 still installs suppression, writes its receipt and gets the opted-out reply.
 
 For member self-serve, the service checks the existing 10-minute receipt
@@ -326,8 +339,9 @@ From that instant a member who is not opted out yet gets two choices, privately:
 - **Location.** The bot does not ask where the member lives or which right they mean. The
   message to the owner says only who asked.
 - **Existing opt-outs.** A member who is opted out does not get the choices, and an old
-  message with them changes nothing. `privacy_opt_outs` stays the only source of who is
-  opted out.
+  message with them does not ask the owner. If they ask to be out again, with the command
+  or that message, only the time of the opt-out moves to now. `privacy_opt_outs` stays the
+  only source of who is opted out.
 
 **Policy note (verified 2026-10-12):** the live Discord Developer Policy
 now lives on Discord's developer support help center (the old
@@ -542,11 +556,11 @@ The manifest explicitly retains these control-plane records:
 | `guild_settings.updated_by`, `value` | Active configuration and its attribution, including staff/raid/test actor-ID lists. Blindly removing a policy can weaken or broaden safety/permission gates. Use a separate reviewed configuration change if an ID must leave policy. |
 | `guild_settings_audit.actor`, `old_value`, `new_value` | Immutable configuration history; the database refuses DELETE, UPDATE and TRUNCATE, even a zero-row DELETE. No trigger disabling or audit bypass is permitted. IDs in prior/current policy remain here. |
 | `audit_kill_switch.engaged_by` | Global incident-control attribution, with no guild scope. Member erasure never disengages or rewrites the halt. |
-| `member_erasure_audit.actor` | Minimal operator accountability, retained independently of member activity. It is not the erased subject field. |
+| `member_erasure_audit.actor` | Minimal operator accountability, retained independently of member activity. It is not the erased subject field. A rollback import compares the times to see if a database is from before an erasure, see [Members who were erased or opted out](rollback-delta.md#members-who-were-erased-or-opted-out). |
 | `admin_api_tokens.holder_id`, `issued_by` | Named human/AI credential principal (which may identify a member) and issuing-operator attribution. Guild-local activity erasure must not rewrite holders or silently change cross-guild grants. Separate authorized credential revocation/retention disposition is required. |
-| `privacy_opt_outs` (guild, member, time) | Guild-scoped opt-out suppression tombstone. Deleting it would silently resume per-user persistence the member refused. Retained until the member opts back in; member erasure never removes suppression. |
-| `privacy_opt_out_audit` (scope, actor, time) | One receipt row per opt-out/purge, same accountability class as `member_erasure_audit`. The subject appears only in the scope columns, never in the actor label. |
-| `steam_member_erasure_fences` (guild, digest, cutoff) | The bot retains a guild-scoped digest and cutoff to prevent an erased Steam link and its games from returning from an old web snapshot. The digest remains identifiable given the member ID. A newly linked, opted-in account can return after the cutoff. |
+| `privacy_opt_outs` (guild, member, time) | Guild-scoped opt-out suppression tombstone. Deleting it would silently resume per-user persistence the member refused. Retained until the member opts back in; member erasure never removes suppression. A rollback import ends it only if the live database shows that the member opted back in, see [Members who opted in again](rollback-delta.md#members-who-opted-in-again). |
+| `privacy_opt_out_audit` (scope, actor, time) | One receipt row per opt-out/purge, same accountability class as `member_erasure_audit`. The subject appears only in the scope columns, never in the actor label. A rollback import reads it to keep a member's purged rows out, see [Members who were erased or opted out](rollback-delta.md#members-who-were-erased-or-opted-out). |
+| `steam_member_erasure_fences` (guild, digest, cutoff) | The bot retains a guild-scoped digest and cutoff to prevent an erased Steam link and its games from returning from an old web snapshot. The digest remains identifiable given the member ID. A newly linked, opted-in account can return after the cutoff. A rollback import reads the same digest and cutoff to keep the erased rows out, see [Members who were erased or opted out](rollback-delta.md#members-who-were-erased-or-opted-out). |
 | `music_member_erasure_fences` (guild, digest, cutoff) | The fence prevents delayed writes or stale picks from using erased music data. The digest remains identifiable given the member ID. A departed guild's purge waits for all pending member deletions to complete, then removes the fence. If music is permanently decommissioned in an active guild, purge the fence after retiring its replay and restore paths. |
 | `guild_analytics_settings` | Per-guild ingestion switches (presence/activity/voice). Guild configuration, not member activity; no member IDs stored. |
 | `event_social_deliveries` | Public website event key, retry timestamp and pending public promotion copy. No member fields or Discord IDs. The bot clears the copy on delivery and retains the key for deduplication. |
@@ -619,14 +633,18 @@ in retained snapshots (default 14 newest), **not 14 days**. Historical snapshots
 can contain erased records. Restrict backup access and prevent reintroduction
 through a restore: repeat the later erasures and opt-outs before the gateway starts
 and before opening restored data to users. `two-bot repeat-privacy` repeats the
-opt-outs and the `/privacy delete` requests, and keeps each member's latest choice.
+opt-outs and the `/privacy delete` requests, and keeps each member's latest choice. If
+an opt-out was asked for again on the restored database, it stays.
 It only reads the database that was in use until the restore, within the retention
 that this database already has, and prints totals without IDs. Repeat operator
 erasures by hand from the authorized requests, because the erasure receipt
 deliberately does not retain a subject list. If the evidence is gone, keep the
 restored data offline, or exclude it and start clean. The steps are in
-[Restored databases](onboarding-operator-guide.md#restored-databases). Backup
-destruction/rotation or a new retention policy is not authorized by this CLI.
+[Restored databases](onboarding-operator-guide.md#restored-databases). A
+[rollback import](rollback-delta.md#members-who-were-erased-or-opted-out) repeats all
+that the live database shows, also the operator erasures, so do not run them again. If
+that import is refused, follow [its ways out](rollback-delta.md#if-the-import-is-refused).
+Backup destruction/rotation or a new retention policy is not authorized by this CLI.
 
 Logical bot archives exclude favorites, naming preferences, play history and private playlists. A logical
 restore clears those tables and merges the music fences, keeping the latest

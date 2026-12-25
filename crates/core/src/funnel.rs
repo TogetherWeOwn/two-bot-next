@@ -102,6 +102,43 @@ pub const MESSAGE_RUNGS: [EventType; 3] = [
     EventType::ThirdMessage,
 ];
 
+/// A member's earliest messages, one slot per rung of [`MESSAGE_RUNGS`].
+pub type MessageLadder = [Option<FunnelEvent>; MESSAGE_RUNGS.len()];
+
+/// Put a message where its time belongs. Later messages move up a rung and the
+/// fourth falls off, so a rung only ever moves to an earlier message and the
+/// order in which messages arrive does not matter. Returns false for a message
+/// that is already on the ladder and for one later than a full ladder.
+pub fn place_message(ladder: &mut MessageLadder, message: FunnelEvent) -> bool {
+    let sent = parse_iso_millis(&message.occurred_at);
+    if ladder
+        .iter()
+        .flatten()
+        .any(|held| parse_iso_millis(&held.occurred_at) == sent)
+    {
+        return false;
+    }
+    let mut moving = message;
+    let mut placed = false;
+    for (slot, rung) in ladder.iter_mut().zip(MESSAGE_RUNGS) {
+        match slot {
+            Some(held)
+                if parse_iso_millis(&held.occurred_at) < parse_iso_millis(&moving.occurred_at) => {}
+            Some(held) => {
+                moving.event_type = rung;
+                std::mem::swap(held, &mut moving);
+                placed = true;
+            }
+            None => {
+                moving.event_type = rung;
+                *slot = Some(moving);
+                return true;
+            }
+        }
+    }
+    placed
+}
+
 /// One funnel row. `occurred_at` is always set by the emitter (ISO-8601 UTC),
 /// never by the database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,5 +504,43 @@ mod tests {
             assert_eq!(parse_iso_millis(bad), None, "{bad}");
         }
         assert!(parse_iso_millis("9999-12-31T23:59:59.999Z").is_some());
+    }
+
+    #[test]
+    fn a_rung_only_ever_moves_to_an_earlier_message() {
+        let message = |minute: u32| FunnelEvent {
+            guild_id: 1,
+            member_id: Some(2),
+            event_type: EventType::FirstMessage,
+            occurred_at: format!("2026-09-20T12:{minute:02}:00.000Z"),
+            source: format!("channel:{minute}"),
+            metadata: None,
+            dedupe_token: None,
+        };
+        let on_rung = |minute: u32, rung: usize| {
+            Some(FunnelEvent {
+                event_type: MESSAGE_RUNGS[rung],
+                ..message(minute)
+            })
+        };
+        let mut ladder = MessageLadder::default();
+        assert!(place_message(&mut ladder, message(2)));
+        assert!(place_message(&mut ladder, message(1)));
+        assert!(place_message(&mut ladder, message(4)));
+        assert_eq!(ladder, [on_rung(1, 0), on_rung(2, 1), on_rung(4, 2)]);
+        assert!(place_message(&mut ladder, message(3)));
+        let first_three = [on_rung(1, 0), on_rung(2, 1), on_rung(3, 2)];
+        assert_eq!(ladder, first_three);
+        for repeated_or_later in 1..=5 {
+            assert!(!place_message(&mut ladder, message(repeated_or_later)));
+        }
+        assert_eq!(ladder, first_three);
+
+        // An older version can have stored messages out of order. A repeat
+        // still counts once, and no row moves to a later message.
+        let mut ladder = [on_rung(2, 0), on_rung(1, 1), on_rung(4, 2)];
+        assert!(!place_message(&mut ladder, message(1)));
+        assert!(place_message(&mut ladder, message(3)));
+        assert_eq!(ladder, [on_rung(2, 0), on_rung(1, 1), on_rung(3, 2)]);
     }
 }

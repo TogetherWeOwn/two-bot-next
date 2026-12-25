@@ -59,10 +59,24 @@ const CLEARED_EXCLUDED_TABLES: &[&str] = &[
     "music_playlists",
 ];
 
-const ERASURE_FENCES: &[(&str, &str)] = &[
+/// What an erasure leaves behind, and the time in it: the newer one always wins.
+pub const ERASURE_FENCES: &[(&str, &str)] = &[
     ("steam_member_erasure_fences", "erased_at"),
     ("music_member_erasure_fences", "fenced_at"),
 ];
+
+/// SQL: a fingerprint of the `events` row that a waiting message names. The
+/// gateway notes such a message in `backfill_cursors`, as the family
+/// `late-message:<guild>:<events row id>:<message time>`. NULL if that row is
+/// gone, and for every other cursor.
+///
+/// In another database, or after a restore, the same id can be another member's
+/// row. So a note may only stay with, or go to, a row with the same fingerprint.
+/// It is a hash because the key of the row has the member ID in it.
+pub const WAITING_FOR_ROW: &str = "(SELECT encode(sha256(convert_to(
+        events.idempotency_key || ' ' || extract(epoch FROM events.recorded_at::timestamptz), 'UTF8')), 'hex')
+    FROM events WHERE events.id =
+        CASE WHEN starts_with(family, 'late-message:') THEN split_part(family, ':', 3)::bigint END)";
 
 /// Total, locale-independent order even for composite keys or tables without
 /// a primary key. Text output is the archive's representation; equal sort keys
@@ -621,6 +635,17 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         erasure_fence_counts.insert(table, count_of(&mut tx, table).await? as u64);
         cleared_tables.retain(|name| *name != table);
     }
+    let has_waiting = target_tables.contains(&"events")
+        && !columns_of(&mut tx, "backfill_cursors").await?.is_empty();
+    let waiting: Vec<(String, Option<String>)> = if has_waiting {
+        sqlx::query_as(audited(format!(
+            "SELECT family, {WAITING_FOR_ROW} FROM backfill_cursors WHERE starts_with(family, 'late-message:')"
+        )))
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
     sqlx::query(audited(format!("TRUNCATE {}", cleared_tables.join(", "))))
         .execute(&mut *tx)
         .await?;
@@ -767,6 +792,23 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
                     "archive has event-store captures for suppressed members".into(),
                 ));
             }
+        }
+    }
+
+    if !waiting.is_empty() {
+        let (families, before): (Vec<String>, Vec<Option<String>>) = waiting.into_iter().unzip();
+        let dropped = sqlx::query(audited(format!(
+            "DELETE FROM backfill_cursors WHERE starts_with(family, 'late-message:') AND NOT EXISTS (
+                 SELECT FROM unnest($1::text[], $2::text[]) AS noted (noted_family, noted_row)
+                 WHERE noted_family = family AND noted_row = {WAITING_FOR_ROW})"
+        )))
+        .bind(families)
+        .bind(before)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if dropped > 0 {
+            tracing::warn!(dropped, "late messages waited for rows that the archive does not have; restore dropped them");
         }
     }
 

@@ -11,13 +11,17 @@
 //! Older opt-outs purged only `ALWAYS_PURGED`, and the rest stays until retention
 //! removes it. Whatever the previous database keeps of an opted-out member in the
 //! other tables is such a rest, so it stays here too.
+//!
+//! An opt-out that was asked for again has a later time and no new receipt. If that was
+//! in the previous database before the backup, an opt-in there since is the later choice.
+//! If it was here after the restore, it is not known there, so the opt-out stays.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Executor, PgConnection};
 
-use super::{begin_member_change, purge, purge_predicates, write_receipt};
+use super::{begin_member_change, confirm, purge, purge_predicates, write_receipt};
 use crate::db::CutoverDb;
 use crate::member_erasure::{erase_member, ErasureMode};
 
@@ -63,6 +67,9 @@ pub struct Repeated {
     /// Receipts of `erase-member` that only the previous database has. They do not
     /// name the member, so nothing here can repeat them.
     pub operator_erasures: usize,
+    /// Opt-outs that stay, although the previous database does not have them. Somebody
+    /// asked for them again here, or nothing shows that they are older.
+    pub kept_opt_outs: usize,
 }
 
 #[derive(Default)]
@@ -71,6 +78,8 @@ struct Evidence {
     /// The latest receipt of each pair.
     purged: HashMap<Pair, OffsetDateTime>,
     opted_out: HashMap<Pair, OffsetDateTime>,
+    /// When the bot last saved its position. Here that was before the backup.
+    bot_ran_until: Option<OffsetDateTime>,
     /// The tables that still have rows about an opted-out member.
     kept: HashMap<Pair, Vec<&'static str>>,
     /// By request ID, and whether it is completed.
@@ -106,6 +115,9 @@ impl Evidence {
             .into_iter()
             .map(|(guild, member, at)| ((guild, member), at))
             .collect();
+        evidence.bot_ran_until = sqlx::query_scalar("SELECT max(updated_at) FROM gateway_sessions")
+            .fetch_one(&mut *tx)
+            .await?;
         for pair in evidence.opted_out.keys() {
             let kept = held(&mut tx, pair, |table| !ALWAYS_PURGED.contains(&table)).await?;
             evidence.kept.insert(pair.clone(), kept);
@@ -130,12 +142,22 @@ impl Evidence {
         tx.commit().await?;
         Ok(evidence)
     }
+
+    /// Whether somebody asked for the opt-out again in this restored database. Its time is
+    /// then later than every receipt and than the position from the backup, see `confirm`.
+    fn asked_again(&self, pair: &Pair) -> bool {
+        let known = self.purged.get(pair).max(self.bot_ran_until.as_ref());
+        self.opted_out
+            .get(pair)
+            .is_some_and(|since| Some(since) > known)
+    }
 }
 
 struct OptOut {
     pair: Pair,
     /// Since when the member is opted out, unless they opted in again.
     since: Option<OffsetDateTime>,
+    asked_again: bool,
     kept: Vec<&'static str>,
 }
 
@@ -144,6 +166,8 @@ struct Work {
     opt_outs: Vec<OptOut>,
     opt_ins: Vec<Pair>,
     deletions: Vec<Pair>,
+    /// Only counted, see [`Repeated::kept_opt_outs`].
+    kept_opt_outs: usize,
 }
 
 impl Work {
@@ -169,6 +193,7 @@ impl Work {
         for pair in known {
             let opted_out = previous.opted_out.get(pair).copied();
             let here_since = here.opted_out.get(pair);
+            let asked_again = here.asked_again(pair);
             let purged = previous.purged.get(pair);
             let kept = previous.kept.get(pair).cloned().unwrap_or_default();
             let not_kept = |table: &str| !kept.contains(&table);
@@ -182,11 +207,17 @@ impl Work {
                 work.opt_outs.push(OptOut {
                     pair: pair.clone(),
                     since: opted_out,
+                    asked_again,
                     kept,
                 });
-            } else if opted_out.is_none() && here_since.is_some_and(|since| purged >= Some(since)) {
-                // The previous database knows this opt-out and no longer has it.
-                work.opt_ins.push(pair.clone());
+            }
+            if opted_out.is_none() && here_since.is_some() {
+                if asked_again || purged.is_none() {
+                    work.kept_opt_outs += 1;
+                } else if !purge {
+                    // The previous database knows this opt-out and no longer has it.
+                    work.opt_ins.push(pair.clone());
+                }
             }
         }
         let missing: BTreeSet<&Pair> = previous
@@ -230,7 +261,12 @@ async fn held(
 /// Purge whatever the restored choice is, and leave the latest choice.
 async fn repeat_opt_out(
     db: &CutoverDb,
-    OptOut { pair, since, kept }: &OptOut,
+    OptOut {
+        pair,
+        since,
+        asked_again,
+        kept,
+    }: &OptOut,
     actor: &str,
 ) -> Result<(), sqlx::Error> {
     let (guild, member) = pair;
@@ -238,14 +274,23 @@ async fn repeat_opt_out(
     predicates.retain(|(table, _)| !kept.contains(table));
     let mut tx = begin_member_change(db, guild, member).await?;
     purge(&mut tx, guild, member, &predicates).await?;
+    write_receipt(&mut tx, guild, member, actor).await?;
+    if *asked_again {
+        // Later than the new receipt too.
+        confirm(&mut tx, guild, member).await?;
+        return tx.commit().await;
+    }
     sqlx::query("DELETE FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2")
         .bind(guild)
         .bind(member)
         .execute(&mut *tx)
         .await?;
     if let Some(since) = since {
+        // Nobody has asked for it again here, so it is not later than the receipt.
         sqlx::query(
-            "INSERT INTO privacy_opt_outs (guild_id, member_id, opted_out_at) VALUES ($1, $2, $3)",
+            "INSERT INTO privacy_opt_outs (guild_id, member_id, opted_out_at)
+             SELECT $1, $2, LEAST($3, max(opted_out_at)) FROM privacy_opt_out_audit
+             WHERE guild_id = $1 AND member_id = $2",
         )
         .bind(guild)
         .bind(member)
@@ -253,7 +298,6 @@ async fn repeat_opt_out(
         .execute(&mut *tx)
         .await?;
     }
-    write_receipt(&mut tx, guild, member, actor).await?;
     tx.commit().await
 }
 
@@ -302,6 +346,7 @@ async fn repeat(
         opt_outs: work.opt_outs.len(),
         opt_ins: work.opt_ins.len(),
         deletions: work.deletions.len(),
+        kept_opt_outs: work.kept_opt_outs,
         operator_erasures: 0,
     };
     if let ErasureMode::Execute { actor } = mode {

@@ -4,7 +4,7 @@ use two_bot_cutover::{
     cli::{open_db, Args, DB_POOL_HELP},
     legacy_copy::options::guarded_target,
     over_cap_message, read_string_capped,
-    rollback_delta::{export_delta, file_writer, parse_since, report},
+    rollback_delta::{export_delta, file_writer, parse_since, report, BackupRows, Baseline},
     rollback_import::{apply_import, import_plan, parse_import},
     IntakeReadError,
 };
@@ -23,9 +23,22 @@ unknown tables and per-table row-cap overruns refuse with exit 2 before
 any write. Rows replay parent-first; `lfg_roles` rows travel as a parent
 join with their exported post, so a post-freeze post imports with its
 roles and signups. The apply reports inserted vs already-present rows per
-table (pre-existing rows keep their values) and advances owned sequences
-past the imported maxima. Skipped rows with no identical match are
-divergent: the first run that drops updates is reported with its table:key
+table (pre-existing rows keep their values, except that a stored milestone and
+a member's first and third message and first voice visit take an earlier time
+from the file) and advances owned sequences
+past the imported maxima. If the file shows that a member was erased or opted
+out, and the target was restored from before that, the member's older rows are
+deleted from the target. If the bot already ran there and has rows of such a
+member, nothing is imported, and the message (exit 1) says what to do. If the
+target shows a newer removal than the file, the member's rows of the file are
+left out and count as divergent. If the file shows that a member opted in again,
+the opt-out in the target ends, unless somebody asked for it again there. If the
+bot already ran there, nothing is imported (exit 1). An older version of the bot or
+of privacy-opt-out does not store that somebody asked again. So repeat such a request
+with this version before the import. Whoever stays opted out,
+although the file does not show it, is named as divergent. Skipped rows with no identical match are
+divergent, and so is a late message whose milestone row the target lacks:
+the first run that drops updates is reported with its table:key
 entries and exits 3 unless `--acknowledge-divergent` is passed. The check is
 primary-keyed inside a UTC-pinned transaction. A failed insert names its
 table and constraint for integrity violations; other server errors stay
@@ -45,9 +58,12 @@ async fn main() {
     }
     if args.has("help") {
         println!(
-            "Usage: rollback-delta --since <RFC3339 T_f> [--export <path>]\n\
+            "Usage: rollback-delta --since <RFC3339 T_f> [--backup <path>] [--export <path>]\n\
              Read-only Next-window delta report; stdout carries the JSON summary. \
-             TWO_DATABASE_URL required; no migrations are applied.\n{DB_POOL_HELP}"
+             TWO_DATABASE_URL required; no migrations are applied. \
+             --backup is the file that the rollback restores: every event that it lacks, or \
+             has with another message time, is counted. The export also takes from it who \
+             was opted out. Give it with every export.\n{DB_POOL_HELP}"
         );
         return;
     }
@@ -58,7 +74,10 @@ async fn main() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
-    if args.values.keys().any(|k| k != "since" && k != "export")
+    if args
+        .values
+        .keys()
+        .any(|k| k != "since" && k != "export" && k != "backup")
         || !args.flags.is_empty()
         || !args.positionals.is_empty()
     {
@@ -68,22 +87,39 @@ async fn run(args: Args) -> Result<(), String> {
         Some(path) if path.trim().is_empty() => return Err("--export needs a path".into()),
         path => path.map(str::to_owned),
     };
+    let backup = match args.get("backup") {
+        Some(path) if path.trim().is_empty() => return Err("--backup needs a path".into()),
+        path => path.map(str::to_owned),
+    };
     let since = parse_since(args.get("since")).map_err(|e| e.to_string())?;
     let bound = since
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| "cannot normalize --since timestamp".to_owned())?;
+    let backup = backup
+        .map(|path| BackupRows::read(path.as_ref()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let base = Baseline {
+        since: &bound,
+        backup: backup.as_ref(),
+    };
     // Read-only by construction: no migrations, and every query runs inside a
     // READ ONLY snapshot transaction (see rollback_delta).
     let db = open_db(&args, true).await;
-    let summary = report(db.pool(), &bound).await.map_err(|e| e.to_string())?;
+    let summary = report(db.pool(), base).await.map_err(|e| e.to_string())?;
     println!(
         "{}",
         serde_json::to_string_pretty(&summary).map_err(|_| "cannot encode report")?
     );
     if let Some(path) = export_path {
+        if base.backup.is_none() {
+            eprintln!(
+                "rollback-delta: no --backup: this misses events that the bot was storing while the backup was taken, and an import keeps members opted out who repeated their opt-out before it and opted in again since"
+            );
+        }
         let file = std::fs::File::create(&path).map_err(|_| "cannot write export file")?;
         let mut sink = file_writer(file);
-        let exported = export_delta(db.pool(), &bound, &mut sink)
+        let exported = export_delta(db.pool(), base, &mut sink)
             .await
             .map_err(|e| e.to_string())?;
         eprintln!("rollback-delta: exported {exported} rows to {path}");
@@ -199,6 +235,24 @@ async fn run_import(args: Args) -> i32 {
                     table.table, table.inserted, table.skipped, table.divergent
                 );
             }
+            if outcome.erased > 0 {
+                eprintln!(
+                    "rollback-delta import: removed {} rows of members who were erased or opted out after the backup. Do not erase them again",
+                    outcome.erased
+                );
+            }
+            if outcome.opted_in > 0 {
+                eprintln!(
+                    "rollback-delta import: {} members opted in again on the live database after the backup, so their opt-out here ended. If this is not the last export, import that one before the bot starts",
+                    outcome.opted_in
+                );
+            }
+            if outcome.moved > 0 {
+                eprintln!(
+                    "rollback-delta import: moved {} stored milestones to an earlier message",
+                    outcome.moved
+                );
+            }
             if outcome.divergent > 0 {
                 for key in outcome.divergent_keys.iter().take(50) {
                     eprintln!("rollback-delta import: divergent {key}");
@@ -228,8 +282,8 @@ async fn run_import(args: Args) -> i32 {
             );
             1
         }
-        Err(_) => {
-            eprintln!("rollback-delta import: database error (details omitted)");
+        Err(error) => {
+            eprintln!("rollback-delta import: {error}");
             1
         }
     };
