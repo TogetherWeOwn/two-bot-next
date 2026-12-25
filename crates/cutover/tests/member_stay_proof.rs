@@ -350,6 +350,160 @@ async fn a_proof_lasts_only_while_no_member_event_is_missed() {
     gateway.test_db.close().await.expect("drop the database");
 }
 
+#[tokio::test]
+async fn a_normal_run_keeps_its_proof_across_every_way_of_saving() {
+    let mut gateway = Gateway::new().await;
+
+    gateway.dated_join(1).await;
+    let session = gateway.next();
+    let batch = FunnelBatch::default();
+    let empty = vec![FunnelDispatch { session, batch }];
+    let actions = gateway.store.commit_funnel_group(empty).await.unwrap();
+    assert_eq!(actions, vec![DispatchAction::Apply]);
+
+    let session = gateway.next();
+    assert!(gateway.store.advance(&session).await.unwrap());
+
+    let session = gateway.next();
+    let batch = FunnelBatch {
+        events: vec![event(EventType::FirstMessage, at(2))],
+        ..Default::default()
+    };
+    let milestone = vec![FunnelDispatch { session, batch }];
+    let actions = gateway.store.commit_funnel_group(milestone).await.unwrap();
+    assert_eq!(actions, vec![DispatchAction::Apply]);
+
+    let session = gateway.next();
+    gateway
+        .store
+        .commit_activity(&session, Vec::new())
+        .await
+        .unwrap();
+
+    let (_, joined_at) = gateway.leave(3).await;
+    assert_eq!(joined_at, millis(1), "normal saves keep the stay proof");
+
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+#[tokio::test]
+async fn an_empty_funnel_group_does_not_restore_proof_after_an_earlier_version() {
+    let mut gateway = Gateway::new().await;
+
+    gateway.dated_join(1).await;
+    gateway
+        .sql("UPDATE gateway_sessions SET seq = seq + 1")
+        .await;
+    gateway.sequence += 1;
+
+    let session = gateway.next();
+    let batch = FunnelBatch::default();
+    let empty = vec![FunnelDispatch { session, batch }];
+    let actions = gateway.store.commit_funnel_group(empty).await.unwrap();
+    assert_eq!(actions, vec![DispatchAction::Apply]);
+
+    let (_, joined_at) = gateway.leave(2).await;
+    assert_eq!(joined_at, Value::Null, "empty funnel group must not restore proof");
+
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+#[tokio::test]
+async fn an_advance_does_not_restore_proof_after_an_earlier_version() {
+    let mut gateway = Gateway::new().await;
+
+    gateway.dated_join(1).await;
+    gateway
+        .sql("UPDATE gateway_sessions SET seq = seq + 1")
+        .await;
+    gateway.sequence += 1;
+
+    let session = gateway.next();
+    assert!(gateway.store.advance(&session).await.unwrap());
+
+    let (_, joined_at) = gateway.leave(2).await;
+    assert_eq!(joined_at, Value::Null, "advance must not restore proof");
+
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+#[tokio::test]
+async fn a_milestone_funnel_group_does_not_restore_proof_after_an_earlier_version() {
+    let mut gateway = Gateway::new().await;
+
+    gateway.dated_join(1).await;
+    gateway
+        .sql("UPDATE gateway_sessions SET seq = seq + 1")
+        .await;
+    gateway.sequence += 1;
+
+    let session = gateway.next();
+    let batch = FunnelBatch {
+        events: vec![event(EventType::FirstMessage, at(2))],
+        ..Default::default()
+    };
+    let milestone = vec![FunnelDispatch { session, batch }];
+    let actions = gateway.store.commit_funnel_group(milestone).await.unwrap();
+    assert_eq!(actions, vec![DispatchAction::Apply]);
+
+    let (_, joined_at) = gateway.leave(3).await;
+    assert_eq!(joined_at, Value::Null, "milestone funnel group must not restore proof");
+
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+#[tokio::test]
+async fn a_full_commit_does_not_restore_proof_after_an_earlier_version() {
+    let mut gateway = Gateway::new().await;
+
+    gateway.dated_join(1).await;
+    gateway
+        .sql("UPDATE gateway_sessions SET seq = seq + 1")
+        .await;
+    gateway.sequence += 1;
+
+    let session = gateway.next();
+    gateway
+        .store
+        .commit_activity(&session, Vec::new())
+        .await
+        .unwrap();
+
+    let (_, joined_at) = gateway.leave(2).await;
+    assert_eq!(joined_at, Value::Null, "full commit must not restore proof");
+
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+#[tokio::test]
+async fn an_earlier_version_move_during_limited_replay_keeps_the_replay_limit() {
+    let mut gateway = Gateway::new().await;
+
+    gateway.dated_join(1).await;
+    let mut tx = gateway.test_db.pool().begin().await.unwrap();
+    end_stay_proofs(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    gateway.store.load_for_boot().await.unwrap();
+    assert!(gateway.store.limits_replay_to().await.unwrap().is_some());
+
+    gateway
+        .sql("UPDATE gateway_sessions SET seq = seq + 1")
+        .await;
+    gateway.sequence += 1;
+
+    gateway.join(at(2), Some((MEMBER, at(2)))).await;
+    assert!(
+        !gateway.proven().await,
+        "limited replay must not prove a join after an earlier version moved seq"
+    );
+    assert!(
+        gateway.store.limits_replay_to().await.unwrap().is_some(),
+        "replay limit must survive an earlier version moving seq"
+    );
+
+    gateway.test_db.close().await.expect("drop the database");
+}
+
 /// What Discord sends again after a restore proves nothing, until it begins a new
 /// session. A session in which the gateway reported a gap has no such limit.
 #[tokio::test]
