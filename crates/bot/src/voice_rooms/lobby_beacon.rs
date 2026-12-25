@@ -1,5 +1,7 @@
 //! Gateway evidence and single-writer delivery for the configured guild.
 mod controls;
+#[cfg(test)]
+mod quiet_tests;
 
 use super::*;
 use super::{
@@ -262,8 +264,29 @@ impl LobbyBeacons {
         }
     }
 
+    /// Go quiet for members with a saved `/quiet always` who are left alone
+    /// under someone else's card, so that it stops inviting people to join them.
+    async fn quiet_lone_guests(&self) {
+        let guests = self.state().lone_guests();
+        if guests.is_empty() {
+            return;
+        }
+        match store::permanently_quiet(&self.pool, self.guild, &guests).await {
+            Ok(members) => {
+                let mut state = self.state();
+                for member in members {
+                    if let Some(channel) = state.locations.get(&member).copied() {
+                        state.quiet.insert(member, channel);
+                    }
+                }
+            }
+            Err(_) => warn!("lobby beacon quiet check failed"),
+        }
+    }
+
     pub async fn tick(&self, http: &RoomHttp) {
         self.close_opted_out().await;
+        self.quiet_lone_guests().await;
         let now = self.now();
         let (channels, candidate) = {
             let mut state = self.state();
