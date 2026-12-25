@@ -3586,6 +3586,10 @@ mod deferred_poison_acceptance;
 mod fact_loss_tests;
 
 #[cfg(test)]
+#[path = "gateway_early_claim_tests.rs"]
+mod early_claim_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
