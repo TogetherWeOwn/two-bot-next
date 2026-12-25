@@ -22,7 +22,8 @@ use two_bot_core::{
     },
     leveling::{
         leaderboard_reply_for_season, level_for_xp, plan_reward_roles, rank_text, season_id_for_ms,
-        sparks_leaderboard_reply, RewardPlanError, XpAward, LEADERBOARD_DEFAULT_LIMIT,
+        sparks_leaderboard_reply, RewardPlanError, XpAward, AWARD_COOLDOWN_SECONDS,
+        LEADERBOARD_DEFAULT_LIMIT, MESSAGE_SHORT_MIN_LEN,
     },
     leveling_store::{self, LevelingStoreError},
     ClassifierConfig, ClassifyInput, FactsSink, FunnelHandlers, FunnelStore, HandlerId,
@@ -774,11 +775,18 @@ enum PendingRead {
     },
 }
 
+const COOLDOWN_MS: i64 = AWARD_COOLDOWN_SECONDS as i64 * 1000;
+/// How long [`LevelingRuntime`] remembers when a cooldown began.
+const COOLDOWN_START_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// Award/reply slice of the shared command runtime; no private router or client.
 #[derive(Clone)]
 pub struct LevelingRuntime {
     pool: PgPool,
     executor: Arc<ActionExecutor>,
+    /// When the message cooldown of each recent author began. The store ignores
+    /// their messages for the next minute, so those need no transaction.
+    cooldown_starts: Arc<Mutex<std::collections::HashMap<Snowflake, i64>>>,
     configured_guild: u64,
     onboarding: two_bot_core::OnboardingGates,
 }
@@ -793,6 +801,7 @@ impl LevelingRuntime {
         Self {
             pool,
             executor,
+            cooldown_starts: Arc::default(),
             configured_guild,
             onboarding,
         }
@@ -818,7 +827,15 @@ impl LevelingRuntime {
                 .await?
             }
             None => {
-                leveling_store::award_message(
+                let at_ms = two_bot_core::parse_iso_millis(&request.at)
+                    .ok_or_else(|| LevelingStoreError::InvalidTimestamp(request.at.clone()))?;
+                let known = self.cooldown_start(request.member_id);
+                // Not in its first second, where this can be the message that began
+                // the cooldown and came back.
+                if known.is_some_and(|start| (1000..COOLDOWN_MS).contains(&(at_ms - start))) {
+                    return Ok(None);
+                }
+                let award = leveling_store::award_message(
                     &self.pool,
                     &guild,
                     &member,
@@ -827,7 +844,23 @@ impl LevelingRuntime {
                     request.content_length,
                     request.has_embed_or_attachment,
                 )
-                .await?
+                .await?;
+                let short = request
+                    .content_length
+                    .is_some_and(|length| length < MESSAGE_SHORT_MIN_LEN);
+                if award.awarded > 0 {
+                    self.remember_cooldown(request.member_id, at_ms);
+                } else if short || known.is_none() {
+                    // The award is done, so a failed read only leaves this unknown.
+                    let start =
+                        leveling_store::message_cooldown_start(&self.pool, &guild, &member).await;
+                    if let Ok(start) = start {
+                        // No cooldown is the same as one that has just ended.
+                        let start = start.unwrap_or(at_ms - COOLDOWN_MS);
+                        self.remember_cooldown(request.member_id, start);
+                    }
+                }
+                award
             }
         };
         if result.leveled_up
@@ -872,6 +905,17 @@ impl LevelingRuntime {
                 applied,
                 skipped,
             }),
+        }
+    }
+
+    fn cooldown_start(&self, member: Snowflake) -> Option<i64> {
+        self.cooldown_starts.lock().ok()?.get(&member).copied()
+    }
+
+    fn remember_cooldown(&self, member: Snowflake, start: i64) {
+        if let Ok(mut starts) = self.cooldown_starts.lock() {
+            starts.retain(|_, other| start - *other < COOLDOWN_START_KEPT_MS);
+            starts.insert(member, start);
         }
     }
 
@@ -1282,6 +1326,7 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
     }
 
     /// Drain deferred XP awards without holding the async dispatch lock.
+    /// An empty result means that nothing was saved.
     /// The caller owns ordering (the serial checkpoint writer); this only
     /// preserves the funnel-before-award sequence per dispatch. A fault
     /// after collection refuses before any store or Discord work, so even

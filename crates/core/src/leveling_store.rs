@@ -263,6 +263,24 @@ async fn seconds_since_last_award(
     Ok(row.map(|(last_ms,)| (at_ms - last_ms).max(0) as u64 / 1000))
 }
 
+/// When the member's message cooldown began, in milliseconds. [`award_message`]
+/// changes nothing for a message less than a minute later.
+pub async fn message_cooldown_start(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<Option<i64>, LevelingStoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT FLOOR(EXTRACT(EPOCH FROM last_awarded_at) * 1000)::bigint
+         FROM xp_cooldowns WHERE guild_id = $1 AND member_id = $2 AND source = $3",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(XpSource::Message.as_str())
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// Today's (UTC day of the award) granted-award count and XP sum for one
 /// source: the daily-counter inputs for the anti-gaming policy (AC2).
 /// Derived from the `xp_awards` audit trail on every award, so no second
