@@ -190,7 +190,9 @@ draining state is observable via `/readyz` and `shutdown_started/completed`.
 | `gateway_resumed` | RESUMED processed and checkpoint committed; `shard` |
 | `shard_closed` | Gateway close received; optional `code`, no close reason/session |
 | `gateway_reconnect_failed` | Twilight reconnect failed; retry/backoff remain Twilight-owned; `wait_ms` (completed non-growing 500 ms–1 s decorrelation wait before the next receive) |
-| `gateway_backlog_full` | The dispatch queue filled and reading paused until a slot freed; `capacity`, `waited_ms`. At most one line a minute, and `waited_ms` covers only the logged pause, so later pauses can be longer. `two_bot_gateway_dispatch_waits_total` counts every pause |
+| `gateway_backlog_full` | The dispatch queue filled (and the 1,024 events it may hold during a cold resume) and reading paused until a slot freed; `capacity`, `waited_ms`. At most one line a minute, and `waited_ms` covers only the logged pause, so later pauses can be longer. `two_bot_gateway_dispatch_waits_total` counts every pause |
+| `gateway_refresh_started`, `gateway_refresh_finished` | A cold resume leaves the resumed session for a new one: `unfinished_rsvps` (taken and not finished, not all of them acknowledged), then `unobserved_ms`: what Discord sent in that time may be lost, and nothing counts it. Without an answered heartbeat (`unread`) it starts when the bot connected |
+| `gateway_refresh_lost_events` | The bot could not keep up before that: `skipped` dispatches were not processed, `unread` if Discord had not confirmed in time that nothing more was on its way |
 | `gateway_failed` | Durable gateway task failed; no SQL/task error or URL |
 | `live_generation_retired` | Dormant live-hub intake retires a pending or active generation; `reason` is `disconnect`, `session_changed`, `guild_baseline_changed`, `baseline_timeout`, `member_request_refused` or `dispatch_refused` |
 | `live_delivery_failed` | Dormant live-hub worker drops a delta; `reason` is `queue_full` (DEBUG), `expired`, `retry_exhausted` or `rejected` |

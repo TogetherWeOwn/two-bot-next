@@ -32,6 +32,7 @@ mod activity_capture;
 mod backpressure_acceptance;
 mod checkpoint_refresh_safety;
 mod checkpoint_touch;
+mod cold_resume_buffer;
 mod commands;
 mod custom_composition;
 mod dispatch_backlog;

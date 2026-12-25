@@ -3640,11 +3640,47 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   action ran but before its sequence was saved, that action can run twice.
 - **Session replaced:** events the bot had not read can be lost. After a restart,
   so can events it had read but not saved. This happens when Discord refuses
-  RESUME. The bot can also ask for a new session after an accepted RESUME
-  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)).
+  RESUME.
+- **New session after an accepted RESUME:** a restart does this to rebuild its caches
+  ([#3644](https://github.com/TogetherWeOwn/two-bot-next/issues/3644)). It first
+  processes everything Discord sent before the resume was saved; the answer to an
+  extra heartbeat marks the end. From the replay until the new session's server
+  snapshot is saved and the queue is empty, a full queue does not pause reading: the
+  bot holds up to 1,024 more events, in order and in memory. Voice waits until
+  everything before that snapshot is saved, so at most 256 events after the resume go
+  first, not counting presses and presence updates. Beyond that, or 1.5 seconds after
+  the bot saw that the resume was saved, whichever comes first, it answers only presses
+  and skips the rest. It opens the new session once Discord marks the end, and at the
+  latest 2.5 seconds after it saw that save, however early it began to skip.
+  `gateway_refresh_lost_events` gives the number of skipped events, and
+  `two_bot_gateway_missed_events_total` counts them. What members do between the two
+  sessions never arrives. `gateway_refresh_finished` gives the time in which that can
+  have happened (`unobserved_ms`). It starts at the last heartbeat that Discord
+  answered, or, if it answered none (`unread=true`), when the bot connected: that is an
+  upper limit, not the length of an outage. `unfinished_rsvps` in
+  `gateway_refresh_started` counts the RSVPs that the bot has taken and not finished.
+  Those that it has acknowledged are lost without a message if the bot dies then. So
+  is an acknowledged press from the new session that is not finished, if the bot dies
+  before the start of that session is saved: the next start resumes the old one. The
+  bot therefore does not acknowledge a press that it only reached by reading past a
+  full queue until the new session is saved or the press has a place in the queue. It
+  sends no acknowledgement once three seconds have passed since it read the press, and
+  Discord tells the member that it failed. Without a full queue the bot acknowledges
+  presses as it reads them. RSVPs finish one after another. Those from the old session
+  have a line of their own. They start no call to Discord and no write while one from
+  the new session is unfinished, for up to five seconds each time, so one of them that
+  hangs does not hold up a new one. All calls to Discord share one lane, so a new RSVP
+  can still wait for the one old call that is on its way when it arrives. Old
+  acknowledgements never go ahead of an unfinished new RSVP. If new ones keep the bot
+  busy for three seconds, the old presses that still wait fail, and Discord tells the
+  members. The exception is a member who pressed on both sessions: the new press is
+  acknowledged only once the old one is finished, and fails if that takes longer than
+  three seconds. If the bot dies while a call to Discord is on its way, the lane stays
+  claimed for up to a minute, and presses fail for that long after the restart. That
+  is more likely while old RSVPs are being finished.
 
-No counter reports that last loss. `two_bot_gateway_missed_events_total` finds
-gaps only inside one session, so it stays flat when the session is replaced.
+Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
+only gaps inside one session and those skipped events.
 `two_bot_gateway_dispatch_waits_total` counts pauses, not lost presses. A rise in
 `two_bot_gateway_events_total{event="READY"}` shows a new session, which makes
 loss possible but does not prove it. A restart resets all three. Report possible
