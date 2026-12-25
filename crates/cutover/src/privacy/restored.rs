@@ -14,7 +14,8 @@
 //!
 //! Once a gateway has started on the restored database, the choices there can be the
 //! later ones, and an opt-in leaves no receipt that says so. The saved gateway position
-//! shows such a start, and then nothing is repeated.
+//! shows such a start, and then nothing is repeated. The same goes for an opt-in there
+//! after an opt-out that both databases know, whatever the positions say.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -203,6 +204,13 @@ impl Work {
             let opted_out = previous.opted_out.get(pair).copied();
             let here_since = here.opted_out.get(pair);
             let purged = previous.purged.get(pair);
+            if opted_out.is_some_and(|since| purged >= Some(&since))
+                && here_since.is_none()
+                && here.purged.get(pair) >= purged
+            {
+                // The restored database knows this opt-out and no longer has it.
+                return Err(RepeatError::GatewayRan);
+            }
             let kept = previous.kept.get(pair).cloned().unwrap_or_default();
             let not_kept = |table: &str| !kept.contains(&table);
             let purge = purged > here.purged.get(pair)

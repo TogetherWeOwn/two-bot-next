@@ -543,8 +543,10 @@ stored since the start, also later choices.
 - It refuses to run if both URLs name one database, or if the restored database has
   later opt-outs than the previous one.
 - It also refuses if the restored database has a later gateway position than the
-  previous one, or a position that was not reset since the restore. It cannot tell if
-  the gateway dropped its position again and stopped before it saved a new one.
+  previous one, or a position that was not reset since the restore.
+- It also refuses if a member opted in on the restored database after an opt-out that
+  both databases have on record. This does not depend on the positions. Without them
+  it cannot tell that a member whose deletion it repeated has come back since.
 
 For a rollback to a database from before a cutover, run steps 2 to 5 **before** you
 import the rows since then with `rollback-delta import`. Step 2 is needed because the
