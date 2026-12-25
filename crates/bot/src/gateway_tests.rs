@@ -40,6 +40,7 @@ mod duplicate_refusal;
 mod force_identify;
 mod guild_dispatch_capture;
 mod member_journey;
+mod event_replay_bench;
 mod message_groups;
 mod onboarding;
 mod persistent;
