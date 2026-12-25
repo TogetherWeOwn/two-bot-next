@@ -1,7 +1,7 @@
 #![cfg(feature = "db")]
 //! What a member sees on an open LFG post when the bot stops between saving a
-//! join, leave or staff edit and showing it. The sweeps kill a real process at
-//! every save and every Discord change (`support/crash.rs`). The other tests start
+//! join or leave and showing it. The two sweeps kill a real process at every
+//! save and every Discord change (`support/crash.rs`). The other tests start
 //! from the saved state such a kill leaves. Discord is always a fake.
 
 use std::sync::{
@@ -228,6 +228,7 @@ static LEAVE: Lane = Lane {
     twice: true,
 };
 
+// Two more sweeps, for a staff edit with `/lfg-edit`.
 static RESCHEDULE: Lane = Lane {
     name: "lfg_edit_time",
     aged: TIMES,
