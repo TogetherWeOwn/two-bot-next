@@ -339,6 +339,37 @@ async fn new_text_or_a_removal_during_the_outage_leaves_the_right_message() {
 }
 
 #[tokio::test]
+async fn new_text_during_the_outage_is_posted_after_it() {
+    let mut world = World::new([]).await;
+    let relay = Relay::between(&mut world, SAVE, &[Lost], true).await;
+    let chat = chat(&world);
+    let post = nothing_is_deleted_in_the_outage(&world, &relay).await;
+    put_sticky(world.pool(), "new rules").await;
+    relay.end_the_outage();
+    soon(chat).await.unwrap();
+    let moved = || matches!(world.live()[..], [current] if current > post);
+    wait_for_timeout(moved, "the new text", Duration::from_secs(20)).await;
+    world.end().await;
+}
+
+/// No save arrived, so no save told the bot that the text had changed.
+#[tokio::test]
+async fn new_text_is_posted_after_a_post_that_was_not_saved() {
+    let mut world = World::new([]).await;
+    Relay::between(&mut world, SAVE, &[Lost, Lost], false).await;
+    let changed = async {
+        world.wait_for_a_post().await;
+        put_sticky(world.pool(), "new rules").await;
+        world.live()[1]
+    };
+    let (outcome, post) = tokio::join!(world.chat(), changed);
+    assert_eq!(outcome, ActivityOutcome::Held);
+    let moved = || matches!(world.live()[..], [current] if current > post);
+    wait_for_timeout(moved, "the new text", Duration::from_secs(20)).await;
+    world.end().await;
+}
+
+#[tokio::test]
 async fn a_new_process_does_not_delete_a_saved_post() {
     let mut world = World::new([]).await;
     let relay = Relay::between(&mut world, SAVE, &[AnswerLost], true).await;

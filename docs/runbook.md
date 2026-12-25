@@ -4239,7 +4239,8 @@ post changes nothing. While the database cannot be reached, the log has
 `sticky post not settled; asking again before any delete`, and both copies stay.
 
 A post that did not become the sticky locks it, so the bot does not post a third copy. This
-happens when the text changed during the post, or when the database refused the save. Then
+happens when the text changed during the post, or when the database refused the save. If a
+newer post is the sticky already, the bot only deletes the old one. Otherwise
 `delivery_uncertain` is true in `sticky_messages`:
 
 | `claim_token` | What the bot waits for |

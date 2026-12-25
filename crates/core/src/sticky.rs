@@ -318,6 +318,15 @@ pub enum CleanupFailure {
     Refused,
 }
 
+/// What [`store::settle_sticky_post`] found out about a post.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnconfirmedPost {
+    IsSticky,
+    NotSaved,
+    /// Something else had taken the sticky, for example new text.
+    LostItsClaim,
+}
+
 /// Audit actions for `automation_audit_log` (legacy `sticky.create` /
 /// `sticky.update` / `sticky.delete` / `sticky.run`). `sticky.cleanup` is about one message
 /// that a repost or a removal left behind: `pending`, `rejected`, and `ok` once it is gone.
@@ -417,7 +426,9 @@ pub fn automations_enabled(vars: &HashMap<String, String>) -> bool {
 pub mod store {
     use sqlx::{Pool, Postgres};
 
-    use super::{CleanupFailure, PutSticky, StickyAudit, StickyCleanup, StickyState};
+    use super::{
+        CleanupFailure, PutSticky, StickyAudit, StickyCleanup, StickyState, UnconfirmedPost,
+    };
 
     /// One decoded `sticky_messages` row (column order of `get_sticky`).
     type StickyRow = (
@@ -763,35 +774,38 @@ pub mod store {
         }))
     }
 
-    /// Find out what became of a post that [`record_sticky_post`] did not confirm. Returns
-    /// `true` if the post is the channel's sticky.
+    /// Find out what became of a post that [`record_sticky_post`] did not confirm.
     ///
-    /// Otherwise it is not, and it cannot become it any more. One transaction keeps the post for
-    /// cleanup and locks the sticky until that is done: `claim_token` becomes `orphans` and the
-    /// posts to wait for, so a save that arrives later changes nothing. Only the confirmed
-    /// delete of each of them, or an administrator, lifts that lock. A newer attempt keeps its
-    /// claim. After a post with an unknown outcome the lock names nobody, and waits for an
-    /// administrator. After an error, call it again.
+    /// If it is not the channel's sticky, it cannot become it any more. One transaction keeps
+    /// the post for cleanup and locks the sticky until that is done: `claim_token` becomes
+    /// `orphans` and the posts to wait for, so a save that arrives later changes nothing. Only
+    /// the confirmed delete of each of them, or an administrator, lifts that lock. A newer
+    /// attempt keeps its claim. After a post with an unknown outcome the lock names nobody, and
+    /// waits for an administrator. A post above the current sticky needs no lock: like a
+    /// replaced one, it only has to be deleted. After an error, call it again.
     pub async fn settle_sticky_post(
         pool: &Pool<Postgres>,
         guild_id: &str,
         channel_id: &str,
         message_id: &str,
         claim_token: &str,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<UnconfirmedPost, sqlx::Error> {
         let mut tx = pool.begin().await?;
         // The lock waits for a save that is still running.
-        let sticky: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT last_message_id FROM sticky_messages
+        let sticky: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT last_message_id, claim_token FROM sticky_messages
               WHERE guild_id = $1 AND channel_id = $2 FOR UPDATE",
         )
         .bind(guild_id)
         .bind(channel_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if sticky.flatten().as_deref() == Some(message_id) {
-            return Ok(true);
+        let (saved, claim) = sticky.unwrap_or_default();
+        if saved.as_deref() == Some(message_id) {
+            return Ok(UnconfirmedPost::IsSticky);
         }
+        let above_the_sticky =
+            saved.and_then(|id| id.parse::<u64>().ok()) > message_id.parse().ok();
         sqlx::query(
             "UPDATE sticky_messages SET delivery_uncertain = TRUE, claimed_at = NULL,
                claim_token = CASE
@@ -799,13 +813,15 @@ pub mod store {
                  WHEN claim_token IS NULL OR claimed_at IS NOT NULL THEN 'orphans ' || $4
                END
               WHERE guild_id = $1 AND channel_id = $2
-                AND (claim_token = $3 OR claim_token LIKE 'orphans %'
-                     OR (claim_token IS NULL AND NOT delivery_uncertain))",
+                AND (claim_token = $3
+                     OR (NOT $5 AND (claim_token LIKE 'orphans %'
+                                     OR (claim_token IS NULL AND NOT delivery_uncertain))))",
         )
         .bind(guild_id)
         .bind(channel_id)
         .bind(claim_token)
         .bind(message_id)
+        .bind(above_the_sticky)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -818,7 +834,11 @@ pub mod store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(false)
+        Ok(if claim.as_deref() == Some(claim_token) {
+            UnconfirmedPost::NotSaved
+        } else {
+            UnconfirmedPost::LostItsClaim
+        })
     }
 
     /// Try again what Discord refused. For the start of the bot, which may follow a repair.

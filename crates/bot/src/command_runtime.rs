@@ -989,7 +989,8 @@ impl CommandRuntime {
         if running.is_some_and(|task| !task.is_finished()) {
             self.sticky_cleanup.wake();
         } else {
-            let task = tokio::spawn(Arc::clone(&self.sticky_cleanup).run(bot_started));
+            let cleanup = Arc::clone(&self.sticky_cleanup);
+            let task = tokio::spawn(cleanup.run(self.weak_self.clone(), bot_started));
             tasks.sticky_cleanup = Some(task.abort_handle());
         }
     }
@@ -2429,6 +2430,16 @@ impl CommandRuntime {
         state.is_some_and(|state| state.had_no_turn)
     }
 
+    /// `message` never became the sticky, and it is gone now. If the current sticky is above
+    /// it, post the sticky again.
+    pub(crate) fn sticky_cleaned_up(&self, channel_id: &str, message_id: &str) {
+        if let (true, Ok(channel), Ok(message)) =
+            (self.automations, channel_id.parse(), message_id.parse())
+        {
+            self.repost_sticky_later(channel, message, POST_TIMEOUT);
+        }
+    }
+
     fn repost_sticky_later(&self, channel: u64, message: u64, wait: Duration) {
         let Some(runtime) = self.weak_self.upgrade() else {
             return;
@@ -2554,6 +2565,7 @@ impl CommandRuntime {
             let state = tasks.sticky_waits.get_mut(&channel);
             state.is_some_and(|state| std::mem::replace(&mut state.had_no_turn, no_turn)) && no_turn
         };
+        let mut lost_its_claim = false;
         let outcome = match posted {
             Ok(message_id)
                 if message_id.parse::<u64>().is_ok_and(|id| id != 0)
@@ -2593,6 +2605,7 @@ impl CommandRuntime {
                             .await
                         {
                             Ok(_) => {
+                                lost_its_claim = not_saved.is_ok();
                                 if not_saved.is_err() {
                                     self.audit(
                                         &guild_id,
@@ -2655,11 +2668,11 @@ impl CommandRuntime {
         let newest = {
             let tasks = self.tasks.lock().expect("command task scope");
             let state = tasks.sticky_waits.get(&channel);
-            state.map(|state| state.newest_message)
+            state.map_or(message, |state| state.newest_message.max(message))
         };
         if no_turn {
             self.repost_sticky_later(channel, message, POST_TIMEOUT);
-        } else if let Some(newest) = newest.filter(|newest| *newest > message) {
+        } else if lost_its_claim || newest > message {
             self.repost_sticky_later(channel, newest, next_look);
         }
         if let StickyLook::AfterRefusal(next_try) = look {

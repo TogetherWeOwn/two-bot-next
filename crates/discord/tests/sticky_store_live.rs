@@ -32,7 +32,7 @@ use two_bot_core::sticky::store::{
 };
 use two_bot_core::sticky::{
     decide_activity, ActivityDecision, PutSticky, RemoveOutcome, StickyAudit, StickyAuditAction,
-    StickyAuditOutcome,
+    StickyAuditOutcome, UnconfirmedPost,
 };
 use two_bot_discord::repost::{finish_sticky_cleanup, release_sticky_post, GoneSticky, NotPosted};
 use two_bot_discord::ActionExecutor;
@@ -599,10 +599,10 @@ async fn sticky_live_lock_ends_with_the_last_unwanted_post() {
             .is_some()
     };
     let unwanted = async |message: &str, token: &str| {
-        let is_the_sticky = settle_sticky_post(&pool, guild, channel, message, token)
+        let post = settle_sticky_post(&pool, guild, channel, message, token)
             .await
             .unwrap();
-        assert!(!is_the_sticky);
+        assert_ne!(post, UnconfirmedPost::IsSticky);
     };
     let end = async |gone: &GoneSticky| finish_sticky_cleanup(&pool, guild, gone).await.unwrap();
 
@@ -628,6 +628,8 @@ async fn sticky_live_lock_ends_with_the_last_unwanted_post() {
             .await
             .unwrap()
     );
+    unwanted("12", "second").await;
+    assert!(claim("next").await, "the current sticky is below that post");
 
     cleanup(pool, options, schema).await;
 }
