@@ -57,6 +57,10 @@ pub const MAX_BODY_CHARS: usize = 2000;
 /// Stale-claim horizon (legacy `expiredClaimCutoff = now - 60_000`): a claim
 /// older than this no longer blocks a new attempt (crashed re-poster).
 pub const CLAIM_EXPIRY_SECONDS: u64 = 60;
+/// After this time another attempt can take a claim whose post has not left. That is longer
+/// than a repost waits for the send lane. A process that still waits then sends nothing,
+/// because [`store::start_sticky_post`] finds its claim gone.
+pub const WAITING_CLAIM_EXPIRY_SECONDS: u64 = 10;
 
 /// Invalid `/sticky` input (legacy `Error('Sticky body must be …')` /
 /// `Error('Debounce must be between 1 and 300 seconds.')`).
@@ -527,11 +531,12 @@ pub mod store {
     /// timestamp update is the lock: debounce is read from the row itself
     /// (`last_posted_at <= now - debounce_seconds * interval '1 second'`),
     /// so a concurrent debounce edit cannot slip between a read and the
-    /// claim. Arming the delivery fence is part of the same statement, so a
-    /// worker lost after the claim but before a definitive outcome leaves
-    /// uncertainty behind instead of a silently expirable claim. Returns
-    /// the post plan for the single winner; `None` means held (disabled,
-    /// debounced, claimed, or fenced by an uncertain delivery).
+    /// claim. The post still has to wait for the send lane, so the claim alone
+    /// arms no delivery fence: [`start_sticky_post`] does, right before the
+    /// request leaves. A worker lost before that has posted nothing, and its
+    /// claim expires. Returns the post plan for the single winner; `None`
+    /// means held (disabled, debounced, claimed, or fenced by an uncertain
+    /// delivery).
     pub async fn claim_sticky_post(
         pool: &Pool<Postgres>,
         guild_id: &str,
@@ -539,13 +544,12 @@ pub mod store {
         claim_token: &str,
         now_ms: i64,
     ) -> Result<Option<super::ClaimGrant>, sqlx::Error> {
-        let expired_cutoff_ms =
-            now_ms.saturating_sub((super::CLAIM_EXPIRY_SECONDS.saturating_mul(1000)) as i64);
+        let expired_cutoff_ms = now_ms
+            .saturating_sub((super::WAITING_CLAIM_EXPIRY_SECONDS.saturating_mul(1000)) as i64);
         let row: Option<(String, Option<String>)> = sqlx::query_as(
             "UPDATE sticky_messages
                 SET claim_token = $3,
-                    claimed_at = to_timestamp($4::DOUBLE PRECISION / 1000.0),
-                    delivery_uncertain = TRUE
+                    claimed_at = to_timestamp($4::DOUBLE PRECISION / 1000.0)
               WHERE guild_id = $1 AND channel_id = $2 AND enabled = TRUE
                 AND NOT delivery_uncertain
                 AND (claim_token IS NULL
@@ -568,9 +572,55 @@ pub mod store {
         }))
     }
 
+    /// Arm the delivery fence for the post of `claim_token`, whose request leaves next. A
+    /// worker lost after this leaves uncertainty behind. Returns `false` if another attempt or
+    /// an administrator has taken the sticky, if the sticky is already fenced, or if an
+    /// administrator is changing it under `change_lock`. Then nothing may be sent. The write
+    /// reads the claim again if a change ended meanwhile.
+    pub async fn start_sticky_post(
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+        channel_id: &str,
+        claim_token: &str,
+        change_lock: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let started = sqlx::query(
+            "UPDATE sticky_messages SET delivery_uncertain = TRUE
+              WHERE guild_id = $1 AND channel_id = $2 AND claim_token = $3
+                AND NOT delivery_uncertain
+                AND pg_try_advisory_xact_lock(hashtextextended($4, 0))",
+        )
+        .bind(guild_id)
+        .bind(channel_id)
+        .bind(claim_token)
+        .bind(change_lock)
+        .execute(pool)
+        .await?;
+        Ok(started.rows_affected() > 0)
+    }
+
+    /// Whether an attempt has the sticky whose request has not left. If its process stopped,
+    /// nobody else makes that post.
+    pub async fn has_waiting_claim(
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+        channel_id: &str,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT FROM sticky_messages
+                WHERE guild_id = $1 AND channel_id = $2 AND enabled
+                  AND claim_token IS NOT NULL AND NOT delivery_uncertain)",
+        )
+        .bind(guild_id)
+        .bind(channel_id)
+        .fetch_one(pool)
+        .await
+    }
+
     /// Record a successful replacement post (`store.recordStickyPost`):
     /// remembers the new message id, stamps the post time, releases the
-    /// claim and disarms the delivery fence the claim armed (a recorded id
+    /// claim and disarms the delivery fence of the post (a recorded id
     /// is definitive). The same statement keeps the replaced message for
     /// cleanup. Returns `false` when the claim moved on. An error does not
     /// mean that nothing was saved: only the answer may be lost. The caller
@@ -615,8 +665,8 @@ pub mod store {
     /// outcome is unknown: it may be live, so future attempts must hold until
     /// an administrator reconfigures. Idempotent, and a no-op when the row is
     /// gone (administrator remove), so absence is never resurrected. An
-    /// attempt that still has its claim is fenced already, and nothing
-    /// changes. A newer attempt keeps its claim without `claimed_at`, which
+    /// attempt that still has its claim is fenced already once its request has
+    /// left, and nothing changes. A newer attempt keeps its claim without `claimed_at`, which
     /// tells [`settle_sticky_post`] about the unknown post. A lock that waits
     /// for a clean-up becomes this one, because no clean-up can find that post.
     pub async fn mark_sticky_delivery_uncertain(
@@ -733,13 +783,12 @@ pub mod store {
         refused: &str,
         since_ms: i64,
     ) -> Result<Option<super::ClaimGrant>, sqlx::Error> {
-        let expired_cutoff_ms =
-            now_ms.saturating_sub((super::CLAIM_EXPIRY_SECONDS.saturating_mul(1000)) as i64);
+        let expired_cutoff_ms = now_ms
+            .saturating_sub((super::WAITING_CLAIM_EXPIRY_SECONDS.saturating_mul(1000)) as i64);
         let row: Option<(String, Option<String>)> = sqlx::query_as(concat!(
             "UPDATE sticky_messages s
                 SET claim_token = $3,
-                    claimed_at = to_timestamp($4::DOUBLE PRECISION / 1000.0),
-                    delivery_uncertain = TRUE
+                    claimed_at = to_timestamp($4::DOUBLE PRECISION / 1000.0)
               WHERE s.guild_id = $1 AND s.channel_id = $2 AND s.enabled
                 AND NOT s.delivery_uncertain
                 AND (s.claim_token IS NULL

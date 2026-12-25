@@ -587,6 +587,36 @@ async fn a_sticky_that_got_no_turn_moves_in_the_next_tick() {
     world.close().await;
 }
 
+/// #3777: the bot stops while the sticky waits for the send lane, so nothing was sent.
+#[tokio::test]
+async fn a_stop_while_the_sticky_waits_for_the_lane_leaves_it_open() {
+    let world = world!(60);
+    let now = world.start + 10 * SECOND;
+    world.schedule(now, None).await;
+    world.tick(now).await;
+    let due = world.start + 61 * SECOND;
+    let other_call = world.lane.admit().await.unwrap();
+    let claimed = async {
+        while !sqlx::query_scalar::<_, bool>("SELECT claim_token IS NOT NULL FROM sticky_messages")
+            .fetch_one(world.db.pool())
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        () = world.tick(due) => panic!("the tick ended before the stop"),
+        () = claimed => {}
+    }
+    assert_eq!(world.saved().await, (Some(OLD.to_string()), false));
+    other_call.complete(None).await.unwrap();
+    world.tick(due + 15 * SECOND).await;
+    assert_eq!(world.discord.sent(STICKY), 1);
+    world.assert_sticky_is_last().await;
+    world.close().await;
+}
+
 /// An administrator sets the sticky again while the bot posts the old one.
 #[tokio::test]
 async fn a_sticky_changed_during_its_post_is_not_left_twice() {

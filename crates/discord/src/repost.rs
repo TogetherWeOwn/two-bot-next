@@ -9,6 +9,9 @@
 //! not start between the first answer to the command and the write. That answer had the send
 //! lane, which all processes share, so no earlier post is on its way then. A post that comes
 //! after it sees a lock in the database until the write, and then that its claim is gone.
+//!
+//! The fence of a sticky goes up once its post has the send lane, right before the request
+//! leaves. If the bot stops while the post waits for the lane, the sticky stays open.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,29 +72,6 @@ async fn begin_change(
     Ok(change)
 }
 
-/// Whether a post still has its claim, and nobody is changing the sticky. `FOR SHARE` reads
-/// the claim again if a change ended while this statement ran.
-async fn is_wanted(
-    pool: &Pool<Postgres>,
-    guild_id: &str,
-    channel_id: &str,
-    claim_token: &str,
-) -> Result<bool, sqlx::Error> {
-    let claim = sqlx::query(
-        "SELECT FROM sticky_messages
-          WHERE guild_id = $1 AND channel_id = $2 AND claim_token = $3
-            AND pg_try_advisory_xact_lock(hashtextextended($4, 0))
-            FOR SHARE",
-    )
-    .bind(guild_id)
-    .bind(channel_id)
-    .bind(claim_token)
-    .bind(change_lock(guild_id, channel_id))
-    .fetch_optional(pool)
-    .await?;
-    Ok(claim.is_some())
-}
-
 /// Proof that the post made under one claim is not in the channel.
 ///
 /// It lifts the fence of that claim only. No other post is made under the claim, so the
@@ -145,7 +125,8 @@ impl FailedPost {
         paused || self.error.is_admission_blocked()
     }
 
-    /// An administrator changed the sticky while the post waited for the send lane.
+    /// An administrator or another attempt took the sticky while the post waited for the send
+    /// lane.
     #[must_use]
     pub fn was_unwanted(&self) -> bool {
         matches!(&self.error, DiscordError::Unavailable(detail)
@@ -177,8 +158,10 @@ impl ActionExecutor {
         })
     }
 
-    /// For the post of a sticky under `claim_token`. If an administrator changes the sticky
-    /// before the request leaves, it fails, and [`FailedPost::was_unwanted`] is true.
+    /// For the post of a sticky under `claim_token`. Once it has the send lane, it locks the
+    /// sticky until the outcome is known, and then the request leaves. If an administrator
+    /// changes the sticky before that, or another attempt has taken it, the post fails, and
+    /// [`FailedPost::was_unwanted`] is true.
     #[must_use]
     pub fn for_sticky_post(
         &self,
@@ -192,9 +175,12 @@ impl ActionExecutor {
         self.sending_if(move || {
             let (pool, [guild, channel, claim]) = (pool.clone(), key.clone());
             async move {
-                let wanted = is_wanted(&pool, &guild, &channel, &claim);
-                let wanted = tokio::time::timeout(STICKY_LANE_STEP, wanted).await;
-                matches!(wanted, Ok(Ok(true)))
+                let change = change_lock(&guild, &channel);
+                let started = store::start_sticky_post(&pool, &guild, &channel, &claim, &change);
+                // Without an answer, the lock can still come. The caller gives the claim back,
+                // which ends the lock or keeps it from coming.
+                let started = tokio::time::timeout(STICKY_LANE_STEP, started).await;
+                matches!(started, Ok(Ok(true)))
             }
         })
     }

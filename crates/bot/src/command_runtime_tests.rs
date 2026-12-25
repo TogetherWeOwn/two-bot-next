@@ -57,6 +57,8 @@ mod sticky_rate_limit_tests;
 mod sticky_restart_tests;
 #[path = "sticky_save_tests.rs"]
 mod sticky_save_tests;
+#[path = "sticky_stop_tests.rs"]
+mod sticky_stop_tests;
 #[path = "sticky_text_change_tests.rs"]
 mod sticky_text_change_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]

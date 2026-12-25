@@ -1533,8 +1533,9 @@ async fn an_older_post_overtakes_the_newest_message(
     assert!(!older_post.is_finished(), "the older post is unanswered");
     assert_own_nonces(discord, 2);
     let looks_and_claims = gate.queries() - before - 1;
-    let what = "each looked once and claimed once, and the older one asked in the lane";
-    assert_eq!(looks_and_claims, 5, "{what}");
+    let what = "each looked once and claimed once, the older one started its post in the lane, \
+                and the other one asked whether that claim still waits";
+    assert_eq!(looks_and_claims, 6, "{what}");
     Overtaken {
         runtime,
         gate,
@@ -2121,7 +2122,8 @@ async fn disabled_stickies_do_not_hold_up_the_last_channel() {
 
 #[tokio::test]
 async fn stickies_that_another_post_has_do_not_hold_up_the_last_channel() {
-    let change = "UPDATE sticky_messages SET claim_token = 'other', claimed_at = now()
+    let change = "UPDATE sticky_messages SET claim_token = 'other', claimed_at = now(),
+                         delivery_uncertain = TRUE
                    WHERE channel_id < '30003'";
     three_of_four_refused_channels_need_no_repost(change, false).await;
 }

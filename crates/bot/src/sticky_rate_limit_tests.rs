@@ -224,8 +224,12 @@ impl World {
     }
 
     pub(super) async fn wait_for(&self, texts: &[&str]) {
+        self.wait_for_up_to(texts, 2 * SETTLED).await;
+    }
+
+    pub(super) async fn wait_for_up_to(&self, texts: &[&str], time: Duration) {
         let done = || self.texts() == texts;
-        wait_for_timeout(done, "the sticky below the last message", 2 * SETTLED).await;
+        wait_for_timeout(done, "the sticky below the last message", time).await;
     }
 
     pub(super) async fn audit(&self) -> Vec<String> {
