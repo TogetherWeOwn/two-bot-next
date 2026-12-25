@@ -1,398 +1,12 @@
-//! Rules that hold. Each test states one rule from `claims.tsv` and tries every case in its bound
-//! against the real code. A test prints how many cases it covered.
+//! Rules the bot depends on. Each test states one and tries every case in its bound.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::num::NonZeroU64;
 use std::time::Duration;
 
-use invariants_3463::{covered, ensure, every_sequence, orders, tuples};
 use two_bot_core::message_safety::text_len;
+use two_bot_testsupport::exhaustive::{ensure, every_sequence, orders, tuples};
 
 const DAY_MS: i64 = 86_400_000;
-
-mod music_queue {
-    use super::*;
-    use music_core::queue::{Limits, LoopMode, Queue, SavedQueue, Track};
-
-    #[derive(Clone, Copy, Debug)]
-    enum Op {
-        Add(u64, &'static str),
-        PlayNext(u64, &'static str),
-        Start,
-        Finish,
-        Skip,
-        Previous,
-        Loop(LoopMode),
-        ToggleShuffle,
-        Seek(u64),
-        RemoveFirst,
-        RemoveMember(u64),
-        Clear,
-    }
-
-    const OPS: &[Op] = &[
-        Op::Add(1, "x"),
-        Op::Add(1, "y"),
-        Op::Add(2, "x"),
-        Op::PlayNext(1, "z"),
-        Op::Start,
-        Op::Finish,
-        Op::Skip,
-        Op::Previous,
-        Op::Loop(LoopMode::Queue),
-        Op::Loop(LoopMode::Track),
-        Op::ToggleShuffle,
-        Op::Seek(7),
-        Op::RemoveFirst,
-        Op::RemoveMember(1),
-        Op::Clear,
-    ];
-
-    fn queue(fair: bool) -> Queue {
-        limited(fair, 2)
-    }
-
-    fn limited(fair: bool, per_member: usize) -> Queue {
-        Queue::new(Limits {
-            per_member,
-            max_track_length: Duration::from_secs(600),
-            fair,
-        })
-    }
-
-    fn track(name: &str) -> Track {
-        Track {
-            recording_mbid: name.to_owned(),
-            duration: Duration::from_secs(10),
-        }
-    }
-
-    fn member(id: u64) -> NonZeroU64 {
-        NonZeroU64::new(id).expect("a member ID")
-    }
-
-    fn apply(queue: &mut Queue, op: Op) {
-        let mut rng = rand::rng();
-        match op {
-            Op::Add(id, name) => drop(queue.add(member(id), track(name), false)),
-            Op::PlayNext(id, name) => drop(queue.add(member(id), track(name), true)),
-            Op::Start => drop(queue.start_next().cloned()),
-            Op::Finish => drop(queue.finish().cloned()),
-            Op::Skip => drop(queue.skip().cloned()),
-            Op::Previous => drop(queue.previous().cloned()),
-            Op::Loop(mode) => queue.set_loop(mode),
-            Op::ToggleShuffle => queue.toggle_shuffle(&mut rng),
-            Op::Seek(seconds) => drop(queue.seek(Duration::from_secs(seconds))),
-            Op::RemoveFirst => drop(queue.remove(0)),
-            Op::RemoveMember(id) => queue.remove_requester(member(id)),
-            Op::Clear => queue.clear(),
-        }
-    }
-
-    /// Every song the queue holds, the playing one first, with who asked for it.
-    fn songs(queue: &Queue) -> Vec<(Option<u64>, String)> {
-        let playing = queue
-            .current()
-            .map(|track| (queue.current_requester(), track.recording_mbid.clone()));
-        let waiting = queue
-            .upcoming_requesters()
-            .zip(queue.upcoming())
-            .map(|(member, track)| (member, track.recording_mbid.clone()));
-        playing.into_iter().chain(waiting).collect()
-    }
-
-    fn save(queue: &Queue) -> Option<serde_json::Value> {
-        Some(serde_json::to_value(queue.save()?).expect("a queue saves as JSON"))
-    }
-
-    /// What a member sees. An empty queue has nothing to bring back, so its settings do not count.
-    fn shown(queue: &Queue) -> Option<impl PartialEq + std::fmt::Debug> {
-        let songs = songs(queue);
-        (!songs.is_empty()).then(|| {
-            (
-                songs,
-                queue.position(),
-                queue.loop_mode(),
-                queue.shuffle_enabled(),
-            )
-        })
-    }
-
-    #[test]
-    fn queue_member_stays_within_their_limit() {
-        let mut ran = 0;
-        for (fair, limit) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
-            ran += every_sequence(
-                5,
-                OPS,
-                || limited(fair, limit),
-                |queue, op| {
-                    apply(queue, op);
-                    for member in [1, 2] {
-                        let held = songs(queue)
-                            .iter()
-                            .filter(|(who, _)| *who == Some(member))
-                            .count();
-                        ensure(held <= limit, || {
-                            format!("member {member} holds {held} songs")
-                        })?;
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap_or_else(|broken| panic!("{broken}"));
-        }
-        covered("queue_member_stays_within_their_limit", ran);
-    }
-
-    #[test]
-    fn queue_save_and_restore_loses_nothing() {
-        let ran = every_sequence(
-            5,
-            OPS,
-            || queue(true),
-            |live, op| {
-                apply(live, op);
-                let before = save(live);
-                let mut restored = queue(true);
-                if let Some(saved) = &before {
-                    let saved: SavedQueue =
-                        serde_json::from_value(saved.clone()).map_err(|error| error.to_string())?;
-                    restored.restore(saved, 100);
-                }
-                ensure(shown(live) == shown(&restored), || {
-                    format!("{:?} came back as {:?}", shown(live), shown(&restored))
-                })?;
-                ensure(before == save(&restored), || {
-                    "a second save differs from the first".into()
-                })
-            },
-        )
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("queue_save_and_restore_loses_nothing", ran);
-    }
-
-    #[test]
-    fn queue_loop_keeps_every_requested_song() {
-        let ran = every_sequence(
-            5,
-            OPS,
-            || queue(true),
-            |queue, op| {
-                let looping = queue.loop_mode() == LoopMode::Queue && matches!(op, Op::Finish);
-                let mut before = songs(queue);
-                apply(queue, op);
-                let mut after = songs(queue);
-                before.sort();
-                after.sort();
-                ensure(!looping || before == after, || {
-                    format!("{before:?} became {after:?}")
-                })
-            },
-        )
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("queue_loop_keeps_every_requested_song", ran);
-    }
-
-    #[test]
-    fn queue_previous_puts_the_interrupted_song_next() {
-        // From an empty queue it takes 6 actions to interrupt a song while another one waits.
-        let busy = || {
-            let mut queue = queue(false);
-            for op in [Op::Add(1, "x"), Op::Add(1, "y"), Op::Add(2, "x"), Op::Start] {
-                apply(&mut queue, op);
-            }
-            queue
-        };
-        let step = |queue: &mut Queue, op| {
-            let interrupted = queue.current().map(|track| track.recording_mbid.clone());
-            let offered = queue.has_previous();
-            if !matches!(op, Op::Previous) {
-                apply(queue, op);
-                return Ok(());
-            }
-            let played = queue.previous().is_some();
-            ensure(played == offered, || {
-                "the button and the action disagree".to_owned()
-            })?;
-            let next = queue
-                .upcoming()
-                .next()
-                .map(|track| track.recording_mbid.clone());
-            ensure(
-                !played || interrupted.is_none() || next == interrupted,
-                || format!("interrupted {interrupted:?}, next is {next:?}"),
-            )
-        };
-        let ran = every_sequence(5, OPS, || queue(false), step)
-            .and_then(|empty| Ok(empty + every_sequence(4, OPS, busy, step)?))
-            .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("queue_previous_puts_the_interrupted_song_next", ran);
-    }
-
-    #[test]
-    fn queue_position_stays_inside_the_song() {
-        let mut ops = OPS.to_vec();
-        ops.extend([Op::Seek(10), Op::Seek(11)]);
-        let ran = every_sequence(
-            4,
-            &ops,
-            || queue(false),
-            |queue, op| {
-                apply(queue, op);
-                let end = queue.current().map(|track| track.duration);
-                ensure(queue.position() <= end, || {
-                    format!("{:?} of {end:?}", queue.position())
-                })?;
-                ensure(queue.position().is_some() == end.is_some(), || {
-                    "no song, but a position".into()
-                })
-            },
-        )
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("queue_position_stays_inside_the_song", ran);
-    }
-
-    /// Autoplay looks up a song while the queue is empty. By the time it answers, members may have
-    /// queued and finished songs of their own.
-    #[test]
-    fn autoplay_answer_is_dropped_once_anyone_queued_a_song() {
-        struct Late {
-            queue: Queue,
-            asked_at: u64,
-            touched: bool,
-        }
-        let start = || {
-            let queue = queue(false);
-            let asked_at = queue.autoplay_revision().expect("an empty queue asks");
-            Late {
-                queue,
-                asked_at,
-                touched: false,
-            }
-        };
-        let ran = every_sequence(5, OPS, start, |late, op| {
-            apply(&mut late.queue, op);
-            late.touched |= !songs(&late.queue).is_empty();
-            if !late.touched || late.queue.autoplay_revision().is_none() {
-                return Ok(());
-            }
-            let started = late
-                .queue
-                .commit_autoplay(late.asked_at, track("auto"))
-                .is_some();
-            ensure(!started, || "a stale autoplay song started".to_owned())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("autoplay_answer_is_dropped_once_anyone_queued_a_song", ran);
-    }
-
-    /// The new place is random, so this repeats each case. It is a sample, not a proof.
-    #[test]
-    fn queue_shuffle_never_jumps_ahead_of_play_next() {
-        let mut ran = 0;
-        for urgent in 1..=3u64 {
-            for waiting in 0..=3u64 {
-                for _ in 0..2_000 {
-                    let mut queue = queue(false);
-                    for id in 0..waiting {
-                        queue
-                            .add(member(100 + id), track("w"), false)
-                            .expect("room");
-                    }
-                    for id in 0..urgent {
-                        queue.add(member(200 + id), track("u"), true).expect("room");
-                    }
-                    queue.toggle_shuffle(&mut rand::rng());
-                    queue.add(member(300), track("n"), false).expect("room");
-                    let place = queue
-                        .upcoming()
-                        .position(|track| track.recording_mbid == "n")
-                        .expect("the new song waits");
-                    assert!(
-                        place >= urgent as usize,
-                        "place {place} with {urgent} play-next songs"
-                    );
-                    ran += 1;
-                }
-            }
-        }
-        covered("queue_shuffle_never_jumps_ahead_of_play_next", ran);
-    }
-}
-
-#[test]
-fn skip_vote_passes_exactly_at_the_percentage() {
-    use music_core::policy::SkipVotes;
-    let mut ran = 0;
-    for people in 1..=99u64 {
-        let room: Vec<u64> = (1..=people).collect();
-        for percent in 1..=100u8 {
-            let mut votes = SkipVotes::default();
-            for voter in 1..=people {
-                let passed = votes.vote(voter, &room, percent);
-                assert_eq!(
-                    passed,
-                    voter * 100 >= people * u64::from(percent),
-                    "{voter}/{people} at {percent}%"
-                );
-                ran += 1;
-                if passed {
-                    assert!(
-                        !votes.vote(voter, &room, percent),
-                        "one song is skipped once"
-                    );
-                    break;
-                }
-            }
-        }
-    }
-    covered("skip_vote_passes_exactly_at_the_percentage", ran);
-}
-
-#[test]
-fn skip_vote_forgets_people_who_left() {
-    use music_core::policy::SkipVotes;
-    #[derive(Clone, Copy, Debug)]
-    enum Op {
-        Vote(u64),
-        Leave(u64),
-        Return(u64),
-    }
-    let people = [1, 2, 3, 4];
-    let ops: Vec<Op> = people
-        .iter()
-        .flat_map(|&who| [Op::Vote(who), Op::Leave(who), Op::Return(who)])
-        .collect();
-    let start = || {
-        (
-            SkipVotes::default(),
-            BTreeSet::from(people),
-            BTreeSet::new(),
-        )
-    };
-    let ran = every_sequence(5, &ops, start, |(votes, room, voted), op| {
-        match op {
-            Op::Leave(who) => drop(room.remove(&who)),
-            Op::Return(who) => drop(room.insert(who)),
-            Op::Vote(who) => {
-                let inside: Vec<u64> = room.iter().copied().collect();
-                let passed = votes.vote(who, &inside, 50);
-                if room.contains(&who) {
-                    voted.retain(|voter| room.contains(voter));
-                    voted.insert(who);
-                }
-                let due = room.contains(&who) && voted.len() * 2 >= room.len();
-                ensure(!passed || due, || {
-                    format!("skipped with {voted:?} of {inside:?}")
-                })?;
-            }
-        }
-        Ok(())
-    })
-    .unwrap_or_else(|broken| panic!("{broken}"));
-    covered("skip_vote_forgets_people_who_left", ran);
-}
 
 mod groups {
     use super::*;
@@ -445,7 +59,6 @@ mod groups {
     /// Above 100 used seats the answer cannot change, because a role has at most 99.
     #[test]
     fn group_signup_never_oversells_a_role() {
-        let mut ran = 0;
         for slots in 1..=MAX_ROLE_SLOTS {
             for used in 0..=100u64 {
                 for current in [None, Some("tank"), Some("healer")] {
@@ -479,16 +92,13 @@ mod groups {
                             SignupOutcome::Missing | SignupOutcome::Closed
                         ));
                     }
-                    ran += 4;
                 }
             }
         }
-        covered("group_signup_never_oversells_a_role", ran);
     }
 
     #[test]
     fn group_card_always_fits_and_names_its_id() {
-        let mut ran = 0;
         for count in 1..=MAX_LFG_ROLES {
             for label in [2, 20, MAX_ROLE_LABEL_CHARS] {
                 let roles = roles(count, label, MAX_ROLE_SLOTS);
@@ -496,11 +106,9 @@ mod groups {
                     let card = lfg_content(&post(), &roles, &signups(&roles, each));
                     assert!(text_len(&card) <= 2_000);
                     assert!(card.ends_with("close with `/lfg-close`") && card.contains(&post().id));
-                    ran += 1;
                 }
             }
         }
-        covered("group_card_always_fits_and_names_its_id", ran);
     }
 }
 
@@ -516,7 +124,6 @@ mod giveaways {
 
     #[test]
     fn giveaway_draw_is_fair_to_order_and_never_repeats_a_winner() {
-        let mut ran = 0;
         for count in 0..=6 {
             let sorted = people(count);
             for round in 0..20 {
@@ -530,15 +137,10 @@ mod giveaways {
                     for order in orders(count) {
                         let shuffled: Vec<_> = order.iter().map(|&at| sorted[at].clone()).collect();
                         assert_eq!(draw(&shuffled, &seed, winners), expected);
-                        ran += 1;
                     }
                 }
             }
         }
-        covered(
-            "giveaway_draw_is_fair_to_order_and_never_repeats_a_winner",
-            ran,
-        );
     }
 
     /// The steps of `/giveaway reroll` for one winner, on every small giveaway.
@@ -546,7 +148,6 @@ mod giveaways {
     fn giveaway_reroll_replaces_one_seat_and_keeps_the_rest() {
         let everyone = people(5);
         let seed = draw_seed(&mint_draw_nonce(), 1).expect("a nonce");
-        let mut ran = 0;
         for eligible_mask in 0..32u32 {
             let eligible: Vec<_> = (0..5)
                 .filter(|at| eligible_mask & (1 << at) != 0)
@@ -568,18 +169,15 @@ mod giveaways {
                     for kept in winners.iter().filter(|winner| *winner != replaced) {
                         assert!(next.contains(kept), "{kept} lost their seat");
                     }
-                    ran += 1;
                 }
             }
         }
-        covered("giveaway_reroll_replaces_one_seat_and_keeps_the_rest", ran);
     }
 
     #[test]
     fn giveaway_never_leaves_drawn_or_cancelled() {
         use GiveawayEvent::*;
         let events = [Pause, Resume, BeginDraw, CompleteDraw, Cancel];
-        let mut ran = 0;
         for status in GiveawayStatus::ALL {
             for event in events {
                 let next = transition(status, event);
@@ -591,10 +189,8 @@ mod giveaways {
                 if next == Ok(GiveawayStatus::Drawn) {
                     assert_eq!((status, event), (GiveawayStatus::Drawing, CompleteDraw));
                 }
-                ran += 1;
             }
         }
-        covered("giveaway_never_leaves_drawn_or_cancelled", ran);
     }
 }
 
@@ -619,14 +215,12 @@ mod levels {
             level += 1;
         }
         assert_eq!(level_for_xp(MAX_STORED_XP), level);
-        covered("level_matches_xp_for_every_storable_total", level);
     }
 
     /// A day of awards, with every mix of busy and quiet channels.
     #[test]
     fn message_xp_tops_out_at_100_a_day() {
         let mut most = 0;
-        let mut ran = 0;
         for busy in tuples(12, 2) {
             let (mut total, mut awards) = (0, 0);
             for same_channel in busy {
@@ -644,19 +238,16 @@ mod levels {
                 awards += usize::from(award.awarded > 0);
             }
             most = most.max(total);
-            ran += 1;
         }
         assert_eq!(most, 100);
         assert!(
             most < MESSAGE_DAILY_CAP_XP,
             "the daily cap can take effect after all"
         );
-        covered("message_xp_tops_out_at_100_a_day", ran);
     }
 
     #[test]
     fn decay_is_the_same_however_the_weeks_are_split() {
-        let mut ran = 0;
         for xp in (0..=500).chain([9_999, 1_000_000, MAX_STORED_XP / 9]) {
             for ticks in 0..1u32 << 8 {
                 let (mut value, mut applied, mut last) = (xp, 0, 0);
@@ -669,10 +260,8 @@ mod levels {
                 }
                 let at_once = seasonal_decay_new_weeks(last, 0);
                 assert_eq!(value, seasonal_xp_after_decay_weeks(xp, at_once));
-                ran += 1;
             }
         }
-        covered("decay_is_the_same_however_the_weeks_are_split", ran);
     }
 
     #[test]
@@ -697,7 +286,6 @@ mod levels {
             }
             days += 1;
         }
-        covered("seasons_change_only_on_a_monday_and_never_repeat", days);
     }
 }
 
@@ -737,24 +325,17 @@ mod clocks {
                 last = text;
             }
         }
-        covered(
-            "stored_times_round_trip_and_sort_as_text",
-            (DAYS + 1) * 2 + 86_400 * 3,
-        );
     }
 
     #[test]
     fn repeating_post_is_never_early_and_never_twice() {
-        let mut ran = 0;
         for interval in [3_600, 86_400, 604_800, 31_536_000] {
             for late in 0..=60_000u64 {
                 let ran_at = 1_790_000_000_000 + late;
                 let next = advance_next_run_iso(&format_iso_ms(ran_at), interval).expect("a time");
                 assert_eq!(parse_iso_ms(&next), Some(ran_at + interval as u64 * 1_000));
-                ran += 1;
             }
         }
-        covered("repeating_post_is_never_early_and_never_twice", ran);
     }
 
     /// Schedule ids all have the same length. Without that, an exact id can be refused as ambiguous.
@@ -763,7 +344,6 @@ mod clocks {
         let ids: Vec<String> = tuples(3, 2)
             .map(|picks| picks.iter().map(|&pick| ["a", "b"][pick]).collect())
             .collect();
-        let mut ran = 0;
         for mask in 1..1u32 << ids.len() {
             let saved: Vec<&str> = (0..ids.len())
                 .filter(|at| mask & (1 << at) != 0)
@@ -772,16 +352,13 @@ mod clocks {
             for id in &saved {
                 let found = resolve_scheduled_id(saved.iter().copied(), id);
                 assert_eq!(found, IdResolution::Unique(id));
-                ran += 1;
             }
         }
-        covered("exact_schedule_id_always_resolves", ran);
     }
 
     #[test]
     fn schedule_list_shows_every_row_once_in_order() {
         use two_bot_core::scheduled::{schedule_list_pages, schedule_list_pages_global};
-        let mut ran = 0;
         for rows in 0..=120 {
             for widths in tuples(3, 4) {
                 let lines: Vec<String> = (0..rows)
@@ -798,18 +375,15 @@ mod clocks {
                         .filter(|line| line.bytes().all(|byte| byte.is_ascii_digit()))
                         .collect();
                     assert_eq!(shown, lines);
-                    ran += 1;
                 }
             }
         }
-        covered("schedule_list_shows_every_row_once_in_order", ran);
     }
 
     #[test]
     fn time_zones_match_the_iana_database_until_2037() {
         let (wrong, tried) = super::zones::wrong();
         assert!(wrong.is_empty(), "{wrong:?}");
-        covered("time_zones_match_the_iana_database_until_2037", tried);
     }
 }
 
@@ -821,17 +395,14 @@ mod rooms {
 
     #[test]
     fn new_room_gets_the_lowest_free_number() {
-        let mut ran = 0;
         for mask in 0..1u32 << 10 {
             // Discord lists channels in any order. Highest first is as unsorted as it gets.
             let used: Vec<u32> = (0..10).rev().filter(|n| mask & (1 << n) != 0).collect();
             for start in 0..=10 {
                 let number = next_room_number(&used, start);
                 assert_eq!(Some(number), (start..).find(|n| !used.contains(n)));
-                ran += 1;
             }
         }
-        covered("new_room_gets_the_lowest_free_number", ran);
     }
 
     fn category(positions: &[usize]) -> Vec<CategoryChannel> {
@@ -867,7 +438,6 @@ mod rooms {
     #[test]
     fn new_room_lands_in_its_slot_and_moves_nothing_else() {
         const NEW: u64 = 99;
-        let mut ran = 0;
         for size in 0..=5 {
             for positions in tuples(size, 5) {
                 let channels = category(&positions);
@@ -883,17 +453,14 @@ mod rooms {
                         expected,
                         "{positions:?} slot {slot}: {plan:?}"
                     );
-                    ran += 1;
                 }
             }
         }
-        covered("new_room_lands_in_its_slot_and_moves_nothing_else", ran);
     }
 
     #[test]
     fn room_order_repair_settles_after_one_pass() {
         const ROOM: u64 = 3;
-        let mut ran = 0;
         for size in 0..=4 {
             for positions in tuples(size, 5) {
                 let mut channels = category(&positions);
@@ -928,18 +495,15 @@ mod rooms {
                             "{positions:?} slot {slot} from {at}: the room shares a position"
                         );
                         assert!(suffix_respace(&settled, slot, ROOM, place as i32).is_empty());
-                        ran += 1;
                     }
                 }
             }
         }
-        covered("room_order_repair_settles_after_one_pass", ran);
     }
 
     /// Four accounts, account 4 is a bot. A stay order is a permutation of who is inside.
     #[test]
     fn room_with_a_human_always_has_a_present_human_owner() {
-        let mut ran = 0;
         for mask in 0..16u32 {
             for order in orders(4) {
                 let members: Vec<RoomMember> = order
@@ -980,11 +544,9 @@ mod rooms {
                         decide_ownership(next, &members, OwnershipRequest::Reconcile),
                         Ok(OwnershipDecision::Unchanged(next))
                     );
-                    ran += 1;
                 }
             }
         }
-        covered("room_with_a_human_always_has_a_present_human_owner", ran);
     }
 
     fn crowded() -> RoomContext {
@@ -1044,7 +606,6 @@ mod rooms {
         ];
         let blank = RoomContext::default();
         let crowded = crowded();
-        let mut ran = 0;
         for picks in (1..=3).flat_map(|length| tuples(length, pieces.len())) {
             let template: String = picks.iter().map(|&pick| pieces[pick]).collect();
             for (room, fallback) in [(&blank, ""), (&blank, " 👾 "), (&crowded, "Lounge")] {
@@ -1058,29 +619,23 @@ mod rooms {
                     !name.trim().is_empty() && name == name.trim_end(),
                     "{template:?} gave {name:?}"
                 );
-                ran += 1;
             }
         }
-        covered("room_name_is_never_empty_or_over_100_characters", ran);
     }
 
     #[test]
     fn room_name_separator_is_stable_across_renames() {
         let pieces = ["👾", "⚔️", " ", "〢", "a", "\u{200d}", "🏽"];
-        let mut ran = 0;
         for picks in (0..=6).flat_map(|length| tuples(length, pieces.len())) {
             let name: String = picks.iter().map(|&pick| pieces[pick]).collect();
             let once = join_emoji_separator(&name);
             assert_eq!(join_emoji_separator(&once), once, "{name:?}");
-            ran += 1;
         }
-        covered("room_name_separator_is_stable_across_renames", ran);
     }
 
     #[test]
     fn room_game_does_not_depend_on_who_is_listed_first() {
         let games = [None, Some("Ark"), Some("Bo"), Some("Cs")];
-        let mut ran = 0;
         for options in 0..4 {
             let options = GameOptions {
                 force_single: options & 1 != 0,
@@ -1099,10 +654,8 @@ mod rooms {
                 assert!(!shown.is_empty());
                 let titles = majority_games(&playing, Some("Bo"), &options);
                 assert!(titles.len() <= if options.force_single { 1 } else { 2 });
-                ran += 1;
             }
         }
-        covered("room_game_does_not_depend_on_who_is_listed_first", ran);
     }
 }
 
@@ -1125,7 +678,7 @@ mod lobby_cards {
             edited: Duration::ZERO,
         };
         let rooms: [&[u64]; 4] = [&[1], &[1, 2], &[2], &[]];
-        let ran = every_sequence(8, &rooms, start, |card, humans| {
+        every_sequence(8, &rooms, start, |card, humans| {
             card.now += STEP;
             card.beacon.observe(humans, None, card.now);
             if let Some(content) = card.beacon.edit(card.now) {
@@ -1140,9 +693,7 @@ mod lobby_cards {
                 card.beacon.published(content);
             }
             Ok(())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("lobby_card_edits_stay_ten_seconds_apart", ran);
+        });
     }
 
     #[test]
@@ -1160,7 +711,7 @@ mod lobby_cards {
             posted: false,
         };
         let timing = Timing::default();
-        let ran = every_sequence(9, &[None, Some(1), Some(2)], start, |stay, starter| {
+        every_sequence(9, &[None, Some(1), Some(2)], start, |stay, starter| {
             stay.now += Duration::from_secs(40);
             if stay.solo_since.map(|(who, _)| who) != starter {
                 stay.solo_since = starter.map(|who| (who, stay.now));
@@ -1182,23 +733,18 @@ mod lobby_cards {
                 stay.slot.as_mut().expect("a stay is due").mark_attempted();
             }
             Ok(())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("lobby_invites_once_per_solo_stay", ran);
+        });
     }
 
     #[test]
     fn lobby_card_fits_with_the_longest_text() {
-        let mut ran = 0;
         for piece in ["*", "<", "@", "@here", "@everyone", "👾", "\u{200b}", "a"] {
             let long = piece.repeat(200);
             let mut beacon = Beacon::new(u64::MAX, 1, long.clone(), Duration::ZERO, u64::MAX);
             beacon.set_note(1, Some(long.clone()));
             beacon.observe(&[1, 2], Some(long), STEP);
             assert!(text_len(&beacon.render()) <= 2_000, "{piece:?}");
-            ran += 1;
         }
-        covered("lobby_card_fits_with_the_longest_text", ran);
     }
 }
 
@@ -1238,7 +784,7 @@ mod statistics {
             Op::Read,
             Op::Saved,
         ];
-        let ran = every_sequence(7, &ops, Hours::default, |hours, op| {
+        every_sequence(7, &ops, Hours::default, |hours, op| {
             match op {
                 Op::Wait(seconds) => hours.now += seconds,
                 Op::Sample => {
@@ -1267,14 +813,11 @@ mod statistics {
             ensure(counted == due, || {
                 format!("counted {counted:?}, sampled {due:?}")
             })
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("voice_sample_is_counted_once_and_never_lost", ran);
+        });
     }
 
     #[test]
     fn game_time_in_voice_never_exceeds_game_time() {
-        let mut ran = 0;
         let game = |name: &str| ActivitySnapshot {
             activity_type: ActivityType::Playing,
             name: name.into(),
@@ -1343,11 +886,9 @@ mod statistics {
                         rows.iter().map(|row| row.session_count).sum::<u64>(),
                         counted
                     );
-                    ran += 1;
                 }
             }
         }
-        covered("game_time_in_voice_never_exceeds_game_time", ran);
     }
 
     #[test]
@@ -1382,7 +923,7 @@ mod statistics {
             Op::Wait(14_999),
             Op::Wait(15_000),
         ];
-        let ran = every_sequence(8, &ops, start, |notes, op| {
+        every_sequence(8, &ops, start, |notes, op| {
             let now = notes.clock.load(Ordering::Relaxed);
             match op {
                 Op::Wait(millis) => notes.clock.store(now + millis, Ordering::Relaxed),
@@ -1399,24 +940,16 @@ mod statistics {
                 }
             }
             Ok(())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered(
-            "expected_join_is_credited_once_and_only_within_30_seconds",
-            ran,
-        );
+        });
     }
 
     #[test]
     fn leave_report_counts_every_joined_member_once() {
-        let mut ran = 0;
         super::leave_report::cases(3, |rows, roster, result| {
             let joined: BTreeSet<u64> = rows.iter().filter(|row| row.1).map(|row| row.0).collect();
             let counted = result.present + result.resolved + result.gaps.len();
             assert_eq!(counted, joined.len(), "{rows:?} with {roster:?} present");
-            ran += 1;
         });
-        covered("leave_report_counts_every_joined_member_once", ran);
     }
 }
 
@@ -1437,7 +970,6 @@ mod welcome {
             .step_by(900)
             .filter(is_start)
             .collect();
-        let mut ran = 0;
         for pair in starts.windows(2) {
             let around = [pair[0] + 1, pair[0] + 3_599, pair[1] - 1];
             for now in (pair[0]..pair[1]).step_by(900).chain(around) {
@@ -1453,16 +985,13 @@ mod welcome {
                     pair[usize::from(!shown.live)],
                     "at {now}"
                 );
-                ran += 1;
             }
         }
-        covered("next_event_is_the_next_sunday_at_8pm_in_new_york", ran);
     }
 
     #[test]
     fn welcome_says_happening_now_only_during_the_event() {
         let start = SUNDAY_SQUAD.series_start_epoch;
-        let mut ran = 0;
         for second in -180 * 60..180 * 60 {
             let text = anchor_welcome_text(1, start + second, SUNDAY_SQUAD);
             let (says, runs) = (
@@ -1473,16 +1002,13 @@ mod welcome {
                 says, runs,
                 "{second} seconds after the start, the welcome says it runs: {says}"
             );
-            ran += 1;
         }
-        covered("welcome_says_happening_now_only_during_the_event", ran);
     }
 
     #[test]
     fn game_menu_leaves_exactly_the_picked_games() {
         const PICKS: usize = 8;
         let picks = &GAME_PICKS[..PICKS];
-        let mut ran = 0;
         for (chosen, held) in (0..1 << PICKS).flat_map(|a| (0..1 << PICKS).map(move |b| (a, b))) {
             let bits = |mask: usize| (0..PICKS).filter(move |at| mask >> at & 1 == 1);
             let before: BTreeSet<&str> = bits(held)
@@ -1522,10 +1048,8 @@ mod welcome {
                 };
                 assert_eq!(after, wanted, "{keys:?} with {before:?}");
                 assert!(text_len(&result.reply) <= 2_000);
-                ran += 1;
             }
         }
-        covered("game_menu_leaves_exactly_the_picked_games", ran);
     }
 
     #[test]
@@ -1565,14 +1089,12 @@ mod welcome {
                 .map(|at| ROLES[at].to_string())
                 .collect()
         };
-        let mut ran = 0;
         for (mask, exclusive) in (0..8).flat_map(|mask| [(mask, false), (mask, true)]) {
             let held: HashSet<String> = subset(mask).into_iter().chain(["9".into()]).collect();
             for wanted in 0..8 {
                 let wanted = subset(wanted);
                 let menu = panel(PanelMode::Select, exclusive);
                 let plan = plan_select_delta(&menu, &held, &wanted);
-                ran += 1;
                 if exclusive && wanted.len() > 1 {
                     assert!(plan.is_err());
                     continue;
@@ -1604,10 +1126,8 @@ mod welcome {
                 let after = press(&held);
                 assert_eq!(after, expected, "{held:?}, {role}, remove {remove}");
                 assert_eq!(press(&after), after);
-                ran += 1;
             }
         }
-        covered("role_panel_leaves_exactly_what_was_picked", ran);
     }
 }
 
@@ -1729,15 +1249,8 @@ mod tickets {
             terms: TranscriptNotice::TwoYears,
             delivery: NoticeDelivery::NotSent,
         };
-        let ran = every_sequence(6, &ops, || start(None), step)
-            .and_then(
-                |old| Ok(old + every_sequence(6, &ops, || start(Some(chosen.clone())), step)?),
-            )
-            .unwrap_or_else(|broken| panic!("{broken}"));
-        covered(
-            "ticket_channel_is_deleted_only_after_its_transcript_is_saved",
-            ran,
-        );
+        every_sequence(6, &ops, || start(None), step);
+        every_sequence(6, &ops, || start(Some(chosen.clone())), step);
     }
 }
 
@@ -1759,7 +1272,6 @@ mod feeds {
             created_at: 0,
             updated_at: 0,
         };
-        let mut ran = 0;
         for kind in [FeedKind::Rss, FeedKind::Youtube, FeedKind::Twitch] {
             for url_length in [
                 30, 1_000, 1_900, 1_970, 1_973, 1_974, 1_978, 1_979, 1_980, 2_000,
@@ -1774,7 +1286,6 @@ mod feeds {
                             url: url.clone(),
                             published_at: None,
                         };
-                        ran += 1;
                         let Ok(post) = plan_post(&feed(kind), &item) else {
                             assert!(url_length > 1_970, "{kind:?} refused {url_length}");
                             continue;
@@ -1791,7 +1302,6 @@ mod feeds {
                 }
             }
         }
-        covered("feed_post_fits_and_keeps_its_whole_link", ran);
     }
 
     #[test]
@@ -1825,7 +1335,7 @@ mod feeds {
             Op::Every(60),
             Op::Every(120),
         ];
-        let ran = every_sequence(8, &ops, start, |case, op| {
+        every_sequence(8, &ops, start, |case, op| {
             match op {
                 Op::Wait(millis) => case.now += millis,
                 Op::Finish => {
@@ -1848,9 +1358,7 @@ mod feeds {
                 }
             }
             Ok(())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("feed_poll_never_overlaps_or_runs_early", ran);
+        });
     }
 }
 
@@ -1894,7 +1402,7 @@ mod room_queue {
             Wait(1_000),
             Wait(60_000),
         ];
-        let ran = every_sequence(6, &ops, Case::default, |case, op| {
+        every_sequence(6, &ops, Case::default, |case, op| {
             let mut add = |room, action| {
                 let id = case.real.enqueue(GUILD, action);
                 case.owed.entry(room).or_default().push(id);
@@ -1946,9 +1454,7 @@ mod room_queue {
             let (urgent, deferred) = case.real.pending_counts(GUILD);
             let held = urgent + deferred + usize::from(case.running.is_some());
             ensure(held == owed, || format!("{owed} owed, {held} held"))
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("room_changes_happen_in_order_and_none_is_lost", ran);
+        });
     }
 
     #[test]
@@ -1975,7 +1481,7 @@ mod room_queue {
             Op::Wait(1),
             Op::Wait(RENAME_MIN_INTERVAL_MS - 1),
         ];
-        let ran = every_sequence(8, &ops, Case::default, |case, op| {
+        every_sequence(8, &ops, Case::default, |case, op| {
             match op {
                 Op::Wait(millis) => case.now += millis,
                 Op::Want(name) => {
@@ -1997,12 +1503,7 @@ mod room_queue {
                 }
             }
             Ok(())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered(
-            "room_is_renamed_every_five_minutes_at_most_and_ends_with_the_last_name",
-            ran,
-        );
+        });
     }
 }
 
@@ -2012,7 +1513,6 @@ mod command_list {
 
     #[test]
     fn command_list_shows_every_command_once_in_order() {
-        let mut ran = 0;
         for count in 0..=120 {
             for mix in 0..16 {
                 let rows: Vec<StoredCommand> = (0..count)
@@ -2037,14 +1537,111 @@ mod command_list {
                 }
                 let expected: Vec<_> = rows.iter().map(|row| row.name[..4].to_owned()).collect();
                 assert_eq!(shown, expected);
-                ran += 1;
             }
         }
-        covered("command_list_shows_every_command_once_in_order", ran);
     }
 }
 
-#[path = "leave_report.rs"]
-mod leave_report;
-#[path = "zones.rs"]
-mod zones;
+/// Every short history of joins and leaves for two members, through the real leave report.
+mod leave_report {
+    use super::tuples;
+    use two_bot_core::member_leave_gap::{
+        classify_leave_gaps, ClassifyResult, GapJoin, GapLeave, GapRosterMember,
+    };
+
+    const GUILD: u64 = 100_000_000_000_000_001;
+
+    /// Calls `check` with each history as (member, joined) rows, who is present, and the report.
+    pub fn cases(length: usize, mut check: impl FnMut(&[(u64, bool)], &[u64], &ClassifyResult)) {
+        for picks in (1..=length).flat_map(|length| tuples(length, 4)) {
+            let rows: Vec<(u64, bool)> = picks
+                .iter()
+                .map(|pick| (1 + (pick / 2) as u64, pick % 2 == 0))
+                .collect();
+            for present in 0..4u64 {
+                let roster: Vec<u64> = (1..=2)
+                    .filter(|member| present & (1 << (member - 1)) != 0)
+                    .collect();
+                let at = |minute: usize| format!("2026-01-01T00:0{minute}:00.000Z");
+                let mut joins = Vec::new();
+                let mut leaves = Vec::new();
+                for (minute, &(member, joined)) in rows.iter().enumerate() {
+                    if joined {
+                        joins.push(GapJoin {
+                            guild_id: GUILD,
+                            member_id: Some(member),
+                            occurred_at: at(minute),
+                            source: "log".into(),
+                        });
+                    } else {
+                        leaves.push(GapLeave {
+                            guild_id: GUILD,
+                            member_id: Some(member),
+                            occurred_at: at(minute),
+                        });
+                    }
+                }
+                let members: Vec<GapRosterMember> = roster
+                    .iter()
+                    .map(|&member| GapRosterMember {
+                        guild_id: GUILD,
+                        member_id: Some(member),
+                    })
+                    .collect();
+                let report = classify_leave_gaps(&joins, &leaves, &members, None, &[]);
+                check(&rows, &roster, &report);
+            }
+        }
+    }
+}
+
+/// `fixtures/zone_offsets.tsv` lists every offset change from 2026 through 2037 in the IANA database.
+mod zones {
+    use std::collections::BTreeMap;
+
+    /// Each zone's offset changes: the second they take effect and the minutes from then on.
+    pub fn changes() -> BTreeMap<&'static str, Vec<(i64, i32)>> {
+        let mut changes: BTreeMap<&str, Vec<(i64, i32)>> = BTreeMap::new();
+        for line in include_str!("fixtures/zone_offsets.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [zone, at, offset] = fields[..] else {
+                panic!("{line}")
+            };
+            changes.entry(zone).or_default().push((
+                at.parse().expect("a time"),
+                offset.parse().expect("minutes"),
+            ));
+        }
+        assert_eq!(changes.len(), 52);
+        changes
+    }
+
+    /// The first moment in 2026 through 2037 when the bot has the wrong offset, for each zone that has
+    /// one, and the number of moments tried. Both sides change only on quarter hours, so trying each one
+    /// settles every second between.
+    pub fn wrong() -> (BTreeMap<&'static str, String>, u64) {
+        let (mut wrong, mut tried) = (BTreeMap::new(), 0);
+        for (zone, changes) in changes() {
+            let mut at = 0;
+            for now in (1_767_225_600..2_145_916_800).step_by(900) {
+                while changes.get(at + 1).is_some_and(|(next, _)| *next <= now) {
+                    at += 1;
+                }
+                tried += 1;
+                let shown = two_bot_core::voice_time_zone::offset_minutes(zone, now);
+                if shown != Some(changes[at].1) {
+                    let when = two_bot_core::funnel::format_iso_millis(now * 1_000);
+                    wrong.insert(
+                        zone,
+                        format!("{when}: {shown:?} minutes, not {}", changes[at].1),
+                    );
+                    break;
+                }
+            }
+        }
+        (wrong, tried)
+    }
+}

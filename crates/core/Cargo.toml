@@ -45,6 +45,7 @@ test = [
     { name = "guild_config_regressions", path = "tests/guild_config_regressions.rs" },
     { name = "internal_action_store", path = "tests/internal_action_store.rs" },
     { name = "internal_settings_acceptance", path = "tests/internal_settings_acceptance.rs" },
+    { name = "invariants", path = "tests/invariants.rs" },
     { name = "join_risk_store", path = "tests/join_risk_store.rs" },
     { name = "leveling_atomic_awards_acceptance", path = "tests/leveling_atomic_awards_acceptance.rs" },
     { name = "leveling_first_award_race", path = "tests/leveling_first_award_race.rs" },

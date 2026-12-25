@@ -1,21 +1,73 @@
-//! Rules that hold for the code that talks to PostgreSQL. Each case runs the real store functions
-//! against a disposable database.
+//! Rules the bot depends on in code that talks to PostgreSQL. Each test states one and tries every
+//! case in its bound with the real store functions.
 
-mod db;
-
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use db::{iso, Db};
-use invariants_3463::{covered, ensure, every_sequence};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
+use tokio::runtime::Runtime;
+use two_bot_core::funnel::format_iso_millis as iso;
+use two_bot_cutover::staging_migrate::MIGRATOR;
+use two_bot_testsupport::exhaustive::{ensure, every_sequence};
+use two_bot_testsupport::TestDatabase;
 
 /// 2026-01-15T12:00:00Z
 const NOON: i64 = 1_768_478_400;
 
 fn at(seconds: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(NOON + seconds).expect("a time")
+}
+
+/// One disposable database per test, with every migration applied.
+struct Db {
+    runtime: Runtime,
+    database: TestDatabase,
+    guilds: Cell<u64>,
+}
+
+impl Db {
+    fn open() -> Option<Self> {
+        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+            assert_ne!(
+                std::env::var("GITHUB_ACTIONS").as_deref(),
+                Ok("true"),
+                "CI must configure the invariant database suite"
+            );
+            eprintln!("SKIP invariants: TWO_TEST_DATABASE_URL not set");
+            return None;
+        };
+        let runtime = Runtime::new().expect("a runtime");
+        let database = runtime
+            .block_on(TestDatabase::create(&url, &MIGRATOR))
+            .expect("a migrated test database");
+        Some(Self {
+            runtime,
+            database,
+            guilds: Cell::new(100_000_000_000_000_000),
+        })
+    }
+
+    fn pool(&self) -> &PgPool {
+        self.database.pool()
+    }
+
+    /// A server id no earlier case used, so cases cannot affect each other. `table` is emptied now
+    /// and then, because some lookups read all of it.
+    fn new_guild(&self, table: &str) -> String {
+        if self.guilds.get().is_multiple_of(1_000) {
+            let empty = sqlx::AssertSqlSafe(format!("TRUNCATE {table} CASCADE"));
+            self.run(sqlx::query(empty).execute(self.pool()))
+                .expect("an empty table");
+        }
+        self.guilds.set(self.guilds.get() + 1);
+        self.guilds.get().to_string()
+    }
+
+    fn run<T>(&self, work: impl Future<Output = T>) -> T {
+        self.runtime.block_on(work)
+    }
 }
 
 /// Runs `count` copies of one action at the same time.
@@ -115,7 +167,7 @@ mod giveaways {
     #[test]
     fn giveaway_draws_once_and_a_pause_costs_no_time() {
         use Op::*;
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let start = || {
             let guild = db.new_guild("giveaways");
             db.run(create_giveaway(db.pool(), &giveaway(&guild, 500)))
@@ -131,7 +183,7 @@ mod giveaways {
         let ops = [
             Enter, Wait, Pause, Resume, Extend, Claim, Release, Draw, Cancel,
         ];
-        let ran = every_sequence(5, &ops, start, |case, op| {
+        every_sequence(5, &ops, start, |case, op| {
             let (pool, guild, now) = (case.db.pool(), case.guild.as_str(), at(case.now));
             let read = || {
                 case.db
@@ -222,9 +274,7 @@ mod giveaways {
                 _ => {}
             }
             Ok(())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("giveaway_draws_once_and_a_pause_costs_no_time", ran);
+        });
     }
 
     /// `/giveaway extend` answers "Giveaway extended." with the new end time.
@@ -236,7 +286,7 @@ mod giveaways {
             Extend,
             Draw,
         }
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let now = at(100);
         let start = || {
             let guild = db.new_guild("giveaways");
@@ -245,7 +295,7 @@ mod giveaways {
             (guild, None::<OffsetDateTime>)
         };
         let ops = [Op::ClaimForDraw, Op::Extend, Op::Draw];
-        let ran = every_sequence(4, &ops, start, |(guild, promised), op| {
+        every_sequence(4, &ops, start, |(guild, promised), op| {
             match op {
                 Op::ClaimForDraw => {
                     let stale = now - Duration::minutes(10);
@@ -268,15 +318,13 @@ mod giveaways {
                 }
             }
             Ok(())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("extended_giveaway_is_not_drawn_before_its_new_end", ran);
+        });
     }
 
     /// PostgreSQL picks the order, so this samples orders. It is not a proof over all of them.
     #[test]
     fn giveaway_never_takes_more_entries_than_places() {
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         for _ in 0..40 {
             let guild = db.new_guild("giveaways");
             db.run(create_giveaway(db.pool(), &giveaway(&guild, 5)))
@@ -299,7 +347,6 @@ mod giveaways {
                 .expect("entries");
             assert_eq!((won, stored.len()), (5, 5));
         }
-        covered("giveaway_never_takes_more_entries_than_places", 40);
     }
 }
 
@@ -349,7 +396,7 @@ mod groups {
     #[test]
     fn group_member_holds_one_seat_and_a_failed_move_keeps_it() {
         use Op::*;
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let ops = [
             Join(1, "tank"),
             Join(1, "healer"),
@@ -361,7 +408,7 @@ mod groups {
             Close,
         ];
         let start = || (open(&db, 1), BTreeMap::<u64, &str>::new(), false);
-        let ran = every_sequence(4, &ops, start, |((guild, id), seats, closed), op| {
+        every_sequence(4, &ops, start, |((guild, id), seats, closed), op| {
             let user = |who: u64| (400_000_000_000_000_000 + who).to_string();
             let when = "2026-01-02T00:00:00.000Z";
             match op {
@@ -416,18 +463,13 @@ mod groups {
             ensure(stored == expected, || {
                 format!("stored {stored:?}, not {expected:?}")
             })
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered(
-            "group_member_holds_one_seat_and_a_failed_move_keeps_it",
-            ran,
-        );
+        });
     }
 
     /// Sampled, like every race here.
     #[test]
     fn group_seats_are_never_oversold_in_a_rush() {
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         for _ in 0..40 {
             let (guild, id) = open(&db, 3);
             let outcomes = race(&db, 12, |pool, racer| {
@@ -460,7 +502,6 @@ mod groups {
                 3
             );
         }
-        covered("group_seats_are_never_oversold_in_a_rush", 40);
     }
 }
 
@@ -474,7 +515,7 @@ mod levels {
     /// One member's voice sessions, back to back or with a gap, across midnight too.
     #[test]
     fn voice_xp_is_five_a_minute_up_to_120_a_day() {
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let ops = [
             (59, 0),
             (60, 0),
@@ -491,7 +532,7 @@ mod levels {
                 BTreeMap::<i64, i64>::new(),
             )
         };
-        let ran = every_sequence(4, &ops, start, |(guild, clock, days), (length, gap)| {
+        every_sequence(4, &ops, start, |(guild, clock, days), (length, gap)| {
             *clock += (length + gap) * 1_000;
             let day = days.entry(*clock / 1_000 / DAY).or_default();
             *day = (*day + length / 60 * 5).min(120);
@@ -512,9 +553,7 @@ mod levels {
                 profile.voice_xp == expected as u64 && profile.xp == profile.voice_xp,
                 || format!("{} XP, not {expected}", profile.voice_xp),
             )
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("voice_xp_is_five_a_minute_up_to_120_a_day", ran);
+        });
     }
 
     #[test]
@@ -526,7 +565,7 @@ mod levels {
             Voice,
             Wait(i64),
         }
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let ops = [
             Op::Message,
             Op::ShortMessage,
@@ -535,36 +574,58 @@ mod levels {
             Op::Wait(60),
             Op::Wait(DAY),
         ];
-        let ran = every_sequence(5, &ops, || (db.new_guild("member_levels, xp_awards, xp_cooldowns"), NOON), |(guild, clock), op| {
-            let when = iso(*clock * 1_000);
-            let channel = Some("200000000000000001");
-            let awarded = db.run(async {
-                match op {
-                    Op::Wait(seconds) => {
-                        *clock += seconds;
-                        return Ok(());
+        every_sequence(
+            5,
+            &ops,
+            || (db.new_guild("member_levels, xp_awards, xp_cooldowns"), NOON),
+            |(guild, clock), op| {
+                let when = iso(*clock * 1_000);
+                let channel = Some("200000000000000001");
+                let awarded = db.run(async {
+                    match op {
+                        Op::Wait(seconds) => {
+                            *clock += seconds;
+                            return Ok(());
+                        }
+                        Op::Message => {
+                            award_message(
+                                db.pool(),
+                                guild,
+                                MEMBER,
+                                &when,
+                                channel,
+                                Some(100),
+                                false,
+                            )
+                            .await
+                        }
+                        Op::ShortMessage => {
+                            award_message(db.pool(), guild, MEMBER, &when, channel, Some(1), false)
+                                .await
+                        }
+                        Op::Voice => {
+                            award_voice(db.pool(), guild, MEMBER, 600, &when, channel).await
+                        }
                     }
-                    Op::Message => award_message(db.pool(), guild, MEMBER, &when, channel, Some(100), false).await,
-                    Op::ShortMessage => award_message(db.pool(), guild, MEMBER, &when, channel, Some(1), false).await,
-                    Op::Voice => award_voice(db.pool(), guild, MEMBER, 600, &when, channel).await,
-                }
-                .map(|_| ())
-            });
-            awarded.map_err(|error| error.to_string())?;
-            let shown = db.run(profile(db.pool(), guild, MEMBER)).map_err(|error| error.to_string())?;
-            let sum: i64 = db
+                    .map(|_| ())
+                });
+                awarded.map_err(|error| error.to_string())?;
+                let shown = db
+                    .run(profile(db.pool(), guild, MEMBER))
+                    .map_err(|error| error.to_string())?;
+                let sum: i64 = db
                 .run(
                     sqlx::query_scalar("SELECT COALESCE(SUM(xp), 0)::bigint FROM xp_awards WHERE guild_id = $1")
                         .bind(guild.as_str())
                         .fetch_one(db.pool()),
                 )
                 .map_err(|error| error.to_string())?;
-            ensure(shown.xp == sum as u64 && shown.xp == shown.message_xp + shown.voice_xp, || {
-                format!("shows {}, awards add up to {sum}", shown.xp)
-            })
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("level_total_is_the_sum_of_its_awards", ran);
+                ensure(
+                    shown.xp == sum as u64 && shown.xp == shown.message_xp + shown.voice_xp,
+                    || format!("shows {}, awards add up to {sum}", shown.xp),
+                )
+            },
+        );
     }
 }
 
@@ -623,7 +684,7 @@ mod posts {
     #[test]
     fn scheduled_post_is_sent_once_per_occurrence() {
         use Op::*;
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let executor = db.run(executor());
         let ops = [
             Claim("a"),
@@ -641,7 +702,7 @@ mod posts {
                 .expect("a schedule");
             (guild, NOON, 0)
         };
-        let ran = every_sequence(5, &ops, start, |(guild, clock, unsettled), op| {
+        every_sequence(5, &ops, start, |(guild, clock, unsettled), op| {
             let (id, now) = (format!("post-{guild}"), iso(*clock * 1_000));
             let settled = db.run(async {
                 Ok::<_, String>(match op {
@@ -692,9 +753,7 @@ mod posts {
                 *unsettled = 0;
             }
             ensure(*unsettled <= 1, || "one occurrence was sent twice".into())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("scheduled_post_is_sent_once_per_occurrence", ran);
+        });
     }
 
     #[test]
@@ -706,7 +765,7 @@ mod posts {
             Release(&'static str),
             Wait,
         }
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let executor = db.run(executor());
         let ops = [
             Op::Claim("a"),
@@ -722,7 +781,7 @@ mod posts {
             db.run(put(&db, &guild));
             (guild, NOON * 1_000, None::<&str>, None::<i64>)
         };
-        let ran = every_sequence(5, &ops, start, |(guild, clock, sending, posted), op| {
+        every_sequence(5, &ops, start, |(guild, clock, sending, posted), op| {
             let pool = db.pool();
             match op {
                 Op::Wait => *clock += 600_000,
@@ -778,8 +837,7 @@ mod posts {
                 }
             }
             Ok(())
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
+        });
 
         for _ in 0..40 {
             let guild = db.new_guild("sticky_messages");
@@ -802,7 +860,6 @@ mod posts {
             });
             assert_eq!(wins.iter().filter(|won| **won).count(), 1);
         }
-        covered("sticky_is_reposted_by_one_worker_at_a_time", ran + 40);
     }
 
     async fn put(db: &Db, guild: &str) {
@@ -838,7 +895,7 @@ mod streams {
     #[test]
     fn stream_is_announced_by_one_worker() {
         use Op::*;
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let ops = [
             Claim(0),
             Claim(1),
@@ -861,7 +918,7 @@ mod streams {
             };
             (claim, [String::new(), String::new()], Vec::<usize>::new())
         };
-        let ran = every_sequence(5, &ops, start, |(claim, tokens, sending), op| {
+        every_sequence(5, &ops, start, |(claim, tokens, sending), op| {
             let (pool, key) = (db.pool(), claim.dedup_key.as_str());
             let error = |error: sqlx::Error| error.to_string();
             match op {
@@ -908,9 +965,7 @@ mod streams {
                 }
             }
             ensure(sending.len() <= 1, || format!("{sending:?} all posted"))
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("stream_is_announced_by_one_worker", ran);
+        });
     }
 }
 
@@ -933,7 +988,7 @@ mod feeds {
     #[test]
     fn feed_item_is_posted_once() {
         use Op::*;
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let ops = [
             Claim(0),
             Claim(1),
@@ -986,7 +1041,7 @@ mod feeds {
                 delivered: false,
             }
         };
-        let ran = every_sequence(5, &ops, start, |case, op| {
+        every_sequence(5, &ops, start, |case, op| {
             case.now += 1;
             let (pool, guild, post, now) = (db.pool(), &case.guild, &case.post, case.now);
             let error = |error: FeedStoreError| error.to_string();
@@ -1033,9 +1088,7 @@ mod feeds {
             ensure(case.may_have_posted.len() <= 1, || {
                 format!("{:?} all posted", case.may_have_posted)
             })
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("feed_item_is_posted_once", ran);
+        });
     }
 }
 
@@ -1046,7 +1099,7 @@ mod answers {
 
     #[test]
     fn event_answer_is_the_last_one_each_member_gave() {
-        let db = Db::open();
+        let Some(db) = Db::open() else { return };
         let statuses = [
             RsvpStatus::Going,
             RsvpStatus::Interested,
@@ -1056,7 +1109,7 @@ mod answers {
             .flat_map(|member| statuses.map(|status| (member, status)))
             .collect();
         let start = || (db.new_guild("event_rsvps"), 0, BTreeMap::new());
-        let ran = every_sequence(4, &ops, start, |(guild, clock, answers), (who, status)| {
+        every_sequence(4, &ops, start, |(guild, clock, answers), (who, status)| {
             *clock += 1;
             let user_id = format!("30000000000000000{who}");
             let record = |event: &str| RsvpRecord {
@@ -1083,8 +1136,6 @@ mod answers {
             ensure(partition_rsvps(&shown).total() == answers.len(), || {
                 "the totals miss a member".into()
             })
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
-        covered("event_answer_is_the_last_one_each_member_gave", ran);
+        });
     }
 }
