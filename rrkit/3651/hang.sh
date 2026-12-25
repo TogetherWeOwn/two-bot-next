@@ -1,0 +1,5 @@
+n=$1 d=$2; cd ~/w3651/$d/crates/bot
+V="env -i PATH=/usr/local/cargo/bin:/usr/bin:/bin HOME=$HOME CARGO_MANIFEST_DIR=$PWD TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_ci TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_ci TWO_GATEWAY_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/agent_test"
+for t in command_runtime_tests::member_verbs_reach_executor_facts_then_fail_closed_with_audit gateway_tests::onboarding::queue_recovery::onboarding_queue_drain_starts_no_message_that_it_may_have_to_cut; do
+ for m in no agent-testdb; do ( s=$SECONDS; $V $([ $m = no ] || echo MEMBER_TESTDB=$m) timeout 45 ~/w3651/test-$n --exact $t --nocapture >~/w3651/ev/hang-$n-$m-${t##*::}.txt 2>&1; echo "$n MEMBER_TESTDB=$m ${t##*::} exit=$? $((SECONDS-s))s $(tail -n 2 ~/w3651/ev/hang-$n-$m-${t##*::}.txt | tr '\n' ' ' | cut -c1-160)" ) & done; done
+sleep 25; p=$(pgrep -f "test-$n --exact command_runtime" | tail -1); sudo ss -tnp 2>/dev/null | grep "pid=$p" | head; wait

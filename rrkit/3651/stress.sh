@@ -1,0 +1,3 @@
+n=$1; cd ~/w3651/$n/crates/bot; export N=$n
+one(){ env -i PATH=/usr/bin:/bin HOME=$HOME CARGO_MANIFEST_DIR=$PWD TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_ci TWO_GATEWAY_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/agent_test timeout 45 $HOME/w3651/test-$N --exact gateway_tests::onboarding::onboarding_gateway_interrupted_callback_is_token_free_and_requires_reselection --nocapture >/tmp/st.$1 2>&1; echo $?; }; export -f one
+seq 200 | xargs -P 12 -I{} bash -c 'one {}' | sort | uniq -c | sed "s/^/$n exit /"; grep -al 'panicked' /tmp/st.* | head -3 | xargs -r -n1 grep -a -A3 'panicked at' | cut -c1-200

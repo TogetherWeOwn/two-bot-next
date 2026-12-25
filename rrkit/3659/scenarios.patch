@@ -1,0 +1,1212 @@
+diff --git a/crates/bot/src/gateway_tests.rs b/crates/bot/src/gateway_tests.rs
+index e94a9230a..1c8726069 100644
+--- a/crates/bot/src/gateway_tests.rs
++++ b/crates/bot/src/gateway_tests.rs
+@@ -32,6 +32,7 @@ mod activity_capture;
+ mod backpressure_acceptance;
+ mod checkpoint_refresh_safety;
+ mod checkpoint_touch;
++mod command_backlog;
+ mod commands;
+ mod custom_composition;
+ mod dispatch_backlog;
+diff --git a/crates/bot/src/gateway_tests/command_backlog.rs b/crates/bot/src/gateway_tests/command_backlog.rs
+new file mode 100644
+index 000000000..bc1ac8876
+--- /dev/null
++++ b/crates/bot/src/gateway_tests/command_backlog.rs
+@@ -0,0 +1,1055 @@
++#![cfg(test)]
++//! Text commands that wait for an answer while the dispatch queue is full (#3607
++//! with #3633), across a lost connection, a crash and RESUME. The gateway loop, the
++//! command runtime, the send lane and Postgres are real. Discord is a loopback mock
++//! that keeps every event. Every id is made up.
++
++use super::*;
++
++use std::collections::BTreeMap;
++use std::sync::{Condvar, Mutex};
++
++use tokio::sync::watch;
++use two_bot::voice_rooms::VoiceEventSink;
++use two_bot_core::send_admission::PgSendAdmission;
++use two_bot_core::RouterGates;
++use two_bot_discord::ActionExecutor;
++
++use crate::command_runtime::{router_with_commands, CommandRuntime, DISPATCH_LIMITS};
++use crate::discord_test_common::{MockRest, ScriptedResponse};
++use crate::gateway_commands::GatewayCommandConfig;
++
++const LANE_TOKEN: &str = "command-backlog-fixture";
++const DROPS: &str = "two_bot_dispatch_drops_total{lane=\"messages\"} ";
++const WAITS: &str = "two_bot_gateway_dispatch_waits_total ";
++/// The first command message. Command `FIRST + n` comes from member `FIRST + n`.
++const FIRST: u64 = 10_000;
++/// Longer than a member's cooldown, shorter than the limit for one handler.
++const PAST_COOLDOWN: Duration = Duration::from_millis(5_300);
++
++/// Discord's side of one session. A RESUME gets every event after the sequence that
++/// the bot names, and `rewind` events before it.
++struct FakeDiscord {
++    url: String,
++    log: watch::Sender<Vec<Value>>,
++    cut: watch::Sender<u64>,
++    rewind: Arc<AtomicU64>,
++    /// How many connections ended.
++    ended: watch::Sender<u64>,
++    /// `(opcode, resume sequence)` of every IDENTIFY and RESUME.
++    opened: Arc<Mutex<Vec<(u64, u64)>>>,
++    task: JoinHandle<()>,
++}
++
++impl FakeDiscord {
++    async fn new() -> Self {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let url = format!("ws://{}", listener.local_addr().unwrap());
++        let log = watch::channel(vec![ready(&url, "command-session")]).0;
++        let cut = watch::channel(0).0;
++        let rewind = Arc::new(AtomicU64::new(0));
++        let ended = watch::channel(0).0;
++        let opened = Arc::new(Mutex::new(Vec::new()));
++        let task = tokio::spawn(Self::serve(
++            listener,
++            log.clone(),
++            cut.clone(),
++            Arc::clone(&rewind),
++            ended.clone(),
++            Arc::clone(&opened),
++        ));
++        Self {
++            url,
++            log,
++            cut,
++            rewind,
++            ended,
++            opened,
++            task,
++        }
++    }
++
++    async fn serve(
++        listener: TcpListener,
++        log: watch::Sender<Vec<Value>>,
++        cut: watch::Sender<u64>,
++        rewind: Arc<AtomicU64>,
++        ended: watch::Sender<u64>,
++        opened: Arc<Mutex<Vec<(u64, u64)>>>,
++    ) {
++        loop {
++            let (stream, _) = listener.accept().await.unwrap();
++            let Ok((_, ws)) = ServerBuilder::new().accept(stream).await else {
++                continue;
++            };
++            let (mut to_bot, mut from_bot) = ws.split();
++            let mut cut = cut.subscribe();
++            let mut news = log.subscribe();
++            let hello = json!({"op":10,"d":{"heartbeat_interval":45000}});
++            let _ = to_bot.send(Message::text(hello.to_string())).await;
++            let mut sent = None;
++            loop {
++                if let Some(sent) = sent.as_mut() {
++                    let pending = news.borrow_and_update()[*sent..].to_vec();
++                    *sent += pending.len();
++                    let mut closed = false;
++                    for packet in pending {
++                        let packet = Message::text(packet.to_string());
++                        closed |= to_bot.send(packet).await.is_err();
++                    }
++                    if closed {
++                        break;
++                    }
++                }
++                tokio::select! {
++                    _ = cut.changed() => break,
++                    _ = news.changed(), if sent.is_some() => {}
++                    message = from_bot.next() => {
++                        let Some(Ok(message)) = message else { break };
++                        let Some(text) = message.as_text() else { continue };
++                        let packet: Value = serde_json::from_str(text).unwrap();
++                        match packet["op"].as_u64() {
++                            Some(1) => {
++                                let ack = Message::text("{\"op\":11,\"d\":null}".to_owned());
++                                let _ = to_bot.send(ack).await;
++                            }
++                            Some(2) => {
++                                opened.lock().unwrap().push((2, 0));
++                                sent = Some(0);
++                            }
++                            Some(6) => {
++                                let from = packet["d"]["seq"].as_u64().unwrap();
++                                opened.lock().unwrap().push((6, from));
++                                log.send_modify(|log| {
++                                    let next = log.len() + 1;
++                                    log.push(json!({"op":0,"s":next,"t":"RESUMED","d":{}}));
++                                });
++                                let from = from - rewind.load(Ordering::Relaxed).min(from - 1);
++                                sent = Some(usize::try_from(from).unwrap());
++                            }
++                            _ => {}
++                        }
++                    }
++                }
++            }
++            drop((to_bot, from_bot));
++            ended.send_modify(|ended| *ended += 1);
++        }
++    }
++
++    /// Returns once nothing more can arrive on the old connection.
++    async fn drop_connection(&self) {
++        let mut ended = self.ended.subscribe();
++        let before = *ended.borrow_and_update();
++        self.cut.send_modify(|cut| *cut += 1);
++        let cut = ended.wait_for(|ended| *ended > before);
++        let _ = tokio::time::timeout(Duration::from_secs(5), cut)
++            .await
++            .expect("the connection ends");
++    }
++
++    fn command(&self, id: u64, member: u64) {
++        self.log.send_modify(|log| {
++            log.push(json!({"op":0,"s":log.len() + 1,"t":"MESSAGE_CREATE","d":{
++                "id":id.to_string(),"guild_id":GUILD,"channel_id":"4444","type":0,
++                "author":{"id":member.to_string(),"username":"member","discriminator":"0","bot":false},
++                "content":"!faq","timestamp":"2026-10-01T12:00:00+00:00","edited_timestamp":null,
++                "tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],
++                "attachments":[],"embeds":[],"pinned":false
++            }}));
++        });
++    }
++
++    fn commands(&self, ids: std::ops::Range<u64>) {
++        ids.for_each(|id| self.command(id, id));
++    }
++
++    /// Events that take a place in the queue and are no command.
++    fn others(&self, count: usize) {
++        self.log.send_modify(|log| {
++            for _ in 0..count {
++                log.push(leave(log.len() as u64 + 1));
++            }
++        });
++    }
++
++    fn len(&self) -> u64 {
++        self.log.borrow().len() as u64
++    }
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Writer {
++    Runs,
++    Stalls,
++    /// The process is gone: the event that it was at is never saved.
++    Dead,
++}
++
++/// Decides in the ordered writer whether an event may be saved.
++struct Gate(Mutex<Writer>, Condvar);
++
++impl Gate {
++    fn set(&self, writer: Writer) {
++        *self.0.lock().unwrap() = writer;
++        self.1.notify_all();
++    }
++}
++
++impl VoiceEventSink for Gate {
++    fn handle(
++        &self,
++        _: &twilight_gateway::Event,
++        _: &twilight_cache_inmemory::DefaultInMemoryCache,
++    ) {
++        let writer = self.0.lock().unwrap();
++        let writer = self
++            .1
++            .wait_while(writer, |writer| *writer == Writer::Stalls)
++            .unwrap();
++        let dead = *writer == Writer::Dead;
++        drop(writer);
++        assert!(!dead, "fixture: the process is gone");
++    }
++    fn presence(&self, _: &twilight_model::gateway::payload::incoming::PresenceUpdate) {}
++    fn disconnect(&self) {}
++    fn needs_bootstrap(&self, _: &twilight_cache_inmemory::DefaultInMemoryCache) -> bool {
++        false
++    }
++}
++
++struct Bot {
++    runner: JoinHandle<Result<(), sqlx::Error>>,
++    state: Arc<RwLock<GatewayState>>,
++    gate: Arc<Gate>,
++    commands: Arc<CommandRuntime>,
++    shutdown: watch::Sender<bool>,
++}
++
++impl Bot {
++    async fn start(db: &TestDb, discord: &FakeDiscord, rest: &MockRest) -> Self {
++        ensure_crypto_provider();
++        // The call that a stopped bot was making left the lane held for a minute.
++        sqlx::query("DELETE FROM public.discord_send_admission")
++            .execute(&db.pool)
++            .await
++            .unwrap();
++        let lane = PgSendAdmission::new(db.pool.clone(), LANE_TOKEN).unwrap();
++        let gates = RouterGates {
++            configured_guild: Some(GUILD.parse().unwrap()),
++            announcements: false,
++            scorecard: false,
++            automations: true,
++            moderation: false,
++            voice: false,
++            voice_assistant: false,
++            tickets: false,
++            self_roles: false,
++            onboarding_picker: false,
++            session_picker: false,
++        };
++        let commands = CommandRuntime::new(
++            db.pool.clone(),
++            ActionExecutor::with_admission(LANE_TOKEN.into(), Some(rest.origin()), Arc::new(lane))
++                .unwrap(),
++            router_with_commands(gates),
++            GUILD.parse().unwrap(),
++            true,
++        );
++        let vars = [
++            ("TWO_AUTOMATIONS", "1"),
++            ("TWO_TEXT_COMMANDS", "1"),
++            ("TWO_AUTOMOD", "0"),
++        ]
++        .map(|(key, value)| (key.to_owned(), value.to_owned()))
++        .into();
++        commands.initialize_custom_commands_for_test(
++            GatewayCommandConfig::from_map_for_activation(GUILD.parse().unwrap(), &vars, true)
++                .unwrap(),
++        );
++        let saved = load_boot_session(&db.store).await.unwrap();
++        let shard = crate::gateway::build_shard(
++            TOKEN.into(),
++            Intents::empty(),
++            saved.as_ref(),
++            Some(&discord.url),
++        );
++        let state = Arc::new(RwLock::new(GatewayState::Armed));
++        let gate = Arc::new(Gate(Mutex::new(Writer::Runs), Condvar::new()));
++        let (shutdown, stopping) = watch::channel(false);
++        let runner = tokio::spawn(run_shard(
++            shard,
++            Arc::new(build_pipeline(db.store.milestones().await.unwrap(), None)),
++            Arc::clone(&state),
++            db.store.clone(),
++            None,
++            None,
++            Some(Arc::clone(&commands)),
++            None,
++            Some(Arc::clone(&gate) as Arc<dyn VoiceEventSink>),
++            crate::server::shutdown_requested(stopping),
++        ));
++        Self {
++            runner,
++            state,
++            gate,
++            commands,
++            shutdown,
++        }
++    }
++
++    fn in_flight(&self) -> usize {
++        (0..DISPATCH_LIMITS.len())
++            .map(|lane| self.commands.lane_in_flight(lane))
++            .sum()
++    }
++
++    async fn crash(mut self) {
++        self.runner.abort();
++        let _ = (&mut self.runner).await;
++    }
++}
++
++/// A writer that still stalls would keep the test program alive.
++impl Drop for Bot {
++    fn drop(&mut self) {
++        self.gate.set(Writer::Dead);
++    }
++}
++
++/// What became of one command.
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
++struct Fate {
++    replies: usize,
++    attempt: String,
++    result: String,
++}
++
++struct World {
++    db: TestDb,
++    discord: FakeDiscord,
++    rest: Arc<MockRest>,
++    slow_answers: Arc<AtomicU64>,
++    bot: Option<Bot>,
++    /// Why the bot ended, once for each time that it did.
++    ended: Vec<String>,
++    drops: u64,
++    waits: u64,
++}
++
++impl World {
++    /// Discord takes `answer` for each reply, and 3 s for the next `slow_answers`.
++    async fn new(answer: Duration) -> Self {
++        let db = TestDb::with_pool_max(verify_pool()).await;
++        two_bot_core::custom_command_service::put(
++            &db.pool,
++            true,
++            GUILD,
++            "3333",
++            &two_bot_core::custom_commands::PutCommandInput {
++                name: "faq".into(),
++                description: "FAQ".into(),
++                template: "hello".into(),
++                text_trigger: Some("!faq".into()),
++            },
++            "seed",
++            &two_bot_core::now_iso(),
++        )
++        .await
++        .expect("seed custom command");
++        let slow_answers = Arc::new(AtomicU64::new(0));
++        let slow = Arc::clone(&slow_answers);
++        let rest = MockRest::with_responder(move |request| {
++            let ok = ScriptedResponse::json(200, json!({"id":"99"}));
++            if !request.path.ends_with("/channels/4444/messages") {
++                return ok;
++            }
++            let hold = slow
++                .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
++                    left.checked_sub(1)
++                })
++                .is_ok();
++            ok.delayed(if hold { Duration::from_secs(3) } else { answer })
++        })
++        .await;
++        let rest = Arc::new(rest);
++        let discord = FakeDiscord::new().await;
++        let bot = Bot::start(&db, &discord, &rest).await;
++        wait_connected(&bot.state).await;
++        let world = Self {
++            db,
++            discord,
++            rest,
++            slow_answers,
++            bot: Some(bot),
++            ended: Vec::new(),
++            drops: rsvp::global_series(DROPS),
++            waits: rsvp::global_series(WAITS),
++        };
++        world
++            .until("the start", |world| world.bot().in_flight() == 0)
++            .await;
++        world
++    }
++
++    fn bot(&self) -> &Bot {
++        self.bot.as_ref().unwrap()
++    }
++
++    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
++        let end = tokio::time::Instant::now() + Duration::from_secs(25);
++        while !done(self) {
++            assert!(tokio::time::Instant::now() < end, "timed out: {what}");
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    }
++
++    /// Returns once the queue is full: the bot stopped reading, or gave up.
++    async fn full(&self) {
++        let end = tokio::time::Instant::now() + Duration::from_secs(10);
++        while rsvp::global_series(WAITS) == self.waits
++            && *self.bot().state.read().await != GatewayState::Draining
++        {
++            assert!(tokio::time::Instant::now() < end, "the queue never filled");
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    }
++
++    fn replies(&self) -> BTreeMap<u64, usize> {
++        let mut replies = BTreeMap::new();
++        for request in self.rest.requests() {
++            if request.method == "POST" && request.path.ends_with("/channels/4444/messages") {
++                let body: Value = serde_json::from_slice(&request.body).unwrap();
++                let nonce = &body["nonce"];
++                let id = nonce
++                    .as_u64()
++                    .or_else(|| nonce.as_str()?.parse().ok())
++                    .unwrap();
++                *replies.entry(id).or_default() += 1;
++            }
++        }
++        replies
++    }
++
++    async fn crash_and_restart(&mut self) {
++        self.bot.take().unwrap().crash().await;
++        self.bot = Some(Bot::start(&self.db, &self.discord, &self.rest).await);
++    }
++
++    /// Runs until every event is saved and no command is at work. A bot that ends is
++    /// started again, as its supervisor does.
++    async fn drain(&mut self) {
++        let end = tokio::time::Instant::now() + Duration::from_secs(45);
++        let mut quiet = 0;
++        while quiet < 10 {
++            assert!(
++                tokio::time::Instant::now() < end,
++                "never drained: {:?}",
++                self.ended
++            );
++            tokio::time::sleep(Duration::from_millis(20)).await;
++            if self.bot().runner.is_finished() {
++                let mut bot = self.bot.take().unwrap();
++                self.ended.push(match (&mut bot.runner).await.unwrap() {
++                    Ok(()) => "ok".into(),
++                    Err(error) => error.to_string(),
++                });
++                assert!(self.ended.len() < 9, "keeps ending: {:?}", self.ended);
++                self.bot = Some(Bot::start(&self.db, &self.discord, &self.rest).await);
++            }
++            let saved = self.db.store.load().await.unwrap();
++            let done = saved.is_some_and(|saved| saved.sequence == self.discord.len());
++            quiet = if done && self.bot().in_flight() == 0 {
++                quiet + 1
++            } else {
++                0
++            };
++        }
++    }
++
++    async fn fates(&self, ids: impl IntoIterator<Item = u64>) -> BTreeMap<u64, Fate> {
++        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
++            "SELECT id, outcome, reason FROM automation_audit_log WHERE id LIKE 'custom:text:%'",
++        )
++        .fetch_all(&self.db.pool)
++        .await
++        .unwrap();
++        let find = |kind: &str, id: u64| {
++            rows.iter()
++                .find(|row| row.0 == format!("custom:text:{kind}:{id}"))
++        };
++        let replies = self.replies();
++        ids.into_iter()
++            .map(|id| {
++                let attempt = find("attempt", id).and_then(|row| row.2.clone());
++                let result = find("result", id).map(|(_, outcome, reason)| {
++                    reason
++                        .as_ref()
++                        .map_or(outcome.clone(), |reason| format!("{outcome}/{reason}"))
++                });
++                let fate = Fate {
++                    replies: replies.get(&id).copied().unwrap_or(0),
++                    attempt: attempt.unwrap_or("-".into()),
++                    result: result.unwrap_or("-".into()),
++                };
++                (id, fate)
++            })
++            .collect()
++    }
++
++    /// One line to compare commits with.
++    async fn report(&self, name: &str, fates: &BTreeMap<u64, Fate>, logs: &str) {
++        let mut counts = BTreeMap::<String, usize>::new();
++        for fate in fates.values() {
++            let key = format!(
++                "{} sent, attempt {}, result {}",
++                fate.replies, fate.attempt, fate.result
++            );
++            *counts.entry(key).or_default() += 1;
++        }
++        let mut lines = BTreeMap::<String, usize>::new();
++        for line in logs.lines() {
++            let line: Value = serde_json::from_str(line).unwrap();
++            if !matches!(
++                line["level"].as_str(),
++                Some("warn" | "error" | "WARN" | "ERROR")
++            ) {
++                continue;
++            }
++            let part = |key: &str| line[key].as_str().unwrap_or_default().to_owned();
++            let key = [part("msg"), part("message"), part("error"), part("reason")].join("|");
++            *lines.entry(key).or_default() += 1;
++        }
++        let saved = self.db.store.load().await.unwrap().unwrap().sequence;
++        eprintln!(
++            "REPORT {name} {}",
++            json!({
++                "commands": counts, "drops": rsvp::global_series(DROPS) - self.drops,
++                "waits": rsvp::global_series(WAITS) - self.waits, "ended": self.ended,
++                "opened": *self.discord.opened.lock().unwrap(),
++                "cursor": saved, "events": self.discord.len(), "logs": lines,
++            })
++        );
++    }
++
++    async fn close(mut self) {
++        let mut bot = self.bot.take().unwrap();
++        bot.shutdown.send_replace(true);
++        let stopped = tokio::time::timeout(Duration::from_secs(20), &mut bot.runner).await;
++        stopped.expect("bounded shutdown").unwrap().unwrap();
++        let saved = self.db.store.load().await.unwrap().unwrap().sequence;
++        assert_eq!(saved, self.discord.len(), "the saved cursor");
++        self.discord.task.abort();
++        self.db.close().await;
++    }
++}
++
++fn answered() -> Fate {
++    Fate {
++        replies: 1,
++        attempt: "delivery_pending".into(),
++        result: "ok".into(),
++    }
++}
++
++fn silent() -> Fate {
++    Fate {
++        replies: 0,
++        attempt: "-".into(),
++        result: "-".into(),
++    }
++}
++
++fn capture() -> (crate::logging::Capture, tracing::subscriber::DefaultGuard) {
++    let logs = crate::logging::Capture::default();
++    let guard = tracing::subscriber::set_default(crate::logging::capture_subscriber(logs.clone()));
++    (logs, guard)
++}
++
++async fn lost_connection(name: &str, rewind: u64) {
++    let (logs, _guard) = capture();
++    let mut world = World::new(Duration::from_millis(5)).await;
++    world.bot().gate.set(Writer::Stalls);
++    world.discord.commands(FIRST..FIRST + 40);
++    world.discord.others(60);
++    world.full().await;
++    let waiting = world.bot().in_flight();
++    world.discord.rewind.store(rewind, Ordering::Relaxed);
++    world.discord.drop_connection().await;
++    // Five members ask again inside their cooldown, and 20 others ask for the first
++    // time. The bot can get them only from the RESUME.
++    for n in 0..5 {
++        world.discord.command(FIRST + 100 + n, FIRST + n);
++    }
++    world.discord.commands(FIRST + 40..FIRST + 60);
++    world.bot().gate.set(Writer::Runs);
++    world.drain().await;
++
++    let fates = world
++        .fates((FIRST..FIRST + 60).chain(FIRST + 100..FIRST + 105))
++        .await;
++    world.report(name, &fates, &logs.text()).await;
++    assert!(waiting > 0, "commands wait while the queue is full");
++    for (id, fate) in &fates {
++        let expected = if *id < FIRST + 100 {
++            answered()
++        } else {
++            silent()
++        };
++        assert_eq!(*fate, expected, "command {id}");
++    }
++    assert_eq!(world.ended, [""; 0], "the bot never ended");
++    assert_eq!(rsvp::global_series(DROPS), world.drops, "refused messages");
++    let opened: Vec<_> = world
++        .discord
++        .opened
++        .lock()
++        .unwrap()
++        .iter()
++        .map(|open| open.0)
++        .collect();
++    assert_eq!(opened, [2, 6]);
++    world.close().await;
++}
++
++#[tokio::test]
++async fn commands_waiting_at_a_full_queue_survive_a_lost_connection() {
++    lost_connection("lost-connection", 0).await;
++}
++
++/// Discord also sends 30 events again that the bot already read.
++#[tokio::test]
++async fn an_overlapping_resume_answers_no_command_twice() {
++    lost_connection("overlapping-resume", 30).await;
++}
++
++/// More commands than slots: each is answered, recorded or counted.
++#[tokio::test]
++async fn a_burst_past_queue_and_slots_accounts_for_every_command() {
++    let (logs, _guard) = capture();
++    let mut world = World::new(Duration::from_millis(5)).await;
++    world.bot().gate.set(Writer::Stalls);
++    world.discord.commands(FIRST..FIRST + 200);
++    world.full().await;
++    world.discord.drop_connection().await;
++    world.bot().gate.set(Writer::Runs);
++    world.drain().await;
++
++    let fates = world.fates(FIRST..FIRST + 200).await;
++    world.report("past-the-slots", &fates, &logs.text()).await;
++    let refused = rsvp::global_series(DROPS) - world.drops;
++    let missing = fates.values().filter(|fate| **fate == silent()).count();
++    assert_eq!(
++        missing as u64, refused,
++        "commands without a record are counted"
++    );
++    for (id, fate) in fates.iter().filter(|(_, fate)| **fate != silent()) {
++        let accounted =
++            *fate == answered() || (fate.replies, fate.result.as_str()) == (0, "failed/not_sent");
++        assert!(accounted, "command {id}: {fate:?}");
++    }
++    world.close().await;
++}
++
++/// The bot dies with a full queue and nothing of it saved. Discord repeats all of it
++/// inside every member's cooldown.
++#[tokio::test]
++async fn a_crash_at_a_full_queue_repeats_waiting_commands_once() {
++    let (logs, _guard) = capture();
++    let mut world = World::new(Duration::from_millis(5)).await;
++    world.bot().gate.set(Writer::Stalls);
++    world.discord.commands(FIRST..FIRST + 40);
++    world.discord.others(60);
++    world.full().await;
++    world
++        .until("ten answers", |world| world.replies().len() >= 10)
++        .await;
++    let before = world.fates(FIRST..FIRST + 40).await;
++    let queued = before
++        .values()
++        .filter(|fate| fate.attempt == "queued")
++        .count();
++    world.crash_and_restart().await;
++    world.drain().await;
++
++    let fates = world.fates(FIRST..FIRST + 40).await;
++    eprintln!("BEFORE crash: {queued} of 40 still queued");
++    world.report("crash", &fates, &logs.text()).await;
++    assert!(queued > 0, "commands wait at the crash");
++    // At most the answer that was being sent at the crash has an unknown outcome.
++    assert!(fates.values().all(|fate| fate.replies <= 1), "{fates:?}");
++    let unknown = fates.values().filter(|fate| **fate != answered());
++    assert!(unknown.clone().count() <= 1, "{fates:?}");
++    for fate in unknown {
++        assert_eq!(
++            (fate.attempt.as_str(), fate.result.as_str()),
++            ("delivery_pending", "-")
++        );
++    }
++    world.close().await;
++}
++
++/// Members who have an answer ask again after the cooldown and wait. Then the bot ends
++/// with a full queue. Discord repeats all their messages at once, answered ones first.
++const ASKING_AGAIN: u64 = 10;
++const NEWER: u64 = FIRST + 100;
++const OTHER: u64 = FIRST + 50;
++
++async fn answered_then_waiting(name: &str, stop: impl AsyncFnOnce(&mut World)) {
++    let mut world = World::new(Duration::from_millis(5)).await;
++    world.bot().gate.set(Writer::Stalls);
++    world.discord.commands(FIRST..FIRST + ASKING_AGAIN);
++    world
++        .until("the first answers", |world| {
++            world.replies().len() as u64 == ASKING_AGAIN
++        })
++        .await;
++    tokio::time::sleep(PAST_COOLDOWN).await;
++    stop(&mut world).await;
++    world.drain().await;
++
++    let older = world.fates(FIRST..FIRST + ASKING_AGAIN).await;
++    let newer = world.fates(NEWER..NEWER + ASKING_AGAIN).await;
++    world.report(&format!("{name}-older"), &older, "").await;
++    world.report(&format!("{name}-newer"), &newer, "").await;
++    assert!(older.values().all(|fate| fate.replies == 1), "{older:?}");
++    let refused: Vec<_> = newer
++        .iter()
++        .filter(|(_, fate)| **fate != answered())
++        .collect();
++    assert!(
++        refused.is_empty(),
++        "a repeat of a member's answered command refused the one that waits: {refused:?}"
++    );
++    world.close().await;
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Queue {
++    Full,
++    /// Without #3633 a repeat of a full queue ends the bot again. This leaves room.
++    HasRoom,
++}
++
++impl World {
++    /// Another member's slow answer has the lane, so the newer commands wait in line.
++    async fn ask_again_and_wait(&self, queue: Queue) {
++        self.slow_answers.store(1, Ordering::Release);
++        self.discord.command(OTHER, OTHER);
++        self.until("the slow answer", |world| {
++            world.replies().contains_key(&OTHER)
++        })
++        .await;
++        for n in 0..ASKING_AGAIN {
++            self.discord.command(NEWER + n, FIRST + n);
++        }
++        if queue == Queue::Full {
++            self.discord.others(80);
++            self.full().await;
++        }
++        let end = tokio::time::Instant::now() + Duration::from_secs(2);
++        loop {
++            let newer = self.fates(NEWER..NEWER + ASKING_AGAIN).await;
++            if newer.values().all(|fate| fate.attempt != "-") {
++                break;
++            }
++            assert!(tokio::time::Instant::now() < end, "not waiting: {newer:?}");
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    }
++}
++
++async fn crash_while_waiting(name: &str, queue: Queue) {
++    answered_then_waiting(name, async |world: &mut World| {
++        world.ask_again_and_wait(queue).await;
++        world.crash_and_restart().await;
++    })
++    .await;
++}
++
++/// The same without a crash: one handler takes 20 s, so the bot stops itself.
++async fn stuck_while_waiting(name: &str, queue: Queue) {
++    answered_then_waiting(name, async |world: &mut World| {
++        tokio::time::sleep(Duration::from_millis(12_500)).await;
++        world.ask_again_and_wait(queue).await;
++        world
++            .until("the handler limit", |world| {
++                world.bot().runner.is_finished()
++            })
++            .await;
++    })
++    .await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_repeat_of_an_answered_command_leaves_the_waiting_one_its_turn() {
++    crash_while_waiting("answered-then-waiting", Queue::Full).await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_stuck_writer_leaves_the_waiting_command_its_turn() {
++    stuck_while_waiting("stuck-writer", Queue::Full).await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_crash_with_room_in_the_queue_leaves_the_waiting_command_its_turn() {
++    crash_while_waiting("room-crash", Queue::HasRoom).await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_stuck_writer_with_room_in_the_queue_leaves_the_waiting_command_its_turn() {
++    stuck_while_waiting("room-stuck", Queue::HasRoom).await;
++}
++
++// ---- independent verification probes (never part of a pull request) ----
++fn verify_pool() -> u32 {
++    std::env::var("VERIFY_POOL")
++        .ok()
++        .and_then(|n| n.parse().ok())
++        .unwrap_or(10)
++}
++
++impl World {
++    fn say(&self, id: u64, member: u64, content: &str) {
++        self.discord.command(id, member);
++        self.discord
++            .log
++            .send_modify(|log| log.last_mut().unwrap()["d"]["content"] = json!(content));
++    }
++}
++
++/// Only the database lock of one member is stuck. Everybody else is free.
++async fn one_member_stalls(name: &str, arrivals: u64, every: Duration, held: Duration) {
++    use sqlx::Connection as _;
++    const STUCK: u64 = 7_000;
++    const FREE: u64 = 8_000;
++    let world = World::new(Duration::from_millis(5)).await;
++    let mut lock = sqlx::PgConnection::connect_with(&world.db.pool.connect_options())
++        .await
++        .unwrap();
++    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
++        .bind(format!("custom:text:attempt:{GUILD}:{STUCK}"))
++        .execute(&mut lock)
++        .await
++        .unwrap();
++    let start = tokio::time::Instant::now();
++    let (mut peak, mut first_drop) = (0, None);
++    let mut seen = |world: &World| {
++        peak = peak.max(world.bot().in_flight());
++        if first_drop.is_none() && rsvp::global_series(DROPS) > world.drops {
++            first_drop = Some(start.elapsed().as_millis());
++        }
++    };
++    for n in 0..arrivals {
++        world.discord.command(FIRST + n, STUCK);
++        tokio::time::sleep(every).await;
++        seen(&world);
++    }
++    let in_flight = world.bot().in_flight();
++    // Five members who have nothing to do with it.
++    world.discord.commands(FREE..FREE + 5);
++    let asked = tokio::time::Instant::now();
++    tokio::time::sleep(Duration::from_millis(1500)).await;
++    seen(&world);
++    let during = (FREE..FREE + 5)
++        .filter(|id| world.replies().contains_key(id))
++        .count();
++    let drops_during = rsvp::global_series(DROPS) - world.drops;
++    tokio::time::sleep_until(start + held.max(asked - start + Duration::from_millis(1500))).await;
++    drop(lock);
++    let released = tokio::time::Instant::now();
++    world
++        .until("the slots are free", |world| world.bot().in_flight() == 0)
++        .await;
++    let drained = released.elapsed().as_millis();
++    let ever = (FREE..FREE + 5)
++        .filter(|id| world.replies().contains_key(id))
++        .count();
++    world.discord.commands(FREE + 10..FREE + 15);
++    tokio::time::sleep(Duration::from_millis(1000)).await;
++    let after = (FREE + 10..FREE + 15)
++        .filter(|id| world.replies().contains_key(id))
++        .count();
++    let mut same = BTreeMap::<String, usize>::new();
++    for fate in world.fates(FIRST..FIRST + arrivals).await.values() {
++        *same
++            .entry(format!(
++                "{} sent, {}, {}",
++                fate.replies, fate.attempt, fate.result
++            ))
++            .or_default() += 1;
++    }
++    let twice = world.replies().values().filter(|n| **n > 1).count();
++    eprintln!(
++        "VERIFY {name} {}",
++        json!({
++            "arrivals": arrivals, "slots_peak": peak, "slots_before_unrelated": in_flight, "first_drop_ms": first_drop,
++            "unrelated_answered_during": during, "unrelated_ever_answered": ever, "of": 5, "drops_during": drops_during,
++            "drops_total": rsvp::global_series(DROPS) - world.drops, "slots_free_after_release_ms": drained,
++            "unrelated_answered_after_recovery": after, "stuck_member": same, "answered_twice": twice,
++        })
++    );
++    world.close().await;
++    assert_eq!(
++        (during, ever),
++        (5, 5),
++        "unrelated members were not answered"
++    );
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn verify_burst_of_one_stalled_member() {
++    one_member_stalls(
++        "stall-burst",
++        70,
++        Duration::from_millis(20),
++        Duration::from_secs(4),
++    )
++    .await;
++}
++
++/// One message a second, and the statement limit of 15 s ends each lookup.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn verify_steady_stream_of_one_stalled_member() {
++    one_member_stalls(
++        "stall-steady",
++        75,
++        Duration::from_secs(1),
++        Duration::from_secs(80),
++    )
++    .await;
++}
++
++/// B waits, C came right after it. The bot is away for longer than the cooldown.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn verify_order_after_a_slow_restart() {
++    const LATER: u64 = FIRST + 200;
++    let mut world = World::new(Duration::from_millis(5)).await;
++    world.bot().gate.set(Writer::Stalls);
++    world.discord.commands(FIRST..FIRST + ASKING_AGAIN);
++    world
++        .until("the first answers", |world| {
++            world.replies().len() as u64 == ASKING_AGAIN
++        })
++        .await;
++    tokio::time::sleep(PAST_COOLDOWN).await;
++    world.slow_answers.store(1, Ordering::Release);
++    world.discord.command(OTHER, OTHER);
++    world
++        .until("the slow answer", |world| {
++            world.replies().contains_key(&OTHER)
++        })
++        .await;
++    for n in 0..ASKING_AGAIN {
++        world.discord.command(NEWER + n, FIRST + n);
++        tokio::time::sleep(Duration::from_millis(20)).await;
++        world.discord.command(LATER + n, FIRST + n);
++    }
++    tokio::time::sleep(Duration::from_millis(500)).await;
++    world.bot.take().unwrap().crash().await;
++    tokio::time::sleep(PAST_COOLDOWN).await;
++    world.bot = Some(Bot::start(&world.db, &world.discord, &world.rest).await);
++    world.drain().await;
++    let replies = world.replies();
++    let count = |from: u64| {
++        (from..from + ASKING_AGAIN)
++            .filter(|id| replies.contains_key(id))
++            .count()
++    };
++    eprintln!(
++        "VERIFY slow-restart-order {}",
++        json!({"members": ASKING_AGAIN, "earlier_waiting_answered": count(NEWER),
++        "later_answered": count(LATER), "answered_twice": replies.values().filter(|n| **n > 1).count(), "ended": world.ended})
++    );
++    world.close().await;
++}
++
++/// `!nothing` is no command, but takes the cooldown again when it is repeated.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn verify_prefix_then_waiting_after_a_crash() {
++    let mut world = World::new(Duration::from_millis(5)).await;
++    world.bot().gate.set(Writer::Stalls);
++    for n in 0..ASKING_AGAIN {
++        world.say(FIRST + n, FIRST + n, "!nothing");
++    }
++    tokio::time::sleep(PAST_COOLDOWN).await;
++    world.ask_again_and_wait(Queue::HasRoom).await;
++    world.crash_and_restart().await;
++    world.drain().await;
++    let replies = world.replies();
++    let answered = (NEWER..NEWER + ASKING_AGAIN)
++        .filter(|id| replies.contains_key(id))
++        .count();
++    eprintln!(
++        "VERIFY prefix-crash {}",
++        json!({"members": ASKING_AGAIN, "waiting_answered": answered, "ended": world.ended})
++    );
++    world.close().await;
++}
++
++/// `stalled` members keep sending while their database locks are held.
++async fn several_members_stall(name: &str, stalled: u64, each: u64) {
++    use sqlx::Connection as _;
++    const FREE: u64 = 8_000;
++    let world = World::new(Duration::from_millis(5)).await;
++    let mut lock = sqlx::PgConnection::connect_with(&world.db.pool.connect_options())
++        .await
++        .unwrap();
++    for member in 1..=stalled {
++        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
++            .bind(format!("custom:text:attempt:{GUILD}:{member}"))
++            .execute(&mut lock)
++            .await
++            .unwrap();
++    }
++    let mut peak = 0;
++    for n in 0..each {
++        for member in 1..=stalled {
++            world.discord.command(member * 100_000 + n, member);
++        }
++        tokio::time::sleep(Duration::from_millis(20)).await;
++        peak = peak.max(world.bot().in_flight());
++    }
++    let drops = rsvp::global_series(DROPS) - world.drops;
++    world.discord.commands(FREE..FREE + 5);
++    tokio::time::sleep(Duration::from_millis(1500)).await;
++    let during = (FREE..FREE + 5)
++        .filter(|id| world.replies().contains_key(id))
++        .count();
++    drop(lock);
++    world
++        .until("the slots are free", |world| world.bot().in_flight() == 0)
++        .await;
++    let replies = world.replies();
++    let ever = (FREE..FREE + 5)
++        .filter(|id| replies.contains_key(id))
++        .count();
++    let per_member: Vec<usize> = (1..=stalled)
++        .map(|member| {
++            (0..each)
++                .filter(|n| replies.contains_key(&(member * 100_000 + n)))
++                .count()
++        })
++        .collect();
++    eprintln!(
++        "VERIFY {name} {}",
++        json!({"stalled": stalled, "slots_peak": peak, "drops": drops, "unrelated_during": during,
++        "unrelated_ever": ever, "answers_per_stalled_member": per_member, "answered_twice": replies.values().filter(|n| **n > 1).count()})
++    );
++    world.close().await;
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn several_stalled_members() {
++    for stalled in [2, 4] {
++        several_members_stall("several", stalled, 40).await;
++    }
++}
++
++/// More stalled members than database connections.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn more_stalled_members_than_connections() {
++    for stalled in [5, 12] {
++        several_members_stall("over-pool", stalled, 40).await;
++    }
++}
+diff --git a/crates/discord/tests/custom_command_runtime.rs b/crates/discord/tests/custom_command_runtime.rs
+index 5ffaa1890..637210070 100644
+--- a/crates/discord/tests/custom_command_runtime.rs
++++ b/crates/discord/tests/custom_command_runtime.rs
+@@ -1448,3 +1448,134 @@ async fn slash_args_validation_refuses_before_defer_with_no_audit() {
+     assert_eq!(command_run_row_count(&pool).await, 0);
+     pool.close().await;
+ }
++
++// ---- independent verification probes (never part of a pull request) ----
++const MEMBER_KEY: &str = "custom:text:attempt:2222:3333";
++
++/// Holds the member's own database lock, as another process does while it decides.
++async fn stall_member(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
++    let mut tx = pool.begin().await.unwrap();
++    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
++        .bind(MEMBER_KEY).execute(&mut *tx).await.unwrap();
++    tx
++}
++
++/// A lookup takes longer than the cooldown. A message sent after the cooldown is new.
++#[tokio::test]
++async fn verify_late_message_is_not_refused_by_an_old_window() {
++    let db = lane_database().await;
++    let pool = db.pool();
++    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
++    left_queued(pool, 100, 1).await;
++    assert!(store::start_text_attempt(pool, 100).await.unwrap());
++    // The limits of the real pool: 5 connections, 10 s to get one, 15 s for a statement.
++    let options = pool.connect_options().as_ref().clone().options([("statement_timeout", "15000ms")]);
++    let bot = runtime(PgPoolOptions::new().max_connections(5).acquire_timeout(Duration::from_secs(10)).connect_with(options).await.unwrap(), &mock, true);
++    let slow = stall_member(pool).await;
++    let start = std::time::Instant::now();
++    let (first, late, ()) = tokio::join!(
++        say(&bot, message(101, "!faq")),
++        async { tokio::time::sleep(Duration::from_millis(6500)).await; say(&bot, message(102, "!faq")).await },
++        async { tokio::time::sleep(Duration::from_millis(7500)).await; slow.commit().await.unwrap(); },
++    );
++    println!("VERIFY late first={first:?} late={late:?} sends={} ms={}", mock.requests().len(), start.elapsed().as_millis());
++    assert_eq!(late, Ok(TextCommandOutcome::Delivered), "sent 7.5 s after the only stored window started");
++    mock.shutdown().await;
++    db.close().await.unwrap();
++}
++
++/// `!nothing` is no command. It is repeated before a command that still waits.
++#[tokio::test]
++async fn verify_prefix_that_is_no_command() {
++    let db = lane_database().await;
++    let pool = db.pool();
++    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
++    let mut base = 200;
++    for age in [1, 60] { for with_answered in [false, true] { for at_once in [false, true] {
++        base += 10;
++        let (answered, nothing, waiting) = (base, base + 1, base + 2);
++        if with_answered {
++            left_queued(pool, answered, age + 6).await;
++            assert!(store::start_text_attempt(pool, answered).await.unwrap());
++        }
++        left_queued(pool, waiting, age).await;
++        let bot = runtime(db.independent_pool().await.unwrap(), &mock, true);
++        let a = async { if with_answered { Some(say(&bot, message(answered, "!faq")).await) } else { None } };
++        let n = say(&bot, message(nothing, "!nothing"));
++        let b = say(&bot, message(waiting, "!faq"));
++        let got = if at_once { tokio::join!(a, n, b) } else { (a.await, n.await, b.await) };
++        println!("VERIFY prefix age={age} at_once={at_once} answered={:?} nothing={:?} waiting={:?}", got.0, got.1, got.2);
++        age_stored_attempts(pool).await; age_stored_attempts(pool).await;
++    }}}
++    mock.shutdown().await;
++    db.close().await.unwrap();
++}
++
++/// A answered, B waits, C came after B. All arrive in this order, as separate tasks.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn verify_task_order() {
++    let db = lane_database().await;
++    let pool = db.pool().clone();
++    let mock = Arc::new(MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await);
++    for shape in ["from-one-worker-task", "from-a-blocking-thread"] {
++        let mut won = std::collections::BTreeMap::<String, u32>::new();
++        for round in 0..60u64 {
++            let base = 100_000 + round * 10 + if shape == "from-one-worker-task" { 0 } else { 5_000 };
++            left_queued(&pool, base, 66).await;
++            assert!(store::start_text_attempt(&pool, base).await.unwrap());
++            left_queued(&pool, base + 1, 60).await;
++            let bot_pool = db.independent_pool().await.unwrap();
++            let bot = runtime(bot_pool.clone(), &mock, true);
++            let handle = tokio::runtime::Handle::current();
++            let spawn_all = move || (0..3).map(|n| { let bot = bot.clone();
++                handle.spawn(async move { say(&bot, message(base + n, "!faq")).await }) }).collect::<Vec<_>>();
++            let tasks = if shape == "from-one-worker-task" { tokio::spawn(async move { spawn_all() }).await.unwrap() }
++                else { tokio::task::spawn_blocking(spawn_all).await.unwrap() };
++            let mut got = Vec::new();
++            for task in tasks { got.push(match task.await.unwrap() { Ok(o) => format!("{o:?}"), Err(e) => e }); }
++            *won.entry(format!("A={} B={} C={}", got[0], got[1], got[2])).or_default() += 1;
++            bot_pool.close().await;
++            for _ in 0..15 { age_stored_attempts(&pool).await; }
++        }
++        for (what, count) in won { println!("VERIFY order {shape} {count}x {what}"); }
++    }
++    db.close().await.unwrap();
++}
++
++/// Two bots that share only the database get the same repeats at once.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn verify_two_processes_send_once() {
++    let db = lane_database().await;
++    let pool = db.pool().clone();
++    let mock = Arc::new(MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await);
++    let mut seed = 7u64;
++    let mut next = move |n: u64| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) % n };
++    let (mut sums, mut twice, mut windows) = (std::collections::BTreeMap::<String, u32>::new(), 0, 0);
++    for round in 0..80u64 {
++        let base = 200_000 + round * 10;
++        let age = i32::try_from(next(9)).unwrap();
++        left_queued(&pool, base, age + 6).await;
++        assert!(store::start_text_attempt(&pool, base).await.unwrap());
++        left_queued(&pool, base + 1, age).await;
++        let sent = mock.requests().len();
++        let pools = [db.independent_pool().await.unwrap(), db.independent_pool().await.unwrap()];
++        let bots = [runtime(pools[0].clone(), &mock, true), runtime(pools[1].clone(), &mock, true)];
++        let mut tasks = Vec::new();
++        for bot in &bots { for n in 0..4 {
++            let (bot, wait) = (bot.clone(), next(4));
++            tasks.push(tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(wait)).await; say(&bot, message(base + n, "!faq")).await }));
++        }}
++        for task in tasks { task.await.unwrap().unwrap(); }
++        let nonces: Vec<u64> = bodies(&mock)[sent..].iter().map(|b| b["nonce"].as_u64().unwrap()).collect();
++        let mut unique = nonces.clone(); unique.sort_unstable(); unique.dedup();
++        twice += u32::from(unique.len() != nonces.len());
++        windows += u32::from(nonces.len() > 1);
++        let who = match nonces.first() { None => "nobody", Some(n) if *n == base => "answered-again", Some(n) if *n == base + 1 => "waiting", Some(_) => "newer" };
++        *sums.entry(who.into()).or_default() += 1;
++        for pool in pools { pool.close().await; }
++        for _ in 0..5 { age_stored_attempts(&pool).await; }
++    }
++    println!("VERIFY two-processes rounds=80 answered={sums:?} same_message_twice={twice} two_answers_in_one_window={windows}");
++    assert_eq!((twice, windows), (0, 0));
++    db.close().await.unwrap();
++}
