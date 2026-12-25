@@ -638,17 +638,14 @@ or was cancelled, and `handled` is every other flow, including timely policy or 
 confirmed after 3 seconds, so a command that succeeded but acknowledged late reads `handled` and
 `missed_3s_deadline`, never `errored`. A flow whose callback task could not be admitted never
 ran, so it counts `errored` and `missed_3s_deadline`. Silent Help refusals for a different guild
-or application are excluded. A repeated `/help` callback that Discord refuses as already answered
-(`already_answered` in the log) counts in none of the three. This excludes only the refused attempt:
-an earlier attempt keeps its own count, unless the process died before recording it or before a scrape.
+or application are excluded.
 
-These series count attempts, so one `/help` can count more than once. After a crash or a reconnect
-Discord can repeat a `/help` that the bot already answered. The bot answers again, and Discord
-refuses that second callback because the member has a reply. The refused attempt counts `errored` and
-`missed_3s_deadline`, although nobody missed a reply. The first attempt keeps its own count, unless
-the process died before recording it or before a scrape. In the log, both attempts have the same
-`interaction_id`, and the refused one normally ends as `failed` with `help_delivery`. That class
-alone does not prove a repeat, because a lost reply logs it too.
+After a crash or a reconnect Discord can repeat a `/help` that the bot already answered. The bot
+answers again, because the first reply may be lost. If Discord refuses that callback because the
+member already has a reply, the attempt counts in none of the three. The first attempt keeps its own
+count, unless the process died before recording it or before a scrape, so such a use can go
+uncounted. A repeat that never reaches Discord still counts `errored` and `missed_3s_deadline`. The
+[logging contract](logging.md#member-visible-references) names the outcome of each case.
 
 The optloop reads authenticated `/ops/metrics` and reports `errored / (handled + errored)`
 when the denominator is nonzero. Ack p95 is the first histogram bucket's upper bound
