@@ -31,6 +31,7 @@ pub struct MemberAccess {
     owner: bool,
     permissions: u64,
     voice_eligible: bool,
+    guild_roles: HashSet<u64>,
     pub role_ids: Vec<String>,
 }
 
@@ -47,6 +48,14 @@ impl MemberAccess {
     #[must_use]
     pub fn permissions(&self) -> u64 {
         self.permissions
+    }
+
+    /// Whether the server still has this role.
+    #[must_use]
+    pub fn guild_has_role(&self, role_id: &str) -> bool {
+        role_id
+            .parse()
+            .is_ok_and(|role| self.guild_roles.contains(&role))
     }
 
     fn from_json(
@@ -87,6 +96,7 @@ impl MemberAccess {
                         .is_ok_and(|until| until <= OffsetDateTime::now_utc()),
                     _ => false,
                 },
+            guild_roles: role_permissions.into_keys().collect(),
             role_ids,
         })
     }

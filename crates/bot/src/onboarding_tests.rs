@@ -157,6 +157,8 @@ struct DiscordState {
     /// Role id whose grant/revoke answers 403 while every other role write
     /// succeeds, for partial-failure tests.
     fail_role: Option<String>,
+    /// Role id that the server no longer has.
+    deleted_role: Option<String>,
     member_reads: usize,
     reject_member_read: Option<usize>,
     reject_next_reply: bool,
@@ -175,6 +177,7 @@ async fn discord(state: Arc<Mutex<DiscordState>>) -> MockRest {
             ("GET", "/guilds/22/roles") => {
                 let mut roles = vec![json!({"id":"22","permissions":"1051648"}), json!({"id":"77","permissions":"0"})];
                 roles.extend(GAME_PICKS.iter().chain(PLATFORM_PICKS.iter()).map(|pick| json!({"id":pick.role_id,"permissions":"0"})));
+                roles.retain(|role| role["id"].as_str() != state.deleted_role.as_deref());
                 ScriptedResponse::json(200, Value::Array(roles))
             }
             ("GET", path) if path.starts_with("/guilds/22/members/") => {
@@ -210,6 +213,9 @@ async fn discord(state: Arc<Mutex<DiscordState>>) -> MockRest {
                 if state.reject_roles { return ScriptedResponse::status(403); }
                 let role = path.rsplit('/').next().unwrap();
                 if state.fail_role.as_deref() == Some(role) { return ScriptedResponse::status(403); }
+                if state.deleted_role.as_deref() == Some(role) {
+                    return ScriptedResponse::json(404, json!({"code":10011,"message":"Unknown Role"}));
+                }
                 if request.method == "PUT" { state.roles.insert(role.to_owned()); } else { state.roles.remove(role); }
                 ScriptedResponse::status(204)
             }
@@ -1539,6 +1545,57 @@ async fn onboarding_runtime_partial_game_failure_commits_only_applied_grants() {
             .await
             .unwrap();
         assert_eq!(db.count(EVENT_GAME_ROLES_SELECTED).await, 0);
+    })
+    .catch_unwind()
+    .await;
+    db.close().await;
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+/// An admin deleted the role of a game that the menu still offers.
+#[tokio::test]
+async fn onboarding_runtime_deleted_game_role_leaves_the_other_choices_alone() {
+    let db = TestSchema::new().await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let state = Arc::new(Mutex::new(DiscordState {
+            deleted_role: Some(role_id_of("shooters")),
+            roles: HashSet::from([role_id_of("retro")]),
+            ..Default::default()
+        }));
+        let mock = discord(state.clone()).await;
+        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
+        let wanted = HashSet::from([role_id_of("survival"), role_id_of("horror")]);
+        let said = || {
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            reply["content"].as_str().unwrap().to_owned()
+        };
+
+        let choice = component(GAME_SELECT_ID, &["shooters", "survival", "horror"]);
+        runtime.handle(choice, NOW).await.unwrap();
+        assert_eq!(state.lock().unwrap().roles, wanted, "{}", said());
+        assert!(said().starts_with("Done."), "{}", said());
+        assert!(
+            said().contains("Shooters is no longer available"),
+            "{}",
+            said()
+        );
+        let recorded = [r#"{"picks":["survival","horror"]}"#];
+        assert_eq!(selected_picks(&db).await, recorded);
+
+        // On its own it is not an empty choice, which would clear every game.
+        let choice = component(GAME_SELECT_ID, &["shooters"]);
+        runtime.handle(choice, NOW + 1).await.unwrap();
+        assert_eq!(state.lock().unwrap().roles, wanted, "{}", said());
+        assert!(
+            said().contains("Shooters is no longer available"),
+            "{}",
+            said()
+        );
+        assert!(said().contains("Nothing was changed"), "{}", said());
+        assert_eq!(selected_picks(&db).await, recorded);
     })
     .catch_unwind()
     .await;
