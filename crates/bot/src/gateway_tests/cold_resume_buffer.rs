@@ -113,6 +113,9 @@ struct World {
     slow_acks: Duration,
     /// The bot's calls to Discord share one lane, as in production.
     one_lane: bool,
+    /// What a process that died had claimed of the lane stays claimed for a minute. The
+    /// tests do not wait for that, so the next one gets another lane.
+    crashes: usize,
 }
 
 impl World {
@@ -588,6 +591,16 @@ impl Memory {
     }
 }
 
+/// The lane belongs to a bot token. All tests share the table of lanes, so each has a token
+/// of its own.
+fn lane_token(db: &TestDb, discord: &Discord) -> String {
+    format!("{}-{}", db.schema, discord.see(|world| world.crashes))
+}
+
+fn send_lane(db: &TestDb, discord: &Discord) -> PgSendAdmission {
+    PgSendAdmission::new(db.pool.clone(), &lane_token(db, discord)).unwrap()
+}
+
 struct Bot {
     runner: JoinHandle<Result<(), sqlx::Error>>,
     state: Arc<RwLock<GatewayState>>,
@@ -627,8 +640,8 @@ impl Bot {
             if !discord.see(|world| world.one_lane) {
                 return ActionExecutor::with_proxy(TOKEN.into(), origin).unwrap();
             }
-            let lane = PgSendAdmission::new(db.pool.clone(), TOKEN).unwrap();
-            ActionExecutor::with_admission(TOKEN.into(), origin, Arc::new(lane)).unwrap()
+            let lane = Arc::new(send_lane(db, discord));
+            ActionExecutor::with_admission(lane_token(db, discord), origin, lane).unwrap()
         };
         let interactions = Arc::new(InteractionRuntime::with_router(
             InteractionRouter::new(gates),
@@ -981,6 +994,7 @@ impl Down {
     async fn crash<const N: usize>(&self, bot: Bot, holds: [Transaction; N]) {
         bot.runner.abort();
         let _ = bot.runner.await;
+        self.discord.change(|world| world.crashes += 1);
         for mut hold in holds {
             let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(&mut *hold)
@@ -1676,54 +1690,65 @@ async fn a_press_behind_a_late_answer_is_still_answered() {
 /// new one. It dies `after` the last press. The new presses are done by then, as they
 /// would be without the old ones: nobody is told "thinking" and then nothing.
 async fn new_presses_outlive_a_crash(old: u64, stuck: bool) {
-    for after in [500, 1_500, 3_500].map(Duration::from_millis) {
-        let down = Down::alone().await;
-        down.only_these_presses();
-        // The first old press cannot finish, or nothing is in its way.
-        let unfinished = down.hold_rsvp(if stuck { 301 } else { 999 }).await;
-        let memory = Memory::cold(&down.db);
-        let (bot, hold) = down.start_with_saves_held(&memory).await;
-        down.discord.change(|world| {
-            world.press(0, 301..=301);
-            world.press(0, 311..=309 + old);
-        });
-        hold.rollback().await.unwrap();
-        until("the new session", || down.discord.identifies() == 2).await;
-        down.discord.change(|world| world.press(1, 302..=302));
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        down.discord.change(|world| world.press(1, 303..=303));
-        tokio::time::sleep(after).await;
-        let case = format!("{old} old, stuck {stuck}, dies after {after:?}");
-        let before = down.rsvps().await;
-        down.crash(bot, [unfinished]).await;
-        let kept = down.rsvps().await;
-        eprintln!(
-            "TRACE {case}: saved {before:?} answers {:?}",
-            answers(&down.rest)
-        );
-        for id in [302, 303] {
-            assert_eq!(kept.get(&id), Some(&1), "{case}: {id} is saved once");
-            assert_eq!(answers(&down.rest)[&id], (1, vec![SAVED]), "{case}: {id}");
-        }
-        let memory = Memory::cold(&down.db);
-        let bot = down.start(&memory).await;
-        memory.recovered().await;
-        down.discord.change(|world| {
-            let session = world.sessions.len() - 1;
-            world.press(session, FRESH);
-        });
-        down.answered(FRESH).await;
-        let saved = down.rsvps().await;
-        assert!(
-            saved.values().all(|writes| *writes == 1),
-            "{case}: {saved:?}"
-        );
-        for id in [302, 303] {
-            assert_eq!(answers(&down.rest)[&id].1, [SAVED], "{case}: {id}");
-        }
-        bot.stop().await;
-        down.close().await;
+    for after in [500, 1_500, 3_500] {
+        new_presses_outlive_this_crash(old, stuck, Duration::ZERO, after).await;
     }
+}
+
+/// `slow_acks`: the bot's calls share one lane, and Discord takes this long to accept an
+/// acknowledgement.
+async fn new_presses_outlive_this_crash(old: u64, stuck: bool, slow_acks: Duration, after: u64) {
+    let after = Duration::from_millis(after);
+    let down = Down::alone().await;
+    down.only_these_presses();
+    down.discord.change(|world| {
+        world.one_lane = !slow_acks.is_zero();
+        world.slow_acks = slow_acks;
+    });
+    // The first old press cannot finish, or nothing is in its way.
+    let unfinished = down.hold_rsvp(if stuck { 301 } else { 999 }).await;
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.discord.change(|world| {
+        world.press(0, 301..=301);
+        world.press(0, 311..=309 + old);
+    });
+    hold.rollback().await.unwrap();
+    until("the new session", || down.discord.identifies() == 2).await;
+    down.discord.change(|world| world.press(1, 302..=302));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    down.discord.change(|world| world.press(1, 303..=303));
+    tokio::time::sleep(after).await;
+    let case = format!("{old} old, stuck {stuck}, slow {slow_acks:?}, dies after {after:?}");
+    let before = down.rsvps().await;
+    down.crash(bot, [unfinished]).await;
+    let kept = down.rsvps().await;
+    eprintln!(
+        "TRACE {case}: saved {before:?} answers {:?}",
+        answers(&down.rest)
+    );
+    for id in [302, 303] {
+        assert_eq!(kept.get(&id), Some(&1), "{case}: {id} is saved once");
+        assert_eq!(answers(&down.rest)[&id], (1, vec![SAVED]), "{case}: {id}");
+    }
+    let memory = Memory::cold(&down.db);
+    let bot = down.start(&memory).await;
+    memory.recovered().await;
+    down.discord.change(|world| {
+        let session = world.sessions.len() - 1;
+        world.press(session, FRESH);
+    });
+    down.answered(FRESH).await;
+    let saved = down.rsvps().await;
+    assert!(
+        saved.values().all(|writes| *writes == 1),
+        "{case}: {saved:?}"
+    );
+    for id in [302, 303] {
+        assert_eq!(answers(&down.rest)[&id].1, [SAVED], "{case}: {id}");
+    }
+    bot.stop().await;
+    down.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1746,8 +1771,17 @@ async fn new_presses_outlive_a_crash_behind_six_old_presses_and_a_stuck_one() {
     new_presses_outlive_a_crash(6, true).await;
 }
 
+/// The old presses still wait for their acknowledgements when the new ones come. None of
+/// them may take the lane from a new RSVP that is acknowledged and not saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_presses_outlive_a_crash_with_a_slow_lane() {
+    for old in [1, 6, 12] {
+        new_presses_outlive_this_crash(old, false, Duration::from_millis(150), 900).await;
+    }
+}
+
 /// The bot's calls share one lane, and Discord is slow. Old presses that still wait for
-/// their acknowledgement let a new one go first, and still get theirs in time.
+/// their acknowledgement let new ones go first, and still get theirs in time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_press_goes_before_old_acknowledgements() {
     let down = Down::alone().await;
@@ -1758,27 +1792,28 @@ async fn a_new_press_goes_before_old_acknowledgements() {
     });
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
-    down.discord.change(|world| world.press(0, 311..=316));
+    down.discord.change(|world| world.press(0, 311..=315));
     hold.rollback().await.unwrap();
     until("the new session", || down.discord.identifies() == 2).await;
-    down.discord.change(|world| world.press(1, 302..=302));
-    down.answered(302..=302).await;
-    down.answered(311..=316).await;
+    // Together they keep the bot busy for more than a second.
+    down.discord.change(|world| world.press(1, 302..=303));
+    down.answered(302..=303).await;
+    down.answered(311..=315).await;
     down.acknowledged_in_time();
     let pressed = down.discord.see(|world| world.offered_at[&302]);
     let sent = answering(&down.rest);
     let is_ack = |request: &RestRequest| request.path.ends_with("/callback");
     let (_, reply) = sent
         .iter()
-        .find(|(id, r)| *id == 302 && !is_ack(r))
+        .find(|(id, r)| *id == 303 && !is_ack(r))
         .unwrap();
     let between = sent.iter().filter(|(id, request)| {
-        *id != 302
+        *id > 303
             && is_ack(request)
             && request.received_at > pressed
             && request.received_at < reply.received_at
     });
-    // One can already be on its way when the new press arrives.
+    // One can already be on its way when the new ones arrive.
     assert!(between.count() <= 1);
     bot.stop().await;
     down.close().await;
@@ -1895,7 +1930,7 @@ async fn a_press_that_waited_uses_the_lane_only_until_discord_forgets_it() {
             world.press_with_resumed = false;
         });
         let memory = Memory::cold(&down.db);
-        let lane = PgSendAdmission::new(down.db.pool.clone(), TOKEN).unwrap();
+        let lane = send_lane(&down.db, &down.discord);
         let mut held = None;
         let (bot, made) = down
             .presses_wait_for_the_new_session(&memory, Duration::from_millis(2_500), async || {
