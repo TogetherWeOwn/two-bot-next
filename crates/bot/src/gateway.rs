@@ -880,6 +880,8 @@ enum ColdResume {
         /// after a full queue paused reading, more is on its way. `None`: not asked.
         answers: Option<u8>,
         asked: tokio::time::Instant,
+        /// When twilight sent the last heartbeat of its own that `answers` counts.
+        twilights: Option<std::time::Instant>,
     },
 }
 
@@ -913,6 +915,7 @@ impl ColdResume {
                 after,
                 answers: None,
                 asked: now,
+                twilights: None,
             };
         }
         true
@@ -930,26 +933,54 @@ impl ColdResume {
 
     /// Ask Discord, by heartbeat, to mark the end of what it has sent.
     fn ask(&mut self, shard: &Shard) {
-        if let Self::CatchingUp {
-            answers: answers @ None,
-            asked,
-            ..
-        } = self
-        {
+        let latency = shard.latency();
+        self.twilight_asked(latency.sent());
+        if self.asks(latency.sent(), latency.received().is_none()) {
             let sequence = shard.session().map(twilight_gateway::Session::sequence);
             let heartbeat = serde_json::json!({ "op": 1, "d": sequence });
             // A closed channel means a closed shard, which ends the loop.
             let _ = shard.sender().send(heartbeat.to_string());
-            let latency = shard.latency();
-            let twilights = latency.sent().is_some() && latency.received().is_none();
-            *answers = Some(1 + u8::from(twilights));
-            *asked = tokio::time::Instant::now();
+        }
+    }
+
+    /// Whether to ask now. Twilight sends heartbeats of its own, the last one at
+    /// `sent`, which can still be `unanswered`.
+    fn asks(&mut self, sent: Option<std::time::Instant>, unanswered: bool) -> bool {
+        let Self::CatchingUp {
+            answers: answers @ None,
+            asked,
+            twilights,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        *answers = Some(1 + u8::from(sent.is_some() && unanswered));
+        *asked = tokio::time::Instant::now();
+        *twilights = sent;
+        true
+    }
+
+    /// Answers look alike, so one to a heartbeat that twilight sent after ours must
+    /// be read too. Otherwise it would pass for the answer to our next one.
+    fn twilight_asked(&mut self, sent: Option<std::time::Instant>) {
+        if let Self::CatchingUp {
+            answers: Some(answers),
+            twilights,
+            ..
+        } = self
+        {
+            if sent.is_some() && *twilights != sent {
+                *twilights = sent;
+                *answers += 1;
+            }
         }
     }
 
     /// An answer that took long to reach has as much behind it, so ask again.
     /// Past `until` nothing holds reception up any more, and one answer is enough.
-    fn heartbeat_answered(&mut self) {
+    fn heartbeat_answered(&mut self, sent: Option<std::time::Instant>) {
+        self.twilight_asked(sent);
         if let Self::CatchingUp {
             until,
             answers,
@@ -2579,7 +2610,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                         }
                         if header.op == 11 {
-                            if let Some(resume) = bootstrap.as_mut() { resume.heartbeat_answered(); }
+                            if let Some(resume) = bootstrap.as_mut() { resume.heartbeat_answered(shard.latency().sent()); }
                         }
                         if header.op == 11 && liveness.confirmed.load(Ordering::Acquire) {
                             let now_ms = two_bot_core::funnel::now_millis_for_test();
@@ -4166,6 +4197,27 @@ mod tests {
             assert_eq!(*state.read().await, GatewayState::Armed);
             assert_eq!(state.read().await.status(), ComponentStatus::Starting);
         }
+    }
+
+    /// Twilight's heartbeat goes out while the answer to ours is late, so there is one
+    /// more answer to read before the one that marks the end.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_twilights_heartbeat_does_not_mark_the_end() {
+        let (save, saved) = tokio::sync::oneshot::channel();
+        let mut resume = ColdResume::new(saved);
+        save.send(()).unwrap();
+        assert!(resume.saved().await);
+        assert!(resume.asks(None, true));
+        let twilights = Some(std::time::Instant::now());
+        tokio::time::advance(2 * COLD_RESUME_BEHIND).await;
+        for _ in 0..2 {
+            resume.heartbeat_answered(twilights);
+            // Asks once: after the last answer that is under way, which was late.
+            resume.asks(twilights, false);
+            assert!(resume.read_until().is_none(), "more is under way");
+        }
+        resume.heartbeat_answered(twilights);
+        assert!(resume.read_until().is_some());
     }
 
     #[tokio::test]
