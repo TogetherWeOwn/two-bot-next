@@ -4248,6 +4248,10 @@ newer post is the sticky already, the bot only deletes the old one. Otherwise
 | `orphans` and message IDs | The delete of these messages. The last one lifts the lock, also after a restart. After a 403, delete them by hand and run `/sticky` |
 | Empty, or anything else for more than a minute | An administrator. A post may be in the channel that the bot does not know, because it got no clear answer or stopped before it could save the post. Delete the newer copy by hand and run `/sticky` again |
 
+If the database does not say whether it gave the bot a claim, nothing was posted under it.
+The bot gives that claim back once the database answers, and then posts the sticky. Only a
+stop of the bot before that leaves the claim to an administrator.
+
 `/sticky` lifts both locks at once. Builds from before this lock do not know `orphans`: they
 keep the sticky locked until `/sticky`.
 
@@ -4328,7 +4332,7 @@ does not prove a live binding.
 Use literal `durable gateway failed; checkpoint unchanged, readiness unavailable`
 (no underlying SQL error), `periodic job failed` (`job`, `error_class=database`),
 and `sticky lookup failed; skipping activity` /
-`sticky claim failed; skipping activity` (`reason`, a fixed database class
+`sticky claim failed; giving it back before another try` (`reason`, a fixed database class
 from `crates/bot/src/db_log.rs` such as `pool_timeout` or `connection`).
 The informational
 `jobs` readiness object records `last_error_class`, `consecutive_failures` and

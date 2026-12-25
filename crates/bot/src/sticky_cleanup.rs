@@ -34,9 +34,10 @@ const DATABASE_PAUSE: Duration = Duration::from_secs(60);
 /// The task looks at the table at least this often. A row can come from a scheduled job, or
 /// from the last save of a process that has stopped.
 const LOOK_AGAIN: Duration = Duration::from_secs(15);
-/// Pause before the bot asks the database again what became of a posted sticky. It doubles up
-/// to the second value.
-const SAVE_PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
+/// Pause before the bot asks the database again what became of a claim or a posted sticky. It
+/// doubles up to the second value.
+pub(crate) const SAVE_PAUSE: (Duration, Duration) =
+    (Duration::from_secs(1), Duration::from_secs(60));
 
 pub(crate) struct StickyCleanup {
     pool: PgPool,

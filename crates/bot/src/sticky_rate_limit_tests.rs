@@ -284,6 +284,37 @@ async fn a_change_during_the_limit_ends_or_replaces_the_wait() {
     tokio::join!(removed, replaced, stopped);
 }
 
+/// Meanwhile an attempt ends that had lost the sticky before. Nobody knows whether it posted.
+#[tokio::test]
+async fn a_limit_never_ends_the_lock_of_an_unknown_post() {
+    let locked = async || {
+        let world = World::new([rate_limited(1.0)]).await;
+        let unknown = async {
+            let posted = || world.posts().len() == 1;
+            wait_for_timeout(posted, "the post", SETTLED).await;
+            store::mark_sticky_delivery_uncertain(
+                world.pool(),
+                super::GUILD_S,
+                super::CHANNEL_S,
+                "older",
+            )
+            .await
+            .unwrap();
+        };
+        tokio::join!(world.say_when_due(), unknown);
+        world
+    };
+    let nobody_looks = async {
+        locked().await.end(&["rules", "chat"], 1).await;
+    };
+    let after_a_look = async {
+        let world = locked().await;
+        put_sticky(world.pool(), "new rules").await;
+        world.end(&["chat", "new rules"], 2).await;
+    };
+    tokio::join!(nobody_looks, after_a_look);
+}
+
 #[tokio::test]
 async fn a_refusal_or_an_unclear_answer_is_not_tried_again() {
     let answers = [(403, false), (400, false), (404, false), (500, true)];
