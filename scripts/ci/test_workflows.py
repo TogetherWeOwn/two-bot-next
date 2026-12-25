@@ -272,6 +272,67 @@ class WorkflowRuleTests(unittest.TestCase):
         for check in re.findall(r'"([^"]+)"', required):
             self.assertIn(check, names, f"ci.yml has no job named {check!r}; music deploys could never admit")
 
+    def test_music_deploys_refuse_a_commit_that_loses_saved_queues(self):
+        guard = self.workflows["deploy-music-production.yml"]["jobs"]["guard"]["steps"][0]["run"]
+        floor = "42672a4ca8310d3bf000183af439db2499ac66b1"  # both halves of the saved queue: Worker #3365, player #3366
+        older, newer = "d9347bda896f5139b7eb390fa7add2a5e20c8e09", "a" * 40
+        base, unread = "repos/o/r", None
+        # GitHub's answers by path. A path without one fails the way `gh api` does.
+        stub = f"""#!{sys.executable}
+import json, os, sys
+answers = json.loads(os.environ["ANSWERS"])
+print(sys.argv[-1], file=open(os.environ["ASKED"], "a"))
+sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[sys.argv[-1]]))
+"""
+
+        def green(sha):
+            run = {"id": 7, "run_number": 1, "event": "push", "head_sha": sha, "status": "completed",
+                   "conclusion": "success", "check_suite_id": 9, "run_attempt": 1}
+            answers = {f"{base}/compare/{sha}...main?per_page=1": {"status": "ahead"},
+                       f"{base}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100": {"workflow_runs": [run]},
+                       f"{base}/actions/runs/7": run}
+            jobs = []
+            for number, name in enumerate(("Check", "worker check"), 1):
+                job = {"name": name, "head_sha": sha, "conclusion": "success"}
+                jobs.append(job | {"run_attempt": 1, "check_run_url": f"https://api.github.com/{base}/check-runs/{number}"})
+                answers[f"{base}/check-runs/{number}"] = job | {"check_suite": {"id": 9}, "app": {"id": 15368}}
+            answers[f"{base}/actions/runs/7/attempts/1/jobs?per_page=100&page=1"] = {"jobs": jobs}
+            for environment in ("staging", "production"):
+                answers[f"{base}/environments/{environment}"] = {
+                    "protection_rules": [{"type": "required_reviewers", "reviewers": [{}]}],
+                    "deployment_branch_policy": {"custom_branch_policies": True}}
+                answers[f"{base}/environments/{environment}/deployment-branch-policies"] = {"branch_policies": [{"name": "main"}]}
+            return answers
+
+        deploys = ("release", "staging", "production")
+        cases = [(action, sha, answer, reason) for action in deploys for sha, answer, reason in (
+            (floor, {"status": "identical"}, None),
+            (newer, {"status": "ahead"}, None),
+            (older, {"status": "behind"}, "loses saved queues"),
+            (newer, {"status": "diverged"}, "loses saved queues"),
+            (newer, {}, "loses saved queues"),
+            (newer, unread, "failing closed"),
+        )]
+        # These upload no older player, and a drain must work whatever production serves.
+        cases += [(action, older, unread, None) for action in ("drain", "catalogue-staging", "catalogue-production")]
+        for action, sha, answer, reason in cases:
+            with self.subTest(action=action, sha=sha, answer=answer), tempfile.TemporaryDirectory() as directory:
+                temp = Path(directory)
+                (temp / "gh").write_text(stub)
+                (temp / "gh").chmod(0o755)
+                (temp / "output").touch()
+                compared = f"{base}/compare/{floor}...{sha}?per_page=1"
+                env = {"PATH": f"{temp}:/usr/bin:/bin", "GITHUB_REPOSITORY": "o/r", "GITHUB_REF": "refs/heads/main",
+                       "GITHUB_REF_PROTECTED": "true", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(temp / "output"),
+                       "SHA": sha, "ACTION": action, "STAGING_INTERACTIONS": "false", "ASKED": str(temp / "asked"),
+                       "ANSWERS": json.dumps(green(sha) | {compared: answer})}
+                run = subprocess.run([sys.executable, "-c", guard], env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 1 if reason else 0, run.stdout + run.stderr)
+                # Every later job checks out this output, so a refusal must leave it unset.
+                self.assertEqual(f"sha={sha}\n" in (temp / "output").read_text(), not reason)
+                self.assertIn(reason or "", run.stdout)
+                self.assertEqual(compared in (temp / "asked").read_text(), action in deploys)
+
     def test_music_deploys_never_run_install_scripts(self):
         for name in ("deploy-music-production.yml", "deploy-music-staging.yml", "music-staging-b3-probe.yml"):
             for job in self.workflows[name]["jobs"].values():
