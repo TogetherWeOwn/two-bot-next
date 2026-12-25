@@ -227,3 +227,97 @@ async fn a_burst_with_nothing_else_to_do_needs_no_timer_tick() {
         started.elapsed()
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn attendance_repair_runs_on_time_during_slow_db_flood() {
+    let (live, store, http, _) = fixture();
+    store.ev_bindings.lock().unwrap().push(EventVoiceBinding {
+        channel: EVENT_ROOM,
+        event_id: "event".to_owned(),
+        instance: OffsetDateTime::UNIX_EPOCH,
+    });
+    let attendance = Arc::clone(&store.attendance);
+    {
+        let mut att = attendance.lock().unwrap();
+        att.write_delay = Some(Duration::from_millis(10));
+        att.write_errors.push_back(StoreError::Unavailable);
+    }
+    let mut worker = GuildRoomWorker::load(live.clone(), store, http).await.unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(ActorCommand::EventVoicePresence {
+        member_id: MEMBER,
+        previous: None,
+        current: Some(EVENT_ROOM),
+    })
+    .unwrap();
+    for offset in 0..13_500u64 {
+        tx.send(ActorCommand::EventVoicePresence {
+            member_id: CHURN_BASE + offset,
+            previous: None,
+            current: Some(900),
+        })
+        .unwrap();
+    }
+    let started = tokio::time::Instant::now();
+    let handle = tokio::spawn(async move {
+        run_actor(&mut worker, rx, Duration::from_millis(250)).await;
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    live.voice_update(MEMBER, Some(EVENT_ROOM), Some(false));
+    tokio::time::sleep(Duration::from_secs(130)).await;
+    let (repaired_member, repairs) = {
+        let att = attendance.lock().unwrap();
+        let repairs: Vec<Duration> = att
+            .repair_at
+            .iter()
+            .map(|at| at.saturating_duration_since(started))
+            .collect();
+        (att.open.contains(&MEMBER), repairs)
+    };
+    attendance.lock().unwrap().write_delay = None;
+    drop(tx);
+    handle.await.unwrap();
+    assert!(
+        repaired_member,
+        "failed attendance write must heal during a 10 ms flood; repairs: {repairs:?}"
+    );
+    assert!(
+        repairs.len() >= 3,
+        "60-second attendance repair must run on time during a 130 s flood; got {repairs:?}"
+    );
+    assert!(
+        repairs[0] <= Duration::from_secs(2),
+        "first repair waited too long: {:?}",
+        repairs[0]
+    );
+    for pair in repairs.windows(2) {
+        let gap = pair[1].saturating_sub(pair[0]);
+        assert!(
+            gap <= Duration::from_secs(62),
+            "repair interval exceeded 62 s ({gap:?}) across {repairs:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fast_inbox_flood_still_runs_due_timer_and_maintenance() {
+    let (live, store, http, _) = fixture();
+    let creators = Arc::clone(&store.creators);
+    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+    creators.lock().unwrap().push(CreatorChannel::new(GUILD, 201));
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(ActorCommand::RefreshCreators).unwrap();
+    send_churn(&tx, CHURN_BASE, 64);
+    let (probe_tx, probe_rx) = oneshot::channel();
+    tx.send(ActorCommand::CreatorsProbe(probe_tx)).unwrap();
+    let found = tokio::select! {
+        () = run_actor(&mut worker, rx, Duration::from_millis(250)) => {
+            panic!("the actor stopped");
+        }
+        ids = probe_rx => ids.expect("creators probe reply"),
+    };
+    assert!(
+        found.contains(&201),
+        "maintenance must merge the refreshed creator during a fast inbox flood: {found:?}"
+    );
+}
