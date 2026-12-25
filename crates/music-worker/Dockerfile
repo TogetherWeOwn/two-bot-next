@@ -41,6 +41,10 @@ COPY crates/music-worker/native/dave_proposal_list_test.cc /native-patches/
 RUN g++ -std=c++17 -I/opt/dave/include -I/opt/dave/include/mlspp /native-patches/dave_proposal_list_test.cc -o dave-proposal-list-test \
         -L/opt/dave/lib -L/opt/dave/lib64 -ldave -lmlspp -lbytes -lhpke -ltls_syntax -lssl -lcrypto \
     && LD_LIBRARY_PATH=/opt/dave/lib ./dave-proposal-list-test
+COPY crates/music-worker/native/dave_vacated_leaf_test.cc /native-patches/
+RUN g++ -std=c++17 -I/opt/dave/include -I/opt/dave/include/mlspp /native-patches/dave_vacated_leaf_test.cc -o dave-vacated-leaf-test \
+        -L/opt/dave/lib -L/opt/dave/lib64 -ldave -lmlspp -lbytes -lhpke -ltls_syntax -lssl -lcrypto \
+    && LD_LIBRARY_PATH=/opt/dave/lib ./dave-vacated-leaf-test
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS base
 
