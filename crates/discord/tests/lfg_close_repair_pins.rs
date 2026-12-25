@@ -209,6 +209,10 @@ impl Fixture {
                 .expect("seed retained member"),
                 SignupOutcome::Joined
             );
+            // The message already shows this member.
+            store::clear_lfg_close_refresh(self.db.pool(), &row.guild_id, &row.id)
+                .await
+                .expect("seed shown roster");
         }
     }
 
