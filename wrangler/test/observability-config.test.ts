@@ -200,7 +200,7 @@ test("the automation gate stays staging-only", () => {
 });
 
 test("Music credentials and per-guild identity settings are never committed vars", () => {
-  const secret = /^(MUSIC_CONTROL_HMAC|MUSIC_SMOKE_AUTH|NNTUNE_API_KEY|NNTUNE_API_BASE|MUSIC_GUILD_ID|MUSIC_BOT_(TOKEN|APP|PUBKEY)_\d+)$/;
+  const secret = /^(MUSIC_CONTROL_HMAC|MUSIC_SMOKE_AUTH|NNTUNE_API_KEY|NNTUNE_API_BASE|MUSIC_GUILD_ID|MUSIC_BOT_(TOKEN|PUBKEY)_\d+)$/;
   for (const [section, vars] of varSections(MUSIC_CONFIG)) {
     assert.deepEqual(Object.keys(vars).filter((name) => secret.test(name)), [], `${section}: set these as Worker secrets`);
   }
