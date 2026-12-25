@@ -1367,6 +1367,61 @@ pub async fn claim_history(
     Ok(claimed.rows_affected() == 1)
 }
 
+/// How far the search for the message of a giveaway or LFG post came before a restart.
+pub async fn search_progress(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    id: &str,
+) -> Result<Option<u64>, sqlx::Error> {
+    let newest: Option<Option<String>> =
+        sqlx::query_scalar("SELECT reason FROM automation_audit_log WHERE id = $1")
+            .bind(progress_key(guild_id, id))
+            .fetch_optional(pool)
+            .await?;
+    Ok(newest.flatten().and_then(|newest| newest.parse().ok()))
+}
+
+/// Every message up to `newest` has been looked at.
+pub async fn save_search_progress(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    id: &str,
+    newest: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO automation_audit_log AS last
+                (id, guild_id, action, target_key, outcome, reason, created_at)
+         VALUES ($1, $2, 'history.progress', $3, 'searching', $4, clock_timestamp())
+         ON CONFLICT (id) DO UPDATE
+            SET reason = EXCLUDED.reason, created_at = EXCLUDED.created_at
+          WHERE last.reason::numeric < EXCLUDED.reason::numeric",
+    )
+    .bind(progress_key(guild_id, id))
+    .bind(guild_id)
+    .bind(id)
+    .bind(newest.to_string())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The search is over. A later one starts from the beginning.
+pub async fn clear_search_progress(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM automation_audit_log WHERE id = $1")
+        .bind(progress_key(guild_id, id))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+fn progress_key(guild_id: &str, id: &str) -> String {
+    format!("history.progress:{guild_id}:{id}")
+}
+
 async fn surface_audit(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     row: &GiveawayRow,

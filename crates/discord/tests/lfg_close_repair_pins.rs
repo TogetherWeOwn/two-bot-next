@@ -348,8 +348,8 @@ fn page_of(messages: &[Value], path: &str) -> ScriptedResponse {
 
 /// The bot stopped between Discord accepting the message and the save of its
 /// id. History returns no nonce here, because Discord does not promise one.
-/// The post is closed only when Discord says that the message is not there or
-/// that the bot may not look, and it is never posted again.
+/// The post is closed only when Discord shows that the message is not there, and it is
+/// never posted again.
 #[tokio::test]
 async fn a_lost_message_is_found_by_its_menu_and_never_posted_again() {
     let id = "lfg-97801";
@@ -359,13 +359,13 @@ async fn a_lost_message_is_found_by_its_menu_and_never_posted_again() {
         (
             "no Read Message History",
             ScriptedResponse::json(200, json!([])),
-            LfgStatus::Closed,
+            LfgStatus::Open,
             None,
         ),
         (
             "no View Channel",
             ScriptedResponse::status(403),
-            LfgStatus::Closed,
+            LfgStatus::Open,
             None,
         ),
         (
@@ -383,7 +383,7 @@ async fn a_lost_message_is_found_by_its_menu_and_never_posted_again() {
         let saved = f.saved(id).await;
         assert_eq!(saved.status, status, "{case}");
         assert_eq!(saved.message_id.as_deref(), message, "{case}");
-        if case == "outage" {
+        if (status, message) == (LfgStatus::Open, None) {
             f.pause().await;
             *f.history.lock().unwrap() = menu(id, BOT);
             f.tick(clock(), 20).await;
@@ -654,23 +654,23 @@ async fn a_search_without_a_result_is_made_again() {
     }
 }
 
-/// The message of a post that is over was never sent. The bot stops looking when Discord
-/// says so.
+/// The message of a post that is over was never sent, and nobody has written in its
+/// channel. The bot stops looking after four empty answers.
 #[tokio::test]
 async fn a_message_that_is_not_there_is_not_looked_for_again() {
     let f = Fixture::with_history(200, json!([])).await;
     f.seed(&post("lfg-97911", None, OLD)).await;
     *f.history.lock().unwrap() = ScriptedResponse::status(503);
     let mut reads = Vec::new();
-    for minute in 0..4 {
+    for minute in [0, 1, 2, 12, 32, 90] {
         f.tick(clock() + Duration::minutes(minute), 20).await;
         reads.push(f.reads());
         *f.history.lock().unwrap() = ScriptedResponse::json(200, json!([]));
         f.pause().await;
     }
-    assert_eq!(reads, [1, 2, 2, 2]);
+    assert_eq!(reads, [1, 2, 3, 4, 5, 5]);
     assert_eq!(f.saved("lfg-97911").await.status, LfgStatus::Closed);
-    assert_eq!(f.finish().await.len(), 2, "nothing but the reads");
+    assert_eq!(f.finish().await.len(), 5, "nothing but the reads");
 }
 
 /// Discord can refuse a second read of a channel for some seconds, and then every click
@@ -851,6 +851,30 @@ async fn a_worker_without_an_answer_does_not_undo_what_another_one_finds() {
     let edits = edits(&requests).into_iter();
     let edits: Vec<&str> = edits.map(|r| r.path.rsplit('/').next().unwrap()).collect();
     assert_eq!(edits, ["5001", "5002"], "the menu is off at once");
+}
+
+/// One worker saves that Discord gave no clear answer. Another one that started before
+/// that saves its older state later. The first one counts, or two workers would ask
+/// forever.
+#[tokio::test]
+async fn a_worker_that_knows_less_does_not_make_the_search_start_again() {
+    let f = Fixture::with_history(200, json!([])).await;
+    let id = "lfg-97973";
+    f.seed(&post(id, None, FAR)).await;
+    let later = clock() + Duration::minutes(10);
+    for (unclear, next_at) in [(2, later), (1, clock())] {
+        store::defer_lfg_search(f.db.pool(), GUILD, id, unclear, next_at)
+            .await
+            .expect("defer");
+    }
+    let state = store::get_lfg_close_refresh(f.db.pool(), GUILD, id).await;
+    let state = state.expect("read state").expect("post");
+    assert_eq!((state.attempts, state.next_at), (2, Some(later)));
+    f.tick(clock() + Duration::minutes(9), 20).await;
+    assert_eq!(f.reads(), 0);
+    f.tick(later, 20).await;
+    assert_eq!(f.reads(), 1);
+    f.finish().await;
 }
 
 /// Another worker has the lock of the post when its message is found. The bot does not

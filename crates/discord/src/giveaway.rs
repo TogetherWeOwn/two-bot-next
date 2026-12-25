@@ -37,7 +37,7 @@ use two_bot_core::{
 };
 
 use crate::{
-    own_messages::{Found, Look, OwnCard},
+    own_messages::{rest_after, Found, Look, OwnCard},
     ActionExecutor, CloseRefreshEdit, DiscordError,
 };
 
@@ -151,11 +151,11 @@ enum DrawError {
 static EFFECTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// This process's search for the entry message of a pending giveaway. After a
-/// restart it starts again from the saved giveaway and the channel.
+/// restart it goes on after the last page that said something.
 #[derive(Debug)]
 enum Search {
-    /// Not found so far. The next round reads the messages after `after`.
-    Looking { rounds: i32, after: Option<u64> },
+    /// Not found so far.
+    Looking(Looking),
     /// The message that was found. It stays here until it is attached, or
     /// closed because its giveaway has ended. A paused giveaway can wait.
     /// `failed` closing edits in a row did not work. The next one comes after
@@ -166,8 +166,18 @@ enum Search {
         rest: u32,
     },
     /// Nothing left to do. Only a restart or a lost reply leaves a giveaway
-    /// pending, so one answer is enough.
+    /// pending, so one clear answer is enough.
     Settled,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Looking {
+    rounds: i32,
+    /// The next round reads the messages after this one.
+    after: Option<u64>,
+    /// So many answers did not say whether the message is there.
+    unclear: i32,
+    rest_until: Instant,
 }
 
 #[derive(Debug)]
@@ -692,9 +702,12 @@ impl GiveawayRuntime {
     ) -> Result<(), GiveawayJobError> {
         let now = OffsetDateTime::now_utc();
         let (created_before, ended_after) = (now - CREATE_SETTLES, now - LOST_FOR);
+        let started = Instant::now();
         let so_far = searches.of.iter().map(|(id, search)| match search {
-            Search::Looking { rounds, .. } => (id.clone(), Some(*rounds)),
-            Search::Found { .. } | Search::Settled => (id.clone(), None),
+            Search::Looking(looking) if looking.rest_until <= started => {
+                (id.clone(), Some(looking.rounds))
+            }
+            _ => (id.clone(), None),
         });
         let next = store::next_lost_message(
             &self.pool,
@@ -706,28 +719,40 @@ impl GiveawayRuntime {
         let Some(row) = next.await? else {
             return Ok(());
         };
-        let (rounds, after) = match searches.of.get(&row.id) {
-            Some(Search::Looking { rounds, after }) => (*rounds, *after),
-            _ => (0, None),
+        let mut looking = match searches.of.get(&row.id) {
+            Some(Search::Looking(looking)) => *looking,
+            _ => Looking {
+                rounds: 0,
+                after: store::search_progress(&self.pool, guild, &row.id).await?,
+                unclear: 0,
+                rest_until: started,
+            },
         };
-        let rounds = rounds + 1;
         // Counted first, because the job's timeout can cut the read off.
-        let looking = Search::Looking { rounds, after };
-        searches.of.insert(row.id.clone(), looking);
+        looking.rounds += 1;
+        let search = Search::Looking(looking);
+        searches.of.insert(row.id.clone(), search);
         if !self.may_read_history(&row).await? {
             return Ok(());
         }
-        let search = match self.read_page(&row, after, &mut searches.bot).await {
+        let page = self.read_page(&row, looking.after, looking.unclear, &mut searches.bot);
+        let search = match page.await {
             Ok(Look::Found(message)) => Search::Found {
                 message,
                 failed: 0,
                 rest: 0,
             },
-            Ok(Look::Newer(newest)) => Search::Looking {
-                rounds,
-                after: Some(newest),
-            },
-            Ok(Look::Absent) | Err(DiscordError::Rejected(_)) => Search::Settled,
+            Ok(Look::Newer(newest)) => {
+                store::save_search_progress(&self.pool, guild, &row.id, newest).await?;
+                looking.after = Some(newest);
+                Search::Looking(looking)
+            }
+            Ok(Look::Unclear) | Err(DiscordError::Rejected(_)) => {
+                looking.unclear = looking.unclear.saturating_add(1);
+                looking.rest_until = started + rest_after(looking.unclear).unsigned_abs();
+                Search::Looking(looking)
+            }
+            Ok(Look::Absent) => Search::Settled,
             Err(error) => {
                 log_failure(
                     &row,
@@ -737,6 +762,9 @@ impl GiveawayRuntime {
                 return Err(rest_failure(error));
             }
         };
+        if !matches!(search, Search::Looking(_)) {
+            store::clear_search_progress(&self.pool, guild, &row.id).await?;
+        }
         searches.of.insert(row.id.clone(), search);
         Ok(())
     }
@@ -749,6 +777,7 @@ impl GiveawayRuntime {
         &self,
         row: &GiveawayRow,
         after: Option<u64>,
+        unclear: i32,
         known_bot: &mut Option<u64>,
     ) -> Result<Look, DiscordError> {
         let bot = match *known_bot {
@@ -763,12 +792,14 @@ impl GiveawayRuntime {
             channel_id: &row.channel_id,
             bot,
             since: row.created_at,
+            command: row.id.parse().ok(),
+            sent_within: CREATE_SETTLES,
             custom_id: entry_button(&row.id),
             nonce: create_nonce(&row.id),
         };
         let after = after.unwrap_or_else(|| card.start());
         let history = self.executor.messages_after(card.channel_id, after, false);
-        card.look(&history.await?, CREATE_SETTLES)
+        Ok(card.look(&history.await?, after, unclear))
     }
 
     /// Attach every found message, or close one whose giveaway has ended. A
@@ -874,7 +905,8 @@ impl GiveawayRuntime {
     }
 
     /// Whether a found message still has its button on. After a failed edit only
-    /// Discord knows that, because the edit can have worked.
+    /// Discord knows that, because the edit can have worked. An unclear answer is one
+    /// more failure.
     async fn still_open(
         &self,
         row: &GiveawayRow,
@@ -887,8 +919,12 @@ impl GiveawayRuntime {
         }
         tokio::time::sleep(SEARCH_PAUSE).await;
         let before = message.id.parse::<u64>().ok().map(|id| id - 1);
-        let look = self.read_page(row, before, bot).await?;
-        Ok(matches!(look, Look::Found(now) if !now.disabled))
+        let unclear = i32::try_from(failed).unwrap_or(i32::MAX) - 1;
+        match self.read_page(row, before, unclear, bot).await? {
+            Look::Found(now) => Ok(!now.disabled),
+            Look::Unclear => Err(DiscordError::Unavailable("unclear history".into())),
+            Look::Newer(_) | Look::Absent => Ok(false),
+        }
     }
 
     /// One due-scan tick: claim every due giveaway and draw under the claim,

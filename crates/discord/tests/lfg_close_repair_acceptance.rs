@@ -227,6 +227,22 @@ impl Fixture {
         result
     }
 
+    /// Three sweeps whose reads do not say whether the message is there. An empty or
+    /// broken history is also what a bot without permission gets. The next one counts.
+    async fn unclear_sweeps(&self, id: &str) {
+        for hour in 0..3 {
+            let at = clock() + Duration::hours(hour);
+            assert_eq!(self.tick(at, 20).await, 1);
+            assert_eq!(self.saved(id).await.status, LfgStatus::Open);
+            sqlx::raw_sql(
+                "UPDATE automation_audit_log SET created_at = created_at - interval '1 hour'",
+            )
+            .execute(self.db.pool())
+            .await
+            .expect("the last read was long ago");
+        }
+    }
+
     async fn tick(&self, at: OffsetDateTime, limit: usize) -> usize {
         self.tick_with(&self.executor, GUILD, BOT, at, limit)
             .await
@@ -385,12 +401,13 @@ async fn expiry_failed_edit_is_durable_and_retryable_after_restart() {
 async fn unreadable_orphan_history_never_authorizes_a_replacement_or_guessed_edit() {
     let f = Fixture::with_history(200, Some(json!([{"id": "5001", "nonce": "untrusted"}]))).await;
     f.seed(&post("repair-unreadable", None, FUTURE)).await;
-    let first = f.tick(clock(), 20).await;
+    f.unclear_sweeps("repair-unreadable").await;
+    let last = f.tick(clock() + Duration::hours(3), 20).await;
     let closed = f.saved("repair-unreadable").await;
     f.tick(clock() + Duration::days(1), 20).await;
     let after = f.saved("repair-unreadable").await;
     let requests = f.finish().await;
-    assert_eq!(first, 1);
+    assert_eq!(last, 1);
     assert_eq!(closed.status, LfgStatus::Closed);
     assert_eq!(closed.message_id, None);
     assert_eq!(after, closed);

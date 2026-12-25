@@ -801,7 +801,8 @@ async fn a_lost_entry_message_is_attached_or_left_to_staff() {
             request.method == "GET" && request.path.starts_with(&channel_path())
         };
         let count = mock.requests().iter().filter(looks).count();
-        assert_eq!(count, if case == "outage" { 2 } else { 1 }, "{case}");
+        let clear = matches!(case, "found" | "someone else's copy");
+        assert_eq!(count, if clear { 1 } else { 2 }, "{case}");
 
         *answers.lock().unwrap() = ScriptedResponse::json(200, card(&gid, "99"));
         let _ = giveaways.refresh(GUILD).await;
@@ -1585,10 +1586,11 @@ async fn a_restart_repeats_no_closing_edit() {
     fixture.close().await;
 }
 
-/// A bot without Read Message History gets an empty list. It reads the history
-/// once per start for an ended giveaway and changes nothing.
+/// A bot without Read Message History gets an empty list. It reads the history of an
+/// ended giveaway twice, because the first answer can be a mistake. Then it waits for ten
+/// minutes. It changes nothing.
 #[tokio::test]
-async fn an_ended_giveaway_without_history_is_searched_once() {
+async fn an_ended_giveaway_without_history_is_searched_twice_and_then_rests() {
     let Some(fixture) = pool().await else {
         return;
     };
@@ -1600,18 +1602,62 @@ async fn an_ended_giveaway_without_history_is_searched_once() {
     answer(&answers, CHANNEL, ScriptedResponse::json(200, json!([])));
     let job = production(fixture.pool(), &mock);
     let before = mock.requests().len();
-    for _ in 0..3 {
+    for _ in 0..5 {
         assert!(job.refresh(GUILD).await.is_ok());
     }
-    assert_eq!(pages_of(&mock).len(), 1, "one page");
+    assert_eq!(pages_of(&mock).len(), 2);
     let requests = mock.requests();
     assert!(requests[before..].iter().all(|r| r.method == "GET"));
     fixture.close().await;
 }
 
+/// The first read does not say whether the message is there. The next round reads again
+/// and finds it.
+#[tokio::test]
+async fn one_unclear_answer_does_not_end_a_search() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let unclear = [
+        ("403", ScriptedResponse::status(403)),
+        ("404", ScriptedResponse::status(404)),
+        ("empty", ScriptedResponse::json(200, json!([]))),
+        ("no list", ScriptedResponse::json(200, json!({"id": "1"}))),
+        (
+            "unreadable row",
+            ScriptedResponse::json(200, json!([{"id": "1"}])),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (id, (case, first)) in (1701..).zip(unclear) {
+        let answers = Answers::default();
+        let mock = start_answers(&answers, None).await;
+        let lost = create_giveaway(fixture.pool(), &mock, id, case, 90, 1).await;
+        place(fixture.pool(), &lost, CHANNEL, "pending", 70 * MINUTE).await;
+        answer(&answers, CHANNEL, first);
+        let message = id.to_string();
+        answer(&answers, LATER, history_with(CHANNEL, &message, &lost));
+        let job = production(fixture.pool(), &mock);
+        for _ in 0..2 {
+            assert!(job.refresh(GUILD).await.is_ok(), "{case}");
+        }
+        let saved = status_and_message(fixture.pool(), &lost).await.1;
+        if saved != message {
+            wrong.push(format!("{case}: {saved}"));
+        }
+        sqlx::query("DELETE FROM giveaways")
+            .execute(fixture.pool())
+            .await
+            .expect("next case");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    fixture.close().await;
+}
+
 /// A create posts its message within two minutes. So a search reads only the
 /// messages from around then, however old the giveaway is and however much was
-/// written since.
+/// written since. The bot's clock is 90 seconds ahead here. The id of the command has
+/// the right time.
 #[tokio::test]
 async fn a_search_reads_only_the_minutes_around_the_create() {
     let Some(fixture) = pool().await else {
@@ -1619,10 +1665,11 @@ async fn a_search_reads_only_the_minutes_around_the_create() {
     };
     let answers = Answers::default();
     let mock = start_answers(&answers, None).await;
-    let lost = create_giveaway(fixture.pool(), &mock, 1071, "Lost", 9_000, 1).await;
-    place(fixture.pool(), &lost, CHANNEL, "pending", 70 * MINUTE).await;
     let day = 86_400;
-    wait_for(fixture.pool(), &lost, day - 3 * MINUTE).await;
+    let command = busy_page(day).1;
+    let lost = create_giveaway(fixture.pool(), &mock, command, "Lost", 9_000, 1).await;
+    place(fixture.pool(), &lost, CHANNEL, "pending", 70 * MINUTE).await;
+    wait_for(fixture.pool(), &lost, day - 3 * MINUTE - 90).await;
     staff(fixture.pool(), &mock, 1072, "cancel", &lost).await;
     let job = production(fixture.pool(), &mock);
 
@@ -1646,6 +1693,43 @@ async fn a_search_reads_only_the_minutes_around_the_create() {
     let pages = pages_of(&mock);
     assert_eq!(pages.len(), 2, "no page after those minutes: {pages:?}");
     assert!(pages[1].contains(&format!("after={newest}")), "{pages:?}");
+    fixture.close().await;
+}
+
+/// The bot saves how far a search came. A start does not begin again at the first page.
+#[tokio::test]
+async fn a_search_goes_on_after_a_restart() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let job = production(pool, &mock);
+    let (page, newest) = busy_page(2 * MINUTE);
+    let first = create_giveaway(pool, &mock, 1073, "First", 90, 1).await;
+    place(pool, &first, CHANNEL, "pending", 70 * MINUTE).await;
+    answer(&answers, CHANNEL, page);
+    assert!(job.refresh(GUILD).await.is_ok());
+    let saved = giveaway_store::search_progress(pool, GUILD, &first)
+        .await
+        .unwrap();
+    assert_eq!(saved, Some(newest));
+
+    // This process does not know the second one, as after a restart.
+    let second = create_giveaway(pool, &mock, 1074, "Second", 90, 1).await;
+    place(pool, &second, LOST_CHANNEL, "pending", 70 * MINUTE).await;
+    giveaway_store::save_search_progress(pool, GUILD, &second, newest)
+        .await
+        .unwrap();
+    let history = history_with(LOST_CHANNEL, "700", &second);
+    answer(&answers, LOST_CHANNEL, history);
+    assert!(job.refresh(GUILD).await.is_ok());
+    assert!(pages_of(&mock)[1].contains(&format!("after={newest}")));
+    assert_eq!(status_and_message(pool, &second).await.1, "700");
+    let left = giveaway_store::search_progress(pool, GUILD, &second)
+        .await
+        .unwrap();
+    assert_eq!(left, None);
     fixture.close().await;
 }
 
@@ -1773,8 +1857,7 @@ async fn an_old_lost_message_gets_its_turn(id: u64, newer: i32, history: Scripte
     for _ in 0..3 {
         let _ = job.refresh(GUILD).await;
     }
-    let again = if history.status == 200 { 0 } else { 3 };
-    assert_eq!(pages_of(&mock).len(), pages + again, "{case}: read again");
+    assert_eq!(pages_of(&mock).len(), pages + 3, "{case}: read again");
     assert_eq!(edits_of(&mock, "700"), 1, "{case}: turned off once");
     fixture.close().await;
 }
@@ -2126,6 +2209,33 @@ async fn a_closing_edit_does_not_queue_before_a_click() {
     let job = production(pool, &mock);
     for _ in 0..5 {
         assert!(job.refresh(GUILD).await.is_ok());
+    }
+    assert_eq!(edits_of(&mock, "700"), before + 1, "turned off once");
+    fixture.close().await;
+}
+
+/// The closing edit fails, and the check before the next try gets an empty history. That
+/// does not say that the button is off, so a later round turns it off.
+#[tokio::test]
+async fn an_unclear_check_does_not_leave_a_button_on() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let _turn = TURN.lock().await;
+    let (pool, answers) = (fixture.pool(), Answers::default());
+    let mock = start_answers(&answers, None).await;
+    let [_, lost] = open_and_lost(&fixture, &mock, &answers, 1711).await;
+    answer(&answers, "700", ScriptedResponse::status(503));
+    let job = production(pool, &mock);
+    assert!(job.refresh(GUILD).await.is_err(), "the edit fails");
+    answers.lock().unwrap().remove("700");
+    let empty = ScriptedResponse::json(200, json!([]));
+    answer(&answers, LOST_CHANNEL, empty);
+    let history = history_with(LOST_CHANNEL, "700", &lost);
+    answer(&answers, LATER, history);
+    let before = edits_of(&mock, "700");
+    for _ in 0..6 {
+        let _ = job.refresh(GUILD).await;
     }
     assert_eq!(edits_of(&mock, "700"), before + 1, "turned off once");
     fixture.close().await;

@@ -4614,9 +4614,11 @@ the recorded row as it is. This job runs only while `TWO_AUTOMATIONS` is on. Whi
 it is off, nothing looks for the message.
 
 The search reads only messages sent from one minute before the create until three
-minutes after it, up to 100 at a time. A tick that sends a countdown edit does not
-search. Every other tick reads once, for one giveaway: the one with the fewest
-reads so far. Among those an open giveaway goes first, then the newest. So every
+minutes after it, up to 100 at a time. The create has two times: the one in the id of
+the command, from Discord's clock, and the one that the bot saved. If they differ, the
+search covers both, so a wrong clock hides no message. A tick that sends a countdown
+edit does not search. Every other tick reads once, for one giveaway: the one with the
+fewest reads so far. Among those an open giveaway goes first, then the newest. So every
 giveaway gets its turn, also when the channels of others cannot be read. With 100
 newer ones before it, that takes at least 25 minutes. After a search read a channel,
 nothing reads that channel for a lost giveaway or LFG post in the next ten seconds, also
@@ -4633,19 +4635,29 @@ search, the bot attaches the message after the resume.
 minutes old, once a minute and with one read for all lost posts of a channel. It closes a
 post that is over first, and turns off its menu when it finds the message. A post stays
 open while Discord does not answer, and still counts towards the limit of 20 open posts.
-If its message is not there or the bot may not look, the bot closes the post. When more
-than 20 posts wait, they take turns.
+If its message is not there, the bot closes the post. When more than 20 posts wait, they
+take turns.
 
-The bot remembers a search only while it runs. After a restart it looks again for
-every open or paused giveaway without a message, and for those that changed last in
-the past seven days if they were cancelled or drawn. A button that it finds turned
-off is not edited again.
+Some answers do not say whether the message is there: a 403 or 404, an empty list, no list
+at all, and a message that the bot cannot read in the minutes that it looks at. A bot
+without Read Message History gets an empty list. The bot asks again on the next tick, then
+after 10 and after 20 more minutes. If the fourth such answer is no clearer, it takes the
+message as not there. So a lost post in a channel that nobody has written in since stays
+open for about half an hour. For LFG posts the count is saved in the post's row and starts
+again when the post ends. For giveaways a restart starts it again.
+
+After a restart both searches go on behind the last page. How far a search came is in the
+row `history.progress:<guild>:<id>` of `automation_audit_log` until it ends. The bot then
+looks again for every open or paused giveaway without a message, and for those that
+changed last in the past seven days if they were cancelled or drawn. A button that it
+finds turned off is not edited again.
 
 If the edit that turns a button off fails, the job fails and the log says `giveaway
 message not closed` with the giveaway's id. After a 403 or 404 the bot leaves that
 message alone until a restart. After any other failure it tries again, with at most
 one such edit per tick. Before another try it reads the message, and it does nothing
-if the button is off. After a giveaway's second failure in a row no button is turned
+if the button is off. If that read does not say so, it counts as a failure too, up to the
+third in a row. After a giveaway's second failure in a row no button is turned
 off for one tick, after the third for two, and so on up to 20 ticks, which is about
 five minutes. A restart forgets these waits. Each such edit, and each read of the
 search, ends after two seconds at most, also when Discord does not answer. Clicks do not
@@ -4653,9 +4665,10 @@ wait for either of them.
 
 If a button still refuses everyone and the log has no such line, the bot did not
 find the message yet, or it lacks View Channel or Read Message History there.
-Correct the permission and restart the bot to make it look again. Otherwise delete
-the message by hand. An open giveaway also holds an active slot, so cancel its
-recorded id. A cancelled or drawn one needs no change.
+Correct the permission. If the bot has asked four times already, restart it to make it
+look again. An LFG post that was closed meanwhile is not looked for again, so delete its
+message by hand. Otherwise delete the message by hand. An open giveaway also holds an
+active slot, so cancel its recorded id. A cancelled or drawn one needs no change.
 
 The bot does not look for a message whose id it saved. If the edit of a `/giveaway
 cancel` fails, the reply says `its message could not be refreshed`, and nothing

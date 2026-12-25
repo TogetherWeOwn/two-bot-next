@@ -14,14 +14,20 @@ const PAGE: usize = 100;
 /// Allowed difference between this server's clock and Discord's.
 const CLOCK_SLACK: time::Duration = time::Duration::minutes(1);
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+/// So many [`Look::Unclear`] answers end no search. The next one is taken at its word.
+const UNCLEAR_ANSWERS: i32 = 3;
 
 /// A message that is looked for.
 pub(crate) struct OwnCard<'a> {
     pub channel_id: &'a str,
     /// This bot's user id.
     pub bot: u64,
-    /// When the job started that sent the message.
+    /// When the job started that sent the message, on this server's clock.
     pub since: OffsetDateTime,
+    /// The id of the command that started the job. It has the time on Discord's clock.
+    pub command: Option<u64>,
+    /// The message was sent this long after the start at most.
+    pub sent_within: time::Duration,
     /// Of its button or menu.
     pub custom_id: String,
     pub nonce: String,
@@ -40,44 +46,74 @@ pub(crate) enum Look {
     Found(Found),
     /// Not up to this message. Only later ones are left to look at.
     Newer(u64),
-    /// Not there at all, or the bot may not read the history. Discord answers
-    /// with an empty list then.
     Absent,
+    /// The page does not say. It is empty, as for a bot that may not read the history, it
+    /// is no message list, or the message can be in a row that cannot be read.
+    Unclear,
 }
 
-struct Page {
-    found: Option<Found>,
-    newest: u64,
-    full: bool,
+/// How long a search rests after so many unclear answers in all. The first one can be a
+/// single bad answer. A channel that stays unclear is read four times in half an hour.
+pub(crate) fn rest_after(unclear: i32) -> time::Duration {
+    match unclear {
+        ..=1 => time::Duration::ZERO,
+        2 => time::Duration::minutes(10),
+        _ => time::Duration::minutes(20),
+    }
 }
 
 impl OwnCard<'_> {
-    /// The message was written after this one.
-    pub(crate) fn start(&self) -> u64 {
-        id_at(self.since - CLOCK_SLACK)
+    /// The ids that the message can have. If the two clocks differ, both count.
+    fn ids(&self) -> std::ops::Range<u64> {
+        let here = id_at(self.since);
+        let there = self.command.unwrap_or(here);
+        let start = here.min(there).saturating_sub(ids_in(CLOCK_SLACK));
+        let sent = ids_in(self.sent_within + CLOCK_SLACK);
+        start..here.max(there).saturating_add(sent)
     }
 
-    /// What this page of the channel shows, if every message between
-    /// [`Self::start`] and the page has been looked at. The message was sent less
-    /// than `sent_within` after `since`.
-    pub(crate) fn look(
-        &self,
-        history: &Value,
-        sent_within: time::Duration,
-    ) -> Result<Look, DiscordError> {
-        let page = read_history(self, history)?;
-        let more = page.full && page.newest < id_at(self.since + sent_within + CLOCK_SLACK);
-        Ok(match page.found {
-            Some(found) => Look::Found(found),
-            None if more => Look::Newer(page.newest.max(self.start())),
-            None => Look::Absent,
-        })
+    /// The message was written after this one.
+    pub(crate) fn start(&self) -> u64 {
+        self.ids().start
+    }
+
+    /// What this page of the channel shows, if every message between [`Self::start`] and
+    /// `after` has been looked at. `unclear` answers so far did not say anything.
+    pub(crate) fn look(&self, history: &Value, after: u64, unclear: i32) -> Look {
+        let messages = history.as_array().map_or(&[][..], Vec::as_slice);
+        let bot = self.bot.to_string();
+        let possible = after..self.ids().end;
+        let (mut newest, mut hidden) = (0, messages.is_empty());
+        for message in messages {
+            let Some(id) = message_id(message, self.channel_id) else {
+                hidden |= snowflake(&message["id"]).is_none_or(|id| possible.contains(&id));
+                continue;
+            };
+            newest = newest.max(id);
+            let control = control(message, &self.custom_id);
+            let ours = control.is_some() || message["nonce"] == self.nonce;
+            if ours && message["author"]["id"] == bot {
+                return Look::Found(Found {
+                    id: id.to_string(),
+                    disabled: control.is_some_and(|control| control["disabled"] == true),
+                });
+            }
+        }
+        let more = messages.len() >= PAGE && newest != 0;
+        let all_before = more && newest <= after;
+        if hidden && !all_before && unclear < UNCLEAR_ANSWERS {
+            Look::Unclear
+        } else if more && newest < possible.end {
+            Look::Newer(newest.max(after))
+        } else {
+            Look::Absent
+        }
     }
 }
 
 impl ActionExecutor {
     /// Read the first page of the messages after `after`. What was written later
-    /// makes no search longer.
+    /// makes no search longer. If Discord refuses, there is no message list.
     pub(crate) async fn messages_after(
         &self,
         channel_id: &str,
@@ -85,7 +121,10 @@ impl ActionExecutor {
         in_turn: bool,
     ) -> Result<Value, DiscordError> {
         let path = format!("/channels/{channel_id}/messages?limit={PAGE}&after={after}");
-        self.read_for_search(&path, in_turn).await
+        match self.read_for_search(&path, in_turn).await {
+            Err(DiscordError::Rejected(_)) => Ok(Value::Null),
+            answer => answer,
+        }
     }
 
     pub(crate) async fn own_id(&self) -> Result<u64, DiscordError> {
@@ -96,49 +135,30 @@ impl ActionExecutor {
     }
 }
 
-/// An answer that is no message list is `Rejected`, because asking again would
-/// not change it.
-fn read_history(card: &OwnCard<'_>, history: &Value) -> Result<Page, DiscordError> {
-    let unreadable = || DiscordError::Rejected("unreadable message history".into());
-    let messages = history.as_array().ok_or_else(unreadable)?;
-    let bot = card.bot.to_string();
-    let mut page = Page {
-        found: None,
-        newest: 0,
-        full: messages.len() >= PAGE,
-    };
-    for message in messages {
-        let id = message_id(message, card.channel_id).ok_or_else(unreadable)?;
-        page.newest = page.newest.max(id);
-        let control = control(message, &card.custom_id);
-        if (control.is_some() || message["nonce"] == card.nonce) && message["author"]["id"] == bot {
-            page.found = Some(Found {
-                id: id.to_string(),
-                disabled: control.is_some_and(|control| control["disabled"] == true),
-            });
-            break;
-        }
-    }
-    Ok(page)
-}
-
 /// The lowest message id that Discord gives at `time`.
 fn id_at(time: OffsetDateTime) -> u64 {
     let ms = time.unix_timestamp() * 1_000 - DISCORD_EPOCH_MS;
     u64::try_from(ms).unwrap_or(0) << 22
 }
 
+/// How far the ids go up in this time.
+fn ids_in(time: time::Duration) -> u64 {
+    u64::try_from(time.whole_milliseconds()).unwrap_or(0) << 22
+}
+
+fn snowflake(value: &Value) -> Option<u64> {
+    let text = value.as_str()?;
+    let id = text.parse::<u64>().ok()?;
+    (id != 0 && id.to_string() == text).then_some(id)
+}
+
 /// The message id of a well-formed history row of this channel.
 fn message_id(row: &Value, channel_id: &str) -> Option<u64> {
-    let id = |value: &Value| {
-        let text = value.as_str()?;
-        let id = text.parse::<u64>().ok()?;
-        (id != 0 && id.to_string() == text).then_some(id)
-    };
     let nonce = &row["nonce"];
     let known_nonce = nonce.is_null() || nonce.is_string() || nonce.is_i64() || nonce.is_u64();
-    let sender = id(&row["author"]["id"]);
-    id(&row["id"]).filter(|_| sender.is_some() && known_nonce && row["channel_id"] == channel_id)
+    let sender = snowflake(&row["author"]["id"]);
+    snowflake(&row["id"])
+        .filter(|_| sender.is_some() && known_nonce && row["channel_id"] == channel_id)
 }
 
 fn control<'a>(message: &'a Value, custom_id: &str) -> Option<&'a Value> {
