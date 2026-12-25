@@ -40,6 +40,15 @@ enable_worktree_config() {
 current="$(git config --type=path --get core.hooksPath 2>/dev/null || true)"
 
 if [ -z "$current" ]; then
+  for entry in "$common_dir"/hooks/*; do
+    if [ -f "$entry" ] && [ -x "$entry" ] && [[ "$entry" != *.sample ]]; then
+      current="$common_dir/hooks"
+      break
+    fi
+  done
+fi
+
+if [ -z "$current" ]; then
   if [ "$git_dir" != "$common_dir" ]; then
     enable_worktree_config
     git config --worktree core.hooksPath .githooks
@@ -89,7 +98,7 @@ if [ -d "$current" ]; then
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="$(basename "$entry")"
     case "$name" in
-      pre-commit|pre-push|*.conf|*.previous|tmp*) continue ;;
+      pre-commit|pre-push|*.conf|*.previous|*.sample|tmp*) continue ;;
     esac
     if [ -x "$entry" ] && [ ! -d "$entry" ]; then
       target_q="$(printf '%q' "$entry")"

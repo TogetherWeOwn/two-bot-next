@@ -31,6 +31,7 @@ GIT_ENV_STRIP = (
     "TWO_BOT_PREPUSH_NO_FETCH",
     "TWO_BOT_PREPUSH_BOAT_ID",
     "TWO_BOT_TOOLCHAIN_READY",
+    "CARGO_TARGET_DIR",
 )
 
 
@@ -278,6 +279,28 @@ fi
             self.assertIn("legacy-never-public", events)
             self.assertIn("global-never-public", events)
             self.assertIn("global-lfs", events)
+
+    def test_install_keeps_hooks_from_the_default_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "events.log"
+            repo, _ = self.make_repo_with_remote(td, f"#!/usr/bin/env bash\necho rust-check >> {log}\n")
+            for name in ("post-commit", "pre-push", "commit-msg.sample"):
+                write_exec(repo / ".git/hooks" / name, f"#!/bin/sh\necho default-{name} >> {log}\n")
+            wt = Path(td) / "wt"
+            git(repo, "worktree", "add", "-q", "-b", "feat/wt", str(wt), "main")
+
+            for branch, checkout in (("feat/wt", wt), ("main", repo)):
+                with self.subTest(checkout=branch):
+                    log.write_text("", encoding="utf-8")
+                    for _ in range(2):
+                        subprocess.run(["bash", ".githooks/install.sh"], cwd=checkout, env=clean_git_env(), check=True, timeout=30)
+                    (checkout / "README.md").write_text(f"{branch}\n", encoding="utf-8")
+                    git(checkout, "commit", "-q", "--no-verify", "-a", "-m", "change")
+                    git(checkout, "push", "-q", "origin", branch)
+                    self.assertEqual(
+                        log.read_text(encoding="utf-8").splitlines(),
+                        ["default-post-commit", "default-pre-push", "rust-check"],
+                    )
 
     def test_failed_repository_check_blocks_push_when_upstream_hook_loses_its_result(self):
         upstream_hooks = {
@@ -1216,6 +1239,75 @@ exit 0
             self.assertIn("clippy", logged)
             self.assertIn("check", logged)
             self.assertIn("doc", logged)
+
+    def test_prepush_checks_stacked_branch_against_live_parent(self):
+        for key, value in (
+            ("t3-merge-base-ref", "refs/remotes/origin/feat/parent"),
+            ("gh-merge-base", "feat/parent"),
+        ):
+            with self.subTest(config=key), tempfile.TemporaryDirectory() as td:
+                repo, remote = self.make_synthetic_repo(td)
+                bin_dir = self.make_stub_bin(
+                    td,
+                    """#!/usr/bin/env bash
+if [ "${1:-}" = "metadata" ]; then
+  printf '{"packages":[{"name":"demo"}]}\\n'
+elif [ -e src/removed_api.rs ]; then
+  echo "error[E0433]: removed on the live parent" >&2
+  exit 101
+fi
+""",
+                )
+                env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+                git(repo, "push", "-q", "origin", "main:feat/parent")
+                git(repo, "fetch", "-q", "origin")
+                git(repo, "checkout", "-q", "-b", "feat/child")
+                git(repo, "config", f"branch.feat/child.{key}", value)
+                git(repo, "config", "core.hooksPath", ".githooks")
+                (repo / "src/lib.rs").write_text("pub fn child() {}\n", encoding="utf-8")
+                git(repo, "commit", "-q", "--no-verify", "-a", "-m", "child")
+
+                other = Path(td) / "other"
+                git(Path(td), "clone", "-q", "-b", "feat/parent", str(remote), str(other))
+                (other / "src/removed_api.rs").write_text("// removed\n", encoding="utf-8")
+                git(other, "add", "--all")
+                git(other, "commit", "-q", "--no-verify", "-m", "advance parent")
+                git(other, "push", "-q", "--no-verify", "origin", "feat/parent")
+
+                refused = git(repo, "push", "origin", "feat/child", env=env, check=False)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("removed on the live parent", refused.stderr)
+                self.assertEqual(git(remote, "branch", "--list", "feat/child").stdout.strip(), "")
+
+                offline = {**env, "TWO_BOT_PREPUSH_NO_FETCH": "1"}
+                git(repo, "update-ref", "refs/remotes/origin/feat/parent", "main")
+                git(repo, "push", "-q", "origin", "feat/child", env=offline)
+                self.assertIn("feat/child", git(remote, "branch", "--list", "feat/child").stdout)
+
+                git(remote, "update-ref", "-d", "refs/heads/feat/child")
+                git(repo, "update-ref", "refs/remotes/origin/feat/parent", git(other, "rev-parse", "HEAD").stdout.strip())
+                git(remote, "branch", "-D", "feat/parent")
+                git(repo, "push", "-q", "origin", "feat/child", env=env)
+                self.assertIn("feat/child", git(remote, "branch", "--list", "feat/child").stdout)
+                self.assertEqual(git(repo, "for-each-ref", "refs/two-bot-prepush").stdout, "")
+
+    def test_prepush_trial_merge_ignores_git_trace_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, _ = self.make_synthetic_repo(td)
+            bin_dir = self.make_stub_bin(td, "#!/usr/bin/env bash\nprintf '{\"packages\":[{\"name\":\"demo\"}]}\\n'\n")
+            env = clean_git_env({"PATH": f"{bin_dir}:{os.environ['PATH']}", "GIT_TRACE": "1"})
+            git(repo, "checkout", "-q", "-b", "feat/child")
+            (repo / "src/lib.rs").write_text("pub fn child() {}\n", encoding="utf-8")
+            git(repo, "commit", "-q", "-a", "-m", "child")
+            git(repo, "checkout", "-q", "main")
+            (repo / "src/stable.rs").write_text("pub fn moved() {}\n", encoding="utf-8")
+            git(repo, "commit", "-q", "-a", "-m", "advance main")
+            res = subprocess.run(
+                ["bash", ".config/rust-checks.sh", "prepush", "--commit", "feat/child", "--base", "main"],
+                cwd=repo, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("moved", (repo / "target/prepush/tree/src/stable.rs").read_text(encoding="utf-8"))
 
     def test_prepush_rejects_invalid_explicit_base_and_env_base_while_preserving_none(self):
         with tempfile.TemporaryDirectory() as td:
