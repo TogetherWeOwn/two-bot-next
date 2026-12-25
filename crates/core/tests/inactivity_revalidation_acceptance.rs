@@ -343,6 +343,38 @@ async fn late_saved_return_flagged_after_selection_is_not_flagged_again() {
     assert_eq!(observed.stale_flagged_at.as_deref(), Some(other_sweep));
 }
 
+/// The member's old activity is still on record when they rejoin while the
+/// sweep is paused. Their quiet period starts again at the rejoin.
+#[tokio::test]
+async fn member_who_rejoined_after_selection_is_not_flagged() {
+    let Some((pool, schema)) = test_pool("inact_reval_rejoin")
+        .await
+        .expect("test database setup")
+    else {
+        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_quiet_member(&pool, STALE).await;
+    sqlx::query("UPDATE members SET last_active_at = joined_at + interval '1 day'")
+        .execute(&pool)
+        .await
+        .expect("old activity");
+    let outcome_ids = run_paused_sweep(
+        &pool,
+        Some(&format!(
+            "UPDATE members SET joined_at = '{AFTER_CUTOFF}'::timestamptz
+              WHERE guild_id = '{GUILD}' AND member_id = '{STALE}'"
+        )),
+    )
+    .await;
+    let observed = observe(&pool, outcome_ids).await;
+    drop_schema(&pool, &schema).await;
+
+    assert!(observed.outcome_ids.is_empty());
+    assert_eq!(observed.events_total, 0);
+    assert_eq!(observed.stale_flagged_at, None);
+}
+
 #[tokio::test]
 async fn member_who_opted_out_after_selection_is_not_flagged() {
     let Some((pool, schema)) = test_pool("inact_reval_optout")
