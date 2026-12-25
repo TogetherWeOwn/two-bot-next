@@ -57,7 +57,7 @@ pub fn parse_inactivity_days(raw: Option<&str>) -> Result<u64, InactivityGateErr
 pub struct InactivityCandidate {
     pub guild_id: String,
     pub member_id: String,
-    /// `COALESCE(last_active_at, joined_at)`: `None` when neither is known —
+    /// `GREATEST(last_active_at, joined_at)`: `None` when neither is known —
     /// SQL three-valued logic excludes such rows, and so do we.
     pub last_seen_ms: Option<i64>,
     /// `inactive_flagged_at`: `None` when never flagged.

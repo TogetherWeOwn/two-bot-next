@@ -1,6 +1,7 @@
 //! One `member_inactive` event per quiet spell, including when the member's
-//! return is saved after the sweep that flagged them. Messages go through the
-//! bot's own handler and gateway commit, which save Discord's send time.
+//! return is saved after the sweep that flagged them, or when they leave and
+//! rejoin. Messages, joins and leaves go through the bot's own handlers and
+//! gateway commit, which save Discord's time.
 //! Synthetic members only.
 
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use two_bot_core::funnel::{format_iso_millis, parse_iso_millis};
 use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
 use two_bot_core::gateway_session::GatewaySession;
 use two_bot_core::inactivity_store::{GuildSweep, SweepBudget};
-use two_bot_core::{ChannelClass, FunnelHandlers, MessageInput};
+use two_bot_core::{ChannelClass, FunnelHandlers, JoinInput, MessageInput};
 use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_cutover::reengagement::list_reengagement;
 use two_bot_cutover::staging_migrate::MIGRATOR;
@@ -76,12 +77,37 @@ impl<'a> Guild<'a> {
             content_length: None,
             has_embed_or_attachment: false,
         });
+        self.commit(sent).await;
+    }
+
+    async fn join(&mut self, joined: i64) {
+        self.handlers.on_join(JoinInput {
+            guild_id: self.id.parse().unwrap(),
+            member_id: MEMBER,
+            is_bot: false,
+            source: "gateway".into(),
+            occurred_at: Some(at(joined)),
+            inviter_id: None,
+            source_event_id: None,
+        });
+        self.commit(joined).await;
+    }
+
+    async fn leave(&mut self, left: i64) {
+        let guild = self.id.parse().unwrap();
+        self.handlers
+            .on_leave(guild, MEMBER, Some(at(left)), Some(false));
+        self.commit(left).await;
+    }
+
+    /// Save what the handlers recorded, as the gateway does.
+    async fn commit(&mut self, now: i64) {
         self.sequence += 1;
         let session = GatewaySession {
             session_id: "fixture-session".into(),
             sequence: self.sequence,
             resume_url: "wss://gateway.discord.gg".into(),
-            updated_at_ms: parse_iso_millis(&at(sent)).unwrap(),
+            updated_at_ms: parse_iso_millis(&at(now)).unwrap(),
         };
         let batch = self.handlers.store().take_batch();
         self.gateway.commit_dispatch(&session, batch).await.unwrap();
@@ -289,5 +315,112 @@ async fn flag_without_a_readable_event_is_not_repeated() {
     guild.save_message(61 * DAY).await;
     assert_eq!(guild.sweep_daily(61..=120, 14).await, [76]);
     guild.assert_events(&[(76 * DAY, 14)]).await;
+    database.close().await.unwrap();
+}
+
+/// The member posts on day 0, leaves on day 20 and rejoins on day 40. The new
+/// spell starts at the rejoin, so its flag is due after 14 days from there.
+#[tokio::test]
+async fn rejoined_member_gets_a_full_quiet_period() {
+    let Some(database) = database().await else {
+        return;
+    };
+    let mut guild = Guild::new(database.pool(), GUILD).await;
+    let (mut flagged, mut listed) = (Vec::new(), Vec::new());
+    for day in 1..=120 {
+        match day {
+            20 => guild.leave(day * DAY).await,
+            40 => guild.join(day * DAY).await,
+            90 => guild.save_message(day * DAY).await,
+            _ => {}
+        }
+        if guild.listed(day * DAY).await {
+            listed.push(day);
+        }
+        flagged.extend(guild.sweep_daily(day..=day, 14).await);
+    }
+    assert_eq!(flagged, [15, 55, 105]);
+    guild
+        .assert_events(&[(15 * DAY, 14), (55 * DAY, 14), (105 * DAY, 14)])
+        .await;
+    // Listed just before each flag, then again once that flag is 14 days old.
+    let expected: Vec<i64> = [15, 55]
+        .into_iter()
+        .chain(70..=89)
+        .chain([105, 120])
+        .collect();
+    assert_eq!(listed, expected);
+    database.close().await.unwrap();
+}
+
+/// A member who joined once and never left is counted from their activity.
+#[tokio::test]
+async fn member_who_never_left_is_counted_from_their_activity() {
+    let Some(database) = database().await else {
+        return;
+    };
+    let mut guild = Guild::new(database.pool(), GUILD).await;
+    guild.join(-5 * DAY).await;
+    assert_eq!(guild.sweep_daily(1..=60, 14).await, [15]);
+    guild.save_message(61 * DAY).await;
+    assert_eq!(guild.sweep_daily(61..=120, 14).await, [76]);
+    guild.assert_events(&[(15 * DAY, 14), (76 * DAY, 14)]).await;
+    database.close().await.unwrap();
+}
+
+/// The sweep and the list both count from the rejoin to the millisecond, and
+/// activity after the rejoin still counts from the activity.
+#[tokio::test]
+async fn rejoined_member_is_due_right_after_the_threshold() {
+    let rejoin = 40 * DAY;
+    for active in [None, Some(rejoin + 3 * DAY)] {
+        let Some(database) = database().await else {
+            return;
+        };
+        let mut guild = Guild::new(database.pool(), GUILD).await;
+        guild.leave(20 * DAY).await;
+        guild.join(rejoin).await;
+        if let Some(sent) = active {
+            guild.save_message(sent).await;
+        }
+        let due = active.unwrap_or(rejoin) + 14 * DAY;
+        for now in [rejoin, due] {
+            assert!(!guild.listed(now).await, "active: {active:?}");
+            assert!(!guild.sweep(now, 14).await, "active: {active:?}");
+        }
+        assert!(guild.listed(due + 1).await, "active: {active:?}");
+        assert!(guild.sweep(due + 1, 14).await, "active: {active:?}");
+        guild.assert_events(&[(due + 1, 14)]).await;
+        database.close().await.unwrap();
+    }
+}
+
+/// The old sweep flagged a rejoined member on the day they came back. That flag
+/// does not cover the spell that starts at the rejoin.
+#[tokio::test]
+async fn flag_from_the_day_of_the_rejoin_does_not_hide_the_new_spell() {
+    let Some(database) = database().await else {
+        return;
+    };
+    let mut guild = Guild::new(database.pool(), GUILD).await;
+    guild.leave(20 * DAY).await;
+    guild.join(40 * DAY).await;
+    let early = 40 * DAY + MINUTE;
+    sqlx::query(
+        r#"WITH flag AS (
+               INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, metadata, idempotency_key)
+               VALUES ('member_inactive', $2, $1, $3::timestamptz, 'job:inactivity',
+                       '{"thresholdDays":14}', $1 || ':' || $2 || ':member_inactive:' || $3)
+           )
+           UPDATE members SET inactive_flagged_at = $3::timestamptz WHERE guild_id = $1 AND member_id = $2"#,
+    )
+    .bind(&guild.id)
+    .bind(MEMBER.to_string())
+    .bind(at(early))
+    .execute(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(guild.sweep_daily(41..=100, 14).await, [55]);
+    guild.assert_events(&[(early, 14), (55 * DAY, 14)]).await;
     database.close().await.unwrap();
 }

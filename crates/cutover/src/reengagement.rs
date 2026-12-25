@@ -42,13 +42,13 @@ pub async fn list_reengagement(
         bool,
     );
     let rows: Vec<ReengagementRow> = sqlx::query_as(
-        "SELECT guild_id, member_id, COALESCE(last_active_at, joined_at),
+        "SELECT guild_id, member_id, GREATEST(last_active_at, joined_at),
                 inactive_flagged_at, is_bot
            FROM members
           WHERE guild_id = $1
             AND left_at IS NULL
             AND NOT is_bot
-            AND COALESCE(last_active_at, joined_at) < $2::timestamptz
+            AND GREATEST(last_active_at, joined_at) < $2::timestamptz
             AND (inactive_flagged_at IS NULL OR inactive_flagged_at < $2::timestamptz)
           ORDER BY member_id",
     )
