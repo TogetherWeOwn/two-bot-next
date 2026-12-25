@@ -13,7 +13,7 @@ use crate::automod::{
     match_automod_with_clock, sanction_for, AutomodConfig, AutomodFilter, AutomodMessage,
     AutomodSanction, RepeatObservation, RepeatTracker, SanctionAction,
 };
-use crate::automod_preview::{preview_automod, PreviewVerdict};
+use crate::automod_preview::{preview_automod, PreviewResult, PreviewVerdict};
 use crate::backup::guild_config::STAGING_BOT_APPLICATION_ID;
 use crate::commands::PERM_MODERATE_MEMBERS;
 use crate::moderation::{
@@ -292,6 +292,34 @@ impl AutomodRuntime {
         preview_automod(message, mention_count, &self.config, &self.repeats)
     }
 
+    /// Whether a match that another process decided still holds. `delivery` is
+    /// the claimed one and `now` the same message as Discord shows it now.
+    /// Read-only, like [`Self::preview`]. Any rule keeps the match. A repeat
+    /// needs no second proof while the message is unedited, because a restart
+    /// loses the history that proved it.
+    #[must_use]
+    pub fn still_matches(
+        &self,
+        matched: &AutomodMatch,
+        delivery: &MessageDelivery,
+        now: &MessageDelivery,
+    ) -> bool {
+        let Some(message) = &now.snapshot else {
+            return false;
+        };
+        match self
+            .preview(message, message.mentioned_user_ids.len())
+            .result
+        {
+            PreviewResult::Matched => true,
+            PreviewResult::NoMatch => {
+                matched.filter == AutomodFilter::RepeatedMessage
+                    && now.edited_timestamp_ms == delivery.edited_timestamp_ms
+            }
+            PreviewResult::Exempt | PreviewResult::Partial => false,
+        }
+    }
+
     /// The shared maintenance tick can expire idle authors without receiving
     /// another message. This does not inspect content or create any effects.
     pub fn expire_repeat_history(&mut self, now_ms: u64) {
@@ -557,13 +585,17 @@ pub enum LedgerClaim<C> {
     /// Released pre-count claim with its preserved decision: replay these
     /// IDs/reason code without re-running the mutable repeat tracker.
     Preserved(C, AutomodMatch),
+    /// Claim of an owner that died before it sent anything, with the match it
+    /// had decided, if any. Time has passed: check the message again first.
+    Recovered(C, Option<AutomodMatch>),
 }
 
 /// Claim-ledger seam for the shared activation orchestrator. One method per
 /// durable store operation it needs. Implementations must honour the store
 /// contract: claims fence stale completions, counting is insert-first
 /// idempotent per message, only an active unmutated enforce claim can carry a
-/// preserved decision, and nothing releases a started or counted claim.
+/// preserved decision, nothing releases a started or counted claim, and
+/// nothing takes over a claim that has a live owner or a started mutation.
 pub trait AutomodClaimLedger: Send + Sync {
     type Claim: Send + Sync;
     type Error: std::fmt::Display + Send;
