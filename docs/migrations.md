@@ -61,6 +61,13 @@ rules:
   Style, timeout, Postgres 19-only, and blanket drop/rename rules are excluded
   in `.squawk.toml` because they produced no historical fixes or conflicted with
   expand/contract steps.
+- **`DO` blocks:** the squawk and large-table rules also read the statements
+  inside a `DO` block, in every branch, whether or not a guard would skip them.
+  They read `EXECUTE` text built from constants with `||`, `format`, `replace`
+  and `quote_ident`; an unknown table or column name does not hide the
+  statement. A block they cannot read fails as `unreadable-do-block`: write its
+  SQL as plain statements, or put the text directly in the `EXECUTE`. SQL inside
+  a function that a migration creates and calls is not read.
 - **Unapplied SQL file (`unapplied-sql-file`):** editing or deleting DDL, grants or
   `web_contract_meta.contract_version` updates in `sql/web_v1.sql`,
   `crates/store/sql/web_v1.sql`, or any non-exempt file under `sql/` or
@@ -83,9 +90,9 @@ rules:
   - A view that selects `*` from a view with new columns must be replaced after
     it, because PostgreSQL expands `*` when it creates the view.
   - Any other changed statement must be in a migration word for word.
-  - In CI, the migrations must also leave every definition alone that the file
-    does not change. The commit hook skips this, because the matching file edit
-    may follow in a later commit.
+  - When a change edits such a file, CI also refuses migrations that change a
+    definition the edit leaves alone. The commit hook skips this, because the
+    matching file edit may follow in a later commit.
   - A file whose definitions the migrations drop can be deleted. Neither
     `web_v1.sql` mirror can.
 - **Supported commit workflows:** stage the watched SQL edit and its applying

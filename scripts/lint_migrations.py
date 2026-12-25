@@ -254,6 +254,9 @@ SQL_VERB = (
     r"(?:SELECT|PERFORM|CALL|INSERT|UPDATE|DELETE|MERGE|WITH|CREATE|ALTER|DROP|GRANT|REVOKE|SET|RESET|LOCK"
     r"|TRUNCATE|COMMENT|ANALYZE|REFRESH|NOTIFY)\b"
 )
+# The statements squawk's kept rules look at. COMMIT and ROLLBACK end sqlx's transaction.
+DDL_VERB = r"(?:ALTER|CREATE|DROP|TRUNCATE|REINDEX|COMMIT|ROLLBACK)\b"
+UNRESOLVED_NAME = "unresolved"
 PLPGSQL_KEYWORD_RE = re.compile(
     r"(?:DECLARE|BEGIN|IF|ELSIF|ELSEIF|ELSE|CASE|WHEN|FOREACH|FOR|WHILE|LOOP|EXCEPTION|END)\b", re.I
 )
@@ -369,8 +372,12 @@ def git_blob_sha1(data):
     return hashlib.sha1(header + data).hexdigest()
 
 
+def blank_lines(text):
+    return re.sub(r"[^\n]", " ", text)
+
+
 def strip_sql_comments(sql):
-    """Strip -- and nested /* ... */ comments, keeping literals and quoted identifiers intact."""
+    """Blank -- and nested /* ... */ comments without moving any other character. Literals stay intact."""
     out = []
     pos = 0
     while True:
@@ -389,8 +396,9 @@ def strip_sql_comments(sql):
                     break
             else:
                 pos = len(sql)
-            out.append(" ")
-        elif not token.group().startswith("--"):
+        if token.group() == "/*" or token.group().startswith("--"):
+            out.append(blank_lines(sql[token.start() : pos]))
+        else:
             out.append(token.group())
 
 
@@ -1047,6 +1055,16 @@ def parse_plpgsql(body):
     return declarations, root.branches[0][1]
 
 
+def do_block_body(stmt):
+    """The body of a DO statement and its offset. Raises ValueError unless it is a plain PL/pgSQL block."""
+    literal = LITERAL_RE.search(stmt)
+    around = (stmt[: literal.start()] + " " + stmt[literal.end() :]).lower().split() if literal else []
+    body = unquote_literal(literal.group()) if literal else None
+    if body is None or around not in (["do"], ["do", "language", "plpgsql"]):
+        raise ValueError("it is not a plain PL/pgSQL block")
+    return body, literal.start()
+
+
 class PlpgsqlRun:
     """Run one DO body against a SchemaState, following only control flow it can decide."""
 
@@ -1180,15 +1198,12 @@ class PlpgsqlRun:
             return
         if re.match(r"(?:NULL|RAISE|ASSERT|GET|OPEN|CLOSE|FETCH|MOVE)\b|\w+\s*:=", text, re.I):
             return
-        execute = re.match(r"EXECUTE\b", text, re.I)
-        if not execute:
+        if not re.match(r"EXECUTE\b", text, re.I):
             if not self.state.run(text) and not re.match(SQL_VERB, text, re.I):
                 if re.search(r"\b(?:CREATE|ALTER|DROP|EXECUTE)\b", mask_literals(text), re.I):
                     raise ValueError(f"unknown statement `{shorten(text)}`")
             return
-        expression = text[execute.end() :].strip()
-        clause = _first_top_level(expression, "(?:USING|INTO)")
-        sql = eval_text(expression[: clause.start()] if clause else expression, self.variables, self.state.schema)
+        sql = self._executed_sql(text)
         if UNKNOWN_TEXT not in sql:
             for stmt in split_top_level_statements(sql):
                 self.state.run(stmt)
@@ -1200,6 +1215,109 @@ class PlpgsqlRun:
             self.state.distrust(reason, ("contract_version", "comment on"), text)
         else:
             self.state.distrust(reason, text=text)
+
+    def _executed_sql(self, text):
+        expression = text[len("EXECUTE") :].strip()
+        clause = _first_top_level(expression, "(?:USING|INTO)")
+        return eval_text(expression[: clause.start()] if clause else expression, self.variables, self.state.schema)
+
+
+class DoBlockDdl(PlpgsqlRun):
+    """Collect the DDL in every branch of a DO body, for the rules that look at one statement at a time."""
+
+    def __init__(self, body, *, may_commit=False):
+        super().__init__(SchemaState(), strip_sql_comments(body))
+        self.body = body
+        self.may_commit = may_commit
+        self.statements = {}
+        self.unreadable = []
+        self._offsets = {}
+        self._locate(self.nodes, 0)
+        self.run()
+
+    def _locate(self, nodes, pos):
+        code = strip_sql_comments(self.body)
+        for node in nodes:
+            if node.kind == "statement":
+                self._offsets[id(node)] = code.index(node.text, pos)
+                pos = self._offsets[id(node)] + len(node.text)
+            for _, children in node.branches:
+                pos = self._locate(children, pos)
+        return pos
+
+    def _holds(self, condition):
+        return None
+
+    def _run_node(self, node):
+        if node.kind != "statement":
+            super()._run_node(node)
+            return
+        start = self._offsets[id(node)]
+        end = start + len(node.text)
+        executed = re.match(r"EXECUTE\b", node.text, re.I)
+        for stmt in split_top_level_statements(self._executed_sql(node.text)) if executed else [node.text]:
+            if re.match(r"DO\b", stmt, re.I):
+                stmt, unreadable = expand_do_blocks(stmt)
+                self.unreadable.extend((start, reason) for _, reason in unreadable)
+            elif executed and not re.match(rf"\(*\s*[a-z]+(?![\w{UNKNOWN_TEXT}])", stmt, re.I):
+                self.unreadable.append((start, f"`{shorten(node.text)}` builds SQL it cannot resolve"))
+                continue
+            elif not re.match(DDL_VERB, stmt, re.I) or (self.may_commit and re.match(r"COMMIT|ROLLBACK", stmt, re.I)):
+                continue
+            elif not executed:
+                stmt = self.body[start:end]
+            if stmt != self.body[start:end]:
+                # Keep the line count, so that findings point at the right line of the file.
+                stmt = " ".join(strip_sql_comments(stmt).split()).replace(UNKNOWN_TEXT, UNRESOLVED_NAME)
+            kept = self.statements.setdefault((start, end), [])
+            if stmt not in kept:
+                kept.append(stmt)
+
+    def text(self):
+        """The collected DDL on its own lines. Comments stay, because they can hold `squawk-ignore`."""
+        code = strip_sql_comments(self.body)
+        out = []
+        pos = 0
+
+        def gap(end):
+            pairs = zip(self.body[pos:end], code[pos:end])
+            return "".join(raw if raw != bare or raw == "\n" else " " for raw, bare in pairs)
+
+        for (start, end), statements in sorted(self.statements.items()):
+            out.append(gap(start) + "; ".join(statements) + ";")
+            out.append("\n" * (self.body.count("\n", start, end) - "".join(statements).count("\n")))
+            pos = end
+        return "".join(out) + gap(len(self.body))
+
+
+def expand_do_blocks(sql):
+    """Replace every DO block by the DDL it can run, line for line, because squawk reads the body as one string.
+
+    Returns the new text and a list of (line, reason) for the blocks that cannot be read.
+    """
+    out = []
+    unreadable = []
+    pos = 0
+    code = strip_sql_comments(sql)
+    for segment in re.finditer(r"[^;]+", mask_literals(code)):
+        block = re.match(r"\s*(DO\b)", segment.group(), re.I)
+        if not block:
+            continue
+        start = segment.start() + block.start(1)
+        end = segment.end()
+        stmt = code[start:end]
+        try:
+            body, body_start = do_block_body(stmt)
+            ddl = DoBlockDdl(body, may_commit=is_sqlx_no_transaction(sql))
+        except ValueError as exc:
+            unreadable.append((sql.count("\n", 0, start) + 1, str(exc)))
+            continue
+        first_line = sql.count("\n", 0, start + body_start) + 1
+        unreadable.extend((first_line + body.count("\n", 0, offset), reason) for offset, reason in ddl.unreadable)
+        text = "\n" * stmt.count("\n", 0, body_start) + ddl.text()
+        out.append(sql[pos:start] + text + "\n" * (stmt.count("\n") - text.count("\n")))
+        pos = end + 1
+    return "".join(out) + sql[pos:], unreadable
 
 
 class Unproven(NamedTuple):
@@ -1360,13 +1478,8 @@ class SchemaState:
         if not re.match(r"DO\b", stmt, re.I):
             return False
         self.statements.append(normalize_expr(stmt))
-        body = LITERAL_RE.search(stmt)
-        around = (stmt[: body.start()] + " " + stmt[body.end() :]).split() if body else []
-        body = unquote_literal(body.group()) if body else None
         try:
-            if body is None or [word.lower() for word in around] not in (["do"], ["do", "language", "plpgsql"]):
-                raise ValueError("it is not a plain PL/pgSQL block")
-            PlpgsqlRun(self, body).run()
+            PlpgsqlRun(self, do_block_body(stmt)[0]).run()
         except ValueError as exc:
             self.distrust(f"a DO block could not be followed ({exc})", text=stmt)
         return True
@@ -1952,6 +2065,7 @@ def check_large_table_indexes(changed_migrations, root):
         sql = (root / rel).read_text(encoding="utf-8", errors="replace")
         cleaned = strip_sql_comments(sql)
         stmts = split_top_level_statements(cleaned)
+        in_block = any(re.match(r"DO\b", stmt, re.I) for stmt in stmts)
 
         if CONCURRENT_DDL_RE.search(cleaned):
             if not is_sqlx_no_transaction(sql):
@@ -1960,16 +2074,17 @@ def check_large_table_indexes(changed_migrations, root):
                     "inside sqlx's default transaction; start the file at byte 0 with `-- no-transaction` "
                     "(exact lowercase prefix required by sqlx)"
                 )
-            elif len(stmts) != 1:
+            elif len(stmts) != 1 or in_block:
                 problems.append(
                     f"{rel}: [ban-concurrent-index-creation-in-transaction] sqlx sends the whole "
                     "migration in one PostgreSQL simple-protocol Query, so multi-statement `-- no-transaction` "
-                    "files run inside an implicit transaction block; keep a CONCURRENTLY migration to a single SQL statement"
+                    "files run inside an implicit transaction block, and so does a DO block; keep a CONCURRENTLY "
+                    "migration to a single SQL statement"
                 )
 
         prior_tables = tables_created_before(root, rel)
         created_fresh_here = set()
-        for stmt in stmts:
+        for stmt in split_top_level_statements(expand_do_blocks(sql)[0]):
             for created in CREATE_TABLE_RE.finditer(stmt):
                 table = bare_name(created.group(2))
                 if table not in prior_tables:
@@ -2316,7 +2431,7 @@ def _run_squawk_batch(squawk_bin, config, rel_files, root, *, assume_in_tx):
         file_path = item.get("file", "")
         if file_path.startswith(root_prefix):
             file_path = file_path[len(root_prefix) :]
-        line = item.get("line", 0)
+        line = item.get("line", 0) + 1
         rule = item.get("rule_name", "squawk")
         msg = item.get("message", "").strip()
         help_text = (item.get("help") or "").strip()
@@ -2335,16 +2450,27 @@ def run_squawk(changed_migrations, root):
         raise LintError("missing .squawk.toml configuration")
 
     squawk_bin = resolve_squawk()
+    problems = []
     tx_files = []
     no_tx_files = []
-    for rel in changed_migrations:
-        sql = (root / rel).read_text(encoding="utf-8", errors="replace")
-        if is_sqlx_no_transaction(sql):
-            no_tx_files.append(rel)
-        else:
-            tx_files.append(rel)
-    problems = _run_squawk_batch(squawk_bin, config, tx_files, root, assume_in_tx=True)
-    problems.extend(_run_squawk_batch(squawk_bin, config, no_tx_files, root, assume_in_tx=False))
+    with tempfile.TemporaryDirectory(prefix="squawk-") as tmp:
+        expanded_root = Path(tmp).resolve()
+        for rel in changed_migrations:
+            sql = (root / rel).read_text(encoding="utf-8", errors="replace")
+            expanded, unreadable = expand_do_blocks(sql)
+            problems.extend(
+                f"{rel}:{line}: [unreadable-do-block] this DO block cannot be checked: {reason}; "
+                "write its SQL so that the check can read it (docs/migrations.md)"
+                for line, reason in unreadable
+            )
+            (expanded_root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (expanded_root / rel).write_text(expanded, encoding="utf-8")
+            if is_sqlx_no_transaction(sql):
+                no_tx_files.append(rel)
+            else:
+                tx_files.append(rel)
+        problems.extend(_run_squawk_batch(squawk_bin, config, tx_files, expanded_root, assume_in_tx=True))
+        problems.extend(_run_squawk_batch(squawk_bin, config, no_tx_files, expanded_root, assume_in_tx=False))
     return problems
 
 

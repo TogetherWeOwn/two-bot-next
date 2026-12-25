@@ -82,6 +82,88 @@ class PlantedRulesTests(unittest.TestCase):
                         f"expected [{rule}] in {problems}",
                     )
 
+    def test_statements_inside_do_blocks_are_checked_like_top_level_ones(self):
+        check = "ALTER TABLE event_store ADD CONSTRAINT probe_c CHECK (guild_id <> '')"
+        guard = "IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'probe_c') THEN {} END IF;"
+
+        def block(body):
+            return f"-- header\nDO $$\nBEGIN\n  {body}\nEND\n$$;\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy2(ROOT / ".squawk.toml", root / ".squawk.toml")
+            (root / "crates/cutover/migrations").mkdir(parents=True)
+            rel = "crates/cutover/migrations/0999_planted.sql"
+
+            def problems(sql):
+                (root / rel).write_text(sql, encoding="utf-8")
+                return linter.run_squawk([rel], root) + linter.check_large_table_indexes([rel], root)
+
+            for rule, sql in PLANTED_SQUAWK_CASES.items():
+                if sql.startswith("BEGIN;"):
+                    continue
+                forms = {"static": sql, "guarded": guard.format(sql)}
+                if not sql.startswith("--"):
+                    statement = sql.strip().rstrip(";").replace("'", "''")
+                    forms["execute"] = f"EXECUTE '{statement}';"
+                for form, body in forms.items():
+                    with self.subTest(rule=rule, form=form):
+                        self.assertTrue(any(f"[{rule}]" in p for p in problems(block(body))))
+
+            rule = "[constraint-missing-not-valid]"
+            for name, sql, line, expected in (
+                ("line of the statement", block(f"PERFORM 1;\n  -- why\n\n  {check};"), 7, rule),
+                ("one-line block", f"DO $$ BEGIN {check}; END $$;\n", 1, rule),
+                ("quoted body", "DO '\nBEGIN\n  " + check.replace("'", "''") + ";\nEND';\n", 3, rule),
+                ("later branch", block(f"IF false THEN NULL;\n  ELSE {check}; END IF;"), 5, rule),
+                ("after RETURN", block(f"RETURN;\n  {check};"), 5, rule),
+                ("exception handler", block(f"NULL; EXCEPTION WHEN others THEN\n  {check};"), 5, rule),
+                ("after the block", block("NULL;") + check + ";\n", 7, rule),
+                (
+                    "name from a query",
+                    block(
+                        "FOR t IN SELECT 'events' LOOP\n"
+                        "    EXECUTE format('ALTER TABLE %I ALTER COLUMN x TYPE text', t);\n  END LOOP;"
+                    ),
+                    5,
+                    "[changing-column-type]",
+                ),
+                ("nested block", block(f"EXECUTE $x$ DO $y$ BEGIN\n {check}; END $y$ $x$;"), 4, rule),
+                ("COMMIT", block("COMMIT;"), 4, "[transaction-nesting]"),
+                ("SQL in a variable", block("sql := 'DROP TABLE a';\n  EXECUTE sql;"), 5, "[unreadable-do-block]"),
+                ("unknown keyword", block("EXECUTE 'AL' || x || ' TABLE a';"), 4, "[unreadable-do-block]"),
+                ("other language", "DO LANGUAGE plpython3u $$ pass $$;\n", 1, "[unreadable-do-block]"),
+            ):
+                with self.subTest(refused=name):
+                    found = problems(sql)
+                    self.assertEqual(len(found), 1, found)
+                    self.assertTrue(found[0].startswith(f"{rel}:{line}: {expected}"), found)
+
+            for name, sql in (
+                ("guarded NOT VALID", block(guard.format(f"{check} NOT VALID;"))),
+                ("executed NOT VALID", block("EXECUTE '" + check.replace("'", "''") + " NOT VALID';")),
+                ("ignore comment", block(f"-- squawk-ignore constraint-missing-not-valid\n  {check};")),
+                ("table created in the same file", f"CREATE TABLE event_store (guild_id TEXT);\n{block(check + ';')}"),
+                ("statement only in a string", block(f"RAISE NOTICE '%', $q${check};$q$;")),
+                ("grants", block("EXECUTE format('GRANT SELECT ON %I.members TO app', current_schema());")),
+                ("batched commits", "-- no-transaction\n" + block("DELETE FROM a; COMMIT;")),
+            ):
+                with self.subTest(accepted=name):
+                    self.assertEqual(problems(sql), [])
+
+            concurrent = problems("-- no-transaction\n" + block("CREATE INDEX CONCURRENTLY i ON tickets (id);"))
+            self.assertIn("[ban-concurrent-index-creation-in-transaction]", concurrent[0])
+
+            # Each statement of a block is read on its own, so the finding names the right column.
+            volatile = problems(
+                block(
+                    "ALTER TABLE small ADD COLUMN a INT;\n"
+                    "  ALTER TABLE event_store ADD COLUMN b UUID DEFAULT gen_random_uuid();"
+                )
+            )
+            self.assertEqual(len(volatile), 1, volatile)
+            self.assertIn("[large-table-volatile-default] ADD COLUMN 'b' on large table 'event_store'", volatile[0])
+
     def test_large_table_index_and_sqlx_no_tx_and_volatile_default_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -923,6 +1005,17 @@ class StagedCommitTests(unittest.TestCase):
         self._add_migration(rel, f"DO $m$\nBEGIN\n  IF false THEN\n    {replace}\n  END IF;\nEND\n$m$;\n")
         self._assert_refused("view web_v1.members cannot be verified")
         self._add_migration(rel, f"DO $m$\nBEGIN\n  {replace}\nEND\n$m$;\n")
+        self._assert_accepted()
+
+    def test_unsafe_sql_in_a_do_block_is_refused_at_commit_and_in_ci(self):
+        rel = "crates/cutover/migrations/0002_check.sql"
+        check = "ALTER TABLE event_store ADD CONSTRAINT probe_c CHECK (event_type <> '')"
+        guard = "IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'probe_c') THEN"
+        self._add_migration(rel, f"DO $$ BEGIN\n  {check};\nEND $$;\n")
+        self._assert_refused(f"{rel}:2: [constraint-missing-not-valid]")
+        self._add_migration(rel, f"DO $$ BEGIN\n  {guard}\n    {check};\n  END IF;\nEND $$;\n")
+        self._assert_refused(f"{rel}:3: [constraint-missing-not-valid]")
+        self._add_migration(rel, f"DO $$ BEGIN\n  {guard}\n    {check} NOT VALID;\n  END IF;\nEND $$;\n")
         self._assert_accepted()
 
     def test_store_migrations_apply_after_cutover_migrations(self):
