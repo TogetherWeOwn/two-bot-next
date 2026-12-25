@@ -110,6 +110,44 @@ class Findings(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertEqual(self.kinds(sql), [("drop", "a")])
 
+    def test_a_drop_in_concatenated_execute_text_is_found(self):
+        for text in (
+            "'UPDATE t SET a = ''' || 'x' || '/*''; ALTER TABLE t DROP COLUMN a'",
+            "$q$ALTER TABLE t$q$ || ' DROP COLUMN a'",
+            "'ALTER TABLE t' || ' DROP COLUMN a'",
+            "'ALTER TABLE t DROP COL' || 'UMN a'",
+            "'ALTER TABLE t DROP COLUMN '\n    || 'a'",
+            "('ALTER TABLE t'::text || E'\\nDROP COLUMN a')",
+            "'ALTER TABLE t' /* one */ || -- two\n ' DROP COLUMN a'",
+            "'ALTER TABLE ' || quote_ident(t) || ' DROP COLUMN a'",
+            "'ALTER TABLE ' || s || '.t DROP COLUMN a' USING 1",
+            "'ALTER TABLE t ADD COLUMN s text DEFAULT ' || quote_literal(';(') || ', DROP COLUMN a'",
+            "'ALTER TABLE t' || CASE WHEN x THEN ' ' ELSE '' END || ' DROP COLUMN a'",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"), [("drop", "a")])
+
+    def test_an_unknown_part_of_execute_text_does_not_hide_a_drop(self):
+        for text in (
+            "'ALTER TABLE t DROP COLUMN a' || suffix",
+            "'-- note' || chr(10) || 'ALTER TABLE t DROP COLUMN a'",
+            "'SELECT 1' || CASE WHEN x THEN '; ALTER TABLE t DROP COLUMN a' END || ' '",
+            "'ALTER TABLE t ADD COLUMN b int' || CASE WHEN x THEN ', DROP COLUMN a' ELSE '' END",
+            "'-- note' || concat('ALTER TABLE t DROP COLUMN a')",
+            "'SELECT ' || n + 1 || '; ALTER TABLE t DROP COLUMN a'",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"), [("drop", "a")])
+
+    def test_concatenated_text_without_a_drop_stays_accepted(self):
+        for text in (
+            "'ALTER TABLE t' || ' ADD COLUMN a text'",
+            "'SELECT 1 -- ' || 'ALTER TABLE t DROP COLUMN a'",
+            "'ALTER TABLE t ADD COLUMN s text DEFAULT ''' || ', DROP COLUMN a' || ''''",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"), [])
+
     def test_safe_statements(self):
         for sql in (
             "CREATE TABLE t (id BIGINT NOT NULL, name TEXT NOT NULL);",
@@ -165,6 +203,17 @@ class Repo(unittest.TestCase):
         sql = "ALTER TABLE things ADD COLUMN sep text DEFAULT ';', DROP COLUMN live_col;\n"
         self.assertEqual(self.check(sql), 1)
         self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\n{sql}"), 0)
+
+    def test_a_live_drop_in_concatenated_execute_text_fails(self):
+        for text in (
+            "'UPDATE things SET live_col = ''' || 'x' || '/*''; ALTER TABLE things DROP COLUMN live_col'",
+            "$q$ALTER TABLE things$q$ || ' DROP COLUMN live_col'",
+            "'ALTER TABLE things' || ' DROP COLUMN live_col'",
+        ):
+            with self.subTest(text=text):
+                sql = f"DO $$ BEGIN EXECUTE {text}; END $$;\n"
+                self.assertEqual(self.check(sql), 1)
+                self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\n{sql}"), 0)
 
     def test_dropping_an_unused_name_passes(self):
         self.assertEqual(self.check("ALTER TABLE things DROP COLUMN dead_col;\n"), 0)
