@@ -880,6 +880,9 @@ enum ColdResume {
         /// after a full queue paused reading, more is on its way. `None`: not asked.
         answers: Option<u8>,
         asked: tokio::time::Instant,
+        /// When Discord was asked for the last mark that was read: it had sent
+        /// nothing before then that is still to come.
+        read_until: Option<tokio::time::Instant>,
         /// When twilight sent the last heartbeat of its own that `answers` counts.
         twilights: Option<std::time::Instant>,
     },
@@ -915,6 +918,7 @@ impl ColdResume {
                 after,
                 answers: None,
                 asked: now,
+                read_until: None,
                 twilights: None,
             };
         }
@@ -985,9 +989,13 @@ impl ColdResume {
             until,
             answers,
             asked,
+            read_until,
             ..
         } = self
         {
+            if *answers == Some(1) {
+                *read_until = Some(*asked);
+            }
             *answers = match *answers {
                 Some(1) if asked.elapsed() > COLD_RESUME_BEHIND && *asked < *until => None,
                 answers => answers.map(|left| left.saturating_sub(1)),
@@ -995,15 +1003,22 @@ impl ColdResume {
         }
     }
 
-    /// When Discord was asked, if everything it had sent by then was read.
-    fn read_until(&self) -> Option<tokio::time::Instant> {
-        match self {
+    /// Whether the last mark that Discord was asked for was read.
+    fn answered(&self) -> bool {
+        matches!(
+            self,
             Self::CatchingUp {
                 answers: Some(0),
-                asked,
                 ..
-            } => Some(*asked),
-            _ => None,
+            }
+        )
+    }
+
+    /// Up to when everything Discord sent was read, by the last mark, if any came.
+    fn read_until(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::CatchingUp { read_until, .. } => *read_until,
+            Self::Saving { .. } => None,
         }
     }
 
@@ -1036,7 +1051,9 @@ impl ColdResume {
     }
 }
 
-/// Discord takes no reply to a press after this long.
+/// Discord takes no reply to a press after this long. An acknowledgement that had to
+/// wait may start until then. It counts if it reaches Discord in time, so the bot does
+/// not give up on a slow answer to it.
 const PRESS_MAX: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Resolves once the new session of a cold resume is saved, or fails with the writer.
@@ -2470,7 +2487,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             resume.ask(&shard);
                         }
                         let overdue = bootstrap.as_ref().is_some_and(ColdResume::overdue);
-                        let answered = bootstrap.as_ref().is_some_and(|resume| resume.read_until().is_some());
+                        let answered = bootstrap.as_ref().is_some_and(ColdResume::answered);
                         let mut identify = overdue;
                         let next = tokio::select! {
                             biased;
@@ -2509,6 +2526,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             // GuildCreate then rebuild the cache and server list.
                             restart.refreshes(
                                 bootstrap.take().map_or(0, |resume| resume.skipped()),
+                                !answered,
                                 read_until,
                                 in_flight_rsvp.load(Ordering::Acquire),
                             );
@@ -2579,7 +2597,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             disconnect_live(live.as_deref()).await;
                         }
                         if header.op == 10 {
-                            restart.interrupted();
+                            restart.connected(received_at);
                             liveness.confirmed.store(false, Ordering::Release);
                             let hello: HelloPacket = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway hello".into()))?;
                             if hello.d.heartbeat_interval == 0 { return Err(sqlx::Error::InvalidArgument("zero heartbeat interval".into())); }
@@ -2821,6 +2839,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             // The next commit has to know of the gap, so it cannot pass
                             // this dispatch as if it had been processed.
                             lose(1);
+                            // A skipped return is never written. Only the new session can
+                            // tell where the bot is now, and it sends its own return.
+                            let returned = event.as_ref().or(foreign_return.as_deref());
+                            if let (Some(membership), Some(guild)) =
+                                (&membership, returned.and_then(written_return))
+                            {
+                                membership.return_written(guild);
+                            }
                             continue;
                         }
                         // After RESUMED, or after the replay before it, a new session
@@ -2893,12 +2919,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                             );
                                         let early = early();
                                         let acknowledgement = tokio::spawn(async move {
-                                            if let Some(early) = early {
-                                                if !early.await {
-                                                    return Err(two_bot_discord::DiscordError::Timeout);
-                                                }
+                                            let Some(early) = early else {
+                                                return runtime.prepare(interaction, announcements_live).await;
+                                            };
+                                            if !early.await {
+                                                return Err(two_bot_discord::DiscordError::Timeout);
                                             }
-                                            runtime.prepare(interaction, announcements_live).await
+                                            runtime.prepare_before(interaction, announcements_live, received_at + PRESS_MAX).await
                                         });
                                         if let Ok(mut owned) = ack_tracker.lock() {
                                             owned.retain(|handle| !handle.is_finished());
@@ -2951,11 +2978,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                         let (send, receive) = tokio::sync::oneshot::channel();
                                         let runtime = Arc::clone(runtime);
                                         tokio::spawn(async move {
-                                            let (ready, received_at) = match early {
-                                                Some(early) => (permit.is_some() && early.await, tokio::time::Instant::now()),
-                                                None => (true, received_at),
+                                            let confirmed = match early {
+                                                Some(early) => permit.is_some()
+                                                    && early.await
+                                                    && runtime.acknowledge_late(&resolved, received_at + PRESS_MAX).await,
+                                                None => runtime.acknowledge(&resolved, received_at).await,
                                             };
-                                            let confirmed = ready && runtime.acknowledge(&resolved, received_at).await;
                                             drop(permit);
                                             let _ = send.send(confirmed);
                                         });
@@ -4214,10 +4242,12 @@ mod tests {
             resume.heartbeat_answered(twilights);
             // Asks once: after the last answer that is under way, which was late.
             resume.asks(twilights, false);
-            assert!(resume.read_until().is_none(), "more is under way");
+            assert!(!resume.answered(), "more is under way");
         }
+        let before = resume.read_until().expect("the late answer is a mark too");
         resume.heartbeat_answered(twilights);
-        assert!(resume.read_until().is_some());
+        assert!(resume.answered());
+        assert!(resume.read_until().unwrap() > before);
     }
 
     #[tokio::test]

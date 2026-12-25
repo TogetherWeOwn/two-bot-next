@@ -88,6 +88,7 @@ pub async fn prepare_rsvp_interaction(
     executor: &ActionExecutor,
     interaction: Interaction,
     announcements_live: bool,
+    start_by: tokio::time::Instant,
 ) -> Result<PreparedRsvp, DiscordError> {
     let RoutedInteraction::Slash { name, outcome } = route_interaction(router, &interaction, None)
     else {
@@ -99,10 +100,11 @@ pub async fn prepare_rsvp_interaction(
     let outcome = live_gate_announcements_slash(outcome, announcements_live);
     if let Some(response) = response_for_slash(&outcome) {
         executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction_with_blocked_retry_before(
                 interaction.id.get(),
                 &interaction.token,
                 &response,
+                start_by,
             )
             .await?;
         return Ok(PreparedRsvp {
@@ -120,7 +122,7 @@ pub async fn prepare_rsvp_interaction(
         return Ok(PreparedRsvp::ignored());
     }
     executor
-        .answer_interaction_with_blocked_retry(
+        .answer_interaction_with_blocked_retry_before(
             interaction.id.get(),
             &interaction.token,
             &InteractionResponse {
@@ -130,6 +132,7 @@ pub async fn prepare_rsvp_interaction(
                     ..Default::default()
                 }),
             },
+            start_by,
         )
         .await?;
     Ok(PreparedRsvp {
@@ -199,7 +202,10 @@ pub async fn handle_rsvp_interaction(
     classifier: &dyn ClassifierProvider,
     interaction: &Interaction,
 ) -> Result<bool, DiscordError> {
-    let prepared = prepare_rsvp_interaction(router, executor, interaction.clone(), true).await?;
+    let start_by = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS);
+    let prepared =
+        prepare_rsvp_interaction(router, executor, interaction.clone(), true, start_by).await?;
     complete_rsvp_interaction(prepared, pool, executor, classifier).await
 }
 

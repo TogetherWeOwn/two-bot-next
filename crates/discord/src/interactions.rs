@@ -533,6 +533,20 @@ impl InteractionRuntime {
         interaction: Interaction,
         announcements_live: bool,
     ) -> Result<crate::rsvp::PreparedRsvp, crate::DiscordError> {
+        let start_by = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS);
+        self.prepare_before(interaction, announcements_live, start_by)
+            .await
+    }
+
+    /// [`Self::prepare`] for a press that had to wait: no acknowledgement starts
+    /// after `start_by`.
+    pub async fn prepare_before(
+        &self,
+        interaction: Interaction,
+        announcements_live: bool,
+        start_by: tokio::time::Instant,
+    ) -> Result<crate::rsvp::PreparedRsvp, crate::DiscordError> {
         let application_id = self
             .application_id
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -552,6 +566,7 @@ impl InteractionRuntime {
             &self.executor,
             interaction,
             announcements_live,
+            start_by,
         )
         .await
     }
