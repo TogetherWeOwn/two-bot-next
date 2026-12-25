@@ -100,7 +100,8 @@ until the durable hold allows it.
   replaces. If the lane stays busy during the post, or Discord answers the post with 429,
   the sticky stays where it is and tries again five seconds later, also when nobody writes
   in the channel. The lane refuses these tries until the delay that Discord asked for is
-  over.
+  over. If the delete fails, the bot tries it again later without further chat
+  ([runbook](runbook.md#old-sticky-messages)).
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An

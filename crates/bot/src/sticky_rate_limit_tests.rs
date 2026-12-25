@@ -27,6 +27,8 @@ struct State {
     channel: Vec<(u64, String)>,
     /// Answers to the next posts. Without one, Discord posts the message.
     answers: VecDeque<ScriptedResponse>,
+    /// The same for deletes.
+    delete_answers: VecDeque<ScriptedResponse>,
     /// When a post reached Discord, and its nonce.
     posts: Vec<(Instant, u64)>,
 }
@@ -40,6 +42,9 @@ impl State {
 
     fn answer(&mut self, request: &RestRequest) -> ScriptedResponse {
         if request.method == "DELETE" {
+            if let Some(answer) = self.delete_answers.pop_front() {
+                return answer;
+            }
             let id: u64 = request.path.rsplit('/').next().unwrap().parse().unwrap();
             self.channel.retain(|message| message.0 != id);
             return ScriptedResponse::status(204);
@@ -55,15 +60,15 @@ impl State {
     }
 }
 
-struct World {
+pub(super) struct World {
     db: TestDatabase,
-    rest: MockRest,
-    bot: Arc<CommandRuntime>,
+    pub(super) rest: MockRest,
+    pub(super) bot: Arc<CommandRuntime>,
     state: Arc<Mutex<State>>,
 }
 
 impl World {
-    async fn new(answers: impl IntoIterator<Item = ScriptedResponse>) -> Self {
+    pub(super) async fn new(answers: impl IntoIterator<Item = ScriptedResponse>) -> Self {
         Self::with_bot(answers, bot).await
     }
 
@@ -86,7 +91,8 @@ impl World {
         let shared = Arc::clone(&state);
         let rest = MockRest::with_responder(move |request| {
             let answer = shared.lock().unwrap().answer(request);
-            answer.delayed(Duration::from_millis(20))
+            let slow = if request.method == "POST" { 100 } else { 20 };
+            answer.delayed(Duration::from_millis(slow))
         })
         .await;
         let bot = start(db.pool(), &rest);
@@ -98,11 +104,17 @@ impl World {
         }
     }
 
-    fn pool(&self) -> &PgPool {
+    pub(super) async fn with_deletes(answers: impl IntoIterator<Item = ScriptedResponse>) -> Self {
+        let world = Self::new([]).await;
+        world.state.lock().unwrap().delete_answers = answers.into_iter().collect();
+        world
+    }
+
+    pub(super) fn pool(&self) -> &PgPool {
         self.db.pool()
     }
 
-    async fn say(&self) -> ActivityOutcome {
+    pub(super) async fn say(&self) -> ActivityOutcome {
         let mut chat = message(1, CHANNEL, false, Some(GUILD));
         chat.id = Id::new(self.state.lock().unwrap().add("chat"));
         self.bot.on_message(&chat).await
@@ -120,12 +132,12 @@ impl World {
         state.channel.iter().map(|sent| sent.1.clone()).collect()
     }
 
-    fn posts(&self) -> Vec<Instant> {
+    pub(super) fn posts(&self) -> Vec<Instant> {
         let state = self.state.lock().unwrap();
         state.posts.iter().map(|post| post.0).collect()
     }
 
-    async fn wait_for(&self, texts: &[&str]) {
+    pub(super) async fn wait_for(&self, texts: &[&str]) {
         let done = || self.texts() == texts;
         wait_for_timeout(done, "the sticky below the last message", 2 * SETTLED).await;
     }
@@ -141,7 +153,7 @@ impl World {
     }
 
     /// Nothing more happens, and each post had its own nonce.
-    async fn end(self, texts: &[&str], posts: usize) {
+    pub(super) async fn end(self, texts: &[&str], posts: usize) {
         tokio::time::sleep(SETTLED).await;
         assert_eq!(self.texts(), texts);
         let mut nonces: Vec<u64> = {
@@ -160,7 +172,7 @@ impl World {
     }
 }
 
-fn rate_limited(seconds: f64) -> ScriptedResponse {
+pub(super) fn rate_limited(seconds: f64) -> ScriptedResponse {
     ScriptedResponse::rate_limited(seconds, &seconds.to_string())
 }
 

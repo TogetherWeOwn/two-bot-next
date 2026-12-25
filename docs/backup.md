@@ -427,6 +427,10 @@ the bot starts. The alerts keep their IDs, so the receiver recognizes those it h
 the old database is lost, no copy shows which alerts were waiting. The responsible person
 then reviews the held and overdue purges in the `retention_run` lines since the last
 alert that the receiver completed.
+The archive also leaves out `sticky_old_messages`, the old sticky messages that the bot still
+has to delete. A restore keeps the destination's rows. In a replacement database they are
+missing, so a moderator has to delete such a message. If `claim_token` in `sticky_messages`
+starts with `orphans`, that sticky waits for such a message, and `/sticky` starts it again.
 Replay guards, idempotency records, gateway sessions, lease-bearing durable
 tables and audit history are **not** ephemeral exclusions. Derived `web_v1`
 views contain no independent table data; the website service's own separate

@@ -39,6 +39,18 @@ impl NotPosted {
     }
 }
 
+/// Proof that a message of a sticky is not in its channel any more. Such an id never comes
+/// back, so the proof stays true. As with [`NotPosted`], only this module can make one:
+///
+/// ```compile_fail,E0451
+/// use two_bot_discord::repost::GoneSticky;
+/// let forged = GoneSticky { channel_id: "1".to_owned(), message_id: "2".to_owned() };
+/// ```
+pub struct GoneSticky {
+    channel_id: String,
+    message_id: String,
+}
+
 /// A failed post. `not_posted` is `None` when the message may be in the channel.
 pub struct FailedPost {
     pub error: DiscordError,
@@ -113,32 +125,22 @@ impl ActionExecutor {
             })
     }
 
-    /// Delete the sticky that a new post replaced. It waits for a busy send lane, because
-    /// no later repost knows this message.
-    pub async fn delete_replaced_sticky(
+    /// Delete a sticky that is no longer wanted. A message that is already gone counts as
+    /// deleted. It waits for a busy send lane.
+    pub async fn delete_old_sticky(
         &self,
         channel_id: &str,
         message_id: &str,
         reason: &str,
-    ) -> Result<(), DiscordError> {
-        self.retry_admission_blocked(|_| self.delete_message(channel_id, message_id, reason))
-            .await
-    }
-
-    /// Delete a sticky that was posted under `claim_token` but not recorded. A
-    /// message that is already gone counts as deleted. It waits for a busy send lane.
-    pub async fn delete_unrecorded_sticky(
-        &self,
-        channel_id: &str,
-        message_id: &str,
-        reason: &str,
-        claim_token: &str,
-    ) -> Result<NotPosted, DiscordError> {
+    ) -> Result<GoneSticky, DiscordError> {
         self.retry_admission_blocked(|_| {
             self.delete_message_with_absence_receipt(channel_id, message_id, reason)
         })
         .await?;
-        Ok(NotPosted::under(claim_token))
+        Ok(GoneSticky {
+            channel_id: channel_id.to_owned(),
+            message_id: message_id.to_owned(),
+        })
     }
 
     /// Delete a scheduled message that was posted under `claim_token` but not recorded.
@@ -193,6 +195,50 @@ pub async fn release_sticky_post(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// End the cleanup of a message that is gone, and the wait for it. A sticky that waited only
+/// for this message can be posted again. Any other lock stays, also when this comes late or
+/// twice.
+///
+/// The bot can delete in this channel, so what Discord refused there is tried again. Returns
+/// whether the audit log says that this message was left behind.
+pub async fn finish_sticky_cleanup(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    gone: &GoneSticky,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // The sticky comes first, as in every other statement that needs both tables.
+    sqlx::query(
+        "UPDATE sticky_messages SET
+           claim_token = NULLIF(array_to_string(
+             array_remove(string_to_array(claim_token, ' '), $3), ' '), 'orphans'),
+           delivery_uncertain =
+             array_remove(string_to_array(claim_token, ' '), $3) <> ARRAY['orphans']
+          WHERE guild_id = $1 AND channel_id = $2 AND claim_token LIKE 'orphans %'",
+    )
+    .bind(guild_id)
+    .bind(&gone.channel_id)
+    .bind(&gone.message_id)
+    .execute(&mut *tx)
+    .await?;
+    let was_left_behind = sqlx::query_scalar(
+        "WITH gone AS (
+           DELETE FROM sticky_old_messages WHERE channel_id = $1 AND message_id = $2
+           RETURNING state
+         ), again AS (
+           UPDATE sticky_old_messages SET state = 'pending', next_attempt_at = clock_timestamp()
+            WHERE channel_id = $1 AND message_id <> $2 AND state = 'refused'
+         )
+         SELECT EXISTS (SELECT FROM gone WHERE state <> 'new')",
+    )
+    .bind(&gone.channel_id)
+    .bind(&gone.message_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(was_left_behind)
 }
 
 /// Queue a scheduled message to be posted again at `next_run_at_iso`. Returns `false`
