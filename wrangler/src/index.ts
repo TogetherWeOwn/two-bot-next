@@ -820,7 +820,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   private id(): string { return deploymentId(this.env.CF_VERSION_METADATA?.id); }
 
-  /** Nested container calls use nested DO gates, never a non-reentrant JS mutex.
+  /** Do not wait on container I/O in a nested gate: timers made in the outer gate,
+   * such as a request deadline, cannot fire until the nested one closes.
    * Catch inside the gate: throwing there resets the DO. All container I/O
    * stays inside the gate, so a takeover drains admitted starts/probes first.
    * https://developers.cloudflare.com/durable-objects/api/state/#blockconcurrencywhile
@@ -837,16 +838,30 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   private async owned<T>(operation: (use?: StagingUse) => Promise<T>, lapsed?: () => boolean): Promise<T> {
     return this.gated(async () => {
-      if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
-      if (this.recoveryFailed) throw new OwnershipRefused("shutdown_unconfirmed");
-      await this.ownership.require(this.id());
-      if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
-      if (!this.boundedStaging()) return operation();
-      const use = await this.requireStagingUse();
-      if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
+      const use = await this.requireAdmitted(lapsed);
+      if (!use) return operation();
       try { return await operation(use); }
       finally { await this.requireStagingUse(); }
     });
+  }
+
+  private async requireAdmitted(lapsed?: () => boolean): Promise<StagingUse | undefined> {
+    if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
+    if (this.recoveryFailed) throw new OwnershipRefused("shutdown_unconfirmed");
+    await this.ownership.require(this.id());
+    if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
+    if (!this.boundedStaging()) return undefined;
+    const use = await this.requireStagingUse();
+    if (lapsed?.()) throw new OwnershipRefused("deadline_expired");
+    return use;
+  }
+
+  /** The caller holds the gate. A call its deadline left behind rejects, so it skips the last check. */
+  private async admitted<T>(operation: () => Promise<T>): Promise<T> {
+    const use = await this.requireAdmitted();
+    const result = await operation();
+    if (use) await this.requireStagingUse();
+    return result;
   }
 
   private voiceMoveConfigured(): boolean {
@@ -1360,7 +1375,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     const state = await this.getState();
     request.signal.throwIfAborted();
     if (!container.running || state.status !== "healthy") {
-      await this.startAndWaitForPorts(this.defaultPort, { abort: request.signal });
+      await this.startForFetch(this.defaultPort, request.signal);
     }
     request.signal.throwIfAborted();
     const url = new URL(request.url);
@@ -1982,24 +1997,30 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   }
 
   override async startAndWaitForPorts(...args: Parameters<Container<Env>["startAndWaitForPorts"]>): Promise<void> {
-    // containerFetch always names one port. While a receiver is enabled its
-    // port is checked with it; the explicit port stays first for startup.
     const [ports, ...rest] = args;
     const options = typeof ports === "object" && ports !== null && !Array.isArray(ports)
       ? ports.startOptions : rest[1];
     this.checkRecoveryStartOptions(options);
-    let checked = ports;
-    if (typeof ports === "number" && (receiverEnabled(this.env) || eventsubReceiverForwarded(this.env))) {
-      const extra = [ports, this.defaultPort ?? ports];
-      if (receiverEnabled(this.env)) extra.push(RECEIVER_PORT);
-      if (eventsubReceiverForwarded(this.env)) extra.push(EVENTSUB_RECEIVER_PORT);
-      checked = [...new Set(extra)];
-    }
+    const checked = typeof ports === "number" ? this.portsToCheck(ports) : ports;
     return this.owned(() => super.startAndWaitForPorts(checked, ...rest));
   }
 
+  /** While a receiver is enabled its port is checked with the named one, which stays first for startup. */
+  private portsToCheck(port: number): number[] {
+    const ports = [port];
+    if (receiverEnabled(this.env) || eventsubReceiverForwarded(this.env)) ports.push(this.defaultPort);
+    if (receiverEnabled(this.env)) ports.push(RECEIVER_PORT);
+    if (eventsubReceiverForwarded(this.env)) ports.push(EVENTSUB_RECEIVER_PORT);
+    return [...new Set(ports)];
+  }
+
+  protected override async startForFetch(port: number, abort: AbortSignal): Promise<void> {
+    return this.admitted(() => super.startAndWaitForPorts(this.portsToCheck(port), { abort }));
+  }
+
+  /** The caller must hold the gate, so a takeover still waits for this call. */
   override async containerFetch(...args: Parameters<Container<Env>["containerFetch"]>): Promise<Response> {
-    return this.owned(() => super.containerFetch(...args));
+    return this.admitted(() => super.containerFetch(...args));
   }
 
   override async stop(...args: Parameters<Container<Env>["stop"]>): Promise<void> {
