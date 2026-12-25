@@ -289,7 +289,7 @@ impl SweepQuery {
     pub async fn fetch_all(
         self,
         pool: &PgPool,
-    ) -> Result<Vec<(String, String, time::OffsetDateTime, bool, bool)>, Error> {
+    ) -> Result<Vec<(String, String, time::OffsetDateTime, bool, bool, i32)>, Error> {
         assert_eq!(
             self.sql.split_whitespace().collect::<Vec<_>>().join(" "),
             "SELECT id FROM lfg_posts WHERE guild_id = $1 AND status = 'open' AND (starts_at <= $2 OR (message_id IS NULL AND created_at <= $3)) ORDER BY created_at, id LIMIT $4",
@@ -334,6 +334,7 @@ impl SweepQuery {
                     timestamp(&post.created_at),
                     post.message_id.is_none(),
                     timestamp(&post.starts_at) <= *expired,
+                    0,
                 )
             })
             .collect())
@@ -595,7 +596,30 @@ pub mod lfg_store {
         _pool: &PgPool,
         _guild_id: &str,
         _id: &str,
-        _now: time::OffsetDateTime,
+        _unclear: i32,
+        _next_at: time::OffsetDateTime,
+    ) -> Result<(), Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
+    pub async fn search_progress(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+    ) -> Result<Option<u64>, Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
+    pub async fn save_search_progress(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+        _newest: u64,
+    ) -> Result<(), Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
+    pub async fn clear_search_progress(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
     ) -> Result<(), Error> {
         panic!("the sweep is outside this offline acceptance slice")
     }
