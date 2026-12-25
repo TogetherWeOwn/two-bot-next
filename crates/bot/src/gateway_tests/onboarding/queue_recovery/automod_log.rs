@@ -1,10 +1,3 @@
-//! Automod reconciliation logs during limited replay after an erasure.
-//!
-//! Runs against the staging guild unconditionally so CI exercises enforcing
-//! automod without depending on `TWO_DEPLOY_ENV`. Uses the process-global
-//! tracing capture because deletes and timeouts run on the dispatch worker
-//! and Tokio threads.
-
 use std::collections::{HashMap, HashSet};
 
 use two_bot_core::funnel::now_millis_for_test;
@@ -66,9 +59,7 @@ fn reply(faults: &Faults, request: &RestRequest) -> ScriptedResponse {
     let guild = path
         .strip_prefix(&format!("/guilds/{TWO_STAGING_GUILD_ID}"))
         .expect("only the staging server is read");
-    let role = |id: &str, permissions: &str, position: u8| {
-        json!({"id": id, "permissions": permissions, "position": position, "managed": false})
-    };
+    let role = |id: &str, permissions: &str, position: u8| json!({"id": id, "permissions": permissions, "position": position, "managed": false});
     let roles = json!([
         role(TWO_STAGING_GUILD_ID, "3072", 0),
         role(MODERATOR_ROLE, "4", 1),
@@ -366,7 +357,9 @@ async fn onboarding_queue_automod_uncertain_delete_logs_only_on_record_message_i
             state.messages.insert(msg_erased.into(), m2["d"].clone());
             state.messages.insert(msg_newcomer_edit.into(), m3_full);
             state.messages.insert(msg_stays.into(), m4["d"].clone());
-            state.messages.insert(msg_stays_mention.into(), m5["d"].clone());
+            state
+                .messages
+                .insert(msg_stays_mention.into(), m5["d"].clone());
             state.messages.insert(msg_stays_edit.into(), m6_full);
         }
 

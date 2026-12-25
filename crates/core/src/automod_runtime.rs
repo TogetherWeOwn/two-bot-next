@@ -155,6 +155,26 @@ pub struct MessageSubject {
     pub author_id: String,
 }
 
+/// Message ID allowed in logs, held only when the author is on record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoggedMessageId<'a>(Option<&'a str>);
+
+impl<'a> LoggedMessageId<'a> {
+    #[must_use]
+    pub fn from_ledger<T: AutomodClaimLedger>(ledger: &T, subject: &'a MessageSubject) -> Self {
+        Self(
+            ledger
+                .author_on_record(&subject.author_id)
+                .then_some(subject.message_id.as_str()),
+        )
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'a str> {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomodMatch {
     pub subject: MessageSubject,
@@ -597,4 +617,105 @@ pub trait AutomodClaimLedger: Send + Sync {
         filter: AutomodFilter,
         at_iso: &str,
     ) -> impl Future<Output = Result<ViolationRecord, Self::Error>> + Send;
+
+    /// Whether this author is on record and may be identified via their
+    /// message ID in stores or logs.
+    fn author_on_record(&self, author_id: &str) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{ready, Future};
+
+    use super::*;
+
+    struct StubLedger {
+        recorded_author: &'static str,
+    }
+
+    impl AutomodClaimLedger for StubLedger {
+        type Claim = ();
+        type Error = &'static str;
+
+        fn author_on_record(&self, author_id: &str) -> bool {
+            author_id == self.recorded_author
+        }
+
+        fn ledger_claim(
+            &self,
+            _: &DeliveryKey,
+        ) -> impl Future<Output = Result<LedgerClaim<()>, &'static str>> + Send {
+            ready(Ok(LedgerClaim::Acquired(())))
+        }
+
+        fn ledger_preserve(
+            &self,
+            _: &(),
+            _: &AutomodMatch,
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_mark_started(
+            &self,
+            _: &(),
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_complete(
+            &self,
+            _: &(),
+            _: &StoredOutcome,
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_release(
+            &self,
+            _: &(),
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_record(
+            &self,
+            _: &(),
+            _: &MessageSubject,
+            _: AutomodFilter,
+            _: &str,
+        ) -> impl Future<Output = Result<ViolationRecord, &'static str>> + Send {
+            ready(Ok(ViolationRecord {
+                count: 1,
+                inserted: true,
+            }))
+        }
+    }
+
+    #[test]
+    fn logged_message_id_holds_id_only_for_on_record_authors() {
+        let ledger = StubLedger {
+            recorded_author: "1001",
+        };
+        let on_record = MessageSubject {
+            guild_id: "1".into(),
+            channel_id: "2".into(),
+            message_id: "5001".into(),
+            author_id: "1001".into(),
+        };
+        let unrecorded = MessageSubject {
+            guild_id: "1".into(),
+            channel_id: "2".into(),
+            message_id: "5002".into(),
+            author_id: "1002".into(),
+        };
+        let recorded_id = LoggedMessageId::from_ledger(&ledger, &on_record);
+        assert_eq!(recorded_id.as_str(), Some("5001"));
+
+        let omitted_id = LoggedMessageId::from_ledger(&ledger, &unrecorded);
+        assert_eq!(omitted_id.as_str(), None);
+        let debug = format!("{omitted_id:?}");
+        assert!(!debug.contains("5002"), "{debug}");
+        assert!(!debug.contains("1002"), "{debug}");
+    }
 }
