@@ -61,7 +61,7 @@ use crate::member_runtime::MemberRuntime;
 use crate::self_role_handlers::SelfRoleService;
 use sqlx::{Pool, Postgres};
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 use twilight_gateway::Event;
 use twilight_model::{
     application::interaction::{
@@ -70,6 +70,10 @@ use twilight_model::{
     channel::message::{Message, MessageFlags},
     gateway::{payload::incoming::GuildCreate, GatewayReaction},
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
+    id::{
+        marker::{ChannelMarker, GuildMarker, MessageMarker},
+        Id,
+    },
 };
 use two_bot::voice_rooms::voice_claims_custom_id;
 use two_bot_core::{
@@ -92,6 +96,7 @@ use two_bot_core::{
     },
     funnel::now_millis_for_test,
     help::{canonical_help_selector, unknown_help_branch_correction, unknown_help_correction},
+    lfg_store,
     moderation::ModerationAction,
     router::replies::{InteractionReply, EXPIRED_COMPONENT_REPLY},
     settings::LiveSettings,
@@ -1402,6 +1407,12 @@ impl CommandRuntime {
                     self.admit_interaction(interaction, receipt, ack)
                 }
             }
+            Event::MessageDelete(deleted) => {
+                self.close_deleted_lfg_posts(deleted.guild_id, deleted.channel_id, &[deleted.id])
+            }
+            Event::MessageDeleteBulk(deleted) => {
+                self.close_deleted_lfg_posts(deleted.guild_id, deleted.channel_id, &deleted.ids)
+            }
             Event::ReactionAdd(reaction) => self.dispatch_self_role_reaction(&reaction.0, false),
             Event::ReactionRemove(reaction) => self.dispatch_self_role_reaction(&reaction.0, true),
             Event::Ready(ready) => {
@@ -1433,6 +1444,35 @@ impl CommandRuntime {
             }
             _ => false,
         }
+    }
+
+    /// Nobody can join or leave an LFG post without its message. Left open, the
+    /// post stays in `/lfg-list` and counts against the server's limit.
+    fn close_deleted_lfg_posts(
+        &self,
+        guild: Option<Id<GuildMarker>>,
+        channel: Id<ChannelMarker>,
+        messages: &[Id<MessageMarker>],
+    ) -> bool {
+        if !self.interactions.router.serves_lfg() || guild.map(Id::get) != Some(self.guild_id) {
+            return false;
+        }
+        let pool = self.pool.clone();
+        let guild = self.guild_id.to_string();
+        let channel = channel.to_string();
+        let messages: Vec<String> = messages.iter().map(ToString::to_string).collect();
+        self.spawn(LANE_MESSAGES, async move {
+            let at = two_bot_core::now_iso();
+            match lfg_store::close_deleted_lfg_posts(&pool, &guild, &channel, &messages, &at).await
+            {
+                Ok(0) => {}
+                Ok(closed) => info!(closed, "closed LFG posts whose message was deleted"),
+                Err(err) => warn!(
+                    reason = db_class(&err),
+                    "LFG post stays open although its message was deleted"
+                ),
+            }
+        })
     }
 
     /// Ticket identity is independent of which runtime owns registry publication.

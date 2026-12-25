@@ -446,6 +446,33 @@ pub async fn delete_lfg(
     Ok(result.rows_affected() > 0)
 }
 
+/// Close the open posts whose message was deleted and return how many. The
+/// message is gone, so this owes no edit. A sign-up that is saved at the same
+/// moment stays in the closed post, as it does with [`close_lfg`].
+pub async fn close_deleted_lfg_posts(
+    pool: &sqlx::PgPool,
+    guild_id: &str,
+    channel_id: &str,
+    message_ids: &[String],
+    closed_at: &str,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE lfg_posts
+         SET status = 'closed', closed_at = $1::timestamptz,
+             close_refresh_pending = FALSE, close_refresh_attempts = 0,
+             close_refresh_next_at = NULL
+         WHERE guild_id = $2 AND channel_id = $3 AND message_id = ANY($4)
+           AND status = 'open'",
+    )
+    .bind(closed_at)
+    .bind(guild_id)
+    .bind(channel_id)
+    .bind(message_ids)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Roles in position order (legacy `listLfgRoles`).
 pub async fn list_lfg_roles(pool: &sqlx::PgPool, id: &str) -> Result<Vec<LfgRole>, sqlx::Error> {
     let rows: Vec<(String, String, String, i32, i32)> = sqlx::query_as(
