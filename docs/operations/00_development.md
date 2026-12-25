@@ -36,7 +36,7 @@ applies `.github/actions/ci-inputs/inputs.sh keep-only rust` in `target/prepush/
 formatting, workspace clippy with all features, `two-bot-core` `db`-only clippy, standalone
 `two-bot` test checks, and `rustdoc` with `-D warnings`. When local build capacity is reserved
 (exit `75`), set `TWO_BOT_PREPUSH_BOAT_ID=<sandbox-id>` to run the same shared check on your
-Boat sandbox before the push.
+Boat sandbox before the push. To check a commit by hand, run `scripts/prepush --commit HEAD`.
 
 Rust builds
 on the shared development host go through the bounded Cargo pool:
