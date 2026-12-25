@@ -124,12 +124,17 @@ impl World {
 
     fn press(&mut self, session: usize, ids: RangeInclusive<u64>) {
         for id in ids {
-            let mut press = rsvp::interaction(id, "going");
-            press["d"]["guild_id"] = json!(HOME);
-            press["d"]["member"]["user"]["id"] = json!(member(id));
-            self.offered_at.insert(id, tokio::time::Instant::now());
-            self.push(session, "INTERACTION_CREATE", press["d"].take());
+            self.answer(session, id, id, "going");
         }
+    }
+
+    /// Press `id` comes from the member of press `by`.
+    fn answer(&mut self, session: usize, id: u64, by: u64, status: &str) {
+        let mut press = rsvp::interaction(id, status);
+        press["d"]["guild_id"] = json!(HOME);
+        press["d"]["member"]["user"]["id"] = json!(member(by));
+        self.offered_at.insert(id, tokio::time::Instant::now());
+        self.push(session, "INTERACTION_CREATE", press["d"].take());
     }
 
     /// Events that are not presses.
@@ -444,10 +449,11 @@ async fn rest(world: Arc<Mutex<World>>) -> MockRest {
     .await
 }
 
+const CHANGED: &str = "declined";
 const SAVED: &str = "RSVP saved: going";
 const ROUTED: &str = "On it - head to <#10>.";
 const CHOOSE_AGAIN: &str = "Please open the menu and try again.";
-const REPLIES: [&str; 3] = [SAVED, ROUTED, CHOOSE_AGAIN];
+const REPLIES: [&str; 4] = [SAVED, ROUTED, CHOOSE_AGAIN, CHANGED];
 
 /// The requests that answer a press, with its ID.
 fn answering(rest: &MockRest) -> Vec<(u64, RestRequest)> {
@@ -733,6 +739,29 @@ impl Down {
         }
     }
 
+    /// Take back what was pressed while the bot was down, and with RESUMED.
+    fn only_these_presses(&self) {
+        self.discord.change(|world| {
+            world.sessions[0].retain(|packet| packet["t"] != "INTERACTION_CREATE");
+            world.offered_at.clear();
+            world.press_with_resumed = false;
+        });
+    }
+
+    /// The saved RSVPs, by press, and how often each was recorded.
+    async fn rsvps(&self) -> BTreeMap<u64, i64> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT user_id, (SELECT count(*) FROM announcements_audit_log WHERE actor_id = user_id)
+             FROM event_rsvps",
+        )
+        .fetch_all(&self.db.pool)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|(user, writes)| (user.parse::<u64>().unwrap() - 10_000, writes))
+            .collect()
+    }
+
     async fn start(&self, memory: &Memory) -> Bot {
         Bot::start(&self.db, &self.discord, &self.rest, memory).await
     }
@@ -782,13 +811,32 @@ impl Down {
                 routed.push(member(*id));
             }
         }
+        // Old ones give way to new ones, so they can still be on their way.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while answers(&self.rest) != expected && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(answers(&self.rest), expected);
         let actors: Vec<String> =
             sqlx::query_scalar("SELECT actor_id FROM announcements_audit_log ORDER BY created_at")
                 .fetch_all(&self.db.pool)
                 .await
                 .unwrap();
-        assert_eq!(actors, ids.iter().copied().map(member).collect::<Vec<_>>());
+        // Each once, and in order within a session. New ones may overtake old ones.
+        let mut once = actors.clone();
+        once.sort_by_key(|actor| actor.parse::<u64>().unwrap());
+        assert_eq!(once, ids.iter().copied().map(member).collect::<Vec<_>>());
+        let mut left = ids;
+        for session in self.discord.see(|world| world.sessions.clone()) {
+            let ids = session.iter().filter_map(|p| p["d"]["id"].as_str());
+            let ids: Vec<u64> = ids.filter_map(|id| id.parse().ok()).collect();
+            let on_it = |id: &u64| ids.contains(id);
+            let (pressed, rest) = left.into_iter().partition::<Vec<_>, _>(on_it);
+            left = rest;
+            let pressed: Vec<_> = pressed.into_iter().map(member).collect();
+            let order: Vec<_> = actors.iter().filter(|a| pressed.contains(*a)).collect();
+            assert_eq!(order, pressed.iter().collect::<Vec<_>>());
+        }
         let recorded: Vec<String> = sqlx::query_scalar(
             "SELECT member_id FROM events WHERE event_type = $1 ORDER BY member_id",
         )
@@ -1622,6 +1670,158 @@ async fn a_press_behind_a_late_answer_is_still_answered() {
     assert!(logs.text().contains("skipped=3 unread=false"));
     down.finish(bot, &memory, 0..=0, Choice::Routed, "late answer")
         .await;
+}
+
+/// Members press on the old session, which leaves the bot with work, and then on the
+/// new one. It dies `after` the last press. The new presses are done by then, as they
+/// would be without the old ones: nobody is told "thinking" and then nothing.
+async fn new_presses_outlive_a_crash(old: u64, stuck: bool) {
+    for after in [500, 1_500, 3_500].map(Duration::from_millis) {
+        let down = Down::alone().await;
+        down.only_these_presses();
+        // The first old press cannot finish, or nothing is in its way.
+        let unfinished = down.hold_rsvp(if stuck { 301 } else { 999 }).await;
+        let memory = Memory::cold(&down.db);
+        let (bot, hold) = down.start_with_saves_held(&memory).await;
+        down.discord.change(|world| {
+            world.press(0, 301..=301);
+            world.press(0, 311..=309 + old);
+        });
+        hold.rollback().await.unwrap();
+        until("the new session", || down.discord.identifies() == 2).await;
+        down.discord.change(|world| world.press(1, 302..=302));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        down.discord.change(|world| world.press(1, 303..=303));
+        tokio::time::sleep(after).await;
+        let case = format!("{old} old, stuck {stuck}, dies after {after:?}");
+        let before = down.rsvps().await;
+        down.crash(bot, [unfinished]).await;
+        let kept = down.rsvps().await;
+        eprintln!(
+            "TRACE {case}: saved {before:?} answers {:?}",
+            answers(&down.rest)
+        );
+        for id in [302, 303] {
+            assert_eq!(kept.get(&id), Some(&1), "{case}: {id} is saved once");
+            assert_eq!(answers(&down.rest)[&id], (1, vec![SAVED]), "{case}: {id}");
+        }
+        let memory = Memory::cold(&down.db);
+        let bot = down.start(&memory).await;
+        memory.recovered().await;
+        down.discord.change(|world| {
+            let session = world.sessions.len() - 1;
+            world.press(session, FRESH);
+        });
+        down.answered(FRESH).await;
+        let saved = down.rsvps().await;
+        assert!(
+            saved.values().all(|writes| *writes == 1),
+            "{case}: {saved:?}"
+        );
+        for id in [302, 303] {
+            assert_eq!(answers(&down.rest)[&id].1, [SAVED], "{case}: {id}");
+        }
+        bot.stop().await;
+        down.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_presses_outlive_a_crash_behind_one_old_press() {
+    new_presses_outlive_a_crash(1, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_presses_outlive_a_crash_behind_six_old_presses() {
+    new_presses_outlive_a_crash(6, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_presses_outlive_a_crash_behind_one_stuck_press() {
+    new_presses_outlive_a_crash(1, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_presses_outlive_a_crash_behind_six_old_presses_and_a_stuck_one() {
+    new_presses_outlive_a_crash(6, true).await;
+}
+
+/// One member answers on the old session and changes the answer on the new one. The
+/// old answer must not come second, however many old presses are in front of it, and
+/// the new one is not acknowledged while a crash could still lose it to the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_answer_stays_the_last_one_across_the_switch() {
+    let down = Down::alone().await;
+    down.only_these_presses();
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.discord.change(|world| {
+        world.press(0, 311..=315);
+        world.answer(0, 301, 301, "going");
+    });
+    hold.rollback().await.unwrap();
+    until("the new session", || down.discord.identifies() == 2).await;
+    down.discord.change(|world| {
+        world.answer(1, 302, 301, "declined");
+        world.press(1, 303..=303);
+    });
+    until("every press is answered", || {
+        let answers = answers(&down.rest);
+        let ids = (301..=303).chain(311..=315);
+        ids.into_iter()
+            .all(|id| answers.get(&id).is_some_and(|answer| !answer.1.is_empty()))
+    })
+    .await;
+    down.acknowledged_in_time();
+    let status: String = sqlx::query_scalar("SELECT status FROM event_rsvps WHERE user_id = $1")
+        .bind(member(301))
+        .fetch_one(&down.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "declined");
+    let audit: Vec<(String, String)> =
+        sqlx::query_as("SELECT actor_id, outcome FROM announcements_audit_log ORDER BY created_at")
+            .fetch_all(&down.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit.len(), 8, "{audit:?}");
+    let changes: Vec<_> = audit
+        .iter()
+        .filter(|(actor, _)| *actor == member(301))
+        .map(|(_, outcome)| outcome.as_str())
+        .collect();
+    assert_eq!(changes, ["going", "declined"]);
+    bot.stop().await;
+    down.close().await;
+}
+
+/// The old answer cannot be saved, so the change cannot either. Discord tells the member
+/// that it failed. Other members do not notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_answer_behind_a_stuck_one_is_not_acknowledged() {
+    let down = Down::alone().await;
+    down.only_these_presses();
+    let unfinished = down.hold_rsvp(301).await;
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    down.discord.change(|world| world.press(0, 301..=301));
+    hold.rollback().await.unwrap();
+    until("the new session", || down.discord.identifies() == 2).await;
+    down.discord.change(|world| {
+        world.answer(1, 302, 301, "declined");
+        world.press(1, 303..=303);
+    });
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    assert_eq!(answers(&down.rest)[&303], (1, vec![SAVED]));
+    unfinished.rollback().await.unwrap();
+    down.answered(301..=301).await;
+    down.discord.change(|world| world.press(1, FRESH));
+    down.answered(FRESH).await;
+    assert_eq!(answers(&down.rest).get(&302), None);
+    let saved = down.rsvps().await;
+    assert!(saved.values().all(|writes| *writes == 1), "{saved:?}");
+    bot.stop().await;
+    down.close().await;
 }
 
 /// The new session is saved 2.6 seconds after the presses, and Discord takes 0.6 more
