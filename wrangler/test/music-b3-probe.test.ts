@@ -1577,14 +1577,18 @@ esac
  */
 async function workflow(t: TestContext, run: ReturnType<typeof staging>, asked: (request: Asked) => Promise<Response>) {
   const dir = await mkdtemp(join(tmpdir(), "b3-steps-")), bin = join(dir, "bin"), started: ChildProcess[] = [];
-  const server = createServer(async (request, response) => {
-    let body = "";
-    for await (const chunk of request) body += chunk;
-    const [, step, path] = /^\/(\w+)(\/.*)$/.exec(request.url!)!, method = request.method!;
-    const serve = () => path === "/b3-probe" ? run.call(JSON.parse(body), { headers: { "x-b3-run": request.headers["x-b3-run"] } })
-      : run.unrecorded(`https://discord.com${path}`, { method, headers: { authorization: request.headers.authorization! }, ...(body ? { body } : {}) });
-    const answer = await asked({ step: step!, method, path: path!, serve, gone: () => once(request.socket, "close") });
-    response.writeHead(answer.status).end(await answer.text());
+  const server = createServer((request, response) => {
+    void (async () => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const [, step, path] = /^\/(\w+)(\/.*)$/.exec(request.url!)!, method = request.method!;
+      const serve = () => path === "/b3-probe" ? run.call(JSON.parse(body), { headers: { "x-b3-run": request.headers["x-b3-run"] } })
+        : run.unrecorded(`https://discord.com${path}`, { method, headers: { authorization: request.headers.authorization! }, ...(body ? { body } : {}) });
+      const answer = await asked({ step: step!, method, path: path!, serve, gone: () => once(request.socket, "close") });
+      response.writeHead(answer.status).end(await answer.text());
+    })().catch((error: unknown) => {
+      if (!response.headersSent) response.writeHead(500).end(String(error));
+    });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => {
