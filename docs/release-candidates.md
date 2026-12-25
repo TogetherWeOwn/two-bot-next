@@ -167,8 +167,9 @@ red or ran again, and when the commit is older than this process.
    runs, also a staging qualification. Cancel those first when it cannot wait.
 
 The drain job runs the tooling on `main`, never code from the commit it stops. It checks that
-Cloudflare still serves exactly that version and that no newer upload waits. Then it changes one
-setting, `MUSIC_POOL_SIZE`, to 0. Cloudflare keeps the code and copies every other binding. The job
+Cloudflare still serves exactly that version and that no newer upload waits. Those reads take time, so
+it compares the approval's expiry with the clock once more. Then it changes one setting,
+`MUSIC_POOL_SIZE`, to 0. Cloudflare keeps the code and copies every other binding. The job
 reads the new version back and fails if the code, a binding or the runtime differs. Confirm that every
 Music container has exited.
 

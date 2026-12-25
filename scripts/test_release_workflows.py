@@ -559,6 +559,22 @@ class Promotion(unittest.TestCase):
         self.assertEqual(job["steps"][2]["env"]["VERSION"], "${{ needs.gate.outputs.music_version }}")
         self.assertIn('--version "$VERSION"', job["steps"][2]["run"])
 
+    def test_a_drain_gets_the_approved_expiry_to_check_again_before_it_writes(self):
+        (act,) = [s for s in WORKFLOWS["deploy-music-production.yml"]["jobs"]["drain"]["steps"] if s.get("id") == "drain"]
+        self.assertEqual(act["env"]["EXPIRES"], "${{ needs.gate.outputs.expires }}")
+        with tempfile.TemporaryDirectory() as scratch:
+            stub = Path(scratch, "python3")
+            stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLED"\n')
+            stub.chmod(0o755)
+            called, expires = Path(scratch, "called"), str(int(time.time()) + 60)
+            done = subprocess.run(["bash", "-e", "-c", act["run"]], capture_output=True, text=True, env={
+                "PATH": f"{scratch}:{os.environ['PATH']}", "CALLED": str(called), "EXPIRES": expires, "SHA": "a" * 40, "VERSION": "v",
+                "GITHUB_REPOSITORY": rc.REPO, "GITHUB_RUN_ID": "77", "GITHUB_OUTPUT": f"{scratch}/out", "GITHUB_STEP_SUMMARY": f"{scratch}/summary"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(called.read_text().splitlines(), [
+                "wrangler/scripts/music-deploy.py", "drain", "--sha", "a" * 40, "--version", "v", "--expires", expires,
+                "--repo", rc.REPO, "--run", "music drain run 77"])
+
     def test_only_a_drain_goes_past_the_ci_check(self):
         """Runs the real guard with a stand-in GitHub whose CI on the commit is red."""
         guard = step("deploy-music-production.yml", "guard", "Refuse an unverified SHA or unprotected Environment")["run"]

@@ -1002,6 +1002,7 @@ LEGACY = "4afd3763d0d25c3b2211f582d7b1085f27b0febd"
 DRAINED = "22222222-2222-4333-8444-555555555555"
 OTHER = "33333333-2222-4333-8444-555555555555"
 DRAIN = "music drain run 77"
+NOW = 1_800_000_000
 
 
 def live_version(version_id=VERSION, sha=LEGACY, message="music production run 42", size="1", **resources):
@@ -1021,8 +1022,10 @@ class Cloudflare:
         self.unread = None
         self.calls = []
         self.patched = lambda version: version
+        self.now, self.takes = NOW, 0
 
     def open(self, request):
+        self.now += self.takes
         method, path = request.get_method(), request.full_url.split(f"/accounts/{ACCOUNT_ID}/workers/scripts/two-music-production")[1]
         self.calls.append((method, path))
         if self.unread is not None and method == "GET":
@@ -1067,14 +1070,17 @@ class Production(unittest.TestCase):
 
         def gh(command, **_):
             self.commands.append(command)
+            cloudflare.now += cloudflare.takes
             return mock.Mock(stdout=json.dumps(run(**title)))
         with (mock.patch.dict("os.environ", env, clear=True), mock.patch.object(music, "_open", cloudflare.open),
-              mock.patch.object(music.subprocess, "run", gh), mock.patch.object(music.time, "sleep"), contextlib.redirect_stdout(output)):
+              mock.patch.object(music.subprocess, "run", gh), mock.patch.object(music.time, "sleep"),
+              mock.patch.object(music.time, "time", lambda: cloudflare.now), contextlib.redirect_stdout(output)):
             code = music.main([*argv, "--repo", REPO])
         return code, output.getvalue()
 
-    def drain(self, cloudflare, sha=LEGACY, version_id=VERSION, **options):
-        return self.call(cloudflare, "drain", "--sha", sha, "--version", version_id, "--run", DRAIN, **options)
+    def drain(self, cloudflare, sha=LEGACY, version_id=VERSION, expires=NOW + 60, **options):
+        expiry = [] if expires is None else [f"--expires={expires}"]
+        return self.call(cloudflare, "drain", "--sha", sha, "--version", version_id, "--run", DRAIN, *expiry, **options)
 
     def refused(self, cloudflare, reason, **options):
         code, output = self.drain(cloudflare, **options)
@@ -1113,6 +1119,32 @@ class Production(unittest.TestCase):
             with self.subTest(name):
                 self.refused(cloudflare, reason, **options)
                 self.assertNotIn("PATCH", [method for method, _ in cloudflare.calls])
+
+    def test_an_approval_that_expires_while_the_drain_reads_changes_nothing(self):
+        """Three Cloudflare reads and one of GitHub come first. Each takes ten seconds here, so the patch is due at 40."""
+        reads = ["/deployments", f"/versions/{VERSION}", "/versions?per_page=1"]
+        for left in (-1, 0, 1, 10, 39, 40):
+            cloudflare = Cloudflare()
+            cloudflare.takes = 10
+            with self.subTest(left=left):
+                self.refused(cloudflare, "the approval expired", expires=NOW + left)
+                self.assertEqual(cloudflare.calls, [("GET", path) for path in reads], "no patch, and no readback of one")
+                self.assertEqual((cloudflare.now, cloudflare.serves), (NOW + 40, VERSION))
+        cloudflare = Cloudflare()
+        cloudflare.takes = 10
+        code, output = self.drain(cloudflare, expires=NOW + 41)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(cloudflare.calls, [*(("GET", path) for path in reads), ("PATCH", "/settings"),
+                                            ("GET", "/deployments"), ("GET", f"/versions/{DRAINED}")], "one patch, then its readback")
+        self.assertIn(f"production serves {DRAINED}", output)
+
+    def test_a_drain_without_a_readable_expiry_reads_and_changes_nothing(self):
+        for expires in (None, "", " ", "0", "-1", "soon", "nan", "inf", "1e10", f"{NOW + 60}.5", f" {NOW + 60}", f"{NOW + 60}\n", f"+{NOW + 60}",
+                        f"0{NOW + 60}", f"{(NOW + 60) * 1000}", "1_800_000_060", "2027-01-15T08:01:00Z", "\u0661\u0668" + "\u0660" * 8):
+            cloudflare = Cloudflare()
+            with self.subTest(expires=expires):
+                self.refused(cloudflare, "expiry", expires=expires)
+                self.assertEqual((cloudflare.calls, self.commands), ([], []))
 
     def test_a_used_drain_cannot_run_again(self):
         cloudflare = Cloudflare()

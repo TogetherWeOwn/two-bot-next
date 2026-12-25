@@ -516,7 +516,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(date +%s)" -lt "$EXPIRES" # the approval can expire while a job waits
-          python3 wrangler/scripts/music-deploy.py drain --sha "$SHA" --version "$VERSION" \
+          # It compares the expiry again right before its one write, because its reads take time too.
+          python3 wrangler/scripts/music-deploy.py drain --sha "$SHA" --version "$VERSION" --expires "$EXPIRES" \
             --repo "$GITHUB_REPOSITORY" --run "music drain run $GITHUB_RUN_ID"
           echo "served=drain $SHA" >> "$GITHUB_OUTPUT"
           {

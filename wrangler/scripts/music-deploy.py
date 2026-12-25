@@ -14,7 +14,8 @@ local claim:
             are shared)
   drain     set the pool of the one approved, served production version to 0
             through Cloudflare's settings, so no code, image or config ships,
-            and read back that nothing else changed
+            and read back that nothing else changed; refused once the approval
+            has expired, checked right before that one write
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
             structured 404/10007 for two-music-production (never uploaded), and
             main commits production pool 0; with --production-holds N, production
@@ -810,7 +811,7 @@ def drain_request(bindings: dict, sha: str, message: str) -> urllib.request.Requ
         **dict(request.header_items()), "Content-Type": f"multipart/form-data; boundary={boundary}"})
 
 
-def drain(sha: str, version_id: str, repo: str, message: str) -> dict:
+def drain(sha: str, version_id: str, repo: str, message: str, expires: int) -> dict:
     """Stop Music on exactly the approved version: the same code and settings, with an empty pool."""
     live = production_served()
     if live["id"] != version_id:
@@ -821,8 +822,12 @@ def drain(sha: str, version_id: str, repo: str, message: str) -> dict:
     # The patch starts from the latest upload, which need not be the served one.
     if not isinstance(uploaded, list) or not uploaded or not isinstance(uploaded[0], dict) or uploaded[0].get("id") != version_id:
         raise Refused("a newer music version was uploaded but is not served, so a drain would ship it")
+    patch = drain_request(kept["bindings"], sha, message)
+    # The reads above take time. This stays outside the try, which hands a patch without an answer to the readback.
+    if time.time() >= expires:
+        raise Refused("the approval expired before the drain could change anything")
     try:
-        cloudflare_result(drain_request(kept["bindings"], sha, message))
+        cloudflare_result(patch)
     except Refused as error:
         print(f"::warning::{error}; reading back what production serves")
     for attempt in range(12):
@@ -902,6 +907,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--pool", help="live: also require this served pool size, or the committed one")
     parser.add_argument("--run", help="live: also require this exact upload message; drain: the message to upload with")
     parser.add_argument("--version", help="drain: the approved Cloudflare version ID, which must still be served")
+    parser.add_argument("--expires", default="", help="drain: when the approval expires, in Unix seconds")
     parser.add_argument("--module", help="deploy-followups: upload this saved module instead of bundling the source")
     parser.add_argument("--production-holds", type=int, choices=range(4), default=0,
                         help="qualify: the largest production pool tolerated; staging arms only identities above it")
@@ -961,7 +967,10 @@ def main(argv: list[str]) -> int:
         else:
             if not args.version or not args.run:
                 raise Refused("drain requires the approved version and the current upload message")
-            print(f"production serves {drain(args.sha, args.version, args.repo, args.run)['id']}: {args.sha} with pool 0")
+            if not re.fullmatch(r"[1-9][0-9]{9}", args.expires):
+                raise Refused("drain requires the approval's expiry in Unix seconds")
+            after = drain(args.sha, args.version, args.repo, args.run, int(args.expires))
+            print(f"production serves {after['id']}: {args.sha} with pool 0")
     except (Refused, subprocess.CalledProcessError, ValueError) as error:
         print(f"::error::Refusing music {args.check}: {error}")
         return 1
