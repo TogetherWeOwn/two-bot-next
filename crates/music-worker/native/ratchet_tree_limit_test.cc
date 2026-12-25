@@ -1,7 +1,9 @@
-// Build-time proof that the patched MLS++ bounds a Welcome's ratchet tree before
-// it allocates the nodes, and that a normal join through a Welcome still works.
+// Build-time proof that the patched MLS++ bounds a Welcome's ratchet tree and a
+// Commit's proposal list before it allocates them, and that a normal join through a
+// Welcome and a normal commit still work.
 // Run by the worker Dockerfile against the installed libmlspp; exits non-zero on failure.
 #include <hpke/random.h>
+#include <mls/messages.h>
 #include <mls/state.h>
 #include <mls/treekem.h>
 
@@ -117,6 +119,45 @@ void bounds_the_tree()
   expect(used < hostile * sizeof(OptionalNode) / 8, "hostile tree allocates before the refusal");
 }
 
+// A plaintext commit from member 0 of a group with an empty id, holding `count` empty
+// proposal references of two bytes each, with no path and empty signature and tags.
+bytes commit_message(size_t count)
+{
+  std::vector<uint8_t> data = {
+    0x00, 0x01, 0x00, 0x01,             // MLS 1.0, public message
+    0x00, 0, 0, 0, 0, 0, 0, 0, 0,       // group id, epoch
+    0x01, 0, 0, 0, 0, 0x00, 0x03,       // member sender, authenticated data, commit
+  };
+  put_varint(data, 2 * count);
+  for (size_t i = 0; i < count; i++) {
+    data.push_back(0x02);
+    data.push_back(0x00);
+  }
+  data.insert(data.end(), 4, 0);
+  return bytes(data);
+}
+
+void bounds_the_commit_proposals()
+{
+  constexpr size_t limit = 4096;
+  size_t used = 0;
+  // The largest message the worker's voice socket accepts is refused having allocated
+  // a small fraction of the proposal objects it declares.
+  constexpr size_t hostile = (256 * 1024 - 64) / 2;
+  auto data = commit_message(hostile);
+  auto message = refusal([&] { tls::get<MLSMessage>(data); }, used);
+  std::printf("hostile commit: %zu proposals of %zu bytes, decode allocated %zu bytes\n",
+              hostile, sizeof(ProposalOrRef), used);
+  expect(message.find("too many elements") != std::string::npos, "hostile commit is refused", message);
+  expect(used < hostile * sizeof(ProposalOrRef) / 8, "hostile commit allocates before the refusal");
+  // One over is refused, and a commit at the limit decodes to the same message.
+  data = commit_message(limit + 1);
+  message = refusal([&] { tls::get<MLSMessage>(data); }, used);
+  expect(message.find("too many elements") != std::string::npos, "over-limit commit is refused", message);
+  data = commit_message(limit);
+  expect(tls::marshal(tls::get<MLSMessage>(data)) == data, "at-limit commit decodes");
+}
+
 // A credential nested `depth` MultiCredentials deep around a basic one. A credential
 // is a type tag and its body. A MultiCredential body is one length-prefixed list of
 // bindings, and a binding is a cipher suite, a credential and two empty fields.
@@ -169,7 +210,7 @@ void refuses_all_but_basic_credentials()
   }
 }
 
-void normal_join_works()
+void normal_join_and_commit_work()
 {
   const bytes group_id = { 0, 1, 2, 3 };
   const bytes user_id = { 4, 5, 6, 7 };
@@ -198,6 +239,13 @@ void normal_join_works()
   auto joiner = State{ second.init, second.leaf, second.identity, second.package, welcome,
                        std::nullopt, {} };
   expect(creator_next == joiner, "a normal welcome with an inline tree joins");
+  // The other member applies a commit that carries a proposal and a path.
+  auto update = joiner.add_proposal(client().package);
+  auto [path_commit, unused, joiner_next] = joiner.commit(
+    random_bytes(suite.secret_size()), CommitOpts{ { update }, true, true, {} }, {});
+  (void)unused;
+  const auto received = tls::get<MLSMessage>(tls::marshal(path_commit));
+  expect(creator_next.handle(received) == joiner_next, "a normal commit with a path applies");
 }
 
 } // namespace
@@ -205,8 +253,9 @@ void normal_join_works()
 int main()
 {
   bounds_the_tree();
+  bounds_the_commit_proposals();
   refuses_all_but_basic_credentials();
-  normal_join_works();
+  normal_join_and_commit_work();
   std::puts("ratchet tree limit test passed");
   return 0;
 }
