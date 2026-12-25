@@ -575,6 +575,7 @@ async fn a_lost_join_is_not_repeated_past_the_budget_or_after_a_refusal() {
     for (after, accepted) in [
         (After::LoseJoin(3), &[None][..]),
         (After::LoseJoinThenIgnore, &[Some(7), None]),
+        (After::Ignore, &[Some(7), None]),
     ] {
         let run = gateway_server::session(script, after, 1).await;
         assert_eq!(format!("{:?}", run.played), "Err(Timeout)", "{after:?}");
