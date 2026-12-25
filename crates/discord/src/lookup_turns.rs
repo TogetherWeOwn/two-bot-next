@@ -3,11 +3,13 @@
 //! The lane takes one call at a time and refuses a second one at once. The lookups run in
 //! the background, and Discord may take seconds to answer one. A call that was refused
 //! because of a lookup was never sent, so it waits for that lookup and is tried once more.
+//! A reply to an interaction does not wait for the lookup: it can take the lane from it.
 //! Whatever else holds the lane refuses a call as before.
 
 use std::{
     collections::HashMap,
     future::Future,
+    pin::pin,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, LazyLock, Mutex, PoisonError,
@@ -17,13 +19,18 @@ use std::{
 
 use tokio::{
     sync::OwnedMutexGuard,
-    time::{timeout, timeout_at, Instant},
+    time::{sleep, timeout, timeout_at, Instant},
 };
 use two_bot_core::send_admission::{
     AdmissionError, AdmissionFuture, AdmissionPermit, SendCompletion, SendCooldown,
 };
 
-use crate::{executor::RawResponse, DiscordError};
+use crate::{
+    executor::{RawResponse, BLOCKED_RETRY_SLEEP_MS},
+    DiscordError,
+};
+
+type Sent = Result<(RawResponse, bool), DiscordError>;
 
 /// Ends when it is dropped.
 pub(crate) type Turn = OwnedMutexGuard<()>;
@@ -89,32 +96,70 @@ impl LookupTurns {
     }
 
     /// Any other call. If a lookup kept it from the lane, it waits up to `wait` for its turn.
-    pub(crate) async fn call<F>(
-        &self,
-        wait: Duration,
-        attempt: impl Fn() -> F,
-    ) -> Result<(RawResponse, bool), DiscordError>
+    pub(crate) async fn call<F>(&self, wait: Duration, attempt: impl Fn() -> F) -> Sent
     where
-        F: Future<Output = Result<(RawResponse, bool), DiscordError>>,
+        F: Future<Output = Sent>,
     {
         let ended = self.ended.load(Ordering::SeqCst);
         let sent = attempt().await;
-        if !matches!(&sent, Err(error) if error.is_admission_blocked()) {
-            return sent;
-        }
-        let lookup = self.turn.try_lock().is_err() || self.ended.load(Ordering::SeqCst) != ended;
-        if !lookup {
+        if !refused(&sent) || !self.lookup_since(ended) {
             return sent;
         }
         let Some(turn) = self.take(wait).await else {
             return sent;
         };
-        let mut sent = attempt().await;
-        if let Ok((response, _)) = &mut sent {
-            let permit = response.completion.take();
-            response.completion =
-                permit.map(|permit| AdmissionPermit::new(Box::new(InTurn(permit, turn))));
-        }
-        sent
+        in_turn(attempt().await, turn)
     }
+
+    /// A reply to an interaction. It takes the lane from a lookup, so another call has
+    /// refused it, often the reply to another member. It tries again for up to `wait` while
+    /// the lookup goes on. It also waits for its turn, so that no other call that waits can
+    /// keep it out.
+    pub(crate) async fn reply<F>(&self, wait: Duration, attempt: impl Fn() -> F) -> Sent
+    where
+        F: Future<Output = Sent>,
+    {
+        let pause = Duration::from_millis(BLOCKED_RETRY_SLEEP_MS);
+        let ended = self.ended.load(Ordering::SeqCst);
+        let mut sent = attempt().await;
+        if !refused(&sent) || !self.lookup_since(ended) {
+            return sent;
+        }
+        let end = Instant::now() + wait;
+        let mut next = pin!(Arc::clone(&self.turn).lock_owned());
+        let mut turn = None;
+        while refused(&sent) {
+            match turn {
+                None => turn = timeout(pause, next.as_mut()).await.ok(),
+                Some(_) => sleep(pause).await,
+            }
+            if Instant::now() >= end {
+                return sent;
+            }
+            sent = attempt().await;
+        }
+        match turn {
+            Some(turn) => in_turn(sent, turn),
+            None => sent,
+        }
+    }
+
+    /// Whether a lookup runs, or has ended since `ended` was read.
+    fn lookup_since(&self, ended: u64) -> bool {
+        self.turn.try_lock().is_err() || self.ended.load(Ordering::SeqCst) != ended
+    }
+}
+
+fn refused(sent: &Sent) -> bool {
+    matches!(sent, Err(error) if error.is_admission_blocked())
+}
+
+/// Keep the turn until the answer has given the lane back.
+fn in_turn(mut sent: Sent, turn: Turn) -> Sent {
+    if let Ok((response, _)) = &mut sent {
+        let permit = response.completion.take();
+        response.completion =
+            permit.map(|permit| AdmissionPermit::new(Box::new(InTurn(permit, turn))));
+    }
+    sent
 }

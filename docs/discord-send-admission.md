@@ -83,12 +83,15 @@ until the durable hold allows it.
   servers it is in, and Discord may take up to five seconds per answer. If such a lookup
   keeps another `ActionExecutor` call of the same process from the lane, that call waits
   for its turn and is tried once more. The refused attempt never reached Discord. The
-  wait ends after ten seconds, or for a read with a deadline at that deadline. Replies to
-  interactions [take the lane from the lookup](#replies-and-reads) instead. The reads of a
-  start have the [boot window](#boot-window) for it. Calls that waited go one after
+  wait ends after ten seconds, or for a read with a deadline at that deadline. The reads
+  of a start have the [boot window](#boot-window) for it. Calls that waited go one after
   another, before the next lookup. Each starts once the one before it has given the lane
   back. A self-role call takes its turn first, before the last check that the change is
   still wanted.
+  Replies to interactions do not wait for the lookup. They
+  [take the lane from it](#replies-and-reads). If another call has the lane then, such as
+  the reply to another member, the reply tries again every 20 ms: a callback or an edit
+  with components for up to 2.5 seconds, any other edit or follow-up for up to ten.
   Any other holder of the lane still refuses a call at once. A ticket opening then tries
   the call again for up to six seconds. An attempt that gets the lane after that gives it
   back unused. Interaction callbacks, interaction edits and answers to text commands such
@@ -202,7 +205,8 @@ follow-ups) take the lane from a read that the same process has on the wire. It
 bumps the generation like a lease reclaim, so the read keeps running beside
 later requests but can no longer free the lane. A 429 that the read gets later
 still extends the hold. Holds, sends and strict claims block a reply as before,
-and so does a read of another process, such as an administrative tool.
+and so does a read of another process, such as an administrative tool. A reply is
+a send too, so replies that come at the same moment go one after another.
 
 `get_json_strict_until` and `current_bot_user_id_until` cap the caller’s deadline
 at the moderation budget (five seconds max). At cutoff the owner only settles
