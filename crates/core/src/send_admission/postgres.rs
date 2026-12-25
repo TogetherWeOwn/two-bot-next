@@ -104,6 +104,10 @@ impl SendAdmission for PgSendAdmission {
         &self.key
     }
 
+    fn check_until(&self, at: Instant) -> ClaimFuture<'_> {
+        self.check(at)
+    }
+
     fn admit_strict(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         self.claim_strict()
     }
@@ -114,10 +118,6 @@ impl SendAdmission for PgSendAdmission {
 
     fn admit_until(&self, at: Instant) -> ClaimFuture<'_> {
         self.claim(Some(at))
-    }
-
-    fn check_until(&self, at: Instant) -> ClaimFuture<'_> {
-        self.check(at)
     }
 }
 
