@@ -613,6 +613,30 @@ async fn a_reroll_while_another_process_posts_replaces_the_rest_of_the_old_round
     world.close().await;
 }
 
+/// One staff member presses twice, or two of them reroll at the same time.
+#[tokio::test]
+async fn a_reroll_sent_before_the_new_winners_were_announced_leaves_them_alone() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("twice").await;
+    assert!(world.tick().await);
+    let runtime = world.runtime();
+    let reroll = staff_command("reroll", "twice");
+    tokio::join!(runtime.command(&reroll), runtime.command(&reroll));
+    assert_eq!(world.draws("twice").await.len(), 2);
+    assert_eq!(world.posts(), 2, "the first winners and one reroll");
+    let requests = world.rest.requests();
+    let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(reply.contains("Giveaway not rerolled"), "{reply}");
+
+    // Now they know the new winners, so another reroll is what they want.
+    runtime.command(&reroll).await;
+    assert_eq!(world.draws("twice").await.len(), 3);
+    assert_eq!(world.posts(), 3);
+    world.close().await;
+}
+
 #[tokio::test]
 async fn a_lost_answer_is_settled_while_discord_remembers_the_nonce() {
     for lost in [Reply::AcceptThenLose, Reply::Refuse(503)] {

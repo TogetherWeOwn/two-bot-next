@@ -137,13 +137,18 @@ impl GiveawayRuntime {
 
     /// Called only after the shared router authorized and deferred the command.
     pub async fn command(&self, interaction: &Interaction) {
+        let asked_at = OffsetDateTime::now_utc();
         let _effects = EFFECTS.lock().await;
-        let result = self.command_inner(interaction).await;
+        let result = self.command_inner(interaction, asked_at).await;
         self.finish(interaction, result.unwrap_or_else(|_| FAILURE.to_owned()))
             .await;
     }
 
-    async fn command_inner(&self, interaction: &Interaction) -> Result<String, sqlx::Error> {
+    async fn command_inner(
+        &self,
+        interaction: &Interaction,
+        asked_at: OffsetDateTime,
+    ) -> Result<String, sqlx::Error> {
         let Some(guild) = interaction.guild_id else {
             return Ok(INVALID.into());
         };
@@ -235,7 +240,7 @@ impl GiveawayRuntime {
                 Ok("Giveaway extended.".into())
             }
             Management::Reroll { id, target } => {
-                self.reroll(&guild, &id, target, &actor_id(interaction))
+                self.reroll(&guild, &id, target, &actor_id(interaction), asked_at)
                     .await
             }
         }
@@ -371,12 +376,17 @@ impl GiveawayRuntime {
     /// the same transaction, so a failed or interrupted audit or announcement
     /// leaves the row in the unannounced sweep and the tick heals both from
     /// the stored row.
+    ///
+    /// Winners that were announced after `asked_at` are not the ones that staff
+    /// wanted to replace, so a full redraw leaves them alone. A named winner is
+    /// always checked against the latest round.
     async fn reroll(
         &self,
         guild: &str,
         id: &str,
         target: Option<String>,
         actor: &str,
+        asked_at: OffsetDateTime,
     ) -> Result<String, sqlx::Error> {
         let row = match store::get_giveaway(&self.pool, guild, id).await? {
             Some(row) => row,
@@ -386,6 +396,9 @@ impl GiveawayRuntime {
         let Some(latest) = draws.last() else {
             return Ok("Giveaway has not been drawn yet.".into());
         };
+        if target.is_none() && row.announced_at.is_some_and(|at| at > asked_at) {
+            return Ok("Giveaway not rerolled: new winners were announced while this command waited. Check them, and reroll again if you still want to.".into());
+        }
         let latest_winners: Vec<String> = serde_json::from_value(latest.winner_ids.clone())
             .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?;
         if let Some(target) = &target {
