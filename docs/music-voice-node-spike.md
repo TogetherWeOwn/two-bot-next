@@ -73,8 +73,9 @@ Placement and secrecy rules:
   password travels as a Worker secret on its own explicit
   `containerEnvVars` line, never through the flag allowlist.
 - The client is lavalink-rs 0.15 or a small REST/WS client — whichever the
-  spike validates first. Either way the v4 REST shape above is the contract,
-  built today by `crates/core/src/music_voice.rs` (pure, unit-tested).
+  spike validates first. Either way the v4 REST shape above is the contract.
+  `crates/core/src/music_voice.rs` (pure, unit-tested) builds its JSON body
+  today. No code builds the PATCH path; that is left to the client.
 - Staging-only follows the `TWO_VOICE` precedent: `TWO_MUSIC=1` in
   `[env.staging.vars]` only, forwarded via `FORWARDED_FLAGS`, refused
   top-level and in production by `wrangler/scripts/check-env-bindings.py`. Rollback
@@ -95,8 +96,12 @@ Placement and secrecy rules:
   it. `reset` before each `UpdateVoiceState` send keeps our own rejoins
   exact in either order. The voice token rides `Secret<String>`, redacted
   under `Debug`.
-- `PlayerVoiceUpdate::player_path` / `voice_body`: the exact v4 PATCH path
-  and JSON body, snowflakes as strings.
+- `PlayerVoiceUpdate::voice_body`: the exact v4 JSON body, snowflakes as
+  strings.
+- The exact v4 PATCH path, `/v4/sessions/{id}/players/{guild}`. `{id}` is the
+  Lavalink session, not the Discord voice `sessionId` in the body. This slice
+  first landed a builder for it, `PlayerVoiceUpdate::player_path`. No program
+  ever called it, so it was removed later. The client has to build the path.
 - `is_staging_guild`: the never-forward-outside-staging fence.
 - `TWO_MUSIC` in `FORWARDED_FLAGS` so the Worker passes the gate through.
   No staging var is committed yet: the Operator enables it when the node
@@ -520,7 +525,13 @@ where no last word is sent. A lease reaped without an exit is not restored.
   record is retired only after two separate passes that the bot could read
   before their first page and after their last (for an ambiguous create,
   passes begun an hour after its latest `cardBegin`), or when Discord answers
-  Unknown Channel (10003). Any other 404, and any page entry that is not a
+  Unknown Channel (10003). Records of one identity and channel that are due in
+  the same alarm share a history page and its permission checks when the page
+  covers each record's own position. A last page is shared only after its
+  closing permission check passes, and an empty last page is never shared:
+  Discord also answers with one when history is unreadable. Each record still
+  counts its own passes.
+  Any other 404, and any page entry that is not a
   whole message in the channel, is retried.
 - Caller contract: report a create's message ID with `cardSettled` only once
   every create attempt for that marker has an outcome; while any attempt is

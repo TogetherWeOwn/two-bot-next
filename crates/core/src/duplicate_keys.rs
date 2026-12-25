@@ -9,19 +9,14 @@
 //! compare after unescaping, so `"a"` and `"\u0061"` collide. The refusal is
 //! one fixed error that never names the key: a body may carry a token.
 //!
-//! The fixed vocabulary is [`DUPLICATE_KEY_TOKEN`], shared by every guard
-//! site. Internal actions keep their own older refusal class and are out of
-//! scope here.
+//! Internal actions keep their own older refusal class and are out of scope
+//! here.
 
 use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{MapAccess, SeqAccess};
 use serde::Deserializer;
-
-/// Fixed refusal vocabulary: every duplicate-key guard's `Display` contains
-/// this token, and no guard rendering carries key, value, or body bytes.
-pub const DUPLICATE_KEY_TOKEN: &str = "duplicate JSON object key";
 
 /// A JSON document repeated an object key. Carries no key, value, or body
 /// bytes; see [`reject_duplicate_keys`] for the call contract.

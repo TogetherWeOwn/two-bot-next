@@ -147,7 +147,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
         .expect("checkpoint read")
         .expect("checkpoint");
     session.sequence += 1;
-    let commit = async |session: &GatewaySession| {
+    let commit = async |store: &GatewaySessionStore, session: &GatewaySession| {
         store
             .commit_dispatch_with_captures(
                 session,
@@ -159,8 +159,8 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
             .await
             .expect("lifecycle commit");
     };
-    commit(&session).await;
-    commit(&session).await;
+    commit(&store, &session).await;
+    commit(&store, &session).await;
     let stored = rows().await.expect("read lifecycle capture");
     assert_eq!(stored.len(), 3);
     assert_eq!(stored[2]["message_edited"], true);
@@ -171,14 +171,17 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
         .await
         .expect("apply erasure");
     assert!(rows().await.expect("read after erasure").is_empty());
+    // The running bot stops at its next save after an erasure. This is the next start.
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.to_string(), 1);
+    store.load_for_boot().await.expect("read at the start");
     session.sequence += 1;
-    commit(&session).await;
+    commit(&store, &session).await;
     assert_eq!(rows().await.expect("read before opt-out").len(), 1);
     opt_out_member(&privacy, &GUILD.to_string(), MEMBER, "self")
         .await
         .expect("apply opt-out");
     session.sequence += 1;
-    commit(&session).await;
+    commit(&store, &session).await;
     assert!(rows().await.expect("read after opt-out").is_empty());
     assert_eq!(
         store
@@ -333,4 +336,132 @@ async fn lifecycle_capture_persists_metadata_and_blanks_invites() {
     assert_eq!(stored[11]["action_type"], 25);
     assert_eq!(stored[11]["event_time"], "2015-01-01T00:00:00+00:00");
     db.close().await.expect("close fixture");
+}
+
+/// No Discord dispatch reaches both the legacy capture and the raw projection
+/// today. This synthetic overlap pins which row wins if one ever does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_capture_replaces_the_raw_projection_but_not_votes_or_lifecycle() {
+    use two_bot::channel_activity::Kind;
+
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+    let fixture =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("migrated test database");
+    let pool = fixture.pool();
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.to_string(), 1);
+    let pipeline = build_pipeline(vec![], None);
+    let guild = twilight_model::id::Id::new(GUILD);
+    let session = |sequence| GatewaySession {
+        session_id: "session_sentinel".into(),
+        sequence,
+        resume_url: "wss://gateway.discord.gg".into(),
+        updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
+    };
+    let text = |mut data: Value| {
+        data["guild_id"] = json!(GUILD.to_string());
+        data["channel_id"] = json!("11");
+        json!({ "d": data }).to_string()
+    };
+    let poll = text(
+        json!({"id": "12", "author": {"id": MEMBER}, "content": "body_sentinel",
+        "poll": {"question": {"text": "question_sentinel"}, "answers": [{}, {}]}}),
+    );
+    let vote = text(json!({"message_id": "12", "user_id": MEMBER, "answer_id": 1}));
+    let edit = text(json!({"id": "12", "author": {"id": MEMBER}, "content": "body_sentinel"}));
+    // Each delivery carries a vote that waited at `sequence - 1`, the poll
+    // projection and a message edit. `legacy` adds the member-update capture.
+    let deliver = |sequence, legacy: bool| {
+        let member = serde_json::from_value(member_payload(&["11"])).expect("member update");
+        let mut dispatch = ReceivedDispatch::new(Event::MemberUpdate(Box::new(member)));
+        dispatch.capture_guild = legacy.then_some(guild);
+        let extra = GatewayCapture {
+            extra: GuildDispatchCapture::project(GUILD, "MESSAGE_CREATE", &poll),
+            activity: Vec::from_iter(ActivityRow::project(
+                GUILD,
+                "MESSAGE_POLL_VOTE_ADD",
+                &vote,
+                &session(sequence - 1),
+            )),
+            ..GatewayCapture::default()
+        };
+        assert!(extra.extra.is_some() && extra.activity.len() == 1);
+        let edit = crate::gateway_lifecycle_capture::message(guild, Kind::MessageUpdate, &edit);
+        tokio::task::block_in_place(|| {
+            apply_dispatch(
+                &tokio::runtime::Handle::current(),
+                &RwLock::new(GatewayState::Connected),
+                &AtomicU64::new(0),
+                &AtomicU64::new(0),
+                &pipeline,
+                &store,
+                None,
+                None,
+                None,
+                None,
+                LiveInteractions::default(),
+                Arc::new(tokio::sync::Notify::new()),
+                Some(Box::new(dispatch)),
+                None,
+                Some((guild, edit.expect("message edit"))),
+                Some(Box::new(extra)),
+                session(sequence),
+                CHECKPOINT_IO_MAX,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("dispatch checkpoint")
+        });
+    };
+    let take = async || {
+        let rows: Vec<Value> =
+            sqlx::query_scalar("DELETE FROM event_store e RETURNING to_jsonb(e)")
+                .fetch_all(pool)
+                .await
+                .expect("take rows");
+        assert!(!json!(rows).to_string().contains("_sentinel"));
+        let mut kinds: Vec<_> = rows
+            .iter()
+            .map(|row| row["event_type"].as_str().expect("kind").to_owned())
+            .collect();
+        kinds.sort();
+        kinds
+    };
+
+    deliver(2, false);
+    assert_eq!(
+        take().await,
+        [
+            "MESSAGE_POLL_CREATE",
+            "MESSAGE_POLL_VOTE_ADD",
+            "MESSAGE_UPDATE"
+        ]
+    );
+    deliver(4, true);
+    assert_eq!(
+        take().await,
+        [
+            "GUILD_MEMBER_UPDATE",
+            "MESSAGE_POLL_VOTE_ADD",
+            "MESSAGE_UPDATE"
+        ]
+    );
+
+    let privacy = CutoverDb::from_pool(pool.clone());
+    opt_out_member(&privacy, &GUILD.to_string(), MEMBER, "self")
+        .await
+        .expect("apply opt-out");
+    deliver(6, false);
+    deliver(8, true);
+    assert!(
+        take().await.is_empty(),
+        "no member update, poll, vote or edit after the opt-out"
+    );
+    let saved = store.load().await.expect("checkpoint read");
+    assert_eq!(saved.expect("checkpoint").sequence, 8);
+    fixture.close().await.expect("close fixture");
 }

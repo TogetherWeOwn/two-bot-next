@@ -41,15 +41,21 @@ mod member_dispatch_authority_acceptance;
 mod member_strict_decode_acceptance;
 #[path = "moderation_recent_acceptance.rs"]
 mod moderation_recent_acceptance;
+#[path = "sticky_lane_tests.rs"]
+mod sticky_lane_tests;
 #[path = "sticky_uncertain_acceptance_tests.rs"]
 mod sticky_uncertain_acceptance_tests;
 #[path = "sticky_unsaved_preview_acceptance_tests.rs"]
 mod sticky_unsaved_preview_acceptance_tests;
 #[path = "tempban_inventory_acceptance_tests.rs"]
 mod tempban_inventory_acceptance_tests;
+#[path = "text_command_burst_tests.rs"]
+mod text_command_burst_tests;
 
 #[path = "custom_command_list_pages_acceptance.rs"]
 mod custom_command_list_pages_acceptance;
+#[path = "help_delivery_lane_tests.rs"]
+mod help_delivery_lane_tests;
 #[path = "help_detail_acceptance.rs"]
 mod help_detail_acceptance;
 #[path = "help_focus_acceptance.rs"]
@@ -5623,7 +5629,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     use two_bot_core::custom_commands::PutCommandInput;
 
     use crate::automod_gateway::WorkerVerdict;
-    use crate::command_runtime::LANE_MESSAGES;
+    use crate::command_runtime::LANE_TEXT_COMMANDS;
     use crate::gateway::worker_prefix_trigger;
     use crate::gateway_commands::GatewayCommandConfig;
 
@@ -5728,7 +5734,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     );
     assert!(
         runtime.dispatch_with_verdict(&accept_event, accept_trigger.expect("accept dispatches")),
-        "accept admits on the message lane"
+        "accept admits on the text command lane"
     );
     assert!(
         runtime.dispatch_with_verdict(
@@ -5738,7 +5744,7 @@ async fn worker_verdict_drives_prefix_trigger_from_call_site() {
         "unscreened create still admits; the missing verdict refuses it"
     );
     wait_for(
-        || runtime.lane_in_flight(LANE_MESSAGES) == 0,
+        || runtime.lane_in_flight(LANE_TEXT_COMMANDS) == 0,
         "verdict prefix work settles",
     )
     .await;
@@ -6548,6 +6554,94 @@ async fn voice_ballot_and_beacon_buttons_stay_silent() {
         "voice controls belong to the voice sink"
     );
     mock.shutdown().await;
+}
+
+/// The voice sink answers these, so a burst must not take this member's
+/// command slots or draw a second, busy reply.
+#[tokio::test]
+async fn voice_button_bursts_never_enter_the_command_lane() {
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let mut voice_gates = gates(true, true);
+    voice_gates.voice = true;
+    let runtime = runtime_without_db(voice_gates, true, origin);
+    runtime.enable_lobby_beacon();
+    for custom_id in ["votekick:7000000111222333444:yes", "two:beacon:role:4"] {
+        let button = stale_unknown_component(custom_id, ComponentType::Button, Vec::new());
+        let event = Event::InteractionCreate(Box::new(InteractionCreate(button)));
+        for press in 0..=crate::interaction_admission::PER_USER_IN_FLIGHT {
+            assert!(runtime.dispatch(&event), "{custom_id} press {press}");
+        }
+    }
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+}
+
+/// The lobby service runs its own flow for these, so a second flow here would
+/// count one use twice.
+#[tokio::test]
+async fn only_lobby_controls_the_lobby_service_owns_skip_the_command_lane() {
+    let press = || stale_unknown_component("two:beacon:role:4", ComponentType::Button, Vec::new());
+    let lobby = || {
+        [
+            slash("quiet", Some(CHANNEL), Vec::new()),
+            slash("lobby-note", Some(CHANNEL), Vec::new()),
+            press(),
+        ]
+    };
+    let foreign_app = lobby().map(|mut interaction| {
+        interaction.application_id = Id::new(9999);
+        interaction
+    });
+    let foreign_guild = lobby().map(|mut interaction| {
+        interaction.guild_id = Some(Id::new(3333));
+        if let Some(InteractionData::ApplicationCommand(command)) = &mut interaction.data {
+            command.guild_id = Some(Id::new(3333));
+        }
+        interaction
+    });
+    for (case, enabled, interactions, expected) in [
+        ("owned", true, lobby(), 0),
+        ("lobby controls off", false, lobby(), 3),
+        ("another application", true, foreign_app, 3),
+        ("another server", true, foreign_guild, 3),
+    ] {
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let mut voice_gates = gates(true, true);
+        voice_gates.voice = true;
+        let pool_wait = Duration::from_millis(50);
+        let runtime = runtime_with_refused_pool(voice_gates, true, origin, pool_wait);
+        runtime.set_identity(1111, 1111);
+        if enabled {
+            runtime.enable_lobby_beacon();
+        }
+        let capture = crate::logging::Capture::default();
+        let _default =
+            tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+        let completed = || {
+            let lines = capture.lines();
+            let done = lines
+                .iter()
+                .filter(|line| line["msg"] == "interaction_completed");
+            done.count()
+        };
+        // Another member's command, admitted last, so its completion ends the wait.
+        let mut last = slash("no-such-command", Some(CHANNEL), Vec::new());
+        last.member.as_mut().expect("guild member").user = Some(user(89, false));
+        for interaction in interactions.into_iter().chain([last]) {
+            let event = Event::InteractionCreate(Box::new(InteractionCreate(interaction)));
+            assert!(runtime.dispatch(&event), "{case}");
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while completed() <= expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{case}: {} completions", completed()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(completed(), expected + 1, "{case}");
+        mock.shutdown().await;
+    }
 }
 
 #[tokio::test]

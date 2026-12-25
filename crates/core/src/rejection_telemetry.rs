@@ -15,8 +15,7 @@
 //!   `(class, key, action)` bucket inside a tumbling window. At most
 //!   `max_tracked` buckets are tracked; overflow folds into one `other` bucket
 //!   per class. Each bucket emits at most `samples_per_window` samples plus
-//!   one summary when the window closes, so a window emits at most
-//!   [`RejectionTelemetry::max_records_per_window`] records however large the
+//!   one summary when the window closes, so the records per window are bounded however large the
 //!   flood.
 
 use std::collections::BTreeMap;
@@ -423,20 +422,6 @@ impl RejectionTelemetry {
     #[must_use]
     pub fn config(&self) -> TelemetryConfig {
         self.config
-    }
-
-    /// Most records one window can emit:
-    /// `(max_tracked + RejectionClass::COUNT) * (samples_per_window + 1)`.
-    #[must_use]
-    pub fn max_records_per_window(&self) -> u64 {
-        let buckets = (self.config.max_tracked + RejectionClass::COUNT) as u64;
-        buckets * (u64::from(self.config.samples_per_window) + 1)
-    }
-
-    /// Keyed buckets held for the current window (overflow buckets excluded).
-    #[must_use]
-    pub fn tracked_len(&self) -> usize {
-        self.tracked.len()
     }
 
     /// Count one rejection at `now_ms`. Returns the summaries of a window that

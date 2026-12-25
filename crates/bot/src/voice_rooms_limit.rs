@@ -209,18 +209,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     ) -> LimitReply {
         let verb = command.name();
         if self.halted {
-            return LimitReply::Done(
-                "Voice rooms are paused: Discord refused the bot credential. \
-                 Fix the token, then restart the bot."
-                    .to_owned(),
-            );
+            return LimitReply::Done(PAUSED_REPLY.to_owned());
         }
         let (channel, headcount, writable) = {
             let live = self.live.read_state();
             if !live.ready {
-                return LimitReply::Pending(
-                    "The voice worker isn't warmed up yet — try again in a moment.".to_owned(),
-                );
+                return LimitReply::Pending(NOT_WARM_REPLY.to_owned());
             }
             let Some(channel) = live
                 .members
@@ -390,22 +384,6 @@ where
     S: RoomPersistence + Send + 'static,
     H: RoomWrites + Send + 'static,
 {
-    /// Run one V3 limit command on the live worker and return the ephemeral
-    /// reply text. The reply waits briefly for the queued Discord write so a
-    /// refusal is reported as one; a write still pending is reported as
-    /// queued. `None` when the guild has no live actor yet.
-    pub async fn run_limit(
-        &self,
-        guild: Snowflake,
-        actor_id: Snowflake,
-        is_admin: bool,
-        command: LimitCommand,
-    ) -> Option<String> {
-        self.run_limit_classified(guild, actor_id, is_admin, command)
-            .await
-            .map(|(text, _)| text)
-    }
-
     async fn run_limit_classified(
         &self,
         guild: Snowflake,
@@ -428,6 +406,7 @@ where
         let reply = match tokio::time::timeout(LIMIT_ACK_WAIT, inbox).await {
             Ok(Ok(reply)) => reply,
             _ => {
+                record_failure("voice_worker");
                 return Some((
                     "I couldn't confirm the change. Check the room's limit, then try \
                      again."
@@ -444,6 +423,7 @@ where
                 let outcome = match tokio::time::timeout(remaining, ack).await {
                     Ok(Ok(outcome)) => Some(outcome),
                     Ok(Err(_)) => {
+                        record_failure("voice_worker");
                         return Some((
                             "I couldn't confirm the change. Check the room's limit, then try \
                              again."
@@ -453,6 +433,11 @@ where
                     }
                     Err(_) => None,
                 };
+                if let Some(LimitAck::Refused(error)) = outcome {
+                    if !matches!(error, RoomHttpError::AccessDenied | RoomHttpError::NotFound) {
+                        record_failure("voice_discord");
+                    }
+                }
                 let kind = match outcome {
                     Some(LimitAck::Applied) => EmbedKind::Ok,
                     Some(LimitAck::Delayed) | None => EmbedKind::Warn,
@@ -495,12 +480,7 @@ where
     let (text, kind) = runtime
         .run_limit_classified(guild_id, actor_id, is_admin, command)
         .await
-        .unwrap_or_else(|| {
-            (
-                "The voice worker isn't warmed up yet — try again in a moment.".to_owned(),
-                EmbedKind::Warn,
-            )
-        });
+        .unwrap_or_else(|| (NOT_WARM_REPLY.to_owned(), EmbedKind::Warn));
     reply(limit_response(text, kind)).await;
     true
 }

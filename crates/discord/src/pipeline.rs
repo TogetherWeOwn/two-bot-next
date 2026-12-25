@@ -72,6 +72,10 @@ pub struct JoinObservation {
 /// block or await: hand the join to a queue and return.
 pub trait JoinObserver: Send + Sync {
     fn observe_join(&self, join: JoinObservation);
+
+    /// Somebody joined whom the bot must not record. An observer that needs to know
+    /// who it is, or that stores something about them, ignores it.
+    fn observe_unrecorded_join(&self, _guild_id: u64, _joined_at_ms: i64) {}
 }
 
 /// A destructive-potential audit-log entry, handed to a runtime observer. No
@@ -86,10 +90,32 @@ pub struct AuditLogObservation {
     pub target_id: Option<u64>,
 }
 
+impl AuditLogObservation {
+    #[must_use]
+    pub fn new(entry: &twilight_model::guild::audit_log::AuditLogEntry) -> Option<Self> {
+        Some(Self {
+            guild_id: entry.guild_id?.get(),
+            entry_id: entry.id.get(),
+            action: entry.action_type,
+            executor_id: entry.user_id.map(|id| id.get()),
+            target_id: entry.target_id.map(|id| id.get()),
+        })
+    }
+}
+
 /// Receives audit-log entries from the serial gateway writer. Implementations
 /// must not block or await: hand the entry to a queue and return.
 pub trait AuditEntryObserver: Send + Sync {
     fn observe_audit_entry(&self, entry: AuditLogObservation);
+
+    /// The entry names somebody whom the bot must not record. Nothing of it may be
+    /// stored, and no store, log or message may name them.
+    fn observe_unrecorded_audit_entry(
+        &self,
+        _entry: AuditLogObservation,
+        _executor_on_record: bool,
+    ) {
+    }
 }
 
 /// One voice session boundary, handed to a runtime observer after the cache
@@ -486,6 +512,7 @@ pub struct SharedCache {
     /// makes that guild eligible for a projection in the new session. A fresh
     /// arc gives each policy epoch a distinct identity while a proof holds it.
     complete_guilds: RwLock<GuildSnapshots>,
+    site_changes: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     before_twilight_update: Option<tests::CacheWriteProbe>,
 }
@@ -507,6 +534,7 @@ impl Default for SharedCache {
         Self {
             inner: build_cache(),
             complete_guilds: RwLock::default(),
+            site_changes: tokio::sync::watch::Sender::default(),
             #[cfg(test)]
             before_twilight_update: None,
         }
@@ -516,6 +544,26 @@ impl Default for SharedCache {
 impl SharedCache {
     /// Apply one gateway event atomically with respect to guild projections.
     pub fn update(&self, event: &Event) {
+        self.apply(event);
+        // After the fence is released, so a woken reader is not refused.
+        let scheduled_events = changes_scheduled_events(event);
+        if scheduled_events
+            || event
+                .guild_id()
+                .is_some_and(|guild| changes_voice_room_evidence(event, guild.get()))
+        {
+            self.site_changes
+                .send_modify(|changes| *changes += u64::from(scheduled_events));
+        }
+    }
+
+    /// Wakes after an event that changes what the website shows. The number
+    /// counts the times Discord's scheduled events may have changed.
+    pub fn site_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.site_changes.subscribe()
+    }
+
+    fn apply(&self, event: &Event) {
         let mut snapshots = self.complete_guilds.write().expect("cache snapshot fence");
         let complete = &mut snapshots.guilds;
         let policy_guild = voice_policy_guild(&self.inner, event);
@@ -641,6 +689,18 @@ pub fn changes_voice_room_evidence(event: &Event, guild: Snowflake) -> bool {
                     | Event::MemberRemove(_)
                     | Event::MemberChunk(_)
             ))
+}
+
+/// A new session may have missed a change, so its start counts as one.
+fn changes_scheduled_events(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Ready(_)
+            | Event::Resumed
+            | Event::GuildScheduledEventCreate(_)
+            | Event::GuildScheduledEventUpdate(_)
+            | Event::GuildScheduledEventDelete(_)
+    )
 }
 
 fn voice_policy_guild(cache: &InMemoryCache, event: &Event) -> Option<Snowflake> {
@@ -847,6 +907,24 @@ impl<
         let _ = self.join_observer.set(observer);
     }
 
+    /// See [`JoinObserver::observe_unrecorded_join`].
+    pub fn observe_unrecorded_join(&self, guild_id: u64, joined_at_ms: i64) {
+        if let Some(observer) = self.join_observer.get() {
+            observer.observe_unrecorded_join(guild_id, joined_at_ms);
+        }
+    }
+
+    /// See [`AuditEntryObserver::observe_unrecorded_audit_entry`].
+    pub fn observe_unrecorded_audit_entry(
+        &self,
+        entry: AuditLogObservation,
+        executor_on_record: bool,
+    ) {
+        if let Some(observer) = self.audit_entry_observer.get() {
+            observer.observe_unrecorded_audit_entry(entry, executor_on_record);
+        }
+    }
+
     /// Register the audit-entry observer. First registration wins, like joins.
     pub fn set_audit_entry_observer(&self, observer: Arc<dyn AuditEntryObserver>) {
         let _ = self.audit_entry_observer.set(observer);
@@ -892,15 +970,6 @@ impl<
         } else {
             set.remove(&guild_id);
         }
-    }
-
-    /// Stage a one-click expectation BEFORE the add call (see
-    /// [`ExpectedJoins::expect`]).
-    pub fn expect_join(&self, guild_id: Snowflake, member_id: Snowflake, source: String) {
-        self.expected_joins
-            .lock()
-            .expect("expected lock")
-            .expect(guild_id, member_id, source);
     }
 
     /// Take the connect-time invite snapshot (mirrors the legacy `ClientReady`
@@ -1392,16 +1461,11 @@ impl<
             }
             Event::GuildAuditLogEntryCreate(created) => {
                 self.cache.update(event);
-                if let (Some(observer), Some(guild_id)) =
-                    (self.audit_entry_observer.get(), created.guild_id)
-                {
-                    observer.observe_audit_entry(AuditLogObservation {
-                        guild_id: guild_id.get(),
-                        entry_id: created.id.get(),
-                        action: created.action_type,
-                        executor_id: created.user_id.map(|id| id.get()),
-                        target_id: created.target_id.map(|id| id.get()),
-                    });
+                if let (Some(observer), Some(entry)) = (
+                    self.audit_entry_observer.get(),
+                    AuditLogObservation::new(created),
+                ) {
+                    observer.observe_audit_entry(entry);
                 }
             }
             _ => {

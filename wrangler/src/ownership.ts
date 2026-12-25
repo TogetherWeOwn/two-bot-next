@@ -214,9 +214,9 @@ export async function authenticated(request: Request, token: string | undefined)
   return difference === 0;
 }
 
-export function refused(error: unknown): Response {
+export function refused(error: unknown, requestId?: string): Response {
   const reason = error instanceof OwnershipRefused ? error.reason : "operation_failed";
-  console.warn(`two-bot ownership refused: ${reason}`);
+  console.warn(JSON.stringify({ event: "ownership_refused", reason, request_id: requestId }));
   return Response.json({ error: "ownership_fenced", reason }, {
     status: reason === "epoch_conflict" ? 409 : 503,
     headers: withSecurityHeaders({ "cache-control": "no-store" }),

@@ -62,6 +62,8 @@ mod actor_inbox_backpressure_acceptance;
 mod admission_config_acceptance;
 #[path = "voice_boot_settings_acceptance_tests.rs"]
 mod boot_settings_acceptance;
+#[path = "voice_busy_reply_tests.rs"]
+mod busy_reply;
 #[path = "voice_cold_authority_tests.rs"]
 mod cold_authority;
 #[path = "voice_control_plane_overflow_acceptance_tests.rs"]
@@ -82,6 +84,8 @@ mod event_voice_category_acceptance;
 mod event_voice_channels_acceptance;
 #[path = "event_voice_channels_regression_tests.rs"]
 mod event_voice_channels_regression;
+#[path = "voice_failure_reference_tests.rs"]
+pub(super) mod failure_reference;
 #[path = "voice_actor_fair_scheduling_acceptance_tests.rs"]
 mod fair_scheduling_acceptance;
 #[path = "voice_config_full_diff_acceptance_tests.rs"]
@@ -131,7 +135,7 @@ mod snapshot_fence_acceptance;
 #[path = "voice_textchannels_reset_acceptance_tests.rs"]
 mod textchannels_reset_acceptance;
 #[path = "../../core/tests/support/tracing_capture.rs"]
-mod tracing_capture;
+pub(super) mod tracing_capture;
 #[path = "voice_votekick_ballot_truth_acceptance_tests.rs"]
 mod votekick_ballot_truth_acceptance;
 #[path = "voice_worker_reply_acceptance_tests.rs"]
