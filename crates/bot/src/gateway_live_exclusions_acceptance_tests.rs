@@ -280,7 +280,7 @@ async fn message_free_refresh(stream: Stream) {
         .expect("create migrated disposable fixture");
     let bootstrap_origin = url.rsplit_once('/').expect("guarded bootstrap URL").0;
     let fixture_url = format!("{bootstrap_origin}/{}", fixture.name());
-    let poll = crate::settings_jobs::job(&fixture_url, None);
+    let poll = crate::settings_jobs::job(&fixture_url);
     (poll.action)().await.expect("initial real settings poll");
     let live = crate::settings_jobs::live().expect("registered live reader");
     let pipeline = build_pipeline(vec![], None);
@@ -394,7 +394,7 @@ async fn member_remove_closes_voice_with_fresh_exclusions() {
         .await
         .expect("create migrated disposable fixture");
     let origin = url.rsplit_once('/').expect("guarded bootstrap URL").0;
-    let poll = crate::settings_jobs::job(&format!("{origin}/{}", fixture.name()), None);
+    let poll = crate::settings_jobs::job(&format!("{origin}/{}", fixture.name()));
     (poll.action)().await.expect("initial real settings poll");
     let live = crate::settings_jobs::live().expect("registered live reader");
     let store = two_bot_cutover::settings::SettingsStore::new(fixture.pool());

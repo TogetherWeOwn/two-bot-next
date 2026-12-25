@@ -52,7 +52,7 @@ async fn fixture() -> (TestDatabase, Job) {
     let url = format!("postgres://agent_test:@agent-testdb:5432/{}", db.name());
     two_bot_testsupport::guard_database_url(&url).expect("guard poll fixture URL");
     assert!(crate::settings_jobs::live().is_none(), "fresh child");
-    let poll = crate::settings_jobs::job(&url, None);
+    let poll = crate::settings_jobs::job(&url);
     (db, poll)
 }
 

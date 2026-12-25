@@ -58,7 +58,7 @@ pub fn live() -> Option<LiveSettings> {
 /// per-attempt [`TIMEOUT`], panic-isolated by the supervisor like every job.
 /// It reads through `open`, so one small query does not keep its own connection.
 #[must_use]
-pub fn job(database_url: &str, open: Option<PgPool>) -> Job {
+pub fn job_on(database_url: &str, open: Option<PgPool>) -> Job {
     let poll = Arc::new(Poll::new(database_url, open));
     let cadence = cadence();
     Job {
@@ -72,6 +72,12 @@ pub fn job(database_url: &str, open: Option<PgPool>) -> Job {
             Box::pin(async move { poll.tick().await })
         }),
     }
+}
+
+/// [`job_on`] with a connection of its own.
+#[cfg(test)]
+pub fn job(database_url: &str) -> Job {
+    job_on(database_url, None)
 }
 
 /// Cadence overrides are compiled only into tests, never the deployed binary.
