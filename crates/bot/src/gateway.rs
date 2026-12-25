@@ -974,8 +974,10 @@ impl ColdResume {
 
     /// The new session cannot wait longer, even if more dispatches are waiting.
     fn overdue(&self) -> bool {
+        let now = tokio::time::Instant::now();
         matches!(self, Self::CatchingUp { until, .. }
-            if tokio::time::Instant::now() >= *until + COLD_RESUME_SKIP)
+            if now >= *until + COLD_RESUME_SKIP
+                || (now >= *until && self.read_until().is_some()))
     }
 }
 
@@ -2367,7 +2369,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             resume.ask(&shard);
                         }
                         let overdue = bootstrap.as_ref().is_some_and(ColdResume::overdue);
-                        let identify = overdue || bootstrap.as_ref().is_some_and(|resume| resume.read_until().is_some());
+                        let answered = bootstrap.as_ref().is_some_and(|resume| resume.read_until().is_some());
+                        let mut identify = overdue;
                         let next = tokio::select! {
                             biased;
                             () = std::future::ready(()), if identify => None,
@@ -2379,6 +2382,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 continue;
                             }
                             next = shard.next() => next,
+                            // Discord marked the end, and nothing newer has arrived since. The
+                            // shard can also be pending because this task has to yield.
+                            () = tokio::task::coop::consume_budget(), if answered => {
+                                identify = true;
+                                None
+                            }
                             running = async { bootstrap.as_mut().expect("cold resume").next_step().await },
                                 if bootstrap.is_some() =>
                             {

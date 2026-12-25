@@ -1313,7 +1313,7 @@ async fn events_behind_a_late_answer_are_not_lost() {
     let down = Down::alone().await;
     down.log_checkpoints().await;
     let slow = "CREATE FUNCTION slow_save() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-            IF NEW.session_id = 'session-0' AND NEW.seq > 11 THEN PERFORM pg_sleep(0.02); END IF;
+            IF NEW.session_id = 'session-0' AND NEW.seq > 11 THEN PERFORM pg_sleep(0.01); END IF;
             RETURN NEW; END $$;
         CREATE TRIGGER slow_save BEFORE UPDATE ON gateway_sessions
             FOR EACH ROW EXECUTE FUNCTION slow_save();";
@@ -1322,7 +1322,7 @@ async fn events_behind_a_late_answer_are_not_lost() {
     let (bot, hold) = down.start_with_saves_held(&memory).await;
     down.answered(BUFFERED).await;
     down.discord.change(|world| {
-        for id in 0..crate::dispatch::DISPATCH_BACKLOG as u64 + 8 {
+        for id in 0..crate::dispatch::DISPATCH_BACKLOG as u64 + 16 {
             world.say(0, 1_000 + id);
         }
     });
