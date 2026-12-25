@@ -1404,6 +1404,17 @@ impl CommandRuntime {
             }
             Event::ReactionAdd(reaction) => self.dispatch_self_role_reaction(&reaction.0, false),
             Event::ReactionRemove(reaction) => self.dispatch_self_role_reaction(&reaction.0, true),
+            Event::BanRemove(ban) if ban.guild_id.get() == self.guild_id => {
+                let Some(member) = self.member.clone() else {
+                    return false;
+                };
+                let user_id = ban.user.id.to_string();
+                self.spawn(LANE_PRIVILEGED, async move {
+                    if let Err(err) = member.store().cancel_kept_unban(&user_id).await {
+                        warn!(error = err.message.as_str(), "kept unban not cancelled");
+                    }
+                })
+            }
             Event::Ready(ready) => {
                 let ready_application = ready.application.id.get();
                 let pinned = self.application_id.load(Ordering::Relaxed);

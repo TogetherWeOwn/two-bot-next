@@ -173,12 +173,12 @@
     {
       "table": "moderation_scheduled_unbans",
       "columns": ["user_id"],
-      "predicate": "guild_id = $1 AND user_id = $2"
+      "predicate": "guild_id = $1 AND user_id = $2 AND ((state IN ('done', 'cancelled', 'superseded') AND NOT dispatch_uncertain) OR EXISTS (SELECT 1 FROM retention_guild_purge_queue AS left_guild WHERE left_guild.guild_id = $1))"
     },
     {
       "table": "moderation_member_bans",
       "columns": ["user_id"],
-      "predicate": "guild_id = $1 AND user_id = $2"
+      "predicate": "guild_id = $1 AND user_id = $2 AND NOT EXISTS (SELECT 1 FROM moderation_scheduled_unbans AS job WHERE job.request_id = moderation_member_bans.request_id AND job.guild_id = $1 AND job.user_id = $2 AND (job.state NOT IN ('done', 'cancelled', 'superseded') OR job.dispatch_uncertain) AND NOT EXISTS (SELECT 1 FROM retention_guild_purge_queue AS left_guild WHERE left_guild.guild_id = $1))"
     },
     {
       "table": "automod_violations",
