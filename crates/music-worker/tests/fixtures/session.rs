@@ -1578,6 +1578,46 @@ async fn card_caches_permanent_track_failures() {
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_button_on_an_unchanged_card_still_works_after_its_member_check_backs_off() {
+    let shared = Arc::new(shared(queued_session(), String::new()));
+    let router = app(shared.clone());
+    let config = CardConfig::from_env(&|key| {
+        (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
+    })
+    .unwrap();
+    let client = Client::new("https://api.nntune.com", "ntk_fixture")
+        .unwrap()
+        .with_fixture(|_| {
+            Ok(reqwest::Response::from(axum::http::Response::new(
+                json!({"title": "Current"}).to_string(),
+            )))
+        });
+    let started = tokio::time::Instant::now();
+    let attempts = std::cell::Cell::new(0);
+    now_playing::publish(
+        config,
+        Arc::new(client),
+        || {
+            let live = started.elapsed() < Duration::from_secs(40);
+            live.then(|| shared.lock().unwrap().card_view())
+        },
+        |_, revision, play| {
+            attempts.set(attempts.get() + 1);
+            std::future::ready(if attempts.get() == 2 {
+                Delivery::Backoff(Duration::from_secs(2))
+            } else {
+                shared.lock().unwrap().published_card = Some((revision, play));
+                Delivery::Delivered
+            })
+        },
+    )
+    .await;
+    assert_eq!(attempts.get(), 3);
+    let press = r#"{"action":"card","button":"pause","revision":"1"}"#;
+    assert_eq!(post(&router, KEY, press).await.unwrap().status(), 204);
+}
+
 #[tokio::test]
 async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
     let shared = Arc::new(shared(Session::new(), String::new()));

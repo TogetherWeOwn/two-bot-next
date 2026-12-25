@@ -138,6 +138,12 @@ pub struct View {
 }
 
 impl View {
+    fn shows_member(&self) -> bool {
+        self.requester.is_some()
+            || matches!(self.favorites, Some(Some(_)))
+            || self.upcoming.iter().any(|(_, member)| member.is_some())
+    }
+
     fn same_playback(&self, other: &Self) -> bool {
         self.play == other.play
             && self.seeks == other.seeks
@@ -356,11 +362,13 @@ fn delivery_stops_on_permanent_refusal_and_bounds_retry_after() {
 const CATALOG_RETRY: Duration = Duration::from_secs(5);
 const QUEUE_EDIT_INTERVAL: Duration = Duration::from_secs(5);
 const VIEW_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MEMBER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 struct PostedCard {
     view: View,
     look: Look,
     queue_edit_at: Instant,
+    member_check_at: Option<Instant>,
 }
 
 impl PostedCard {
@@ -376,8 +384,10 @@ fn retryable(error: &Error) -> bool {
     ) || matches!(error, Error::Status(status) if status.is_server_error())
 }
 
-/// One writer per session. Skip unchanged views, cache only visible track metadata,
-/// and use the latest playback state after delays rather than queueing Discord edits.
+/// One writer per session. Skip unchanged views, except to have the Worker recheck a card
+/// that shows a member for erasures; that resend and its retries keep the button revision.
+/// Cache only visible track metadata, and use the latest playback state after delays
+/// rather than queueing Discord edits.
 pub async fn publish<F: Future<Output = Delivery>>(
     config: Arc<CardConfig>,
     client: Arc<Client>,
@@ -443,7 +453,7 @@ pub async fn publish<F: Future<Output = Delivery>>(
             current = latest;
             let look = config.look();
             let now = Instant::now();
-            if retry_delivery
+            let changed = retry_delivery
                 || posted.as_ref().is_none_or(|last| {
                     last.needs_prompt_edit(&current, look)
                         || (now >= last.queue_edit_at
@@ -451,9 +461,13 @@ pub async fn publish<F: Future<Output = Delivery>>(
                                 || (current.queue_page.is_some()
                                     && current.queued != last.view.queued)
                                 || metadata_changed))
-                })
-            {
-                revision += 1;
+                });
+            let member_check = posted
+                .as_ref()
+                .and_then(|last| last.member_check_at)
+                .is_some_and(|at| now >= at);
+            if changed || member_check {
+                revision += u64::from(changed);
                 let now = now.into_std();
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
                 let mut update = payload(&config, &current, &metadata, look, revision, refused);
@@ -465,15 +479,19 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 match delivery {
                     Delivery::End => return,
                     Delivery::Backoff(wait) => {
-                        retry_delivery = true;
+                        retry_delivery = changed;
                         sleep(wait).await;
                         continue;
                     }
                     Delivery::Delivered => {
+                        let now = Instant::now();
                         posted = Some(PostedCard {
+                            member_check_at: current
+                                .shows_member()
+                                .then(|| now + MEMBER_CHECK_INTERVAL),
                             view: current,
                             look,
-                            queue_edit_at: Instant::now() + QUEUE_EDIT_INTERVAL,
+                            queue_edit_at: now + QUEUE_EDIT_INTERVAL,
                         });
                         metadata_changed = false;
                         retry_delivery = false;
@@ -879,6 +897,110 @@ mod edit_budget_tests {
         )
         .await;
         assert_eq!(sent.into_inner(), [1]);
+    }
+
+    async fn assert_sent_at(view: impl Fn() -> View, expected: &[u64]) {
+        let (config, client) = fixture();
+        let start = Instant::now();
+        let sent = RefCell::new(Vec::new());
+        publish(
+            config,
+            client,
+            || (start.elapsed() < Duration::from_secs(75)).then(&view),
+            |body, revision, _| {
+                sent.borrow_mut()
+                    .push((start.elapsed().as_secs(), revision, body));
+                ready(Delivery::Delivered)
+            },
+        )
+        .await;
+        let sent = sent.into_inner();
+        let times: Vec<_> = sent.iter().map(|(at, ..)| *at).collect();
+        assert_eq!(times, expected);
+        for (_, revision, body) in &sent {
+            assert_eq!(*revision, 1, "buttons already on screen keep working");
+            assert_eq!(body["body"], sent[0].2["body"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_card_that_shows_a_member_is_sent_again_for_a_fresh_erasure_check() {
+        let requested = || View {
+            requester: Some(7),
+            ..playing(None)
+        };
+        let radio = || View {
+            favorites: Some(Some(7)),
+            ..playing(None)
+        };
+        let queued = || View {
+            upcoming: vec![(track(2), Some(7))],
+            ..queue_view(Some(2))
+        };
+        assert_sent_at(requested, &[0, 30, 60]).await;
+        assert_sent_at(radio, &[0, 30, 60]).await;
+        assert_sent_at(queued, &[0, 30, 60]).await;
+        assert_sent_at(|| queue_view(Some(2)), &[0]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backed_off_member_check_keeps_the_revision_until_the_card_changes() {
+        let run = async |paused_from: u64, until: u64| {
+            let (config, client) = fixture();
+            let start = Instant::now();
+            let sent = RefCell::new(Vec::new());
+            publish(
+                config,
+                client,
+                || {
+                    let seconds = start.elapsed().as_secs();
+                    (seconds < until).then(|| View {
+                        requester: Some(7),
+                        status: if seconds < paused_from {
+                            Status::Playing
+                        } else {
+                            Status::Paused
+                        },
+                        ..playing(None)
+                    })
+                },
+                |body, revision, _| {
+                    let resumes = body["body"].to_string().contains(r#""label":"Play""#);
+                    let mut sent = sent.borrow_mut();
+                    sent.push((start.elapsed().as_secs(), revision, resumes));
+                    ready(match sent.len() {
+                        2 => delivery(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Some(&HeaderValue::from_static("2")),
+                        ),
+                        3 => delivery(StatusCode::BAD_GATEWAY, None),
+                        _ => Delivery::Delivered,
+                    })
+                },
+            )
+            .await;
+            sent.into_inner()
+        };
+        assert_eq!(
+            run(u64::MAX, 70).await,
+            [
+                (0, 1, false),
+                (30, 1, false),
+                (32, 1, false),
+                (37, 1, false),
+                (67, 1, false)
+            ]
+        );
+        assert_eq!(
+            run(33, 70).await,
+            [
+                (0, 1, false),
+                (30, 1, false),
+                (32, 1, false),
+                (37, 2, true),
+                (67, 2, true)
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]
