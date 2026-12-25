@@ -12,5 +12,10 @@ case $k in
  3659-merged-a) bash rrkit/3659/prep.sh merged; sed -n 1,5p rrkit/3659/m2.sh > /tmp/m; bash /tmp/m;;
  3659-merged-b) bash rrkit/3659/prep.sh merged; sed -n '1p;6,$p' rrkit/3659/m2.sh > /tmp/m; bash /tmp/m;;
  3659-base) bash rrkit/3659/prep.sh base; bash rrkit/3659/prep.sh neg; bash rrkit/3659/m1.sh;;
+ 3659-md) export X=d; bash rrkit/3659/prep.sh merged; sed -n 1,4p rrkit/3659/m2.sh > /tmp/m; bash /tmp/m;;
+ 3659-mg) export X=g; bash rrkit/3659/prep.sh merged; sed -n '1p;5p' rrkit/3659/m2.sh > /tmp/m; bash /tmp/m;;
+ 3659-mc) export X=g; bash rrkit/3659/prep.sh merged; sed -n '1p;10p' rrkit/3659/m2.sh > /tmp/m; bash /tmp/m;;
+ 3659-bd) export X=d; bash rrkit/3659/prep.sh base; bash rrkit/3659/prep.sh neg; sed -n 1,3p rrkit/3659/m1.sh > /tmp/m; bash /tmp/m;;
+ 3659-ng) export X=g; bash rrkit/3659/prep.sh neg; sed -n '1p;4p' rrkit/3659/m1.sh > /tmp/m; bash /tmp/m;;
  3659-lint) bash rrkit/3654/run.sh setup >/dev/null 2>&1; mkdir -p ~/w3659 ~/w3651; co ~/w3659/clean 3659; bash rrkit/3659/lint.sh; cd ~/w3659/clean; cargo fmt --all -- --check && echo fmt ok;;
 esac
