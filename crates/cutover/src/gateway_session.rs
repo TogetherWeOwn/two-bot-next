@@ -650,7 +650,7 @@ impl GatewaySessionStore {
     }
 
     /// The row at `place`, locked until `tx` ends.
-    pub(super) async fn checkpoint(
+    async fn checkpoint(
         &self,
         place: i32,
         tx: &mut PgConnection,
@@ -674,7 +674,7 @@ impl GatewaySessionStore {
     /// still run, and Discord still sends it messages that no other bot gets. So its row
     /// stays, and it can go on saving. An erasure, a restore and an import withdraw the
     /// trust from every row of the server, so both bots notice them.
-    pub(super) async fn place_for(
+    async fn place_for(
         &self,
         row: &Row,
         tx: &mut PgConnection,
