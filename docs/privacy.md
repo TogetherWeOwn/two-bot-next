@@ -39,6 +39,13 @@ are outside this implementation's scope.
   and requesters' Discord IDs. A playing player overwrites it every 5 seconds.
   It is deleted when the session ends or the queue has been restored, and no
   later than about 3 minutes after the player stops saving.
+- A live music card tags requesters and the member whose favorites are playing.
+  Every edit leaves out members with a pending deletion request, and members
+  erased or departed since the session opened. An unchanged card that shows a
+  member is checked again about every 30 seconds, so a posted tag usually clears
+  within that time. This is best effort: a rate limit, outage or failed edit
+  delays removal until a later edit succeeds. If the check itself is unavailable,
+  an edit hides every tag until a later check succeeds.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
