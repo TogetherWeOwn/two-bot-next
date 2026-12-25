@@ -83,10 +83,10 @@ check() {
     cargo kani setup >> "$OUT/kani-setup.log" 2>&1
   fi
   database > "$OUT/database.log" 2>&1
+  proofs > "$OUT/proofs.log" 2>&1 &
   cd "$HERE" || exit
   cargo test --no-fail-fast --test holds --test holds_db -- --show-output > "$OUT/holds.log" 2>&1
   cargo test --no-fail-fast --test broken --test broken_db > "$OUT/broken.log" 2>&1
-  proofs > "$OUT/proofs.log" 2>&1
 
   # The sticky trace needs private bot code, so it runs as one more test in a copy of the bot.
   rm -rf "$WORK/replay" && mkdir -p "$WORK/replay"
@@ -94,6 +94,7 @@ check() {
   cat "$HERE/proofs/sticky_replay.rs" >> "$WORK/replay/crates/bot/src/sticky_uncertain_acceptance_tests.rs"
   (cd "$WORK/replay" && cargo test --features two-bot-core/db --locked -p two-bot --bin two-bot \
     sticky_ends_up_below_the_last_message) > "$OUT/replay.log" 2>&1
+  wait
 
   { verdicts "$OUT/holds.log" "$OUT/broken.log" "$OUT/replay.log" | sed 's/^.*:://'; proved "$OUT/proofs.log"; } |
     LC_ALL=C sort > "$OUT/verdicts.tsv"

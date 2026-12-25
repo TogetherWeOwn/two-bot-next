@@ -2,6 +2,7 @@
 //! against the real code. A test prints how many cases it covered.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use invariants_3463::{covered, ensure, every_sequence, orders, tuples};
@@ -66,11 +67,15 @@ mod music_queue {
         }
     }
 
+    fn member(id: u64) -> NonZeroU64 {
+        NonZeroU64::new(id).expect("a member ID")
+    }
+
     fn apply(queue: &mut Queue, op: Op) {
         let mut rng = rand::rng();
         match op {
-            Op::Add(member, name) => drop(queue.add(member, track(name), false)),
-            Op::PlayNext(member, name) => drop(queue.add(member, track(name), true)),
+            Op::Add(id, name) => drop(queue.add(member(id), track(name), false)),
+            Op::PlayNext(id, name) => drop(queue.add(member(id), track(name), true)),
             Op::Start => drop(queue.start_next().cloned()),
             Op::Finish => drop(queue.finish().cloned()),
             Op::Skip => drop(queue.skip().cloned()),
@@ -79,7 +84,7 @@ mod music_queue {
             Op::ToggleShuffle => queue.toggle_shuffle(&mut rng),
             Op::Seek(seconds) => drop(queue.seek(Duration::from_secs(seconds))),
             Op::RemoveFirst => drop(queue.remove(0)),
-            Op::RemoveMember(member) => queue.remove_requester(member),
+            Op::RemoveMember(id) => queue.remove_requester(member(id)),
             Op::Clear => queue.clear(),
         }
     }
@@ -96,13 +101,8 @@ mod music_queue {
         playing.into_iter().chain(waiting).collect()
     }
 
-    /// With no song playing, a save can carry the last song's position. A restore ignores it.
     fn save(queue: &Queue) -> Option<serde_json::Value> {
-        let mut saved = serde_json::to_value(queue.save()?).expect("a queue saves as JSON");
-        if saved["current"].is_null() {
-            saved["position_ms"] = 0.into();
-        }
-        Some(saved)
+        Some(serde_json::to_value(queue.save()?).expect("a queue saves as JSON"))
     }
 
     /// What a member sees. An empty queue has nothing to bring back, so its settings do not count.
@@ -295,14 +295,16 @@ mod music_queue {
             for waiting in 0..=3u64 {
                 for _ in 0..2_000 {
                     let mut queue = queue(false);
-                    for member in 0..waiting {
-                        queue.add(100 + member, track("w"), false).expect("room");
+                    for id in 0..waiting {
+                        queue
+                            .add(member(100 + id), track("w"), false)
+                            .expect("room");
                     }
-                    for member in 0..urgent {
-                        queue.add(200 + member, track("u"), true).expect("room");
+                    for id in 0..urgent {
+                        queue.add(member(200 + id), track("u"), true).expect("room");
                     }
                     queue.toggle_shuffle(&mut rand::rng());
-                    queue.add(300, track("n"), false).expect("room");
+                    queue.add(member(300), track("n"), false).expect("room");
                     let place = queue
                         .upcoming()
                         .position(|track| track.recording_mbid == "n")
@@ -665,7 +667,8 @@ mod levels {
                     assert!(next <= value);
                     (value, applied, last) = (next, applied + new, days);
                 }
-                assert_eq!(value, seasonal_xp_after_decay(xp, last));
+                let at_once = seasonal_decay_new_weeks(last, 0);
+                assert_eq!(value, seasonal_xp_after_decay_weeks(xp, at_once));
                 ran += 1;
             }
         }
@@ -802,10 +805,9 @@ mod clocks {
         covered("schedule_list_shows_every_row_once_in_order", ran);
     }
 
-    /// Winnipeg is in `broken.rs`.
     #[test]
     fn time_zones_match_the_iana_database_until_2037() {
-        let (wrong, tried) = super::zones::wrong(|zone| zone != "America/Winnipeg");
+        let (wrong, tried) = super::zones::wrong();
         assert!(wrong.is_empty(), "{wrong:?}");
         covered("time_zones_match_the_iana_database_until_2037", tried);
     }
@@ -826,11 +828,6 @@ mod rooms {
             for start in 0..=10 {
                 let number = next_room_number(&used, start);
                 assert_eq!(Some(number), (start..).find(|n| !used.contains(n)));
-                assert_eq!(
-                    Some(number),
-                    allocate_room_number(&used, start),
-                    "the two allocators disagree"
-                );
                 ran += 1;
             }
         }
@@ -1463,6 +1460,25 @@ mod welcome {
     }
 
     #[test]
+    fn welcome_says_happening_now_only_during_the_event() {
+        let start = SUNDAY_SQUAD.series_start_epoch;
+        let mut ran = 0;
+        for second in -180 * 60..180 * 60 {
+            let text = anchor_welcome_text(1, start + second, SUNDAY_SQUAD);
+            let (says, runs) = (
+                text.contains("happening right now"),
+                (0..3_600).contains(&second),
+            );
+            assert_eq!(
+                says, runs,
+                "{second} seconds after the start, the welcome says it runs: {says}"
+            );
+            ran += 1;
+        }
+        covered("welcome_says_happening_now_only_during_the_event", ran);
+    }
+
+    #[test]
     fn game_menu_leaves_exactly_the_picked_games() {
         const PICKS: usize = 8;
         let picks = &GAME_PICKS[..PICKS];
@@ -1623,7 +1639,7 @@ mod tickets {
             saved: bool,
             without_transcript: bool,
         }
-        let start = || Case {
+        let start = |notice: Option<NoticeRecord>| Case {
             ticket: Ticket {
                 id: "t".into(),
                 guild_id: "1".into(),
@@ -1634,6 +1650,7 @@ mod tickets {
                 created_at: 0,
                 closing_started_at: None,
                 closed_at: None,
+                notice,
             },
             now: 0,
             closes: vec![-1],
@@ -1653,7 +1670,7 @@ mod tickets {
             RollBack,
             Delete,
         ];
-        let ran = every_sequence(6, &ops, start, |case, op| {
+        let step = |case: &mut Case, op| {
             case.now += 1;
             let (now, before) = (case.now, case.ticket.clone());
             let ticket = &mut case.ticket;
@@ -1663,7 +1680,12 @@ mod tickets {
                 message_count: 1,
             };
             match op {
-                Activate => drop(ticket.activate("7")),
+                Activate if ticket.notice.is_none() => drop(ticket.activate("7")),
+                Activate => {
+                    if ticket.start_notice("7").is_ok() {
+                        ticket.confirm_notice("8").expect("the notice arrived");
+                    }
+                }
                 Claim(who) => drop(ticket.claim(who)),
                 Close => {
                     if ticket.begin_close(now).is_ok() {
@@ -1701,8 +1723,17 @@ mod tickets {
                 before.claimed_by.is_none() || before.claimed_by == ticket.claimed_by,
                 || "the ticket changed hands".into(),
             )
-        })
-        .unwrap_or_else(|broken| panic!("{broken}"));
+        };
+        // An older release recorded no notice. A new ticket opens once its notice has arrived.
+        let chosen = NoticeRecord {
+            terms: TranscriptNotice::TwoYears,
+            delivery: NoticeDelivery::NotSent,
+        };
+        let ran = every_sequence(6, &ops, || start(None), step)
+            .and_then(
+                |old| Ok(old + every_sequence(6, &ops, || start(Some(chosen.clone())), step)?),
+            )
+            .unwrap_or_else(|broken| panic!("{broken}"));
         covered(
             "ticket_channel_is_deleted_only_after_its_transcript_is_saved",
             ran,

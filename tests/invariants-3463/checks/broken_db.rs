@@ -5,7 +5,6 @@ mod db;
 
 use db::{iso, Db};
 use invariants_3463::{ensure, every_sequence};
-use time::{Duration, OffsetDateTime};
 
 /// 2026-01-15T12:00:00Z
 const NOON: i64 = 1_768_478_400;
@@ -89,80 +88,6 @@ fn event_reminder_goes_out_before_each_start() {
                         "start {}: reminder sent {sent}, owed {owed}",
                         iso(*starts * 1_000)
                     )
-                })?;
-            }
-        }
-        Ok(())
-    })
-    .unwrap_or_else(|broken| panic!("{broken}"));
-}
-
-/// `/giveaway extend` answers "Giveaway extended." with the new end time.
-#[test]
-fn extended_giveaway_is_not_drawn_before_its_new_end() {
-    use two_bot_core::giveaway::{draw_seed, eligible_hash, mint_draw_nonce};
-    use two_bot_core::giveaway_store::*;
-
-    #[derive(Clone, Copy, Debug)]
-    enum Op {
-        ClaimForDraw,
-        Extend,
-        Draw,
-    }
-    let db = Db::open();
-    let now = OffsetDateTime::from_unix_timestamp(NOON).expect("a time");
-    let start = || {
-        let guild = db.new_guild("giveaways");
-        let giveaway = NewGiveaway {
-            guild_id: guild.clone(),
-            id: "gift".into(),
-            prize: "Game key".into(),
-            channel_id: "200000000000000001".into(),
-            message_id: "200000000000000002".into(),
-            created_by: "300000000000000001".into(),
-            winners_count: 1,
-            ends_at: now,
-            requirements_json: serde_json::json!({"roles": [], "min_account_age_days": 0}),
-            max_entries: 500,
-            draw_nonce: mint_draw_nonce(),
-            created_at: now - Duration::hours(1),
-        };
-        db.run(create_giveaway(db.pool(), &giveaway))
-            .expect("a giveaway");
-        (guild, None::<OffsetDateTime>)
-    };
-    let ops = [Op::ClaimForDraw, Op::Extend, Op::Draw];
-    every_sequence(4, &ops, start, |(guild, promised), op| {
-        match op {
-            Op::ClaimForDraw => {
-                let stale = now - Duration::minutes(10);
-                db.run(claim_due_giveaway(db.pool(), guild, now, stale, "mine"))
-                    .expect("a claim");
-            }
-            Op::Extend => {
-                let end = db
-                    .run(extend_giveaway(db.pool(), guild, "gift", 3_600, now))
-                    .expect("an answer");
-                *promised = end.or(*promised);
-            }
-            Op::Draw => {
-                let draw = NewDraw {
-                    guild_id: guild.clone(),
-                    giveaway_id: "gift".into(),
-                    draw_no: 0,
-                    drawn_at: now,
-                    eligible_count: 0,
-                    eligible_hash: eligible_hash(&[]),
-                    seed: draw_seed(&mint_draw_nonce(), 0).expect("a seed"),
-                    winner_ids: serde_json::json!([]),
-                    reroll_kind: None,
-                };
-                let drawn = db
-                    .run(complete_draw(db.pool(), &draw, "mine", now))
-                    .expect("an answer")
-                    .is_some();
-                ensure(!drawn || promised.is_none_or(|end| end <= now), || {
-                    format!("drawn at {now}, promised to stay open until {promised:?}")
                 })?;
             }
         }

@@ -1,6 +1,7 @@
 //! Rules the bot breaks today. Each test states the correct rule and fails, printing a shortest
 //! trace. A fix makes it pass, and it then belongs in `holds.rs`.
 
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use invariants_3463::{ensure, every_sequence};
@@ -8,15 +9,6 @@ use music_core::queue::{Limits, LoopMode, Queue, Track};
 
 #[path = "leave_report.rs"]
 mod leave_report;
-#[path = "zones.rs"]
-mod zones;
-
-/// Manitoba stopped changing its clocks in 2026. The bot's table still has the old rule.
-#[test]
-fn winnipeg_rooms_show_the_right_hour() {
-    let (wrong, _) = zones::wrong(|zone| zone == "America/Winnipeg");
-    assert!(wrong.is_empty(), "{wrong:?}");
-}
 
 /// `requeue` replaces a failed rename with whatever else waits for that room. Members cannot see this
 /// today, because the live bot sends renames outside this queue.
@@ -60,25 +52,6 @@ fn failed_room_rename_is_tried_again() {
     .unwrap_or_else(|broken| panic!("{broken}"));
 }
 
-/// The welcome sends people to an empty room up to two hours early. `occurrence_context` knows the
-/// difference (`live`), and the text ignores it.
-#[test]
-fn welcome_says_happening_now_only_during_the_event() {
-    use two_bot_core::onboarding::{anchor_welcome_text, SUNDAY_SQUAD};
-    let start = SUNDAY_SQUAD.series_start_epoch;
-    for minutes in -180..180 {
-        let text = anchor_welcome_text(1, start + minutes * 60, SUNDAY_SQUAD);
-        let (says, runs) = (
-            text.contains("happening right now"),
-            (0..60).contains(&minutes),
-        );
-        assert_eq!(
-            says, runs,
-            "{minutes} minutes after the start, the welcome says it runs: {says}"
-        );
-    }
-}
-
 /// `Queue::add` answers `AlreadyQueued`, so a member should never hold a song twice.
 #[test]
 fn queue_member_never_holds_the_same_song_twice() {
@@ -112,6 +85,7 @@ fn queue_member_never_holds_the_same_song_twice() {
                     recording_mbid: song.into(),
                     duration: Duration::from_secs(10),
                 };
+                let member = NonZeroU64::new(member).expect("a member ID");
                 drop(queue.add(member, track, false));
             }
             Op::Start => drop(queue.start_next().cloned()),

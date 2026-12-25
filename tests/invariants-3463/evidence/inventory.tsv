@@ -1,16 +1,16 @@
 file	scope	stated_rules	assumed_by_panic	table_rules	claims
-crates/bot/src/activation.rs	in	5	0	0	0
+crates/bot/src/activation.rs	in	4	0	0	0
 crates/bot/src/audit_gateway.rs	excluded	4	0	0	0
 crates/bot/src/audit_runtime.rs	in	2	0	0	0
 crates/bot/src/automod_gateway.rs	excluded	7	0	0	0
 crates/bot/src/backfill_retention_chains.rs	in	2	0	0	0
 crates/bot/src/backup_cli.rs	in	27	0	0	0
-crates/bot/src/command_runtime.rs	in	49	15	0	1
+crates/bot/src/command_runtime.rs	in	50	15	0	1
 crates/bot/src/commands_cli.rs	in	2	0	0	0
 crates/bot/src/commands_cli/onboarding_entry.rs	in	0	9	0	0
 crates/bot/src/commands_cli/report.rs	in	3	0	0	0
 crates/bot/src/community_jobs.rs	in	1	0	0	0
-crates/bot/src/containment_runtime.rs	in	16	0	0	0
+crates/bot/src/containment_runtime.rs	in	19	0	0	0
 crates/bot/src/database_roles_cli.rs	in	1	0	0	0
 crates/bot/src/db_log.rs	in	7	0	0	0
 crates/bot/src/dispatch.rs	in	3	0	0	0
@@ -41,23 +41,29 @@ crates/bot/src/join_risk_runtime.rs	in	15	0	0	0
 crates/bot/src/lane_jitter.rs	in	4	0	0	0
 crates/bot/src/lfg_jobs.rs	in	1	0	0	0
 crates/bot/src/live_delivery.rs	in	1	0	0	0
+crates/bot/src/live_feed.rs	in	8	0	0	0
 crates/bot/src/live_gateway.rs	excluded	2	0	0	0
 crates/bot/src/logging.rs	in	5	6	0	0
 crates/bot/src/member_cli.rs	in	5	0	0	0
+crates/bot/src/member_count.rs	in	3	1	0	0
 crates/bot/src/member_runtime.rs	in	3	0	0	0
-crates/bot/src/metrics_http.rs	in	4	0	0	0
+crates/bot/src/membership.rs	in	5	0	0	0
+crates/bot/src/metrics_http.rs	in	5	0	0	0
 crates/bot/src/moderation_cli.rs	excluded	2	0	0	0
 crates/bot/src/moderation_recent_command.rs	excluded	5	0	0	0
 crates/bot/src/music_callback.rs	in	0	1	0	0
 crates/bot/src/music_capture.rs	in	3	8	0	0
 crates/bot/src/music_commands.rs	in	7	4	0	0
-crates/bot/src/onboarding.rs	in	21	0	0	0
+crates/bot/src/onboarding.rs	in	25	0	0	0
 crates/bot/src/ops_backfill.rs	in	15	2	0	0
 crates/bot/src/ops_http.rs	in	10	0	0	0
 crates/bot/src/preflight.rs	in	3	0	0	0
 crates/bot/src/privacy_command.rs	excluded	16	0	0	0
-crates/bot/src/raid_runtime.rs	excluded	17	0	0	0
+crates/bot/src/privacy_opt_out_question.rs	excluded	3	0	0	0
+crates/bot/src/raid_runtime.rs	excluded	18	0	0	0
+crates/bot/src/repeat_privacy_cli.rs	excluded	1	0	0	0
 crates/bot/src/restore_drill.rs	in	1	0	0	0
+crates/bot/src/retention_alerts.rs	in	2	0	0	0
 crates/bot/src/retention_jobs.rs	in	12	0	0	0
 crates/bot/src/schedule_runtime.rs	in	13	1	0	0
 crates/bot/src/scheduled_jobs.rs	in	4	0	0	0
@@ -68,14 +74,16 @@ crates/bot/src/settings_jobs.rs	in	9	1	0	0
 crates/bot/src/shutdown.rs	in	1	0	0	0
 crates/bot/src/staging_help_smoke_reconcile.rs	in	14	0	0	0
 crates/bot/src/ticket_history.rs	in	1	3	0	0
-crates/bot/src/ticket_runtime.rs	in	36	17	0	0
+crates/bot/src/ticket_runtime.rs	in	38	17	0	0
 crates/bot/src/voice_heat.rs	in	1	0	0	0
 crates/bot/src/voice_name_panel.rs	in	15	0	0	0
+crates/bot/src/voice_receipts.rs	in	1	4	0	0
 crates/bot/src/voice_room_plan.rs	in	4	0	0	0
 crates/bot/src/voice_rooms.rs	in	249	28	0	0
 crates/bot/src/voice_rooms/game_activity.rs	in	24	0	0	0
 crates/bot/src/voice_rooms/join_requests.rs	in	10	0	0	0
 crates/bot/src/voice_rooms/kick_ballots.rs	in	3	3	0	0
+crates/bot/src/voice_rooms/lobby_beacon/controls.rs	in	2	0	0	0
 crates/bot/src/voice_rooms/private_runtime.rs	in	12	0	0	0
 crates/bot/src/voice_rooms/room_access.rs	in	1	0	0	0
 crates/bot/src/voice_rooms/seeding.rs	in	0	1	0	0
@@ -89,7 +97,7 @@ crates/core/src/anchor_event.rs	in	1	0	0	0
 crates/core/src/assistant_transport.rs	in	17	0	0	0
 crates/core/src/audit.rs	in	6	0	0	0
 crates/core/src/audit_mirror.rs	in	15	0	0	0
-crates/core/src/audit_service.rs	in	14	0	0	0
+crates/core/src/audit_service.rs	in	13	0	0	0
 crates/core/src/audit_store.rs	in	22	0	0	0
 crates/core/src/automation_transfer.rs	in	8	0	0	0
 crates/core/src/automod.rs	excluded	15	6	0	0
@@ -99,11 +107,11 @@ crates/core/src/automod_preview_audit.rs	excluded	4	0	0	0
 crates/core/src/automod_preview_flow.rs	excluded	1	0	0	0
 crates/core/src/automod_preview_input.rs	excluded	7	0	0	0
 crates/core/src/automod_preview_limiter.rs	excluded	3	0	0	0
-crates/core/src/automod_preview_report.rs	excluded	6	0	0	0
-crates/core/src/automod_runtime.rs	excluded	16	2	0	0
-crates/core/src/automod_store.rs	excluded	4	0	0	0
+crates/core/src/automod_preview_report.rs	excluded	4	0	0	0
+crates/core/src/automod_runtime.rs	excluded	15	2	0	0
+crates/core/src/automod_store.rs	excluded	5	0	0	0
 crates/core/src/backup/dump.rs	in	10	1	0	0
-crates/core/src/backup/dump_file.rs	in	26	0	0	0
+crates/core/src/backup/dump_file.rs	in	28	0	0	0
 crates/core/src/backup/guild_config.rs	in	4	2	0	0
 crates/core/src/backup/guild_config_api.rs	in	4	0	0	0
 crates/core/src/backup/guild_config_restore.rs	in	3	0	0	0
@@ -117,16 +125,15 @@ crates/core/src/channel_moderation_store.rs	excluded	15	0	0	0
 crates/core/src/classify.rs	in	12	1	0	0
 crates/core/src/clock_guard.rs	in	8	0	0	0
 crates/core/src/command_permissions.rs	excluded	2	0	0	0
-crates/core/src/command_restoration.rs	in	19	12	0	0
 crates/core/src/commands.rs	in	8	0	0	0
-crates/core/src/community.rs	in	17	1	0	0
-crates/core/src/community_snapshots.rs	in	13	0	0	0
-crates/core/src/community_store.rs	in	8	0	0	0
+crates/core/src/community.rs	in	16	1	0	0
+crates/core/src/community_snapshots.rs	in	10	0	0	0
+crates/core/src/community_store.rs	in	10	0	0	0
 crates/core/src/config.rs	in	3	0	0	0
 crates/core/src/containment.rs	in	20	0	0	0
-crates/core/src/containment_store.rs	in	3	0	0	0
+crates/core/src/containment_store.rs	in	4	0	0	0
 crates/core/src/custom_command_service.rs	in	8	2	0	0
-crates/core/src/custom_command_store.rs	in	6	0	0	0
+crates/core/src/custom_command_store.rs	in	10	0	0	0
 crates/core/src/custom_commands.rs	in	61	3	0	1
 crates/core/src/database_roles.rs	in	5	0	0	0
 crates/core/src/database_tls.rs	in	3	0	0	0
@@ -143,24 +150,24 @@ crates/core/src/eventsub_refresh.rs	in	11	1	0	0
 crates/core/src/evidence.rs	in	27	3	0	0
 crates/core/src/expected_joins.rs	in	1	0	0	1
 crates/core/src/feature_commands.rs	in	6	0	0	0
-crates/core/src/feeds.rs	in	30	0	0	2
+crates/core/src/feeds.rs	in	29	0	0	2
 crates/core/src/feeds_connector.rs	in	4	0	0	0
 crates/core/src/feeds_http.rs	in	6	0	0	0
-crates/core/src/feeds_store.rs	in	18	0	0	1
+crates/core/src/feeds_store.rs	in	17	0	0	1
 crates/core/src/funnel.rs	in	6	0	0	0
 crates/core/src/game_activity.rs	in	27	0	0	1
-crates/core/src/game_activity_store.rs	in	25	0	0	0
+crates/core/src/game_activity_store.rs	in	24	0	0	0
 crates/core/src/gateway_funnel.rs	in	1	14	0	0
 crates/core/src/gateway_session.rs	in	7	0	0	0
 crates/core/src/giveaway.rs	in	8	0	0	3
-crates/core/src/giveaway_store.rs	in	20	0	0	3
+crates/core/src/giveaway_store.rs	in	24	0	0	3
 crates/core/src/handlers.rs	in	11	16	0	0
 crates/core/src/health.rs	in	5	0	0	0
 crates/core/src/help.rs	in	10	0	0	0
 crates/core/src/help/cursor.rs	in	3	0	0	0
 crates/core/src/help/pages.rs	in	2	0	0	0
 crates/core/src/inactivity.rs	in	10	1	0	1
-crates/core/src/inactivity_store.rs	in	9	0	0	0
+crates/core/src/inactivity_store.rs	in	7	0	0	0
 crates/core/src/interaction_scope.rs	excluded	5	0	0	0
 crates/core/src/internal_action_config.rs	in	6	0	0	0
 crates/core/src/internal_action_store.rs	in	34	0	0	0
@@ -169,7 +176,7 @@ crates/core/src/internal_actions/live_snapshot.rs	in	2	0	0	0
 crates/core/src/internal_settings.rs	in	1	0	0	0
 crates/core/src/invites.rs	in	13	5	0	0
 crates/core/src/join_risk_store.rs	in	3	0	0	0
-crates/core/src/leveling.rs	in	14	1	0	4
+crates/core/src/leveling.rs	in	13	1	0	4
 crates/core/src/leveling_store.rs	in	15	0	0	2
 crates/core/src/lfg.rs	in	5	0	0	3
 crates/core/src/lfg_list.rs	in	3	1	0	0
@@ -179,62 +186,56 @@ crates/core/src/lobby_beacon_store.rs	in	1	0	0	0
 crates/core/src/lockdown_preview.rs	in	9	0	0	0
 crates/core/src/mac.rs	in	8	3	0	0
 crates/core/src/mee6.rs	in	2	1	0	0
+crates/core/src/member_evidence.rs	in	4	1	0	0
 crates/core/src/member_leave_gap.rs	in	12	2	0	2
 crates/core/src/member_moderation.rs	excluded	56	11	0	0
 crates/core/src/member_moderation_store.rs	excluded	5	0	0	0
 crates/core/src/member_moderation_store/warning_history.rs	excluded	1	0	0	0
 crates/core/src/membership.rs	in	10	5	0	0
 crates/core/src/message_safety.rs	excluded	9	0	0	0
-crates/core/src/metrics.rs	in	65	65	0	0
+crates/core/src/metrics.rs	in	66	65	0	0
 crates/core/src/moderation.rs	excluded	5	1	0	0
 crates/core/src/moderation_recent.rs	excluded	9	0	0	0
 crates/core/src/moderation_recent_store.rs	excluded	4	0	0	0
 crates/core/src/music_voice.rs	in	6	0	0	0
 crates/core/src/onboarding.rs	in	30	0	0	3
-crates/core/src/onboarding_store.rs	in	10	0	0	0
+crates/core/src/onboarding_store.rs	in	9	0	0	0
 crates/core/src/ops_fetch.rs	in	9	0	0	0
 crates/core/src/presence.rs	in	17	0	0	0
 crates/core/src/presence_store.rs	in	5	0	0	0
-crates/core/src/privacy.rs	excluded	6	0	0	0
-crates/core/src/raid.rs	excluded	6	2	0	0
+crates/core/src/privacy.rs	excluded	7	0	0	0
+crates/core/src/raid.rs	excluded	9	2	0	0
 crates/core/src/raid_removal.rs	excluded	1	0	0	0
 crates/core/src/realtime_signing.rs	excluded	2	0	0	0
 crates/core/src/realtime_wire.rs	in	1	0	0	0
 crates/core/src/realtime_wire/recovery.rs	in	6	0	0	0
 crates/core/src/realtime_wire/snapshot.rs	in	1	0	0	0
 crates/core/src/realtime_wire/watermark.rs	in	1	0	0	0
-crates/core/src/rejection_telemetry.rs	in	7	1	0	0
+crates/core/src/rejection_telemetry.rs	in	6	1	0	0
 crates/core/src/router.rs	in	12	3	0	0
 crates/core/src/router/replies.rs	in	9	1	0	0
 crates/core/src/rsvp.rs	in	21	0	0	0
 crates/core/src/rsvp_store.rs	in	34	0	0	1
 crates/core/src/scheduled.rs	in	28	3	0	4
 crates/core/src/scheduled_events.rs	in	7	0	0	0
-crates/core/src/scheduled_store.rs	in	14	0	0	2
+crates/core/src/scheduled_store.rs	in	12	0	0	2
 crates/core/src/secret.rs	excluded	2	0	0	0
 crates/core/src/self_roles.rs	in	7	0	0	1
 crates/core/src/send_admission.rs	excluded	5	0	0	0
 crates/core/src/send_admission/postgres.rs	in	12	0	0	0
 crates/core/src/settings.rs	in	35	0	0	0
-crates/core/src/staging_reads.rs	in	2	0	0	0
-crates/core/src/staging_reads/canonical_journeys.rs	in	1	0	0	0
-crates/core/src/staging_reads/canonical_manifest.rs	in	3	0	0	0
-crates/core/src/staging_reads/canonical_routes.rs	in	1	0	0	0
-crates/core/src/staging_reads/canonical_time.rs	in	1	0	0	0
-crates/core/src/staging_reads/manifest_references.rs	in	1	0	0	0
-crates/core/src/staging_reads/recorded_timing.rs	in	3	0	0	0
-crates/core/src/sticky.rs	in	24	0	0	1
+crates/core/src/sticky.rs	in	23	0	0	1
 crates/core/src/stream_funnel.rs	in	9	0	0	0
 crates/core/src/stream_live.rs	in	14	0	0	0
 crates/core/src/stream_live_store.rs	in	58	0	0	1
 crates/core/src/tempban_inventory.rs	excluded	2	0	0	0
-crates/core/src/tickets.rs	in	8	0	0	1
+crates/core/src/tickets.rs	in	10	0	0	1
 crates/core/src/twitch_eventsub.rs	in	6	1	0	0
 crates/core/src/twitch_helix.rs	in	12	2	0	0
 crates/core/src/voice.rs	in	9	0	0	0
 crates/core/src/voice_access.rs	in	6	0	0	0
 crates/core/src/voice_alias.rs	in	8	0	0	0
-crates/core/src/voice_alias_core.rs	in	10	0	0	0
+crates/core/src/voice_alias_core.rs	in	9	0	0	0
 crates/core/src/voice_assistant.rs	in	9	0	0	0
 crates/core/src/voice_assistant_build.rs	in	14	1	0	0
 crates/core/src/voice_assistant_cap.rs	in	7	0	0	0
@@ -252,7 +253,7 @@ crates/core/src/voice_move_decision.rs	in	1	0	0	0
 crates/core/src/voice_move_facts.rs	in	4	0	0	0
 crates/core/src/voice_move_holds.rs	in	6	0	0	0
 crates/core/src/voice_name_filter.rs	in	2	0	0	0
-crates/core/src/voice_naming.rs	in	19	4	0	3
+crates/core/src/voice_naming.rs	in	18	4	0	3
 crates/core/src/voice_ownership.rs	in	5	0	0	1
 crates/core/src/voice_permission_health.rs	excluded	3	1	0	0
 crates/core/src/voice_permissions.rs	excluded	18	0	0	0
@@ -261,17 +262,17 @@ crates/core/src/voice_private.rs	in	8	0	0	0
 crates/core/src/voice_reconcile.rs	in	11	1	0	0
 crates/core/src/voice_room_controls.rs	in	6	0	0	0
 crates/core/src/voice_room_name.rs	in	11	0	0	0
-crates/core/src/voice_rooms.rs	in	46	40	0	3
+crates/core/src/voice_rooms.rs	in	46	38	0	3
 crates/core/src/voice_seeding_store.rs	in	1	0	0	0
 crates/core/src/voice_style.rs	in	5	0	0	0
 crates/core/src/voice_template.rs	in	4	0	0	0
 crates/core/src/voice_template_lint.rs	in	11	0	0	0
 crates/core/src/voice_text_channel.rs	in	8	0	0	0
-crates/core/src/voice_time_zone.rs	in	0	0	0	2
+crates/core/src/voice_time_zone.rs	in	0	0	0	1
 crates/core/src/voice_utilities.rs	in	6	0	0	0
 crates/core/src/voice_vote_kick.rs	in	11	0	0	0
 crates/core/src/voice_vote_kick_audit.rs	in	7	0	0	0
-crates/core/src/website_store.rs	in	15	0	0	0
+crates/core/src/website_store.rs	in	14	0	0	0
 crates/cutover/migrations/0001_funnel.sql	in	3	0	16	0
 crates/cutover/migrations/0002_leveling.sql	in	1	0	40	0
 crates/cutover/migrations/0100_participation_rewards_antigaming.sql	in	1	0	9	0
@@ -400,8 +401,13 @@ crates/cutover/migrations/0505_music_member_privacy.sql	excluded	0	0	13	0
 crates/cutover/migrations/0506_guild_event_tools.sql	in	0	0	4	0
 crates/cutover/migrations/0507_music_play_history.sql	in	0	0	6	0
 crates/cutover/migrations/0508_music_playlists.sql	in	0	0	11	0
+crates/cutover/migrations/0509_member_stay_proof.sql	in	1	0	0	0
+crates/cutover/migrations/0513_retention_alerts.sql	in	1	0	14	0
+crates/cutover/migrations/0514_ticket_transcript_notice.sql	in	2	0	5	0
+crates/cutover/migrations/0515_two_rank_web_views.sql	in	0	0	1	0
 crates/cutover/src/absent_servers.rs	in	6	0	0	0
 crates/cutover/src/backfill_metadata.rs	in	1	0	0	0
+crates/cutover/src/community_facts_census.rs	in	2	0	0	0
 crates/cutover/src/db.rs	in	1	0	0	0
 crates/cutover/src/dedupe.rs	in	3	0	0	0
 crates/cutover/src/deletion_intake.rs	in	13	0	0	0
@@ -411,7 +417,7 @@ crates/cutover/src/event_attendance/finalization.rs	in	4	0	0	0
 crates/cutover/src/event_attendance/writer.rs	in	4	0	0	0
 crates/cutover/src/event_voice.rs	in	15	0	0	0
 crates/cutover/src/gateway_funnel_commit.rs	in	1	0	0	0
-crates/cutover/src/gateway_session.rs	in	12	1	0	0
+crates/cutover/src/gateway_session.rs	in	13	1	0	0
 crates/cutover/src/ghost_cleanup.rs	in	4	0	0	0
 crates/cutover/src/intake_cap.rs	in	4	0	0	0
 crates/cutover/src/internal_settings.rs	in	2	0	0	0
@@ -430,13 +436,15 @@ crates/cutover/src/music_history.rs	in	3	0	0	0
 crates/cutover/src/music_member.rs	in	3	0	0	0
 crates/cutover/src/parse.rs	in	5	0	0	0
 crates/cutover/src/privacy.rs	excluded	13	0	0	0
+crates/cutover/src/privacy/restored.rs	in	1	0	0	0
 crates/cutover/src/privacy/steam_import.rs	in	1	0	0	0
 crates/cutover/src/raid_tools.rs	excluded	4	1	0	0
 crates/cutover/src/reengagement.rs	in	1	0	0	0
 crates/cutover/src/release_schema_transaction.rs	in	2	0	0	0
-crates/cutover/src/rest.rs	in	13	2	0	0
-crates/cutover/src/retention.rs	in	32	1	0	0
+crates/cutover/src/rest.rs	in	10	2	0	0
+crates/cutover/src/retention.rs	in	43	1	0	0
 crates/cutover/src/retention/moderation.rs	excluded	3	0	0	0
+crates/cutover/src/retention_alerts.rs	in	1	0	0	0
 crates/cutover/src/rollback_candidate.rs	in	2	0	0	0
 crates/cutover/src/rollback_delta.rs	in	8	0	0	0
 crates/cutover/src/rollback_import.rs	in	22	3	0	0
@@ -448,11 +456,11 @@ crates/cutover/src/voice_config_apply.rs	in	3	0	0	0
 crates/cutover/src/voice_config_store.rs	in	6	0	0	0
 crates/cutover/src/voice_ghosts.rs	in	4	0	0	0
 crates/cutover/src/voice_reconcile.rs	in	17	0	0	0
-crates/cutover/src/voice_rooms.rs	in	28	0	0	0
+crates/cutover/src/voice_rooms.rs	in	26	0	0	0
 crates/discord/src/audit_mirror.rs	in	2	0	0	0
-crates/discord/src/automation_admission.rs	excluded	2	0	0	0
+crates/discord/src/automation_admission.rs	excluded	3	0	0	0
 crates/discord/src/automod.rs	excluded	5	0	0	0
-crates/discord/src/automod_activation.rs	excluded	7	0	0	0
+crates/discord/src/automod_activation.rs	excluded	8	0	0	0
 crates/discord/src/automod_preview_handler.rs	excluded	2	0	0	0
 crates/discord/src/brand.rs	in	1	0	0	0
 crates/discord/src/channel_moderation.rs	excluded	25	10	0	0
@@ -460,9 +468,9 @@ crates/discord/src/channel_moderation_reads.rs	excluded	1	0	0	0
 crates/discord/src/command_identity.rs	in	1	0	0	0
 crates/discord/src/command_registry.rs	in	2	0	0	0
 crates/discord/src/custom_command_prefix_render.rs	in	6	0	0	0
-crates/discord/src/custom_commands.rs	in	31	2	0	0
+crates/discord/src/custom_commands.rs	in	32	2	0	0
 crates/discord/src/event_permission_readback.rs	excluded	2	0	0	0
-crates/discord/src/executor.rs	in	99	8	0	0
+crates/discord/src/executor.rs	in	105	8	0	0
 crates/discord/src/executor/lockdown_preview_reads.rs	in	4	0	0	0
 crates/discord/src/executor/tickets.rs	in	2	0	0	0
 crates/discord/src/executor_metrics.rs	in	3	0	0	0
@@ -487,11 +495,12 @@ crates/discord/src/internal_member_moderation.rs	excluded	10	0	0	0
 crates/discord/src/leveling_runtime.rs	in	41	1	0	0
 crates/discord/src/lfg_interactions.rs	in	10	1	0	0
 crates/discord/src/lockdown_preview.rs	in	14	0	0	0
+crates/discord/src/lookup_turns.rs	in	1	0	0	0
 crates/discord/src/member_moderation.rs	excluded	3	0	0	0
 crates/discord/src/message_safety.rs	excluded	1	2	0	0
 crates/discord/src/onboarding_config.rs	in	1	0	0	0
 crates/discord/src/onboarding_permissions.rs	excluded	4	0	0	0
-crates/discord/src/pipeline.rs	in	31	33	0	0
+crates/discord/src/pipeline.rs	in	33	34	0	0
 crates/discord/src/ratelimit_guard.rs	in	20	14	0	0
 crates/discord/src/realtime_gateway.rs	excluded	3	0	0	0
 crates/discord/src/realtime_gateway/baseline.rs	in	2	0	0	0
@@ -499,8 +508,9 @@ crates/discord/src/realtime_member_baseline.rs	in	6	0	0	0
 crates/discord/src/realtime_roster.rs	in	1	0	0	0
 crates/discord/src/realtime_roster/baseline.rs	in	1	0	0	0
 crates/discord/src/realtime_roster/intake.rs	in	2	0	0	0
+crates/discord/src/repost.rs	in	2	0	0	0
 crates/discord/src/rsvp.rs	in	13	0	0	0
-crates/discord/src/self_roles_rest.rs	in	8	0	0	0
+crates/discord/src/self_roles_rest.rs	in	9	0	0	0
 crates/discord/src/staging_slash_smoke.rs	in	3	2	0	0
 crates/discord/src/voice_rooms.rs	in	36	11	0	0
 crates/discord/src/warning_history.rs	excluded	2	0	0	0
@@ -511,7 +521,7 @@ crates/music-core/src/control.rs	in	1	1	0	0
 crates/music-core/src/lease.rs	in	0	0	0	3
 crates/music-core/src/occupancy.rs	in	0	0	0	7
 crates/music-core/src/policy.rs	in	0	0	0	2
-crates/music-core/src/queue.rs	in	2	0	0	8
+crates/music-core/src/queue.rs	in	3	0	0	8
 crates/music-core/src/timers.rs	in	1	0	0	3
 crates/music-nntune/src/lib.rs	in	2	0	0	0
 crates/music-worker-dave/src/lib.rs	in	4	0	0	0
@@ -529,22 +539,20 @@ crates/music-worker/src/voice.rs	in	2	2	0	0
 crates/store/src/assistant_cap.rs	in	4	0	0	0
 crates/store/src/backfill_cursors.rs	in	8	0	0	0
 crates/store/src/backfill_history.rs	in	7	0	0	0
-crates/store/src/journal.rs	in	11	0	0	0
-crates/store/src/lib.rs	in	2	0	0	0
+crates/store/src/journal.rs	in	10	0	0	0
 crates/store/src/migrations.rs	in	5	0	0	0
 crates/store/src/pool.rs	in	3	0	0	0
-crates/store/src/retry.rs	in	2	0	0	0
-crates/store/src/snapshots.rs	in	6	2	0	0
-crates/store/src/store.rs	in	20	4	0	0
 crates/store/src/web.rs	in	3	0	0	0
-wrangler/src/bot-container-runtime.ts	in	0	5	0	0
+wrangler/src/alert-rules.ts	in	3	0	0	0
+wrangler/src/bot-container-runtime.ts	in	1	5	0	0
 wrangler/src/command-analytics.ts	in	0	1	0	0
+wrangler/src/deletion-reviews.ts	in	2	1	0	0
 wrangler/src/eventsub.ts	in	2	0	0	0
-wrangler/src/index.ts	in	21	47	0	0
+wrangler/src/index.ts	in	23	49	0	0
 wrangler/src/internal-actions.ts	in	4	0	0	0
 wrangler/src/mcp.ts	in	3	0	0	0
 wrangler/src/music/bot.ts	in	1	0	0	0
-wrangler/src/music/guild.ts	in	0	3	0	0
+wrangler/src/music/guild.ts	in	1	3	0	0
 wrangler/src/music/index.ts	in	1	3	0	0
 wrangler/src/ops-control.ts	in	0	13	0	0
 wrangler/src/ops-dashboard.ts	in	3	1	0	0
@@ -557,19 +565,19 @@ wrangler/src/staging-lifecycle.ts	in	0	19	0	0
 wrangler/src/stream-read.ts	in	1	0	0	0
 wrangler/src/unique-json.ts	in	0	1	0	0
 wrangler/src/worker-request-id.ts	in	1	0	0	0
-# crates/bot (excluded): 8 files, 58 stated rules, 3 panics, 0 table rules. 0 files have 0 claims.
-# crates/bot (in): 75 files, 904 stated rules, 148 panics, 0 table rules. 1 files have 1 claims.
-# crates/core (excluded): 32 files, 239 stated rules, 23 panics, 0 table rules. 0 files have 0 claims.
-# crates/core (in): 158 files, 1725 stated rules, 209 panics, 0 table rules. 29 files have 57 claims.
+# crates/bot (excluded): 10 files, 63 stated rules, 3 panics, 0 table rules. 0 files have 0 claims.
+# crates/bot (in): 81 files, 935 stated rules, 153 panics, 0 table rules. 1 files have 1 claims.
+# crates/core (excluded): 32 files, 241 stated rules, 23 panics, 0 table rules. 0 files have 0 claims.
+# crates/core (in): 151 files, 1695 stated rules, 196 panics, 0 table rules. 29 files have 56 claims.
 # crates/cutover (excluded): 31 files, 64 stated rules, 6 panics, 190 table rules. 0 files have 0 claims.
-# crates/cutover (in): 146 files, 515 stated rules, 14 panics, 994 table rules. 0 files have 0 claims.
-# crates/discord (excluded): 14 files, 78 stated rules, 16 panics, 0 table rules. 0 files have 0 claims.
-# crates/discord (in): 41 files, 402 stated rules, 79 panics, 0 table rules. 0 files have 0 claims.
+# crates/cutover (in): 153 files, 530 stated rules, 14 panics, 1014 table rules. 0 files have 0 claims.
+# crates/discord (excluded): 14 files, 80 stated rules, 16 panics, 0 table rules. 0 files have 0 claims.
+# crates/discord (in): 43 files, 415 stated rules, 80 panics, 0 table rules. 0 files have 0 claims.
 # crates/music-audio (in): 1 files, 2 stated rules, 0 panics, 0 table rules. 0 files have 0 claims.
-# crates/music-core (in): 8 files, 10 stated rules, 1 panics, 0 table rules. 5 files have 23 claims.
+# crates/music-core (in): 8 files, 11 stated rules, 1 panics, 0 table rules. 5 files have 23 claims.
 # crates/music-nntune (in): 1 files, 2 stated rules, 0 panics, 0 table rules. 0 files have 0 claims.
 # crates/music-worker (in): 11 files, 22 stated rules, 91 panics, 0 table rules. 0 files have 0 claims.
 # crates/music-worker-dave (in): 1 files, 4 stated rules, 0 panics, 0 table rules. 0 files have 0 claims.
-# crates/store (in): 11 files, 71 stated rules, 6 panics, 0 table rules. 0 files have 0 claims.
+# crates/store (in): 7 files, 40 stated rules, 0 panics, 0 table rules. 0 files have 0 claims.
 # wrangler (excluded): 1 files, 0 stated rules, 20 panics, 0 table rules. 0 files have 0 claims.
-# wrangler (in): 19 files, 40 stated rules, 108 panics, 0 table rules. 0 files have 0 claims.
+# wrangler (in): 21 files, 49 stated rules, 111 panics, 0 table rules. 0 files have 0 claims.

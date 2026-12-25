@@ -66,6 +66,29 @@ mod giveaways {
         }
     }
 
+    /// Draws the first round and says whether it was drawn. The table refuses a second first round.
+    async fn draw(pool: &PgPool, guild: &str, now: OffsetDateTime) -> Result<bool, sqlx::Error> {
+        let draw = NewDraw {
+            guild_id: guild.into(),
+            giveaway_id: "gift".into(),
+            draw_no: 0,
+            drawn_at: now,
+            eligible_count: 0,
+            eligible_hash: eligible_hash(&[]),
+            seed: draw_seed(&mint_draw_nonce(), 0).expect("a seed"),
+            winner_ids: serde_json::json!([]),
+            reroll_kind: None,
+        };
+        match complete_draw(pool, &draw, "mine", now).await {
+            Err(sqlx::Error::Database(error))
+                if error.constraint() == Some("giveaway_draws_pkey") =>
+            {
+                Ok(false)
+            }
+            drawn => drawn.map(|row| row.is_some()),
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum Op {
         Enter,
@@ -146,26 +169,7 @@ mod giveaways {
                             .map(|row| row.is_some())
                     }
                     Release => release_claim(pool, guild, "gift", "mine", now).await,
-                    Draw => {
-                        let draw = NewDraw {
-                            guild_id: guild.into(),
-                            giveaway_id: "gift".into(),
-                            draw_no: 0,
-                            drawn_at: now,
-                            eligible_count: 0,
-                            eligible_hash: eligible_hash(&[]),
-                            seed: draw_seed(&mint_draw_nonce(), 0).expect("a seed"),
-                            winner_ids: serde_json::json!([]),
-                            reroll_kind: None,
-                        };
-                        match complete_draw(pool, &draw, "mine", now).await {
-                            // The table refuses a second first draw.
-                            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
-                                Ok(false)
-                            }
-                            drawn => drawn.map(|row| row.is_some()),
-                        }
-                    }
+                    Draw => draw(pool, guild, now).await,
                     Cancel => cancel_audited(pool, guild, "gift", "300000000000000001")
                         .await
                         .map(|row| row.is_some()),
@@ -221,6 +225,52 @@ mod giveaways {
         })
         .unwrap_or_else(|broken| panic!("{broken}"));
         covered("giveaway_draws_once_and_a_pause_costs_no_time", ran);
+    }
+
+    /// `/giveaway extend` answers "Giveaway extended." with the new end time.
+    #[test]
+    fn extended_giveaway_is_not_drawn_before_its_new_end() {
+        #[derive(Clone, Copy, Debug)]
+        enum Op {
+            ClaimForDraw,
+            Extend,
+            Draw,
+        }
+        let db = Db::open();
+        let now = at(100);
+        let start = || {
+            let guild = db.new_guild("giveaways");
+            db.run(create_giveaway(db.pool(), &giveaway(&guild, 500)))
+                .expect("a giveaway");
+            (guild, None::<OffsetDateTime>)
+        };
+        let ops = [Op::ClaimForDraw, Op::Extend, Op::Draw];
+        let ran = every_sequence(4, &ops, start, |(guild, promised), op| {
+            match op {
+                Op::ClaimForDraw => {
+                    let stale = now - Duration::minutes(10);
+                    db.run(claim_due_giveaway(db.pool(), guild, now, stale, "mine"))
+                        .map_err(|error| error.to_string())?;
+                }
+                Op::Extend => {
+                    let end = db
+                        .run(extend_giveaway(db.pool(), guild, "gift", 3_600, now))
+                        .map_err(|error| error.to_string())?;
+                    *promised = end.or(*promised);
+                }
+                Op::Draw => {
+                    let drawn = db
+                        .run(draw(db.pool(), guild, now))
+                        .map_err(|error| error.to_string())?;
+                    ensure(!drawn || promised.is_none_or(|end| end <= now), || {
+                        format!("drawn at {now}, promised to stay open until {promised:?}")
+                    })?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|broken| panic!("{broken}"));
+        covered("extended_giveaway_is_not_drawn_before_its_new_end", ran);
     }
 
     /// PostgreSQL picks the order, so this samples orders. It is not a proof over all of them.
@@ -523,6 +573,25 @@ mod posts {
     use two_bot_core::scheduled_store::*;
     use two_bot_core::sticky::store as sticky;
     use two_bot_core::sticky::PutSticky;
+    use two_bot_discord::repost::{
+        hold_scheduled, release_sticky_post, retry_scheduled, NotPosted,
+    };
+    use two_bot_discord::ActionExecutor;
+
+    async fn executor() -> ActionExecutor {
+        let _ = two_bot_testsupport::rustls_provider().install_default();
+        let nowhere = Some("http://127.0.0.1:9".to_owned());
+        ActionExecutor::with_proxy("synthetic".to_owned(), nowhere).expect("an executor")
+    }
+
+    /// Only the bot can make this proof. It refuses this channel id before it sends anything.
+    async fn refused_post(executor: &ActionExecutor, claim_token: &str) -> NotPosted {
+        let refused = executor
+            .post_sticky("not-a-channel", "text", 1, claim_token)
+            .await;
+        let failed = refused.expect_err("a refusal");
+        failed.not_posted.expect("nothing was sent")
+    }
 
     fn schedule(guild: &str, interval: Option<i64>) -> ScheduledWrite {
         ScheduledWrite {
@@ -540,13 +609,14 @@ mod posts {
         }
     }
 
-    /// `true` in `Retry` keeps the doubt about the last send. `false` says it surely did not go out.
+    /// `Hold` keeps the doubt about the last send. `Retry` proves that it did not go out.
     #[derive(Clone, Copy, Debug)]
     enum Op {
         Claim(&'static str),
         Send(&'static str),
         Done(&'static str),
-        Retry(&'static str, bool),
+        Hold(&'static str),
+        Retry(&'static str),
         Wait,
     }
 
@@ -554,14 +624,15 @@ mod posts {
     fn scheduled_post_is_sent_once_per_occurrence() {
         use Op::*;
         let db = Db::open();
+        let executor = db.run(executor());
         let ops = [
             Claim("a"),
             Claim("b"),
             Send("a"),
             Send("b"),
             Done("a"),
-            Retry("a", true),
-            Retry("a", false),
+            Hold("a"),
+            Retry("a"),
             Wait,
         ];
         let start = || {
@@ -603,11 +674,17 @@ mod posts {
                         .await
                         .map_err(|error| error.to_string())?
                         .is_some(),
-                    Retry(who, keep) => {
-                        let moved = retry_scheduled(db.pool(), guild, &id, who, &now, keep)
+                    Hold(who) => {
+                        hold_scheduled(db.pool(), guild, &id, who, &now)
                             .await
                             .map_err(|error| error.to_string())?;
-                        moved && !keep
+                        false
+                    }
+                    Retry(who) => {
+                        let proof = refused_post(&executor, who).await;
+                        retry_scheduled(db.pool(), guild, &id, &now, proof)
+                            .await
+                            .map_err(|error| error.to_string())?
                     }
                 })
             })?;
@@ -630,6 +707,7 @@ mod posts {
             Wait,
         }
         let db = Db::open();
+        let executor = db.run(executor());
         let ops = [
             Op::Claim("a"),
             Op::Claim("b"),
@@ -686,11 +764,12 @@ mod posts {
                     }
                 }
                 Op::Release(who) => {
-                    db.run(sticky::release_sticky_post(
+                    let proof = db.run(refused_post(&executor, who));
+                    db.run(release_sticky_post(
                         pool,
                         guild,
                         "200000000000000001",
-                        who,
+                        proof,
                     ))
                     .map_err(|error| error.to_string())?;
                     if *sending == Some(who) {

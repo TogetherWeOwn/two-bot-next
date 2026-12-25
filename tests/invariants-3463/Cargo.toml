@@ -19,6 +19,7 @@ time = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 two-bot-core = { path = "../../crates/core", features = ["db"] }
 two-bot-cutover = { path = "../../crates/cutover" }
+two-bot-discord = { path = "../../crates/discord", features = ["db"] }
 music-core = { path = "../../crates/music-core" }
 two-bot-testsupport = { path = "../../crates/testsupport" }
 

@@ -25,9 +25,9 @@ pub fn changes() -> BTreeMap<&'static str, Vec<(i64, i32)>> {
 /// The first moment in 2026 through 2037 when the bot has the wrong offset, for each zone that has
 /// one, and the number of moments tried. Both sides change only on quarter hours, so trying each one
 /// settles every second between.
-pub fn wrong(only: impl Fn(&str) -> bool) -> (BTreeMap<&'static str, String>, u64) {
+pub fn wrong() -> (BTreeMap<&'static str, String>, u64) {
     let (mut wrong, mut tried) = (BTreeMap::new(), 0);
-    for (zone, changes) in changes().into_iter().filter(|(zone, _)| only(zone)) {
+    for (zone, changes) in changes() {
         let mut at = 0;
         for now in (1_767_225_600..2_145_916_800).step_by(900) {
             while changes.get(at + 1).is_some_and(|(next, _)| *next <= now) {
