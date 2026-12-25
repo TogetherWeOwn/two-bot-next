@@ -6,7 +6,7 @@ Can TWO Bot stop at any instruction without losing work or doing it twice?
 
 ## Results
 
-One kill per run, then four restarts. Both columns ran the same test code, database and settings. "Main" is the product code of main `36aac1601`. "This version" includes #3697, which fixes "LFG: join".
+One kill per run, then four restarts. Both columns ran the same test code, database and settings. "This version" is `79481dd43`, which includes #3697, the fix for "LFG: join". The commit that records these results changes only this file. "Main" is the product code of main `0162cca1a`. Its last four rows, from "Scheduled message, once" down, are from an earlier run on `36aac1601`, which has the same product code.
 
 | Job | Main | This version |
 | --- | --- | --- |
@@ -40,9 +40,20 @@ The six jobs from "ends after 1 minute" to "staff cancel it" lose the message of
 
 Other settings, for the jobs that they change:
 
-- **Two kills.** The recovery is killed too, at each of its own changes. Nothing was repeated. "LFG: create" lost 36 of 112 runs, all of them posts that were never sent. "Staff cancel it" ended wrong in 40 of 884 runs. The giveaway is cancelled, but its button stays on, because nothing repeats the edit of a cancel.
+- **Two kills.** The recovery is killed too, at each of its own changes. Nothing was repeated. "LFG: create" lost 36 of 112 runs, all of them posts that were never sent. "Staff cancel it" ended wrong in 40 of 884 runs. The giveaway is cancelled, but its button stays on, because nothing repeats the edit of a cancel. The LFG jobs and "Giveaway: create", "draw and announce" and "staff cancel it" ran on `79481dd43`. The other jobs last ran with two kills on an earlier commit of this branch.
 - **A restart ten minutes late.** Discord no longer recognizes the nonce of a winners post by then. 24 of the 68 winners runs were held for staff and 44 were done once.
 - **A hidden channel history.** A bot without Read Message History or View Channel can't find its own message. The button or menu of a lost message then refuses everyone, as on main. Nothing was repeated.
+
+The 13 giveaway and LFG jobs with one kill, on the same two commits. Every setting ran on both, and no kill point ends worse here than on main. Without Read Message History and without View Channel gave the same counts.
+
+| Runs that end lost or wrong | Main, either way | Here, history readable | Here, history hidden |
+| --- | ---: | ---: | ---: |
+| Giveaway: create, and each of the six jobs like it | 4 of 22 | 0 of 22 | 4 of 22 |
+| Giveaway: draw, and 100 winners | 0 of 68 | 0 of 68 | 0 of 68 |
+| LFG: create | 9 of 20 | 4 of 20 | 8 of 20 |
+| LFG: join | 7 of 14 | 0 of 18 | 0 of 18 |
+| LFG: close | 0 of 16 | 0 of 16 | 0 of 16 |
+| LFG: time is over | 14 of 14 | 0 of 20 | 10 of 10 |
 
 The first measurements, from 23 December and older code, are in the [version of `8f279cb54`](https://github.com/TogetherWeOwn/two-bot-next/tree/8f279cb5476a7cf4edaae2171e4a3d1bf41aea43/tests/experiment-3465).
 
@@ -52,7 +63,7 @@ The job runs in its own process, which gets a real `SIGKILL`. It can reach Postg
 
 Then the bot starts again four times: 5 seconds after the kill, a minute after that, then 10 minutes and an hour. The test moves saved times back instead of waiting.
 
-**It can see a repeat.** Give each attempt at a winners post its own nonce, and 4 of 36 draws and 8 of 32 announcements of 100 winners are repeated. To see it, send `&claimed_at.unix_timestamp_nanos().to_string()` instead of `&post_nonce(draw, index)` in `crates/discord/src/giveaway.rs`.
+**It can see a repeat.** This was measured on an earlier commit of this branch. Give each attempt at a winners post its own nonce, and 4 of 36 draws and 8 of 32 announcements of 100 winners are repeated. To see it, send `&claimed_at.unix_timestamp_nanos().to_string()` instead of `&post_nonce(draw, index)` in `crates/discord/src/giveaway.rs`.
 
 ## Run it
 
@@ -61,7 +72,7 @@ You need Linux user namespaces, PostgreSQL 18 programs in `/usr/lib/postgresql/1
 ```sh
 tests/experiment-3465/run.sh /tmp/this-version
 
-git checkout 36aac1601 -- crates/core/src crates/discord/src crates/bot/src/feed_jobs.rs
+git checkout 0162cca1a -- crates/core/src crates/discord/src crates/bot/src/feed_jobs.rs
 # feed_jobs.rs also includes the kill tests of the bot
 git show HEAD:crates/bot/src/feed_jobs.rs | tail -n 4 >> crates/bot/src/feed_jobs.rs
 tests/experiment-3465/run.sh /tmp/main
