@@ -97,8 +97,8 @@ until the durable hold allows it.
   lane until its lease ends. A lobby card's role change tries again for up to five
   seconds, and reads the role policy again before each attempt. A sticky repost tries
   again for up to 2.5 seconds too, for its post and for the delete of the copy it
-  replaces. If the lane stays busy during the post, the sticky stays where it is, and
-  the next message in the channel can move it.
+  replaces. If the lane stays busy during the post, the sticky stays where it is and
+  tries again five seconds later, also when nobody writes in the channel.
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An
@@ -235,7 +235,12 @@ all-in), so the same process can never retry the same intent across the lease
 boundary. Only a new process past 60 s can reclaim, and those carry new
 intents — except the idempotent boot registry PUT and effect-claim-governed
 resume paths, which own intent safety at their own layer (nonces, idempotent
-verbs, claim fences). Cross-restart resend of an uncertain mutation is the
+verbs, claim fences). A sticky repost that finds the lane taken tries again for
+as long as that lasts. Refused reposts take turns: each waits up to half a
+second for the lane, and after a refusal none of them asks for five seconds, so
+many channels ask no more often than one. It is safe across the lease, because
+each try follows a refusal that proves nothing was sent, and it has a new claim
+and a new nonce. Cross-restart resend of an uncertain mutation is the
 consciously accepted trade for never wedging boot forever. When the lease
 column itself is absent (build deployed ahead of migration 0419; the runtime
 is DML-only and never self-migrates), `admit` degrades to the pre-lease

@@ -296,16 +296,29 @@ impl GatewayCommands {
     /// create. A disabled configuration keeps its fast-path acceptance;
     /// every other configuration resolves the verdict (absent fails closed).
     /// The immutable pre-send attempt claim fences reordered or replayed events.
-    pub async fn handle_message(&self, message: &Message, verdict: Option<FunnelDisposition>) {
+    /// Returns the id of the bot's answer, if there is one in the channel.
+    pub async fn handle_message(
+        &self,
+        message: &Message,
+        verdict: Option<FunnelDisposition>,
+    ) -> Option<u64> {
         let acceptance = effective_acceptance(self.acceptance, verdict);
         let guild_name = self.guild_name();
+        let mut answer = None;
         if let Err(error) = self
             .runtime
-            .handle_message(message, acceptance, self.text_commands, Some(&guild_name))
+            .answer_message(
+                message,
+                acceptance,
+                self.text_commands,
+                Some(&guild_name),
+                &mut answer,
+            )
             .await
         {
             tracing::warn!(error = %error, "custom-command trigger finished without confirmed success");
         }
+        answer
     }
 }
 
