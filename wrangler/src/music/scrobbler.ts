@@ -114,13 +114,16 @@ export class Scrobbler {
   }
 
   async playingNow(track: Track): Promise<void> {
-    if (!this.#credential || this.#sending || this.#state().due > Date.now()) return;
+    if (!this.#credential || this.#sending) return;
     const payload = encode(track);
     if (!payload) return;
     this.#sending = true;
     try {
+      if (this.#state().due > Date.now()) return;
       await this.#submit(this.#credential, "playing_now", [payload]);
       await this.#schedule(Date.now());
+    } catch {
+      console.warn("music_scrobble_playing_now_failed");
     } finally {
       this.#sending = false;
     }
