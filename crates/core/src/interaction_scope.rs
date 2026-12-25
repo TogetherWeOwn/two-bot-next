@@ -63,6 +63,9 @@ pub enum Outcome {
     Panicked,
     /// The future was dropped before completing (timeout, abort, shutdown).
     Cancelled,
+    /// Discord repeated an interaction that already has a reply. The result is
+    /// logged, but it is no second use, so nothing counts it.
+    AlreadyAnswered,
 }
 
 impl Outcome {
@@ -73,6 +76,7 @@ impl Outcome {
             Self::Failed => "failed",
             Self::Panicked => "panicked",
             Self::Cancelled => "cancelled",
+            Self::AlreadyAnswered => "already_answered",
         }
     }
 }
@@ -146,6 +150,7 @@ struct State {
     failure: OnceLock<&'static str>,
     /// Set only when this flow's own work panicked (not a sibling's unwind).
     panicked: AtomicBool,
+    already_answered: AtomicBool,
     ack_metrics: OnceLock<&'static Metrics>,
     confirmed: OnceLock<Duration>,
 }
@@ -169,6 +174,7 @@ pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
         meta,
         failure: OnceLock::new(),
         panicked: AtomicBool::new(false),
+        already_answered: AtomicBool::new(false),
         ack_metrics: OnceLock::new(),
         confirmed: OnceLock::new(),
     });
@@ -228,6 +234,12 @@ fn flow_span(meta: &FlowMeta) -> tracing::Span {
 /// Mark the current flow failed; the first class (the root cause) wins.
 pub fn record_failure(error_class: &'static str) {
     let _ = SCOPE.try_with(|state| state.failure.set(error_class));
+}
+
+/// Mark the current flow as a repeat that already has a reply. This replaces a
+/// recorded failure, whose reply the member never saw.
+pub fn record_already_answered() {
+    let _ = SCOPE.try_with(|state| state.already_answered.store(true, Ordering::Relaxed));
 }
 
 /// The current flow's reference, if inside one.
@@ -306,6 +318,8 @@ impl Drop for Completion {
             Outcome::Panicked
         } else if !self.finished {
             Outcome::Cancelled
+        } else if self.state.already_answered.load(Ordering::Relaxed) {
+            Outcome::AlreadyAnswered
         } else if failure.is_some() {
             Outcome::Failed
         } else {
@@ -313,12 +327,14 @@ impl Drop for Completion {
         };
         let error_class = match outcome {
             Outcome::Panicked => Some(failure.unwrap_or("panic")),
+            Outcome::AlreadyAnswered => None,
             _ => failure,
         };
         let duration = self.started.elapsed();
         let duration_ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         let meta = &self.state.meta;
-        if let Some(metrics) = self.state.ack_metrics.get() {
+        let counted = outcome != Outcome::AlreadyAnswered;
+        if let Some(metrics) = self.state.ack_metrics.get().filter(|_| counted) {
             record_ack_outcome(
                 metrics,
                 meta,
@@ -337,7 +353,7 @@ impl Drop for Completion {
                 duration_ms,
             );
         }
-        if let Some(hook) = COMPLETION_HOOK.get() {
+        if let Some(hook) = COMPLETION_HOOK.get().filter(|_| counted) {
             notify(
                 *hook,
                 &InteractionSummary {
@@ -465,6 +481,20 @@ mod tests {
         assert!(!metrics
             .render(None)
             .contains("command=\"totally-custom-name\""));
+    }
+
+    #[tokio::test]
+    async fn a_repeat_that_already_has_a_reply_is_not_counted() {
+        let metrics: &'static Metrics = Box::leak(Box::default());
+        let before = metrics.render(None);
+        run(named("already-answered"), async {
+            observe_ack(metrics);
+            record_failure("help_unavailable");
+            record_already_answered();
+        })
+        .await;
+        assert_eq!(metrics.render(None), before);
+        assert!(outcomes("already-answered").is_empty());
     }
 
     /// `rank` series (handled, errored, missed) after one flow that confirms its

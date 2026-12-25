@@ -640,6 +640,15 @@ confirmed after 3 seconds, so a command that succeeded but acknowledged late rea
 ran, so it counts `errored` and `missed_3s_deadline`. Silent Help refusals for a different guild
 or application are excluded.
 
+After a crash or a reconnect Discord can repeat a `/help` that the bot already answered. The bot
+answers again, because the first reply may be lost. If Discord refuses that callback because the
+member already has a reply, the attempt counts in none of the three. The first attempt keeps its own
+count, unless the process died before recording it or before a scrape, so such a use can go
+uncounted. Two kinds of repeat still count `errored` and `missed_3s_deadline`: one that never
+reaches Discord, and a `/help command:…` above the member's or the shared limit on running commands.
+That one gets the busy reply, and it counts even if Discord refuses the reply. The
+[logging contract](logging.md#member-visible-references) names the outcome of each case.
+
 The optloop reads authenticated `/ops/metrics` and reports `errored / (handled + errored)`
 when the denominator is nonzero. Ack p95 is the first histogram bucket's upper bound
 that contains the 95th percentile, shown as above 3 seconds if only the infinite bucket

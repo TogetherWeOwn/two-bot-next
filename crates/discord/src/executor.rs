@@ -234,6 +234,14 @@ impl DiscordError {
             if detail == &two_bot_core::send_admission::AdmissionError::Blocked.to_string())
     }
 
+    /// True only when Discord refused an interaction callback because that
+    /// interaction already has one: the member has a reply from an earlier
+    /// delivery of the same event.
+    #[must_use]
+    pub fn is_already_answered(&self) -> bool {
+        matches!(self, Self::Rejected(detail) if detail == ALREADY_ANSWERED)
+    }
+
     /// The canonical durable admission storage refusal is pre-wire, not a
     /// transport failure. Keep this provenance narrow: other unavailable
     /// details, including storage-looking text, do not prove an unsent request.
@@ -4340,6 +4348,9 @@ impl ActionExecutor {
                 mutation_receipt_id(&res.body)?;
             }
             204 => {}
+            400 if json_code(&res) == Some(DISCORD_CODE_ALREADY_ACKNOWLEDGED) => {
+                return Err(DiscordError::Rejected(ALREADY_ANSWERED.to_owned()));
+            }
             _ => return Err(throw_for_status(&res)),
         }
         let discovery_ack = discovery.map(|(kind, received)| (kind, received.elapsed()));
@@ -5041,15 +5052,20 @@ pub fn is_definitive_rejection(status: u16) -> bool {
 /// bare 404 — proves the message is gone and settles a close-repair retry.
 const DISCORD_CODE_UNKNOWN_MESSAGE: i64 = 10008;
 
+/// Discord JSON error code for a second initial callback of one interaction.
+const DISCORD_CODE_ALREADY_ACKNOWLEDGED: i64 = 40060;
+const ALREADY_ANSWERED: &str = "the interaction already has a reply";
+
+fn json_code(res: &RawResponse) -> Option<i64> {
+    let body: serde_json::Value = serde_json::from_slice(&res.body).ok()?;
+    body.get("code")?.as_i64()
+}
+
 /// True only for a 404 whose JSON body carries [`DISCORD_CODE_UNKNOWN_MESSAGE`].
 /// Any other code, a non-numeric code or an unreadable body is not proof of
 /// absence, so the repair stays retryable. Never copies the remote body.
 fn is_unknown_message_response(res: &RawResponse) -> bool {
-    res.status == 404
-        && serde_json::from_slice::<serde_json::Value>(&res.body)
-            .ok()
-            .and_then(|body| body.get("code").and_then(serde_json::Value::as_i64))
-            == Some(DISCORD_CODE_UNKNOWN_MESSAGE)
+    res.status == 404 && json_code(res) == Some(DISCORD_CODE_UNKNOWN_MESSAGE)
 }
 
 fn accept(res: RawResponse, accepted: &[u16]) -> Result<RawResponse, DiscordError> {
