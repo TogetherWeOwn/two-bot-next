@@ -17,12 +17,14 @@ ADD --checksum=sha256:7a9d6318627e548903bc65c3dc5a4de4a90290983efea9a49af8561ed3
 # bytes, a nested or JSON credential costs gigabytes or overflows the stack, and a Commit
 # of two-byte proposal references costs tens of MiB. The patch refuses a tree past 8191
 # nodes, every non-basic credential (#3019) and a Commit past 4096 proposals (#3331); the
-# test after the build proves all three.
-COPY crates/music-worker/native/mlspp-ratchet-tree-limit.patch /native-patches/
+# test after the build proves all three. The libdave patch checks each message of a
+# proposals list before it decodes the next, so a list of commits stops at the first (#3669).
+COPY crates/music-worker/native/*.patch /native-patches/
 RUN mkdir mlspp libdave \
     && tar -xf mlspp.tar.gz --strip-components=1 -C mlspp \
     && tar -xf libdave.tar.gz --strip-components=1 -C libdave \
     && patch -p1 --fuzz=0 -d mlspp < /native-patches/mlspp-ratchet-tree-limit.patch \
+    && patch -p1 --fuzz=0 -d libdave < /native-patches/libdave-proposal-list-limit.patch \
     && sed -i '/^add_subdirectory(mls_\(ds\|vectors\))$/d' mlspp/lib/CMakeLists.txt \
     && cmake -S mlspp -B mls-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/dave \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DDISABLE_GREASE=ON -DMLS_CXX_NAMESPACE=mlspp \
