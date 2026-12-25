@@ -88,15 +88,15 @@ pub trait SendAdmission: Send + Sync + fmt::Debug {
         Box::pin(async move { before_claim_cutoff(at, self.admit()).await? })
     }
 
+    /// Strict admission must never fall back to an ordinary, lease-reclaimable claim.
+    fn admit_strict(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        Box::pin(async { Err(AdmissionError::Configuration) })
+    }
+
     /// Admit a call whenever a claim would, and take nothing. So other calls can go out
     /// next to it, and nothing stays behind if its process dies. The permit can only
     /// install the hold of a 429. Use it for a call that can be sent twice without harm.
     fn check_until(&self, _at: tokio::time::Instant) -> ClaimFuture<'_> {
-        Box::pin(async { Err(AdmissionError::Configuration) })
-    }
-
-    /// Strict admission must never fall back to an ordinary, lease-reclaimable claim.
-    fn admit_strict(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         Box::pin(async { Err(AdmissionError::Configuration) })
     }
 }
