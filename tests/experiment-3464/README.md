@@ -91,7 +91,7 @@ The fix looks up the last 300 seconds before each write to the event history. Wi
 - It has the case `typing, older second last`.
 - It waits until a join or leave is saved before it sends the next event. Without that, a busy computer could send the leave first, and then both versions rightly skip the welcome. Forced on purpose, that happened in 8 of 8 starts of each.
 - A hash with a long run of digits is no longer taken for an ID, and a typing row is no longer compared with a reaction row.
-- The fake Discord now takes members off its list when they leave. Since #3486 the bot looks there before it sends a welcome or a goodbye, so without this neither was sent.
+- The fake Discord now takes members off its list when they leave, and lists the new stay when they come back. Since #3486 the bot looks there before it sends a welcome or a goodbye, so without this neither was sent.
 - `member leaves` now starts with a join. Since #3486 the bot says goodbye only to a member whose join it saw.
 - A bot that stops counts as one stop. The replay counted it again while the new one started, and gave up.
 - It reads the saved position of the newest bot. With #3720 a stopped bot can keep a row of its own for 15 minutes.

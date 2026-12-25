@@ -106,7 +106,7 @@ class Discord:
             if path == g + "/members":
                 return 200, list(self.members.values()), False
             if m := hit(re.escape(g) + r"/members/(\d+)"):
-                if m[1] in self.gone:
+                if m[1] in self.gone or m[1] not in self.members:
                     return 404, {"code": 10007, "message": "Unknown Member"}, False
                 return 200, self.member(m[1]), False
             if hit(r"/users/\d+"):
