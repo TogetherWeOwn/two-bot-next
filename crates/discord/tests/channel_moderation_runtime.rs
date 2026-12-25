@@ -1134,6 +1134,73 @@ async fn rejected_first_lock_retires_only_its_seed_and_finishes_refusal() {
     db.close().await;
 }
 
+/// Staff may retry a `/lockdown` or `/unlock` that stopped at the saved
+/// permissions: nothing was sent to Discord, so the channel must not stay held.
+#[tokio::test]
+async fn failed_recovery_storage_leaves_the_channel_free_for_the_next_command() {
+    let db = Database::open().await;
+    let sql = |statement: &'static str| sqlx::raw_sql(statement).execute(db.store.pool());
+    let locked = (1u64 << 11 | 1 << 35 | 1 << 36 | 1 << 38).to_string();
+    let mock = MockRest::start(
+        vec![
+            ScriptedResponse::status(204),
+            patched(),
+            overwrite("1024", "0"),
+            overwrite("1024", "0"),
+            ScriptedResponse::status(204),
+            overwrite("1024", &locked),
+            ScriptedResponse::status(204),
+        ],
+        ScriptedResponse::status(500),
+    )
+    .await;
+    let runtime = runtime(&db, &mock);
+    let router = router(true);
+    let run = |id, verb| {
+        let request = interaction(id, verb, options(None), PERMISSIONS);
+        let (runtime, router) = (&runtime, &router);
+        async move { runtime.execute(router, &request).await }
+    };
+    let hide = "ALTER TABLE moderation_lockdowns RENAME TO hidden_lockdowns";
+    let show = "ALTER TABLE hidden_lockdowns RENAME TO moderation_lockdowns";
+
+    sql(hide).await.unwrap();
+    let first = interaction(61, "lockdown", options(None), PERMISSIONS);
+    let unread_lock = runtime.respond(&router, &first).await;
+    sql(show).await.unwrap();
+    sql("ALTER TABLE moderation_lockdowns ADD CONSTRAINT refuse_seed CHECK (false) NOT VALID")
+        .await
+        .unwrap();
+    let unsaved_lock = run(62, "lockdown").await;
+    sql("ALTER TABLE moderation_lockdowns DROP CONSTRAINT refuse_seed")
+        .await
+        .unwrap();
+    assert_eq!(
+        run(63, "lockdown").await.unwrap().unwrap().outcome,
+        "locked_down"
+    );
+    sql(hide).await.unwrap();
+    let unread_unlock = run(64, "unlock").await;
+    sql(show).await.unwrap();
+    assert_eq!(
+        run(65, "unlock").await.unwrap().unwrap().outcome,
+        "unlocked"
+    );
+
+    assert_eq!(unread_lock, Err(ChannelResponseError::Persistence));
+    let requests = mock.requests();
+    let reply: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let text = reply["content"].as_str().unwrap();
+    assert!(text.contains("Nothing was changed; try again"), "{text}");
+    assert!(unsaved_lock.is_err() && unread_unlock.is_err());
+    assert_eq!(db.count("moderation_audit").await, 5);
+    assert_eq!(db.count("moderation_channel_executions").await, 0);
+    assert_eq!(db.count("moderation_lockdowns").await, 0);
+    assert_eq!(requests.len(), 7);
+    mock.shutdown().await;
+    db.close().await;
+}
+
 #[tokio::test]
 async fn audit_failure_retries_only_finalization_not_a_successful_discord_effect() {
     let db = Database::open().await;
