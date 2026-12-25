@@ -63,11 +63,12 @@ rules:
   expand/contract steps.
 - **`DO` blocks:** the squawk and large-table rules also read the statements
   inside a `DO` block, in every branch, whether or not a guard would skip them.
-  They read `EXECUTE` text built from constants with `||`, `format`, `replace`
-  and `quote_ident`; an unknown table or column name does not hide the
-  statement. A block they cannot read fails as `unreadable-do-block`: write its
-  SQL as plain statements, or put the text directly in the `EXECUTE`. SQL inside
-  a function that a migration creates and calls is not read.
+  They read `EXECUTE` text built from constants with `||`, `format`, `concat`,
+  `concat_ws`, `replace`, `quote_ident`, `quote_literal`, `quote_nullable` and
+  `chr`; an unknown table or column name does not hide the statement. A block
+  they cannot read fails as `unreadable-do-block`: write its SQL as plain
+  statements, or put the text directly in the `EXECUTE`. SQL inside a function
+  that a migration creates and calls is not read.
 - **Unapplied SQL file (`unapplied-sql-file`):** editing or deleting DDL, grants or
   `web_contract_meta.contract_version` updates in `sql/web_v1.sql`,
   `crates/store/sql/web_v1.sql`, or any non-exempt file under `sql/` or
@@ -83,7 +84,8 @@ rules:
     loops, `EXCEPTION` blocks and anything after `RETURN` or `EXIT` do not. The
     exceptions are a loop over literal `VALUES` rows and the existence guards
     below. `EXECUTE` counts when its text is built from constants with `||`,
-    `format`, `replace` and `quote_ident`.
+    `format`, `concat`, `concat_ws`, `replace`, `quote_ident`, `quote_literal`,
+    `quote_nullable` and `chr`.
   - A `contract_version` update must match the version before it.
   - A new `GRANT` needs the same privilege, object and grantee in a migration.
     Removing a `GRANT` from the file needs the matching `REVOKE`.
@@ -148,6 +150,9 @@ at commit (through `scripts/check-migrations.py`) and in the `migration-safety`
 CI job. It refuses a new or changed migration that drops, renames, or tightens
 a table, column, view, materialized view, function, type, or enum value that
 the live source still references, or adds a `NOT NULL` column without a default.
+It also checks `DO` blocks and refuses dynamic `EXECUTE` SQL that it cannot
+read, including raw `%s` interpolation, reassigned variables, and drops,
+renames, or type changes with a dynamic target name.
 Ship expand first, contract later. When the check matches an unrelated use of a
 generic name, acknowledge it in the migration with `-- rollback-safe-drop: <name>`.
 The check reads only this repository; a column `two-web-next` still reads needs

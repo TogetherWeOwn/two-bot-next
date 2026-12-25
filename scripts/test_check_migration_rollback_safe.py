@@ -120,29 +120,37 @@ class Findings(unittest.TestCase):
             "('ALTER TABLE t'::text || E'\\nDROP COLUMN a')",
             "'ALTER TABLE t' /* one */ || -- two\n ' DROP COLUMN a'",
             "'ALTER TABLE ' || quote_ident(t) || ' DROP COLUMN a'",
-            "'ALTER TABLE ' || s || '.t DROP COLUMN a' USING 1",
+            "'ALTER TABLE ' || quote_ident(s) || '.t DROP COLUMN a' USING 1",
             "'ALTER TABLE t ADD COLUMN s text DEFAULT ' || quote_literal(';(') || ', DROP COLUMN a'",
             "'ALTER TABLE t' || CASE WHEN x THEN ' ' ELSE '' END || ' DROP COLUMN a'",
+            "'-- note' || concat(E'\\n', 'ALTER TABLE t DROP COLUMN a')",
         ):
             with self.subTest(text=text):
                 self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"), [("drop", "a")])
 
     def test_an_unknown_part_of_execute_text_does_not_hide_a_drop(self):
         for text in (
-            "'ALTER TABLE t DROP COLUMN a' || suffix",
             "'-- note' || chr(10) || 'ALTER TABLE t DROP COLUMN a'",
             "'SELECT 1' || CASE WHEN x THEN '; ALTER TABLE t DROP COLUMN a' END || ' '",
             "'ALTER TABLE t ADD COLUMN b int' || CASE WHEN x THEN ', DROP COLUMN a' ELSE '' END",
-            "'-- note' || concat('ALTER TABLE t DROP COLUMN a')",
-            "'SELECT ' || n + 1 || '; ALTER TABLE t DROP COLUMN a'",
         ):
             with self.subTest(text=text):
                 self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"), [("drop", "a")])
+        for text in (
+            "'ALTER TABLE ' || s || '.t DROP COLUMN a' USING 1",
+            "'ALTER TABLE t DROP COLUMN a' || suffix",
+            "'-- note' || unknown_fn('ALTER TABLE t DROP COLUMN a')",
+            "'SELECT ' || n + 1 || '; ALTER TABLE t DROP COLUMN a'",
+        ):
+            with self.subTest(unreadable=text):
+                found = self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;")
+                self.assertTrue(any(kind == "unreadable" for kind, _ in found), found)
 
     def test_concatenated_text_without_a_drop_stays_accepted(self):
         for text in (
             "'ALTER TABLE t' || ' ADD COLUMN a text'",
             "'SELECT 1 -- ' || 'ALTER TABLE t DROP COLUMN a'",
+            "'-- note' || concat('ALTER TABLE t DROP COLUMN a')",
             "'ALTER TABLE t ADD COLUMN s text DEFAULT ''' || ', DROP COLUMN a' || ''''",
         ):
             with self.subTest(text=text):
