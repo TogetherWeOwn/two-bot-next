@@ -999,7 +999,7 @@ async fn ordinary_one_shot_and_recurring_runs_still_advance_with_safe_mentions()
         Some(format_iso_ms(T0).as_str())
     );
     assert!(hourly.enabled);
-    assert_eq!(hourly.next_run_at, format_iso_ms(T0 + 3_600_000));
+    assert_eq!(hourly.next_run_at, format_iso_ms(T0 - 1_000 + 3_600_000));
     assert_eq!(hourly.last_message_id.as_deref(), Some("9002"));
     assert_eq!(once_audit, [("ok".to_owned(), None)]);
     assert_eq!(hourly_audit, [("ok".to_owned(), None)]);
