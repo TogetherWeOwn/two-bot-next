@@ -8,7 +8,8 @@ use two_bot_core::privacy::lock_member_change;
 
 use super::{ImportApplyError, ImportRow};
 use crate::privacy::{
-    analytics_predicates, lock_purge_tables, valid_identity, AnalyticsAction, PURGE_TABLES,
+    analytics_predicates, lock_purge_tables, valid_identity, AnalyticsAction, IMPORT_ACTOR,
+    PURGE_TABLES,
 };
 
 pub(super) struct ImportPrivacy<'a> {
@@ -108,7 +109,7 @@ impl<'a> ImportPrivacy<'a> {
         // historical fence even after a later opt-in, once per suppression.
         sqlx::query(
             "INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor, opted_out_at)
-             SELECT g, m, 'rollback-delta', GREATEST(s.opted_out_at, clock_timestamp())
+             SELECT g, m, $3, GREATEST(s.opted_out_at, clock_timestamp())
              FROM unnest($1::text[], $2::text[]) AS p(g, m)
              JOIN privacy_opt_outs s ON (s.guild_id, s.member_id) = (g, m)
              WHERE NOT EXISTS (SELECT FROM privacy_opt_out_audit a
@@ -116,6 +117,7 @@ impl<'a> ImportPrivacy<'a> {
         )
         .bind(&guilds)
         .bind(&members)
+        .bind(IMPORT_ACTOR)
         .execute(connection)
         .await?;
         Ok(())

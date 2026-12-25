@@ -174,6 +174,9 @@ pub async fn lock_analytics_settings(
     Ok(())
 }
 
+/// The actor of the receipts that a rollback import writes.
+pub(crate) const IMPORT_ACTOR: &str = "rollback-delta";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnalyticsAction {
     Purge,

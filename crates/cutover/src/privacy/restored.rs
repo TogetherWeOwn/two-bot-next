@@ -17,7 +17,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Executor, PgConnection};
 
-use super::{analytics_predicates, begin_member_change, purge, write_receipt, AnalyticsAction};
+use super::{
+    analytics_predicates, begin_member_change, purge, write_receipt, AnalyticsAction, IMPORT_ACTOR,
+};
 use crate::db::CutoverDb;
 use crate::member_erasure::{erase_member, ErasureMode};
 
@@ -94,7 +96,8 @@ impl Evidence {
             let pair = (guild, member);
             let latest = evidence.purged.entry(pair.clone()).or_insert(at);
             *latest = at.max(*latest);
-            if !actor.starts_with(ACTOR_PREFIX) {
+            // The tools' own receipts say nothing about what a member chose later.
+            if !actor.starts_with(ACTOR_PREFIX) && actor != IMPORT_ACTOR {
                 evidence.receipts.insert((pair, at));
             }
         }
