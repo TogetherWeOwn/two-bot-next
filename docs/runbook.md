@@ -4265,6 +4265,12 @@ stop of the bot before that leaves the claim to an administrator.
 `/sticky` lifts both locks at once. Builds from before this lock do not know `orphans`: they
 keep the sticky locked until `/sticky`.
 
+A repost can wait for the cooldown, for Discord, or for the delete of an old message. A
+restart ends that wait. So a new process reads up to 100 messages after each sticky that is
+not locked. If one of them is from a member, the bot posts the sticky again. It only uses the
+ID and whether a bot wrote the message, and stores neither. Without Read Message History, the
+sticky waits for the next message.
+
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 

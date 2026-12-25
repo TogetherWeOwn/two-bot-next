@@ -7,10 +7,10 @@ use super::{ActivityOutcome, CommandRuntime, CHANNEL, GUILD};
 use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use twilight_model::id::Id;
+use twilight_model::{channel::Message, gateway::event::Event, id::Id};
 use two_bot_core::sticky::store;
 use two_bot_discord::ratelimit_guard::{GuardConfig, RateLimitGuard};
 use two_bot_discord::ActionExecutor;
@@ -23,35 +23,57 @@ const SETTLED: Duration = Duration::from_secs(8);
 #[derive(Default)]
 struct State {
     last_id: u64,
-    /// The channel in Discord's order: the message and its text.
-    channel: Vec<(u64, String)>,
+    /// Each channel in Discord's order: the message and its text.
+    channels: HashMap<u64, Vec<(u64, String)>>,
     /// Answers to the next posts. Without one, Discord posts the message.
     answers: VecDeque<ScriptedResponse>,
-    /// The same for deletes.
+    /// The same for deletes, and for reads of the channel.
     delete_answers: VecDeque<ScriptedResponse>,
+    read_answers: VecDeque<ScriptedResponse>,
     /// When a post reached Discord, and its nonce.
     posts: Vec<(Instant, u64)>,
 }
 
 impl State {
-    fn add(&mut self, text: &str) -> u64 {
+    fn add(&mut self, channel: u64, text: &str) -> u64 {
         self.last_id += 1;
-        self.channel.push((self.last_id, text.to_owned()));
+        let messages = self.channels.entry(channel).or_default();
+        messages.push((self.last_id, text.to_owned()));
         self.last_id
     }
 
     fn answer(&mut self, request: &RestRequest) -> ScriptedResponse {
-        if !request.path.contains("/channels/") {
+        let Some((_, path)) = request.path.split_once("/channels/") else {
             // An answer to a command.
             return ScriptedResponse::json(200, json!({"id": "1"}));
-        }
+        };
+        let channel = path.split('/').next().unwrap().parse().unwrap();
         if request.method == "DELETE" {
             if let Some(answer) = self.delete_answers.pop_front() {
                 return answer;
             }
             let id: u64 = request.path.rsplit('/').next().unwrap().parse().unwrap();
-            self.channel.retain(|message| message.0 != id);
+            let messages = self.channels.entry(channel).or_default();
+            messages.retain(|message| message.0 != id);
             return ScriptedResponse::status(204);
+        }
+        if request.method == "GET" {
+            if let Some(answer) = self.read_answers.pop_front() {
+                return answer;
+            }
+            let after = request.path.split("after=").nth(1).unwrap();
+            let after: u64 = after.split('&').next().unwrap().parse().unwrap();
+            let messages = self.channels.entry(channel).or_default();
+            let below = messages.iter().filter(|message| message.0 > after);
+            // Discord leaves `bot` out for members, and gives the newest message first.
+            let messages: Vec<Value> = below
+                .rev()
+                .map(|(id, text)| match text.as_str() {
+                    "chat" => json!({"id": id.to_string(), "author": {}}),
+                    _ => json!({"id": id.to_string(), "author": {"bot": true}}),
+                })
+                .collect();
+            return ScriptedResponse::json(200, json!(messages));
         }
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         self.posts
@@ -59,7 +81,7 @@ impl State {
         if let Some(answer) = self.answers.pop_front() {
             return answer;
         }
-        let id = self.add(body["content"].as_str().unwrap());
+        let id = self.add(channel, body["content"].as_str().unwrap());
         ScriptedResponse::json(200, json!({"id": id.to_string()}))
     }
 }
@@ -88,7 +110,7 @@ impl World {
             .unwrap();
         let state = Arc::new(Mutex::new(State {
             last_id: FIRST,
-            channel: vec![(FIRST, "rules".to_owned())],
+            channels: HashMap::from([(CHANNEL, vec![(FIRST, "rules".to_owned())])]),
             answers: answers.into_iter().collect(),
             ..State::default()
         }));
@@ -118,29 +140,82 @@ impl World {
         self.db.pool()
     }
 
+    /// Another channel has the same sticky.
+    pub(super) async fn add_sticky(&self, channel: u64) {
+        let id = self.state.lock().unwrap().add(channel, "rules");
+        sqlx::query(
+            "INSERT INTO sticky_messages
+             SELECT (jsonb_populate_record(s, jsonb_build_object(
+                      'channel_id', $1::text, 'last_message_id', $2::text))).*
+               FROM sticky_messages s",
+        )
+        .bind(channel.to_string())
+        .bind(id.to_string())
+        .execute(self.pool())
+        .await
+        .unwrap();
+    }
+
     pub(super) async fn say(&self) -> ActivityOutcome {
-        let mut chat = message(1, CHANNEL, false, Some(GUILD));
-        chat.id = Id::new(self.state.lock().unwrap().add("chat"));
-        self.bot.on_message(&chat).await
+        self.bot.on_message(&self.write(CHANNEL)).await
+    }
+
+    /// A member writes in `channel`, and the bot does not hear it.
+    pub(super) fn write(&self, channel: u64) -> Message {
+        let mut chat = message(1, channel, false, Some(GUILD));
+        chat.id = Id::new(self.state.lock().unwrap().add(channel, "chat"));
+        chat
     }
 
     pub(super) async fn other_bot_says(&self, text: &str) {
-        let id = self.state.lock().unwrap().add(text);
+        let id = self.state.lock().unwrap().add(CHANNEL, text);
         let mut chat = message(1, CHANNEL, true, Some(GUILD));
         chat.id = Id::new(id);
         assert_eq!(self.bot.on_message(&chat).await, ActivityOutcome::None);
     }
 
+    /// Another process of the bot starts with the same database.
+    pub(super) async fn restart(&mut self) {
+        self.replace_bot();
+        self.bot.dispatch_remaining(&Event::Resumed);
+    }
+
+    /// Discord has not confirmed the connection of the new process yet.
+    pub(super) fn replace_bot(&mut self) {
+        drop(self.bot.dispatch_guard());
+        self.bot = bot(self.pool(), &self.rest);
+    }
+
+    pub(super) fn answer_reads(&self, answers: impl IntoIterator<Item = ScriptedResponse>) {
+        self.state.lock().unwrap().read_answers = answers.into_iter().collect();
+    }
+
+    pub(super) fn reads(&self) -> usize {
+        self.reads_of(CHANNEL)
+    }
+
+    pub(super) fn reads_of(&self, channel: u64) -> usize {
+        let path = format!("/channels/{channel}/messages?");
+        let requests = self.rest.requests();
+        let reads = requests.iter().filter(|request| request.method == "GET");
+        reads.filter(|read| read.path.contains(&path)).count()
+    }
+
     /// The bot's repost of a sticky whose cooldown is over gets the first answer.
-    async fn say_when_due(&self) {
+    pub(super) async fn say_when_due(&self) {
         due_again(self.pool()).await;
         assert_eq!(self.say().await, ActivityOutcome::Held);
         assert_eq!(self.posts().len(), 1);
     }
 
     fn texts(&self) -> Vec<String> {
+        self.texts_in(CHANNEL)
+    }
+
+    pub(super) fn texts_in(&self, channel: u64) -> Vec<String> {
         let state = self.state.lock().unwrap();
-        state.channel.iter().map(|sent| sent.1.clone()).collect()
+        let sent = state.channels.get(&channel).into_iter().flatten();
+        sent.map(|sent| sent.1.clone()).collect()
     }
 
     pub(super) fn posts(&self) -> Vec<Instant> {

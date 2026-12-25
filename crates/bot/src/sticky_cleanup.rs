@@ -4,12 +4,16 @@
 //! `sticky_old_messages`. The caller tries to delete it at once. If that fails, the task here
 //! goes on without any further chat, and after a restart. The scheduled jobs post stickies
 //! too, so the task also looks for rows that nobody told it about.
+//!
+//! A repost that waits is not stored. So a new process looks below each sticky once.
 
 use std::{
+    collections::VecDeque,
     sync::{Arc, Weak},
     time::Duration,
 };
 
+use serde_json::Value;
 use sqlx::PgPool;
 use tokio::sync::Notify;
 use tracing::warn;
@@ -38,6 +42,10 @@ const LOOK_AGAIN: Duration = Duration::from_secs(15);
 /// doubles up to the second value.
 pub(crate) const SAVE_PAUSE: (Duration, Duration) =
     (Duration::from_secs(1), Duration::from_secs(60));
+/// Tries to read the channel of one sticky, and the pause after a failed one. Together they
+/// outlast the minute for which a call of the stopped process keeps the send lane.
+const CHANNEL_READS: u32 = 20;
+const CHANNEL_READ_PAUSE: Duration = Duration::from_secs(5);
 
 pub(crate) struct StickyCleanup {
     pool: PgPool,
@@ -176,6 +184,61 @@ impl StickyCleanup {
         Ok(Some(failure))
     }
 
+    /// The stopped process may have had a repost to make. That shows in the channel: a member's
+    /// message is below the sticky.
+    async fn move_buried_stickies(&self, runtime: &Weak<CommandRuntime>) {
+        let stickies = loop {
+            match store::open_stickies(&self.pool, &self.guild_id).await {
+                Ok(stickies) => break stickies,
+                Err(err) => warn!(
+                    reason = db_class(&err),
+                    "stickies not read; trying again before any repost"
+                ),
+            }
+            tokio::time::sleep(DATABASE_PAUSE).await;
+        };
+        let mut left: VecDeque<_> = stickies.into_iter().map(|sticky| (sticky, 1)).collect();
+        while let Some(((channel_id, sticky), reads)) = left.pop_front() {
+            match self.member_message_below(&channel_id, &sticky).await {
+                Ok(Some(message)) => {
+                    if let (Some(runtime), Ok(channel)) = (runtime.upgrade(), channel_id.parse()) {
+                        runtime.repost_sticky_later(channel, message, Duration::ZERO);
+                    }
+                }
+                Ok(None) => {}
+                Err(error)
+                    if failure(&error) != CleanupFailure::Refused && reads < CHANNEL_READS =>
+                {
+                    left.push_back(((channel_id, sticky), reads + 1));
+                    tokio::time::sleep(CHANNEL_READ_PAUSE).await;
+                }
+                Err(error) => warn!(
+                    channel_id,
+                    reason = discord_class(&error),
+                    "channel of a sticky not read; it waits for the next message"
+                ),
+            }
+            tokio::time::sleep(LANE_GAP).await;
+        }
+    }
+
+    /// A member's message among the 100 that follow the sticky. The rest of the answer is not
+    /// used.
+    async fn member_message_below(
+        &self,
+        channel_id: &str,
+        sticky: &str,
+    ) -> Result<Option<u64>, DiscordError> {
+        let path = format!("/channels/{channel_id}/messages?after={sticky}&limit=100");
+        let messages = self
+            .executor
+            .get_json_strict_with_blocked_retry(&path)
+            .await?;
+        let mut messages = messages.iter().filter_map(Value::as_array).flatten();
+        let member = messages.find(|message| message["author"]["bot"] != true);
+        Ok(member.and_then(|message| message["id"].as_str()?.parse().ok()))
+    }
+
     async fn audit(&self, channel_id: &str, outcome: StickyAuditOutcome, reason: &str) {
         let row = StickyAudit {
             guild_id: &self.guild_id,
@@ -191,15 +254,19 @@ impl StickyCleanup {
         }
     }
 
-    pub(crate) async fn run(self: Arc<Self>, runtime: Weak<CommandRuntime>, bot_started: bool) {
-        if bot_started {
-            if let Err(err) = store::retry_refused_cleanups(&self.pool, &self.guild_id).await {
-                warn!(
-                    reason = db_class(&err),
-                    "refused sticky cleanups wait for another start"
-                );
-            }
+    /// What a new process does once, next to [`Self::run`].
+    pub(crate) async fn start(self: Arc<Self>, runtime: Weak<CommandRuntime>) {
+        match store::retry_refused_cleanups(&self.pool, &self.guild_id).await {
+            Ok(()) => self.wake(),
+            Err(err) => warn!(
+                reason = db_class(&err),
+                "refused sticky cleanups wait for another start"
+            ),
         }
+        self.move_buried_stickies(&runtime).await;
+    }
+
+    pub(crate) async fn run(self: Arc<Self>, runtime: Weak<CommandRuntime>) {
         loop {
             let Err(err) = self.work(&runtime).await;
             warn!(

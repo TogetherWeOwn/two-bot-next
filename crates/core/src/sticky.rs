@@ -841,6 +841,23 @@ pub mod store {
         })
     }
 
+    /// The stickies that can be posted: each channel, and the message after which others count
+    /// as below the sticky. A sticky that was never posted waits for a message since it was made.
+    pub async fn open_stickies(
+        pool: &Pool<Postgres>,
+        guild_id: &str,
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        // A message id has the milliseconds since 2015 above its lowest 22 bits.
+        sqlx::query_as(
+            "SELECT channel_id, COALESCE(last_message_id,
+                      (((extract(epoch FROM created_at) * 1000)::bigint - 1420070400000) << 22)::text)
+               FROM sticky_messages WHERE guild_id = $1 AND enabled AND NOT delivery_uncertain",
+        )
+        .bind(guild_id)
+        .fetch_all(pool)
+        .await
+    }
+
     /// Try again what Discord refused. For the start of the bot, which may follow a repair.
     pub async fn retry_refused_cleanups(
         pool: &Pool<Postgres>,
