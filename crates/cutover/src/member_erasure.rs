@@ -325,6 +325,29 @@ pub async fn has_unresolved_guards(
     Ok(false)
 }
 
+/// Take the member out of every draw that the plan keeps. The plan deletes only
+/// the draws of giveaways they created. Any other draw also decides what the
+/// remaining winners get, and whether the bot can still announce it. `0` is no
+/// Discord ID; it stands for the replaced winner of a reroll.
+pub(crate) async fn redact_giveaway_draws(
+    conn: &mut PgConnection,
+    guild: &str,
+    member: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE giveaway_draws
+            SET winner_ids = winner_ids - $2,
+                reroll_kind = CASE WHEN reroll_kind = 'single:' || $2 THEN 'single:0'
+                                   ELSE reroll_kind END
+          WHERE guild_id = $1 AND (winner_ids ? $2 OR reroll_kind = 'single:' || $2)",
+    )
+    .bind(guild)
+    .bind(member)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Guild-wide unresolved replay-guard probe for the guild-purge path.
 /// Returns true when any guard fence is unresolved anywhere in the guild
 /// (any member): in-flight idempotency intents, unsettled self-role
@@ -452,6 +475,7 @@ pub async fn erase_member(
                 ));
             }
         }
+        redact_giveaway_draws(&mut tx, guild, member).await?;
         // Discord sends a resumed session what the bot missed, also events about
         // this member from before now. So the checkpoint is no longer trusted.
         sqlx::query("UPDATE gateway_sessions SET verified_checkpoint = NULL WHERE guild_id = $1")

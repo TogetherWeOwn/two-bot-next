@@ -1851,6 +1851,7 @@ async fn complete_request(
             .execute(&mut **tx)
             .await?;
     }
+    crate::member_erasure::redact_giveaway_draws(tx, guild_id, user_id).await?;
     crate::privacy::steam_import::fence_erased_link(tx, guild_id, user_id).await?;
     crate::music_member::fence_erased_member(tx, guild_id, user_id).await?;
     let receipt_id = format!("rcpt-{request_id}");

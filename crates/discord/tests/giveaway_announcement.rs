@@ -27,6 +27,7 @@ use two_bot_core::{
     giveaway_store::{self as store, NewDraw, NewGiveaway},
     send_admission::{PgSendAdmission, SendAdmission},
 };
+use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
 use two_bot_discord::{giveaway::GiveawayRuntime, ActionExecutor};
 use two_bot_testsupport::TestDatabase;
 
@@ -567,6 +568,34 @@ async fn a_reroll_posts_only_its_own_round() {
     assert_eq!(posts.len(), 2);
     assert!(posts[0].contains(&both[0].seed) && posts[1].contains(&both[1].seed));
     assert!(world.announced("again").await);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn a_winner_who_deletes_their_data_costs_no_other_winner_their_prize() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.drawn("owed", 3).await;
+    world.script_posts([Reply::Refuse(403)]);
+    assert!(!world.tick().await);
+    assert_eq!(world.named(3), [0, 0, 0]);
+
+    // The second winner uses `/privacy delete` before Discord takes the post.
+    let leaver = (FIRST_MEMBER + 1).to_string();
+    request_user_deletion(world.pool(), GUILD, &leaver)
+        .await
+        .unwrap();
+    let report = run_retention(world.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(report.deletions_completed, 1);
+    assert!(!world.saved().await.to_string().contains(&leaver));
+
+    world.pass(60).await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(3), [1, 0, 1]);
+    assert!(world.announced("owed").await);
     world.close().await;
 }
 

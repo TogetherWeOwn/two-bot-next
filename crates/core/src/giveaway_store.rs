@@ -708,8 +708,8 @@ pub async fn insert_reroll_draw(
     Ok(draw)
 }
 
-/// List every draw row of a giveaway in round order. Rerolls append rows;
-/// the first draw row is never updated.
+/// List every draw row of a giveaway in round order. Rerolls append rows and
+/// change none. Only a member erasure changes one: it takes that member out.
 pub async fn get_draws(
     pool: &Pool<Postgres>,
     guild_id: &str,

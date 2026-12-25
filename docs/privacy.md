@@ -55,6 +55,10 @@ are outside this implementation's scope.
 - Tickets: `tickets` and `ticket_transcripts` (opener or claimer).
   Each transcript is kept after close for the period in the ticket's opening
   notice, which is 90 days unless `tickets.transcript_notice` is `2 years`.
+- Giveaways: `giveaways` (host), `giveaway_entries` (entrant) and `giveaway_draws`
+  (winners and replaced winners of each round). Erasure deletes the member's entries
+  and every giveaway they hosted. A draw of somebody else's giveaway stays for its
+  other winners, without the member's ID.
 - Temporary voice rooms: each tracked room stores its current owner and original
   creator IDs (`voice_rooms`), erased by either. Each accepted room create also
   leaves a reservation row with the requesting member's ID and a timestamp

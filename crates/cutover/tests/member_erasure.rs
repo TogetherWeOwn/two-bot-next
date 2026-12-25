@@ -1208,9 +1208,9 @@ async fn member_snowflake_in_moderation_key_blocks_unresolved_erasure_then_erase
 
 /// Giveaway ids repeat across guilds, so the child predicates must scope on
 /// the child row's own guild: erasing USER in GUILD deletes the colliding
-/// A rows, the creator-owned rows, and the reroll round naming USER only in
-/// `reroll_kind`, while the same giveaway id in the other guild and
-/// unrelated members' rows survive. (Composite foreign keys bind every
+/// A entry and the creator-owned rows. Draws of other people's giveaways stay
+/// without USER, also the reroll round naming USER only in `reroll_kind`, while
+/// the same giveaway id in the other guild and unrelated members' rows survive. (Composite foreign keys bind every
 /// child row to a live `giveaways` parent, so parentless orphans are
 /// impossible; the `user_id` predicate branch still matches each entrant
 /// row directly.)
@@ -1229,7 +1229,7 @@ async fn giveaway_erasure_is_guild_scoped_and_covers_reroll_kind() {
         .unwrap();
     let rows = |table: &str| dry.iter().find(|row| row.table == table).unwrap().rows;
     assert_eq!(rows("giveaway_entries"), 2);
-    assert_eq!(rows("giveaway_draws"), 3);
+    assert_eq!(rows("giveaway_draws"), 1);
     assert_eq!(rows("giveaways"), 1);
     assert!(
         dry.iter()
@@ -1266,18 +1266,20 @@ async fn giveaway_erasure_is_guild_scoped_and_covers_reroll_kind() {
             ),
         ]
     );
-    let draws: Vec<(String, String, i32)> = sqlx::query_as(
-        "SELECT guild_id, giveaway_id, draw_no FROM giveaway_draws
-         ORDER BY guild_id, giveaway_id, draw_no",
+    let draws: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws(' ', guild_id, giveaway_id, draw_no, winner_ids, reroll_kind)
+           FROM giveaway_draws ORDER BY guild_id, giveaway_id, draw_no",
     )
     .fetch_all(db.pool())
     .await
     .unwrap();
     assert_eq!(
         draws,
-        vec![
-            (GUILD.to_owned(), "gw-v".to_owned(), 0),
-            (OTHER_GUILD.to_owned(), "gw-collide".to_owned(), 0),
+        [
+            format!(r#"{GUILD} gw-collide 0 ["{OTHER}"]"#),
+            format!(r#"{GUILD} gw-reroll 1 ["{OTHER}"] single:0"#),
+            format!(r#"{GUILD} gw-v 0 ["{OTHER}"]"#),
+            format!(r#"{OTHER_GUILD} gw-collide 0 ["{USER}"]"#),
         ]
     );
     let definitions: Vec<(String, String)> =
