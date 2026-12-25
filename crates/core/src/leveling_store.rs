@@ -501,6 +501,47 @@ async fn record_short_attempt(
     Ok(true)
 }
 
+/// The saved award of a message that Discord sent again, because the bot
+/// stopped before its checkpoint. It adds no XP, so `awarded` is 0.
+/// `leveled_up` says whether the message reached a new level the first time: the
+/// role is given after the XP is saved, so it may still be missing (#3498).
+/// `None` when this message earned nothing. Decay rows are seasonal losses and
+/// not part of the lifetime total.
+async fn replayed_award(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    guild_id: &str,
+    member_id: &str,
+    at_norm: &str,
+    channel_id: Option<&str>,
+    total_xp: u64,
+) -> Result<Option<XpAward>, LevelingStoreError> {
+    let earned_since: Option<i64> = sqlx::query_scalar(
+        "SELECT SUM(xp)::bigint FROM xp_awards
+         WHERE guild_id = $1 AND member_id = $2 AND source <> 'decay'
+           AND occurred_at >= $3::text::timestamptz
+         HAVING BOOL_OR(source = 'message' AND xp > 0
+                        AND occurred_at = $3::text::timestamptz
+                        AND channel_id IS NOT DISTINCT FROM $4)",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(at_norm)
+    .bind(channel_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(earned_since.map(|earned| {
+        let previous_level = level_for_xp(total_xp.saturating_sub(earned as u64));
+        let level = level_for_xp(total_xp);
+        XpAward {
+            awarded: 0,
+            total_xp,
+            level,
+            previous_level,
+            leveled_up: level > previous_level,
+        }
+    }))
+}
+
 /// Award message XP (legacy `awardMessage` base [`MESSAGE_XP`]) through the
 /// anti-gaming policy (AC2): the short-message floor, the 15/5/0 daily
 /// ladder, the 150 XP UTC-day cap and same-channel burst halving adjudicate
@@ -508,7 +549,8 @@ async fn record_short_attempt(
 /// the seasonal projection (AC3). Lifetime XP, the MEE6 curve and role grants
 /// are unchanged; short, capped and ladder-exhausted attempts leave a
 /// decision-marked 0-XP audit row while cooldown and ceiling rejections stay
-/// silent like legacy.
+/// silent like legacy. A message that comes back after its award was saved
+/// reports that award again with `awarded` 0.
 ///
 /// Only transient shape travels here: the trimmed scalar count (`None` is
 /// unknown shape when MESSAGE_CONTENT is absent and preserves the existing
@@ -662,8 +704,25 @@ pub async fn award_message(
     };
     let ceiling = burst > 0 && burst > MAX_STORED_XP - previous_xp;
     if cooldown_blocked || ceiling {
+        // Only a message that is not newer than the last award can be a repeat.
+        let replayed = if since == Some(0) {
+            replayed_award(
+                &mut tx,
+                guild_id,
+                member_id,
+                &at_norm,
+                channel_id,
+                previous_xp,
+            )
+            .await?
+        } else {
+            None
+        };
         tx.rollback().await?;
-        return current_award(pool, guild_id, member_id).await;
+        return match replayed {
+            Some(award) => Ok(award),
+            None => current_award(pool, guild_id, member_id).await,
+        };
     }
     if is_short {
         let claimed =
