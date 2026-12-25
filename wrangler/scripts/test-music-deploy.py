@@ -927,6 +927,14 @@ class MusicDeployTest(unittest.TestCase):
         for key in ("durable_objects", "migrations"):
             self.assertEqual(production[key], staging[key])
 
+    def test_production_declares_the_app_of_every_slot(self):
+        config = tomllib.loads((HERE.parent / "music.wrangler.toml").read_text())
+        slots = range(1, music.committed_pool(config, "production") + 1)
+        apps = [config["env"]["production"]["vars"].get(f"MUSIC_BOT_APP_{slot}") for slot in slots]
+        self.assertTrue(all(map(music.is_discord_id, apps)), apps)
+        # A card finds its icons by app ID, so an ID without any is a wrong one.
+        self.assertLessEqual(set(apps), set(json.loads((HERE.parent / "src/music/emojis.json").read_text())))
+
     def test_release_needed_ships_changed_inputs_and_never_regresses(self):
         old, newer = "b" * 40, "c" * 40
         cases = [
