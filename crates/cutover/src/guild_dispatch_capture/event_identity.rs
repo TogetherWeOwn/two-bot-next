@@ -117,7 +117,9 @@ fn subject_fields(kind: &str) -> Option<&'static [&'static str]> {
 /// again when a link preview or a pin changes, so the time is not enough.
 ///
 /// `None` without a valid edit time. Then a second pin or preview can look like a repeat of the first.
+/// Also without the author. That edit may not be stored, and must not hide the same one with the author.
 fn edit_metadata(message: &Value) -> Option<Value> {
+    message.pointer("/author/id")?;
     let edited = Timestamp::parse(message.get("edited_timestamp")?.as_str()?).ok()?;
     let pinned = message.get("pinned").and_then(Value::as_bool);
     let flags = message.get("flags").and_then(Value::as_u64);
@@ -151,7 +153,7 @@ impl EventIdentity {
             _ => payload.clone(),
         };
         if let Some(fields) = said.as_object_mut() {
-            // An inviter may have opted out. Invites are told apart by their code.
+            // Invites are told apart by their code.
             fields.remove("inviter");
         }
         // The same event can arrive with its fields in another order.

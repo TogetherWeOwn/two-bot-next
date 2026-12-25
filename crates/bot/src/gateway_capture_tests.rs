@@ -315,7 +315,13 @@ async fn lifecycle_capture_persists_metadata_and_blanks_invites() {
     let stored = rows().await.expect("lifecycle rows");
     assert_eq!(stored.len(), 12);
     assert!(!json!(stored).to_string().contains("_sentinel"));
+    let key_parts = |row: &Value| row["dedup_key"].as_str().map(|key| key.split(':').count());
+    assert_eq!(
+        before.iter().map(key_parts).collect::<Vec<_>>(),
+        [Some(6), Some(6), Some(4)]
+    );
     for invite in &stored[..3] {
+        assert_eq!(key_parts(invite), Some(4), "no hash of the code: {invite}");
         assert!(invite["invite_code_hash"].is_null());
         assert!(invite["inviter_id"].is_null());
     }

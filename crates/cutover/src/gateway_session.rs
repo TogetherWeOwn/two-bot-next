@@ -383,6 +383,10 @@ impl GatewayCapture {
             self.inviter_id = None;
             self.invite_code_hash = None;
         }
+        if self.event_type.starts_with("INVITE_") && self.inviter_id.is_none() {
+            // It has a hash of the code, which is stored only next to the inviter.
+            self.identity = None;
+        }
         let session_hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
         let key = match &self.audit_log_entry_id {
             Some(id) => format!("gateway:audit:{guild}:{id}"),

@@ -62,7 +62,8 @@ microseconds, whether the message is pinned, its flags and its number of embeds.
 hash of a new poll covers only the IDs of the message and its author, and that of an
 AutoMod action only its IDs and action type. Other events are hashed whole, because a
 new channel name, for example, is what tells two changes apart. The order of the JSON
-fields makes no difference. The hashes are deleted with the row.
+fields makes no difference. The hashes are deleted with the row. An invite whose inviter
+is unknown or opted out gets no hashes, because one would be made from its code.
 
 Before an insert, the writer looks at the events about the same thing. An event equal to
 the one right before it, within 300 seconds, is the same event and is not stored again.
@@ -84,11 +85,12 @@ reactions around them. So the reaction writer notes a clear when it arrives, and
 reaction on that message counts again after it.
 
 For some kinds a repeat and a real second event look the same with nothing recorded in
-between. They keep one row for each delivery, so a real one is never lost:
+between. They count for each delivery, so a real one is never lost:
 webhook and integration list changes, pin changes, voice effects, thread list
 syncs, server snapshots, removals of the bot from the server, automod actions without a
-message ID, message updates without an edit time, and reaction clears. A server snapshot
-lies between two removals, but a restart records one too, so it cannot tell them apart.
+message ID, message updates without an edit time or an author, invites without hashes,
+and reaction clears. A server snapshot lies between two removals, but a restart records
+one too, so it cannot tell them apart.
 
 Discord sends the old edit time again when something else about a message changes. So
 two updates in a row count as one if they have the same edit time, pinned state, flags

@@ -228,6 +228,31 @@ async fn updates_without_an_edit_time_are_all_kept() {
     .await;
 }
 
+/// An edit without its author can be stored only if the message itself was. It must not hide the same edit
+/// with the author, which comes in the same batch here.
+#[tokio::test]
+async fn an_edit_without_its_author_hides_no_other() {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+    let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .unwrap();
+    let store = GatewaySessionStore::new(db.pool().clone(), GUILD.to_string(), 0);
+    let (capture, writer) = Capture::start(store, GUILD, Some("1"), Default::default()).unwrap();
+    let named = edit(&[]);
+    let mut unnamed = named.clone();
+    unnamed.as_object_mut().unwrap().remove("author");
+    let now = two_bot_core::funnel::now_millis_for_test();
+    for (sequence, edit) in (1..).zip([unnamed, named]) {
+        let text = json!({"d": edit}).to_string();
+        assert!(capture.observe(Kind::MessageUpdate, &text, "one", sequence, now));
+    }
+    drop(capture);
+    writer.await.unwrap();
+    let stored = stored_keys(db.pool()).await;
+    db.close().await.unwrap();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+}
+
 #[tokio::test]
 async fn two_connections_store_each_edit_once() {
     on_both_paths(|path, pool| async move {
