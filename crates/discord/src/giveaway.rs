@@ -447,8 +447,9 @@ impl GiveawayRuntime {
                 .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?,
             reroll_kind: Some(reroll_kind),
         };
-        let draw = match store::insert_reroll_draw(&self.pool, &input).await {
-            Ok(draw) => draw,
+        let draw = match store::insert_reroll_draw_after(&self.pool, latest, &input).await {
+            Ok(Some(draw)) => draw,
+            Ok(None) => return Ok("Giveaway was not rerolled; try again.".into()),
             Err(error) if is_unique_violation(&error) => {
                 return Ok("Giveaway reroll collided; try again.".into());
             }
