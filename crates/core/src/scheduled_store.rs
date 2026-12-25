@@ -17,7 +17,8 @@
 //! `retryScheduled`): `claim_due` leases due rows with a single atomic
 //! `UPDATE … RETURNING`, `SKIP LOCKED` letting parallel schedulers divide the
 //! queue without blocking. A claimed row's `next_run_at` is parked at the
-//! lease horizon. Sending separately arms a durable uncertainty fence; a
+//! lease horizon; `slot_at` keeps the time it was scheduled for. Sending
+//! separately arms a durable uncertainty fence; a
 //! reclaimed armed occurrence is never POSTed again. `complete_run` only
 //! writes when the claim token still matches — if
 //! the definition changed or was cancelled mid-post the completion loses and
@@ -219,7 +220,10 @@ pub async fn list_scheduled_window(
 /// another row instead of blocking. The ticker loops up to
 /// [`crate::scheduled::TICKER_BATCH_LIMIT`], supplying a fresh claim token and
 /// nonce on each call; a nonce must never be shared by distinct occurrences.
-/// The lease parks `next_run_at` at the horizon. Reclaim preserves both the
+/// The lease parks `next_run_at` at the horizon and keeps the scheduled time in
+/// `slot_at` until the occurrence completes. A release from before `slot_at`
+/// leaves it behind when it replaces a definition, so a slot older than the
+/// definition (`updated_at`) is ignored. Reclaim preserves the slot, the
 /// nonce and `delivery_uncertain`: expiry is not evidence of an unsent POST.
 /// Callers must obtain [`begin_scheduled_delivery`] before sending; an armed
 /// row may only be inspected/held, never blindly replayed.
@@ -241,6 +245,7 @@ pub async fn claim_due(
          )
          UPDATE scheduled_messages
             SET next_run_at = $4, claim_token = $3, claimed_at = $2,
+                slot_at = CASE WHEN slot_at >= updated_at THEN slot_at ELSE next_run_at END,
                 occurrence_nonce = COALESCE(occurrence_nonce, $5)
           WHERE guild_id = $1 AND id IN (SELECT id FROM due)
             AND next_run_at <= $2
@@ -328,6 +333,7 @@ pub async fn put_scheduled(
            updated_at       = excluded.updated_at,
            claim_token      = NULL,
            claimed_at       = NULL,
+           slot_at          = NULL,
            occurrence_nonce = NULL,
            delivery_uncertain = FALSE
          WHERE scheduled_messages.guild_id = excluded.guild_id",
@@ -350,13 +356,13 @@ pub async fn put_scheduled(
 }
 
 /// Record a run and compute what happens next (legacy `markScheduledRun`).
-/// A one-shot disables itself; a recurring row advances `next_run_at` from
-/// the run instant so no catch-up burst fires after downtime. Only the claim
+/// A one-shot disables itself; a recurring row goes back to its scheduled times
+/// and skips the ones it missed
+/// ([`advance_next_run_ms`](crate::scheduled::advance_next_run_ms)). Only the claim
 /// holder's completion lands (`claim_token` match) — otherwise `None`, and
 /// the caller treats the post as a stale completion (orphan cleanup + audit).
-/// Errors [`ScheduledStoreError::CorruptNextRunAt`] when the claimed row's
-/// `next_run_at` no longer parses, so a hand-edited row fails loudly instead
-/// of silently re-queuing at the old time.
+/// Errors [`ScheduledStoreError::CorruptNextRunAt`] when the run instant does
+/// not parse, instead of silently re-queuing at the old time.
 pub async fn complete_run(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -365,21 +371,28 @@ pub async fn complete_run(
     message_id: Option<&str>,
     claim_token: &str,
 ) -> Result<Option<ScheduledMessageRow>, ScheduledStoreError> {
-    let current = get_scheduled(pool, guild_id, id).await?;
-    let Some(current) = current else {
+    let current: Option<(Option<i64>, String, String)> = sqlx::query_as(
+        "SELECT interval_seconds, next_run_at, COALESCE(slot_at, next_run_at)
+           FROM scheduled_messages WHERE guild_id = $1 AND id = $2 AND claim_token = $3",
+    )
+    .bind(guild_id)
+    .bind(id)
+    .bind(claim_token)
+    .fetch_optional(pool)
+    .await?;
+    let Some((interval_seconds, parked_at, slot_at)) = current else {
         return Ok(None);
     };
-    if current.claim_token.as_deref() != Some(claim_token) {
-        return Ok(None);
-    }
-    let next_run_at = match current.interval_seconds {
-        Some(interval) => advance_next_run_iso(ran_at_iso, interval).ok_or_else(|| {
-            ScheduledStoreError::CorruptNextRunAt {
-                id: id.to_owned(),
-                next_run_at: current.next_run_at.clone(),
-            }
-        })?,
-        None => current.next_run_at.clone(),
+    let next_run_at = match interval_seconds {
+        Some(interval) => {
+            advance_next_run_iso(&slot_at, ran_at_iso, interval).ok_or_else(|| {
+                ScheduledStoreError::CorruptNextRunAt {
+                    id: id.to_owned(),
+                    next_run_at: parked_at.clone(),
+                }
+            })?
+        }
+        None => parked_at,
     };
     let row = sqlx::query_as::<_, ScheduledMessageRow>(
         "UPDATE scheduled_messages SET
@@ -387,6 +400,7 @@ pub async fn complete_run(
            last_message_id  = $4,
            enabled          = CASE WHEN interval_seconds IS NULL THEN FALSE ELSE TRUE END,
            next_run_at      = $5,
+           slot_at          = NULL,
            occurrence_nonce = NULL,
            delivery_uncertain = FALSE,
            claim_token      = NULL,

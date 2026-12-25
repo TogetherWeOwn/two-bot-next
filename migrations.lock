@@ -664,6 +664,10 @@
     "crates/cutover/migrations/0517_sticky_old_messages.sql": {
       "sha256": "c8c97094db50c93881f88dc66755505517b7ad4e6ccc0229f73bc6a5f597217d",
       "justification": "Creates empty sticky_old_messages, which keeps each message of a replaced or removed sticky until Discord confirms that it is gone (#3657). Older builds ignore it. Grants it to the runtime role only, so the bot can use it before the role plan is applied again."
+    },
+    "crates/cutover/migrations/0518_scheduled_slot.sql": {
+      "sha256": "8f981f7ea0117e07eb596e00a3c5cd9a9f68057ca5a0b92a77a285a6c71531f5",
+      "justification": "Keep the scheduled time of the running occurrence so a late post does not move later ones (#3543); additive nullable text that older releases ignore."
     }
   }
 }

@@ -15,8 +15,9 @@
 //!   refused with the same "no unique match" reply.
 //! - `/schedule-list`: rows ordered by `next_run_at`.
 //! - Ticker: 15 s poll, `next_run_at` is the queue, one occurrence claimed at
-//!   a time with a 60 s lease, at most 10 attempts per tick, recurring rows
-//!   advance from the run time (no catch-up burst), one-shot rows disable.
+//!   a time with a 60 s lease, at most 10 attempts per tick, one-shot rows
+//!   disable. Unlike legacy, recurring rows keep their scheduled times and skip
+//!   missed ones ([`advance_next_run_ms`]).
 //!
 //! The interaction router (TOG-10075) and the REST executor (TOG-10076) have
 //! not landed yet, so this module exposes outcome enums
@@ -250,11 +251,17 @@ pub fn next_run_at_ms(now_ms: u64, delay_minutes: i64) -> u64 {
     now_ms.saturating_add(delay_minutes as u64 * 60_000)
 }
 
-/// Advance a recurring row from the run time, so a bot that was down for an
-/// hour does not fire a burst of catch-up posts (legacy `markScheduledRun`).
+/// Next due time of a recurring row that was scheduled for `slot_ms` and ran at
+/// `ran_at_ms`: the scheduled time nearest to one interval after the run. A late
+/// run never moves later posts, and missed ones are skipped, not caught up. The
+/// next post is always more than half an interval away, so an outage that ends
+/// just before a scheduled time does not post twice in a row.
 #[must_use]
-pub fn advance_next_run_ms(ran_at_ms: u64, interval_seconds: i64) -> u64 {
-    ran_at_ms.saturating_add(interval_seconds as u64 * 1_000)
+pub fn advance_next_run_ms(slot_ms: u64, ran_at_ms: u64, interval_seconds: i64) -> u64 {
+    let interval = interval_seconds as u64 * 1_000;
+    let late = ran_at_ms.saturating_sub(slot_ms);
+    let slots = late.saturating_add(interval / 2) / interval + 1;
+    slot_ms.saturating_add(slots.saturating_mul(interval))
 }
 
 /// Park a claimed occurrence this far in the future (legacy `leaseUntil`).
@@ -368,13 +375,23 @@ pub fn parse_iso_ms(s: &str) -> Option<u64> {
     Some(secs * 1_000 + millis)
 }
 
-/// Advance a recurring row's `next_run_at` from the run instant (legacy
-/// `markScheduledRun`: `new Date(Date.parse(ranAt) + interval * 1000)`).
-/// `None` when the run instant does not parse — the store surfaces that as a
-/// corrupt-row error rather than silently keeping the old time.
+/// [`advance_next_run_ms`] over the stored text. `None` when the run instant
+/// does not parse — the store surfaces that as a corrupt-row error rather than
+/// silently keeping the old time. A hand-edited slot that does not parse counts
+/// from the run instead: failing here would post and delete it on every tick.
 #[must_use]
-pub fn advance_next_run_iso(ran_at_iso: &str, interval_seconds: i64) -> Option<String> {
-    parse_iso_ms(ran_at_iso).map(|ms| format_iso_ms(advance_next_run_ms(ms, interval_seconds)))
+pub fn advance_next_run_iso(
+    slot_iso: &str,
+    ran_at_iso: &str,
+    interval_seconds: i64,
+) -> Option<String> {
+    let ran_at = parse_iso_ms(ran_at_iso)?;
+    let slot = parse_iso_ms(slot_iso).unwrap_or(ran_at);
+    Some(format_iso_ms(advance_next_run_ms(
+        slot,
+        ran_at,
+        interval_seconds,
+    )))
 }
 
 /// Whether a post failure is worth a bounded retry (legacy
