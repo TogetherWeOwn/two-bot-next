@@ -2,6 +2,74 @@
 
 Can TWO Bot stop at any instruction without losing work or doing it twice?
 
+> **Everything from [Published results](#published-results) on is from 23 December and describes older code.** Its numbers were recorded at `a359ed5ad`. The giveaway code changed after that, main moved on, and this version replaces parts of the published fix. [What holds now](#what-holds-now) has new counts and lists what is out of date. The old text, `before/`, `after/` and `double-kill.tsv` are kept as they were.
+
+## What holds now
+
+Measured on 24 December with `run.sh`, one kill per run and then four restarts. Both columns ran the same test code, database and settings. "Main" is the product code of main `36aac1601`.
+
+| Job | Main `36aac1601` | This version |
+| --- | --- | --- |
+| Giveaway: create | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
+| Giveaway: draw and announce | 36 once | 36 once |
+| Giveaway: announce 100 winners | 32 once | 32 once |
+| Giveaway: ends after 1 minute | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
+| The same, search runs first | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
+| Giveaway: ends after 4 minutes | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
+| The same, search runs first | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
+| Giveaway: staff end it | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
+| Giveaway: staff cancel it | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
+| LFG: create | 4 once, 7 unsaved, **5 lost**, **4 wrong** | 8 once, 8 unsaved, **4 lost** |
+| LFG: join | 4 once, 3 unsaved, **7 wrong** | 4 once, 3 unsaved, **7 wrong** |
+| LFG: close | 13 once, 3 unsaved | 13 once, 3 unsaved |
+| LFG: time is over | **14 wrong** | 18 once |
+| Level-up role | 13 once, **11 lost** | 13 once, **11 lost** |
+| Go-live post | 10 once, **4 lost** | 10 once, **4 lost** |
+| Scheduled message, once | 14 once, 4 held | 14 once, 4 held |
+| Scheduled message, hourly | 10 once, 8 held | 10 once, 8 held |
+| Event reminder | 11 once, 5 held | 11 once, 5 held |
+| Feed item | 13 once, 5 held | 14 once, 4 held |
+| All 19 jobs | 216 once, 48 unsaved, 57 held, **20 lost**, **53 wrong** | 267 once, 49 unsaved, 56 held, **19 lost**, **7 wrong** |
+
+In the twelve jobs that were also measured below, work that ended lost or wrong fell from 35 of 248 runs (14%) on main to 26 of 248 runs (10%). The other seven jobs are new. Six of them lose the message of a giveaway in one more way each, so they raise the number of wrong runs on main, and the last row is not a rate of failure. Nothing was done twice in any job. LFG create, LFG join, the level-up role and the go-live post still lose work or leave it wrong, as below.
+
+### Out of date in the text below
+
+- **A click while the countdown job works.** The published version let a waiting click go first between two countdown edits. This version leaves countdown edits as they are on main, so a click waits for all edits of a round. With replies of 1.5 seconds and one edit due, the click is answered after 1.5 seconds and counted. With two, three or four edits due it gets no answer and is not counted, on main too. The published version counted it each time.
+- **A limit on one channel, or on the whole bot.** The countdown edit that waits for the limit in vain is lost, and the round ends. The other giveaways get their edit in a later round. The published version sent all of them. Main does the same as this version.
+- **Slow replies.** A slow search for a lost message costs no click any more, because it doesn't use the send lane. Any other slow read still can.
+- **How far the bot looks back.** Not 1,000 messages. It reads what was sent from one minute before the create until three minutes after it, up to 100 messages per round. It also looks for giveaways that were cancelled or drawn, for seven days, and again after each restart.
+- **#3497 is closed.** Main frees the send lane after level role, ticket and message edit calls. `release-send-lane.patch` no longer applies and is not needed.
+- **The "before" commands under "Run it".** They need the published code, so check out `a359ed5ad` first. For the table above, use these:
+
+```sh
+tests/experiment-3465/run.sh /tmp/this-version
+git checkout 36aac1601 -- crates/core/src crates/discord/src crates/bot/src/feed_jobs.rs
+# feed_jobs.rs also includes the kill tests of the bot
+git show HEAD:crates/bot/src/feed_jobs.rs | tail -n 4 >> crates/bot/src/feed_jobs.rs
+tests/experiment-3465/run.sh /tmp/main
+git checkout HEAD -- crates/core/src crates/discord/src crates/bot/src/feed_jobs.rs
+```
+
+With `CRASH_LATE=1` the giveaway draws end as below, with 24 of 68 runs held and 44 done once. Two kills per run and a hidden channel history were not counted again.
+
+### Published tests that changed
+
+All published kill tests are here with the same text. In `giveaway_recovery_pins.rs`, `giveaway_global_limit_pins.rs` and `lfg_close_repair_pins.rs` these are different. A few others only wait with another helper or check more.
+
+| Published test | Now |
+| --- | --- |
+| `a_slow_search_can_cost_a_click` | Gone. A slow search costs no click, see `a_slow_click_during_a_silent_read_counts`. |
+| `a_global_limit_delays_every_countdown_edit_once` | `a_global_limit_costs_one_countdown_edit_per_tick`. The edit that waits in vain is lost. |
+| `a_limited_channel_costs_no_other_giveaway_its_last_edit` | The other giveaway gets its edit in the next round. The limited one loses it. |
+| `a_click_costs_no_healthy_giveaway_its_edit`, `the_first_click_counts_while_discord_refuses_every_edit` | A refused edit ends the round. The other edits come in later rounds. |
+| `a_database_failure_is_not_reported_as_a_discord_failure` | The two failures come in two rounds. |
+| `a_round_shows_no_stopped_giveaway_as_open_again` | It no longer checks that staff get their turn before the round ends. They wait for the round, as on main. |
+| `a_search_that_gets_503_costs_no_countdown_edit`, `a_search_that_gets_429_costs_no_countdown_edit` | A round edits or searches, never both. |
+| `a_lost_message_is_found_by_its_menu_and_never_posted_again` | It waits ten seconds between two searches of a channel. |
+
+## Published results
+
 **Verdict: a small proven gain.** Twelve jobs were killed at every save and every Discord change. Work that ended lost or wrong fell from 35 of 242 runs (14%) to 26 of 246 (11%). Nothing was done twice. Four jobs still lose work or leave it wrong at some points, and each has an issue.
 
 The first kills also found that **giveaway winners were never posted**, without any crash. #3514 fixed that first, so "before" and "after" both have that fix. Winners are not lost or repeated in either.
