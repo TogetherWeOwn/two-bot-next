@@ -198,6 +198,49 @@ async fn opt_out_deletes_all_member_analytics_and_no_other_row() {
     fixture.close().await.expect("drop database");
 }
 
+/// Several members ask at the same moment, and each needs the tables that the others use.
+#[tokio::test]
+async fn members_who_opt_out_at_the_same_moment_all_succeed() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let pool = fixture.pool();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE community_facts IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let asked = [MEMBER, OTHER, PARTNER].map(|member| {
+        let db = db.clone();
+        tokio::spawn(async move { opt_out_member(&db, GUILD, member, ACTOR).await })
+    });
+    let all_wait = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT count(DISTINCT pid) = 3 FROM pg_locks WHERE locktype = 'relation' AND NOT granted
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), all_wait)
+        .await
+        .expect("three opt-outs wait for the table");
+    gate.commit().await.unwrap();
+    let mut failed = Vec::new();
+    for opt_out in asked {
+        if let Err(error) = opt_out.await.unwrap() {
+            failed.push(error);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(table_rows(pool, "privacy_opt_outs").await.len(), 3);
+    fixture.close().await.expect("drop database");
+}
+
 /// Send one of each analytics write for the pair. Times end at `at_ms`.
 async fn write_activity(pool: &PgPool, member: &str, partner: &str, at_ms: i64) {
     let at = format_iso_millis(at_ms);
