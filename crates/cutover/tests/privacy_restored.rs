@@ -565,12 +565,17 @@ async fn a_choice_made_after_the_gateway_started_stays() {
         AnErasure,
         /// The previous database then has the later time, so only the missing reset tells.
         ThePreviousOneRuns,
+        /// Then no position tells, but the receipt of the opt-out does.
+        ThePreviousOneRunsBeforeAnErasure,
+        ThePreviousOneForgetsBeforeAnErasure,
     }
     for (stale, then) in [
         (false, Then::Nothing),
         (true, Then::Nothing),
         (false, Then::AnErasure),
         (false, Then::ThePreviousOneRuns),
+        (false, Then::ThePreviousOneRunsBeforeAnErasure),
+        (false, Then::ThePreviousOneForgetsBeforeAnErasure),
     ] {
         let (previous, restored) = (Database::new().await, Database::new().await);
         let member = OPTED_OUT.member;
@@ -596,13 +601,21 @@ async fn a_choice_made_after_the_gateway_started_stays() {
             restored.does(member, step).await;
         }
         match then {
-            Then::Nothing => {}
-            Then::AnErasure => {
-                erase_member(restored.pool(), GUILD, ERASED, EXECUTE)
+            Then::Nothing | Then::AnErasure => {}
+            Then::ThePreviousOneRuns | Then::ThePreviousOneRunsBeforeAnErasure => {
+                previous.gateway_runs("first", 4, false).await;
+            }
+            Then::ThePreviousOneForgetsBeforeAnErasure => {
+                GatewaySessionStore::new(previous.pool().clone(), GUILD.to_owned(), 0)
+                    .clear()
                     .await
                     .unwrap();
             }
-            Then::ThePreviousOneRuns => previous.gateway_runs("first", 4, false).await,
+        }
+        if !matches!(then, Then::Nothing | Then::ThePreviousOneRuns) {
+            erase_member(restored.pool(), GUILD, ERASED, EXECUTE)
+                .await
+                .unwrap();
         }
         let joined = restored.joined(GUILD, member).await;
         assert_eq!(joined.len(), 1);
@@ -623,6 +636,34 @@ async fn a_choice_made_after_the_gateway_started_stays() {
         restored.close().await;
         previous.close().await;
     }
+}
+
+/// They have no receipt of an opt-out, so only the later position tells.
+#[tokio::test]
+async fn who_came_back_after_a_repeated_deletion_stays() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    let member = DELETED.member;
+    previous.gateway_runs("first", 1, false).await;
+    previous.does(member, Joins).await;
+    let archive = Archive::of(&previous).await;
+    previous.gateway_runs("first", 2, false).await;
+    for step in [AsksForDeletion, IsDeleted] {
+        previous.does(member, step).await;
+    }
+    restored.bring_back(&archive).await;
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap().deletions, 1);
+
+    restored.gateway_runs("first", 3, false).await;
+    restored.does(member, Joins).await;
+    erase_member(restored.pool(), GUILD, ERASED, EXECUTE)
+        .await
+        .unwrap();
+    let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert!(matches!(result, Err(RepeatError::GatewayRan)), "{result:?}");
+    assert_eq!(restored.joined(GUILD, member).await.len(), 1);
+    restored.close().await;
+    previous.close().await;
 }
 
 /// The gateway ran on the older database before the cutover. That looks like a start
