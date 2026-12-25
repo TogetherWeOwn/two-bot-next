@@ -23,6 +23,7 @@ GIT_ENV_STRIP = (
     "GIT_CONFIG_NOSYSTEM",
     "TWO_BOT_PREPUSH_CHAINING",
     "TWO_BOT_PREPUSH_STAMP",
+    "TWO_BOT_PREPUSH_UPDATES",
     "TWO_BOT_PREPUSH_REMOTE",
     "TWO_BOT_BASE_REF",
     "TWO_BOT_PREPUSH_STATE_DIR",
@@ -277,6 +278,54 @@ fi
             self.assertIn("legacy-never-public", events)
             self.assertIn("global-never-public", events)
             self.assertIn("global-lfs", events)
+
+    def test_failed_repository_check_blocks_push_when_upstream_hook_loses_its_result(self):
+        upstream_hooks = {
+            "output after the check": '.githooks/pre-push "$@"\necho done',
+            "failure ignored": "scripts/prepush --push || true\nexit 0",
+            "checked twice": '.githooks/pre-push "$@" || true\nscripts/prepush --push || true',
+            "updates already read": 'while read -r _; do :; done\n.githooks/pre-push "$@"\necho done',
+            "check killed": 'timeout -s KILL 0.2 env SLOW_CHECK=1 .githooks/pre-push "$@"\necho done',
+            "nested push": '[ "$1" = mirror ] || git push -q mirror HEAD:refs/heads/mirrored\necho done',
+            "not delegated": "echo done",
+        }
+        checked_refs = {"nested push": ["refs/heads/mirrored", "refs/heads/feat/wt"]}
+        for name, body in upstream_hooks.items():
+            with self.subTest(upstream=name), tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                log = base / "checked.log"
+                stub = f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{SLOW_CHECK:-0}}" = 1 ]; then sleep 5; fi
+while read -r _ _ remote_ref _; do
+  echo "$remote_ref" >> {log}
+  if [ "$remote_ref" = "${{FAIL_REF:-}}" ]; then exit 17; fi
+done
+"""
+                repo, remote = self.make_repo_with_remote(td, stub)
+                git(base, "init", "--bare", "-q", str(base / "mirror.git"))
+                git(repo, "remote", "add", "mirror", str(base / "mirror.git"))
+                write_exec(base / "upstream/pre-push", f"#!/bin/sh\n{body}\n")
+                git(repo, "config", "core.hooksPath", str(base / "upstream"))
+                wt = base / "wt"
+                git(repo, "worktree", "add", "-q", "-b", "feat/wt", str(wt), "main")
+                subprocess.run(["bash", ".githooks/install.sh"], cwd=wt, env=clean_git_env(), check=True, timeout=30)
+                (wt / "README.md").write_text("change\n", encoding="utf-8")
+                git(wt, "commit", "-q", "--no-verify", "-a", "-m", "change")
+
+                failing = clean_git_env({"FAIL_REF": "refs/heads/feat/wt"})
+                refused = git(wt, "push", "origin", "feat/wt", env=failing, check=False)
+                self.assertNotEqual(refused.returncode, 0, refused.stderr)
+                self.assertEqual(git(remote, "branch", "--list", "feat/wt").stdout.strip(), "")
+
+                log.write_text("", encoding="utf-8")
+                git(base / "mirror.git", "update-ref", "-d", "refs/heads/mirrored")
+                git(wt, "push", "-q", "origin", "feat/wt")
+                self.assertIn("feat/wt", git(remote, "branch", "--list", "feat/wt").stdout)
+                self.assertEqual(
+                    log.read_text(encoding="utf-8").splitlines(),
+                    checked_refs.get(name, ["refs/heads/feat/wt"]),
+                )
 
     def test_install_expands_tilde_core_hooks_path_and_preserves_blocking_hooks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -565,7 +614,7 @@ class PrepushTreeSemanticsTests(unittest.TestCase):
         git(base, "init", "-q", "-b", "main", str(repo))
         git(repo, "remote", "add", "origin", str(remote))
 
-        for rel in (".github/actions/ci-inputs/inputs.sh", ".config/rust-checks.sh", ".githooks/pre-push"):
+        for rel in (".github/actions/ci-inputs/inputs.sh", ".config/rust-checks.sh", ".githooks/pre-push", "scripts/prepush"):
             dst = repo / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, dst)
