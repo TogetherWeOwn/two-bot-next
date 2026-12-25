@@ -96,7 +96,7 @@ BEGIN
         VALUES ('w-' || k, g, u, u, 'fixture', 'w-' || k, now());
       INSERT INTO moderation_scheduled_unbans
         (request_id, guild_id, user_id, execute_at, reason, state, created_at, completed_at)
-        VALUES ('u-' || k, g, u, now(), 'fixture', 'completed', now(), now());
+        VALUES ('u-' || k, g, u, now(), 'fixture', 'done', now(), now());
       INSERT INTO moderation_member_bans
         (request_id, guild_id, user_id, state, created_at)
         VALUES ('b-' || k, g, u, 'accepted', now());

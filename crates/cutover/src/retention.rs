@@ -918,6 +918,7 @@ async fn run_retention_core(
                     "retention user deletions deferred by unresolved replay guard or schema coverage"
                 );
             }
+            crate::member_erasure::release_kept_unbans(&mut tx).await?;
             let mut guilds: Vec<QueuedPurge> = sqlx::query_as(
                 "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT AS waited_secs, removal_id::text
                  FROM retention_guild_purge_queue WHERE NOT starts_with(guild_id, 'returned:')
@@ -1853,6 +1854,7 @@ async fn complete_request(
     }
     crate::privacy::steam_import::fence_erased_link(tx, guild_id, user_id).await?;
     crate::music_member::fence_erased_member(tx, guild_id, user_id).await?;
+    crate::member_erasure::mark_kept_unbans(tx, guild_id, user_id).await?;
     let receipt_id = format!("rcpt-{request_id}");
     let row: Option<(i64, i64)> = sqlx::query_as(
         "UPDATE retention_deletion_requests SET status = 'completed', completed_at = clock_timestamp(), receipt_id = $2 \

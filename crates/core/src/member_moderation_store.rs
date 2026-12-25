@@ -11,7 +11,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::member_moderation::{
     AuditRow, BanAttempt, ClaimState, HistoricalBanAcceptance, MemberModerationStore, MemberQueues,
-    StoreError, UnbanJob, UnbanResolution, UncertainKind, UncertainRow,
+    StoreError, UnbanJob, UnbanResolution, UncertainKind, UncertainRow, ERASED_UNBAN_REASON,
 };
 
 mod warning_history;
@@ -207,6 +207,24 @@ impl PgMemberModerationStore {
                 })
             })
             .collect()
+    }
+
+    /// Staff lifted the ban in Discord. If a deletion kept the saved unban, settle it,
+    /// so that its rows can go now and not at the end of the ban. One that is being
+    /// sent settles itself.
+    pub async fn cancel_kept_unban(&self, user_id: &str) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE moderation_scheduled_unbans SET state = 'cancelled', completed_at = NOW()
+             WHERE guild_id = $1 AND user_id = $2 AND reason = $3
+               AND state IN ('pending', 'quarantined') AND NOT dispatch_uncertain",
+        )
+        .bind(&self.guild_id)
+        .bind(user_id)
+        .bind(ERASED_UNBAN_REASON)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(())
     }
 
     /// Bounded operator page over the same fenced rows `surface_uncertain`

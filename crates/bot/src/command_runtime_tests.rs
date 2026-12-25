@@ -116,7 +116,7 @@ use twilight_model::application::interaction::{Interaction, InteractionData, Int
 use twilight_model::channel::message::component::ComponentType;
 use twilight_model::channel::message::{Message, MessageFlags, MessageType};
 use twilight_model::gateway::event::Event;
-use twilight_model::gateway::payload::incoming::{InteractionCreate, Ready};
+use twilight_model::gateway::payload::incoming::{BanRemove, InteractionCreate, Ready};
 use twilight_model::guild::{MemberFlags, Permissions, UnavailableGuild};
 use twilight_model::id::{AnonymizableId, Id};
 use twilight_model::oauth::{ApplicationFlags, ApplicationIntegrationMap, PartialApplication};
@@ -1895,6 +1895,122 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
         "an empty sweep succeeds, got {idle_result:?}"
     );
     idle_mock.shutdown().await;
+    db.close().await.expect("dispose fixture");
+}
+
+/// A deletion keeps the unban of a temporary ban. Staff can lift the ban in Discord
+/// first, or the sweep does it when it is due. Either way the next retention run
+/// deletes the rest. `STAYS` asked for no deletion.
+#[tokio::test(flavor = "current_thread")]
+async fn a_kept_temporary_ban_is_released_by_a_manual_unban_or_the_sweep() {
+    use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
+    const SERVER: u64 = 1_550_102_030_405_060_801;
+    const LIFTED: u64 = 1_550_102_030_405_060_901;
+    const DUE: u64 = 1_550_102_030_405_060_902;
+    const STAYS: u64 = 1_550_102_030_405_060_903;
+
+    let _metrics = MODERATION_METRICS_LOCK.lock().await;
+    let db = member_refusal_database().await;
+    let server = SERVER.to_string();
+    for (user, ends) in [
+        (LIFTED, "2099-01-01"),
+        (DUE, "2020-01-01"),
+        (STAYS, "2099-01-01"),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO moderation_member_bans (request_id, guild_id, user_id, state, created_at)
+             VALUES ('r{user}', '{SERVER}', '{user}', 'accepted', now());
+             INSERT INTO moderation_scheduled_unbans
+               (request_id, guild_id, user_id, execute_at, reason, state, created_at)
+             VALUES ('r{user}', '{SERVER}', '{user}', '{ends}', 'Temporary ban expired: staff text',
+                     'pending', now());"
+        )))
+        .execute(db.pool())
+        .await
+        .expect("seed a temporary ban");
+    }
+    for user in [LIFTED, DUE] {
+        request_user_deletion(db.pool(), &server, &user.to_string())
+            .await
+            .unwrap();
+    }
+    let report = run_retention(db.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(report.deletions_completed, 2);
+    let saved = |state: [&str; 3]| -> Vec<String> {
+        let users = [LIFTED, DUE, STAYS].into_iter().zip(state);
+        users
+            .map(|(user, state)| format!("{user} {state}"))
+            .collect()
+    };
+    let states = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT concat_ws(' ', user_id, state) FROM moderation_scheduled_unbans ORDER BY 1",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+    };
+    assert_eq!(states().await, saved(["pending"; 3]));
+
+    let member = MemberRuntime::for_test(db.pool().clone(), &server);
+    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let runtime = CommandRuntime::new_with_member(
+        db.pool().clone(),
+        ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap(),
+        router_with_commands(member_gates()),
+        SERVER,
+        member_gates().automations,
+        Arc::clone(&member),
+    );
+    let unbanned = |guild: u64, id: u64| {
+        Event::BanRemove(BanRemove {
+            guild_id: Id::new(guild),
+            user: user(id, false),
+        })
+    };
+    assert!(
+        !runtime.dispatch(&unbanned(GUILD, LIFTED)),
+        "another server"
+    );
+    for id in [STAYS, LIFTED] {
+        let event = unbanned(SERVER, id);
+        preview_callback_acceptance::dispatch_worker(|| assert!(runtime.dispatch(&event)))
+            .await
+            .unwrap();
+    }
+    mock.shutdown().await;
+    assert_eq!(
+        states().await,
+        saved(["cancelled", "pending", "pending"]),
+        "an ordinary temporary ban stays as it is"
+    );
+
+    let (mock, origin) = MockRest::start_script(vec![
+        scripted_json(serde_json::to_value(user(4444, true)).unwrap()),
+        RestResponse::status(204),
+    ])
+    .await;
+    let rest = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
+    assert!((sweep_job(member, rest).action)().await.is_ok());
+    assert_eq!(mock.deletes().len(), 1);
+    mock.shutdown().await;
+    assert_eq!(states().await, saved(["cancelled", "done", "pending"]));
+
+    run_retention(db.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(states().await, [format!("{STAYS} pending")]);
+    let named: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM moderation_member_bans WHERE user_id <> $1)
+              + (SELECT count(*) FROM moderation_audit WHERE target_id <> $1)",
+    )
+    .bind(STAYS.to_string())
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(named, 0);
     db.close().await.expect("dispose fixture");
 }
 

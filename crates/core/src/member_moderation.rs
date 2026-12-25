@@ -333,6 +333,11 @@ pub struct AuditRow {
     pub metadata_json: String,
 }
 
+/// The reason of a saved unban that outlived the deletion of its member's data.
+/// `/tempban` always adds the staff's text after a colon, so no other row has it.
+/// That makes it also the mark of what a deletion kept.
+pub const ERASED_UNBAN_REASON: &str = "Temporary ban expired";
+
 /// One claimed-due unban job (legacy `claimDueUnbans` rows).
 #[derive(Clone, PartialEq, Eq)]
 pub struct UnbanJob {
@@ -1367,7 +1372,7 @@ where
                         &exec.guild_id,
                         target_id,
                         &execute_at,
-                        &format!("Temporary ban expired: {}", validated.reason)
+                        &format!("{ERASED_UNBAN_REASON}: {}", validated.reason)
                             .chars()
                             .scan(0, |units, ch| {
                                 *units += ch.len_utf16();
