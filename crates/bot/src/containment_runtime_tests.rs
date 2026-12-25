@@ -536,3 +536,149 @@ async fn containment_worker_ignores_other_guild_entries() {
     mock.shutdown().await;
     db.close().await;
 }
+
+enum DeliveryEntry {
+    Recorded(AuditLogObservation),
+    Unrecorded {
+        observation: AuditLogObservation,
+        executor_on_record: bool,
+    },
+}
+
+fn entry_id_at(at_ms: i64) -> u64 {
+    date_to_snowflake(at_ms as u64)
+        .parse()
+        .expect("snowflakes are numeric")
+}
+
+fn ban_entry(entry_id: u64, executor_id: u64, target_id: u64) -> AuditLogObservation {
+    AuditLogObservation {
+        guild_id: GUILD,
+        entry_id,
+        action: AuditLogEventType::MemberBanAdd,
+        executor_id: Some(executor_id),
+        target_id: Some(target_id),
+    }
+}
+
+async fn run_mixed(
+    source: impl SettingsSource,
+    store: ContainmentStore,
+    mock: &MockRest,
+    entries: impl IntoIterator<Item = DeliveryEntry>,
+    armed: bool,
+) {
+    let (runtime, worker) = containment_runtime::start(
+        GUILD,
+        source,
+        store,
+        executor(mock),
+        HashSet::new(),
+        HashSet::new(),
+        armed,
+    );
+    for item in entries {
+        match item {
+            DeliveryEntry::Recorded(observation) => runtime.observe_audit_entry(observation),
+            DeliveryEntry::Unrecorded {
+                observation,
+                executor_on_record,
+            } => runtime.observe_unrecorded_audit_entry(observation, executor_on_record),
+        }
+    }
+    drop(runtime);
+    worker.await.expect("worker ends cleanly");
+}
+
+#[tokio::test]
+async fn containment_worker_counts_late_unrecorded_bans_after_newer_entry() {
+    const OTHER_MODERATOR: u64 = EXECUTOR + 1;
+    let base = now_ms();
+    let burst: Vec<AuditLogObservation> = (0_u32..6)
+        .map(|i| {
+            ban_entry(
+                entry_id_at(base - 90_000 + i64::from(i) * 400),
+                EXECUTOR,
+                6100 + u64::from(i),
+            )
+        })
+        .collect();
+    let newer = ban_entry(entry_id_at(base - 20_000), OTHER_MODERATOR, 6200);
+    let unrecorded = |observation: &AuditLogObservation| DeliveryEntry::Unrecorded {
+        observation: observation.clone(),
+        executor_on_record: false,
+    };
+    let cases = [
+        (
+            "chronological control",
+            burst
+                .iter()
+                .map(unrecorded)
+                .chain(std::iter::once(DeliveryEntry::Recorded(newer.clone())))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "interrupted by newer recorded ban",
+            burst[..3]
+                .iter()
+                .map(unrecorded)
+                .chain(std::iter::once(DeliveryEntry::Recorded(newer.clone())))
+                .chain(burst[3..].iter().map(unrecorded))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "interrupted by newer unrecorded ban",
+            burst[..3]
+                .iter()
+                .map(unrecorded)
+                .chain(std::iter::once(unrecorded(&newer)))
+                .chain(burst[3..].iter().map(unrecorded))
+                .collect::<Vec<_>>(),
+        ),
+    ];
+    let policy_settings = ContainmentSettings {
+        window_ms: 60_000,
+        max_age_ms: 120_000,
+        heat_threshold: 6,
+        staff_channel: Some(CHANNEL.to_owned()),
+    };
+    for (label, entries) in cases {
+        let db = TestSchema::new().await;
+        let store = ContainmentStore::from_pool(db.pool.clone());
+        let mock = discord(Fixture::Open).await;
+        run_mixed(
+            Scripted(policy_settings.clone()),
+            store,
+            &mock,
+            entries,
+            true,
+        )
+        .await;
+        let removed = deletes(&mock);
+        assert_eq!(removed.len(), 1, "{label}: one DELETE for dangerous role");
+        assert!(
+            removed[0]
+                .path
+                .ends_with("/guilds/22/members/5001/roles/77"),
+            "{label}: unexpected DELETE path: {}",
+            removed[0].path
+        );
+        let bodies = posted_contents(&mock);
+        assert_eq!(bodies.len(), 1, "{label}: one contained staff post");
+        assert!(bodies[0].contains("contained"), "{label}: {bodies:?}");
+        assert!(bodies[0].contains("heat 6/6"), "{label}: {bodies:?}");
+        assert!(
+            bodies[0].contains("Executor: `unknown`"),
+            "{label}: {bodies:?}"
+        );
+        let stored_for_bot: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM containment_events WHERE executor_id = $1")
+                .bind(EXECUTOR.to_string())
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_for_bot, 0, "{label}: unrecorded bot not stored");
+        mock.shutdown().await;
+        db.close().await;
+    }
+}
