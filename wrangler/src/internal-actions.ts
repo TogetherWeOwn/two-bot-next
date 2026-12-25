@@ -19,6 +19,10 @@ export const CONTAINER_MARKER_VALUE = "1";
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const BODY_TIMEOUT_MS = 5_000;
 export const REQUEST_TIMEOUT_MS = 20_000;
+/** Worker to object only: when the caller gets its timeout, in epoch milliseconds. */
+export const FORWARDING_DEADLINE_HEADER = "x-two-forwarding-deadline";
+/** Object to Worker only: this 503 is the shared deadline, which the Worker answers as a timeout. */
+export const FORWARDING_TIMEOUT_HEADER = "x-two-forwarding-timeout";
 export const LIVE_SNAPSHOT_TIMEOUT_MS = 2_250;
 export const LIVE_SNAPSHOT_DISPATCH_HEADER = "x-two-live-snapshot";
 export const MAX_IN_FLIGHT = 8;
@@ -280,6 +284,7 @@ export async function handleActionsIngress(
       body.bytes,
       signal,
     );
+    sanitized.headers.set(FORWARDING_DEADLINE_HEADER, String(Date.now() + remaining));
     if (snapshot) sanitized.headers.set(LIVE_SNAPSHOT_DISPATCH_HEADER, "1");
     try {
       forwardPromise = forward(sanitized);
@@ -300,7 +305,7 @@ export async function handleActionsIngress(
     });
     try {
       const upstream = await Promise.race([forwardPromise, deadline]);
-      if (upstream === "timeout") {
+      if (upstream === "timeout" || upstream.headers.has(FORWARDING_TIMEOUT_HEADER)) {
         abortOrphan();
         return refuse(504, "upstream_timeout", true, undefined, requestId, release);
       }
