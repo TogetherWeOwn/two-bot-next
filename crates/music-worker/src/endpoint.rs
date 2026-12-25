@@ -5,16 +5,20 @@ use std::net::IpAddr;
 use crate::Failure;
 
 /// The voice WebSocket URL for a Discord voice server endpoint, such as
-/// `sweetwater-12345.discord.media:2048`. Only a single-label `discord.media`
-/// host with an optional nonzero port is accepted, always over TLS.
+/// `sweetwater-12345.discord.media:2048` or `c-1.discord.media:443/<channel ID>`.
+/// Only a single-label `discord.media` host is accepted, always over TLS. It may
+/// have a nonzero port, and after that port one channel ID as the whole path.
 pub fn voice_url(endpoint: &str) -> Result<String, Failure> {
-    let (host, port) = match endpoint.split_once(':') {
-        Some((host, port)) => (host, Some(port_number(port)?)),
-        None => (endpoint, None),
+    let (host, port, path) = match endpoint.split_once(':') {
+        Some((host, rest)) => {
+            let (port, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            (host, Some(port_number(port)?), channel_path(path)?)
+        }
+        None => (endpoint, None, ""),
     };
     #[cfg(test)]
     if let ("127.0.0.1", Some(port)) = (host, port) {
-        return Ok(format!("ws://127.0.0.1:{port}/?v=8"));
+        return Ok(format!("ws://127.0.0.1:{port}{path}/?v=8"));
     }
     let name = host
         .strip_suffix(".discord.media")
@@ -24,8 +28,8 @@ pub fn voice_url(endpoint: &str) -> Result<String, Failure> {
         return Err(Failure::Protocol);
     }
     Ok(match port {
-        Some(port) if port != 443 => format!("wss://{host}:{port}/?v=8"),
-        _ => format!("wss://{host}/?v=8"),
+        Some(port) if port != 443 => format!("wss://{host}:{port}{path}/?v=8"),
+        _ => format!("wss://{host}{path}/?v=8"),
     })
 }
 
@@ -34,6 +38,15 @@ fn port_number(port: &str) -> Result<u16, Failure> {
     let digits = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
     let port = port.parse::<u16>().ok().filter(|port| digits && *port != 0);
     port.ok_or(Failure::Protocol)
+}
+
+/// No path, or `/` and a Discord ID: a nonzero decimal `u64` without leading zeros.
+fn channel_path(path: &str) -> Result<&str, Failure> {
+    let valid = path.strip_prefix('/').is_none_or(|id| {
+        let digits = id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0');
+        digits && id.parse::<u64>().is_ok()
+    });
+    valid.then_some(path).ok_or(Failure::Protocol)
 }
 
 /// Media may go only to globally routable unicast: IPv4 outside every
