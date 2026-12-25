@@ -247,6 +247,11 @@ pub async fn write_rank_snapshot(
         .execute(&mut *tx)
         .await?;
     }
+    // Lock both tables in the alphabetical order the retention sweep uses.
+    // Otherwise this job and a sweep can each wait for the other.
+    sqlx::query("LOCK TABLE member_exclusions, member_ranks IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM member_ranks WHERE guild_id = $1")
         .bind(guild_id)
         .execute(&mut *tx)
