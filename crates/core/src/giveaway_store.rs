@@ -1043,6 +1043,7 @@ pub async fn admit_entry(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Closed);
     };
     if row.status != "open"
@@ -1050,6 +1051,7 @@ pub async fn admit_entry(
         || row.claim_token.is_some()
         || row.message_id == "pending"
     {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Closed);
     }
     // Role ids originate as typed, nonzero Discord Role options. Deserialize
@@ -1064,16 +1066,19 @@ pub async fn admit_entry(
             .iter()
             .any(|id| id.parse::<u64>().is_err() || id == "0")
     {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Ineligible);
     }
     if crate::giveaway::adjudicate_eligibility(&requirements, standing)
         != crate::giveaway::Eligibility::Eligible
     {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Ineligible);
     }
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM giveaway_entries WHERE guild_id = $1 AND giveaway_id = $2 AND user_id = $3)")
         .bind(guild_id).bind(id).bind(user_id).fetch_one(&mut *tx).await?;
     if exists {
+        tx.rollback().await?;
         return Ok(EntryAdmission::AlreadyEntered);
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1083,6 +1088,7 @@ pub async fn admit_entry(
     let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM giveaway_entries WHERE guild_id = $1 AND user_id = $2 AND entered_at > $3")
         .bind(guild_id).bind(user_id).bind(now - time::Duration::minutes(1)).fetch_one(&mut *tx).await?;
     if writes >= 10 {
+        tx.rollback().await?;
         return Ok(EntryAdmission::RateLimited);
     }
     let count: i64 = sqlx::query_scalar(
@@ -1093,6 +1099,7 @@ pub async fn admit_entry(
     .fetch_one(&mut *tx)
     .await?;
     if count >= i64::from(row.max_entries) {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Full);
     }
     sqlx::query("INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, weight, entered_at) VALUES ($1, $2, $3, 1, $4) ON CONFLICT DO NOTHING")
@@ -1210,15 +1217,18 @@ pub async fn resume_audited(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Ok(None);
     };
     if row.status != "paused" || row.claim_token.is_some() {
+        tx.rollback().await?;
         return Ok(None);
     }
     let paused_ms = row.paused_at.map_or(epoch_ms(now), epoch_ms);
     let ends_ms =
         crate::giveaway::resume_deadline_ms(epoch_ms(row.ends_at), paused_ms, epoch_ms(now));
     let Ok(ends_at) = OffsetDateTime::from_unix_timestamp_nanos(ends_ms as i128 * 1_000_000) else {
+        tx.rollback().await?;
         return Ok(None);
     };
     let updated: GiveawayRow = sqlx::query_as(
@@ -1269,16 +1279,20 @@ pub async fn extend_audited(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Ok(None);
     };
     if !matches!(row.status.as_str(), "open" | "paused") || row.claim_token.is_some() {
+        tx.rollback().await?;
         return Ok(None);
     }
     let Ok(ends_ms) = crate::giveaway::extend_deadline_ms(epoch_ms(row.ends_at), extra_seconds)
     else {
+        tx.rollback().await?;
         return Ok(None);
     };
     let Ok(ends_at) = OffsetDateTime::from_unix_timestamp_nanos(ends_ms as i128 * 1_000_000) else {
+        tx.rollback().await?;
         return Ok(None);
     };
     let updated: GiveawayRow = sqlx::query_as(

@@ -589,6 +589,104 @@ async fn extended_giveaway_is_not_drawn_before_its_new_end() -> Result<(), sqlx:
     Ok(())
 }
 
+/// A dropped transaction keeps its locks until the pool takes the connection back. The
+/// `stuck` pool never does, so a refusal frees the row only by rolling back itself.
+#[tokio::test]
+async fn a_refusal_unlocks_the_giveaway_before_it_returns() -> Result<(), sqlx::Error> {
+    let Some(fixture) = connect("a_refusal_unlocks_the_giveaway_before_it_returns").await else {
+        return Ok(());
+    };
+    let pool = fixture.pool().clone();
+    let stuck = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(20)
+        .after_release(|_, _| Box::pin(std::future::pending()))
+        .connect_lazy_with(pool.connect_options().as_ref().clone());
+    let last_second = OffsetDateTime::from_unix_timestamp(253_402_300_799).expect("year 9999");
+
+    for (id, ends_at, seconds) in [
+        ("extend_claimed", at(3_600), 600),
+        ("extend_by_nothing", at(3_600), 0),
+        ("extend_past_9999", last_second, 600),
+    ] {
+        store::create_giveaway(&pool, &new_giveaway(id, ends_at)).await?;
+        if id == "extend_claimed" {
+            let claim = store::claim_specific(&pool, GUILD, id, at(100), at(0), "draw").await?;
+            assert!(claim.is_some());
+        }
+        let refused = store::extend_giveaway(&stuck, GUILD, id, seconds, at(200)).await?;
+        assert_eq!(refused, None, "{id}");
+    }
+
+    for (id, ends_at) in [
+        ("resume_open", at(3_600)),
+        ("resume_claimed", at(3_600)),
+        ("resume_past_9999", last_second),
+    ] {
+        store::create_giveaway(&pool, &new_giveaway(id, ends_at)).await?;
+        if id != "resume_open" {
+            assert!(store::pause_giveaway(&pool, GUILD, id, at(100)).await?);
+        }
+        if id == "resume_claimed" {
+            let claim = store::claim_specific(&pool, GUILD, id, at(100), at(0), "draw").await?;
+            assert!(claim.is_some());
+        }
+        let refused = store::resume_giveaway(&stuck, GUILD, id, at(200)).await?;
+        assert_eq!(refused, None, "{id}");
+    }
+
+    let standing = MemberStanding {
+        role_ids: Vec::new(),
+        account_age_days: 0,
+        guild_age_days: 0,
+    };
+    let busy = "100000000000000010";
+    for n in 0..10 {
+        let id = format!("other_{n}");
+        store::create_giveaway(&pool, &new_giveaway(&id, at(3_600))).await?;
+        assert!(store::upsert_entry(&pool, GUILD, &id, busy, at(200)).await?);
+    }
+    for (id, member, expected) in [
+        ("enter_ended", MOD, store::EntryAdmission::Closed),
+        ("enter_bad_role", MOD, store::EntryAdmission::Ineligible),
+        ("enter_too_new", MOD, store::EntryAdmission::Ineligible),
+        ("enter_twice", MOD, store::EntryAdmission::AlreadyEntered),
+        ("enter_busy", busy, store::EntryAdmission::RateLimited),
+        ("enter_full", MOD, store::EntryAdmission::Full),
+    ] {
+        let mut giveaway = new_giveaway(id, at(3_600));
+        match id {
+            "enter_ended" => giveaway.ends_at = at(200),
+            "enter_bad_role" => giveaway.requirements_json = serde_json::json!({"roles": ["0"]}),
+            "enter_too_new" => {
+                giveaway.requirements_json = serde_json::json!({"min_account_age_days": 1});
+            }
+            "enter_full" => giveaway.max_entries = 2,
+            _ => {}
+        }
+        store::create_giveaway(&pool, &giveaway).await?;
+        let entered: &[&str] = match id {
+            "enter_twice" => &[MOD],
+            "enter_full" => &["100000000000000001", "100000000000000002"],
+            _ => &[],
+        };
+        for entrant in entered {
+            assert!(store::upsert_entry(&pool, GUILD, id, entrant, at(1)).await?);
+        }
+        let refused = store::admit_entry(&stuck, GUILD, id, member, &standing, at(200)).await?;
+        assert_eq!(refused, expected, "{id}");
+    }
+
+    let locked: Vec<String> = sqlx::query_scalar(
+        "WITH free AS (SELECT id FROM giveaways FOR UPDATE SKIP LOCKED)
+         SELECT id FROM giveaways WHERE id NOT IN (SELECT id FROM free) ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(locked, Vec::<String>::new(), "refused but still locked");
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
 #[tokio::test]
 async fn unannounced_sweep_lists_drawn_until_marked() -> Result<(), sqlx::Error> {
     let Some(fixture) = connect("unannounced_sweep_lists_drawn_until_marked").await else {
