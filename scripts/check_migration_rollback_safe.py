@@ -32,6 +32,15 @@ GIT_TIMEOUT_SECONDS = 30
 
 IDENT = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
+LITERAL = (
+    r"(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'"
+    r"|'[^']*(?:''[^']*)*'"
+    r'|"[^"]*(?:""[^"]*)*"'
+    r"|(?<![\w$])(\$(?:[A-Za-z_]\w*)?\$).*?\1"
+)
+LITERAL_RE = re.compile(LITERAL, re.S)
+LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
+LITERAL_OR_ALTER_RE = re.compile(LITERAL + r"|;|\b(?i:ALTER\s+TABLE)\b", re.S)
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
     rf"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
@@ -70,9 +79,75 @@ def git(*args, cwd=None, check=True):
     ).stdout
 
 
-def strip_comments(sql):
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
-    return re.sub(r"--[^\n]*", " ", sql)
+def blank_lines(text):
+    return re.sub(r"[^\n]", " ", text)
+
+
+def strip_sql_comments(sql):
+    """Blank -- and nested /* ... */ comments without moving any other character. Literals stay intact."""
+    out = []
+    pos = 0
+    while True:
+        token = LITERAL_OR_COMMENT_RE.search(sql, pos)
+        if not token:
+            out.append(sql[pos:])
+            return "".join(out)
+        out.append(sql[pos : token.start()])
+        pos = token.end()
+        if token.group() == "/*":
+            depth = 1
+            for mark in re.compile(r"/\*|\*/").finditer(sql, pos):
+                depth += 1 if mark.group() == "/*" else -1
+                if depth == 0:
+                    pos = mark.end()
+                    break
+            else:
+                pos = len(sql)
+        if token.group() == "/*" or token.group().startswith("--"):
+            out.append(blank_lines(sql[token.start() : pos]))
+        else:
+            out.append(token.group())
+
+
+def unquote_literal(literal):
+    """The text of a '...' or $tag$...$tag$ literal, or None for other forms."""
+    if literal.startswith("'"):
+        return literal[1:-1].replace("''", "'")
+    if literal.startswith("$"):
+        tag_end = literal.index("$", 1) + 1
+        return literal[tag_end:-tag_end]
+    return None
+
+
+def _strip_inside_literal(literal):
+    text = literal.group()
+    if text.startswith('"'):
+        return text
+    if text[0] in "eE":
+        escapes = {"n": "\n", "r": "\r", "t": "\t", "'": "''"}
+        text = re.sub(r"\\(.)", lambda e: escapes.get(e.group(1), e.group(1)), text[1:], flags=re.S)
+    return "'" + readable_sql(unquote_literal(text)) + "'"
+
+
+def readable_sql(sql):
+    """Blank comments, and empty the strings of ALTER TABLE statements, so that ";", "," and "(" can be read as SQL.
+
+    A string in an ALTER TABLE statement is a value, such as DEFAULT ';'. Any other string can hold SQL (a DO body or
+    EXECUTE text), so its text stays and gets the same treatment.
+    """
+    in_alter_table = False
+
+    def visit(token):
+        nonlocal in_alter_table
+        text = token.group()
+        if text == ";" or text[0] in "aA":
+            in_alter_table = text != ";"
+            return text
+        if in_alter_table and not text.startswith('"'):
+            return "''"
+        return _strip_inside_literal(token)
+
+    return LITERAL_OR_ALTER_RE.sub(visit, strip_sql_comments(sql))
 
 
 def bare(name):
@@ -95,7 +170,7 @@ def split_clauses(body):
 
 def findings(sql):
     found = []
-    for statement in strip_comments(sql).split(";"):
+    for statement in readable_sql(sql).split(";"):
         for pattern in (DROP_TABLE, DROP_VIEW, DROP_TYPE):
             for match in pattern.finditer(statement):
                 found += [("drop", bare(n)) for n in re.split(r"\s*,\s*", match.group(1).strip())]
