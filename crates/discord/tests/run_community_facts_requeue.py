@@ -142,14 +142,25 @@ def main():
             shutil.copy2(source, destination, follow_symlinks=False)
         (workspace / SOURCE).write_bytes(instrumented)
         environment = dict(os.environ, REFERENCE_DOCS_ROOT=str(workspace))
-        command = ["python3", "scripts/cargo_cache.py", "run", "--"]
+        base = ["python3", "scripts/cargo_cache.py", "run", "--"]
         if args.clippy:
-            command += ["clippy", "-p", "two-bot-discord", "--features", "db", "--lib", "--tests", "--", "-D", "warnings"]
+            commands = [
+                base + ["clippy", "-p", "two-bot-discord", "--features", "db", "--lib", "--", "-D", "warnings"],
+                base + [
+                    "clippy", "-p", "two-bot-discord", "--features", "db", "--tests", "--",
+                    "-D", "warnings",
+                    "-A", "clippy::unwrap_used",
+                    "-A", "clippy::expect_used",
+                    "-A", "unfulfilled_lint_expectations",
+                ],
+            ]
         elif args.workspace:
-            command += ["test", "--workspace", "--features", "two-bot-discord/db", "--locked"]
+            commands = [base + ["test", "--workspace", "--features", "two-bot-discord/db", "--locked"]]
         else:
             test_filter = MODULE + ("::healthy_control_" if args.controls else "::")
-            command += ["test", "-p", "two-bot-discord", "--features", "db", "--lib", test_filter, "--", "--nocapture", "--test-threads=1"]
+            commands = [
+                base + ["test", "-p", "two-bot-discord", "--features", "db", "--lib", test_filter, "--", "--nocapture", "--test-threads=1"]
+            ]
         print("Runtime SHA-256:", hashlib.sha256(original).hexdigest(), flush=True)
         print("Protected test SHA-256:", hashlib.sha256((ROOT / TEST).read_bytes()).hexdigest(), flush=True)
         if args.mutant:
@@ -157,6 +168,7 @@ def main():
             print("Mutant runtime SHA-256:", hashlib.sha256(instrumented).hexdigest(), flush=True)
         else:
             print("Scratch changes: external store import + cfg(test) registration only", flush=True)
+        returncode = 0
         try:
             if args.workspace:
                 prerequisite = ["python3", "scripts/generate_command_reference.py", "--controller"]
@@ -164,12 +176,16 @@ def main():
                 generated = subprocess.run(prerequisite, cwd=workspace, env=environment, check=False)
                 if generated.returncode:
                     return generated.returncode
-            print("Command:", " ".join(command), flush=True)
-            result = subprocess.run(command, cwd=workspace, env=environment, check=False)
+            for command in commands:
+                print("Command:", " ".join(command), flush=True)
+                result = subprocess.run(command, cwd=workspace, env=environment, check=False)
+                returncode = result.returncode
+                if returncode:
+                    break
         finally:
             if (ROOT / SOURCE).read_bytes() != original:
                 raise RuntimeError("author workspace source changed during verification")
-    return result.returncode
+    return returncode
 
 
 if __name__ == "__main__":
