@@ -436,6 +436,9 @@ def gate_outputs(manifest):
         outputs |= {"worker_baseline": serving["baseline"], "worker_version": serving["version"]}
     if "worker" in components:
         outputs |= {key: components["worker"][key] for key in ("build_id", "deploy_id")}
+    if {"worker", "music"} & set(components) and not is_drain(components):
+        # The deploys ship this value. The variable can change while they wait, or differ in their environment.
+        outputs["music_lyrics"] = "1" if manifest["settings"]["TWO_MUSIC_LYRICS_ENABLED"] == "1" else "0"
     if migrations := components.get("migrations"):
         outputs["migrations_pending"] = bool(migrations["pending"] or migrations["store_pending"])
         # The digest migrate_apply recomputes with sha256sum in a container that has no Python.

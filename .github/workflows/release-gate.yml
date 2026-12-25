@@ -53,6 +53,8 @@ on:
         value: ${{ jobs.admit.outputs.music_baseline }}
       music_version:
         value: ${{ jobs.admit.outputs.music_version }}
+      music_lyrics:
+        value: ${{ jobs.admit.outputs.music_lyrics }}
       channel:
         value: ${{ jobs.admit.outputs.channel }}
       tag:
@@ -88,6 +90,7 @@ jobs:
       plan_sha256: ${{ steps.admit.outputs.plan_sha256 }}
       music_baseline: ${{ steps.admit.outputs.music_baseline }}
       music_version: ${{ steps.admit.outputs.music_version }}
+      music_lyrics: ${{ steps.admit.outputs.music_lyrics }}
       channel: ${{ steps.admit.outputs.channel }}
       tag: ${{ steps.admit.outputs.tag }}
       name: ${{ steps.admit.outputs.name }}

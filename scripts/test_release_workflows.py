@@ -46,16 +46,42 @@ def changes_production(workflow, job):
             or "DISCORD_RELEASE_WEBHOOK_URL" in str(job))
 
 
-def evaluate(expression, facts):
-    """GitHub's `if` for the operators these workflows use. A bare condition also needs success(), which a cancelled run never has."""
+def value(expression, facts):
+    """A GitHub expression's value, for the operators these workflows use. As in GitHub, '' is false and '0' is true."""
     text = re.sub(r"^\$\{\{(.*)\}\}$", r"\1", str(expression).strip(), flags=re.S)
-    implicit = not re.search(r"\b(always|cancelled|failure|success)\(\)", text)
     text = re.sub(r"'[^']*'|\b[a-z_]+(?:\.[\w-]+)+", lambda m: m[0] if m[0][0] == "'" else f"look({m[0]!r})", text)
     text = text.replace("!=", "<>").replace("!", " not ").replace("<>", "!=").replace("&&", " and ").replace("||", " or ")
     names = {"look": lambda name: facts.get(name, ""), "always": lambda: True, "cancelled": lambda: facts["cancelled"],
              "success": lambda: facts["success"], "failure": lambda: facts["failure"], "startsWith": lambda text, start: text.startswith(start),
              "contains": lambda text, part: part in text}
-    return (not implicit or facts["success"]) and bool(eval(" ".join(text.split()), {"__builtins__": {}}, names))  # noqa: S307
+    return eval(" ".join(text.split()), {"__builtins__": {}}, names)  # noqa: S307
+
+
+def evaluate(expression, facts):
+    """GitHub's `if`. A bare condition also needs success(), which a cancelled run never has."""
+    implicit = not re.search(r"\b(always|cancelled|failure|success)\(\)", str(expression))
+    return (not implicit or facts["success"]) and bool(value(expression, facts))
+
+
+def render(text, facts):
+    """A workflow string with every expression in it filled in."""
+    return re.sub(r"\$\{\{.*?\}\}", lambda m: str(value(m[0], facts)), str(text), flags=re.S)
+
+
+def stop_at(job, name, result):
+    """The outputs of a job whose step `name` ends as `result`, as the runner sets them: also after a failure or a cancellation.
+
+    A step that its condition leaves out has the outcome `skipped`."""
+    facts, ended = {"success": True, "failure": False, "cancelled": False, "github.run_attempt": "1"}, None
+    for s in job["steps"]:
+        outcome = "skipped" if not evaluate(s.get("if", "success()"), facts) else result if s.get("name") == name else "success"
+        if s.get("name") == name:
+            ended = outcome
+            facts |= {"success": False, "failure": result == "failure", "cancelled": result == "cancelled"}
+        if "id" in s:
+            facts[f"steps.{s['id']}.outcome"] = outcome
+    assert ended == result, f"{name} did not run"
+    return {key: render(text, facts) for key, text in job.get("outputs", {}).items()}
 
 
 def simulate(name, inputs, results=None, outputs=None, cancelled=False):
@@ -561,6 +587,44 @@ class Promotion(unittest.TestCase):
         music = step("deploy-music-production.yml", "production", "Deploy")["run"]
         self.assertIn('deploy "$RUNNER_TEMP/release/music/index.js" --no-bundle --config music.release.json', music)
 
+    def test_the_deploy_job_ships_the_approved_image_and_builds_none(self):
+        """The real step and the real script. Without the image context, Wrangler would build a new image from the source."""
+        job = WORKFLOWS["deploy-production.yml"]["jobs"]["deploy"]
+        config = step("deploy-production.yml", "deploy", "Render the production deploy config")
+        with tempfile.TemporaryDirectory() as directory:
+            shell = Shell(directory, python3=f"""
+import sys
+sys.path.insert(0, {str(ROOT / "scripts")!r})
+import production_deploy
+assert sys.argv[1] == "../scripts/production_deploy.py"
+sys.exit(production_deploy.main(sys.argv[2:]))""")
+            (shell.root / "wrangler.toml").write_text((ROOT / "wrangler/wrangler.toml").read_text())
+            done = shell.run(config, SHA=SHA, BUILD_ID="900-1", DEPLOY_ID=f"2026.12.25.1+{SHA[:7]}", GITHUB_ENV=str(shell.root / "env"))
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            name, path = (shell.root / "env").read_text().strip().split("=", 1)
+            (container,) = json.loads(Path(path).read_text())["env"]["production"]["containers"]
+            image = shell.root.resolve() / "image"
+            self.assertEqual((container["image"], container["image_build_context"]), (str(image / "Dockerfile"), str(image)))
+        self.assertIn('--context "$RUNNER_TEMP/image"', step("deploy-production.yml", "deploy", "Verify the payload and load its image")["run"])
+        self.assertIn(f"--config ${{{{ env.{name} }}}} ", step("deploy-production.yml", "deploy", "Deploy to production")["with"]["command"])
+        self.assertNotIn("if", config)
+        self.assertNotIn("docker build", str(job))
+
+    def test_an_admitted_approval_is_used_up_under_the_name_that_the_next_gate_counts(self):
+        """The claim is what makes an approval work once. Without it, `count_claims` finds nothing and the gate admits it again."""
+        gate = WORKFLOWS["release-gate.yml"]["jobs"]["admit"]
+        names = [s.get("name") for s in gate["steps"]]
+        self.assertEqual(names[names.index("Admit the candidate") + 1:], ["Use up the approval"], "nothing in between can end the job")
+        claim = gate["steps"][-1]
+        self.assertEqual(set(claim), {"name", "uses", "with"}, "no condition and no ignored failure")
+        self.assertRegex(claim["uses"], r"^actions/upload-artifact@[0-9a-f]{40}$")
+        self.assertTrue({"if", "continue-on-error"}.isdisjoint(gate), "a claim that fails fails the gate")
+        for component in rc.COMPONENTS:
+            facts = {"inputs.component": component, "inputs.manifest_sha256": CANDIDATE["manifest_sha256"]}
+            self.assertEqual(render(claim["with"]["name"], facts), rc.claim_name(component, CANDIDATE["manifest_sha256"]))
+        self.assertEqual((claim["with"]["path"], claim["with"]["if-no-files-found"]), ("${{ runner.temp }}/release/manifest.json", "error"))
+        self.assertGreater(claim["with"]["retention-days"], rc.MAX_LIFETIME.days, "the claim outlives every approval")
+
     def test_every_payload_is_verified_before_the_first_production_secret(self):
         for name, job in (("deploy-production.yml", "deploy"), ("deploy-music-production.yml", "production"),
                           ("deploy-music-production.yml", "staging")):
@@ -608,6 +672,38 @@ class Promotion(unittest.TestCase):
             asked = set(re.findall(r"needs\.gate\.outputs\.(\w+)", str(WORKFLOWS[name])))
             self.assertLessEqual(asked, set(returned), name)
             self.assertLessEqual(asked, set(gate["jobs"]["admit"]["outputs"]), name)
+
+    LYRICS = "vars.TWO_MUSIC_LYRICS_ENABLED"
+
+    def test_every_deploy_ships_the_approved_lyrics_setting_whatever_the_variable_says_now(self):
+        """The gate reads the repository's variable. A deploy job runs later, and its environment can hold another value."""
+        bot = step("deploy-production.yml", "deploy", "Deploy to production")["with"]["command"]
+        for approved, now in (("1", "0"), ("1", ""), ("0", "1"), ("", "1")):
+            for scope, action in (("worker", ""), ("music", "release"), ("music", "production")):
+                entry = {"action": action, "baseline": BASE, "version": OLD, "build_id": "900-1", "deploy_id": "1"}
+                admitted = rc.gate_outputs({"source_sha": SHA, "expires_at": "2999-01-01T00:00:00Z", "files": {}, "components": {scope: entry},
+                                            "settings": rc.current_settings({scope: entry}, {"TWO_MUSIC_LYRICS_ENABLED": approved})})
+                facts = {self.LYRICS: now, "needs.gate.result": "success", **{f"needs.gate.outputs.{k}": v for k, v in admitted.items()}}
+                ships = "1" if approved == "1" else "0"
+                with self.subTest(scope, action=action, approved=approved, now=now):
+                    if scope == "worker":
+                        self.assertEqual(re.findall(r"--var TWO_MUSIC_LYRICS_ENABLED:(\S*)", render(bot, facts)), [ships])
+                    else:
+                        for job in ("staging", "production"):
+                            self.assertEqual(render(step("deploy-music-production.yml", job, "Deploy")["env"]["MUSIC_LYRICS"], facts), ships, job)
+
+    def test_only_the_staging_upload_without_a_candidate_reads_the_lyrics_variable_itself(self):
+        reads = {}
+        for name, _ in rc.COMPONENTS.values():
+            for job_name, job in ({"": {k: v for k, v in WORKFLOWS[name].items() if k != "jobs"}} | WORKFLOWS[name]["jobs"]).items():
+                self.assertNotRegex(str(job), r"\bvars\s*\[|\(\s*vars\s*\)", "a read that the next line would miss")
+                if found := re.findall(r"\$\{\{[^}]*vars\.TWO_MUSIC_LYRICS_ENABLED.*?\}\}", str(job), re.I):
+                    reads[name, job_name] = len(found)
+        self.assertEqual(reads, {("deploy-music-production.yml", "staging"): 1})
+        lyrics = step("deploy-music-production.yml", "staging", "Deploy")["env"]["MUSIC_LYRICS"]
+        for now, ships in (("1", "1"), ("0", "0"), ("", "0"), ("true", "0")):
+            self.assertEqual(render(lyrics, {"needs.gate.result": "skipped", self.LYRICS: now}), ships, "action staging has no gate")
+        self.assertEqual(render(lyrics, {"needs.gate.result": "success", self.LYRICS: "1"}), "", "never the variable after a gate")
 
     def test_an_approval_is_bound_to_every_script_that_reads_what_is_live(self):
         """A changed reader has to make the candidate stale, like a changed gate does."""
@@ -768,6 +864,41 @@ print(json.dumps({{"status": "ahead"}} if "/compare/" in path else {{"branch_pol
         self.assertLess(names.index("Fetch the rollback snapshot"), names.index("Roll back to the pre-deploy Worker version and image"))
         done = simulate("deploy-production.yml", CANDIDATE, {"deploy": "failure"}, {"gate": {"worker": "true"}})
         self.assertEqual(done["rollback"], "success")
+
+    def rolls_back(self, outputs, result="failure"):
+        done = simulate("deploy-production.yml", CANDIDATE, {"deploy": result}, {"gate": {"worker": "true"}, "deploy": outputs})
+        self.assertEqual((done["deploy"], done["result"]), (result, "success"), "the result is recorded either way")
+        return done["rollback"] == "success"
+
+    def test_only_a_deploy_that_started_is_rolled_back(self):
+        """A step that refuses, fails or is cancelled before the upload changed nothing, so whatever serves now is someone else's."""
+        job = WORKFLOWS["deploy-production.yml"]["jobs"]["deploy"]
+        names = [s["name"] for s in job["steps"] if "name" in s]
+        upload = names.index("Deploy to production")
+        self.assertIn("Refuse another live version or an expired approval", names[:upload])
+        for at, name in enumerate(names[:names.index("Record the production deployment")]):
+            for result in ("failure", "cancelled"):
+                with self.subTest(name, result=result):
+                    self.assertEqual(self.rolls_back(stop_at(job, name, result), result), at >= upload)
+
+    def test_a_deploy_whose_runner_was_lost_is_still_rolled_back(self):
+        """Then no output arrives, and nobody knows whether the upload started. The rollback compares the live version itself."""
+        for result in ("failure", "cancelled"):
+            self.assertTrue(self.rolls_back({}, result))
+
+    def test_a_refused_deploy_leaves_a_manual_change_in_place(self):
+        """Someone replaces production by hand after the snapshot. The rollback job cannot tell that from this run's own upload."""
+        job = WORKFLOWS["deploy-production.yml"]["jobs"]["deploy"]
+        decide = step("deploy-production.yml", "rollback", "Decide whether the deploy changed production")
+        for name, serves, changed in (("unchanged", OLD, "false"), ("by hand, or by this run", NEW, "true")):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                shell = Shell(directory)
+                (shell.root / "snapshot").mkdir()
+                (shell.root / rc.RESTORE_SNAPSHOT).write_text(json.dumps({"has_previous": True, "serving_version": OLD}))
+                done = shell.run(decide, ACTIVE=json.dumps({"versions": [{"version_id": serves, "percentage": 100}]}))
+                self.assertEqual((done.returncode, (shell.root / "output").read_text()), (0, f"changed={changed}\n"), done.stderr)
+        self.assertFalse(self.rolls_back(stop_at(job, "Refuse another live version or an expired approval", "failure")))
+        self.assertTrue(self.rolls_back(stop_at(job, "Check /health and /readyz on the new build", "failure")))
 
     def test_only_a_finished_restore_leaves_the_proof_that_the_result_reads(self):
         rollback, result = (WORKFLOWS["deploy-production.yml"]["jobs"][name]["steps"] for name in ("rollback", "result"))

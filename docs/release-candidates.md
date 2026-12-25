@@ -92,7 +92,8 @@ could report. A rerun does not replace it.
   baseline commit, and the pull requests are exactly the approved ones. Preparation asks the same
 - `/readyz`, when it answers, names that commit too. With migrations it has to answer
 - CI on the commit, the variables, and the gate and production workflows have not changed since. A
-  drain skips the CI part only
+  drain skips the CI part only. The deploys take `TWO_MUSIC_LYRICS_ENABLED` from the approved
+  candidate, so a later change or a value set on an environment never reaches production
 - every payload file matches its digest
 - this component has not used this approval before
 - an enrolled security key signed these exact bytes for this purpose
@@ -162,7 +163,8 @@ failed, it reads the first attempt's jobs, because a job that runs again only re
 
 ## Recover
 
-- **A failed Worker deploy** rolls back in the same run, on the first attempt only. If the rollback
+- **A failed Worker deploy** rolls back in the same run, on the first attempt only. A deploy that
+  refused before its upload changed nothing, so nothing is rolled back. If the rollback
   job fails too, do not re-run it. It refuses, because its snapshot is from before that attempt and
   production may serve a later release by now, even of the same commit. Look at what production
   serves, then prepare a new candidate from there.
