@@ -14,9 +14,10 @@ RUN sed -Ei 's@http://deb.debian.org/(debian[^ ]*)@https://snapshot.debian.org/a
 ADD --checksum=sha256:7e1e3950e3b87bec716db21a7ded4521674988b97319e8a192045127e4d601a3 https://codeload.github.com/discord/libdave/tar.gz/b5463c443df74db75a713c775b09a847621e6d62 libdave.tar.gz
 ADD --checksum=sha256:7a9d6318627e548903bc65c3dc5a4de4a90290983efea9a49af8561ed3f999f5 https://codeload.github.com/cisco/mlspp/tar.gz/1cc50a124a3bc4e143a787ec934280dc70c1034d mlspp.tar.gz
 # A Welcome's ratchet tree can be tens of MiB of native nodes in a few KiB of blank
-# bytes, and a nested or JSON credential costs gigabytes or overflows the stack. The patch
-# refuses a tree past 8191 nodes and every non-basic credential (#3019); the test after
-# the build proves both.
+# bytes, a nested or JSON credential costs gigabytes or overflows the stack, and a Commit
+# of two-byte proposal references costs tens of MiB. The patch refuses a tree past 8191
+# nodes, every non-basic credential (#3019) and a Commit past 4096 proposals (#3331); the
+# test after the build proves all three.
 COPY crates/music-worker/native/mlspp-ratchet-tree-limit.patch /native-patches/
 RUN mkdir mlspp libdave \
     && tar -xf mlspp.tar.gz --strip-components=1 -C mlspp \
