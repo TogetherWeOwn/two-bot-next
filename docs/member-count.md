@@ -57,8 +57,8 @@ start usually says `afk_unverified`, because the guild has not arrived yet.
   full list of the server. The bot did not see where they were until then, so the end of
   their visit can be in the wrong room, or missing without a sign. This happens if someone
   joins, leaves, moves or mutes during a restart. It lasts until that frame is a day old,
-  or until the next restart. A frame that can be a mute is not in the numbers. A leave
-  counts as saved with a leave row of any room.
+  or until the next restart. If that frame can be a mute, it is not in the numbers. If it
+  is a leave, it counts as saved with a leave row of any room.
 
 A session that is still open is saved but not yet paired.
 

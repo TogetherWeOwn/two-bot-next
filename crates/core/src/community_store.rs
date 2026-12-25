@@ -293,9 +293,13 @@ async fn place_voice_fact(
                 &history.get(start).session_key
             });
             let measured = end_of_visit(fact, session_key, Some(started_ms));
+            // A visit can have an end from before this session, which `place` leaves out. An
+            // error here would hold up every later fact of this process.
             sqlx::query(
                 "UPDATE community_facts
-                 SET source_event_id = $2, metadata = $3, idempotency_key = $4 WHERE id = $1",
+                 SET source_event_id = $2, metadata = $3, idempotency_key = $4
+                 WHERE id = $1
+                   AND NOT EXISTS (SELECT FROM community_facts WHERE idempotency_key = $4)",
             )
             .bind(history.get(end).id)
             .bind(&measured.source_event_id)
@@ -855,6 +859,7 @@ mod tests {
     use two_bot_testsupport::TestDatabase;
 
     use super::*;
+    use crate::voice_visits::LastRows;
 
     static MIGRATIONS: Migrator = sqlx::migrate!("../cutover/migrations");
 
@@ -1146,6 +1151,65 @@ mod tests {
         .await
         .expect("voice heartbeats present");
         assert_eq!(beats.len(), 2, "both voice stream heartbeats present");
+        db.close().await.expect("drop community test database");
+    }
+
+    #[tokio::test]
+    async fn an_end_never_takes_the_key_of_another_end() {
+        let Some(db) = test_db().await else {
+            eprintln!("skipping community_store test: TWO_TEST_DATABASE_URL not set");
+            return;
+        };
+        let pool = db.pool();
+        let at = |second| format!("2026-09-02T10:00:0{second}.000Z");
+        let input = actor("human-1");
+        let end = |key: &str, ended: u8, started: Option<u8>| {
+            let seconds = started.map(|started| i64::from(ended - started));
+            let started = started.map(at);
+            voice_ended_fact(
+                GUILD,
+                &input,
+                key,
+                "voice",
+                &at(ended),
+                started.as_deref(),
+                seconds,
+                verdict("eligible_human"),
+            )
+        };
+        let (key, start) = voice_started_fact(
+            GUILD,
+            &input,
+            "voice",
+            &at(0),
+            None,
+            verdict("eligible_human"),
+        );
+        for fact in [end(&key, 1, Some(0)), start, end("unknown", 7, None)] {
+            assert!(record_fact(pool, &fact).await.expect("inserts"));
+        }
+        let rows = || async {
+            let rows: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT id, idempotency_key, metadata FROM community_facts
+                 WHERE guild_id = $1 ORDER BY id",
+            )
+            .bind(GUILD)
+            .fetch_all(pool)
+            .await
+            .expect("voice rows");
+            rows
+        };
+        let before = rows().await;
+        let seen = Seen {
+            before_session: LastRows {
+                community_facts: before[0].0,
+                ..LastRows::default()
+            },
+            ..Seen::default()
+        };
+        let own_end = end("own", 7, Some(4)).with_seen(seen);
+        assert!(!record_fact(pool, &own_end).await.expect("no key conflict"));
+        assert_eq!(rows().await, before);
         db.close().await.expect("drop community test database");
     }
 
