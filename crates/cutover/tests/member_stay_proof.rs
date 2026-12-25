@@ -563,15 +563,38 @@ async fn unverify_leaves_foreign_and_cleared_marks_untouched() {
     gateway.test_db.close().await.expect("drop the database");
 }
 
-/// Counts PostgreSQL v3 `ReadyForQuery` (`'Z'`) frames in steady state so every
-/// client-server round trip on the wire is measured directly.
+/// Counts PostgreSQL v3 `CommandComplete` (`'C'`) and non-ping `ReadyForQuery`
+/// (`'Z'`) frames in steady state, excluding `EmptyQueryResponse` (`'I'`) pool pings.
 #[tokio::test]
 async fn checkpoint_save_round_trips_stay_minimal() {
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Default)]
+    struct WireCounts {
+        commands: Vec<String>,
+        round_trips: usize,
+    }
+
+    const FAST_GROUP: &[&str] = &["BEGIN", "INSERT 0 1", "COMMIT"];
+    const ADVANCE: &[&str] = &["BEGIN", "UPDATE 1", "COMMIT"];
+    const MILESTONE_GROUP: &[&str] = &[
+        "BEGIN",
+        "LOCK TABLE",
+        "SELECT 1",
+        "SELECT 1",
+        "SELECT 1",
+        "INSERT 0 1",
+        "COMMIT",
+    ];
+    let expected = |tags: &[&str]| -> (Vec<String>, usize) {
+        (
+            tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            tags.len(),
+        )
+    };
 
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
     let test_db = TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
@@ -587,8 +610,8 @@ async fn checkpoint_save_round_trips_stay_minimal() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = listener.local_addr().unwrap().port();
-    let round_trips = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&round_trips);
+    let wire = Arc::new(Mutex::new(WireCounts::default()));
+    let shared = Arc::clone(&wire);
 
     let proxy = tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
@@ -597,7 +620,7 @@ async fn checkpoint_save_round_trips_stay_minimal() {
                 .unwrap();
             let (mut client_read, mut client_write) = client.into_split();
             let (mut server_read, mut server_write) = upstream.into_split();
-            let count = Arc::clone(&counter);
+            let counts = Arc::clone(&shared);
 
             tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
@@ -605,6 +628,7 @@ async fn checkpoint_save_round_trips_stay_minimal() {
             tokio::spawn(async move {
                 let mut header = [0_u8; 5];
                 let mut body = Vec::new();
+                let mut saw_empty_query = false;
                 while server_read.read_exact(&mut header).await.is_ok() {
                     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
                     let payload_len = usize::try_from(len).unwrap().saturating_sub(4);
@@ -612,8 +636,23 @@ async fn checkpoint_save_round_trips_stay_minimal() {
                     if server_read.read_exact(&mut body).await.is_err() {
                         break;
                     }
-                    if header[0] == b'Z' {
-                        count.fetch_add(1, Ordering::Release);
+                    match header[0] {
+                        b'C' => {
+                            let tag = std::str::from_utf8(&body)
+                                .unwrap()
+                                .trim_end_matches('\0')
+                                .to_owned();
+                            counts.lock().unwrap().commands.push(tag);
+                        }
+                        b'I' => saw_empty_query = true,
+                        b'Z' => {
+                            if saw_empty_query {
+                                saw_empty_query = false;
+                            } else {
+                                counts.lock().unwrap().round_trips += 1;
+                            }
+                        }
+                        _ => {}
                     }
                     if client_write.write_all(&header).await.is_err()
                         || client_write.write_all(&body).await.is_err()
@@ -645,7 +684,12 @@ async fn checkpoint_save_round_trips_stay_minimal() {
         resume_url: "ws://member-stay-proof".into(),
         updated_at_ms: NOON + sequence as i64,
     };
-    let take_rtts = || round_trips.swap(0, Ordering::Acquire);
+    let take_wire = || {
+        let mut guard = wire.lock().unwrap();
+        let commands = std::mem::take(&mut guard.commands);
+        let round_trips = std::mem::take(&mut guard.round_trips);
+        (commands, round_trips)
+    };
 
     let join_batch = FunnelBatch {
         events: vec![event(EventType::MemberJoin, at(1))],
@@ -675,7 +719,7 @@ async fn checkpoint_save_round_trips_stay_minimal() {
     }];
     store.commit_funnel_group(warm_milestone).await.unwrap();
 
-    take_rtts();
+    take_wire();
     let one = vec![FunnelDispatch {
         session: cursor(5),
         batch: FunnelBatch::default(),
@@ -684,7 +728,7 @@ async fn checkpoint_save_round_trips_stay_minimal() {
         store.commit_funnel_group(one).await.unwrap(),
         vec![DispatchAction::Apply]
     );
-    assert_eq!(take_rtts(), 3, "empty funnel group");
+    assert_eq!(take_wire(), expected(FAST_GROUP), "empty funnel group");
 
     let four = (6..=9)
         .map(|seq| FunnelDispatch {
@@ -696,10 +740,10 @@ async fn checkpoint_save_round_trips_stay_minimal() {
         store.commit_funnel_group(four).await.unwrap(),
         vec![DispatchAction::Apply; 4]
     );
-    assert_eq!(take_rtts(), 3, "four-event funnel group");
+    assert_eq!(take_wire(), expected(FAST_GROUP), "four-event group");
 
     assert!(store.advance(&cursor(10)).await.unwrap());
-    assert_eq!(take_rtts(), 3, "cursor advance");
+    assert_eq!(take_wire(), expected(ADVANCE), "cursor advance");
 
     let second = vec![FunnelDispatch {
         session: cursor(11),
@@ -712,7 +756,7 @@ async fn checkpoint_save_round_trips_stay_minimal() {
         store.commit_funnel_group(second).await.unwrap(),
         vec![DispatchAction::Apply]
     );
-    assert_eq!(take_rtts(), 7, "milestone funnel group");
+    assert_eq!(take_wire(), expected(MILESTONE_GROUP), "milestone group");
 
     pool.close().await;
     proxy.abort();
