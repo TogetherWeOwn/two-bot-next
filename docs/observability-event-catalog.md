@@ -537,15 +537,51 @@ continue to use `receiver_bind_failed`.
 
 | Event | Callsite (stable anchor) | Level | Fields | Meaning |
 | --- | --- | --- | --- | --- |
-| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: cumulative unanswered interactions for this responder instance | All 16 responder permits are occupied. The refused interaction sends no callback and runs no command. For a voice-room interaction, all 8 busy replies are occupied too, and each one also logs `interaction_completed` with `error_class` `voice_dropped`. |
-| `voice busy reply failed; not retried` | `crates/bot/src/voice_rooms.rs` (`VoiceResponder::refuse_busy`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `error`: the bounded `RoomHttpError` text | All 16 responder permits were occupied and Discord did not confirm the one busy reply. The command did not run. |
+| `voice responder saturated; interaction dropped without acknowledgement (sampled)` | `crates/bot/src/voice_rooms.rs` (`ResponderAdmission::record_drop`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `dropped`: calls to `record_drop` by this responder instance so far | The bot refused an interaction and attempted no busy reply. The interaction ran no command and got no callback. A voice control gets here when all 16 responder permits and all 8 busy places are taken (`voice_dropped`). A lobby control gets here when it is refused a permit and 8 refused lobby controls are already waiting or sending (`lobby_dropped`). The 16 permits need not all be taken for a lobby control. |
+| `voice busy reply failed; not retried` | `crates/bot/src/voice_rooms.rs` (`reply_busy`) | WARN | `interaction_id`: the refused interaction's snowflake as a string; `error`: the bounded `RoomHttpError` text | The bot attempted one busy reply and the attempt returned an error. The member may or may not have received the reply. The command did not run. The interaction was a refused voice control (`voice_busy`), a refused lobby control (`lobby_full`), or a lobby control that held a permit, but the send lane stayed blocked or the time to start its callback had passed (`lobby_late`). The 16 permits need not all be taken for a lobby control. |
 
-The counter increments on every unanswered interaction. The warning is sampled
+`dropped` counts only the interactions that finish as `voice_dropped` or
+`lobby_dropped`. An interaction that finishes as `voice_unsent` or `lobby_unsent` does
+not increment it, and neither does a reply that Discord did not confirm. To count
+those, use the `error_class` of `interaction_completed` and the second row's warning.
+
+Sampling applies to the first row's warning, not to the count. The bot logs that warning
 at most once per 60-second wall-clock window per responder, shared across guilds and
 interaction kinds; suppressed warnings do not extend the window. `dropped`
 is a log field, not a metrics series. No interaction token, command arguments,
 member name or response body is logged. This execution bound is distinct from
 the shared router's lane, which continues to own `/kick`.
+
+Three separate limits apply to lobby controls:
+
+- **Lobby cap.** Lobby controls may hold 12 of the 16 responder permits. The bot refuses
+  a lobby control when lobby controls hold 12 permits or when all 16 are taken.
+- **Refused lobby controls.** At most 8 refused lobby controls may wait for a busy place
+  or send their busy reply at once. The bot drops the next one (`lobby_dropped`).
+- **Busy places.** At most 8 busy replies may be in flight at once. Voice and lobby
+  controls share these places.
+
+A refused voice control takes a busy place at once or is dropped (`voice_dropped`). A
+lobby control takes a busy place only when all of these conditions hold:
+
+- The bot refused no voice control in the last 150 ms.
+- The bot refused no lobby control in the last 150 ms, or the press is at least 500 ms
+  old.
+- More than 4 places are free, or the press is at least 2 seconds old and any place is
+  free.
+
+A lobby control that holds a permit follows the same conditions if the send lane stays
+blocked or the time to start its callback has passed. It does not count toward the 8
+refused ones. Any other callback failure gets no busy reply and finishes as
+`lobby_delivery`. An admission storage failure is one example: the callback is not sent.
+
+These conditions make it more likely that a refused
+voice control finds a free place. They do not reserve one, so lobby replies can still
+hold all 8 places.
+
+A busy reply must start before the press is 2.5 seconds old. If it cannot, the bot sends
+nothing. A lobby control then finishes as `lobby_unsent`, whether or not it got a place.
+A voice control that got a place finishes as `voice_unsent`.
 
 ## Voice structured fields (gateway sink, adjacent)
 

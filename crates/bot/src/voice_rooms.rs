@@ -15232,6 +15232,12 @@ impl InteractionReplies for RoomHttp {
     }
 }
 
+/// How many of the [`VOICE_RESPONDER_MAX_IN_FLIGHT`] permits lobby controls may
+/// hold at once. A lobby control keeps its permit while it waits for the shared
+/// send lane, so a burst could otherwise hold them all and shut out voice
+/// controls, which never wait there.
+const LOBBY_MAX_IN_FLIGHT: usize = 12;
+
 /// Maximum outstanding voice interaction responder tasks, including queued tasks.
 ///
 /// Recognized voice interactions bypass the shared command router's admission
@@ -15257,12 +15263,35 @@ const VOICE_RESPONDER_MAX_IN_FLIGHT: usize = 16;
 /// router's busy lane.
 const VOICE_BUSY_MAX_IN_FLIGHT: usize = 8;
 
+/// Refused lobby controls that may hold or wait for a busy reply at once.
+const LOBBY_REFUSED_MAX: usize = VOICE_BUSY_MAX_IN_FLIGHT;
+
+/// A lobby control's busy reply waits until no voice control was refused for
+/// this long. Voice controls in the same burst then take the places first.
+const LOBBY_BUSY_YIELD: Duration = Duration::from_millis(150);
+
+/// It waits as long for other lobby controls, because voice controls may be
+/// queued behind them, but only until its press is this old.
+const LOBBY_BUSY_BURST: Duration = Duration::from_millis(500);
+
+/// Busy places a lobby control leaves free for voice controls, until its press
+/// is [`LOBBY_BUSY_LAST_CALL`] old and may use any idle one.
+const LOBBY_BUSY_LEAVES: usize = 4;
+const LOBBY_BUSY_LAST_CALL: Duration = Duration::from_secs(2);
+
+/// How often a waiting lobby control looks for a busy place.
+const BUSY_PLACE_POLL: Duration = Duration::from_millis(10);
+
+/// No busy reply starts later than this after its press.
+const REPLY_START_LIMIT: Duration =
+    Duration::from_millis(two_bot_discord::executor::RECEIPT_ADMISSION_BUDGET_MS);
+
 /// Reply to an interaction refused because its lane is full.
 pub const BUSY_REPLY: &str = "The bot is busy right now. Try again in a few seconds.";
 
 /// Seconds between saturation `warn!` lines per responder. The drop counter
-/// increments on every unanswered interaction; the warning samples the first
-/// drop in each window.
+/// increments on every [`ResponderAdmission::record_drop`] call; the warning
+/// samples the first one in each window.
 const VOICE_RESPONDER_DROP_WARN_INTERVAL_SECS: u64 = 60;
 
 /// Non-waiting admission state shared by a responder's spawned tasks: one
@@ -15273,6 +15302,16 @@ struct ResponderAdmission {
     busy: Arc<Semaphore>,
     drops: AtomicU64,
     drop_warn_last_secs: AtomicU64,
+    lobby: Arc<Semaphore>,
+    lobby_refused: Arc<Semaphore>,
+    last_refused: Mutex<LastRefused>,
+}
+
+/// When a control of each kind was last refused.
+#[derive(Default)]
+struct LastRefused {
+    voice: Option<tokio::time::Instant>,
+    lobby: Option<tokio::time::Instant>,
 }
 
 impl Default for ResponderAdmission {
@@ -15282,11 +15321,116 @@ impl Default for ResponderAdmission {
             busy: Arc::new(Semaphore::new(VOICE_BUSY_MAX_IN_FLIGHT)),
             drops: AtomicU64::new(0),
             drop_warn_last_secs: AtomicU64::new(0),
+            lobby: Arc::new(Semaphore::new(LOBBY_MAX_IN_FLIGHT)),
+            lobby_refused: Arc::new(Semaphore::new(LOBBY_REFUSED_MAX)),
+            last_refused: Mutex::default(),
         }
     }
 }
 
 impl ResponderAdmission {
+    /// A lobby control's permits: one of the lobby's share and one of the responder's.
+    fn admit_lobby(&self) -> Option<[tokio::sync::OwnedSemaphorePermit; 2]> {
+        let share = Arc::clone(&self.lobby).try_acquire_owned().ok()?;
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        Some([share, permit])
+    }
+
+    /// Answer a voice control refused at saturation, without running it. It
+    /// finishes as one failed flow whether or not a busy reply can be sent.
+    fn refuse_voice<R: InteractionReplies + 'static>(
+        &self,
+        replies: &Arc<R>,
+        interaction: &Interaction,
+        received: tokio::time::Instant,
+    ) {
+        let place = {
+            let mut last = self.last_refused.lock().expect("last refusal lock");
+            last.voice = Some(tokio::time::Instant::now());
+            Arc::clone(&self.busy).try_acquire_owned()
+        };
+        let Ok(place) = place else {
+            self.drop_refused(interaction, "voice_dropped");
+            return;
+        };
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        let (replies, interaction) = (Arc::clone(replies), interaction.clone());
+        tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
+            let classes = ["voice_busy", "voice_unsent"];
+            reply_busy(&*replies, &interaction, received, Some(place), classes).await;
+        }));
+    }
+
+    /// The same for a lobby control, which lets refused voice controls go first.
+    fn refuse_lobby<R: InteractionReplies + 'static>(
+        self: &Arc<Self>,
+        replies: &Arc<R>,
+        interaction: &Interaction,
+        received: tokio::time::Instant,
+    ) {
+        self.last_refused.lock().expect("last refusal lock").lobby =
+            Some(tokio::time::Instant::now());
+        let Ok(waiting) = Arc::clone(&self.lobby_refused).try_acquire_owned() else {
+            self.drop_refused(interaction, "lobby_dropped");
+            return;
+        };
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        let (replies, interaction) = (Arc::clone(replies), interaction.clone());
+        let admission = Arc::clone(self);
+        tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
+            let _waiting = waiting;
+            let place = admission.lobby_busy_place(received).await;
+            let classes = ["lobby_full", "lobby_unsent"];
+            reply_busy(&*replies, &interaction, received, place, classes).await;
+        }));
+    }
+
+    /// A busy place for a lobby control once voice controls leave one idle, or
+    /// none by the last moment a reply may start.
+    async fn lobby_busy_place(
+        &self,
+        received: tokio::time::Instant,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let start_by = received + REPLY_START_LIMIT;
+        loop {
+            {
+                // Held while taking a place, so a voice control refused meanwhile goes first.
+                let last = self.last_refused.lock().expect("last refusal lock");
+                let quiet = |at: Option<tokio::time::Instant>| {
+                    at.is_none_or(|at| at.elapsed() >= LOBBY_BUSY_YIELD)
+                };
+                let age = received.elapsed();
+                let leaves = if age < LOBBY_BUSY_LAST_CALL {
+                    LOBBY_BUSY_LEAVES
+                } else {
+                    0
+                };
+                if quiet(last.voice)
+                    && (quiet(last.lobby) || age >= LOBBY_BUSY_BURST)
+                    && self.busy.available_permits() > leaves
+                {
+                    if let Ok(place) = Arc::clone(&self.busy).try_acquire_owned() {
+                        return Some(place);
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= start_by {
+                return None;
+            }
+            tokio::time::sleep_until(start_by.min(now + BUSY_PLACE_POLL)).await;
+        }
+    }
+
+    /// Record a refused interaction that gets no reply.
+    fn drop_refused(&self, interaction: &Interaction, error_class: &'static str) {
+        self.record_drop(interaction.id.get());
+        let flow = two_bot_discord::flow::interaction_meta(interaction);
+        // Ready on its first poll, so the record needs no task.
+        let dropped = async { record_failure(error_class) };
+        let _ = two_bot_discord::flow::in_flow(flow, dropped).now_or_never();
+    }
+
     fn new() -> Self {
         Self::default()
     }
@@ -15315,6 +15459,28 @@ impl ResponderAdmission {
     }
 }
 
+/// One busy reply from `place`, never retried, for an interaction that will not
+/// run. It finishes as `unsent` when it has no place, or when it could only
+/// start past the limit, and then nothing is sent.
+async fn reply_busy<R: InteractionReplies>(
+    replies: &R,
+    interaction: &Interaction,
+    received: tokio::time::Instant,
+    place: Option<tokio::sync::OwnedSemaphorePermit>,
+    [busy, unsent]: [&'static str; 2],
+) {
+    if place.is_none() || received.elapsed() >= REPLY_START_LIMIT {
+        record_failure(unsent);
+        return;
+    }
+    record_failure(busy);
+    let response = with_failure_reference(ephemeral_response(BUSY_REPLY));
+    if let Err(error) = replies.respond(interaction, response).await {
+        warn!(interaction_id = interaction.id.get().to_string(), %error,
+            "voice busy reply failed; not retried");
+    }
+}
+
 /// Gateway wrapper: retain lifecycle publication, spawn command work off-loop.
 /// Discord accepts one initial callback per interaction, so a rejected or
 /// ambiguous acknowledgement must never execute a non-idempotent create.
@@ -15340,30 +15506,6 @@ where
             lobby_beacon: None,
             seeding: None,
         }
-    }
-
-    /// Answer an interaction refused at saturation, without running it. It
-    /// finishes as one failed flow whether or not a busy reply can be sent.
-    fn refuse_busy(&self, interaction: &Interaction) {
-        let flow = two_bot_discord::flow::interaction_meta(interaction);
-        let Ok(permit) = Arc::clone(&self.admission.busy).try_acquire_owned() else {
-            self.admission.record_drop(interaction.id.get());
-            // Ready on its first poll, so the record needs no task.
-            let dropped = async { record_failure("voice_dropped") };
-            let _ = two_bot_discord::flow::in_flow(flow, dropped).now_or_never();
-            return;
-        };
-        let interaction = interaction.clone();
-        let replies = Arc::clone(&self.replies);
-        tokio::spawn(two_bot_discord::flow::in_flow(flow, async move {
-            let _permit = permit;
-            record_failure("voice_busy");
-            let response = with_failure_reference(ephemeral_response(BUSY_REPLY));
-            if let Err(error) = replies.respond(&interaction, response).await {
-                warn!(interaction_id = interaction.id.get().to_string(), %error,
-                    "voice busy reply failed; not retried");
-            }
-        }));
     }
 
     /// The wrapped lifecycle runtime, for boot-owned background work (the
@@ -15642,7 +15784,13 @@ where
             });
             if let Event::InteractionCreate(created) = event {
                 if let Ok(identities) = self.runtime.command_identities.read() {
-                    if beacon.dispatch(&created.0, &identities, &self.admission, received) {
+                    if beacon.dispatch(
+                        &created.0,
+                        &identities,
+                        &self.admission,
+                        &self.replies,
+                        received,
+                    ) {
                         return;
                     }
                 }
@@ -15664,7 +15812,8 @@ where
                 return;
             }
             let Ok(permit) = Arc::clone(&self.admission.permits).try_acquire_owned() else {
-                self.refuse_busy(&created.0);
+                self.admission
+                    .refuse_voice(&self.replies, &created.0, received);
                 return;
             };
             let interaction = created.0.clone();

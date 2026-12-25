@@ -313,3 +313,29 @@ async fn a_press_above_both_limits_is_recorded_once_and_never_answered_late() {
     assert_eq!(bench.received.count(), answered as usize + 1);
     assert_eq!(bench.rooms_created(), HELD as usize + 1);
 }
+
+#[tokio::test]
+async fn a_busy_reply_first_run_after_the_start_limit_is_not_sent() {
+    let bench = Bench::new(HELD + 1).await;
+    bench.saturate().await;
+    let extra = HELD + 1..=HELD + BUSY;
+    for id in extra.clone() {
+        bench.press(id, control(id));
+    }
+    // The test runtime has one thread, so no spawned reply runs meanwhile.
+    std::thread::sleep(REPLY_START_LIMIT + Duration::from_millis(50));
+    bench
+        .until("every extra press finished", |bench| {
+            bench.lines.completions().len() >= (HELD + BUSY) as usize
+        })
+        .await;
+    let mut finished = bench.lines.completions();
+    finished.sort();
+    // The stall also outlasted the held callbacks. Only the extra presses matter here.
+    finished.retain(|(id, ..)| extra.contains(id));
+    let unsent: Vec<_> = extra
+        .map(|id| (id, "failed".to_owned(), "voice_unsent".to_owned()))
+        .collect();
+    assert_eq!(finished, unsent);
+    assert_eq!(bench.received.count(), HELD as usize, "no late callback");
+}
