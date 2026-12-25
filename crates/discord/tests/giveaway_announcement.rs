@@ -684,6 +684,37 @@ async fn a_restart_between_two_posts_finishes_the_list() {
     world.close().await;
 }
 
+/// The restart comes while `/giveaway end` checks the members, days before the
+/// deadline or during a pause. Entries are closed from then on.
+#[tokio::test]
+async fn a_restart_during_giveaway_end_only_delays_the_winners() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    for status in ["open", "paused"] {
+        world.giveaway(status).await;
+        let early = format!(
+            "UPDATE giveaways SET ends_at = now() + interval '3 days', status = '{status}'
+              WHERE id = '{status}'"
+        );
+        assert_eq!(world.run(early).await, 1);
+        let now = OffsetDateTime::now_utc();
+        let claimed = store::claim_specific(world.pool(), GUILD, status, now, now, "end").await;
+        claimed.unwrap().unwrap();
+    }
+    assert!(world.tick().await);
+    assert_eq!(world.posts(), 0, "the command may still be running");
+
+    world.pass(601).await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(1), [2]);
+    for id in ["open", "paused"] {
+        assert_eq!(world.draws(id).await.len(), 1);
+        assert!(world.announced(id).await);
+    }
+    world.close().await;
+}
+
 #[tokio::test]
 async fn winners_wait_for_as_long_as_the_bot_may_not_post() {
     let Some(world) = World::start().await else {

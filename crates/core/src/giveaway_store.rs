@@ -344,8 +344,10 @@ macro_rules! too_late {
 /// `SKIP LOCKED` lets a second ticker take another row instead of blocking.
 /// Due means `open` with `ends_at <= now`, unclaimed or holding an expired
 /// lease (`claimed_at <= reclaim_before`); the claim stamps a fresh token
-/// and `claimed_at = now`. Returns the leased row, or `None` when nothing is
-/// due. Giveaways of [`count_overdue_giveaways`] are not due.
+/// and `claimed_at = now`. An expired lease before the deadline, or on a
+/// `paused` giveaway, is a `/giveaway end` that a restart stopped, so that is
+/// due too. Returns the leased row, or `None` when nothing is due. Giveaways of
+/// [`count_overdue_giveaways`] are not due.
 pub async fn claim_due_giveaway(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -356,10 +358,15 @@ pub async fn claim_due_giveaway(
     sqlx::query_as::<_, GiveawayRow>(concat!(
         "WITH due AS (
            SELECT guild_id, id FROM giveaways
-            WHERE guild_id = $1 AND status = 'open' AND ends_at <= $2
-              AND ends_at > ",
+            WHERE guild_id = $1
+              AND CASE WHEN status = 'open' AND ends_at <= $2
+                       THEN ends_at > ",
         too_late!(),
         " AND (claim_token IS NULL OR claimed_at <= $3)
+                       ELSE status IN ('open', 'paused') AND claimed_at <= $3
+                            AND claimed_at > ",
+        too_late!(),
+        " END
             ORDER BY ends_at, id
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -367,7 +374,7 @@ pub async fn claim_due_giveaway(
          UPDATE giveaways
             SET claim_token = $4, claimed_at = $2, updated_at = $2
           WHERE (guild_id, id) IN (SELECT guild_id, id FROM due)
-            AND status = 'open' AND ends_at <= $2
+            AND status IN ('open', 'paused')
          RETURNING guild_id, id, prize, channel_id, message_id, created_by,
                    winners_count, ends_at, status, requirements_json, max_entries,
                    draw_nonce, claim_token, claimed_at, paused_at, announced_at, created_at,

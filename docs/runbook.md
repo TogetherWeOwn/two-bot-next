@@ -4621,7 +4621,9 @@ membership reads, runs the pure draw, commits one draw row and flips to drawn, t
 the giveaway message, post the winners with seed and revealed nonce, mark
 announced). Drawn-but-unannounced rows continue from the stored row and never
 re-draw, unless they are held (see below); a stale claim with a stored draw
-skips to announce. Pause
+skips to announce. If a restart stops `/giveaway end` before the deadline or
+during a pause, the tick finishes that draw once its claim is 10 minutes old.
+Until then entries stay closed and staff read `mid-draw`. Pause
 excludes a giveaway from the due scan; resume extends the deadline by the
 paused span. Rerolls append a new draw round and leave history intact. No
 winner DMs: deferred until a DM send path exists. Staging smoke: create,
