@@ -509,40 +509,6 @@ impl Drop for AckPermit {
     }
 }
 
-/// Cap on admitted in-flight RSVP work per shard runner: spawned-but-
-/// uncompleted prepares plus queued drain entries.
-const RSVP_IN_FLIGHT_LIMIT: usize = 32;
-
-/// Drop guard for the bounded RSVP admission counter
-/// (`RSVP_IN_FLIGHT_LIMIT`), in the [`AckPermit`] fail-closed shape. The
-/// permit travels with its [`AcceptedRsvp`] and releases when the serial
-/// drain completes it — including by panic unwind — so a stalled drain
-/// refuses new interactions instead of buffering them forever.
-struct RsvpPermit {
-    in_flight: Arc<AtomicUsize>,
-}
-
-impl RsvpPermit {
-    /// Admit one RSVP interaction, or `None` at capacity. A refused
-    /// admission rolls its optimistic increment back immediately; the
-    /// caller counts the refusal via `gateway_rsvp_refused`.
-    fn try_acquire(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
-        if in_flight.fetch_add(1, Ordering::AcqRel) >= RSVP_IN_FLIGHT_LIMIT {
-            in_flight.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        }
-        Some(Self {
-            in_flight: Arc::clone(in_flight),
-        })
-    }
-}
-
-impl Drop for RsvpPermit {
-    fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Dispatch-worker failures are recorded errors, never worker panics: the
 /// worker stops, already-accepted commands drain, and the runner surfaces
 /// these typed errors instead of a bare "dispatch worker failed". Database
@@ -698,75 +664,6 @@ async fn transport_replaced(state: &RwLock<GatewayState>, generation: &AtomicU64
         *state = GatewayState::Armed;
     }
     started
-}
-
-type RsvpAcknowledgement = tokio::task::JoinHandle<
-    Result<two_bot_discord::rsvp::PreparedRsvp, two_bot_discord::DiscordError>,
->;
-
-/// Completes one acknowledged command; always returns true so the checkpoint
-/// advances past it. Every acknowledgement failure — including an admission-
-/// Blocked preparation exhaustion — warns and advances: holding the cursor
-/// cannot recover the command (Discord's initial-callback window closes
-/// before any restart could replay it), while failing the worker turns one
-/// lost callback into a process-wide outage and restart loop. Do not replay
-/// uncertain effects or log interaction tokens here.
-async fn complete_acknowledgement(
-    runtime: &two_bot_discord::interactions::InteractionRuntime,
-    acknowledgement: RsvpAcknowledgement,
-) -> bool {
-    let prepared = match acknowledgement.await {
-        Ok(Ok(prepared)) => prepared,
-        Ok(Err(error)) => {
-            if error.is_admission_blocked() {
-                warn!("interaction acknowledgement blocked; advancing past lost callback");
-                return true;
-            }
-            // Do not replay uncertain effects or log interaction tokens.
-            warn!("interaction response failed; not replaying command");
-            return true;
-        }
-        Err(_) => {
-            warn!("interaction response failed; not replaying command");
-            return true;
-        }
-    };
-    if runtime.complete(prepared).await.is_err() {
-        warn!("interaction response failed; not replaying command");
-    }
-    true
-}
-
-struct AcceptedRsvp {
-    acknowledgement: RsvpAcknowledgement,
-    completed: tokio::sync::oneshot::Sender<bool>,
-    /// Admission guard: releases when the drain completes this entry, so
-    /// in-flight RSVP work stays within [`RSVP_IN_FLIGHT_LIMIT`].
-    permit: RsvpPermit,
-}
-
-/// Reception acknowledges immediately; completion stays serial and supervised
-/// even if the funnel writer fails. The dispatch backlog bounds admission.
-///
-/// The returned acknowledgement scope tracks every spawned prepare task so
-/// the bounded completion policy can cancel/join all owned drain/ack work on
-/// timeout or shard cancellation. Aborting never replays uncertain effects.
-fn start_rsvp_drain(
-    runtime: Arc<two_bot_discord::interactions::InteractionRuntime>,
-) -> (
-    tokio::sync::mpsc::UnboundedSender<AcceptedRsvp>,
-    tokio::task::JoinHandle<()>,
-    Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
-) {
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AcceptedRsvp>();
-    let task = tokio::spawn(async move {
-        while let Some(accepted) = receiver.recv().await {
-            let acknowledged = complete_acknowledgement(&runtime, accepted.acknowledgement).await;
-            let _ = accepted.completed.send(acknowledged);
-            drop(accepted.permit);
-        }
-    });
-    (sender, task, Arc::new(std::sync::Mutex::new(Vec::new())))
 }
 
 /// Cancellation fallback for the RSVP drain: aborts the owned drain and
@@ -2364,7 +2261,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     }
     let (rsvp_sender, rsvp_drain, rsvp_acks) = match interactions.as_ref() {
         Some(runtime) => {
-            let (sender, task, acks) = start_rsvp_drain(Arc::clone(runtime));
+            let (sender, task, acks) = crate::gateway_rsvp::start(Arc::clone(runtime));
             (Some(sender), Some(task), acks)
         }
         None => (None, None, Arc::new(std::sync::Mutex::new(Vec::new()))),
@@ -2374,7 +2271,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
         acks: Arc::clone(&rsvp_acks),
     };
     let receive_rsvp = rsvp_sender.clone();
-    let receive_acks = Arc::clone(&rsvp_acks);
     let tickets = runtime.as_ref().and_then(|runtime| runtime.start_tickets());
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2396,7 +2292,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_onboarding = onboarding.clone();
     let in_flight_acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let waiting_acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let behind_refresh = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let read_ahead = crate::dispatch::ReadAhead::default();
     let receive_ahead = read_ahead.clone();
@@ -2461,11 +2356,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let runtime = runtime.clone();
             let interactions = interactions.clone();
             let rsvp_sender = receive_rsvp.clone();
-            let ack_tracker = Arc::clone(&receive_acks);
             let onboarding = receive_onboarding.clone();
             let in_flight_acks = Arc::clone(&in_flight_acks);
             let waiting_acks = Arc::clone(&waiting_acks);
-            let in_flight_rsvp = Arc::clone(&in_flight_rsvp);
             let behind_refresh = Arc::clone(&behind_refresh);
             let read_ahead = receive_ahead.clone();
             let pipeline = Arc::clone(&receive_pipeline);
@@ -2528,7 +2421,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 bootstrap.take().map_or(0, |resume| resume.skipped()),
                                 !answered,
                                 read_until,
-                                in_flight_rsvp.load(Ordering::Acquire),
+                                rsvp_sender.as_ref().map_or(0, crate::gateway_rsvp::RsvpLines::unfinished),
                             );
                             disconnect_live(live.as_deref()).await;
                             transport_replaced(&state, &generation).await;
@@ -2899,8 +2792,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         if let (Some(runtime), Some(sender), Some(dispatch)) = (interactions.as_ref(), rsvp_sender.as_ref(), dispatch.as_mut()) {
                             if let Event::InteractionCreate(interaction) = &dispatch.event {
                                 let candidate = runtime.is_rsvp_candidate(&interaction.0);
+                                let old = bootstrap.is_some() || (replayed && refresh_due);
                                 let admitted = if candidate {
-                                    RsvpPermit::try_acquire(&in_flight_rsvp)
+                                    sender.admit(old)
                                 } else {
                                     None
                                 };
@@ -2918,31 +2812,28 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                                 &guild, boot, live.as_ref(),
                                             );
                                         let early = early();
-                                        let acknowledgement = tokio::spawn(async move {
-                                            let Some(early) = early else {
+                                        let expires = received_at + PRESS_MAX;
+                                        let member = interaction.author_id().map(|id| id.get());
+                                        let acknowledge = move |waited: bool| async move {
+                                            if let Some(early) = early {
+                                                if !early.await {
+                                                    return Err(two_bot_discord::DiscordError::Timeout);
+                                                }
+                                            } else if !waited {
                                                 return runtime.prepare(interaction, announcements_live).await;
-                                            };
-                                            if !early.await {
-                                                return Err(two_bot_discord::DiscordError::Timeout);
                                             }
-                                            runtime.prepare_before(interaction, announcements_live, received_at + PRESS_MAX).await
-                                        });
-                                        if let Ok(mut owned) = ack_tracker.lock() {
-                                            owned.retain(|handle| !handle.is_finished());
-                                            owned.push(acknowledgement.abort_handle());
-                                        }
-                                        let (completed, completion) = tokio::sync::oneshot::channel();
-                                        sender.send(AcceptedRsvp { acknowledgement, completed, permit })
-                                            .map_err(|_| {
-                                                sqlx::Error::InvalidArgument("interaction drain stopped".into())
-                                            })?;
+                                            runtime.prepare_before(interaction, announcements_live, expires).await
+                                        };
+                                        let press = crate::gateway_rsvp::Press { member, old, expires, acknowledge };
+                                        let completion = sender.accept(permit, press).ok_or_else(|| {
+                                            sqlx::Error::InvalidArgument("interaction drain stopped".into())
+                                        })?;
                                         // The writer waits for an RSVP to finish, except for those
                                         // read before the new session of a cold resume and any
-                                        // queued behind them: that wait would fill the queue, and
+                                        // that come before those are done: that wait would fill the queue, and
                                         // delay both the switch and what follows it.
-                                        let alone = in_flight_rsvp.load(Ordering::Acquire) == 1;
-                                        let behind = bootstrap.is_some()
-                                            || (replayed && refresh_due)
+                                        let alone = sender.unfinished() == 1;
+                                        let behind = old
                                             || (behind_refresh.load(Ordering::Acquire) && !alone);
                                         behind_refresh.store(behind, Ordering::Release);
                                         if !behind {

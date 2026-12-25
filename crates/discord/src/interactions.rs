@@ -584,6 +584,21 @@ impl InteractionRuntime {
         .await
     }
 
+    /// [`Self::complete`] for an RSVP that must not hold up others.
+    pub async fn complete_giving_way(
+        &self,
+        prepared: crate::rsvp::PreparedRsvp,
+        way: crate::rsvp::GiveWay,
+    ) -> Result<bool, crate::DiscordError> {
+        crate::rsvp::complete_rsvp_interaction(
+            prepared,
+            &self.pool,
+            &self.executor.giving_way(way),
+            self.classifier_provider(),
+        )
+        .await
+    }
+
     /// Boot sync also covers persisted-session RESUMED, which has no application
     /// payload. Resolve the identity with the shared executor before connecting,
     /// and arm this runtime's application fence from the same lookup.

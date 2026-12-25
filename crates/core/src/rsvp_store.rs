@@ -49,6 +49,45 @@ pub enum RsvpStoreError {
     CutoffTooRecent,
 }
 
+impl RsvpStoreError {
+    /// Another transaction held a lock for longer than [`LockWait`] allows. Nothing was
+    /// written.
+    #[must_use]
+    pub fn is_locked(&self) -> bool {
+        let (Self::Db(error) | Self::AuditDb(error)) = self else {
+            return false;
+        };
+        error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .is_some_and(|code| code == "55P03")
+    }
+}
+
+/// How long a write may wait for each lock. While it waits it holds locks of its own,
+/// among them that of the whole event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWait {
+    Unlimited,
+    /// For a write that nobody else may have to wait for.
+    Brief,
+}
+
+impl LockWait {
+    async fn begin(
+        self,
+        pool: &Pool<Postgres>,
+    ) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        if self == Self::Brief {
+            sqlx::query("SET LOCAL lock_timeout = '10ms'")
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(tx)
+    }
+}
+
 /// Upsert one RSVP row and report the transition (legacy `putRsvp` blind
 /// upsert, plus a locked read-back so going/interested/declined transitions
 /// are observable). Last writer wins on the row; concurrent same-key writers
@@ -93,7 +132,17 @@ pub async fn put_rsvp_with_audit(
     record: &RsvpRecord,
     audit: &RsvpAudit,
 ) -> Result<RsvpTransition, RsvpStoreError> {
-    let mut tx = pool.begin().await?;
+    put_rsvp_with_audit_waiting(pool, record, audit, LockWait::Unlimited).await
+}
+
+/// [`put_rsvp_with_audit`] with a limit on the wait for locks.
+pub async fn put_rsvp_with_audit_waiting(
+    pool: &Pool<Postgres>,
+    record: &RsvpRecord,
+    audit: &RsvpAudit,
+    lock_wait: LockWait,
+) -> Result<RsvpTransition, RsvpStoreError> {
+    let mut tx = lock_wait.begin(pool).await?;
     let previous = upsert_rsvp_row(&mut tx, record).await?;
     insert_audit_row(&mut *tx, audit)
         .await
@@ -331,7 +380,7 @@ pub async fn record_checkin(
     pool: &Pool<Postgres>,
     checkin: &CheckinWrite,
 ) -> Result<bool, RsvpStoreError> {
-    let (inserted, _) = record_checkin_inner(pool, checkin, None).await?;
+    let (inserted, _) = record_checkin_inner(pool, checkin, None, LockWait::Unlimited).await?;
     Ok(inserted)
 }
 
@@ -352,7 +401,17 @@ pub async fn record_checkin_with_audit(
     checkin: &CheckinWrite,
     audit: &RsvpAudit,
 ) -> Result<(bool, bool), RsvpStoreError> {
-    record_checkin_inner(pool, checkin, Some(audit)).await
+    record_checkin_with_audit_waiting(pool, checkin, audit, LockWait::Unlimited).await
+}
+
+/// [`record_checkin_with_audit`] with a limit on the wait for locks.
+pub async fn record_checkin_with_audit_waiting(
+    pool: &Pool<Postgres>,
+    checkin: &CheckinWrite,
+    audit: &RsvpAudit,
+    lock_wait: LockWait,
+) -> Result<(bool, bool), RsvpStoreError> {
+    record_checkin_inner(pool, checkin, Some(audit), lock_wait).await
 }
 
 /// The transactional check-in write shared by [`record_checkin`] and
@@ -363,13 +422,14 @@ async fn record_checkin_inner(
     pool: &Pool<Postgres>,
     checkin: &CheckinWrite,
     audit: Option<&RsvpAudit>,
+    lock_wait: LockWait,
 ) -> Result<(bool, bool), RsvpStoreError> {
     if !checkin.proof.writes_fact() {
         return Ok((false, false));
     }
     let key = checkin_idempotency_key(&checkin.event_occurrence_id, &checkin.member_id);
     let source = checkin_source(&checkin.event_occurrence_id);
-    let mut tx = pool.begin().await?;
+    let mut tx = lock_wait.begin(pool).await?;
     // Serialize with concurrent opt-outs: lock order matches
     // `opt_out_member`'s sorted order, and ROW EXCLUSIVE never blocks other
     // writers.
