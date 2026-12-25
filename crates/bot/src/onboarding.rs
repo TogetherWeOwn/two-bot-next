@@ -80,6 +80,10 @@ const PREVIEW_DISALLOWED_REPLY: &str = "Preview — roles not changed. I can't a
 const LANE_WAIT_MAX: Duration = Duration::from_secs(30);
 const LANE_RETRY: Duration = Duration::from_millis(50);
 
+/// How long one request of a choice waits for the send lane. It also outlasts any
+/// single request, and leaves time for the rest of the choice.
+const CHOICE_LANE_WAIT: Duration = Duration::from_secs(6);
+
 /// Values own pre-pipeline state: cache updates/removals cannot erase the
 /// pending transition or joined-at used by the asynchronous feature worker.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -590,14 +594,16 @@ impl OnboardingRuntime {
         received: tokio::time::Instant,
     ) -> bool {
         // Include executor scheduling/HTTP in one receive-relative deadline,
-        // leaving margin below Discord's three-second limit. Never retry defer.
+        // leaving margin below Discord's three-second limit. Never retry a defer
+        // that may have left. One that the busy send lane refused did not.
         matches!(
             tokio::time::timeout_at(
                 received + Duration::from_millis(2500),
-                self.executor.answer_interaction(
+                self.executor.answer_interaction_since_receipt(
                     interaction.id.get(),
                     &interaction.token,
                     &defer_ephemeral(),
+                    received,
                 ),
             )
             .await,
@@ -1162,7 +1168,7 @@ impl OnboardingRuntime {
 
     async fn start_member_roles(&self, member_id: u64) -> Result<Vec<String>, &'static str> {
         match self
-            .current_recipient(self.guild_id, member_id, None, Instant::now())
+            .current_recipient(self.guild_id, member_id, None, choice_lane_deadline())
             .await
         {
             Ok(FreshRecipient::Eligible { roles, .. }) => Ok(roles),
@@ -1294,10 +1300,7 @@ impl OnboardingRuntime {
         let guild = config.guild_id.to_string();
         let member = member_id.to_string();
         if handler == ComponentHandler::SessionPicker {
-            let access = MemberAccess::load(&self.executor, config.guild_id, member_id)
-                .await
-                .map_err(|_| RuntimeError::Member)?
-                .ok_or(RuntimeError::Member)?;
+            let access = self.choosing_member(member_id).await?;
             let channels: HashSet<_> = keys
                 .iter()
                 .filter_map(|key| session_pick_by_key(key, &config.session_picks))
@@ -1305,11 +1308,7 @@ impl OnboardingRuntime {
                 .collect();
             let mut visible = HashSet::new();
             for channel in channels {
-                if access
-                    .permits(&self.executor, channel, false)
-                    .await
-                    .map_err(|_| RuntimeError::Member)?
-                {
+                if self.choice_can_see(&access, channel).await? {
                     visible.insert(channel.to_owned());
                 }
             }
@@ -1351,11 +1350,7 @@ impl OnboardingRuntime {
         let roles = if config.gates.dry_run {
             vec![]
         } else {
-            MemberAccess::load(&self.executor, config.guild_id, member_id)
-                .await
-                .map_err(|_| RuntimeError::Member)?
-                .ok_or(RuntimeError::Member)?
-                .role_ids
+            self.choosing_member(member_id).await?.role_ids
         };
         if is_start_control(interaction) {
             if let Err(content) = self.start_member_roles(member_id).await {
@@ -1387,8 +1382,7 @@ impl OnboardingRuntime {
         let mut applied: Vec<(&str, bool)> = Vec::with_capacity(writes.len());
         for (index, (role, add)) in writes.iter().enumerate() {
             if self
-                .executor
-                .set_member_role(&guild, &member, role, *add, "member selected games")
+                .set_chosen_role(&guild, &member, role, *add)
                 .await
                 .is_err()
             {
@@ -1413,10 +1407,7 @@ impl OnboardingRuntime {
             self.reply(interaction, &outcome.reply).await?;
             return Ok(keys.is_empty() && !config.gates.dry_run);
         }
-        let access = MemberAccess::load(&self.executor, config.guild_id, member_id)
-            .await
-            .map_err(|_| RuntimeError::Member)?
-            .ok_or(RuntimeError::Member)?;
+        let access = self.choosing_member(member_id).await?;
         let mut visible = HashSet::new();
         let channels: HashSet<_> = keys
             .iter()
@@ -1428,11 +1419,7 @@ impl OnboardingRuntime {
             })
             .collect();
         for channel in channels {
-            if access
-                .permits(&self.executor, channel, false)
-                .await
-                .map_err(|_| RuntimeError::Member)?
-            {
+            if self.choice_can_see(&access, channel).await? {
                 visible.insert(channel.to_owned());
             }
         }
@@ -1461,6 +1448,50 @@ impl OnboardingRuntime {
         lock.commit().await.map_err(|_| RuntimeError::Store)?;
         self.reply(interaction, &reply).await?;
         Ok(true)
+    }
+
+    async fn choosing_member(&self, member_id: u64) -> Result<MemberAccess, RuntimeError> {
+        let wait = Some(choice_lane_deadline());
+        MemberAccess::load_by(&self.executor, self.guild_id, member_id, wait)
+            .await
+            .map_err(|_| RuntimeError::Member)?
+            .ok_or(RuntimeError::Member)
+    }
+
+    async fn choice_can_see(
+        &self,
+        access: &MemberAccess,
+        channel: &str,
+    ) -> Result<bool, RuntimeError> {
+        let wait = Some(choice_lane_deadline());
+        access
+            .permits_by(&self.executor, channel, false, wait)
+            .await
+            .map_err(|_| RuntimeError::Member)
+    }
+
+    /// One role write. Only an attempt that the busy send lane refused is repeated: it
+    /// never reached Discord.
+    async fn set_chosen_role(
+        &self,
+        guild: &str,
+        member: &str,
+        role: &str,
+        add: bool,
+    ) -> Result<(), DiscordError> {
+        let lane_deadline = choice_lane_deadline();
+        loop {
+            match self
+                .executor
+                .set_member_role(guild, member, role, add, "member selected games")
+                .await
+            {
+                Err(error) if error.is_admission_blocked() && Instant::now() < lane_deadline => {
+                    tokio::time::sleep(LANE_RETRY).await;
+                }
+                written => return written,
+            }
+        }
     }
 
     /// Preview proposed game-role changes without applying them.
@@ -1721,6 +1752,10 @@ fn reopen_kind(interaction: &Interaction, default_kind: PickerKind) -> Option<Pi
         CommandOptionValue::String(kind) if kind == "session" => Some(PickerKind::Session),
         _ => None,
     }
+}
+
+fn choice_lane_deadline() -> Instant {
+    Instant::now() + CHOICE_LANE_WAIT
 }
 
 fn welcome_delivery_disabled(config: &OnboardingConfig) -> bool {

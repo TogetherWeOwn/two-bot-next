@@ -104,6 +104,10 @@ until the durable hold allows it.
   so a slash command or a sticky does not have to wait for a whole burst of them. An
   answer that is still in line after 5 seconds is not sent and gets the same audit row.
 
+  When a member chooses games or a session, each read and each role change tries again for
+  up to six seconds. The choices of one member run one after another, in the order in which
+  the bot received them.
+
   The attempt row of a text command says how far it got:
 
   - `queued`: the bot did not try to send an answer. The bot never picks up such a row by
