@@ -67,16 +67,20 @@ const guild = new GuildMusic({
 } as unknown as DurableObjectState, env);
 const control = new MusicControl({} as ExecutionContext, env as never);
 
-const server = createServer(async (incoming, outgoing) => {
-  const chunks: Buffer[] = [];
-  for await (const chunk of incoming) chunks.push(chunk as Buffer);
-  const request = new Request(`https://two-music.internal${incoming.url}`, {
-    method: incoming.method, body: Buffer.concat(chunks),
-    headers: Object.entries(incoming.headers).flatMap(([name, value]) => typeof value === "string" ? [[name, value]] : []),
+const server = createServer((incoming, outgoing) => {
+  void (async () => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of incoming) chunks.push(chunk as Buffer);
+    const request = new Request(`https://two-music.internal${incoming.url}`, {
+      method: incoming.method, body: Buffer.concat(chunks),
+      headers: Object.entries(incoming.headers).flatMap(([name, value]) => typeof value === "string" ? [[name, value]] : []),
+    });
+    const response = await forwardControl(request, control as unknown as Fetcher, "https://two-music.internal");
+    outgoing.writeHead(response.status, Object.fromEntries(response.headers));
+    outgoing.end(Buffer.from(await response.arrayBuffer()));
+  })().catch((error: unknown) => {
+    if (!outgoing.headersSent) outgoing.writeHead(500).end(String(error));
   });
-  const response = await forwardControl(request, control as unknown as Fetcher, "https://two-music.internal");
-  outgoing.writeHead(response.status, Object.fromEntries(response.headers));
-  outgoing.end(Buffer.from(await response.arrayBuffer()));
 });
 server.listen(0, "127.0.0.1", () => {
   const address = server.address();
