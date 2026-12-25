@@ -417,17 +417,16 @@ mod tests {
         assert_eq!(result, Err("dispatch worker failed"));
     }
 
+    struct Stuck {
+        read: Arc<AtomicUsize>,
+        ran: Arc<std::sync::Mutex<Vec<usize>>>,
+        release: std::sync::mpsc::Sender<()>,
+        stop: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<Result<(), &'static str>>,
+    }
+
     /// `sent` events, all read ahead of a worker that stands still until `release`.
-    fn ahead_of_a_stuck_worker(
-        sent: usize,
-        read_ahead: ReadAhead,
-    ) -> (
-        Arc<AtomicUsize>,
-        Arc<std::sync::Mutex<Vec<usize>>>,
-        std::sync::mpsc::Sender<()>,
-        tokio::sync::oneshot::Sender<()>,
-        tokio::task::JoinHandle<Result<(), &'static str>>,
-    ) {
+    fn stuck_worker(sent: usize, read_ahead: ReadAhead) -> Stuck {
         let read = Arc::new(AtomicUsize::new(0));
         let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release, wait) = std::sync::mpsc::channel::<()>();
@@ -453,7 +452,13 @@ mod tests {
             DISPATCH_DRAIN_MAX,
             read_ahead,
         ));
-        (read, ran, release, stop, task)
+        Stuck {
+            read,
+            ran,
+            release,
+            stop,
+            task,
+        }
     }
 
     async fn reads_exactly(read: &AtomicUsize, expected: usize) {
@@ -473,7 +478,13 @@ mod tests {
         let read_ahead = ReadAhead::default();
         let reading = read_ahead.start();
         let sent = 2 * DISPATCH_READ_AHEAD;
-        let (read, ran, release, stop, task) = ahead_of_a_stuck_worker(sent, read_ahead);
+        let Stuck {
+            read,
+            ran,
+            release,
+            stop,
+            task,
+        } = stuck_worker(sent, read_ahead);
         // One runs, two are queued, and the rest is held, also without the token.
         reads_exactly(&read, 3 + DISPATCH_READ_AHEAD).await;
         drop(reading);
@@ -486,7 +497,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn without_reading_ahead_a_full_queue_holds_one_event() {
-        let (read, _, release, stop, task) = ahead_of_a_stuck_worker(100, ReadAhead::default());
+        let Stuck {
+            read,
+            release,
+            stop,
+            task,
+            ..
+        } = stuck_worker(100, ReadAhead::default());
         reads_exactly(&read, 4).await;
         stop.send(()).unwrap();
         release.send(()).unwrap();
@@ -497,7 +514,13 @@ mod tests {
     async fn a_stop_finishes_what_was_read_ahead() {
         let read_ahead = ReadAhead::default();
         let _reading = read_ahead.start();
-        let (read, ran, release, stop, task) = ahead_of_a_stuck_worker(100, read_ahead);
+        let Stuck {
+            read,
+            ran,
+            release,
+            stop,
+            task,
+        } = stuck_worker(100, read_ahead);
         reads_exactly(&read, 100).await;
         stop.send(()).unwrap();
         release.send(()).unwrap();
