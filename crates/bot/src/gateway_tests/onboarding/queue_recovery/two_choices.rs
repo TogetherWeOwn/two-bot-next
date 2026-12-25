@@ -1,0 +1,245 @@
+//! Choices that come while the bot sends something else. The send lane takes one request
+//! at a time and refuses the next one at once.
+
+use std::collections::BTreeSet;
+
+use two_bot_core::send_admission::PgSendAdmission;
+
+use super::*;
+
+/// How long Discord takes to answer. Longer than the gap that the bot leaves between two
+/// requests, so that they meet.
+const ANSWERS_IN: Duration = Duration::from_millis(150);
+
+/// Discord's side of the game picker.
+#[derive(Default)]
+struct Table {
+    acknowledged: Vec<String>,
+    /// What the bot said in the end.
+    answers: HashMap<String, String>,
+    roles: HashMap<u64, BTreeSet<String>>,
+    slow: bool,
+}
+
+impl Table {
+    fn answer(&mut self, request: &RestRequest) -> Option<ScriptedResponse> {
+        let path = request.path.strip_prefix("/api/v10").unwrap();
+        if let Some(path) = path.strip_suffix("/callback") {
+            self.acknowledged.push(path.rsplit_once('-')?.1.to_owned());
+            return Some(ScriptedResponse::status(204));
+        }
+        if let Some(path) = path.strip_suffix("/messages/@original") {
+            let id = path.rsplit_once('-')?.1.to_owned();
+            if !self.acknowledged.contains(&id) {
+                let body = json!({"code":10015,"message":"Unknown Webhook"});
+                return Some(ScriptedResponse::json(404, body));
+            }
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let said = body["content"].as_str().unwrap().to_owned();
+            self.answers.insert(id, said);
+            return Some(ScriptedResponse::json(200, json!({"id":"98"})));
+        }
+        let path = path.strip_prefix(&format!("/guilds/{}/", server()))?;
+        if path == "roles" {
+            let role = |id: &str, permissions: &str| json!({"id":id,"permissions":permissions});
+            let mut roles = vec![role(&server().to_string(), "3072"), role(BOT_ROLE, "0")];
+            roles.extend(GAME_PICKS.iter().map(|pick| role(pick.role_id, "0")));
+            return Some(ScriptedResponse::json(200, Value::Array(roles)));
+        }
+        let (id, role) = match path.strip_prefix("members/")?.split_once("/roles/") {
+            Some((id, role)) => (id, Some(role)),
+            None => (path.strip_prefix("members/")?, None),
+        };
+        let held = self.roles.get_mut(&id.parse().unwrap())?;
+        let Some(role) = role else {
+            let member = json!({"user":{"id":id,"bot":false},"roles":held,"pending":false});
+            return Some(ScriptedResponse::json(200, member));
+        };
+        if request.method == "PUT" {
+            held.insert(role.to_owned());
+        } else {
+            held.remove(role);
+        }
+        Some(ScriptedResponse::status(204))
+    }
+}
+
+fn games(keys: &[&str]) -> BTreeSet<String> {
+    let picks = GAME_PICKS.iter().filter(|pick| keys.contains(&pick.key));
+    picks.map(|pick| pick.role_id.to_owned()).collect()
+}
+
+fn choice(seq: u64, id: &str, member: u64, keys: &[&str]) -> Value {
+    let mut choice = component(seq, id, &format!("token-{id}"));
+    choice["d"]["guild_id"] = json!(server().to_string());
+    choice["d"]["authorizing_integration_owners"] = json!({"0":server().to_string()});
+    choice["d"]["member"]["user"]["id"] = json!(member.to_string());
+    choice["d"]["data"]["custom_id"] = json!(GAME_SELECT_ID);
+    choice["d"]["data"]["values"] = json!(keys);
+    choice
+}
+
+struct Picker {
+    bench: Bench,
+    table: Arc<Mutex<Table>>,
+}
+
+impl Picker {
+    async fn new(members: u64, slow: bool) -> Self {
+        let mut bench = Bench::new().await;
+        let table = Arc::new(Mutex::new(Table {
+            roles: (MEMBER..MEMBER + members)
+                .map(|member| (member, BTreeSet::new()))
+                .collect(),
+            slow,
+            ..Default::default()
+        }));
+        let (world, seen) = (bench.world.clone(), table.clone());
+        bench.mock = MockRest::with_responder(move |request| {
+            let mut table = seen.lock().unwrap();
+            let response = table
+                .answer(request)
+                .unwrap_or_else(|| answer(&world.lock().unwrap(), request));
+            if table.slow {
+                response.delayed(ANSWERS_IN)
+            } else {
+                response
+            }
+        })
+        .await;
+        Self { bench, table }
+    }
+
+    fn runtime(&self, lane: Arc<dyn SendAdmission>) -> OnboardingRuntime {
+        ensure_crypto_provider();
+        let origin = Some(self.bench.mock.origin());
+        let executor = ActionExecutor::with_admission(TOKEN.into(), origin, lane).unwrap();
+        let vars = [
+            ("DISCORD_GUILD_ID", server().to_string()),
+            ("TWO_ONBOARDING_MODE", "legacy".into()),
+        ]
+        .map(|(key, value)| (key.to_owned(), value));
+        let pool = self.bench.db.pool().clone();
+        OnboardingRuntime::new(pool, executor, &HashMap::from(vars), server(), 999).unwrap()
+    }
+
+    fn table(&self) -> std::sync::MutexGuard<'_, Table> {
+        self.table.lock().unwrap()
+    }
+
+    async fn settled(&self, runner: &mut Runner, seq: u64) -> (String, i32) {
+        tokio::select! {
+            stopped = &mut runner.task => {
+                let table = self.table();
+                panic!(
+                    "the gateway stopped: {stopped:?}; acknowledged {:?}, answered {:?}",
+                    table.acknowledged, table.answers
+                )
+            }
+            settled = self.bench.settled(seq) => settled,
+        }
+    }
+}
+
+#[tokio::test]
+async fn onboarding_queue_two_members_who_choose_at_once_both_get_their_roles() {
+    let picker = Picker::new(2, true).await;
+    let bench = &picker.bench;
+    let result = bounded_by(2 * DEADLINE, async {
+        let lane = PgSendAdmission::new(bench.db.pool().clone(), TOKEN).unwrap();
+        let (ws, mut runner) = bench.start_with(picker.runtime(Arc::new(lane))).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+
+        let (first, second) = (["shooters", "survival"], ["horror", "retro"]);
+        ws.send(choice(3, "7301", MEMBER, &first)).await;
+        ws.send(choice(4, "7302", MEMBER + 1, &second)).await;
+        for seq in [3, 4] {
+            let settled = picker.settled(&mut runner, seq).await;
+            assert_eq!(settled, ("completed".into(), 1));
+        }
+
+        {
+            let mut table = picker.table();
+            table.acknowledged.sort();
+            assert_eq!(table.acknowledged, ["7301", "7302"], "each once");
+            for id in ["7301", "7302"] {
+                assert!(
+                    table.answers[id].starts_with("Done."),
+                    "{:?}",
+                    table.answers
+                );
+            }
+            assert_eq!(table.roles[&MEMBER], games(&first));
+            assert_eq!(table.roles[&(MEMBER + 1)], games(&second));
+        }
+        let recorded = bench.recorded(EVENT_GAME_ROLES_SELECTED).await;
+        assert_eq!(recorded, [MEMBER, MEMBER + 1]);
+        runner.stop().await;
+    })
+    .await;
+    picker.bench.finish(result).await;
+}
+
+/// Both choices have to wait for the same request. The later one must still be the one
+/// that counts.
+#[tokio::test]
+async fn onboarding_queue_last_of_two_quick_choices_counts() {
+    let picker = Picker::new(1, false).await;
+    let bench = &picker.bench;
+    let result = bounded_by(3 * DEADLINE, async {
+        let lane = Arc::new(PgSendAdmission::new(bench.db.pool().clone(), TOKEN).unwrap());
+        let (ws, mut runner) = bench.start_with(picker.runtime(lane.clone())).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+
+        for round in 0..4 {
+            let seq = 3 + 2 * round;
+            let (before, after) = (format!("74{seq:02}"), format!("74{:02}", seq + 1));
+            let other_request = lane.admit().await.unwrap();
+            ws.send(choice(seq, &before, MEMBER, &["shooters"])).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ws.send(choice(seq + 1, &after, MEMBER, &["survival"]))
+                .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            other_request.complete(None).await.unwrap();
+            for seq in [seq, seq + 1] {
+                let settled = picker.settled(&mut runner, seq).await;
+                assert_eq!(settled, ("completed".into(), 1));
+            }
+            let table = picker.table();
+            assert_eq!(table.roles[&MEMBER], games(&["survival"]), "round {round}");
+        }
+        runner.stop().await;
+    })
+    .await;
+    picker.bench.finish(result).await;
+}
+
+/// Acknowledgement, three reads, the role, three reads, two channels and the answer.
+const CHOICE_REQUESTS: usize = 11;
+
+#[tokio::test]
+async fn onboarding_queue_choice_waits_when_any_of_its_requests_meets_a_busy_lane() {
+    let picker = Picker::new(CHOICE_REQUESTS as u64, false).await;
+    let result = bounded_by(3 * DEADLINE, async {
+        for held in 0..CHOICE_REQUESTS {
+            let member = MEMBER + held as u64;
+            let id = format!("75{held:02}");
+            let (_, lane) = shared_lane(&picker.bench, held..held + BUSY_ATTEMPTS);
+            let made = choice(2, &id, member, &["shooters"])["d"].take();
+            let made = OnboardingJob::Interaction(serde_json::from_value(made).unwrap());
+            let outcome = picker.runtime(lane.clone()).handle(made, RECEIPT_AT).await;
+            let table = picker.table();
+            let said = table.answers.get(&id);
+            assert!(
+                said.is_some_and(|said| said.starts_with("Done.")),
+                "request {held} met a busy lane: {outcome:?}, {said:?}"
+            );
+            assert_eq!(table.roles[&member], games(&["shooters"]));
+            assert!(lane.attempts.load(Ordering::SeqCst) >= CHOICE_REQUESTS + BUSY_ATTEMPTS);
+        }
+    })
+    .await;
+    picker.bench.finish(result).await;
+}

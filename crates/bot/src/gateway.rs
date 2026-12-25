@@ -3112,6 +3112,8 @@ async fn onboarding_queue(
     live_interactions: LiveInteractions,
     mut signals: OnboardingQueueSignals,
 ) -> Result<(), sqlx::Error> {
+    use tokio::sync::oneshot::{self, error::TryRecvError};
+
     // Claim nothing until the opening is confirmed. A cooperative shutdown
     // before Hello leaves the durable jobs for the next boot instead of waiting
     // out the drain budget. A closed sender (reception ended) waits for the
@@ -3155,6 +3157,9 @@ async fn onboarding_queue(
     // One welcome or goodbye at a time, in order. Discord takes one request at a
     // time, so a second would only starve on the send lane.
     let mut delivery = None;
+    // The end of the last choice of each member. The next one waits for it: of two choices,
+    // the later one must count.
+    let mut choosing: HashMap<_, oneshot::Receiver<()>> = HashMap::new();
     let mut queue_dirty = true;
     let mut queue_tick = tokio::time::interval(std::time::Duration::from_millis(50));
     queue_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3196,11 +3201,21 @@ async fn onboarding_queue(
                     if live.is_none() {
                         delivery = Some(saved.id);
                     }
+                    let member = live.as_ref().and_then(|live| live.interaction.author_id());
+                    let turn = member.map(|member| {
+                        let (running, ended) = oneshot::channel();
+                        choosing.retain(|_, ended| ended.try_recv() == Err(TryRecvError::Empty));
+                        (running, choosing.insert(member, ended))
+                    });
                     let runtime = Arc::clone(&runtime);
                     let generation = Arc::clone(&generation);
                     let generation_wake = Arc::clone(&signals.generation_wake);
                     let drain_began = Arc::clone(&signals.drain_began);
                     feature_jobs.spawn(async move {
+                        let (_running, earlier) = turn.unzip();
+                        if let Some(earlier) = earlier.flatten() {
+                            let _ = earlier.await;
+                        }
                         let interrupted =
                             tokio::time::timeout(std::time::Duration::from_secs(90), async {
                                 if let Some(live) = live {
