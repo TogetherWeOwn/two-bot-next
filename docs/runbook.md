@@ -4215,6 +4215,41 @@ activity can try again. A lane refusal is such a proof. The sticky first waits u
 2.5 seconds for the lane, and then tries again every five seconds without new activity.
 So does a sticky POST that got a 429, once Discord's delay is over. A 403 or another
 refusal waits for the next message.
+
+<a id="old-sticky-messages"></a>
+A repost, `/sticky-remove` and a post that lost its claim leave an old message behind. The
+same statement that replaces or removes the sticky keeps its ID in `sticky_old_messages`.
+The bot deletes that row once Discord confirms the delete or no longer knows the message.
+Until then it tries again without further chat, also after a restart:
+
+| Answer to the delete | Next try | `sticky.cleanup` in `automation_audit_log` |
+|---|---|---|
+| The lane was closed, or a 429 | After 3 seconds, then up to a minute apart. The lane stays closed for as long as Discord asked | `pending` |
+| 5xx, a timeout or a broken connection | After a minute, because such an answer closes the lane that long. Then twice as long each time, up to an hour | `pending` |
+| 403 or another refusal | After a restart, or once the bot could delete another message in the channel | `rejected` |
+
+The reason names the message and the cause. A row with `ok` follows once the message is gone.
+`SELECT * FROM sticky_old_messages` shows what is left. If a moderator deletes the message,
+the next try ends it.
+
+The bot deletes a post only if the database has confirmed that it is not the current
+sticky. If the save of a post brings an error, the bot saves it again. If that brings no
+answer either, the bot reads the sticky under a lock, and from then on a late save of that
+post changes nothing. While the database cannot be reached, the log has
+`sticky post not settled; asking again before any delete`, and both copies stay.
+
+A post that did not become the sticky locks it, so the bot does not post a third copy. This
+happens when the text changed during the post, or when the database refused the save. Then
+`delivery_uncertain` is true in `sticky_messages`:
+
+| `claim_token` | What the bot waits for |
+|---|---|
+| `orphans` and message IDs | The delete of these messages. The last one lifts the lock, also after a restart. After a 403, delete them by hand and run `/sticky` |
+| Empty, or anything else for more than a minute | An administrator. A post may be in the channel that the bot does not know, because it got no clear answer or stopped before it could save the post. Delete the newer copy by hand and run `/sticky` again |
+
+`/sticky` lifts both locks at once. Builds from before this lock do not know `orphans`: they
+keep the sticky locked until `/sticky`.
+
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 

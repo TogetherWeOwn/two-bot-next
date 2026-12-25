@@ -113,7 +113,7 @@ use two_bot_discord::{
 use two_bot_discord::{
     executor::{InteractionAck, BLOCKED_RETRY_SLEEP_MS, MODERATION_TIMEOUT_MS},
     interactions::text_response,
-    repost::{release_sticky_post, FailedPost, NotPosted},
+    repost::{release_sticky_post, FailedPost, GoneSticky, NotPosted},
 };
 
 use crate::activation::BootActivation;
@@ -123,6 +123,7 @@ use crate::db_log::{
 use crate::interaction_admission::{
     accepts_busy_reply, is_privileged, UserSlots, BUSY_REPLY, PER_USER_IN_FLIGHT,
 };
+use crate::sticky_cleanup::StickyCleanup;
 
 /// Audit-log reason for retiring the previous sticky (legacy audits carry a
 /// free-text reason; kept short — `audit_reason` caps at 512 chars).
@@ -216,6 +217,7 @@ const SATURATION_LOG_WINDOW_SECS: u64 = 60;
 #[derive(Default)]
 struct DispatchTasks {
     stopped: bool,
+    sticky_cleanup: Option<tokio::task::AbortHandle>,
     help: help_ingress::HelpTasks,
     lanes: [Vec<tokio::task::AbortHandle>; DISPATCH_LIMITS.len()],
     sticky_waits: HashMap<u64, StickyWait>,
@@ -333,6 +335,9 @@ impl Drop for CommandDispatchGuard {
             handle.abort();
         }
         tasks.sticky_waits.clear();
+        if let Some(cleanup) = tasks.sticky_cleanup.take() {
+            cleanup.abort();
+        }
         for lane in &mut tasks.lanes {
             for handle in lane.drain(..) {
                 handle.abort();
@@ -384,6 +389,7 @@ pub struct CommandRuntime {
     pub(crate) preview_deployment: OnceLock<std::collections::HashMap<String, String>>,
     tasks: Mutex<DispatchTasks>,
     giveaways: crate::giveaway_runtime::GiveawayRuntime,
+    sticky_cleanup: Arc<StickyCleanup>,
     /// Interactions admitted per member; see [`crate::interaction_admission`].
     user_slots: UserSlots,
     /// Shared self-role surface; production boot stays parked pending acceptance.
@@ -491,10 +497,13 @@ impl CommandRuntime {
         );
         let giveaways =
             crate::giveaway_runtime::GiveawayRuntime::new(pool.clone(), executor.clone());
+        let sticky_cleanup =
+            StickyCleanup::new(pool.clone(), executor.clone(), guild_id.to_string());
         Arc::new_cyclic(|weak_self| Self {
             weak_self: Weak::clone(weak_self),
             refused_stickies: tokio::sync::Mutex::new(Instant::now()),
             giveaways,
+            sticky_cleanup: Arc::new(sticky_cleanup),
             pool,
             executor,
             interactions,
@@ -889,6 +898,9 @@ impl CommandRuntime {
         received: Instant,
         observed_at: &str,
     ) -> bool {
+        if self.automations && matches!(event, Event::Ready(_) | Event::Resumed) {
+            self.run_sticky_cleanup(true);
+        }
         if self.dispatch_help(event, received) {
             return true;
         }
@@ -966,6 +978,20 @@ impl CommandRuntime {
     /// pacing lane, one governed admission for both surfaces.
     pub fn executor(&self) -> ActionExecutor {
         self.executor.clone()
+    }
+
+    fn run_sticky_cleanup(&self, bot_started: bool) {
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        if tasks.stopped {
+            return;
+        }
+        let running = tasks.sticky_cleanup.as_ref();
+        if running.is_some_and(|task| !task.is_finished()) {
+            self.sticky_cleanup.wake();
+        } else {
+            let task = tokio::spawn(Arc::clone(&self.sticky_cleanup).run(bot_started));
+            tasks.sticky_cleanup = Some(task.abort_handle());
+        }
     }
 
     fn spawn(
@@ -1205,6 +1231,12 @@ impl CommandRuntime {
     pub(crate) fn sticky_channels(&self) -> usize {
         let tasks = self.tasks.lock().expect("command task scope");
         tasks.sticky_waits.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sticky_cleanup_task(&self) -> Option<tokio::task::Id> {
+        let tasks = self.tasks.lock().expect("command task scope");
+        tasks.sticky_cleanup.as_ref().map(|task| task.id())
     }
 
     /// Test-only lane occupant: holds one slot for `duration` so the bound
@@ -2527,23 +2559,17 @@ impl CommandRuntime {
                 if message_id.parse::<u64>().is_ok_and(|id| id != 0)
                     && message_id.bytes().all(|b| b.is_ascii_digit()) =>
             {
-                match store::record_sticky_post(
-                    &self.pool,
-                    &guild_id,
-                    &channel_id,
-                    &message_id,
-                    now_millis_for_test(),
-                    &claim_token,
-                )
-                .await
+                let posted_at = now_millis_for_test();
+                match self
+                    .sticky_cleanup
+                    .save_post(&channel_id, &message_id, &claim_token, posted_at)
+                    .await
                 {
                     Ok(true) => {
                         if let Some(previous) = grant.previous_message_id {
-                            Self::log_failed_cleanup(
-                                self.executor
-                                    .delete_replaced_sticky(&channel_id, &previous, RETIRE_REASON)
-                                    .await,
-                            );
+                            let _ = self
+                                .delete_old_sticky(&channel_id, &previous, RETIRE_REASON)
+                                .await;
                         }
                         self.audit(
                             &guild_id,
@@ -2556,69 +2582,41 @@ impl CommandRuntime {
                         .await;
                         ActivityOutcome::Reposted
                     }
-                    Ok(false) => {
-                        // The claim moved on between post and record: the
-                        // replacement we just posted is an orphan (legacy
-                        // deletes exactly this, then reports held). Proven
-                        // absence keeps that shape; an unconfirmed cleanup
-                        // re-arms the fence instead of authorizing a
-                        // duplicate, and a removed row stays absent.
+                    not_saved => {
+                        // The post is a proven orphan (legacy deletes exactly
+                        // this, then reports held). The store keeps it for
+                        // cleanup and locks the sticky until it is gone, also
+                        // after an administrator reconfigure during the POST.
+                        // A removed row stays absent.
                         match self
-                            .delete_orphan(&channel_id, &message_id, &claim_token)
+                            .delete_old_sticky(&channel_id, &message_id, ORPHAN_REASON)
                             .await
                         {
-                            Ok(_) => ActivityOutcome::Held,
+                            Ok(_) => {
+                                if not_saved.is_err() {
+                                    self.audit(
+                                        &guild_id,
+                                        None,
+                                        StickyAuditAction::Run,
+                                        Some(&channel_id),
+                                        StickyAuditOutcome::PostFailed,
+                                        Some("record failed"),
+                                    )
+                                    .await;
+                                }
+                            }
                             Err(err) => {
                                 let cause = discord_class(&err);
-                                self.fence_uncertain(&guild_id, &channel_id).await;
                                 self.diagnose_uncertain(&guild_id, &channel_id, cause).await;
-                                ActivityOutcome::Held
                             }
                         }
-                    }
-                    Err(err) => {
-                        // Record failed — the post may be live but unrecorded.
-                        // Only proven orphan absence reopens the window;
-                        // anything else re-arms the fence claim-blind: an
-                        // administrator reconfigure during the POST may have
-                        // disarmed the fence the claim armed.
-                        warn!(
-                            reason = db_class(&err),
-                            "sticky record failed; confirming orphan absence"
-                        );
-                        match self
-                            .delete_orphan(&channel_id, &message_id, &claim_token)
-                            .await
-                        {
-                            Ok(not_posted) => {
-                                self.release(&guild_id, &channel_id, not_posted).await;
-                                self.audit(
-                                    &guild_id,
-                                    None,
-                                    StickyAuditAction::Run,
-                                    Some(&channel_id),
-                                    StickyAuditOutcome::PostFailed,
-                                    Some("record failed"),
-                                )
-                                .await;
-                                ActivityOutcome::Held
-                            }
-                            Err(cleanup_err) => {
-                                self.fence_uncertain(&guild_id, &channel_id).await;
-                                self.diagnose_uncertain(
-                                    &guild_id,
-                                    &channel_id,
-                                    discord_class(&cleanup_err),
-                                )
-                                .await;
-                                ActivityOutcome::Held
-                            }
-                        }
+                        ActivityOutcome::Held
                     }
                 }
             }
             Ok(_) => {
-                self.fence_uncertain(&guild_id, &channel_id).await;
+                self.fence_uncertain(&guild_id, &channel_id, &claim_token)
+                    .await;
                 self.diagnose_uncertain(&guild_id, &channel_id, "receipt_id_unusable")
                     .await;
                 ActivityOutcome::Held
@@ -2646,7 +2644,8 @@ impl CommandRuntime {
                         .await;
                     }
                 } else {
-                    self.fence_uncertain(&guild_id, &channel_id).await;
+                    self.fence_uncertain(&guild_id, &channel_id, &claim_token)
+                        .await;
                     self.diagnose_uncertain(&guild_id, &channel_id, discord_class(&err))
                         .await;
                 }
@@ -2797,8 +2796,8 @@ impl CommandRuntime {
         }
     }
 
-    /// `/sticky-remove`: delete the row → best-effort delete the previous
-    /// Discord message → audit → ephemeral confirmation. A store failure
+    /// `/sticky-remove`: delete the row → delete the previous Discord
+    /// message → audit → ephemeral confirmation. A store failure
     /// audits a `rejected` row with the `db_class` token instead.
     async fn sticky_remove(&self, interaction: &Interaction) {
         let guild_id = self.guild_id.to_string();
@@ -2813,7 +2812,8 @@ impl CommandRuntime {
                 previous_message_id,
             }) => {
                 if let Some(previous) = previous_message_id {
-                    self.delete_quiet(&channel_id, &previous, REMOVE_REASON)
+                    let _ = self
+                        .delete_old_sticky(&channel_id, &previous, REMOVE_REASON)
                         .await;
                 }
                 self.audit(
@@ -2842,6 +2842,8 @@ impl CommandRuntime {
             Err(err) => {
                 two_bot_core::interaction_scope::record_failure("sticky_store");
                 warn!(reason = db_class(&err), "sticky delete failed");
+                // If only the answer was lost, the store keeps a message to delete.
+                self.run_sticky_cleanup(false);
                 self.audit(
                     &guild_id,
                     Some(&actor_id),
@@ -3337,23 +3339,19 @@ impl CommandRuntime {
         }
     }
 
-    /// Cleanup failures are logged, never fatal (legacy swallows them the same way).
-    fn log_failed_cleanup(deleted: Result<(), DiscordError>) {
-        if let Err(err) = deleted {
-            warn!(
-                reason = discord_class(&err),
-                "sticky cleanup delete failed; continuing"
-            );
-        }
-    }
-
-    /// Best-effort message delete in one attempt.
-    async fn delete_quiet(&self, channel_id: &str, message_id: &str, reason: &str) {
-        Self::log_failed_cleanup(
-            self.executor
-                .delete_message(channel_id, message_id, reason)
-                .await,
-        );
+    /// [`StickyCleanup::delete`]. What Discord does not confirm, the cleanup task goes on with.
+    async fn delete_old_sticky(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        reason: &str,
+    ) -> Result<GoneSticky, DiscordError> {
+        let tried = self
+            .sticky_cleanup
+            .delete(channel_id, message_id, reason)
+            .await;
+        self.run_sticky_cleanup(false);
+        tried
     }
 
     /// Release this attempt's claim after a definitive outcome; failure
@@ -3368,36 +3366,16 @@ impl CommandRuntime {
         }
     }
 
-    /// Confirming orphan delete: `Err` means the orphan may still be live, and
-    /// the caller keeps or re-arms the delivery fence.
-    async fn delete_orphan(
-        &self,
-        channel_id: &str,
-        message_id: &str,
-        claim_token: &str,
-    ) -> Result<NotPosted, DiscordError> {
-        let outcome = self
-            .executor
-            .delete_unrecorded_sticky(channel_id, message_id, ORPHAN_REASON, claim_token)
-            .await;
-        if let Err(err) = &outcome {
-            warn!(
-                reason = discord_class(err),
-                "sticky orphan cleanup unconfirmed; fencing delivery"
-            );
-        }
-        outcome
-    }
-
     /// Re-arm the delivery fence on any uncertain outcome — the claim's
     /// own fence may have been disarmed by an administrator reconfigure
     /// mid-flight; a no-op when the administrator removed the row. A
     /// failed write is logged — without a claim no further post is
     /// possible until the store recovers, and the next attempt re-fences
     /// if needed.
-    async fn fence_uncertain(&self, guild_id: &str, channel_id: &str) {
+    async fn fence_uncertain(&self, guild_id: &str, channel_id: &str, claim_token: &str) {
         if let Err(err) =
-            store::mark_sticky_delivery_uncertain(&self.pool, guild_id, channel_id).await
+            store::mark_sticky_delivery_uncertain(&self.pool, guild_id, channel_id, claim_token)
+                .await
         {
             warn!(
                 reason = db_class(&err),

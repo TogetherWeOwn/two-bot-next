@@ -232,6 +232,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "music_playlists", measure: TableMeasure::Unmeasurable("private playlist names are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "music_playlist_items", measure: TableMeasure::Unmeasurable("private playlist tracks are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "sticky_messages", measure: TableMeasure::Columns(&["updated_at"]) },
+    TableSpec { table: "sticky_old_messages", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec { table: "stream_live_claims", measure: TableMeasure::Columns(&["claimed_at", "send_started_at", "delivered_at"]) },
     TableSpec { table: "ticket_transcripts", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec {

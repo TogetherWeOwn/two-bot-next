@@ -3381,13 +3381,12 @@ impl ActionExecutor {
         self.call_once_raw(req, &[200, 204]).await
     }
 
-    /// Delete one message with a proven-absence receipt, for orphan rollback
-    /// that must distinguish "gone" from "unknown" (sticky re-post): `Ok(true)`
+    /// Delete one message with a proven-absence receipt, for a sticky's old
+    /// messages, where "gone" must differ from "unknown": `Ok(true)`
     /// deleted, `Ok(false)` the message was already absent (Discord's 404
     /// proves absence, so a retry is safe), `Err` the outcome is uncertain —
     /// including rejections, which prove only that this delete did not land,
-    /// not that the orphan is gone. Retirement keeps best-effort
-    /// [`Self::delete_message`].
+    /// not that the message is gone.
     pub async fn delete_message_with_absence_receipt(
         &self,
         channel_id: &str,

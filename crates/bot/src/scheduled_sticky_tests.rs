@@ -11,6 +11,7 @@ use std::sync::{
 
 use serde_json::{json, Value};
 use tokio::time::Instant;
+use twilight_model::gateway::event::Event;
 use two_bot_core::{
     put_scheduled,
     router::RouterGates,
@@ -59,6 +60,8 @@ struct Channel {
     /// Every post the bot sent, also a failed one.
     sent: Vec<(Instant, String)>,
     deleted: Vec<u64>,
+    /// How many of the next deletes Discord answers with 429.
+    limited_deletes: usize,
     faults: HashMap<&'static str, VecDeque<Fault>>,
     answer_delay: Duration,
 }
@@ -76,6 +79,10 @@ impl Discord {
             return ScriptedResponse::json(200, json!({"id": id.to_string()}));
         };
         if request.method == "DELETE" {
+            if channel.limited_deletes > 0 {
+                channel.limited_deletes -= 1;
+                return ScriptedResponse::rate_limited(0.05, "0.05");
+            }
             let gone: u64 = path.trim_start_matches('/').parse().unwrap();
             channel.live.retain(|(id, _)| *id != gone);
             channel.deleted.push(gone);
@@ -697,6 +704,62 @@ async fn the_old_sticky_goes_although_the_lane_is_busy_at_first() {
     assert_eq!(world.discord.sent(STICKY), 1);
     assert_eq!(world.discord.deleted(), [OLD]);
     world.assert_sticky_is_last().await;
+    world.close().await;
+}
+
+/// #3657: Discord does not take the delete of the old sticky. The part of the bot that handles
+/// gateway messages deletes it later, without a message and without another tick.
+#[tokio::test]
+async fn an_old_sticky_that_could_not_be_deleted_goes_later() {
+    let world = world!(5);
+    world.bot.dispatch_remaining(&Event::Resumed);
+    let now = world.start + 10 * SECOND;
+    world.schedule(now, None).await;
+    world.discord.0.lock().unwrap().limited_deletes = 1;
+    world.tick(now).await;
+    assert_eq!(world.discord.texts(), [STICKY, EVENT, STICKY]);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(15)).await;
+    tokio::time::resume();
+    let gone = async {
+        while world.discord.deleted().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(10), gone).await;
+    gone.expect("the old sticky goes");
+    assert_eq!(world.discord.deleted(), [OLD]);
+    world.assert_sticky_is_last().await;
+    drop(world.bot.dispatch_guard());
+    world.close().await;
+}
+
+/// #3657: the database refuses to save the new sticky. The new one goes, the old one stays,
+/// and the next tick does not try again.
+#[tokio::test]
+async fn a_sticky_that_could_not_be_saved_goes_and_the_old_one_stays() {
+    let world = world!(5);
+    let now = world.start + 10 * SECOND;
+    world.schedule(now, None).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_save() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
+         CREATE TRIGGER refuse_save BEFORE UPDATE OF last_message_id ON sticky_messages
+           FOR EACH ROW EXECUTE FUNCTION refuse_save();",
+    )
+    .execute(world.db.pool())
+    .await
+    .unwrap();
+    let ticked = tick(world.db.pool(), &world.rest, GUILD_S, || now).await;
+    assert!(matches!(ticked, Err(ErrorClass::Database)), "{ticked:?}");
+    world.tick(now + 15 * SECOND).await;
+    assert_eq!(world.discord.sent(STICKY), 1);
+    assert_eq!(world.discord.texts(), [STICKY, EVENT]);
+    assert_eq!(world.discord.live()[0].0, OLD);
+    assert_eq!(world.saved().await, (Some(OLD.to_string()), false));
+    let refused = Some("scheduled_repost_refused".to_owned());
+    let audits = world.sticky_audits().await;
+    assert_eq!(audits, [("post_failed".to_owned(), refused)]);
     world.close().await;
 }
 

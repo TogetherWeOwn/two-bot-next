@@ -22,6 +22,7 @@ use crate::{
         ORPHAN_REASON, RETIRE_REASON, UNCERTAIN_DELIVERY_CODE, UNCERTAIN_DELIVERY_NEXT_ACTION,
     },
     db_log::{db_class, discord_class},
+    sticky_cleanup::StickyCleanup,
 };
 
 /// The longest cooldown that one tick waits for.
@@ -36,6 +37,7 @@ struct Ticker<'a> {
     pool: &'a PgPool,
     rest: &'a ActionExecutor,
     guild: &'a str,
+    cleanup: StickyCleanup,
     tick_started: Instant,
     started: Instant,
     started_ms: i64,
@@ -52,6 +54,7 @@ pub(crate) async fn repost_buried(
         pool,
         rest,
         guild,
+        cleanup: StickyCleanup::new(pool.clone(), rest.clone(), guild.to_owned()),
         tick_started,
         started: Instant::now(),
         started_ms: clock() as i64,
@@ -111,46 +114,34 @@ impl Ticker<'_> {
         let id = match posted.await {
             Ok(id) if is_message_id(&id) => id,
             Ok(_) => {
-                self.lock(channel, "receipt_id_unusable").await;
+                self.lock(channel, &claim, "receipt_id_unusable").await;
                 return Ok(());
             }
             Err(FailedPost { error, not_posted }) => {
                 match not_posted {
                     Some(proof) => self.release(channel, proof, &error).await,
-                    None => self.lock(channel, discord_class(&error)).await,
+                    None => self.lock(channel, &claim, discord_class(&error)).await,
                 }
                 return Ok(());
             }
         };
-        let now = self.now_ms();
-        let recorded = store::record_sticky_post(pool, guild, channel, &id, now, &claim).await;
-        if let Ok(true) = recorded {
+        let posted_at = self.now_ms();
+        let saved = self.cleanup.save_post(channel, &id, &claim, posted_at);
+        let saved = saved.await;
+        if let Ok(true) = saved {
             if let Some(previous) = grant.previous_message_id {
-                let retired = self
-                    .rest
-                    .delete_replaced_sticky(channel, &previous, RETIRE_REASON);
-                if let Err(error) = retired.await {
-                    tracing::warn!(
-                        reason = discord_class(&error),
-                        "sticky cleanup delete failed; continuing"
-                    );
-                }
+                let _ = self.cleanup.delete(channel, &previous, RETIRE_REASON).await;
             }
             self.audit(channel, StickyAuditOutcome::Ok, None).await;
             return Ok(());
         }
-        let orphan = self
-            .rest
-            .delete_unrecorded_sticky(channel, &id, ORPHAN_REASON, &claim);
-        match (orphan.await, recorded) {
-            (Err(error), _) => self.lock(channel, discord_class(&error)).await,
-            (Ok(_), Ok(_)) => {}
-            (Ok(proof), Err(error)) => {
-                release_sticky_post(pool, guild, channel, proof).await?;
-                self.audit(channel, StickyAuditOutcome::PostFailed, Some(REFUSED))
-                    .await;
-                return Err(error);
-            }
+        // The store keeps this post for cleanup and locks the sticky until it is gone.
+        if let Err(error) = self.cleanup.delete(channel, &id, ORPHAN_REASON).await {
+            self.report_lock(channel, discord_class(&error)).await;
+        } else if let Err(error) = saved {
+            self.audit(channel, StickyAuditOutcome::PostFailed, Some(REFUSED))
+                .await;
+            return Err(error);
         }
         Ok(())
     }
@@ -175,14 +166,20 @@ impl Ticker<'_> {
         }
     }
 
-    async fn lock(&self, channel: &str, cause: &str) {
-        let locked = store::mark_sticky_delivery_uncertain(self.pool, self.guild, channel).await;
+    /// The post under `claim` may be in the channel, and the bot does not know it.
+    async fn lock(&self, channel: &str, claim: &str, cause: &str) {
+        let locked =
+            store::mark_sticky_delivery_uncertain(self.pool, self.guild, channel, claim).await;
         if let Err(error) = locked {
             tracing::warn!(
                 reason = db_class(&error),
                 "sticky uncertainty fence write failed; orphan may be live"
             );
         }
+        self.report_lock(channel, cause).await;
+    }
+
+    async fn report_lock(&self, channel: &str, cause: &str) {
         tracing::warn!(
             code = UNCERTAIN_DELIVERY_CODE,
             retryable = false,
