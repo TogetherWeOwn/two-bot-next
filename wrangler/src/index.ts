@@ -62,7 +62,6 @@ import {
   ACTIONS_PATH,
   CONTAINER_MARKER,
   CONTAINER_MARKER_VALUE,
-  FORWARDING_DEADLINE_HEADER,
   FORWARDING_TIMEOUT_HEADER,
   LIVE_SNAPSHOT_DISPATCH_HEADER,
   RECEIVER_BIND,
@@ -71,6 +70,7 @@ import {
   SIGNING_HEADERS,
   allowlistedHeaders,
   boundRead,
+  callerDeadline,
   envelope,
   forwardRequest,
   handleActionsIngress,
@@ -80,6 +80,7 @@ import {
   readBody,
   receiverEnabled,
   relayReceiverResponse,
+  remainingTime,
   webJobsSigning,
   type IngressEnv,
 } from "./internal-actions.ts";
@@ -473,19 +474,6 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 
 function releaseBody(response: Response): void {
   void response.body?.cancel().catch(() => {});
-}
-
-/**
- * Aborts at `deadline`. Call it inside the ownership gate: a timer made before
- * the gate opens cannot fire until the gate closes.
- */
-function remainingTime(deadline: number): AbortSignal {
-  return AbortSignal.timeout(Math.max(0, deadline - Date.now()));
-}
-
-/** The request may have waited for the object since the Worker set its deadline. */
-function callerDeadline(request: Request, budget: number): number {
-  return Math.min(Number(request.headers.get(FORWARDING_DEADLINE_HEADER)) || Infinity, Date.now() + budget);
 }
 
 function unavailable(requestId: string, timedOut: boolean): Response {
@@ -1051,7 +1039,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   ): Promise<Response> {
     const container = bot.ctx.container;
     return handleLiveSnapshotRelay(request, clientKey, scope, {
-      whileOwned: (operation) => bot.owned(operation),
+      whileOwned: (operation, lapsed) => bot.owned(operation, lapsed),
       fence: bot.ownership,
       deploymentId: bot.id(),
       stampedDeploymentId,
@@ -1581,7 +1569,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
       const container = this.ctx.container;
       if (lapsed() || !container?.running) return new Response(null, { status: 503 });
-      return relayControl((sent) => container.getTcpPort(this.defaultPort).fetch(sent), forward, signal);
+      const gated = remainingTime(deadline);
+      return relayControl((sent) => container.getTcpPort(this.defaultPort).fetch(sent), new Request(forward, { signal: gated }), gated);
     }, lapsed).catch((error: unknown) => {
       refused(error);
       return new Response(null, { status: 503 });

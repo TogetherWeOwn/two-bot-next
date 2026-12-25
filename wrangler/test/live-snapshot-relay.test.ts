@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MAX_BODY_BYTES, relayReceiverResponse } from "../src/internal-actions.ts";
+import { FORWARDING_DEADLINE_HEADER, MAX_BODY_BYTES, relayReceiverResponse } from "../src/internal-actions.ts";
 import {
   handleLiveSnapshotRelay, LIVE_SNAPSHOT_BYTES, LIVE_SNAPSHOT_TIMEOUT_MS,
 } from "../src/live-snapshot-relay.ts";
@@ -85,7 +85,7 @@ test("snapshot refuses invalid, oversize and unavailable peers without logging p
 test("snapshot deadline bounds a stalled reply and ordinary actions still require their envelope", { timeout: 1_000 }, async (t) => {
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", (ms: number) => {
-    assert.equal(ms, LIVE_SNAPSHOT_TIMEOUT_MS);
+    assert.ok(ms > LIVE_SNAPSHOT_TIMEOUT_MS - 1_000 && ms <= LIVE_SNAPSHOT_TIMEOUT_MS, String(ms));
     return timeout(25);
   });
   // Retain a referenced timer so Node waits for the unref'ed AbortSignal timer.
@@ -93,7 +93,11 @@ test("snapshot deadline bounds a stalled reply and ordinary actions still requir
   try {
     const peer = receiver(async () => new Response(stalledBody(), { headers: { "content-type": "application/json" } }));
     assert.equal((await handleLiveSnapshotRelay(stalledUpload(), "fixture-stall", scope, peer)).status, 408);
-    assert.equal((await handleLiveSnapshotRelay(request(), "fixture-stall", scope, peer)).status, 503);
+    const later = request();
+    later.headers.set(FORWARDING_DEADLINE_HEADER, String(Date.now() + 60_000));
+    const stalled = await handleLiveSnapshotRelay(later, "fixture-stall", scope, peer);
+    assert.equal(stalled.status, 504);
+    assert.equal((await stalled.json()).error.code, "upstream_timeout");
   } finally {
     clearTimeout(keepAlive);
   }
@@ -101,4 +105,40 @@ test("snapshot deadline bounds a stalled reply and ordinary actions still requir
   assert.equal((await relayReceiverResponse(Response.json(snapshot), requestId)).status, 503);
   const ordinary = { ok: true, request_id: requestId, result: { changed: false } };
   assert.deepEqual(await (await relayReceiverResponse(Response.json(ordinary), requestId)).json(), ordinary);
+});
+
+test("a snapshot whose deadline passes during the ownership check is never sent", async (t) => {
+  const now = Date.now;
+  let forwarded = 0;
+  const peer = receiver(async () => { forwarded++; return Response.json(snapshot); });
+  // The clock is past the deadline before the timer fires.
+  const slow = { ...peer, fence: { require: async (...args: Parameters<typeof peer.fence.require>) => {
+    const owner = await peer.fence.require(...args);
+    t.mock.method(Date, "now", () => now() + LIVE_SNAPSHOT_TIMEOUT_MS);
+    return owner;
+  } } };
+  const reply = await handleLiveSnapshotRelay(request(), "fixture-ownership", scope, slow);
+  assert.equal(reply.status, 504);
+  assert.equal((await reply.json()).error.code, "upstream_timeout");
+  assert.equal(forwarded, 0);
+});
+
+test("a snapshot whose deadline passes while it waits is never sent", async () => {
+  let forwarded = 0;
+  const peer = receiver(async () => { forwarded++; return Response.json(snapshot); });
+  const queued = { ...peer, async whileOwned<T>(run: () => Promise<T>, lapsed: () => boolean): Promise<T> {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    if (lapsed()) throw new Error("deadline_expired");
+    return peer.whileOwned(run);
+  } };
+  for (const [left, adapter] of [[-1, peer], [30, queued]] as const) {
+    const inbound = request();
+    inbound.headers.set(FORWARDING_DEADLINE_HEADER, String(Date.now() + left));
+    const reply = await handleLiveSnapshotRelay(inbound, "fixture-expired", scope, adapter);
+    assert.equal(reply.status, 504);
+    assert.deepEqual((await reply.json()).error, { code: "upstream_timeout", message: "request refused", retryable: true });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(forwarded, 0, "the caller is answered first; nothing is sent once the gate opens either");
+  assert.equal((await handleLiveSnapshotRelay(request(), "fixture-expired", scope, queued)).status, 200);
 });
