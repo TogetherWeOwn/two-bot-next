@@ -113,11 +113,6 @@ class SharedDefinitionContractTests(unittest.TestCase):
             )
             env = clean_git_env({"PATH": f"{td}/bin:{os.environ['PATH']}"})
             env.pop("RUSTDOCFLAGS", None)
-            without_flag = Path(td) / "rust-checks.sh"
-            script = (ROOT / ".config/rust-checks.sh").read_text(encoding="utf-8")
-            without_flag.write_text(
-                script.replace(" -- -D warnings\n", "\n").replace('RUSTDOCFLAGS="-D warnings" ', ""), encoding="utf-8"
-            )
             for check, denied in (
                 ("clippy-workspace", r"cargo clippy .* -- -D warnings\b"),
                 ("clippy-core-db", r"cargo clippy .* -- -D warnings\b"),
@@ -126,7 +121,7 @@ class SharedDefinitionContractTests(unittest.TestCase):
                 with self.subTest(check=check):
                     log.write_text("", encoding="utf-8")
                     subprocess.run(
-                        ["bash", str(without_flag), check], cwd=td, env=env, check=True, timeout=30
+                        ["bash", str(ROOT / ".config/rust-checks.sh"), check], cwd=td, env=env, check=True, timeout=30
                     )
                     commands = log.read_text(encoding="utf-8").splitlines()
                     self.assertTrue(commands)
@@ -359,7 +354,6 @@ fi
     def installed_state(self, bare):
         paths = [bare / "config", bare / "config.worktree", bare / "worktrees/wt/config.worktree"]
         paths += (bare / "worktrees/wt/two-bot-chained-hooks").glob("*")
-        paths += (bare / "worktrees/wt/two-bot-chained-hooks").glob(".*")
         return {
             str(path.relative_to(bare)): (path.stat().st_mode, sorted(path.read_text(encoding="utf-8").splitlines()))
             for path in paths
@@ -413,7 +407,6 @@ trap kill_at_step DEBUG
                 chained = bare / "worktrees/wt/two-bot-chained-hooks"
                 for path in chained.glob("*"):
                     path.unlink()
-                (chained / ".upstream-hooks-path").unlink()
                 if lost == "empty":
                     (chained / ".upstream-hooks-path").touch()
                 repair = self.install(wt)

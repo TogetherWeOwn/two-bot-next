@@ -3,6 +3,17 @@ set -euo pipefail
 
 if [ "${1:-}" = "--push" ]; then
   shift
+elif [ ! -t 0 ] && [ -z "${TWO_BOT_PREPUSH_REMOTE:-}" ] && [[ " $* " != *" --commit "* ]] \
+  && { [ "$#" -lt 2 ] || [[ "$1" == --* ]]; }; then
+  # Git always passes the remote's name and URL, so someone ran this by hand. With both, or
+  # with --push, no updates means that everything is up to date.
+  updates="$(cat)"
+  if [ -z "$updates" ]; then
+    echo "Nothing was checked: no terminal and no pushed refs on stdin." >&2
+    echo "To check a commit by hand, run: scripts/prepush --commit HEAD" >&2
+    exit 2
+  fi
+  exec <<< "$updates"
 fi
 if [ "$#" -eq 0 ] && [ -n "${TWO_BOT_PREPUSH_REMOTE:-}" ]; then
   set -- "$TWO_BOT_PREPUSH_REMOTE"
