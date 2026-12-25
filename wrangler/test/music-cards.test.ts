@@ -1117,6 +1117,80 @@ for (const count of [0, 230]) {
   });
 }
 
+/** An ended card with a queue to restore, in a channel whose deletes Discord answers with `deletion`. */
+async function endedCard(t: TestContext, deletion: number, enqueue: (run: { music: GuildMusic }) => Promise<number>) {
+  const USER = "500000000000000001", SONG = "10000000-0000-4000-8000-000000000001";
+  const start = String((1n << 10n) | (1n << 16n) | (1n << 20n) | (1n << 31n));
+  const started: string[] = [];
+  const lookup = { ms: 0 };
+  const run = setup(t, discord(({ method, path }) => {
+    if (path === `/guilds/${GUILD}/voice-states/${USER}`) {
+      run.time.now += lookup.ms;
+      return Response.json({ user_id: USER, channel_id: CHANNEL });
+    }
+    if (path === `/guilds/${GUILD}`) return Response.json({ owner_id: OTHER_BOT, roles: [{ id: GUILD, permissions: start }] });
+    if (path === `/guilds/${GUILD}/members/${USER}`) return Response.json({ roles: [] });
+    if (path === `/channels/${CHANNEL}/messages/${ID}`) {
+      return method === "DELETE" ? new Response(null, { status: deletion }) : Response.json(card(ID, BOT, MARKER));
+    }
+    if (path.startsWith(`/channels/${CHANNEL}/messages?`)) return Response.json([]);
+  }), undefined, {
+    NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
+    MUSIC_BOT: { getByName: () => ({
+      enqueue: async () => (started.push("restore"), enqueue(run)), join: async () => (started.push("join"), 204),
+    }) },
+  });
+  const { music, time } = run;
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 1, MARKER);
+  await music.cardSettled(1, 1, MARKER, ID);
+  const body = { components: [{ type: 2, custom_id: `twm:${MARKER}:4:restore` }] };
+  assert.equal((await music.publishCard(1, 1, { marker: MARKER, create: false, body, fallback: null, restore: [[SONG, 1000]] })).status, 204);
+  await music.release(1, 1);
+  let presses = 0;
+  const press = (action: string) => music.press({ id: String(++presses), until: time.now + MINUTE, identity: 1, guild: GUILD,
+    channel: CHANNEL, message: ID, user: USER, roles: [], permissions: String(1n << 5n), customId: `twm:${MARKER}:4:${action}` });
+  return { ...run, started, lookup, press };
+}
+
+test("an ended card's buttons stop at ten minutes even while Discord refuses to delete it", async (t) => {
+  const { time, fire, press, started, calls, music } = await endedCard(t, 500, async () => 503);
+  const ended = time.now;
+  time.now = ended + ENDED_CARD_MS - 1;
+  assert.match(String(await press("restore")), /Try again/);
+  assert.deepEqual(started.splice(0), ["restore"], "a failed press keeps the buttons until then");
+  time.now = ended + ENDED_CARD_MS;
+  await fire();
+  assert.deepEqual(deletes(calls), [ID]);
+  for (const action of ["restore", "autoplay", "join"]) assert.equal(await press(action), ENDED, action);
+  assert.deepEqual(started, []);
+  assert.equal((await music.settings()).autoplay_mode, "off");
+});
+
+test("an ended card whose ten minutes run out during the voice lookup starts nothing", async (t) => {
+  const { time, press, started, lookup } = await endedCard(t, 204, async () => 204);
+  time.now += ENDED_CARD_MS - 1;
+  lookup.ms = 1;
+  assert.equal(await press("restore"), ENDED);
+  assert.deepEqual(started, []);
+});
+
+for (const [deletion, outcome] of [[204, "is deleted"], [500, "stays refused while Discord keeps it"]] as const) {
+  test(`an ended card whose press fails after a new card began ${outcome}`, async (t) => {
+    const { fire, press, started, calls, cards } = await endedCard(t, deletion, async ({ music }) => {
+      assert.equal(await music.cardBegin(1, 2, NEWER), true);
+      return 503;
+    });
+    assert.match(String(await press("restore")), /Try again/);
+    assert.deepEqual(started.splice(0), ["restore"]);
+    for (const action of ["restore", "autoplay", "join"]) assert.equal(await press(action), ENDED, action);
+    assert.deepEqual(started, [], "the new player is left alone");
+    await fire();
+    assert.deepEqual(deletes(calls), [ID], "the old card goes at once, not after its ten minutes");
+    assert.ok(cards().some(({ marker }) => marker === NEWER));
+  });
+}
+
 test("an empty last page is read by each record, never more often than without sharing", async (t) => {
   for (const [count, reads] of [
     [0, [10, 60]], // quiet: five records, two passes, one page each
