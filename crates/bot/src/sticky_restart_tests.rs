@@ -121,11 +121,11 @@ async fn a_stopped_bot_looks_no_more() {
     world.end(&["rules"], 0).await;
 }
 
-/// When Discord confirms the connection of the new process.
+/// When Discord confirms the connection of the new process, seen from the replay.
 enum Confirmed {
-    AfterTheReplay,
-    DuringTheReplay,
-    BeforeTheReplay,
+    After,
+    During,
+    Before,
 }
 
 /// The stopped bot missed a message in each channel. Discord replays only one of them.
@@ -138,15 +138,15 @@ async fn both_stickies_move(confirmed: Confirmed) {
     let replayed = world.bot.on_message(&missed);
     let confirm = || world.bot.dispatch_remaining(&Event::Resumed);
     match confirmed {
-        Confirmed::AfterTheReplay => {
+        Confirmed::After => {
             assert_eq!(replayed.await, ActivityOutcome::Reposted);
             assert!(world.bot.sticky_cleanup_task().is_some());
             confirm();
         }
-        Confirmed::DuringTheReplay => {
+        Confirmed::During => {
             tokio::join!(replayed, async { confirm() });
         }
-        Confirmed::BeforeTheReplay => {
+        Confirmed::Before => {
             confirm();
             replayed.await;
         }
@@ -164,17 +164,17 @@ async fn both_stickies_move(confirmed: Confirmed) {
 
 #[tokio::test]
 async fn both_stickies_move_if_the_replay_comes_first() {
-    both_stickies_move(Confirmed::AfterTheReplay).await;
+    both_stickies_move(Confirmed::After).await;
 }
 
 #[tokio::test]
 async fn both_stickies_move_if_the_replay_comes_at_the_same_time() {
-    both_stickies_move(Confirmed::DuringTheReplay).await;
+    both_stickies_move(Confirmed::During).await;
 }
 
 #[tokio::test]
 async fn both_stickies_move_if_the_replay_comes_last() {
-    both_stickies_move(Confirmed::BeforeTheReplay).await;
+    both_stickies_move(Confirmed::Before).await;
 }
 
 /// A bot that starts tries refused deletes again. One in the channel of the replayed message
