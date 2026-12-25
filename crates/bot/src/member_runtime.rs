@@ -70,6 +70,9 @@ const SWEEP_TIMEOUT: Duration = Duration::from_secs(180);
 /// Safe reply when facts, store or reconciliation reads fail — never leak
 /// REST/SQL internals to Discord.
 const FAILURE_REPLY: &str = "Moderation command failed; try again.";
+/// Reply when the store failed after the action may already be saved or applied.
+/// A retry is a new request, so it could add a second warning.
+const UNRECORDED_REPLY: &str = "The bot could not confirm that this action was saved. It may already have been applied. Check /moderation-recent before you try again.";
 /// Reply when kick/timeout/warn names a user with no guild membership. Bans
 /// tolerate absent members (Discord bans by id); the other verbs need one.
 const NO_MEMBER_REPLY: &str = "That member is not in this server.";
@@ -918,6 +921,7 @@ fn error_text(err: MemberError) -> String {
         }
         MemberError::Discord(_) => UNCERTAIN_REPLY.to_owned(),
         MemberError::TargetNotMember => NO_MEMBER_REPLY.to_owned(),
+        MemberError::Store(err) if err.is_possibly_applied() => UNRECORDED_REPLY.to_owned(),
         MemberError::Store(_)
         | MemberError::BotIdentityUnknown
         | MemberError::AuthorityUnavailable => FAILURE_REPLY.to_owned(),
