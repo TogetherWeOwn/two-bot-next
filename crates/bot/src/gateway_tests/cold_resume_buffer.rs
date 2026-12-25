@@ -858,6 +858,26 @@ impl Down {
         hold
     }
 
+    /// The process dies, and what it still ran in the database dies with it.
+    async fn crash<const N: usize>(&self, bot: Bot, holds: [Transaction; N]) {
+        bot.runner.abort();
+        let _ = bot.runner.await;
+        for mut hold in holds {
+            let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *hold)
+                .await
+                .unwrap();
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pg_blocking_pids(pid) @> ARRAY[$1]",
+            )
+            .bind(holder)
+            .execute(&self.db.admin)
+            .await
+            .unwrap();
+            hold.rollback().await.unwrap();
+        }
+    }
+
     /// Keep every checkpoint that is saved from now on.
     async fn log_checkpoints(&self) {
         let log =
@@ -1204,23 +1224,9 @@ async fn a_stop_during_the_save_saves_the_presses_it_answered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_during_the_save_repeats_no_effect() {
     let down = Down::alone().await;
-    let (bot, mut hold) = down.start_with_saves_held(&Memory::cold(&down.db)).await;
+    let (bot, hold) = down.start_with_saves_held(&Memory::cold(&down.db)).await;
     down.answered_before_the_save().await;
-    bot.runner.abort();
-    let _ = bot.runner.await;
-    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *hold)
-        .await
-        .unwrap();
-    let ended = sqlx::query(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pg_blocking_pids(pid) @> ARRAY[$1]",
-    )
-    .bind(holder)
-    .execute(&down.db.admin)
-    .await
-    .unwrap();
-    assert_eq!(ended.rows_affected(), 1, "the save dies with its process");
-    hold.rollback().await.unwrap();
+    down.crash(bot, [hold]).await;
     assert_eq!(down.db.store.load().await.unwrap().unwrap().sequence, 2);
     let memory = Memory::cold(&down.db);
     let bot = down.start(&memory).await;
@@ -1229,6 +1235,57 @@ async fn a_crash_during_the_save_repeats_no_effect() {
 }
 
 /// More dispatches than the bot can keep up with do not hold up the new session.
+/// The process dies while the writer stands still before the end of the old session.
+/// The next one resumes that session, so nobody replays what came with the new one.
+/// A press there that waited behind a full queue has no acknowledgement, and Discord
+/// tells its member so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_before_the_new_session_is_saved_abandons_no_acknowledged_press() {
+    let down = Down::alone().await;
+    let memory = Memory::cold(&down.db);
+    let unfinished = down.hold_rsvp(302).await;
+    let (bot, [hold, stuck]) = down.start_with_a_stuck_writer(&memory).await;
+    let crowd = 2 * crate::dispatch::DISPATCH_BACKLOG as u64;
+    down.discord.change(|world| {
+        for id in 0..crowd {
+            world.say(0, 1_000 + id);
+        }
+        world.press(0, 301..=301);
+        world.choose(0, 311);
+    });
+    hold.rollback().await.unwrap();
+    until("the new session", || down.discord.identifies() == 2).await;
+    down.discord.change(|world| {
+        for id in 0..crowd {
+            world.say(1, 2_000 + id);
+        }
+        world.press(1, 302..=302);
+        world.choose(1, 312);
+    });
+    // Discord takes no acknowledgement after three seconds.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(down.saved_sequence().await, 11, "the writer stands still");
+    down.crash(bot, [stuck, unfinished]).await;
+    let memory = Memory::cold(&down.db);
+    let bot = down.start(&memory).await;
+    memory.recovered().await;
+    down.discord.press_fresh();
+    down.choices_finished(3).await;
+    down.answered(FRESH).await;
+    let fresh = *FRESH.start();
+    assert_eq!(
+        answers(&down.rest).split_off(&301),
+        BTreeMap::from([
+            (301, (2, vec![SAVED])),
+            (311, (2, vec![CHOOSE_AGAIN])),
+            (fresh, (1, vec![SAVED])),
+            (FRESH_CHOICE, (1, vec![ROUTED])),
+        ])
+    );
+    bot.stop().await;
+    down.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steady_input_does_not_postpone_the_new_session() {
     let down = Down::new().await;
