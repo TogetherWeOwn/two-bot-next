@@ -3648,18 +3648,27 @@ reason `dispatch I/O deadline exceeded`. What happens to member presses:
   snapshot is saved and the queue is empty, a full queue does not pause reading: the
   bot holds up to 1,024 more events, in order and in memory. Voice waits until
   everything before that snapshot is saved, so at most 256 events after the resume go
-  first, not counting presses and presence updates. Beyond that, or after 1.5 seconds,
-  the bot answers only presses, for at most one second more, and skips the rest:
-  `gateway_refresh_lost_events` gives the number, and
-  `two_bot_gateway_missed_events_total` counts it. What members do between the two
+  first, not counting presses and presence updates. Beyond that, or 1.5 seconds after
+  the bot saw that the resume was saved, whichever comes first, it answers only presses
+  and skips the rest. It opens the new session once Discord marks the end, and at the
+  latest 2.5 seconds after it saw that save, however early it began to skip.
+  `gateway_refresh_lost_events` gives the number of skipped events, and
+  `two_bot_gateway_missed_events_total` counts them. What members do between the two
   sessions never arrives. `gateway_refresh_finished` gives the time in which that can
-  have happened (`unobserved_ms`). An RSVP that was acknowledged but not finished
-  (`unfinished_rsvps` in `gateway_refresh_started`) is lost if the bot dies then. So
+  have happened (`unobserved_ms`). It starts at the last heartbeat that Discord
+  answered, or, if it answered none (`unread=true`), when the bot connected: that is an
+  upper limit, not the length of an outage. `unfinished_rsvps` in
+  `gateway_refresh_started` counts the RSVPs that the bot has taken and not finished.
+  Those that it has acknowledged are lost without a message if the bot dies then. So
   is an acknowledged press from the new session that is not finished, if the bot dies
   before the start of that session is saved: the next start resumes the old one. The
   bot therefore does not acknowledge a press that it only reached by reading past a
-  full queue until the new session is saved or the press has a place in the queue. If
-  that takes more than three seconds, Discord tells the member that it failed.
+  full queue until the new session is saved or the press has a place in the queue. It
+  sends no acknowledgement once three seconds have passed since it read the press, and
+  Discord tells the member that it failed. RSVPs finish one after another, so one from
+  the old session that hangs also keeps those from the new session unfinished, although
+  they are acknowledged. If the bot dies then, they are all lost. Without a full queue
+  the bot does not wait before it acknowledges them.
 
 Nothing counts what Discord never sent. `two_bot_gateway_missed_events_total` finds
 only gaps inside one session and those skipped events.
