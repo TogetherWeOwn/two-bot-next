@@ -26,6 +26,7 @@ mod deletion;
 mod departures;
 mod erasure;
 mod gaps;
+mod handoff;
 mod held_slot;
 mod late_choice;
 mod lost_session;
