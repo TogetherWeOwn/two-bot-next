@@ -519,7 +519,9 @@ impl GiveawayRuntime {
             account_age_days: ((now_ms - created_ms) / 86_400_000) as u32,
             guild_age_days,
         };
-        let admission = store::admit_entry(&self.pool, &guild, id, actor, &standing, now).await?;
+        let clicked = clicked_at(interaction, now);
+        let admission =
+            store::admit_entry(&self.pool, &guild, id, actor, &standing, clicked).await?;
         Ok(match admission {
             EntryAdmission::Entered => {
                 let row = store::get_giveaway(&self.pool, &guild, id).await?;
@@ -1094,6 +1096,18 @@ async fn heal_draw_audit(
 /// draw insert, never a bug to propagate.
 fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+/// When the member clicked. The bot may get to a click much later, because
+/// other clicks, commands and draws go first, and the deadline is about the
+/// click. Discord writes the time into the id and takes answers for 15 minutes,
+/// so an id that is older or in the future says nothing.
+fn clicked_at(interaction: &Interaction, now: OffsetDateTime) -> OffsetDateTime {
+    let clicked_ms = (interaction.id.get() >> 22) + 1_420_070_400_000;
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(clicked_ms) * 1_000_000)
+        .ok()
+        .filter(|clicked| *clicked <= now && now - *clicked < time::Duration::minutes(15))
+        .unwrap_or(now)
 }
 
 fn actor_id(interaction: &Interaction) -> String {

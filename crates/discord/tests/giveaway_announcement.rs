@@ -485,6 +485,52 @@ fn staff_command(name: &str, id: &str) -> Interaction {
     .unwrap()
 }
 
+/// The entry button, clicked by a member right now.
+fn click(id: &str, member: u64) -> Interaction {
+    let now_ms = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let interaction = (now_ms as u64 - 1_420_070_400_000) << 22;
+    serde_json::from_value(json!({
+        "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
+        "id": interaction.to_string(), "token": "fixture", "type": 3, "version": 1,
+        "attachment_size_limit": 10485760, "guild_id": GUILD,
+        "channel": {"id": CHANNEL, "type": 0},
+        "member": {"permissions": "0", "roles": [], "deaf": false, "mute": false, "flags": 0,
+            "user": {"id": (FIRST_MEMBER + member).to_string(), "username": "member",
+                "discriminator": "0"}},
+        "data": {"custom_id": format!("gw:{id}"), "component_type": 2}
+    }))
+    .unwrap()
+}
+
+/// Clicks take turns with each other, with commands and with draws, so the turn
+/// of a click can come after the end.
+#[tokio::test]
+async fn a_click_before_the_end_counts_when_its_turn_comes_after_it() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("closing").await;
+    let in_time = click("closing", 1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let end = "UPDATE giveaways SET ends_at = clock_timestamp() WHERE id = 'closing'";
+    assert_eq!(world.run(end.into()).await, 1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let too_late = click("closing", 2);
+
+    let runtime = world.runtime();
+    runtime.enter(&in_time, "gw:closing").await;
+    runtime.enter(&too_late, "gw:closing").await;
+    let entries = store::list_entries(world.pool(), GUILD, "closing").await;
+    let mut members: Vec<_> = entries.unwrap().into_iter().map(|e| e.user_id).collect();
+    members.sort();
+    let expected = [FIRST_MEMBER, FIRST_MEMBER + 1].map(|member| member.to_string());
+    assert_eq!(members, expected);
+
+    assert!(world.tick().await);
+    assert_eq!(world.draws("closing").await[0].eligible_count, 2);
+    world.close().await;
+}
+
 #[tokio::test]
 async fn one_tick_draws_edits_the_card_and_posts_the_winner() {
     let Some(world) = World::start().await else {
