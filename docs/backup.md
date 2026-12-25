@@ -525,6 +525,12 @@ fix that, take a new backup.
 Restore never moves the sequences of other excluded tables. The probe accepts
 that for `gateway_onboarding_jobs.id`, because the id is not used outside the bot.
 
+The probe still reads every live sequence, including that one. A login that also runs
+the live query from `--print-sequences-query` needs `SELECT` on
+`gateway_onboarding_jobs_id_seq` in addition to the dump role's grants. Without it,
+the `sequences` check fails and names the sequence. The backup itself does not need
+this grant.
+
 `pg_sequences` shows a restarted sequence as never used until its next
 allocation. For the two music sequences, restore therefore also records the last
 value before the restart, so the probe can compare a database that was just

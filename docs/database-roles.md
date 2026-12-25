@@ -77,7 +77,9 @@ identity needs `SELECT` on `music_favorites_id_seq` and `music_playlists_id_seq`
 whose positions every v22 dump records. It needs no right on the two tables. It also needs `SELECT` on the SQLx ledger (`_sqlx_migrations`) when it
 exists, because the dump records the applied cutover migrations in the
 manifest (see `docs/backup.md`); no group here gains that grant for backup —
-runtime stays unable to read the ledger. The plan transfers both
+runtime stays unable to read the ledger. A login that also runs the live query of
+`scripts/rollback_readiness_probe.py` needs `SELECT` on `gateway_onboarding_jobs_id_seq` too.
+The backup itself does not need that grant. The plan transfers both
 tables to the migrator and grants the migrator ALL with no runtime or reader
 grant; the verifier requires migrator ownership/privileges and rejects any
 runtime/reader access, including TOAST-storage ownership drift.
