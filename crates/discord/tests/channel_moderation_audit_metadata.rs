@@ -39,6 +39,13 @@ pub mod executor {
     pub use two_bot_discord::executor::*;
 }
 
+pub mod internal_channel_moderation {
+    /// The store stand-in never rejects a seed write.
+    pub fn definitive_database_rejection(_failure: &crate::Error) -> bool {
+        false
+    }
+}
+
 /// Merged preview surface for the included `subject`: the core planner
 /// names (`two_bot_core::lockdown_preview`, via `extern crate self`) and the
 /// discord render/pending names (`crate::lockdown_preview`) share one root
