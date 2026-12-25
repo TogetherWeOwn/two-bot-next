@@ -780,7 +780,7 @@ static LEVEL_ROLE_LANE: Lane = Lane {
 #[tokio::test]
 async fn level_role() {
     if let Some(sweep) = sweep(&LEVEL_ROLE_LANE, "level_role", &MIGRATIONS).await {
-        // #3498: a replay skips the role. #3497: a role keeps the send lane.
+        // #3498: a replay skips the role.
         sweep.assert_only(&[Outcome::Once, Outcome::Lost]);
     }
 }
