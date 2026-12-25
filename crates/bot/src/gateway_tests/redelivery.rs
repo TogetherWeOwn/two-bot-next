@@ -235,6 +235,29 @@ async fn an_event_repeats_the_one_before_only_if_nothing_was_missed() {
     }
 }
 
+/// No join is stored for a member that is a bot, so nothing on record says that it came back.
+#[tokio::test]
+async fn each_real_leave_of_a_bot_counts() {
+    let user = json!({"id":MEMBER,"username":"mock-bot","discriminator":"0","bot":true});
+    let left = ("GUILD_MEMBER_REMOVE", json!({"guild_id":GUILD,"user":user}));
+    let joined = json!({"guild_id":GUILD,"user":user,"roles":[],"deaf":false,"mute":false,"flags":0,
+        "pending":false,"joined_at":"2026-01-01T00:00:00.000000+00:00"});
+    let db = database().await;
+    let events = vec![left.clone(), ("GUILD_MEMBER_ADD", joined), left];
+    let connection = Connection::open(db.pool(), events).await;
+    wait_sequence(&connection.store, connection.last).await;
+    connection.finish().await;
+    let leaves: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE event_type = 'member_leave' AND member_id = $1",
+    )
+    .bind(MEMBER)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    assert_eq!(leaves, 2);
+}
+
 /// Keeps every save that needs this lock waiting until the transaction ends.
 async fn hold(pool: &PgPool, lock: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut held = pool.begin().await.unwrap();
