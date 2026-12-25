@@ -1,5 +1,5 @@
-//! Protected adapter regressions: pre-wire contention and the admitted
-//! exchange share one deadline; a 200 without a valid receipt is uncertain.
+//! Protected adapter regressions: an accepted edit is never repeated; a 200
+//! without a valid receipt is uncertain.
 //! Uses the real component editor and retry wrapper against loopback HTTP.
 #![cfg(test)]
 

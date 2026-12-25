@@ -3,7 +3,7 @@
 
 use super::late_choice::{choice, choice_in};
 use super::*;
-use two_bot_core::send_admission::PgSendAdmission;
+use two_bot_core::send_admission::{ClaimFuture, PgSendAdmission};
 
 const UNCONFIRMED: &str = "7121";
 /// Confirmed before the slot was taken, and not answered yet.
@@ -13,6 +13,23 @@ const NEXT: &str = "7123";
 
 struct Slot {
     bench: Bench,
+}
+
+/// The real slot behind a database that takes a while for each claim.
+#[derive(Debug)]
+struct SlowClaims(PgSendAdmission, Duration);
+
+impl SendAdmission for SlowClaims {
+    fn token_key(&self) -> &TokenKey {
+        self.0.token_key()
+    }
+
+    fn admit(&self) -> ClaimFuture<'_> {
+        Box::pin(async {
+            tokio::time::sleep(self.1).await;
+            self.0.admit().await
+        })
+    }
 }
 
 impl Slot {
@@ -35,14 +52,19 @@ impl Slot {
         Self { bench }
     }
 
-    async fn start(&self) -> (GatewayFixture, Runner) {
+    fn admission(&self) -> PgSendAdmission {
+        PgSendAdmission::new(self.bench.db.pool().clone(), TOKEN).unwrap()
+    }
+
+    fn runtime(&self, admission: impl SendAdmission + 'static) -> OnboardingRuntime {
         ensure_crypto_provider();
-        let slot = PgSendAdmission::new(self.bench.db.pool().clone(), TOKEN).unwrap();
         let origin = Some(self.bench.mock.origin());
-        let executor = ActionExecutor::with_admission(TOKEN.into(), origin, Arc::new(slot));
-        self.bench
-            .start_with(self.bench.runtime(executor.unwrap()))
-            .await
+        let executor = ActionExecutor::with_admission(TOKEN.into(), origin, Arc::new(admission));
+        self.bench.runtime(executor.unwrap())
+    }
+
+    async fn start(&self) -> (GatewayFixture, Runner) {
+        self.bench.start_with(self.runtime(self.admission())).await
     }
 
     async fn held(&self) -> bool {
@@ -204,4 +226,103 @@ async fn onboarding_queue_failed_answer_still_stops_the_gateway() {
     })
     .await;
     slot.bench.finish(result).await;
+}
+
+/// `/reopen`. Its answer is a menu, or plain text if there is no such picker.
+fn reopen(seq: u64, id: &str, member: u64, kind: &str) -> Value {
+    let mut packet = choice(seq, id, member);
+    packet["d"]["type"] = json!(2);
+    packet["d"]["data"] = json!({"id":"444","name":"reopen","type":1,
+        "options":[{"name":"kind","type":3,"value":kind}]});
+    packet
+}
+
+/// Every round of attempts ends with one that begins just before its limit and is still
+/// asking for the slot when that is over. This is no failure of the answer.
+#[tokio::test]
+async fn onboarding_queue_menu_waits_for_a_held_slot_beside_another_choice() {
+    const MENU: &str = NEXT;
+    let late = ScriptedResponse::status(204).delayed(Duration::from_secs(6));
+    let slot = Slot::new(late, receipt()).await;
+    let bench = &slot.bench;
+    let result = bounded_by(DEADLINE + Duration::from_secs(10), async {
+        let claims = SlowClaims(slot.admission(), Duration::from_millis(300));
+        let (ws, mut runner) = bench.start_with(slot.runtime(claims)).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+        let mut stall = bench.db.pool().begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("gateway:{}:0", server()))
+            .execute(&mut *stall)
+            .await
+            .unwrap();
+        let callback = |id| format!("/api/v10/interactions/{id}/token-{id}/callback");
+        for (id, packet) in [
+            (CONFIRMED, choice(3, CONFIRMED, MEMBER + 1)),
+            (MENU, reopen(4, MENU, MEMBER + 2, "session")),
+        ] {
+            ws.send(packet).await;
+            wait_request(&bench.mock, "POST", &callback(id)).await;
+            while slot.held().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        ws.send(choice(5, UNCONFIRMED, MEMBER)).await;
+        wait_request(&bench.mock, "POST", &callback(UNCONFIRMED)).await;
+        stall.rollback().await.unwrap();
+
+        let two_rounds = Duration::from_secs(6);
+        let too_long = tokio::time::timeout(two_rounds, slot.settled(&mut runner, 4)).await;
+        assert!(too_long.is_err(), "nothing passes a held slot");
+        slot.end_lease().await;
+        for seq in [3, 4] {
+            let settled = slot.settled(&mut runner, seq).await;
+            assert_eq!(settled, ("completed".into(), 1));
+        }
+        assert_eq!(slot.sent(CONFIRMED), (1, 1));
+        assert_eq!(slot.sent(MENU), (1, 1));
+        let requests = bench.mock.requests();
+        let menu = requests
+            .iter()
+            .find(|it| choice_in(&it.path, "/messages/@original") == Some(MENU));
+        let menu: Value = serde_json::from_slice(&menu.unwrap().body).unwrap();
+        assert!(!menu["components"].as_array().unwrap().is_empty());
+        runner.stop().await;
+    })
+    .await;
+    slot.bench.finish(result).await;
+}
+
+/// The slot is free late in a round and Discord is slow. An answer that was cut off there
+/// would have an unknown outcome and hold the slot itself.
+async fn answer_that_gets_the_slot_late(kind: &str) {
+    let slow = receipt().delayed(Duration::from_secs(3));
+    let slot = Slot::new(ScriptedResponse::status(204), slow).await;
+    let result = bounded(async {
+        let runtime = slot.runtime(slot.admission());
+        let packet = reopen(3, CONFIRMED, MEMBER, kind);
+        let interaction = serde_json::from_value(packet["d"].clone()).unwrap();
+        let held = slot.admission().admit().await.unwrap();
+        let free = async {
+            tokio::time::sleep(Duration::from_millis(2300)).await;
+            held.complete(None).await.unwrap();
+        };
+        let answer = runtime.handle_acknowledged(&interaction, RECEIPT_AT);
+        let (answered, ()) = tokio::join!(answer, free);
+        assert!(answered.is_ok(), "{answered:?}");
+        assert_eq!(slot.sent(CONFIRMED), (0, 1));
+        assert!(!slot.held().await);
+    })
+    .await;
+    slot.bench.finish(result).await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_menu_that_gets_the_slot_late_keeps_its_time() {
+    answer_that_gets_the_slot_late("session").await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_text_that_gets_the_slot_late_keeps_its_time() {
+    answer_that_gets_the_slot_late("no such picker").await;
 }

@@ -85,6 +85,9 @@ const _: () = assert!(
         > two_bot_core::send_admission::IN_FLIGHT_LEASE_MS.unsigned_abs() as u128
 );
 const LANE_RETRY: Duration = Duration::from_millis(50);
+/// One round of an answer: it asks for the lane for 2.5 seconds, and an attempt that gets it
+/// at the end of those still has its five seconds. One cut off would hold the lane itself.
+const ANSWER_ROUND_MAX: Duration = Duration::from_secs(8);
 
 /// Values own pre-pipeline state: cache updates/removals cannot erase the
 /// pending transition or joined-at used by the asynchronous feature worker.
@@ -1734,7 +1737,7 @@ impl OnboardingRuntime {
         content: &str,
     ) -> Result<bool, RuntimeError> {
         tokio::time::timeout(
-            Duration::from_secs(5),
+            ANSWER_ROUND_MAX,
             self.executor
                 .edit_unconfirmed_interaction_response_with_blocked_retry(
                     interaction.application_id.get(),
@@ -1780,7 +1783,7 @@ where
     Fut: Future<Output = Result<(), DiscordError>>,
 {
     loop {
-        match tokio::time::timeout(Duration::from_secs(5), send()).await {
+        match tokio::time::timeout(ANSWER_ROUND_MAX, send()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) if error.is_admission_blocked() => {
                 if Instant::now() >= lane_deadline {
