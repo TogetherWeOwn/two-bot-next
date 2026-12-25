@@ -884,6 +884,110 @@ mod edit_budget_tests {
         assert_eq!(sent.into_inner(), [1]);
     }
 
+    async fn assert_sent_at(view: impl Fn() -> View, expected: &[u64]) {
+        let (config, client) = fixture();
+        let start = Instant::now();
+        let sent = RefCell::new(Vec::new());
+        publish(
+            config,
+            client,
+            || (start.elapsed() < Duration::from_secs(75)).then(&view),
+            |body, revision, _| {
+                sent.borrow_mut()
+                    .push((start.elapsed().as_secs(), revision, body));
+                ready(Delivery::Delivered)
+            },
+        )
+        .await;
+        let sent = sent.into_inner();
+        let times: Vec<_> = sent.iter().map(|(at, ..)| *at).collect();
+        assert_eq!(times, expected);
+        for (_, revision, body) in &sent {
+            assert_eq!(*revision, 1, "buttons already on screen keep working");
+            assert_eq!(body["body"], sent[0].2["body"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_card_that_shows_a_member_is_sent_again_for_a_fresh_erasure_check() {
+        let requested = || View {
+            requester: Some(7),
+            ..playing(None)
+        };
+        let radio = || View {
+            favorites: Some(Some(7)),
+            ..playing(None)
+        };
+        let queued = || View {
+            upcoming: vec![(track(2), Some(7))],
+            ..queue_view(Some(2))
+        };
+        assert_sent_at(requested, &[0, 30, 60]).await;
+        assert_sent_at(radio, &[0, 30, 60]).await;
+        assert_sent_at(queued, &[0, 30, 60]).await;
+        assert_sent_at(|| queue_view(Some(2)), &[0]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backed_off_member_check_keeps_the_revision_until_the_card_changes() {
+        let run = async |paused_from: u64, until: u64| {
+            let (config, client) = fixture();
+            let start = Instant::now();
+            let sent = RefCell::new(Vec::new());
+            publish(
+                config,
+                client,
+                || {
+                    let seconds = start.elapsed().as_secs();
+                    (seconds < until).then(|| View {
+                        requester: Some(7),
+                        status: if seconds < paused_from {
+                            Status::Playing
+                        } else {
+                            Status::Paused
+                        },
+                        ..playing(None)
+                    })
+                },
+                |body, revision, _| {
+                    let resumes = body["body"].to_string().contains(r#""label":"Play""#);
+                    let mut sent = sent.borrow_mut();
+                    sent.push((start.elapsed().as_secs(), revision, resumes));
+                    ready(match sent.len() {
+                        2 => delivery(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Some(&HeaderValue::from_static("2")),
+                        ),
+                        3 => delivery(StatusCode::BAD_GATEWAY, None),
+                        _ => Delivery::Delivered,
+                    })
+                },
+            )
+            .await;
+            sent.into_inner()
+        };
+        assert_eq!(
+            run(u64::MAX, 70).await,
+            [
+                (0, 1, false),
+                (30, 1, false),
+                (32, 1, false),
+                (37, 1, false),
+                (67, 1, false)
+            ]
+        );
+        assert_eq!(
+            run(33, 70).await,
+            [
+                (0, 1, false),
+                (30, 1, false),
+                (32, 1, false),
+                (37, 2, true),
+                (67, 2, true)
+            ]
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn queue_bursts_publish_the_latest_view_once_per_window() {
         let (config, client) = fixture();

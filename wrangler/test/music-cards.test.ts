@@ -235,6 +235,53 @@ test("an in-flight create blocks another writer and suppresses fallback after re
   assert.equal(cards()[0]?.state, "unresolved");
 });
 
+test("resending a card clears a tag an in-flight edit put back, survives repeated erasure and stops with the lease", async (t) => {
+  const erased = new Set<string>();
+  let shown = "", hold: Promise<void> | undefined;
+  const { music, calls, time } = setup(t, async ({ method, body }) => {
+    await hold;
+    shown = JSON.stringify(body);
+    return method === "POST" ? Response.json(card(ID, BOT, MARKER)) : new Response(null, { status: 204 });
+  }, undefined, {
+    MUSIC_CONTROL_HMAC: "01".repeat(32),
+    TWO_BOT: { fetch: async (req: Request) => {
+      const { user_ids } = await req.json() as { user_ids: string[] };
+      return Response.json(user_ids.filter((id) => !erased.has(id)));
+    } } as never,
+  });
+  const send = async () => {
+    const components = card(ID, BOT, MARKER).components;
+    components[0]!.components.push({ type: 10, content: `-# \`01\`・<@${ID}>\n-# \`02\`・<@${OTHER_BOT}>` } as never);
+    return (await music.publishCard(1, 1, { marker: MARKER, create: true, opened_ms: time.now, body: { components }, fallback: null })).status;
+  };
+  await music.lease(GUILD, CHANNEL);
+  assert.equal(await send(), 204);
+  assert.ok(shown.includes(`<@${ID}>`));
+
+  let land = () => {};
+  hold = new Promise((resolve) => { land = resolve; });
+  const stale = send();
+  while (calls.length < 2) await new Promise(setImmediate);
+  erased.add(ID);
+  assert.equal(await send(), 429, "a resend never overtakes the edit in flight");
+  land();
+  hold = undefined;
+  assert.equal(await stale, 204);
+  assert.ok(shown.includes(`<@${ID}>`), "the edit was checked before the erasure");
+
+  for (const gone of [ID, ID, OTHER_BOT]) {
+    erased.add(gone);
+    assert.equal(await send(), 204);
+    assert.ok(!shown.includes(`<@${ID}>`));
+    assert.equal(shown.includes(`<@${OTHER_BOT}>`), !erased.has(OTHER_BOT));
+  }
+
+  const before = calls.length;
+  await music.release(1, 1);
+  assert.equal(await send(), 409);
+  assert.equal(calls.length, before, "a late resend never reaches Discord");
+});
+
 test("a card is recorded before its create, deleted by its verified ID when the lease ends, and a duplicate found by marker", async (t) => {
   const dup = [card(sf(9), BOT, MARKER)];
   const { music, calls, state, fire, cards, time, drain } = setup(t, discord((call) => {
