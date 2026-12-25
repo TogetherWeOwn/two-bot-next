@@ -6,7 +6,10 @@
 #[allow(dead_code)]
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::json;
@@ -16,7 +19,7 @@ use twilight_model::{
 };
 use two_bot_core::{
     router::replies::{InteractionReply, ReplyOperation, ReplyPolicy, ReplyTransport},
-    send_admission::{PgSendAdmission, SendAdmission, IN_FLIGHT_LEASE_MS},
+    send_admission::{PgSendAdmission, SendAdmission, SendCooldown, IN_FLIGHT_LEASE_MS},
     InteractionRouter, RouterGates,
 };
 use two_bot_discord::{
@@ -31,6 +34,7 @@ const APPLICATION: u64 = 4;
 const MEMBER: &str = "100000000000000500";
 const ROLE: &str = "100000000000000600";
 const NEXT_CALL: &str = "/api/v10/channels/900/messages";
+const SERVER_LIST: &str = "/api/v10/users/@me/guilds?limit=200";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Reply {
@@ -357,4 +361,240 @@ async fn a_role_change_waits_for_the_lane_only_when_asked() {
         discord.shutdown().await;
     }
     db.close().await.unwrap();
+}
+
+async fn wait_for_path(discord: &MockRest, needle: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !discord.requests().iter().any(|r| r.path.contains(needle)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for request matching {needle}"));
+}
+
+async fn lookup_discord(
+    lookup_delay: Duration,
+    reply_delay: Option<(&'static str, Duration)>,
+) -> MockRest {
+    let _ = two_bot_testsupport::rustls_provider().install_default();
+    MockRest::with_responder(move |request| {
+        if request.path == SERVER_LIST {
+            ScriptedResponse::json(200, json!([{"id": "2222"}])).delayed(lookup_delay)
+        } else if let Some((token, delay)) = reply_delay {
+            if request.path.contains(token) {
+                ScriptedResponse::json(200, json!({"id": "701"})).delayed(delay)
+            } else if request.path.contains("/webhooks/") {
+                ScriptedResponse::json(200, json!({"id": "702"}))
+            } else {
+                ScriptedResponse::json(200, json!({"id": "4444", "type": 0}))
+            }
+        } else if request.path.contains("/webhooks/") {
+            ScriptedResponse::json(200, json!({"id": "702"}))
+        } else {
+            ScriptedResponse::json(200, json!({"id": "4444", "type": 0}))
+        }
+    })
+    .await
+}
+
+async fn assert_refused_at_once(
+    rest: &ActionExecutor,
+    limit: Duration,
+    label: &str,
+) -> Option<String> {
+    let began = Instant::now();
+    let outcome = rest.fetch_ticket_channel("4444").await;
+    let took = began.elapsed();
+    if matches!(&outcome, Err(error) if error.is_admission_blocked()) && took < limit {
+        None
+    } else {
+        Some(format!("{label}: {outcome:?} after {took:?}"))
+    }
+}
+
+#[tokio::test]
+async fn a_refused_reply_gives_up_its_lookup_turn_under_a_rate_limit() {
+    let db = database().await;
+    let discord = lookup_discord(Duration::from_secs(1), None).await;
+    let token = "made-up-rate-limit-turn";
+    let lane = PgSendAdmission::new(db.pool().clone(), token).unwrap();
+    let bot = ActionExecutor::with_admission(
+        token.to_owned(),
+        Some(discord.origin()),
+        Arc::new(lane.clone()),
+    )
+    .unwrap();
+    let servers = tokio::spawn({
+        let bot = bot.clone();
+        async move { bot.servers().await }
+    });
+    wait_for_path(&discord, SERVER_LIST).await;
+    lane.extend(SendCooldown::FiniteMs(60_000)).await.unwrap();
+
+    let t0 = tokio::time::Instant::now();
+    let mut handles = Vec::with_capacity(4);
+    for idx in 0u64..4 {
+        let bot = bot.clone();
+        handles.push(tokio::spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep_until(t0 + Duration::from_secs(3 * idx)).await;
+            }
+            let reply_token = format!("turn-limit-{idx}");
+            let _ = match idx {
+                1 => {
+                    bot.finish_interaction(APPLICATION, &reply_token, "done")
+                        .await
+                }
+                2 => {
+                    bot.edit_interaction_response_with_blocked_retry(
+                        APPLICATION,
+                        &reply_token,
+                        "done",
+                    )
+                    .await
+                }
+                _ => {
+                    bot.edit_interaction_response(APPLICATION, &reply_token, "done")
+                        .await
+                }
+            };
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!servers.is_finished(), "lookup should still be running");
+    servers.await.unwrap().unwrap();
+
+    let mut failures = Vec::new();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    failures.extend(assert_refused_at_once(&bot, Duration::from_secs(1), "after lookup").await);
+    for (step, offset_ms) in [(1, 3_500), (2, 6_500), (3, 9_500)] {
+        tokio::time::sleep_until(t0 + Duration::from_millis(offset_ms)).await;
+        failures.extend(
+            assert_refused_at_once(&bot, Duration::from_secs(1), &format!("after reply {step}"))
+                .await,
+        );
+    }
+
+    for handle in handles {
+        handle.abort();
+        let _ = handle.await;
+    }
+    assert_eq!(discord.requests().len(), 1, "only the lookup was sent");
+    discord.shutdown().await;
+    db.close().await.unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn a_refused_reply_gives_up_its_lookup_turn_behind_another_process() {
+    let db = database().await;
+    let discord = lookup_discord(Duration::from_secs(1), None).await;
+    let token = "made-up-other-process-turn";
+    let lane = PgSendAdmission::new(db.pool().clone(), token).unwrap();
+    let bot =
+        ActionExecutor::with_admission(token.to_owned(), Some(discord.origin()), Arc::new(lane))
+            .unwrap();
+    let servers = tokio::spawn({
+        let bot = bot.clone();
+        async move { bot.servers().await }
+    });
+    wait_for_path(&discord, SERVER_LIST).await;
+
+    let updated = sqlx::query(
+        "UPDATE public.discord_send_admission \
+         SET in_flight = TRUE, \
+             generation = generation + 1, \
+             in_flight_since_ms = (extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+
+    let reply = tokio::spawn({
+        let bot = bot.clone();
+        async move {
+            bot.edit_interaction_response(APPLICATION, "turn-other-proc", "done")
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!servers.is_finished(), "lookup should still be running");
+    servers.await.unwrap().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let failure =
+        assert_refused_at_once(&bot, Duration::from_secs(1), "behind another process").await;
+
+    reply.abort();
+    let _ = reply.await;
+    assert_eq!(discord.requests().len(), 1, "only the lookup was sent");
+    discord.shutdown().await;
+    db.close().await.unwrap();
+    assert!(failure.is_none(), "{}", failure.unwrap());
+}
+
+#[tokio::test]
+async fn a_sent_once_reply_still_succeeds_after_giving_up_its_lookup_turn() {
+    let db = database().await;
+    let discord = lookup_discord(
+        Duration::from_millis(500),
+        Some(("overtake", Duration::from_secs(2))),
+    )
+    .await;
+    let token = "made-up-overtake-turn";
+    let lane = PgSendAdmission::new(db.pool().clone(), token).unwrap();
+    let bot =
+        ActionExecutor::with_admission(token.to_owned(), Some(discord.origin()), Arc::new(lane))
+            .unwrap();
+    let servers = tokio::spawn({
+        let bot = bot.clone();
+        async move { bot.servers().await }
+    });
+    wait_for_path(&discord, SERVER_LIST).await;
+
+    let r0 = tokio::spawn({
+        let bot = bot.clone();
+        async move {
+            bot.edit_interaction_response(APPLICATION, "overtake", "done")
+                .await
+        }
+    });
+    wait_for_path(&discord, "overtake").await;
+    let r1 = tokio::spawn({
+        let bot = bot.clone();
+        async move {
+            bot.edit_interaction_response(APPLICATION, "waiting", "done")
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!servers.is_finished(), "lookup should still be running");
+    servers.await.unwrap().unwrap();
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let failure = assert_refused_at_once(
+        &bot,
+        Duration::from_millis(800),
+        "while overtaking reply runs",
+    )
+    .await;
+
+    assert_eq!(r0.await.unwrap(), Ok(()));
+    assert_eq!(r1.await.unwrap(), Ok(()));
+    let paths: Vec<_> = discord.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths.len(), 3, "{paths:?}");
+    assert!(paths.iter().any(|p| p == SERVER_LIST), "{paths:?}");
+    assert!(paths.iter().any(|p| p.contains("overtake")), "{paths:?}");
+    assert!(paths.iter().any(|p| p.contains("waiting")), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.contains("/channels/4444")),
+        "{paths:?}"
+    );
+
+    discord.shutdown().await;
+    db.close().await.unwrap();
+    assert!(failure.is_none(), "{}", failure.unwrap());
 }
