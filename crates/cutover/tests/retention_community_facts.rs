@@ -93,9 +93,10 @@ async fn each_class_expires_at_its_published_age() {
     let long_ago = Some(1000);
     cases.extend(raw(long_ago, "13 months -1 hours", "13 months 1 hour"));
     cases.push((long_ago, CHECKIN, "25 months -1 hours", "25 months 1 hour"));
-    // Collected just before v12, so the shorter promise still holds.
+    // One hour either side of v12: only the row from before it has the shorter limit.
     cases.extend(raw(Some(35), "34 days 23 hours", "35 days 1 hour"));
     cases.push((Some(95), CHECKIN, "94 days 23 hours", "95 days 1 hour"));
+    // Both rows are from before v12, so the shorter limit still decides.
     cases.extend(raw(Some(10), "29 days 23 hours", "30 days 1 hour"));
     cases.push((Some(10), CHECKIN, "89 days 23 hours", "90 days 1 hour"));
 

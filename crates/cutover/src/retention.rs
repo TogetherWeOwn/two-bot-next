@@ -2066,8 +2066,8 @@ fn window_predicate(table: &str, days: &str, effective: &str) -> String {
             let age = RAW.predicate("occurred_at", "occurred_at", &daily, effective);
             format!("event_type IN ({FUNNEL_VOICE_EVENT_TYPES}) AND {age}")
         }
-        // A host check-in is a detailed attendance record. Every other fact copies a
-        // raw server event, so it goes when the matching `event_store` capture goes.
+        // A host check-in is a detailed attendance record. Every other fact copies a raw
+        // server event. `community_facts_census.rs` counts by this rule: change both together.
         "community_facts" => {
             let time = "occurred_at::timestamptz";
             let raw = RAW.predicate(time, time, &daily, effective);
