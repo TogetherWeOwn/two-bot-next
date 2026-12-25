@@ -62,6 +62,8 @@ import {
   ACTIONS_PATH,
   CONTAINER_MARKER,
   CONTAINER_MARKER_VALUE,
+  FORWARDING_DEADLINE_HEADER,
+  FORWARDING_TIMEOUT_HEADER,
   LIVE_SNAPSHOT_DISPATCH_HEADER,
   RECEIVER_BIND,
   RECEIVER_PORT,
@@ -471,6 +473,23 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 
 function releaseBody(response: Response): void {
   void response.body?.cancel().catch(() => {});
+}
+
+/**
+ * Aborts at `deadline`. Call it inside the ownership gate: a timer made before
+ * the gate opens cannot fire until the gate closes.
+ */
+function remainingTime(deadline: number): AbortSignal {
+  return AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+}
+
+/** The request may have waited for the object since the Worker set its deadline. */
+function callerDeadline(request: Request, budget: number): number {
+  return Math.min(Number(request.headers.get(FORWARDING_DEADLINE_HEADER)) || Infinity, Date.now() + budget);
+}
+
+function unavailable(requestId: string, timedOut: boolean): Response {
+  return envelope(503, "unavailable", true, timedOut ? { [FORWARDING_TIMEOUT_HEADER]: "1" } : {}, requestId);
 }
 
 /**
@@ -1608,17 +1627,13 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     if ("refusal" in checked) return checked.refusal;
     const body = await readBody(request, requestId, this.lastRelease);
     if ("refusal" in body) return body.refusal;
-    const forwardingDeadline = Date.now() + REQUEST_TIMEOUT_MS;
-    const forward = forwardRequest(
-      `http://c${ACTIONS_PATH}`,
-      checked.headers,
-      body.bytes,
-      AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    );
-    const signal = forward.signal;
+    const forwardingDeadline = callerDeadline(request, REQUEST_TIMEOUT_MS);
     try {
       return await this.owned(async (use) => {
+        const signal = remainingTime(forwardingDeadline);
+        const forward = forwardRequest(`http://c${ACTIONS_PATH}`, checked.headers, body.bytes, signal);
         const owner = await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
+        if (Date.now() >= forwardingDeadline) throw new OwnershipRefused("deadline_expired");
         if (!this.ctx.container?.running) return envelope(503, "unavailable", true, {}, requestId);
         const identity = { deploymentId: this.id(), sha: this.env.CONTAINER_RELEASE ?? "", owner };
         if (use && this.voiceMoveConfigured() && voiceMoveAllowed(use, identity) && !signal.aborted) {
@@ -1629,24 +1644,24 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         try {
           upstream = await deadlineFetch(this.containerFetch(forward, RECEIVER_PORT), signal);
         } catch {
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, signal.aborted);
         }
         if (signal.aborted) {
           releaseBody(upstream);
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, true);
         }
         let relayed: Response;
         try {
           relayed = await relayReceiverResponse(upstream, requestId, signal, this.lastRelease);
         } catch {
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, signal.aborted);
         }
-        if (signal.aborted) return envelope(503, "unavailable", true, {}, requestId);
+        if (signal.aborted) return unavailable(requestId, true);
         return relayed;
-      });
+      }, () => Date.now() >= forwardingDeadline);
     } catch (error) {
       refused(error, requestId);
-      return envelope(503, "unavailable", true, {}, requestId);
+      return unavailable(requestId, error instanceof OwnershipRefused && error.reason === "deadline_expired");
     }
   }
 
@@ -1657,12 +1672,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     if ("refusal" in checked) return checked.refusal;
     const body = await readEventsubBody(request, requestId, this.lastRelease);
     if ("refusal" in body) return body.refusal;
-    const forward = forwardRequest(
-      `http://c${EVENTSUB_PATH}`,
-      checked.headers,
-      body.bytes,
-      AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    );
+    const forwardingDeadline = callerDeadline(request, REQUEST_TIMEOUT_MS);
     const reloadKey = this.env.TWO_EVENTSUB_RELOAD_KEY;
     if (reloadKey) {
       const secret = this.env.TWO_TWITCH_WEBHOOK_SECRET;
@@ -1673,35 +1683,37 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         refresh = null;
       }
       if (!refresh) return envelope(503, "unavailable", true, {}, requestId);
-      refresh.forEach((value, name) => forward.headers.set(name, value));
+      refresh.forEach((value, name) => checked.headers.set(name, value));
     }
-    const signal = forward.signal;
     try {
       return await this.owned(async () => {
+        const signal = remainingTime(forwardingDeadline);
+        const forward = forwardRequest(`http://c${EVENTSUB_PATH}`, checked.headers, body.bytes, signal);
         await this.ownership.require(this.id(), request.headers.get(DEPLOYMENT_HEADER) ?? "");
+        if (Date.now() >= forwardingDeadline) throw new OwnershipRefused("deadline_expired");
         if (!this.ctx.container?.running) return envelope(503, "unavailable", true, {}, requestId);
         let upstream: Response;
         try {
           upstream = await deadlineFetch(this.containerFetch(forward, EVENTSUB_RECEIVER_PORT), signal);
         } catch {
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, signal.aborted);
         }
         if (signal.aborted) {
           releaseBody(upstream);
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, true);
         }
         let relayed: Response;
         try {
           relayed = await relayEventsubResponse(upstream, requestId, signal, this.lastRelease);
         } catch {
-          return envelope(503, "unavailable", true, {}, requestId);
+          return unavailable(requestId, signal.aborted);
         }
-        if (signal.aborted) return envelope(503, "unavailable", true, {}, requestId);
+        if (signal.aborted) return unavailable(requestId, true);
         return relayed;
-      });
+      }, () => Date.now() >= forwardingDeadline);
     } catch (error) {
       refused(error, requestId);
-      return envelope(503, "unavailable", true, {}, requestId);
+      return unavailable(requestId, error instanceof OwnershipRefused && error.reason === "deadline_expired");
     }
   }
 
