@@ -50,7 +50,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_rest_guard_global_paused` | 1 while a global deadline remains or any global response body is unresolved, otherwise 0 |
 | `two_bot_rest_guard_global_pause_remaining_seconds` | Finite nonnegative seconds until the longest global deadline; zero does not release unresolved response holds |
 | `two_bot_db_pool_configured` | Whether gateway initialization has registered a pool |
-| `two_bot_db_pool_connections` | Current pool size. Idle connections close once a minute until one is left, so a quiet bot shows a small number |
+| `two_bot_db_pool_connections` | Current pool size. Idle connections close after a few seconds until two are left, so a quiet bot shows 2 |
 | `two_bot_db_pool_idle_connections` | Current idle connections |
 | `two_bot_db_pool_max_connections` | Configured maximum |
 | `two_bot_db_errors_total{op}` | Recorded storage-layer failures: send-admission SQL uses `op="admission"`, voice actor load uses `op="other"`; unknown instrumented operations also collapse to `other`. Not a database-wide total |

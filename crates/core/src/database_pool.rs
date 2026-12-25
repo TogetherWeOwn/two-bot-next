@@ -7,12 +7,12 @@
 use sqlx::{Pool, Postgres};
 use std::time::Duration;
 
-/// How often a pool gives back its idle connections. The next use can need a
-/// new login, so this also limits how often that happens.
-const RELEASE_EVERY: Duration = Duration::from_secs(60);
+/// Short, because bots that start together each open about ten connections.
+const RELEASE_EVERY: Duration = Duration::from_secs(10);
 
-/// Once a minute, close idle connections until `ready` are left. Stops when the
-/// pool closes. The pool can still grow to its maximum at any time.
+/// Every ten seconds, close idle connections until `ready` are left. Stops when
+/// the pool closes. The pool can still grow to its maximum at any time, but each
+/// connection above `ready` then needs a new login.
 pub fn release_idle(pool: &Pool<Postgres>, ready: usize) {
     let pool = pool.clone();
     tokio::spawn(async move {

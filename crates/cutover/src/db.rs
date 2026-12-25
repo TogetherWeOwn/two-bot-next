@@ -217,7 +217,7 @@ mod pool_options_tests {
         assert_eq!(settles_at(5).await, 5, "one is in use and four are idle");
 
         tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
         tokio::time::resume();
         assert_eq!(settles_at(2).await, 2, "one is in use and one stays ready");
         sqlx::query("SELECT 1").execute(&mut *in_use).await?;

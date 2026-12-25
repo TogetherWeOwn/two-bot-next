@@ -416,7 +416,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         match logging::time_startup("feature_pool", connect).await {
             Ok(Ok(store)) => {
                 metrics_http::register_pool(store.pool().clone());
-                two_bot_core::database_pool::release_idle(store.pool(), 1);
+                two_bot_core::database_pool::release_idle(store.pool(), 2);
                 Some(store)
             }
             _ => {
