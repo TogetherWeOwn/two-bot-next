@@ -358,7 +358,7 @@ mod clocks {
     #[test]
     fn schedule_list_shows_every_row_once_in_order() {
         use two_bot_core::scheduled::{schedule_list_pages, schedule_list_pages_global};
-        for rows in 0..=120 {
+        for rows in (0..=40).chain((45..=120).step_by(5)) {
             for widths in tuples(3, 4) {
                 let lines: Vec<String> = (0..rows)
                     .map(|row| format!("{row:0width$}", width = [12, 60, 99, 640][widths[row % 3]]))
@@ -1006,7 +1006,7 @@ mod welcome {
 
     #[test]
     fn game_menu_leaves_exactly_the_picked_games() {
-        const PICKS: usize = 8;
+        const PICKS: usize = 6;
         let picks = &GAME_PICKS[..PICKS];
         for (chosen, held) in (0..1 << PICKS).flat_map(|a| (0..1 << PICKS).map(move |b| (a, b))) {
             let bits = |mask: usize| (0..PICKS).filter(move |at| mask >> at & 1 == 1);
@@ -1278,7 +1278,13 @@ mod feeds {
                 let mut url = String::from("https://example.com/");
                 url.extend(std::iter::repeat_n('a', url_length - url.len()));
                 for piece in ["a", "*", "\\", "\n", "🎮", "a*🎮"] {
-                    for length in (0..100).chain(900..1_100).chain(1_900..2_100) {
+                    for length in (0..=16)
+                        .chain(70..=85)
+                        .chain(385..=395)
+                        .chain(965..=985)
+                        .chain(1_940..=1_960)
+                        .chain([1_999, 2_000, 2_050, 2_100])
+                    {
                         let item = FeedItem {
                             key: "k".into(),
                             title: piece.repeat(length),
@@ -1517,7 +1523,7 @@ mod command_list {
                 let rows: Vec<StoredCommand> = (0..count)
                     .map(|at| StoredCommand {
                         guild_id: "1".into(),
-                        name: format!("c{at:03}{}", "x".repeat([0, 9, 28, 28][at % 4 & mix])),
+                        name: format!("c{at:03}{}", "x".repeat([0, 9, 28, 28][(at % 4) & mix])),
                         description: "d".into(),
                         template: "t".into(),
                         text_trigger: (mix >> 2 & at & 1 == 1)

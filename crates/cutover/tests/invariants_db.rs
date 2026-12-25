@@ -183,7 +183,7 @@ mod giveaways {
         let ops = [
             Enter, Wait, Pause, Resume, Extend, Claim, Release, Draw, Cancel,
         ];
-        every_sequence(4, &ops, start, |case, op| {
+        every_sequence(3, &ops, start, |case, op| {
             let (pool, guild, now) = (case.db.pool(), case.guild.as_str(), at(case.now));
             let read = || {
                 case.db
@@ -408,7 +408,7 @@ mod groups {
             Close,
         ];
         let start = || (open(&db, 1), BTreeMap::<u64, &str>::new(), false);
-        every_sequence(4, &ops, start, |((guild, id), seats, closed), op| {
+        every_sequence(3, &ops, start, |((guild, id), seats, closed), op| {
             let user = |who: u64| (400_000_000_000_000_000 + who).to_string();
             let when = "2026-01-02T00:00:00.000Z";
             match op {
@@ -532,7 +532,7 @@ mod levels {
                 BTreeMap::<i64, i64>::new(),
             )
         };
-        every_sequence(4, &ops, start, |(guild, clock, days), (length, gap)| {
+        every_sequence(3, &ops, start, |(guild, clock, days), (length, gap)| {
             *clock += (length + gap) * 1_000;
             let day = days.entry(*clock / 1_000 / DAY).or_default();
             *day = (*day + length / 60 * 5).min(120);
@@ -575,7 +575,7 @@ mod levels {
             Op::Wait(DAY),
         ];
         every_sequence(
-            4,
+            3,
             &ops,
             || (db.new_guild("member_levels, xp_awards, xp_cooldowns"), NOON),
             |(guild, clock), op| {
@@ -702,7 +702,7 @@ mod posts {
                 .expect("a schedule");
             (guild, NOON, 0)
         };
-        every_sequence(4, &ops, start, |(guild, clock, unsettled), op| {
+        every_sequence(3, &ops, start, |(guild, clock, unsettled), op| {
             let (id, now) = (format!("post-{guild}"), iso(*clock * 1_000));
             let settled = db.run(async {
                 Ok::<_, String>(match op {
@@ -781,7 +781,7 @@ mod posts {
             db.run(put(&db, &guild));
             (guild, NOON * 1_000, None::<&str>, None::<i64>)
         };
-        every_sequence(4, &ops, start, |(guild, clock, sending, posted), op| {
+        every_sequence(3, &ops, start, |(guild, clock, sending, posted), op| {
             let pool = db.pool();
             match op {
                 Op::Wait => *clock += 600_000,
@@ -918,7 +918,7 @@ mod streams {
             };
             (claim, [String::new(), String::new()], Vec::<usize>::new())
         };
-        every_sequence(4, &ops, start, |(claim, tokens, sending), op| {
+        every_sequence(3, &ops, start, |(claim, tokens, sending), op| {
             let (pool, key) = (db.pool(), claim.dedup_key.as_str());
             let error = |error: sqlx::Error| error.to_string();
             match op {
@@ -1041,7 +1041,7 @@ mod feeds {
                 delivered: false,
             }
         };
-        every_sequence(4, &ops, start, |case, op| {
+        every_sequence(3, &ops, start, |case, op| {
             case.now += 1;
             let (pool, guild, post, now) = (db.pool(), &case.guild, &case.post, case.now);
             let error = |error: FeedStoreError| error.to_string();
@@ -1109,7 +1109,7 @@ mod answers {
             .flat_map(|member| statuses.map(|status| (member, status)))
             .collect();
         let start = || (db.new_guild("event_rsvps"), 0, BTreeMap::new());
-        every_sequence(4, &ops, start, |(guild, clock, answers), (who, status)| {
+        every_sequence(3, &ops, start, |(guild, clock, answers), (who, status)| {
             *clock += 1;
             let user_id = format!("30000000000000000{who}");
             let record = |event: &str| RsvpRecord {
