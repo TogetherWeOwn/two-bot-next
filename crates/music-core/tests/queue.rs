@@ -460,3 +460,55 @@ fn previous_moves_a_repeated_song_to_the_front() {
     assert_eq!(queue.previous(), Some(&track("y")));
     assert!(requests(&queue).eq([(Some(1), "x"), (Some(3), "x"), (Some(2), "z")]));
 }
+
+#[test]
+fn a_restore_leaves_one_waiting_copy_of_each_members_song() {
+    let mut old = queue(false);
+    for (member, id) in [(4, "w"), (1, "x"), (2, "y"), (3, "x")] {
+        old.add(by(member), track(id), false).unwrap();
+    }
+    old.start_next();
+    let saved = old.save().unwrap();
+
+    let mut live = queue(false);
+    for (member, id) in [(2, "z"), (4, "W"), (1, "X")] {
+        live.add(by(member), track(id), false).unwrap();
+    }
+    live.start_next();
+    let back = [
+        (Some(4), "W"),
+        (Some(1), "X"),
+        (Some(2), "y"),
+        (Some(3), "x"),
+    ];
+    for _ in 0..3 {
+        // Four places are enough: a repeat takes none from the song behind it.
+        assert!(!live.restore(saved.clone(), 4));
+        assert_eq!(live.current(), Some(&track("z")));
+        assert!(requests(&live).eq(back));
+    }
+    live.set_loop(LoopMode::Queue);
+    live.finish();
+    assert!(requests(&live).eq(back[1..].iter().copied().chain([(Some(2), "z")])));
+    live.previous();
+    assert_eq!(live.current(), Some(&track("z")));
+    assert!(requests(&live).eq(back));
+}
+
+/// A player from before a member's looping song waited once could save it twice.
+#[test]
+fn a_save_with_a_repeat_comes_back_without_it() {
+    let mut old = queue(false);
+    for (member, id) in [(2, "y"), (1, "x"), (3, "x"), (1, "z")] {
+        old.add(by(member), track(id), false).unwrap();
+    }
+    old.start_next();
+    let mut saved = json!(old.save().unwrap());
+    saved["loop_mode"] = json!("queue");
+    let upcoming = saved["upcoming"].as_array_mut().unwrap();
+    upcoming.push(upcoming[0].clone());
+    let mut new = queue(false);
+    assert!(new.restore(serde_json::from_value(saved).unwrap(), 100));
+    assert_eq!(new.current(), Some(&track("y")));
+    assert!(requests(&new).eq([(Some(1), "x"), (Some(3), "x"), (Some(1), "z")]));
+}

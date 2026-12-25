@@ -582,6 +582,7 @@ impl Queue {
     /// Rebuild a saved queue, keeping its order and the playing song's position.
     /// A song queued before the restore arrived keeps playing, ahead of the saved ones.
     /// Only what autoplay picked gives way, when the saved songs would not fit beside it.
+    /// Of the same member's waiting copies of a song, the first stays.
     /// Returns whether the saved queue took over, with no song ahead of it.
     pub fn restore(&mut self, saved: SavedQueue, max_upcoming: usize) -> bool {
         let SavedQueue {
@@ -613,6 +614,11 @@ impl Queue {
                 self.seek(position);
             }
         }
+        let mut waiting = HashSet::new();
+        self.upcoming.retain(|entry| {
+            let recording = entry.track.recording_mbid.to_ascii_lowercase();
+            waiting.insert((entry.requester(), recording))
+        });
         self.upcoming.truncate(max_upcoming);
         self.bump();
         takes_over

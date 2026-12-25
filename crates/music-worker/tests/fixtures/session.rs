@@ -464,6 +464,7 @@ fn worker_script(script: &str, launch_url: &str) -> std::process::Command {
 /// The Worker's container start: a player app gets the key and env the launch passes. `/save` is
 /// what that player would hand the Worker for its replacement. `/later` lets the given milliseconds
 /// pass for the places it keeps free. `/replace` and `/stop` are the steps of a player that ends.
+/// `/finish` ends the playing song as its last audio frame does.
 async fn player_launcher() -> (String, mpsc::UnboundedReceiver<Arc<Shared>>) {
     use std::collections::HashMap;
     use std::future::IntoFuture;
@@ -504,11 +505,18 @@ async fn player_launcher() -> (String, mpsc::UnboundedReceiver<Arc<Shared>>) {
                 let replace = || async move { ending.lock().unwrap().replace() };
                 let stopping = live.clone();
                 let stop = || async move { stopping.lock().unwrap().stop() };
+                let playing = live.clone();
+                let finish = || async move {
+                    let mut session = playing.lock().unwrap();
+                    session.queue.finish();
+                    session.accept_current();
+                };
                 let app = app(live.clone())
                     .route("/save", axum::routing::get(save))
                     .route("/later", axum::routing::post(later))
                     .route("/replace", axum::routing::post(replace))
-                    .route("/stop", axum::routing::post(stop));
+                    .route("/stop", axum::routing::post(stop))
+                    .route("/finish", axum::routing::post(finish));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let origin = format!("http://{}", listener.local_addr().unwrap());
                 tokio::spawn(axum::serve(listener, app).into_future());

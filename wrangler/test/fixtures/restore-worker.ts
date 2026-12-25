@@ -204,6 +204,11 @@ function room() {
       now = Number(db.prepare("SELECT expires FROM slots").get()!.expires) - 500;
       voiceDelay = 1_000;
     },
+    /** The playing song ends by itself. */
+    finish: () => loopback(`${origin}/finish`, { method: "POST" }),
+    /** The waiting songs in the player's save, each with its member. */
+    requests: async () => (JSON.parse((await save()).body).queue.upcoming as { recording_mbid: string; requester: string }[])
+      .map(({ recording_mbid, requester }) => `${requester}:${Number(recording_mbid.slice(-12))}`),
     position: async () => (await status()).position_ms,
     /** Retries until no saved queue waits, `most` times at most. */
     retry: async (most: number) => {
@@ -816,4 +821,158 @@ test("a 400 that arrives after the player ended is asked once more: the save is 
   assert.deepEqual([epoch(), await queue(), warned()], [3, [200], [RESTORE_REFUSED]]);
   for (let again = 0; again < 3; again++) await wait();
   assert.deepEqual([await queue(), warned()], [[200], []]);
+});
+
+/** Asserts that no member waits twice for a song. */
+const once = (requests: string[]) => assert.deepEqual(requests.filter((request, at) => requests.indexOf(request) !== at), []);
+/** A queue that came back is given up when its player is replaced sooner. */
+const SETTLED_MS = 60_001;
+const OTHER = { member_id: member(980) };
+
+test("a member asks again for a song of a queue that still waits: it waits once, through retries, Loop and Previous in a full room", async () => {
+  const { faults, replace, wait, retry, queue, requests, finish, play, press, waiting, epoch, end } = room();
+  const saved = await replace(FULL - 3);
+  faults.push(...Array<Fault>(4).fill("player unreachable"));
+  assert.equal(await play(200), 204);
+  assert.equal(await play(5), 204, "the player does not know the saved song yet");
+  assert.equal(await play(5, OTHER), 204);
+  assert.equal(await play(5), "already_queued");
+  const back = [200, 5, 5, ...saved.filter((n) => n !== 5)];
+  faults.push("answer lost", "answer lost", "answer lost");
+  for (let tries = 0; tries < 3; tries++) {
+    await wait();
+    assert.deepEqual([waiting(), await queue()], [1, back]);
+    once(await requests());
+  }
+  await retry(1);
+  assert.deepEqual([faults.length, await queue()], [0, back]);
+  assert.deepEqual((await requests()).filter((request) => request.endsWith(":5")), [`${member(5)}:5`, `${member(980)}:5`]);
+
+  assert.equal(await play(201), 204, "the repeat took no place");
+  assert.equal(await play(202), "queue_full");
+  // Members take turns, so both go in before a member's next song.
+  const [zero, ...rest] = back.slice(3);
+  assert.deepEqual(await queue(), [200, 5, 5, 201, zero, ...rest]);
+  assert.equal(await press("loop", { mode: "queue" }), 204);
+  await finish();
+  const looped = [5, 5, 201, zero, 200, ...rest];
+  assert.deepEqual(await queue(), looped);
+  assert.equal(await press("previous"), 409, "Previous needs a free place");
+  assert.deepEqual(await queue(), looped);
+  assert.equal(await press("skip"), 204);
+  assert.equal(await press("previous"), 204);
+  assert.deepEqual(await queue(), looped, "Previous brings the skipped song back in front");
+  for (let ends = 0; ends < 2 * FULL; ends++) {
+    await finish();
+    const now = await requests();
+    assert.equal(now.length, FULL - 1);
+    once(now);
+  }
+  const before = await queue();
+  await wait(SETTLED_MS);
+  await end();
+  await retry(2);
+  assert.deepEqual([epoch(), await queue()], [3, before]);
+  once(await requests());
+});
+
+for (const first of ["the newer", "the older"] as const) {
+  test(`two saved queues hold the same member's song and both answers get lost, ${first} first: it waits once and the room can still be filled`, async () => {
+    const { faults, replace, wait, retry, queue, requests, play, press, epoch, waiting, end, click } = room();
+    const saved = await replace(FULL - 2);
+    faults.push("player unreachable", "player unreachable");
+    assert.equal(await play(200), 204);
+    assert.equal(await play(5), 204);
+    await end();
+    for (const which of first === "the newer" ? ["the newer", "the older"] : ["the older", "the newer"]) {
+      faults.push("answer lost");
+      await (which === "the newer" ? wait(RESUME_SETTLE_MS) : click("restore"));
+    }
+    const all = first === "the newer" ? [200, 5, ...saved.filter((n) => n !== 5)] : [...saved, 200];
+    assert.deepEqual([epoch(), faults.length, waiting(), await queue()], [3, 0, 2, all]);
+    once(await requests());
+    assert.equal(await press("loop", { mode: "queue" }), 204);
+    assert.equal(await press("skip"), 204);
+    assert.equal(await press("previous"), 204);
+    assert.deepEqual(await queue(), all);
+    await retry(2);
+    assert.deepEqual(await queue(), all);
+    assert.equal(await play(201), 204);
+    assert.equal(await play(202), "queue_full");
+    const full = await queue();
+    await wait(SETTLED_MS);
+    await end();
+    await retry(2);
+    assert.deepEqual([epoch(), await queue()], [4, full]);
+    once(await requests());
+  });
+}
+
+test("a member's repeat came back, and Loop and Previous are used while the save is too large: one log line, and the next player has every song once", async (t) => {
+  const warned = warnings(t);
+  const { faults, play, press, finish, wait, retry, queue, requests, waiting, epoch, tell, save, end } = room();
+  letters = 220;
+  for (let n = 0; n < 90; n++) assert.equal(await play(n, live), "live_started");
+  const saved = await queue();
+  await end();
+  faults.push("player unreachable", "player unreachable");
+  letters = 1024;
+  assert.equal(await play(200, live), "live_started");
+  assert.equal(await play(5, live), "live_started");
+  await tell("resume", await save());
+  faults.push("answer lost");
+  await wait();
+  const all = [200, 5, ...saved.filter((n) => n !== 5)];
+  assert.deepEqual([await queue(), warned()], [all, []]);
+  const refuse = async () => tell("resume", await save(), 400);
+  await refuse();
+  assert.equal(await press("loop", { mode: "queue" }), 204);
+  await refuse();
+  assert.equal(await press("previous"), 409, "nothing played before");
+  await refuse();
+  once(await requests());
+  assert.deepEqual(warned(), [SAVE_REFUSED]);
+  await end(undefined, 400);
+  assert.deepEqual([waiting(), warned()], [2, []]);
+  faults.push("answer lost", "player unreachable");
+  await wait(RESUME_SETTLE_MS);
+  await retry(4);
+  assert.deepEqual([epoch(), await queue()], [3, all]);
+  await refuse();
+  assert.deepEqual(warned(), [SAVE_REFUSED]);
+  assert.equal(await press("loop", { mode: "queue" }), 204);
+  await finish();
+  assert.equal(await press("previous"), 204);
+  assert.deepEqual(await queue(), all);
+  await finish();
+  await finish();
+  assert.equal(await press("previous"), 204);
+  assert.deepEqual(await queue(), [5, 200, ...all.slice(2)]);
+  once(await requests());
+  // Both new songs played and lost their long details, so the save fits again.
+  await tell("resume", await save());
+  assert.deepEqual(warned(), []);
+});
+
+test("a refused queue held a song its member asked for again: one log line, and Loop and Previous keep the live copy", async (t) => {
+  const warned = warnings(t);
+  const { faults, play, press, finish, wait, retry, queue, requests, epoch, waiting, end } = room();
+  for (let n = 0; n < FULL - 2; n++) assert.equal(await play(n), 204);
+  await end(damaged);
+  faults.push("player unreachable", "player unreachable");
+  assert.equal(await play(200), 204);
+  assert.equal(await play(5), 204);
+  await wait();
+  assert.deepEqual([waiting(), await queue(), warned()], [0, [200, 5], [RESTORE_REFUSED]]);
+  assert.equal(await press("loop", { mode: "queue" }), 204);
+  await finish();
+  assert.equal(await play(5), 204, "a member can ask again for the playing song");
+  await finish();
+  assert.deepEqual([await queue(), await requests()], [[200, 5], [`${member(5)}:5`]]);
+  assert.equal(await press("previous"), 204);
+  assert.deepEqual([await queue(), await requests()], [[5, 200, 5], [`${member(200)}:200`, `${member(5)}:5`]]);
+  await wait();
+  await end();
+  await retry(1);
+  assert.deepEqual([epoch(), await queue(), warned()], [3, [5, 200, 5], []]);
 });
