@@ -296,6 +296,9 @@ MBIDs for that page or the current song.
 `/music play-next` shares the ten-track member cap, including the playing track,
 and goes ahead of every upcoming track. Before enabling the new commands, drain
 older players. Remove and move use one-based positions when the edit is applied.
+`/music queue` and the card's queue view show those positions, which count only
+the waiting songs. The queue view marks the playing song "Now playing" instead.
+The number on the player card is the session's song count, not a queue position.
 Shuffle and loop use the same lease checks. Queue repeat cycles requested tracks.
 A repeating autoplay track yields to pending requests when it finishes.
 Seek jumps to an offset in the current song. An offset beyond the audio ends
