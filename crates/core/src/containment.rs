@@ -372,7 +372,7 @@ impl ContainmentPolicy {
         if handled.is_some() && max_heat >= self.heat_threshold {
             let candidate = &available[peak];
             if !prior.is_some_and(|ids| self.shares_handled_window(&events, ids, candidate)) {
-                burst.windows.push(window_entries(candidate));
+                burst.windows.push(AssignedWindow::new(candidate, now_ms));
                 return burst;
             }
             burst.heat = 0;
@@ -380,7 +380,9 @@ impl ContainmentPolicy {
         if let Some(ids) = prior {
             events.retain(|&(_, id, _)| ids.get(id).is_none_or(|entry| entry.group.is_some()));
             events.sort_unstable();
-            if let Some(reassigned) = self.regroup(&events, ids, &trigger.event.audit_entry_id) {
+            if let Some(reassigned) =
+                self.regroup(&events, ids, &trigger.event.audit_entry_id, now_ms)
+            {
                 return reassigned;
             }
         }
@@ -395,7 +397,11 @@ impl ContainmentPolicy {
     ) -> bool {
         let mut bounds = HashMap::new();
         for &(time, id, _) in events {
-            if let Some(group) = handled.get(id).and_then(|entry| entry.group) {
+            if let Some(group) = handled
+                .get(id)
+                .filter(|entry| candidate[0].0 <= entry.started_at)
+                .and_then(|entry| entry.group)
+            {
                 let span = bounds
                     .entry(group)
                     .or_insert((candidate[0].0, candidate[candidate.len() - 1].0));
@@ -420,13 +426,14 @@ impl ContainmentPolicy {
         events: &[WeightedEntry<'_>],
         handled: &HashMap<String, HandledEntry>,
         trigger: &str,
+        now_ms: i64,
     ) -> Option<ContainmentBurst> {
         let replaced: HashSet<_> = events
             .iter()
             .filter_map(|&(_, id, _)| handled.get(id).and_then(|entry| entry.group))
             .collect();
         let mut groups = Vec::new();
-        let mut trigger_heat = None;
+        let mut trigger_group = None;
         let mut left = 0;
         let mut heat = 0;
         for (right, &(at, _, weight)) in events.iter().enumerate() {
@@ -440,7 +447,7 @@ impl ContainmentPolicy {
             }
             let group = &events[left..=right];
             if group.iter().any(|&(_, id, _)| id == trigger) {
-                trigger_heat = Some(heat);
+                trigger_group = Some((groups.len(), heat));
                 groups.push(group);
             } else if group.iter().any(|&(_, id, _)| handled.contains_key(id)) {
                 groups.push(group);
@@ -448,33 +455,40 @@ impl ContainmentPolicy {
             left = right + 1;
             heat = 0;
         }
-        let trigger_heat = trigger_heat?;
-        let heat = if groups.len() == replaced.len() + 1 {
-            if groups
-                .windows(2)
-                .any(|pair| self.fits_one_window(pair[0][0].0, pair[1][pair[1].len() - 1].0))
-            {
-                return None;
-            }
-            trigger_heat
-        } else if groups.len() == replaced.len() {
-            // Moving a boundary must preserve each prior incident, even if
-            // there is no additional incident to start yet.
-            let mut covered = HashSet::new();
-            for group in &groups {
+        let (trigger_index, trigger_heat) = trigger_group?;
+        let additional = groups.len() == replaced.len() + 1;
+        if !additional && groups.len() != replaced.len() {
+            return None;
+        }
+        let mut covered = HashSet::new();
+        let mut windows = Vec::new();
+        for (index, group) in groups.iter().enumerate() {
+            let started_at = if additional && index == trigger_index {
+                now_ms
+            } else {
                 let prior = group
                     .iter()
-                    .filter_map(|&(_, id, _)| handled.get(id)?.group)
-                    .find(|id| !covered.contains(id))?;
-                covered.insert(prior);
-            }
-            0
-        } else {
+                    .filter_map(|&(_, id, _)| handled.get(id))
+                    .find(|entry| entry.group.is_some_and(|id| covered.insert(id)))?;
+                prior.started_at
+            };
+            windows.push(AssignedWindow::new(group, started_at));
+        }
+        if additional
+            && windows.windows(2).any(|pair| {
+                let (earlier, later) = (&pair[0], &pair[1]);
+                later.entries[0].1 <= earlier.started_at
+                    && self.fits_one_window(
+                        earlier.entries[0].1,
+                        later.entries[later.entries.len() - 1].1,
+                    )
+            })
+        {
             return None;
-        };
+        }
         Some(ContainmentBurst {
-            heat,
-            windows: groups.into_iter().map(window_entries).collect(),
+            heat: if additional { trigger_heat } else { 0 },
+            windows,
             replaced,
         })
     }
@@ -599,23 +613,36 @@ pub enum UnrecordedObservation {
 
 type WeightedEntry<'a> = (i64, &'a str, u64);
 
-fn window_entries(rows: &[WeightedEntry<'_>]) -> Vec<(String, i64)> {
-    rows.iter()
-        .map(|&(at, id, _)| (id.to_owned(), at))
-        .collect()
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssignedWindow {
+    started_at: i64,
+    entries: Vec<(String, i64)>,
+}
+
+impl AssignedWindow {
+    fn new(rows: &[WeightedEntry<'_>], started_at: i64) -> Self {
+        Self {
+            started_at,
+            entries: rows
+                .iter()
+                .map(|&(at, id, _)| (id.to_owned(), at))
+                .collect(),
+        }
+    }
 }
 
 /// Heat and the evidence allocation for an incident or a correction to prior windows.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ContainmentBurst {
     pub heat: u64,
-    windows: Vec<Vec<(String, i64)>>,
+    windows: Vec<AssignedWindow>,
     replaced: HashSet<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HandledEntry {
     at: i64,
+    started_at: i64,
     /// Once any member expires, the remaining IDs stay used but cannot be reassigned.
     group: Option<u64>,
 }
@@ -665,11 +692,12 @@ impl UnrecordedContainment {
         });
         for window in burst.windows {
             self.next_group += 1;
-            for (id, at) in window {
+            for (id, at) in window.entries {
                 self.handled.insert(
                     id,
                     HandledEntry {
                         at,
+                        started_at: window.started_at,
                         group: Some(self.next_group),
                     },
                 );
