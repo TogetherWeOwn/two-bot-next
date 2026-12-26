@@ -845,6 +845,13 @@ impl SelfRoleRuntime {
         if let Some(lane) = &prepared.panel {
             release_lane_or_warn(&self.store, lane, &prepared.audit.event_id).await;
         }
+        if prepared.event.exchange_pending
+            && prepared.event.event_id.starts_with("reaction:gateway:")
+        {
+            if let Err(error) = store_io(self.store.park_pending_reaction(&prepared.event)).await {
+                warn!(?error, "pending reaction will wait for lease expiry");
+            }
+        }
     }
 
     /// Hand stale work to a freshly claimed terminal evidence owner and a new

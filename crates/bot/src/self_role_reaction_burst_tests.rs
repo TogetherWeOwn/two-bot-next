@@ -525,6 +525,29 @@ async fn blocked_member_does_not_stop_recovery_of_others() -> TestResult {
     .await
 }
 
+#[tokio::test]
+async fn a_live_lease_does_not_spend_another_members_recovery_budget() -> TestResult {
+    isolated(|pool| async move {
+        let menu = restart_in_mid_send(&pool, true).await?;
+        let other = MEMBER + 1000;
+        let _slots: Vec<_> = [MEMBER, other]
+            .into_iter()
+            .flat_map(|user| (0..PER_USER_IN_FLIGHT).map(move |_| user))
+            .map(|user| menu.command.acquire_user_slot_for_test(user).unwrap())
+            .collect();
+        menu.burst(MEMBER, &["+b", "+c", "+d", "+e"]).await;
+        menu.burst(other, &["+a"]).await;
+        drop(menu.command.dispatch_guard());
+        ok(menu.recovery.recover_once().await)?;
+        assert_eq!(menu.held(other), "a");
+        assert_eq!(menu.held(MEMBER), "a");
+        assert_eq!(writes(&menu), 1);
+        menu.mock.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
 /// Live dispatch and recovery work on the same rows at the same time.
 #[tokio::test]
 async fn live_and_recovery_race_keeps_order_and_applies_once() -> TestResult {

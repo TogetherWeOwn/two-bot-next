@@ -484,8 +484,18 @@ impl SelfRoleStore {
              option_key,role_id,operation FROM self_role_audit
              WHERE outcome='processing' AND guild_id=$1 AND panel_id=$2
              AND source_id=$3 AND source=$4 AND processing_expires_at <= $5
-             ORDER BY CASE WHEN event_id LIKE 'reaction:gateway:%' THEN event_order END
-                COLLATE \"C\", processing_expires_at,event_id COLLATE \"C\" LIMIT $6",
+             AND (event_id NOT LIKE 'reaction:gateway:%' OR NOT EXISTS (
+                 SELECT 1 FROM self_role_audit prior
+                 WHERE prior.guild_id=$1 AND prior.member_id=self_role_audit.member_id
+                 AND prior.outcome='processing' AND prior.event_id LIKE 'reaction:gateway:%'
+                 AND prior.event_order COLLATE \"C\" < self_role_audit.event_order COLLATE \"C\"
+                 AND prior.processing_expires_at > $5
+                 AND NOT (prior.exchange_pending AND prior.claim_token IS NULL)
+                 AND (prior.role_id=self_role_audit.role_id OR
+                      (self_role_audit.code='queued_exclusive' AND prior.panel_id=$2))))
+             ORDER BY CASE WHEN event_id LIKE 'reaction:gateway:%' AND NOT exchange_pending
+                           THEN event_order END COLLATE \"C\",
+                      processing_expires_at,event_id COLLATE \"C\" LIMIT $6",
         )
         .bind(guild_id)
         .bind(panel_id)
@@ -969,7 +979,7 @@ impl SelfRoleStore {
             .fetch_optional(&mut *tx)
             .await?;
         let claim = if let Some((token,)) = inserted {
-            Some(EventClaim {
+            EventClaim {
                 event_id: row.event_id.clone(),
                 token: Secret::new(token),
                 generation: 1,
@@ -981,8 +991,29 @@ impl SelfRoleStore {
                 desired_role_ids: row.desired_role_ids.clone(),
                 pre_mutation_role_ids: row.pre_mutation_role_ids.clone(),
                 renew_after_ms: self_role_renew_after_ms(self.lease_ms),
-            })
+            }
         } else {
+            // Nonexclusive reactions have no panel lane to supersede an old
+            // rollback. Fence it before granting the newer same-role claim.
+            // Keep the unresolved receipt and never report the old send as successful.
+            if row.event_id.starts_with("reaction:gateway:") {
+                sqlx::query(
+                    "UPDATE self_role_audit prior SET outcome='rejected',
+                     code='superseded_by_later_reaction',processing_expires_at=NULL
+                     FROM self_role_audit newer
+                     WHERE newer.event_id=$1 AND newer.outcome='processing'
+                     AND newer.code IS DISTINCT FROM 'queued_exclusive'
+                     AND prior.guild_id=newer.guild_id AND prior.member_id=newer.member_id
+                     AND prior.role_id=newer.role_id AND prior.event_id LIKE 'reaction:gateway:%'
+                     AND prior.event_order COLLATE \"C\" < newer.event_order COLLATE \"C\"
+                     AND prior.outcome='processing' AND prior.exchange_pending
+                     AND (prior.claim_token IS NULL OR prior.processing_expires_at <= $2)",
+                )
+                .bind(&row.event_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
             type RecoveryRow = (
                 i32,
                 String,
@@ -1009,6 +1040,9 @@ impl SelfRoleStore {
                      WHERE prior.guild_id=$2 AND prior.member_id=$3 AND prior.outcome='processing'
                      AND prior.event_id LIKE 'reaction:gateway:%'
                      AND prior.event_order COLLATE \"C\" < $7 COLLATE \"C\"
+                     AND NOT (self_role_audit.code IS NOT DISTINCT FROM 'queued_exclusive'
+                          AND prior.panel_id=$4 AND prior.exchange_pending
+                          AND (prior.claim_token IS NULL OR prior.processing_expires_at <= $11))
                      AND (prior.role_id=$9 OR (self_role_audit.code='queued_exclusive'
                           AND prior.panel_id=$4))))
                  FOR UPDATE",
@@ -1023,6 +1057,7 @@ impl SelfRoleStore {
             .bind(&row.option_key)
             .bind(&row.role_id)
             .bind(row.operation.as_str())
+            .bind(now)
             .fetch_optional(&mut *tx)
             .await?;
             let now = self.now(&mut tx).await?;
@@ -1053,7 +1088,7 @@ impl SelfRoleStore {
                 .bind(self.expiry(now)?)
                 .fetch_one(&mut *tx)
                 .await?;
-                Some(EventClaim {
+                EventClaim {
                     event_id: row.event_id.clone(),
                     token: Secret::new(token),
                     generation: next,
@@ -1065,23 +1100,23 @@ impl SelfRoleStore {
                     desired_role_ids,
                     pre_mutation_role_ids,
                     renew_after_ms: self_role_renew_after_ms(self.lease_ms),
-                })
+                }
             } else {
-                None
+                // Supersession and admission must commit together.
+                tx.rollback().await?;
+                return Ok(None);
             }
         };
-        if let Some(claim) = &claim {
-            // INSERT may have waited on a conflicting uncommitted row. Grant a
-            // fresh lease only once this transaction owns the row.
-            let expires = self.expiry(self.now(&mut tx).await?)?;
-            sqlx::query("UPDATE self_role_audit SET processing_expires_at=$2 WHERE event_id=$1")
-                .bind(&claim.event_id)
-                .bind(expires)
-                .execute(&mut *tx)
-                .await?;
-        }
+        // INSERT may have waited on a conflicting uncommitted row. Grant a
+        // fresh lease only once this transaction owns the row.
+        let expires = self.expiry(self.now(&mut tx).await?)?;
+        sqlx::query("UPDATE self_role_audit SET processing_expires_at=$2 WHERE event_id=$1")
+            .bind(&claim.event_id)
+            .bind(expires)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(claim)
+        Ok(Some(claim))
     }
 
     /// Initialize exactly once under the live event fence. A recovered intent
@@ -1138,6 +1173,22 @@ impl SelfRoleStore {
         .await?;
         tx.commit().await?;
         Ok(owned)
+    }
+
+    /// Relinquish ownership without changing the retry deadline or the
+    /// unknown outcome. A later reaction may now supersede this rollback.
+    pub async fn park_pending_reaction(&self, claim: &EventClaim) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE self_role_audit SET claim_token=NULL WHERE event_id=$1
+             AND claim_token=$2 AND claim_generation=$3 AND outcome='processing'
+             AND exchange_pending",
+        )
+        .bind(&claim.event_id)
+        .bind(claim.token.expose())
+        .bind(claim.generation)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn renew_claim(&self, claim: &EventClaim) -> Result<bool, StoreError> {
