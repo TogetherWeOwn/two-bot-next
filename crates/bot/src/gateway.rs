@@ -1536,6 +1536,24 @@ fn apply_dispatch<I: InviteSource>(
         lifecycle.push(row);
     }
     if let Some(dispatch) = dispatch {
+        if let Some(runtime) = &command_runtime {
+            if matches!(
+                dispatch.event,
+                Event::ReactionAdd(_) | Event::ReactionRemove(_)
+            ) {
+                handle.block_on(checkpoint_io(
+                    worker_state,
+                    generation,
+                    failures,
+                    deadline,
+                    runtime.dispatch_self_role_reaction(
+                        &dispatch.event,
+                        &checkpoint.session_id,
+                        checkpoint.sequence,
+                    ),
+                ))?;
+            }
+        }
         music_departure = music_departure_for(&dispatch.event, *MUSIC_LEAVE_FENCE);
         connected = match &dispatch.event {
             Event::Ready(_) if committed.is_none() => Some("ready"),

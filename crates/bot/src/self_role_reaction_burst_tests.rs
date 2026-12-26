@@ -32,6 +32,8 @@ struct Burst {
     held: Held,
     mock: MockRest,
     command: Arc<CommandRuntime>,
+    recovery: SelfRoleService,
+    sequence: AtomicUsize,
 }
 
 impl Burst {
@@ -50,7 +52,7 @@ impl Burst {
             Some(mock.origin()),
             RENDEZVOUS,
         )?;
-        let feature = SelfRoleRuntime {
+        let feature = || SelfRoleRuntime {
             store: SelfRoleStore::new(pool.clone()),
             executor: executor.clone(),
             guild_id: GUILD.into(),
@@ -62,7 +64,8 @@ impl Burst {
             .zip(FIRST_ROLE..)
             .map(|(emoji, role)| option(emoji, &role.to_string(), emoji))
             .collect();
-        let service = Arc::new(recovery_service(feature, &panel)?);
+        let recovery = recovery_service(feature(), &panel)?;
+        let service = Arc::new(recovery_service(feature(), &panel)?);
         let router = InteractionRouter::new(RouterGates {
             configured_guild: Some(GUILD.parse()?),
             scorecard: false,
@@ -89,25 +92,35 @@ impl Burst {
             held,
             mock,
             command,
+            recovery,
+            sequence: AtomicUsize::default(),
         })
     }
 
-    fn react(&self, member: u64, emoji: &str, add: bool) -> bool {
+    async fn react(&self, member: u64, emoji: &str, add: bool) -> bool {
         let mut reaction = reaction();
         reaction.user_id = Id::new(member);
         reaction.emoji = EmojiReactionType::Unicode { name: emoji.into() };
-        self.command.dispatch(&if add {
+        let event = if add {
             Event::ReactionAdd(Box::new(ReactionAdd(reaction)))
         } else {
             Event::ReactionRemove(Box::new(ReactionRemove(reaction)))
-        })
+        };
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        self.command
+            .dispatch_self_role_reaction(&event, "fixture", sequence as u64)
+            .await
+            .unwrap()
     }
 
     /// `+a` adds the reaction for role a, `-a` removes it.
-    fn burst(&self, member: u64, actions: &[&str]) {
+    async fn burst(&self, member: u64, actions: &[&str]) {
         for action in actions {
             let (sign, emoji) = action.split_at(1);
-            assert!(self.react(member, emoji, sign == "+"), "{action} refused");
+            assert!(
+                self.react(member, emoji, sign == "+").await,
+                "{action} refused"
+            );
         }
     }
 
@@ -228,7 +241,7 @@ async fn five_quick(pool: PgPool, sign: &str, outcome: &str, held: &str) -> Test
         held.insert(MEMBER.to_string(), roles.collect());
     }
     for emoji in &EMOJI[..5] {
-        menu.react(MEMBER, emoji, sign == "+");
+        menu.react(MEMBER, emoji, sign == "+").await;
     }
     let most = menu.settle(5).await?;
     assert_eq!(menu.held(MEMBER), held);
@@ -244,7 +257,7 @@ async fn five_quick(pool: PgPool, sign: &str, outcome: &str, held: &str) -> Test
 async fn the_last_quick_action_on_each_role_wins() -> TestResult {
     isolated(|pool| async move {
         let menu = Burst::new(pool, false).await?;
-        menu.burst(MEMBER, &["+a", "-a", "+b", "-b", "+b"]);
+        menu.burst(MEMBER, &["+a", "-a", "+b", "-b", "+b"]).await;
         menu.settle(5).await?;
         assert_eq!(menu.held(MEMBER), "b");
         let expected = [
@@ -267,7 +280,7 @@ async fn the_last_quick_action_on_each_role_wins() -> TestResult {
 async fn a_quick_switch_on_a_single_choice_menu_keeps_the_new_choice() -> TestResult {
     isolated(|pool| async move {
         let menu = Burst::new(pool, true).await?;
-        menu.burst(MEMBER, &["+a", "+b", "-a"]);
+        menu.burst(MEMBER, &["+a", "+b", "-a"]).await;
         menu.settle(3).await?;
         assert_eq!(menu.held(MEMBER), "b", "{:?}", menu.history().await?);
         menu.mock.shutdown().await;
@@ -283,11 +296,12 @@ async fn a_burst_leaves_room_and_stops_with_the_gateway() -> TestResult {
     isolated(|pool| async move {
         let menu = Burst::new(pool, false).await?;
         let running = || menu.command.lane_in_flight(LANE_REACTIONS);
-        menu.burst(MEMBER, &["+a", "+b", "+c", "+d", "+e", "+f"]);
+        menu.burst(MEMBER, &["+a", "+b", "+c", "+d", "+e", "+f"])
+            .await;
         assert!(running() < PER_USER_IN_FLIGHT);
         assert!(menu.command.acquire_user_slot_for_test(MEMBER).is_some());
         let before = running();
-        menu.burst(MEMBER + 1000, &["+a"]);
+        menu.burst(MEMBER + 1000, &["+a"]).await;
         assert_eq!(running(), before + 1);
         drop(menu.command.dispatch_guard());
         assert!(menu.settle(7).await? <= before + 1);
@@ -309,10 +323,84 @@ async fn a_full_lane_delays_a_pick_and_does_not_lose_it() -> TestResult {
             let hold = Duration::from_millis(300);
             assert!(menu.command.hold_lane_for_test(LANE_REACTIONS, hold));
         }
-        menu.burst(MEMBER, &["+a"]);
+        menu.burst(MEMBER, &["+a"]).await;
         menu.settle(1).await?;
         assert_eq!(menu.held(MEMBER), "a");
         assert_eq!(menu.history().await?, ["a:assigned"]);
+        menu.mock.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn restart_recovers_waiting_removals_once() -> TestResult {
+    isolated(|pool| async move {
+        let menu = Burst::new(pool, false).await?;
+        let roles = (FIRST_ROLE..).take(3).map(|role| role.to_string());
+        menu.held
+            .lock()
+            .unwrap()
+            .insert(MEMBER.to_string(), roles.collect());
+        let _slots: Vec<_> = (0..PER_USER_IN_FLIGHT)
+            .map(|_| menu.command.acquire_user_slot_for_test(MEMBER).unwrap())
+            .collect();
+        menu.burst(MEMBER, &["-a", "-b", "-c"]).await;
+        drop(menu.command.dispatch_guard());
+        ok(menu.recovery.recover_once().await)?;
+        ok(menu.recovery.recover_once().await)?;
+        assert_eq!(menu.held(MEMBER), "", "{:?}", menu.history().await?);
+        assert_eq!(
+            menu.history().await?,
+            ["a:removed", "b:removed", "c:removed"]
+        );
+        menu.mock.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn restart_replays_a_single_choice_switch_in_order() -> TestResult {
+    isolated(|pool| async move {
+        let menu = Burst::new(pool, true).await?;
+        let _slots: Vec<_> = (0..PER_USER_IN_FLIGHT)
+            .map(|_| menu.command.acquire_user_slot_for_test(MEMBER).unwrap())
+            .collect();
+        let actions = ["+a", "-a", "+a", "+b", "-a"];
+        menu.burst(MEMBER, &actions).await;
+        // A restart before checkpoint commit redelivers the same session sequences.
+        menu.sequence.store(0, Ordering::Relaxed);
+        menu.burst(MEMBER, &actions).await;
+        drop(menu.command.dispatch_guard());
+        // The first worker stopped before its authoritative snapshot. Later
+        // choices are already due, but cannot overtake the unexpired lease.
+        sqlx::query(
+            "UPDATE self_role_audit SET claim_generation=1,
+             processing_expires_at=clock_timestamp()+interval '1 hour'
+             WHERE event_id=(SELECT event_id FROM self_role_audit ORDER BY event_order LIMIT 1)",
+        )
+        .execute(&menu.pool)
+        .await?;
+        ok(menu.recovery.recover_once().await)?;
+        assert!(menu.mock.requests().is_empty());
+        sqlx::query("UPDATE self_role_audit SET processing_expires_at=clock_timestamp() WHERE claim_generation=1")
+            .execute(&menu.pool)
+            .await?;
+        for _ in 0..3 {
+            ok(menu.recovery.recover_once().await)?;
+        }
+        assert_eq!(menu.held(MEMBER), "b");
+        assert_eq!(
+            menu.history().await?,
+            [
+                "a:assigned",
+                "a:removed",
+                "a:assigned",
+                "b:switched",
+                "a:already_absent"
+            ]
+        );
         menu.mock.shutdown().await;
         Ok(())
     })
