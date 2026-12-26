@@ -35,6 +35,26 @@ reads cannot be dropped, even when a later merge already stopped using it.
 | `music` | `deploy-music-production.yml` | player image, both Worker bundles. A [drain](#stop-music) has none |
 | `publication` | `release.yml` (nightly and stable) | release notes |
 
+### The pilot leaves publication out
+
+The pilot promotes `worker`, `migrations` and `music`. Do not prepare a candidate with `publication`.
+Worker, migrations and Music need no tag. A release does, and the tag ruleset of
+[step 5](#turn-promotion-on) stops it:
+
+- **Read in this repository:** `release.yml` creates the tag with the built-in `GITHUB_TOKEN`.
+- **Documented by GitHub:** when a ruleset restricts creations,
+  [only those with bypass permission](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#restrict-creations)
+  can create a matching tag.
+- **Reported by two other projects:** GitHub refused its own Actions app as a bypass actor, with
+  "must be part of the ruleset source or owner organization"
+  ([first](https://github.com/MMoMM-org/miyo-tomo-hashi/issues/187),
+  [second](https://github.com/ktsu-dev/.github/issues/8)). Neither report is about a tag ruleset.
+- **Not tried here:** the ruleset itself, and a release while it is on.
+
+So expect every nightly and stable release to fail at its tag while the ruleset is on. An approval for
+it is used up by then. Publication can come back when `release.yml` makes its tag with the token of an
+app that the ruleset lets through. That is a separate change, and it is not written.
+
 ## The candidate
 
 A prepare run uploads two artifacts. `release-candidate` holds one file, `manifest.json`, for the
@@ -224,11 +244,15 @@ touch them. Do these steps in this order, from an account that agents cannot use
    a job takes from the approved commit are covered by the approval of that commit.
 3. Add an organization ruleset for `main` that requires a code owner review, dismisses it on a new
    push, and has no bypass, also not for admins. A repository ruleset is not enough, because a
-   repository admin can edit it.
+   repository admin can edit it. With 0 required approvals the rule may block nothing:
+   [another project measured](https://github.com/bop-clocktower/canary/issues/1983) that such
+   a pull request could merge without the review, and that 1 required approval stopped it. That is
+   not tried here, so the test at the end of this section decides.
 4. Give `production`, `production-migrate-apply` and `production-backfill` the owner account as required
    reviewer, without admin bypass. Until then any workflow on `main` can read their secrets without
    calling the gate. Today the first two have only a branch policy.
-5. Add a tag ruleset for `v*` that only the release workflow and the owner can pass.
+5. Add a tag ruleset for `v*` that only the owner can pass. `release.yml` very likely cannot be let
+   through as it is, so this [stops publication](#the-pilot-leaves-publication-out).
 6. Create the key on the device:
    `ssh-keygen -t ed25519-sk -O challenge=<file> -O write-attestation=<file>`. Check the attestation
    against the maker's certificate. **The key type does not prove any of this.** `sk-` is only a
