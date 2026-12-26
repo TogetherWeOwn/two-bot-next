@@ -114,7 +114,7 @@ ALTER_TYPE_RENAME = re.compile(
     re.I,
 )
 DROP_COLUMN = re.compile(
-    rf"\bDROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!(?:CONSTRAINT|DEFAULT|NOT|IDENTITY|EXPRESSION)\b)({IDENT})", re.I
+    rf"\bDROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!(?:COLUMN|CONSTRAINT|DEFAULT|NOT|IDENTITY|EXPRESSION)\b)({IDENT})", re.I
 )
 TIGHTEN_COLUMN = re.compile(
     rf"\bALTER\s+(?:COLUMN\s+)?({IDENT})\s+(?:SET\s+DATA\s+TYPE|TYPE|SET\s+NOT\s+NULL)\b", re.I
@@ -984,8 +984,17 @@ def _check_execute(statement, env, seen, pending, schema):
     if clauses:
         _scan_embedded_strings(clauses, pending, env=env, schema=schema)
     found = []
-    _scan_embedded_strings(expr, pending, env=env, schema=schema)
-    for text in eval_text_variants(expr, env, schema, typed_unknowns=True):
+    variants = eval_text_variants(expr, env, schema, typed_unknowns=True)
+    parts = [expr] if any(UNKNOWN_TEXT in text for text in variants) else _split_at(expr, mask_case_and_nested(expr), r"\|\|")
+    for part in parts:
+        # A literal fragment can be a comment or an incomplete clause in the joined SQL.
+        # Calls inside a fragment still run, even if their result is never used.
+        if len(parts) > 1 and (
+            LITERAL_RE.fullmatch(part) or re.fullmatch(rf"concat\(\s*{SINGLE_QUOTED_STR}\s*\)", part, re.I | re.S)
+        ):
+            continue
+        _scan_embedded_strings(part, pending, env=env, schema=schema)
+    for text in variants:
         if UNKNOWN_TEXT in text or _has_unknown_inside_token(text):
             found.append(("unreadable", exec_label))
             filled = text.replace(UNKNOWN_TEXT, f"\n{UNKNOWN_IDENT}\n")
@@ -1153,7 +1162,9 @@ def _statement_findings(statement, seen, pending, *, from_execute=False, source_
     if not statement.strip():
         return []
     label = source_label or shorten(statement)
-    if re.match(r"^\s*DO\b", statement, re.I):
+    if re.match(r"^\s*DO\b", statement, re.I) and (
+        strict or LITERAL_RE.search(statement) or re.match(r"DO\s+LANGUAGE\b", statement, re.I)
+    ):
         return _do_findings(statement, seen, pending, schema=schema)
     if CREATE_ROUTINE.match(statement):
         return _create_routine_findings(statement, seen, pending, label=label, strict=strict, schema=schema)

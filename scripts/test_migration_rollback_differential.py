@@ -66,6 +66,8 @@ def destructive_sql():
         yield f"ALTER TABLE other ADD COLUMN z int DEFAULT {helper};"
         yield f"DO $$ BEGIN CASE {helper} WHEN 1 THEN NULL; END CASE; END $$;"
         for expr in (
+            f"'SELECT 1 -- ' || quote_literal({helper})",
+            f"'SELECT 1 -- ' || concat(quote_literal({helper}))",
             f"format('SELECT %L', {helper})",
             f"format('SELECT 1 AS %I', {helper})",
             f"format('SELECT 1', {helper})",
@@ -93,6 +95,10 @@ def compare(base, previous):
     for sql in sorted(set(cases) - caught[2]):
         print("Missed:", sql)
     safe = (
+        "DO $$ BEGIN EXECUTE 'SELECT 1 -- ' || 'ALTER TABLE events DROP COLUMN starts_at'; END $$;",
+        "DO $$ BEGIN EXECUTE '-- note' || concat('ALTER TABLE events DROP COLUMN starts_at'); END $$;",
+        "DO $$ BEGIN EXECUTE 'ALTER TABLE events ADD COLUMN z text NOT NULL ' || format('DEFAULT %L', w); END $$;",
+        "COMMENT ON COLUMN events.starts_at IS 'Do not drop';",
         "SELECT mk('BEGIN NULL; END');",
         "SELECT run('ALTER TABLE events ADD COLUMN z int');",
         "DO $$ BEGIN EXECUTE format('ALTER TABLE %I ADD COLUMN z int', 'events'); END $$;",
