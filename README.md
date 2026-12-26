@@ -43,9 +43,9 @@ intentions, not release commitments or live feature availability.
 
 ## Deploys
 
-Deploys run in GitHub Actions; there is nothing to deploy from a laptop. Every merge to
-`main` deploys production through
-[`deploy-production.yml`](.github/workflows/deploy-production.yml) with no manual gate; see
+Deploys run in GitHub Actions; there is nothing to deploy from a laptop. A merge
+does not change production. The owner approves one
+[release candidate](docs/release-candidates.md) at a time; see
 the [production deploy reference](docs/production-deploy.md). Label a same-repository PR
 `preview` to deploy its head to staging with
 [`deploy-preview.yml`](.github/workflows/deploy-preview.yml).

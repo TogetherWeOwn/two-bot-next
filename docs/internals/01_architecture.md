@@ -17,8 +17,8 @@ and the [README](../../README.md#architecture) has the crate map.
   (expand/contract), because `deploy-production.yml` applies it before the new code serves.
 - **Secrets** are held in `two_bot_core::Secret<T>` and exposed only at the transport
   boundary ([SECURITY.md](../../SECURITY.md)).
-- **Deploys.** Every merge to `main` deploys production: `wrangler deploy` builds the
-  image from the Dockerfile at that commit ([production deploy reference](../production-deploy.md)).
+- **Deploys.** Production gets the image and Worker bundle of one approved
+  [release candidate](../release-candidates.md), never a merge by itself ([production deploy reference](../production-deploy.md)).
   A labeled PR preview is the only staging deploy.
 
 ## Trust boundaries

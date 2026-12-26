@@ -75,15 +75,12 @@ that plan, since staging deploys now come from `deploy-preview.yml` and
 
 ## Production route
 
-`deploy-production.yml` is the one live deployment workflow, and every merge
-to `main` runs it (`push` on `main`, plus `workflow_dispatch` to redeploy
-`main`) — there is no staging-run gate, no reviewer and no SHA input. Its
-`deploy` job runs in GitHub environment `production`, needs `changes` and
-`migrate_apply` (or its skip), and is scoped to this repository on
-`refs/heads/main`. `migrate_plan`/`migrate_apply` run in the
-`production-migrate-plan`/`production-migrate-apply` environments with no
-approval step. See [production-deploy.md](production-deploy.md) for the full
-job breakdown and the automatic rollback on a failed readiness check.
+`deploy-production.yml` is the one live deployment workflow for the bot. It runs only by hand on
+`main`, and its `gate` job accepts one approved [release candidate](release-candidates.md). No
+merge, schedule, tag or `workflow_run` reaches production. Music and publication use the same gate.
+The `production` and `production-migrate-apply` environments have only a branch policy, so they do
+not show who approved. See [production-deploy.md](production-deploy.md) for the
+full job breakdown and the automatic rollback on a failed readiness check.
 
 Same-repo reusable calls (`staging-soak.yml`, `voice-synthetic.yml`) use a
 `./.github/workflows/` path at the caller's commit, and each caller grants only
@@ -108,12 +105,11 @@ enforcement; those offline configuration fixtures are not a replacement for it.
 
 ## Static audit exceptions
 
-`deploy-production.yml` triggers only on `push` to `main` and
+`deploy-production.yml` triggers only on
 `workflow_dispatch` — no `workflow_run` trigger, so there is no
-`dangerous-triggers` suppression to carry. It has two `github-env`
-suppressions in the `deploy` job: the deploy-ID computation step (the script
-prints only a shape-enforced `DEPLOY_ID=<id>` line) and the config-render
-step (writes only a fixed `$RUNNER_TEMP` path), neither fed by trigger,
+`dangerous-triggers` suppression to carry. It has one `github-env`
+suppression in the `deploy` job: the config-render
+step writes only a fixed `$RUNNER_TEMP` path, not trigger,
 input or API data.
 
 Pedantic zizmor may report informational `superfluous-actions` advisories for

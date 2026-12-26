@@ -1,0 +1,140 @@
+name: Release gate
+
+# Every production workflow calls this before it changes anything. It accepts one
+# approved release candidate, once, and hands back only what that candidate names.
+# See docs/release-candidates.md.
+on:
+  workflow_call:
+    inputs:
+      component:
+        type: string
+        required: true
+      candidate_run:
+        type: string
+        required: true
+      manifest_sha256:
+        type: string
+        required: true
+      approval:
+        type: string
+        required: true
+      source_sha:
+        type: string
+        default: ""
+      music_action:
+        type: string
+        default: ""
+      music_live:
+        type: string
+        default: ""
+      worker_live:
+        type: string
+        default: ""
+    outputs:
+      source_sha:
+        value: ${{ jobs.admit.outputs.source_sha }}
+      expires:
+        value: ${{ jobs.admit.outputs.expires }}
+      worker:
+        value: ${{ jobs.admit.outputs.worker }}
+      build_id:
+        value: ${{ jobs.admit.outputs.build_id }}
+      deploy_id:
+        value: ${{ jobs.admit.outputs.deploy_id }}
+      worker_baseline:
+        value: ${{ jobs.admit.outputs.worker_baseline }}
+      worker_version:
+        value: ${{ jobs.admit.outputs.worker_version }}
+      migrations_pending:
+        value: ${{ jobs.admit.outputs.migrations_pending }}
+      plan_sha256:
+        value: ${{ jobs.admit.outputs.plan_sha256 }}
+      music_baseline:
+        value: ${{ jobs.admit.outputs.music_baseline }}
+      music_version:
+        value: ${{ jobs.admit.outputs.music_version }}
+      channel:
+        value: ${{ jobs.admit.outputs.channel }}
+      tag:
+        value: ${{ jobs.admit.outputs.tag }}
+      name:
+        value: ${{ jobs.admit.outputs.name }}
+      prerelease:
+        value: ${{ jobs.admit.outputs.prerelease }}
+      make_latest:
+        value: ${{ jobs.admit.outputs.make_latest }}
+      notes_sha256:
+        value: ${{ jobs.admit.outputs.notes_sha256 }}
+
+permissions: {}
+
+jobs:
+  admit:
+    name: Admit an approved candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      source_sha: ${{ steps.admit.outputs.source_sha }}
+      expires: ${{ steps.admit.outputs.expires }}
+      worker: ${{ steps.admit.outputs.worker }}
+      build_id: ${{ steps.admit.outputs.build_id }}
+      deploy_id: ${{ steps.admit.outputs.deploy_id }}
+      worker_baseline: ${{ steps.admit.outputs.worker_baseline }}
+      worker_version: ${{ steps.admit.outputs.worker_version }}
+      migrations_pending: ${{ steps.admit.outputs.migrations_pending }}
+      plan_sha256: ${{ steps.admit.outputs.plan_sha256 }}
+      music_baseline: ${{ steps.admit.outputs.music_baseline }}
+      music_version: ${{ steps.admit.outputs.music_version }}
+      channel: ${{ steps.admit.outputs.channel }}
+      tag: ${{ steps.admit.outputs.tag }}
+      name: ${{ steps.admit.outputs.name }}
+      prerelease: ${{ steps.admit.outputs.prerelease }}
+      make_latest: ${{ steps.admit.outputs.make_latest }}
+      notes_sha256: ${{ steps.admit.outputs.notes_sha256 }}
+    steps:
+      - name: Checkout the gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the candidate payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-payload
+          path: ${{ runner.temp }}/release
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+
+      - name: Admit the candidate
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPONENT: ${{ inputs.component }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          RELEASE_APPROVAL: ${{ inputs.approval }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          MUSIC_ACTION: ${{ inputs.music_action }}
+          MUSIC_LIVE: ${{ inputs.music_live }}
+          WORKER_LIVE: ${{ inputs.worker_live }}
+          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          TWO_MUSIC_LYRICS_ENABLED: ${{ vars.TWO_MUSIC_LYRICS_ENABLED }}
+        run: |
+          python3 scripts/release_candidate.py admit --component="$COMPONENT" --candidate-run="$CANDIDATE_RUN" \
+            --digest="$MANIFEST_SHA256" --payload "$RUNNER_TEMP/release" \
+            --source-sha="$SOURCE_SHA" --music-action="$MUSIC_ACTION"
+
+      # The production workflow's concurrency group runs one promotion at a time, so the next gate sees this claim.
+      - name: Use up the approval
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-claim-${{ inputs.component }}-${{ inputs.manifest_sha256 }}
+          path: ${{ runner.temp }}/release/manifest.json
+          if-no-files-found: error
+          retention-days: 90

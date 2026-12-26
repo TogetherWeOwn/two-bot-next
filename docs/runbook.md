@@ -424,13 +424,13 @@ headers) are not counted here; they surface through job timeout classes.
 First response: read the hot route from the `route` label on
 `two_bot_rest_requests_total{route,result="5xx"}` via the authorized
 `/ops/metrics` scrape; confirm whether a deploy is in progress
-(check the `deploy-production` run and recent merges — a fresh deploy can
+(check the newest `deploy-production` run — a fresh deploy can
 explain a new hot route). Do not replay uncertain writes: a 5xx leaves the
 effect unknown, so reconcile through the recorded disposition before retrying
 anything the burst may have executed twice.
 
 Evaluate rollback when the burst starts with the deployed revision: compare the
-alert's first-firing window with the merge that deployed that SHA. Only a failed
+alert's first-firing window with the promotion that deployed that SHA. Only a failed
 deploy rolls back on its own (the `rollback` job in `deploy-production.yml`); a
 burst after a successful deploy needs a manual rollback decision (see
 [Redeploy and rollback](#redeploy-and-rollback)). A burst on an
@@ -3363,8 +3363,8 @@ this client rejects production origins. Never roll back to an unfenced wrapper.
 - Record current deployment and known-good **Worker version + Git SHA + image**.
   Versions are not Git SHAs. Check whether migrations or resource changes make
   the old code incompatible; rollback does not rewind Postgres or DO storage.
-- Production deploys automatically on every merge to `main`
-  ([production-deploy.md](production-deploy.md)); there is no separate staging
+- Production changes only when the owner approves a
+  [release candidate](release-candidates.md); there is no separate staging
   qualification step gating it. Rollout verification requires `/readyz` to
   return `200` for the exact build.
   Warming may return `503`, but that response cannot pass verification. A
@@ -3538,19 +3538,14 @@ after the split.
 
 ### Production migrations and redeploy
 
-Production migrations and the production deploy are no longer separate manual
-workflows. `deploy-production.yml` runs `migrate_plan`/`migrate_apply` itself
-before `deploy`, on every merge to `main` that touches
-`crates/cutover/migrations`, `crates/store/migrations` or `migrations.lock`;
-there is no reviewed claim/apply step and no separate dispatch. See
+Production migrations and the production deploy ship together. `release-prepare.yml` plans the
+migrations, and `deploy-production.yml` applies that plan before `deploy`, once the owner approved the
+[release candidate](release-candidates.md) that holds both. See
 [production-deploy.md](production-deploy.md) for the job breakdown, the
 `/health`/`/readyz` build-identity gate and the environments/secrets table.
 
-There is no SHA or rollback dispatch input and no manual "redeploy the
-approved revision" workflow for production: merge a revert PR to undo a bad
-change (it deploys automatically like any other merge), or re-run
-`workflow_dispatch` on `deploy-production.yml` from `main` to redeploy the
-current head. A failed post-deploy readiness check rolls back the Worker
+There is no SHA or rollback dispatch input. To undo a bad
+change, merge a revert and promote a candidate that contains it. A failed post-deploy readiness check rolls back the Worker
 version and container image automatically in the `rollback` job
 ([production-deploy.md#recovery](production-deploy.md#recovery)); no dispatch,
 input or reviewer is needed for that.

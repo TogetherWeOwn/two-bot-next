@@ -4,15 +4,12 @@ How two-bot-next ships. The whole flow lives in `.github/workflows/release.yml`;
 
 ## Channels
 
-| Channel | Trigger | What it produces |
-| --- | --- | --- |
-| nightly | Scheduled (`17 9 * * *`) or manual `nightly` | A prerelease tagged `vYYYY.MMDD.N-nightly.RUN` (N is that day's next free counter, RUN the workflow run number), only when `main` is at least 20 hours and one commit past the last nightly |
-| stable | Push a `vYYYY.MMDD.N` tag, or manual `stable` | The latest nightly's exact commit, promoted as `vYYYY.MMDD.N` for that nightly's day. If that day already has a stable tag, N goes up by one. Stable never ships a commit nightly has not run |
-| preview | Manual only | An untagged draft release for any branch, never published |
+| Channel | What it produces |
+| --- | --- |
+| nightly | A prerelease tagged `vYYYY.MMDD.N-nightly.RUN` (N is that day's next free counter, RUN the prepare run number) |
+| stable | A nightly's exact commit, promoted as `vYYYY.MMDD.N` for that nightly's day. If that day already has a stable tag, N goes up by one. Stable never ships a commit nightly has not run |
 
-Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies. Manual runs still work.
-
-Agents may start a release themselves (a manual `nightly`, `stable` or `preview` run of `release.yml`) whenever they are working toward a specific release; it needs no separate approval. The scheduled nightly keeps its `17 9 * * *` (UTC) schedule.
+Both start by hand and need the owner's approval of a [release candidate](../release-candidates.md). Agents may prepare a candidate. They cannot approve or publish one.
 
 ## How a version is decided
 
@@ -22,15 +19,14 @@ Versions are calendar based (`YYYY.MMDD.N`). Keep this format: the existing tags
 
 ## One-time setup
 
-The workflow uses its own `GITHUB_TOKEN`; it needs no App, environment or registry. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
+The workflow uses its own `GITHUB_TOKEN`; it needs no App, environment or registry. Approval needs [one-time protection](../release-candidates.md#turn-promotion-on). Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
 
 ## Cutting a stable release
 
-1. Confirm the latest nightly is healthy and production serves its commit: the `deploy_production` job only checks that and fails otherwise.
-2. Run the workflow with channel `stable` (or push the tag).
-3. Watch `deploy_production` and `release`.
+1. Confirm the nightly is healthy and production serves its commit. The `production_serves` job checks that and fails otherwise.
+2. Prepare a candidate with scope `publication` and channel `stable`, and have the owner approve it.
+3. Dispatch `release.yml` with the approval, then read the result artifact.
 
 ## Recovering
 
-- A failed publisher is never cancelled by a newer run. Fix the cause and re-run the failed jobs.
-- A release stuck as a draft holds no tag. Delete it and start again.
+A failed run used up its approval. Fix the cause and prepare a new candidate. If the tag was made before the failure, the next version moves on.

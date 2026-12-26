@@ -99,6 +99,11 @@ def render(args):
     container["image_vars"] = {"BOT_BUILD_REVISION": args.sha,
                                "BOT_BUILD_ID": f"{args.run_id}-{args.attempt}",
                                "BOT_DEPLOY_ID": args.deploy_id}
+    if args.image_context:
+        # The approved image already carries this identity, so its context compiles nothing.
+        del container["image_vars"]
+        container["image"] = str(Path(args.image_context).resolve() / "Dockerfile")
+        container["image_build_context"] = str(Path(args.image_context).resolve())
     production_vars = config["env"]["production"].setdefault("vars", {})
     if not isinstance(production_vars, dict):
         sys.exit("render: production vars have the wrong shape")
@@ -240,6 +245,7 @@ def main(argv=None):
     render_cmd.add_argument("--run-id", required=True)
     render_cmd.add_argument("--attempt", required=True)
     render_cmd.add_argument("--deploy-id", required=True)
+    render_cmd.add_argument("--image-context", help="deploy the saved image this context wraps")
 
     preview_cmd = commands.add_parser("preview", help="write the Wrangler config with the preview's build identity")
     for flag in ("--config", "--out", "--sha", "--run-id", "--attempt"):

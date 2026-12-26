@@ -6,27 +6,21 @@ crate versions in `Cargo.toml` are not release versions.
 
 ## Channels
 
-- **Nightly** runs daily at 09:17 UTC (set the repository variable
-  `PAUSE_NIGHTLY` to `true` to skip scheduled runs). It tags the latest commit
-  on `main` as a prerelease. A scheduled run skips when the previous nightly is
-  under 20 hours old or `main` has no new commits since it.
-- **Stable** is a manual `release.yml` dispatch (`channel: stable`, which
-  releases the commit of the latest nightly) or a pushed `vYYYY.MMDD.N` tag.
-  It requires production to be serving that exact commit, read from `/readyz`
-  `build_revision` (`scripts/digest_resolve.py`), so wait for the
-  merge's automatic `deploy-production.yml` run (or redeploy `main`) first. If `/readyz` is unreadable, the script falls
+- **Nightly** is a prerelease of the approved commit on `main`.
+- **Stable** releases a commit that a nightly already shipped. It requires production to be serving
+  that exact commit, read from `/readyz` `build_revision` (`scripts/digest_resolve.py`), so promote
+  it first. If `/readyz` is unreadable, the script falls
   back to the newest successful production Deployment record, which can name a
   different commit than the one serving traffic.
-- **Preview** is a manual dry-run channel that stays a draft and publishes
-  nothing.
 
-`release.yml` never deploys. It checks that the production deploy it
-describes already happened, runs the release quality and test jobs, then tags
-and publishes. Notes come from the Conventional Commit subjects (squash-merged
-PR titles) since the previous release.
+Both need an approved [release candidate](release-candidates.md) with the `publication` scope.
+Nothing is published or announced on a schedule, a tag or a merge.
+
+`release.yml` never deploys. It runs the release quality and test jobs, tags the approved commit,
+publishes the approved notes, and announces the release. The notes list the pull requests since
+the previous release.
 
 ## Deploys
 
-Every merge to `main` deploys production automatically through
-`deploy-production.yml`; staging is a PR preview (label a PR `preview`). See
+A merge does not deploy production. Staging is a PR preview (label a PR `preview`). See
 [production-deploy.md](production-deploy.md).

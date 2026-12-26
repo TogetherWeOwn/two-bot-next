@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail a PR whose new migration is not rollback-safe (expand/contract).
 
-Every merge to main deploys production, and its migrations apply first, so
+A production release applies its migrations before its code, so
 the release still serving must keep working on the new schema. For each
 migration file ADDED since --base this refuses:
 
