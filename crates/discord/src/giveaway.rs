@@ -377,9 +377,10 @@ impl GiveawayRuntime {
     /// leaves the row in the unannounced sweep and the tick heals both from
     /// the stored row.
     ///
-    /// Winners that were announced after `asked_at` are not the ones that staff
-    /// wanted to replace, so a full redraw leaves them alone. A named winner is
-    /// always checked against the latest round.
+    /// Winners that were announced or drawn after `asked_at`, or whose winners
+    /// post is still unconfirmed, are not the ones that staff wanted to
+    /// replace, so a full redraw leaves them alone. A named winner is always
+    /// checked against the latest round.
     async fn reroll(
         &self,
         guild: &str,
@@ -396,8 +397,14 @@ impl GiveawayRuntime {
         let Some(latest) = draws.last() else {
             return Ok("Giveaway has not been drawn yet.".into());
         };
-        if target.is_none() && row.announced_at.is_some_and(|at| at > asked_at) {
-            return Ok("Giveaway not rerolled: new winners were announced while this command waited. Check them, and reroll again if you still want to.".into());
+        let now = OffsetDateTime::now_utc();
+        if target.is_none() {
+            if row.announced_at.is_some_and(|at| at > asked_at) {
+                return Ok("Giveaway not rerolled: new winners were announced while this command waited. Check them, and reroll again if you still want to.".into());
+            }
+            if latest.drawn_at > asked_at || has_unconfirmed_winners_post(&row, latest, now) {
+                return Ok("Giveaway not rerolled: a newer draw is already saved and its announcement is still finishing. Check the channel once it settles, and reroll again if you still want to.".into());
+            }
         }
         let latest_winners: Vec<String> = serde_json::from_value(latest.winner_ids.clone())
             .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?;
@@ -406,7 +413,6 @@ impl GiveawayRuntime {
                 return Ok("That member is not a winner of this giveaway.".into());
             }
         }
-        let now = OffsetDateTime::now_utc();
         let requirements = match store_requirements(&row) {
             Ok(requirements) => requirements,
             Err(()) => {
@@ -1101,6 +1107,33 @@ async fn heal_draw_audit(
         );
     }
     healed.map(|_| ())
+}
+
+/// True when the latest draw still has an unconfirmed winners post that may
+/// already be in Discord and is not held for staff: either a post was claimed
+/// less than two minutes ago (inside Discord's nonce window), or an earlier
+/// post already succeeded and the remaining posts are still owed.
+fn has_unconfirmed_winners_post(
+    row: &GiveawayRow,
+    latest: &GiveawayDrawRow,
+    now: OffsetDateTime,
+) -> bool {
+    if row.announced_at.is_some() {
+        return false;
+    }
+    let prefix = format!("announce:{}:", latest.draw_no);
+    let Some(post) = row
+        .claim_token
+        .as_deref()
+        .and_then(|token| token.strip_prefix(&prefix))
+        .and_then(|index| index.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    match row.claimed_at {
+        Some(sent_at) => now - sent_at < time::Duration::minutes(2),
+        None => post > 0 && now - row.updated_at < time::Duration::hours(72),
+    }
 }
 
 /// True for a PostgreSQL unique violation (23505): the lost side of a raced
