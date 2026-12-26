@@ -9,12 +9,15 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use two_bot_core::{
     now_iso, put_scheduled,
     rsvp::{RsvpRecord, RsvpStatus},
     rsvp_store::put_rsvp,
-    send_admission::{PgSendAdmission, SendAdmission},
+    send_admission::{
+        AdmissionError, AdmissionFuture, AdmissionPermit, PgSendAdmission, SendAdmission,
+        SendCompletion, SendCooldown, TokenKey,
+    },
     ScheduledWrite,
 };
 use two_bot_testsupport::TestDatabase;
@@ -104,11 +107,16 @@ impl Server {
             shutdown: watch::channel(false).0,
         };
         server.poll_runs().await;
+        server.member_goes_to(EVENT).await;
+        Some(server)
+    }
+
+    async fn member_goes_to(&self, event: &str) {
         put_rsvp(
-            server.db.pool(),
+            self.db.pool(),
             &RsvpRecord {
-                guild_id: guild.to_owned(),
-                event_id: EVENT.to_owned(),
+                guild_id: self.guild.to_owned(),
+                event_id: event.to_owned(),
                 user_id: MEMBER.to_owned(),
                 status: RsvpStatus::Going,
                 responded_at: now_iso(),
@@ -116,7 +124,6 @@ impl Server {
         )
         .await
         .expect("store the RSVP");
-        Some(server)
     }
 
     fn discord_now_lists(&self, events: Value) {
@@ -313,4 +320,141 @@ async fn a_reminder_that_waited_for_the_lane_follows_the_current_list() {
     server.scheduler_runs().await;
     assert_eq!(server.requests(), [LIST]);
     server.close().await;
+}
+
+/// A slow answer to a new read would last until the event has started, and then no reminder
+/// goes out. So an event that is about to start is reminded from the stored event.
+#[tokio::test]
+async fn an_event_about_to_start_is_reminded_before_the_list_is_read() {
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    server.discord_now_lists(event(GUILD, now_ms() + 8_000, 1));
+    server.poll_runs().await;
+    let late = ScriptedResponse::json(200, json!([])).delayed(Duration::from_secs(30));
+    server.discord_now_answers(late);
+    server.scheduler_runs().await;
+    assert_eq!(
+        server.requests(),
+        [LIST, REMINDER],
+        "the poll, the reminder"
+    );
+    assert_eq!(server.attempts().await, posted());
+    server.close().await;
+}
+
+/// Another event that is due in the same run has time for the read, so it still follows
+/// Discord's current list.
+#[tokio::test]
+async fn an_event_about_to_start_does_not_skip_the_read_for_another_event() {
+    const LATER: &str = "1546451670500643000";
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    let mut both = event(GUILD, now_ms() + 30_000, 1);
+    let mut later = event(GUILD, now_ms() + 10 * MINUTE, 1)[0].take();
+    later["id"] = json!(LATER);
+    both.as_array_mut().expect("event list").push(later);
+    server.discord_now_lists(both);
+    server.poll_runs().await;
+    server.member_goes_to(LATER).await;
+
+    server.discord_now_lists(json!([]));
+    server.scheduler_runs().await;
+    assert_eq!(
+        server.requests(),
+        [LIST, REMINDER],
+        "the poll, the reminder"
+    );
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), [LIST, REMINDER, LIST]);
+    server.close().await;
+}
+
+/// A lane that stops once, before it gives its permit or before it takes it back.
+#[derive(Debug, Clone)]
+struct SlowLane {
+    lane: PgSendAdmission,
+    stops_with_permit: bool,
+    stopped: Arc<Notify>,
+    go: Arc<Notify>,
+}
+
+struct SlowPermit(AdmissionPermit, SlowLane);
+
+impl SlowLane {
+    async fn stop(&self) {
+        self.stopped.notify_one();
+        self.go.notified().await;
+    }
+}
+
+impl SendAdmission for SlowLane {
+    fn token_key(&self) -> &TokenKey {
+        self.lane.token_key()
+    }
+
+    fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        Box::pin(async move {
+            let permit = self.lane.admit().await?;
+            if !self.stops_with_permit {
+                self.stop().await;
+            }
+            Ok(AdmissionPermit::new(Box::new(SlowPermit(
+                permit,
+                self.clone(),
+            ))))
+        })
+    }
+}
+
+impl SendCompletion for SlowPermit {
+    fn complete(
+        self: Box<Self>,
+        cooldown: Option<SendCooldown>,
+    ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
+        Box::pin(async move {
+            let Self(permit, lane) = *self;
+            if lane.stops_with_permit {
+                lane.stop().await;
+            }
+            permit.complete(cooldown).await
+        })
+    }
+}
+
+/// The supervisor cancels a run on a timeout or a shutdown. If that hits the check of the
+/// lane, the lane must still come back at once and not when its lease ends after a minute.
+#[tokio::test]
+async fn a_run_cancelled_during_the_lane_check_gives_the_lane_back() {
+    for stops_with_permit in [false, true] {
+        let Some(mut server) = Server::with_due_event(GUILD).await else {
+            return;
+        };
+        let slow = SlowLane {
+            lane: server.lane.clone(),
+            stops_with_permit,
+            stopped: Arc::default(),
+            go: Arc::default(),
+        };
+        let normal = std::mem::replace(
+            &mut server.context.rest,
+            ActionExecutor::with_admission(
+                FIXTURE_BOT.to_owned(),
+                Some(server.discord.origin()),
+                Arc::new(slow.clone()),
+            )
+            .expect("governed executor"),
+        );
+        tokio::select! {
+            () = server.scheduler_runs() => panic!("the check of the lane did not stop"),
+            () = slow.stopped.notified() => {}
+        }
+        slow.go.notify_one();
+        server.context.rest = normal;
+        server.lane_is_free_again().await;
+        server.scheduler_runs().await;
+        assert_eq!(server.requests(), [LIST, REMINDER]);
+        server.close().await;
+    }
 }

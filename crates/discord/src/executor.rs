@@ -1554,14 +1554,19 @@ impl ActionExecutor {
     /// Whether the shared send lane takes a request now. For a caller that may try only
     /// once: it can ask before it gives up its only attempt. This takes the lane and gives
     /// it back unused, so a lane left by a dead holder is reclaimed here as a send would.
+    /// A caller that is cancelled in between must not leave the lane taken, so a task of
+    /// its own does both.
     pub async fn send_lane_is_free(&self) -> bool {
-        let Some(admission) = &self.inner.transport.admission else {
+        let Some(admission) = self.inner.transport.admission.clone() else {
             return true;
         };
-        match admission.admit().await {
-            Ok(permit) => permit.complete(None).await.is_ok(),
-            Err(_) => false,
-        }
+        let owner = tokio::spawn(async move {
+            match admission.admit().await {
+                Ok(permit) => permit.complete(None).await.is_ok(),
+                Err(_) => false,
+            }
+        });
+        owner.await.unwrap_or(false)
     }
 
     /// Explicit shared guard injection for isolated mock tests or embedding.
