@@ -266,7 +266,13 @@ impl MemberStayRecord {
     /// after any completed deletion request.
     #[must_use]
     pub fn matches_proven(self, proven_join_ms: i64) -> bool {
-        self.joined_at_ms == Some(proven_join_ms)
+        self.matches_within(proven_join_ms, 0)
+    }
+
+    fn matches_within(self, proven_join_ms: i64, tolerance_ms: i64) -> bool {
+        let latest = proven_join_ms.saturating_add(tolerance_ms);
+        self.joined_at_ms
+            .is_some_and(|joined| (proven_join_ms..=latest).contains(&joined))
             && self
                 .deleted_at_ms
                 .is_none_or(|deleted| proven_join_ms > deleted)
@@ -285,7 +291,16 @@ impl MarkedWelcome {
     /// Parse a marked welcome payload (`{"interrupted_interaction":"send","Welcome":{...}}`).
     #[must_use]
     pub fn parse(payload: &str, occurred_at_ms: i64) -> Option<Self> {
-        let job: serde_json::Value = serde_json::from_str(payload).ok()?;
+        let job: serde_json::Value = match serde_json::from_str(payload) {
+            Ok(job) => job,
+            Err(error) if error.is_eof() => {
+                // A cut payload may still identify the recipient. Keep only complete
+                // fields so a partial numeric ID cannot identify a different member.
+                let (complete, _) = payload.rsplit_once([',', '}'])?;
+                serde_json::from_str(&[complete, "}}"].concat()).ok()?
+            }
+            Err(_) => return None,
+        };
         if job
             .get("interrupted_interaction")
             .and_then(serde_json::Value::as_str)
@@ -311,14 +326,13 @@ impl MarkedWelcome {
     }
 
     /// Bind an unconfirmed receipt to the stay this job was queued for.
-    /// Returns `None` when the member has no record, when the job's
-    /// `proven_join_ms` differs from the stay on record, or when a completed
-    /// deletion covers that stay. Jobs without `proven_join_ms` fall back to
-    /// `record.joined_at_ms`.
+    /// Like `has_prompt`, count a receipt up to one second before the recorded
+    /// join. Compare the proof, since a delayed dispatch can outlive its stay.
+    /// Legacy jobs without proof use the recorded join.
     #[must_use]
     pub fn receipt_for(&self, record: MemberStayRecord) -> Option<UnconfirmedWelcomeReceipt<'_>> {
         let joined_at_ms = match self.proven_join_ms {
-            Some(proven) if record.matches_proven(proven) => proven,
+            Some(proven) if record.matches_within(proven, 1_000) => proven,
             Some(_) => return None,
             None => record.joined_at_ms?,
         };
@@ -642,6 +656,17 @@ mod tests {
     }
 
     #[test]
+    fn truncated_welcome_keeps_complete_fields_only() {
+        let prefix = r#"{"interrupted_interaction":"send","Welcome":{"member_id":42"#;
+        assert_eq!(MarkedWelcome::parse(prefix, 900), None);
+        let cut = format!(r#"{prefix},"proven_join_ms":1000,"roles":["#);
+        assert_eq!(
+            MarkedWelcome::parse(&cut, 900),
+            MarkedWelcome::parse(&marked_welcome(Some(1000)), 900)
+        );
+    }
+
+    #[test]
     fn marked_welcome_receipt_binds_to_its_own_stay() {
         let with_proof = MarkedWelcome::parse(&marked_welcome(Some(1000)), 900).unwrap();
         assert_eq!(with_proof.member_id(), "42");
@@ -659,8 +684,24 @@ mod tests {
             })
         );
 
-        let rejoined = MemberStayRecord {
+        let repeated = MemberStayRecord {
             joined_at_ms: Some(2000),
+            deleted_at_ms: None,
+        };
+        assert_eq!(
+            with_proof.receipt_for(repeated),
+            with_proof.receipt_for(same_stay)
+        );
+        assert_eq!(
+            with_proof.receipt_for(MemberStayRecord {
+                deleted_at_ms: Some(1500),
+                ..repeated
+            }),
+            None
+        );
+
+        let rejoined = MemberStayRecord {
+            joined_at_ms: Some(2001),
             deleted_at_ms: None,
         };
         assert_eq!(with_proof.receipt_for(rejoined), None);
