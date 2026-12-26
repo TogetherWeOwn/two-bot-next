@@ -219,8 +219,9 @@ export class MusicBot extends Container<MusicEnv> {
   async restored(room: Session, expires: number): Promise<Told | undefined> {
     if (!await MusicBot.#awake(this, room, expires)) return;
     const response = await MusicBot.#sendCommand(this, room, { action: "status" }, expires);
-    if (response.status === 200) return response.json();
-    void response.body?.cancel().catch(() => {});
+    if (response.status !== 200) return void response.body?.cancel().catch(() => {});
+    const body = await boundedBody(response, 8_192, AbortSignal.timeout(2_000));
+    return body && JSON.parse(new TextDecoder().decode(body));
   }
 
   static async #awake(bot: MusicBot, room: Session, expires: number): Promise<boolean> {
