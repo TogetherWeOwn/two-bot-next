@@ -660,6 +660,10 @@
     "crates/cutover/migrations/0515_two_rank_web_views.sql": {
       "sha256": "c19862eb30f5689578a1a898d506de66cc055b40c863d28e9d34705be6b6544e",
       "justification": "Replaces web_v1.rank_counts, rank_ladder and members in place so existing databases publish Prospect and Member only (#3581). No table, stored row, owner or grant changes, and it does nothing where the views do not exist yet."
+    },
+    "crates/cutover/migrations/0519_gateway_starts.sql": {
+      "sha256": "fd12ea5c9cf84a17f95c49b8561bd4a10960019ca9a8eca04805a31cb1932c25",
+      "justification": "Record that a gateway ran on this database since restore or rollback import so session clearing cannot drop repeat-privacy refusal evidence (#3718); additive table ignored by older builds, granted to runtime and read-only roles."
     }
   }
 }

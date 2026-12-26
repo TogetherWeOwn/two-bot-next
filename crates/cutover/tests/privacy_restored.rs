@@ -7,7 +7,10 @@ use std::time::Duration;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use two_bot_core::backup::dump::{dump, restore};
+use two_bot_core::gateway_funnel::FunnelBatch;
+use two_bot_core::gateway_session::GatewaySession;
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
+use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::privacy::restored::{repeat_after_restore, RepeatError, Repeated};
 use two_bot_cutover::privacy::{is_opted_out, opt_back_in, opt_out_member};
@@ -259,6 +262,34 @@ impl Database {
         .fetch_all(self.pool())
         .await
         .unwrap()
+    }
+
+    /// A start of the gateway. It reads the saved position, and with the first event from
+    /// Discord it saves a new one. After `stale`, it begins a new session.
+    async fn gateway_runs(&self, session: &str, sequence: u64, stale: bool) {
+        // Positions have no microseconds, so two runs must not share a millisecond.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let store = GatewaySessionStore::new(self.pool().clone(), GUILD.to_owned(), 0);
+        store.load_for_boot().await.unwrap();
+        if stale {
+            store.clear().await.unwrap();
+        }
+        let updated_at_ms: i64 = sqlx::query_scalar(
+            "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint",
+        )
+        .fetch_one(self.pool())
+        .await
+        .unwrap();
+        let position = GatewaySession {
+            session_id: session.to_owned(),
+            sequence,
+            resume_url: "wss://gateway.discord.gg".to_owned(),
+            updated_at_ms,
+        };
+        store
+            .commit_dispatch(&position, FunnelBatch::default())
+            .await
+            .unwrap();
     }
 
     async fn bring_back(&self, archive: &Archive) {
@@ -522,4 +553,213 @@ async fn a_repeated_opt_out_keeps_what_an_older_one_kept() {
     }
     restored.close().await;
     previous.close().await;
+}
+
+/// Once the gateway has started on the restored database, a member can opt in there, and
+/// no receipt says so. A repeat would opt them out again and delete what came since.
+#[tokio::test]
+async fn a_choice_made_after_the_gateway_started_stays() {
+    enum Then {
+        Nothing,
+        /// Resets the position, so only its time still tells.
+        AnErasure,
+        /// Clears the saved session row without erasing any member.
+        SessionCleared,
+        /// The previous database then has the later time, so only the missing reset or
+        /// receipt tells.
+        ThePreviousOneRuns,
+        /// Then no position tells, but the receipt of the opt-out does.
+        ThePreviousOneRunsBeforeAnErasure,
+        ThePreviousOneForgetsBeforeAnErasure,
+    }
+    for (stale, then) in [
+        (false, Then::Nothing),
+        (true, Then::Nothing),
+        (false, Then::AnErasure),
+        (false, Then::SessionCleared),
+        (false, Then::ThePreviousOneRuns),
+        (false, Then::ThePreviousOneRunsBeforeAnErasure),
+        (false, Then::ThePreviousOneForgetsBeforeAnErasure),
+    ] {
+        let (previous, restored) = (Database::new().await, Database::new().await);
+        let member = OPTED_OUT.member;
+        previous.gateway_runs("first", 1, false).await;
+        previous.does(member, Joins).await;
+        let archive = Archive::of(&previous).await;
+        previous.gateway_runs("first", 2, false).await;
+        previous.does(member, OptsOut).await;
+        restored.bring_back(&archive).await;
+        // The gateway has not started yet, so a second run is fine.
+        for opt_outs in [1, 0] {
+            let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+            let expected = Repeated {
+                opt_outs,
+                ..Default::default()
+            };
+            assert_eq!(repeated.unwrap(), expected);
+        }
+
+        let session = if stale { "second" } else { "first" };
+        restored.gateway_runs(session, 3, stale).await;
+        for step in [OptsIn, Joins] {
+            restored.does(member, step).await;
+        }
+        match then {
+            Then::Nothing | Then::AnErasure => {}
+            Then::SessionCleared => {
+                GatewaySessionStore::new(restored.pool().clone(), GUILD.to_owned(), 0)
+                    .clear()
+                    .await
+                    .unwrap();
+            }
+            Then::ThePreviousOneRuns | Then::ThePreviousOneRunsBeforeAnErasure => {
+                previous.gateway_runs("first", 4, false).await;
+            }
+            Then::ThePreviousOneForgetsBeforeAnErasure => {
+                GatewaySessionStore::new(previous.pool().clone(), GUILD.to_owned(), 0)
+                    .clear()
+                    .await
+                    .unwrap();
+            }
+        }
+        if !matches!(
+            then,
+            Then::Nothing | Then::SessionCleared | Then::ThePreviousOneRuns
+        ) {
+            erase_member(restored.pool(), GUILD, ERASED, EXECUTE)
+                .await
+                .unwrap();
+        }
+        let joined = restored.joined(GUILD, member).await;
+        assert_eq!(joined.len(), 1);
+        for mode in [EXECUTE, ErasureMode::DryRun] {
+            let result = repeat_after_restore(&restored.db, &previous.db, mode).await;
+            assert!(!is_opted_out(&restored.db, GUILD, member).await.unwrap());
+            assert_eq!(restored.joined(GUILD, member).await, joined);
+            assert!(matches!(result, Err(RepeatError::GatewayRan)), "{result:?}");
+        }
+        restored.close().await;
+        previous.close().await;
+    }
+}
+
+/// They have no receipt of an opt-out, so `gateway_starts` keeps the refusal even after
+/// an erasure or session clear (such as Discord close 4007 or 4009).
+#[tokio::test]
+async fn who_came_back_after_a_repeated_deletion_stays() {
+    enum Case {
+        AnErasure,
+        AnErasureAndSessionCleared,
+        SessionClearedAfterPreviousRuns,
+        BootClearedWithoutCheckpoint,
+    }
+    for case in [
+        Case::AnErasure,
+        Case::AnErasureAndSessionCleared,
+        Case::SessionClearedAfterPreviousRuns,
+        Case::BootClearedWithoutCheckpoint,
+    ] {
+        let (previous, restored) = (Database::new().await, Database::new().await);
+        let member = DELETED.member;
+        previous.gateway_runs("first", 1, false).await;
+        previous.does(member, Joins).await;
+        let archive = Archive::of(&previous).await;
+        previous.gateway_runs("first", 2, false).await;
+        for step in [AsksForDeletion, IsDeleted] {
+            previous.does(member, step).await;
+        }
+        restored.bring_back(&archive).await;
+        for deletions in [1, 0] {
+            let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+            assert_eq!(repeated.unwrap().deletions, deletions);
+        }
+
+        match case {
+            Case::AnErasure
+            | Case::AnErasureAndSessionCleared
+            | Case::SessionClearedAfterPreviousRuns => {
+                restored.gateway_runs("first", 3, false).await;
+                restored.does(member, Joins).await;
+                erase_member(restored.pool(), GUILD, ERASED, EXECUTE)
+                    .await
+                    .unwrap();
+                if matches!(
+                    case,
+                    Case::AnErasureAndSessionCleared | Case::SessionClearedAfterPreviousRuns
+                ) {
+                    GatewaySessionStore::new(restored.pool().clone(), GUILD.to_owned(), 0)
+                        .clear()
+                        .await
+                        .unwrap();
+                }
+                if matches!(case, Case::SessionClearedAfterPreviousRuns) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    previous.gateway_runs("first", 4, false).await;
+                }
+            }
+            Case::BootClearedWithoutCheckpoint => {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let store = GatewaySessionStore::new(restored.pool().clone(), GUILD.to_owned(), 0);
+                store.load_for_boot().await.unwrap();
+                store.clear().await.unwrap();
+                restored.does(member, Joins).await;
+            }
+        }
+        let joined = restored.joined(GUILD, member).await;
+        assert_eq!(joined.len(), 1);
+        for mode in [EXECUTE, ErasureMode::DryRun] {
+            let result = repeat_after_restore(&restored.db, &previous.db, mode).await;
+            match case {
+                Case::SessionClearedAfterPreviousRuns => {
+                    assert!(
+                        matches!(result, Err(RepeatError::PositionNotReset)),
+                        "{result:?}"
+                    );
+                }
+                _ => assert!(matches!(result, Err(RepeatError::GatewayRan)), "{result:?}"),
+            }
+            assert_eq!(restored.joined(GUILD, member).await, joined);
+        }
+        restored.close().await;
+        previous.close().await;
+    }
+}
+
+/// The gateway ran on the older database before the cutover. That looks like a start
+/// after a restore until the empty import, which the guide asks for first.
+#[tokio::test]
+async fn an_older_database_needs_the_empty_import_first() {
+    for cleared in [false, true] {
+        let (older, newer) = (Database::new().await, Database::new().await);
+        let member = OPTED_OUT.member;
+        older.gateway_runs("first", 1, false).await;
+        older.does(member, Joins).await;
+        newer.bring_back(&Archive::of(&older).await).await;
+        if cleared {
+            GatewaySessionStore::new(older.pool().clone(), GUILD.to_owned(), 0)
+                .clear()
+                .await
+                .unwrap();
+        }
+        newer.gateway_runs("first", 2, false).await;
+        newer.does(member, OptsOut).await;
+
+        let result = repeat_after_restore(&older.db, &newer.db, EXECUTE).await;
+        assert!(
+            matches!(result, Err(RepeatError::PositionNotReset)),
+            "{result:?}"
+        );
+        assert_eq!(older.joined(GUILD, member).await.len(), 1);
+
+        apply_import(older.pool(), &parse_import("").unwrap())
+            .await
+            .unwrap();
+        for opt_outs in [1, 0] {
+            let repeated = repeat_after_restore(&older.db, &newer.db, EXECUTE).await;
+            assert_eq!(repeated.unwrap().opt_outs, opt_outs);
+            assert!(older.joined(GUILD, member).await.is_empty());
+        }
+        older.close().await;
+        newer.close().await;
+    }
 }

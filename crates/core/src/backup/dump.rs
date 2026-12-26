@@ -1097,6 +1097,7 @@ pub async fn end_stay_proofs(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Er
             "verified_checkpoint",
             "UPDATE gateway_sessions SET verified_checkpoint = NULL",
         ),
+        ("gateway_starts", "singleton", "DELETE FROM gateway_starts"),
     ] {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM pg_attribute

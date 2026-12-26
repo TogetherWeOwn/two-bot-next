@@ -4,13 +4,14 @@
 #![allow(clippy::print_stdout)]
 
 use two_bot_cutover::member_erasure::ErasureMode;
-use two_bot_cutover::privacy::restored::{repeat_after_restore, ACTOR_PREFIX};
+use two_bot_cutover::privacy::restored::{repeat_after_restore, RepeatError, ACTOR_PREFIX};
 
 pub(crate) const USAGE: &str = "\
   two-bot repeat-privacy [--execute]
       After a restore, before the gateway starts: repeat the opt-outs and the
       requested deletions that came after the backup, and keep the latest choices.
       Dry run by default: print totals, write nothing.
+      Refuses once the gateway has started on the restored database.
       --execute repeats and verifies; requires TWO_ERASURE_ACTOR (max 120).
       Env: TWO_DATABASE_URL (the restored database) and TWO_PREVIOUS_DATABASE_URL
       (the one in use until the restore; only read). Both required.
@@ -75,8 +76,23 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
             0
         }
         Err(error) => {
-            eprintln!("repeat-privacy: {error}. Do not start the gateway on this database");
+            eprintln!("repeat-privacy: {error}. {}", advice(&error));
             1
         }
+    }
+}
+
+fn advice(error: &RepeatError) -> &'static str {
+    match error {
+        RepeatError::GatewayRan => {
+            "Members may have made later choices there, so do not repeat the earlier ones. \
+             See docs/onboarding-operator-guide.md#restored-databases"
+        }
+        RepeatError::PositionNotReset => {
+            "If a gateway has started on it since the restore, do not repeat anything. If \
+             none has, first import an empty rollback file, step 2 of \
+             docs/onboarding-operator-guide.md#restored-databases"
+        }
+        _ => "Do not start the gateway on this database",
     }
 }
