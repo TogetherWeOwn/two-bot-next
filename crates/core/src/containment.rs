@@ -472,6 +472,52 @@ impl ContainmentPolicy {
             }
         }
 
+        let assign = |ranges: &[std::ops::Range<usize>]| {
+            self.assign_groups(events, handled, trigger, now_ms, &replaced, ranges)
+        };
+        if let Some(burst) = assign(&reservations) {
+            return Some(burst);
+        }
+        if reservations.len() < 3 || reservations.len() != replaced.len() + 1 {
+            return None;
+        }
+
+        // A later window can reserve an entry the preceding pair needs to
+        // establish its full span. Work backwards to find a qualifying suffix.
+        let mut limit = events.len();
+        for index in (2..reservations.len()).rev() {
+            let previous = reservations[index - 1].start;
+            let range = &mut reservations[index];
+            let mut weight = 0;
+            let mut end = limit;
+            for start in (range.start + 1..limit).rev() {
+                weight += events[start].2;
+                while !self.fits_one_window(events[start].0, events[end - 1].0) {
+                    end -= 1;
+                    weight -= events[end].2;
+                }
+                if weight >= self.heat_threshold
+                    && start < range.end
+                    && self.fits_one_window(events[previous].0, events[start - 1].0)
+                {
+                    *range = start..end;
+                    break;
+                }
+            }
+            limit = range.start;
+        }
+        assign(&reservations)
+    }
+
+    fn assign_groups(
+        &self,
+        events: &[WeightedEntry<'_>],
+        handled: &HashMap<String, HandledEntry>,
+        trigger: &str,
+        now_ms: i64,
+        replaced: &HashSet<u64>,
+        reservations: &[std::ops::Range<usize>],
+    ) -> Option<ContainmentBurst> {
         // A correction must leave spare entries available for a future burst.
         // For an additional burst, include each qualifying end up to the next reservation.
         let mut groups = Vec::new();
@@ -529,7 +575,7 @@ impl ContainmentPolicy {
         Some(ContainmentBurst {
             heat: if additional { trigger_heat } else { 0 },
             windows,
-            replaced,
+            replaced: replaced.clone(),
         })
     }
 
@@ -1893,7 +1939,7 @@ mod tests {
     #[test]
     fn intermediate_group_keeps_its_qualifying_end() {
         let policy = ContainmentPolicy::new(20_000, 120_000, 5).unwrap();
-        for latest in [41_000, 40_500, 40_499, 40_001, 40_000] {
+        for latest in [41_000, 40_500, 40_499, 40_200, 40_199, 40_001, 40_000] {
             for end in [20_500, 20_001, 20_000, 19_999] {
                 for initial in 0..=1 {
                     for slot in 0..=5 {

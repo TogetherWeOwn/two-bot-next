@@ -938,7 +938,7 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         assert_eq!(counts, (2, 2), "later {later:?}, role 77 restored");
     }
 
-    for latest in [41_000, 40_500, 40_499, 40_000] {
+    for latest in [41_000, 40_200, 40_199, 40_000] {
         for (initial, later) in [
             (0, [5_000, 16_500, 17_500, 18_500, 19_500, 20_500]),
             (1, [16_500, 17_500, 18_500, 19_500, 20_500, 0]),
