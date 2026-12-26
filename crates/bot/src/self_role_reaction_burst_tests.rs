@@ -38,6 +38,10 @@ struct Burst {
 
 impl Burst {
     async fn new(pool: PgPool, exclusive: bool) -> TestResult<Self> {
+        Self::with_mode(pool, exclusive, false).await
+    }
+
+    async fn with_mode(pool: PgPool, exclusive: bool, dry_run: bool) -> TestResult<Self> {
         for migration in [
             include_str!("../../cutover/migrations/0449_self_role_ticket_acknowledgement.sql"),
             include_str!("../../cutover/migrations/0330_guild_settings.sql"),
@@ -65,7 +69,17 @@ impl Burst {
             .map(|(emoji, role)| option(emoji, &role.to_string(), emoji))
             .collect();
         let recovery = recovery_service(feature(), &panel)?;
-        let service = Arc::new(recovery_service(feature(), &panel)?);
+        let service = Arc::new(
+            SelfRoleService::new(
+                feature(),
+                SelfRoleGates {
+                    panels: vec![panel],
+                    dry_run,
+                },
+                &[GUILD.to_owned()].into_iter().collect(),
+            )
+            .unwrap(),
+        );
         let router = InteractionRouter::new(RouterGates {
             configured_guild: Some(GUILD.parse()?),
             scorecard: false,
@@ -494,6 +508,24 @@ async fn multi_choice_after_restart_in_mid_send() -> TestResult {
         sweeps(&menu, 6).await?;
         assert_eq!(first, "a");
         assert_eq!(menu.held(MEMBER), "a");
+        let before = writes(&menu);
+        let pending = sqlx::query(
+            "UPDATE self_role_exchanges SET disposition='response',response_status=204,
+             completed_at=clock_timestamp() WHERE disposition='pending' AND retired_at IS NULL",
+        )
+        .execute(&menu.pool)
+        .await?;
+        assert_eq!(pending.rows_affected(), 1);
+        sweeps(&menu, 2).await?;
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM self_role_audit WHERE exchange_pending)
+             OR EXISTS(SELECT FROM self_role_exchanges WHERE retired_at IS NULL)",
+        )
+        .fetch_one(&menu.pool)
+        .await?;
+        assert!(!blocked, "a definite late reply still blocks panel edits");
+        assert_eq!(writes(&menu), before);
+        assert_eq!(menu.held(MEMBER), "a");
         Ok(())
     })
     .await
@@ -577,6 +609,24 @@ async fn live_and_recovery_race_keeps_order_and_applies_once() -> TestResult {
             assert_eq!(menu.held(member), want);
             assert_eq!(writes(&menu), if exclusive { 9 } else { 8 });
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn dry_run_reactions_stay_observation_only_after_live_restart() -> TestResult {
+    isolated(|pool| async move {
+        let menu = Burst::with_mode(pool, true, true).await?;
+        let _slots: Vec<_> = (0..PER_USER_IN_FLIGHT)
+            .map(|_| menu.command.acquire_user_slot_for_test(MEMBER).unwrap())
+            .collect();
+        menu.burst(MEMBER, &["+a"]).await;
+        drop(menu.command.dispatch_guard());
+        sweeps(&menu, 2).await?;
+        assert_eq!(writes(&menu), 0);
+        assert_eq!(menu.history().await?, ["a:rejected"]);
+        menu.mock.shutdown().await;
         Ok(())
     })
     .await
