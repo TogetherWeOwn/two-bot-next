@@ -1276,7 +1276,10 @@ async fn giveaway_erasure_is_guild_scoped_and_covers_reroll_kind() {
     assert_eq!(
         draws,
         [
-            format!(r#"{GUILD} gw-collide 0 ["{OTHER}"]"#),
+            format!(
+                r#"{GUILD} gw-collide 0 ["{}", "{OTHER}"]"#,
+                "0".repeat(USER.len())
+            ),
             format!(r#"{GUILD} gw-reroll 1 ["{OTHER}"] single:0"#),
             format!(r#"{GUILD} gw-v 0 ["{OTHER}"]"#),
             format!(r#"{OTHER_GUILD} gw-collide 0 ["{USER}"]"#),

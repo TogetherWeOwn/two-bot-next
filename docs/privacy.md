@@ -58,7 +58,8 @@ are outside this implementation's scope.
 - Giveaways: `giveaways` (host), `giveaway_entries` (entrant) and `giveaway_draws`
   (winners and replaced winners of each round). Erasure deletes the member's entries
   and every giveaway they hosted. A draw of somebody else's giveaway stays for its
-  other winners, without the member's ID.
+  other winners, with zeros in place of the member's ID. A winners post that the bot
+  starts to send after the erasure does not name the member.
 - Temporary voice rooms: each tracked room stores its current owner and original
   creator IDs (`voice_rooms`), erased by either. Each accepted room create also
   leaves a reservation row with the requesting member's ID and a timestamp
