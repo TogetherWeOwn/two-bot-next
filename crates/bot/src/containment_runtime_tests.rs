@@ -806,7 +806,11 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         }
     }
 
-    for prompt in [4, 5] {
+    for (prompt, delayed, expected) in [
+        (4, vec![4], 1),
+        (5, vec![5], 1),
+        (5, vec![65, 64, 63, 62, 61], 2),
+    ] {
         let db = TestSchema::new().await;
         let mock = discord(Fixture::Open).await;
         let base = now_ms() - 1_000;
@@ -816,7 +820,8 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         };
         let entries = (0..prompt)
             .map(|i| ban(i, EXECUTOR))
-            .chain([ban(62, EXECUTOR + 1), ban(prompt, EXECUTOR)]);
+            .chain([ban(70, EXECUTOR + 1)])
+            .chain(delayed.iter().map(|&offset| ban(offset, EXECUTOR)));
         run_mixed(
             DelayedDelivery(prompt as usize),
             ContainmentStore::from_pool(db.pool.clone()),
@@ -828,8 +833,8 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         db.close().await;
         assert_eq!(
             (posts(&mock).len(), deletes(&mock).len()),
-            (1, 1),
-            "{prompt} prompt bans then one late ban, with role 77 present on every read"
+            (expected, expected),
+            "{prompt} prompt bans then {delayed:?}, with role 77 present on every read"
         );
     }
 }
