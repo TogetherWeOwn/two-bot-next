@@ -938,38 +938,44 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         assert_eq!(counts, (2, 2), "later {later:?}, role 77 restored");
     }
 
-    for (initial, later) in [
-        (0, [5_000, 16_500, 17_500, 18_500, 19_500, 20_500]),
-        (1, [16_500, 17_500, 18_500, 19_500, 20_500, 0]),
-    ] {
-        let db = TestSchema::new().await;
-        let mock = discord(Fixture::Open).await;
-        let base = now_ms() - 84_000;
-        let ban = |offset, executor| DeliveryEntry::Unrecorded {
-            observation: ban_entry(entry_id_at(base + offset), executor, 6100 + offset as u64),
-            executor_on_record: false,
-        };
-        let entries = (0..5)
-            .map(|i| ban(41_000 + i * 100, EXECUTOR))
-            .chain([ban(63_000, EXECUTOR + 1)])
-            .chain((initial..initial + 5).map(|i| ban(i * 1_000, EXECUTOR)))
-            .chain([ban(84_000, EXECUTOR + 1)])
-            .chain(later.into_iter().map(|at| ban(at, EXECUTOR)));
-        run_mixed(
-            DelayedDelivery {
-                delivered: 0,
-                schedule: vec![(5, base + 42_000), (11, base + 63_000), (18, base + 84_000)],
-                window_ms: 20_000,
-            },
-            ContainmentStore::from_pool(db.pool.clone()),
-            &mock,
-            entries,
-            true,
-        )
-        .await;
-        let counts = (posts(&mock).len(), deletes(&mock).len());
-        mock.shutdown().await;
-        db.close().await;
-        assert_eq!(counts, (3, 3), "later {later:?}, role 77 restored");
+    for latest in [41_000, 40_500, 40_499, 40_000] {
+        for (initial, later) in [
+            (0, [5_000, 16_500, 17_500, 18_500, 19_500, 20_500]),
+            (1, [16_500, 17_500, 18_500, 19_500, 20_500, 0]),
+        ] {
+            let db = TestSchema::new().await;
+            let mock = discord(Fixture::Open).await;
+            let base = now_ms() - 84_000;
+            let ban = |offset, executor| DeliveryEntry::Unrecorded {
+                observation: ban_entry(entry_id_at(base + offset), executor, 6100 + offset as u64),
+                executor_on_record: false,
+            };
+            let entries = (0..5)
+                .map(|i| ban(latest + i * 100, EXECUTOR))
+                .chain([ban(63_000, EXECUTOR + 1)])
+                .chain((initial..initial + 5).map(|i| ban(i * 1_000, EXECUTOR)))
+                .chain([ban(84_000, EXECUTOR + 1)])
+                .chain(later.into_iter().map(|at| ban(at, EXECUTOR)));
+            run_mixed(
+                DelayedDelivery {
+                    delivered: 0,
+                    schedule: vec![(5, base + 42_000), (11, base + 63_000), (18, base + 84_000)],
+                    window_ms: 20_000,
+                },
+                ContainmentStore::from_pool(db.pool.clone()),
+                &mock,
+                entries,
+                true,
+            )
+            .await;
+            let counts = (posts(&mock).len(), deletes(&mock).len());
+            mock.shutdown().await;
+            db.close().await;
+            assert_eq!(
+                counts,
+                (3, 3),
+                "latest={latest}, later {later:?}, role 77 restored"
+            );
+        }
     }
 }
