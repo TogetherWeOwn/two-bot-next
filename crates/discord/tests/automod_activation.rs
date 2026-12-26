@@ -140,6 +140,16 @@ impl MemLedger {
         self.0.state.lock().unwrap().rows.len()
     }
 
+    /// Claims without a result. Member erasure and retention refuse to run while there is one.
+    fn open_claims(&self) -> usize {
+        let state = self.0.state.lock().unwrap();
+        state
+            .rows
+            .values()
+            .filter(|row| row.result.is_none())
+            .count()
+    }
+
     fn set_slow(&self, step: Step, answers_after: Duration) {
         *self.0.slow.lock().unwrap() = Some((step, answers_after));
     }
@@ -1482,8 +1492,11 @@ async fn a_lane_busy_at_any_call_delays_that_call_but_never_the_worker() {
         let own_id = if edited { 2 } else { 0 };
         for busy in 0..all.len() - 1 {
             let known = busy > own_id;
+            // An edit is stored after its first two reads. The task does not make them again.
+            let read = if busy >= own_id { own_id } else { 0 };
             let mock = discord([]).await;
-            let bot = governed(&mock, busy_at(busy, busy - usize::from(known), 2));
+            let task = busy - read - usize::from(known);
+            let bot = governed(&mock, busy_at(busy, task, 2));
             let delivery = || {
                 if edited {
                     edit("8003")
@@ -1501,7 +1514,7 @@ async fn a_lane_busy_at_any_call_delays_that_call_but_never_the_worker() {
             if known {
                 again.remove(own_id);
             }
-            expected.extend(again);
+            expected.extend(again.split_off(read));
             assert_eq!(calls(&mock), expected, "{edited} {busy}");
             assert_eq!(bot.refused(), 3, "{edited} {busy}");
             let holds = bot.lane.holds.load(Ordering::SeqCst);
@@ -3529,7 +3542,7 @@ async fn a_repeat_made_by_an_edit_is_enforced_after_a_restart_unless_it_changed_
                 let first = bot.process(says(id, content, 0)).await;
                 assert!(matches!(first, ActivationOutcome::Completed(_)));
             }
-            bot.lane.refusals.lock().unwrap().extend(busy_at(6, 5, 60));
+            bot.lane.refusals.lock().unwrap().extend(busy_at(6, 3, 60));
             let first = bot.process(edit("8223")).await;
             assert_eq!(first, ActivationOutcome::Waiting, "{case}");
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -4151,6 +4164,49 @@ async fn a_failed_read_after_a_hand_off_is_made_again_only_if_it_may_pass() {
         let unreadable = log.text().contains("automod_channel_unreadable");
         assert_eq!(unreadable, logged.is_some(), "{status}: {}", log.text());
         mock.shutdown().await;
+    }
+}
+
+/// The stored match belongs to the revision that the worker read. It needs its own end, also
+/// when the message is gone or has another revision before the background task looks at it.
+#[tokio::test(start_paused = true)]
+async fn a_stored_edit_is_settled_whatever_its_message_is_now() {
+    let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
+    let id = "9312";
+    let answer = |message| ScriptedResponse::json(200, message);
+    for (case, now, enforced) in [
+        ("unchanged", answer(message_json(id, "blocked")), 1),
+        ("still bad", answer(edited_json(id, "blocked!")), 1),
+        ("clean", answer(edited_json(id, "nice")), 0),
+        ("gone", ScriptedResponse::status(404), 0),
+    ] {
+        for (stored_before, edited_again) in [(false, false), (true, false), (false, true)] {
+            let case = format!("{case}, {stored_before}, {edited_again}");
+            let (mock, message) = discord_that_changes(id).await;
+            let mut bot = governed(&mock, []);
+            *message.lock().unwrap() = Some(answer(message_json(id, "blocked")));
+            if stored_before {
+                events_wait(&bot, true);
+                let first = bot.process(edit(id)).await;
+                assert_eq!(first, ActivationOutcome::Waiting, "{case}");
+                bot.activation.finish(Duration::ZERO).await;
+                bot = bot.restarted(true);
+            }
+            let events = events_wait(&bot, true);
+            let first = bot.process(edit(id)).await;
+            assert_eq!(first, ActivationOutcome::Waiting, "{case}");
+            assert_eq!(bot.ledger.open_claims(), 1, "{case}");
+
+            *message.lock().unwrap() = Some(now.clone());
+            if edited_again {
+                bot.process(edit(id)).await;
+            }
+            events.store(false, Ordering::SeqCst);
+            bot.activation.finish(GRACE).await;
+            assert_eq!(totals(&bot, &mock), (enforced, enforced as u64), "{case}");
+            assert_eq!(bot.ledger.open_claims(), 0, "{case}");
+            mock.shutdown().await;
+        }
     }
 }
 

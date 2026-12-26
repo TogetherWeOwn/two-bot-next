@@ -54,6 +54,7 @@ pub(crate) struct Waiting {
     pub(crate) stored: Option<Stored>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Stored {
     pub(crate) key: DeliveryKey,
     pub(crate) matched: AutomodMatch,

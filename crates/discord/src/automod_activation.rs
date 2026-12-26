@@ -514,19 +514,27 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
             return activation(kind.funnel(false), ActivationOutcome::Bypassed);
         }
         let unavailable = activation(kind.funnel(true), ActivationOutcome::Unavailable);
-        let Some(delivery) = self.enrich(delivery, lane).await else {
-            return unavailable;
+        // A stored match needs its own end, also when its message is gone or was edited again.
+        // So it keeps its key, and `enforce` reads the message as it is now. A dry-run stores
+        // nothing for later, so after a switch to it the delivery is handled as a new one.
+        let known = stored.clone();
+        let (delivery, key) = match known.filter(|known| known.key.dry_run == dry_run) {
+            Some(known) if known.is_new => {
+                return self
+                    .enforce(ledger, &known.key, None, known.matched, at_iso, lane)
+                    .await;
+            }
+            Some(known) => (Cow::Borrowed(delivery), known.key),
+            None => {
+                let Some(delivery) = self.enrich(delivery, lane).await else {
+                    return unavailable;
+                };
+                let Some(key) = DeliveryKey::from_delivery(&delivery, dry_run) else {
+                    return unavailable;
+                };
+                (delivery, key)
+            }
         };
-        let Some(key) = DeliveryKey::from_delivery(&delivery, dry_run) else {
-            return unavailable;
-        };
-        let known = stored.as_ref();
-        if let Some(stored) = known.filter(|stored| stored.is_new && stored.key == key) {
-            let matched = stored.matched.clone();
-            return self
-                .enforce(ledger, &key, None, matched, at_iso, lane)
-                .await;
-        }
         let claim = match ledger.ledger_claim(&key).await {
             Ok(claim) => claim,
             Err(error) => {
