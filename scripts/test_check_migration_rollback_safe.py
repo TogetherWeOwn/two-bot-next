@@ -536,6 +536,15 @@ class Repo(unittest.TestCase):
             "  ALTER TABLE things DROP COLUMN live_col;\n$$;\n",
             "CREATE FUNCTION retire_live() RETURNS void LANGUAGE sql\n"
             "BEGIN ATOMIC\n  ALTER TABLE things DROP COLUMN live_col;\nEND;\n",
+            "CREATE FUNCTION retire() RETURNS void LANGUAGE sql AS 'SELECT 1;'\n"
+            " 'ALTER TABLE members DROP COLUMN live_col';\n"
+            "SELECT retire();\n",
+            "CREATE FUNCTION retire(n int DEFAULT pg_temp.run('ALTER TABLE members DROP COLUMN live_col'))\n"
+            "RETURNS int LANGUAGE sql AS $$ SELECT n $$;\n"
+            "SELECT retire();\n",
+            "DO $$ BEGIN CASE pg_temp.run('ALTER TABLE members DROP COLUMN live_col')\n"
+            "WHEN 1 THEN NULL; END CASE; END $$;\n",
+            "DO $$ BEGIN EXECUTE CASE WHEN pg_temp.run('ALTER TABLE members DROP COLUMN live_col') = 1 THEN 'SELECT 1' ELSE 'SELECT 2' END; END $$;\n",
             "SELECT pg_temp.run('ALTER TABLE things DROP COLUMN live_col');\n",
         ):
             with self.subTest(sql=sql):
