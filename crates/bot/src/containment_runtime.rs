@@ -493,12 +493,10 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 event,
                 disposition,
                 evidence,
-                heat,
+                ..
             }) => {
                 log_disposition(&disposition);
-                if heat < policy.heat_threshold() && !self.unrecorded.has_events() {
-                    return;
-                }
+                self.unrecorded.remember_recorded(&event);
                 (event, evidence)
             }
             Ok(EventClaim::Duplicate(_)) => {

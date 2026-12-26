@@ -299,7 +299,7 @@ impl ContainmentPolicy {
         trigger: &ClaimedContainmentEvent,
         evidence: impl Iterator<Item = &'a ClaimedContainmentEvent>,
         now_ms: i64,
-        handled: Option<&HashMap<String, i64>>,
+        handled: Option<&HashMap<String, (i64, u64)>>,
     ) -> ContainmentBurst {
         if trigger.state != ContainmentEventState::Observe
             || handled.is_some_and(|ids| ids.contains_key(&trigger.event.audit_entry_id))
@@ -328,9 +328,9 @@ impl ContainmentPolicy {
             })
             .filter_map(|row| {
                 let occurred = row.event.occurred_at_ms?;
-                (i128::from(occurred) > lower
-                    && i128::from(occurred) <= upper
-                    && !handled.is_some_and(|ids| ids.contains_key(&row.event.audit_entry_id))
+                (self.retains_evidence(occurred, now_ms)
+                    && i128::from(occurred)
+                        <= i128::from(now_ms) + i128::from(CONTAINMENT_FUTURE_SKEW_MS)
                     && seen.insert(row.event.audit_entry_id.as_str()))
                 .then_some((
                     occurred,
@@ -339,15 +339,25 @@ impl ContainmentPolicy {
                 ))
             })
             .collect();
-        events.sort_unstable_by_key(|(occurred, id, _)| (*occurred, *id));
+        let prior = handled.filter(|ids| events.iter().any(|&(_, id, _)| ids.contains_key(id)));
+        let mut available: Vec<_> = events
+            .iter()
+            .copied()
+            .filter(|&(time, id, _)| {
+                i128::from(time) > lower
+                    && i128::from(time) <= upper
+                    && !prior.is_some_and(|ids| ids.contains_key(id))
+            })
+            .collect();
+        available.sort_unstable_by_key(|(occurred, id, _)| (*occurred, *id));
         let mut heat = 0;
         let mut max_heat = 0;
         let mut peak = 0..0;
         let mut left = 0;
-        for (right, &(occurred, _, weight)) in events.iter().enumerate() {
+        for (right, &(occurred, _, weight)) in available.iter().enumerate() {
             heat += weight;
-            while left <= right && i128::from(occurred) - i128::from(events[left].0) >= window {
-                heat -= events[left].2;
+            while left <= right && i128::from(occurred) - i128::from(available[left].0) >= window {
+                heat -= available[left].2;
                 left += 1;
             }
             if i128::from(occurred) >= at && heat > max_heat {
@@ -355,18 +365,64 @@ impl ContainmentPolicy {
                 peak = left..right + 1;
             }
         }
-        let entries = if handled.is_some() && max_heat >= self.heat_threshold {
-            events[peak]
-                .iter()
-                .map(|&(at, id, _)| (id.to_owned(), at))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        ContainmentBurst {
+        let mut burst = ContainmentBurst {
             heat: max_heat,
-            entries,
+            ..Default::default()
+        };
+        if handled.is_some() && max_heat >= self.heat_threshold {
+            burst.windows.push(window_entries(&available[peak]));
+        } else if let Some(ids) = prior {
+            events.sort_unstable();
+            if let Some(reassigned) = self.regroup(&events, ids, &trigger.event.audit_entry_id) {
+                return reassigned;
+            }
         }
+        burst
+    }
+
+    /// Taking the earliest qualifying end leaves the longest possible suffix
+    /// for the next burst. A late entry can move an earlier boundary.
+    fn regroup(
+        &self,
+        events: &[WeightedEntry<'_>],
+        handled: &HashMap<String, (i64, u64)>,
+        trigger: &str,
+    ) -> Option<ContainmentBurst> {
+        let replaced: HashSet<_> = events
+            .iter()
+            .filter_map(|&(_, id, _)| handled.get(id).map(|&(_, group)| group))
+            .collect();
+        let mut groups = Vec::new();
+        let mut trigger_heat = None;
+        let mut left = 0;
+        let mut heat = 0;
+        for (right, &(at, _, weight)) in events.iter().enumerate() {
+            heat += weight;
+            while i128::from(at) - i128::from(events[left].0) >= i128::from(self.window_ms) {
+                heat -= events[left].2;
+                left += 1;
+            }
+            if heat < self.heat_threshold {
+                continue;
+            }
+            let group = &events[left..=right];
+            if group.iter().any(|&(_, id, _)| id == trigger) {
+                trigger_heat = Some(heat);
+                groups.push(group);
+            } else if group.iter().any(|&(_, id, _)| handled.contains_key(id)) {
+                groups.push(group);
+            }
+            left = right + 1;
+            heat = 0;
+        }
+        if groups.len() != replaced.len() + 1 {
+            return None;
+        }
+        Some(ContainmentBurst {
+            heat: trigger_heat?,
+            windows: groups.into_iter().map(window_entries).collect(),
+            replaced,
+        })
     }
 
     /// Propose, but do not claim, an incident. The adapter must recheck blockers
@@ -487,15 +543,23 @@ pub enum UnrecordedObservation {
     Duplicate,
 }
 
-/// Peak heat and the audit entries that contributed to a qualifying window.
+type WeightedEntry<'a> = (i64, &'a str, u64);
+
+fn window_entries(rows: &[WeightedEntry<'_>]) -> Vec<(String, i64)> {
+    rows.iter()
+        .map(|&(at, id, _)| (id.to_owned(), at))
+        .collect()
+}
+
+/// Peak heat and the proposed allocation of evidence if the incident starts.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ContainmentBurst {
     pub heat: u64,
-    entries: Vec<(String, i64)>,
+    windows: Vec<Vec<(String, i64)>>,
+    replaced: HashSet<u64>,
 }
 
-/// In-memory containment evidence and incidents for audit entries that must not
-/// be persisted.
+/// Retained evidence from both storage paths and incidents that must not be persisted.
 ///
 /// Retention derives from [`ContainmentPolicy::retains_evidence`] so no
 /// observed entry is evicted while a non-stale late entry can still count it in
@@ -504,7 +568,8 @@ pub struct ContainmentBurst {
 pub struct UnrecordedContainment {
     events: Vec<ClaimedContainmentEvent>,
     incidents: Vec<ContainmentIncident>,
-    handled: HashMap<String, i64>,
+    handled: HashMap<String, (i64, u64)>,
+    next_group: u64,
 }
 
 impl UnrecordedContainment {
@@ -516,12 +581,27 @@ impl UnrecordedContainment {
         });
         self.incidents.retain(|incident| incident.is_active(now_ms));
         self.handled
-            .retain(|_, at| policy.retains_evidence(*at, now_ms));
+            .retain(|_, (at, _)| policy.retains_evidence(*at, now_ms));
     }
 
     /// Only a started incident consumes evidence. Audit IDs are unique across guilds.
     pub fn mark_handled(&mut self, burst: ContainmentBurst) {
-        self.handled.extend(burst.entries);
+        self.handled
+            .retain(|_, (_, group)| !burst.replaced.contains(group));
+        for window in burst.windows {
+            self.next_group += 1;
+            for (id, at) in window {
+                self.handled.insert(id, (at, self.next_group));
+            }
+        }
+    }
+
+    /// The store reads only one window around a trigger. Retain the claimed
+    /// row so an adjacent window can be reconstructed after a late delivery.
+    pub fn remember_recorded(&mut self, trigger: &ClaimedContainmentEvent) {
+        if trigger.state == ContainmentEventState::Observe {
+            self.events.push(trigger.clone());
+        }
     }
 
     pub fn observe(
@@ -555,11 +635,6 @@ impl UnrecordedContainment {
         if incident.is_active(now_ms) {
             self.incidents.push(incident);
         }
-    }
-
-    #[must_use]
-    pub fn has_events(&self) -> bool {
-        !self.events.is_empty()
     }
 
     #[must_use]
@@ -1383,6 +1458,52 @@ mod tests {
             }
             memory.prune(&policy, NOW + 180_400);
             assert!(memory.handled.is_empty());
+        }
+    }
+
+    #[test]
+    fn swapping_deliveries_preserves_two_bursts_across_storage_splits() {
+        let policy = ContainmentPolicy::default();
+        for split in 0..1024 {
+            for pair in [[0, 60_100], [60_100, 0]] {
+                let mut memory = UnrecordedContainment::default();
+                let mut stored = Vec::new();
+                let mut starts = Vec::new();
+                let times: [i64; 10] = [
+                    200, 300, 400, 500, pair[0], pair[1], 60_200, 60_300, 60_400, 60_500,
+                ];
+                for (i, at) in times.into_iter().enumerate() {
+                    let now = match i {
+                        0..=4 => 61_000,
+                        5 => 62_000,
+                        _ => 123_000,
+                    };
+                    let row = claimed(&at.to_string(), DestructiveAction::MemberBan, at);
+                    memory.prune(&policy, now);
+                    if split & (1 << i) == 0 {
+                        memory.observe(&policy, row.event.clone(), now);
+                    } else {
+                        memory.remember_recorded(&row);
+                        stored.push(row.clone());
+                    }
+                    let nearby: Vec<_> = stored
+                        .iter()
+                        .filter(|entry| {
+                            entry
+                                .event
+                                .occurred_at_ms
+                                .is_some_and(|time| time > at - 60_000 && time <= at + 60_000)
+                        })
+                        .cloned()
+                        .collect();
+                    let burst = memory.burst(&policy, &row, &nearby, now);
+                    if burst.heat >= policy.heat_threshold() {
+                        starts.push(i);
+                        memory.mark_handled(burst);
+                    }
+                }
+                assert_eq!(starts, [4, 9], "split {split}, pair {pair:?}");
+            }
         }
     }
 
