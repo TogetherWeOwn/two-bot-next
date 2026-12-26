@@ -408,8 +408,10 @@ pub async fn serve(
     if let Ok((token, url, guild)) = crate::gateway_prerequisites(config) {
         registered.push(crate::settings_jobs::job_on(url, gateway.database.clone()));
         let rest = admission_pool(url).and_then(|pool| {
+            let executor =
+                governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool.clone())?;
             two_bot_core::database_pool::release_idle(&pool, 0);
-            governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool)
+            Ok(executor)
         });
         match rest {
             Ok(rest) => {

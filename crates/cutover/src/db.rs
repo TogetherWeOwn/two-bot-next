@@ -63,15 +63,13 @@ pub async fn connect_voice(
     pool_max: u32,
     skip_migrations: bool,
 ) -> Result<CutoverDb, sqlx::Error> {
-    let db = connect_with_pool_options(
+    connect_with_pool_options(
         url,
         voice_pool_options(pool_max),
         skip_migrations,
         tls_policy_from_env()?,
     )
-    .await?;
-    two_bot_core::database_pool::release_idle(db.pool(), 1);
-    Ok(db)
+    .await
 }
 
 /// [`connect`] with an explicit TLS policy (tests pass `LocalOnly`).
@@ -183,49 +181,6 @@ mod pool_options_tests {
             value, 42,
             "first query succeeds without an application retry"
         );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn voice_pool_gives_back_its_idle_connections() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let url = match std::env::var("TWO_TEST_DATABASE_URL") {
-            Ok(url) => url,
-            Err(std::env::VarError::NotPresent) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let fixture =
-            two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
-                .await?;
-        let (server, _) = url.rsplit_once('/').expect("the URL names a database");
-        let db = connect_voice(&format!("{server}/{}", fixture.name()), 5, true).await?;
-        let pool = db.pool();
-        let all = || futures_util::future::try_join_all((0..5).map(|_| pool.acquire()));
-        let settles_at = async |size: u32| {
-            for _ in 0..500 {
-                if pool.size() == size && pool.num_idle() == size as usize - 1 {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            pool.size()
-        };
-
-        let mut burst = all().await?;
-        let mut in_use = burst.pop().expect("five connections");
-        drop(burst);
-        assert_eq!(settles_at(5).await, 5, "one is in use and four are idle");
-
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(11)).await;
-        tokio::time::resume();
-        assert_eq!(settles_at(2).await, 2, "one is in use and one stays ready");
-        sqlx::query("SELECT 1").execute(&mut *in_use).await?;
-        drop(in_use);
-
-        assert_eq!(all().await?.len(), 5, "the pool can grow again");
-        db.close().await;
-        fixture.close().await?;
         Ok(())
     }
 }

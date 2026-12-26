@@ -13,6 +13,9 @@ const RELEASE_EVERY: Duration = Duration::from_secs(10);
 /// Every ten seconds, close idle connections until `ready` are left. Stops when
 /// the pool closes. The pool can still grow to its maximum at any time, but each
 /// connection above `ready` then needs a new login.
+///
+/// The background task holds a [`Pool`] clone until `pool.close()` is called, so
+/// register it only after setup succeeds or close the pool on early exit.
 pub fn release_idle(pool: &Pool<Postgres>, ready: usize) {
     let pool = pool.clone();
     tokio::spawn(async move {
