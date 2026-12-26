@@ -787,3 +787,49 @@ async fn containment_worker_counts_late_recorded_bans_with_retained_unrecorded_b
     mock.shutdown().await;
     db.close().await;
 }
+
+#[tokio::test]
+async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
+    struct DelayedDelivery(usize);
+
+    impl SettingsSource for DelayedDelivery {
+        async fn current(&mut self) -> ContainmentSettings {
+            if self.0 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(62)).await;
+            }
+            self.0 = self.0.saturating_sub(1);
+            ContainmentSettings {
+                window_ms: 60,
+                max_age_ms: 120_000,
+                ..settings(Some(CHANNEL))
+            }
+        }
+    }
+
+    for prompt in [4, 5] {
+        let db = TestSchema::new().await;
+        let mock = discord(Fixture::Open).await;
+        let base = now_ms() - 1_000;
+        let ban = |offset, executor| DeliveryEntry::Unrecorded {
+            observation: ban_entry(entry_id_at(base + offset), executor, 6100 + offset as u64),
+            executor_on_record: false,
+        };
+        let entries = (0..prompt)
+            .map(|i| ban(i, EXECUTOR))
+            .chain([ban(62, EXECUTOR + 1), ban(prompt, EXECUTOR)]);
+        run_mixed(
+            DelayedDelivery(prompt as usize),
+            ContainmentStore::from_pool(db.pool.clone()),
+            &mock,
+            entries,
+            true,
+        )
+        .await;
+        db.close().await;
+        assert_eq!(
+            (posts(&mock).len(), deletes(&mock).len()),
+            (1, 1),
+            "{prompt} prompt bans then one late ban, with role 77 present on every read"
+        );
+    }
+}
