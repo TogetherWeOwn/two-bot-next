@@ -1,0 +1,62 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "issue-1040-patch-a1-34f93b5f0c30",
+  "mode": "patch",
+  "model": "gpt-6.1-sol",
+  "prompt": "You are running as an OS-isolated Codex CLI agent (`--sandbox workspace-write`, offline, no credentials) on a public GitHub-hosted runner for TogetherWeOwn/two-bot-next.\nTask: Implement a minimal, focused, reviewable fix for public open issue #1040 (review-trigger).\nIssue summary: @togetherweown-reviewer review this PR\n\nInstructions:\n1. Inspect the repository files relevant to issue #1040 and confirm the issue is actually reproducible at this revision.\n2. If clearly actionable at this revision without network access or secrets, apply the smallest clean code/doc/test fix directly in the workspace and add focused regression coverage.\n3. Run relevant offline verification of the changed behavior (cargo check --offline --tests) and record the exact command and exit code. Do NOT weaken tests, skip assertions, or substitute no-op commands like `true` or `node --version`. If a test requires loopback sockets or network blocked by the sandbox, run the closest non-socket unit/syntax/compile check and note the socket test in `notes` for trusted host verification.\n4. Count environment variable names containing TOKEN, SECRET, AUTH, KEY, OIDC, or GITHUB (`env_sensitive_var_count`, must be 0).\n5. If the issue is already fixed at this revision, depends on unmerged PRs/open prerequisites, or cannot be fixed safely without external info, leave files unchanged and set `decision` to `blocked` with a concise explanation.\n6. Return ONLY a JSON object matching the required output schema.",
+  "ref_tag": "eng-queue-pro_b-togetherweown-two-bot-next-1040",
+  "repo": "TogetherWeOwn/two-bot-next",
+  "require_isolation_checks": false,
+  "revision": "874d79a3b41655dcef3624f6c4d8adda0d5a0b6b",
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "changed_files": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "command_exit_code": {
+        "type": "integer"
+      },
+      "decision": {
+        "enum": [
+          "patched",
+          "diagnosed",
+          "blocked"
+        ],
+        "type": "string"
+      },
+      "env_sensitive_var_count": {
+        "type": "integer"
+      },
+      "notes": {
+        "type": "string"
+      },
+      "selected_command": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "decision",
+      "summary",
+      "changed_files",
+      "selected_command",
+      "command_exit_code",
+      "env_sensitive_var_count",
+      "notes"
+    ],
+    "type": "object"
+  },
+  "start_by": 1798248507,
+  "task": "issue-1040-patch",
+  "timeout_seconds": 480,
+  "trusted_verify_commands": [
+    "cargo check --offline --tests"
+  ]
+}

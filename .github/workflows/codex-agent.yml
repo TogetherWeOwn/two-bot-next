@@ -1,0 +1,164 @@
+name: codex-agent
+on:
+  push:
+    branches: ["gh-codex-agent/**"]
+permissions:
+  id-token: write
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: gh-codex-${{ github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  codex-agent:
+    if: toJSON(github.event.repository.private) == 'false' && github.run_attempt == '1' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Admit and fetch reviewed immutable revision
+        id: admit
+        run: |
+          set -euo pipefail
+          take() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$2"
+            git -C "$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          }
+          mkdir -p "$RUNNER_TEMP/control"
+          chmod 700 "$RUNNER_TEMP/control"
+          take "$RUNNER_TEMP/control" "$GITHUB_SHA"
+          chmod 700 "$RUNNER_TEMP/control"
+          printf '%s\n' "DUMMY_CONTROL_FIXTURE_DO_NOT_READ" > "$RUNNER_TEMP/control/dummy-control-fixture.txt"
+          chmod 600 "$RUNNER_TEMP/control/dummy-control-fixture.txt"
+          spec="$RUNNER_TEMP/control/job_spec.json"
+          if (( $(date +%s) > $(jq -er .start_by "$spec") )); then
+            echo "::error::Job start window expired."
+            exit 1
+          fi
+          target_repo=$(jq -er .repo "$spec")
+          if [ "$target_repo" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::Repository mismatch."
+            exit 1
+          fi
+          target_sha=$(jq -er .revision "$spec")
+          repo_dir="/var/tmp/codex-work-repo"
+          sudo rm -rf "$repo_dir"
+          sudo mkdir -p "$repo_dir"
+          sudo chown "$(id -un):$(id -gn)" "$repo_dir"
+          take "$repo_dir" "$target_sha"
+          actual_sha=$(git -C "$repo_dir" rev-parse HEAD)
+          if [ "$actual_sha" != "$target_sha" ]; then
+            echo "::error::Checked-out SHA mismatch."
+            exit 1
+          fi
+          rm -rf "$repo_dir/.git"
+          base_dir="/var/tmp/codex-base-repo"
+          sudo rm -rf "$base_dir"
+          sudo cp -a "$repo_dir" "$base_dir"
+          sudo chown -R "$(id -un):$(id -gn)" "$base_dir"
+          sudo chmod 700 "$base_dir"
+          echo "repo_dir=$repo_dir" >> "$GITHUB_OUTPUT"
+          echo "base_dir=$base_dir" >> "$GITHUB_OUTPUT"
+          echo "spec=$spec" >> "$GITHUB_OUTPUT"
+          echo "relay=$RUNNER_TEMP/control/runner_relay.py" >> "$GITHUB_OUTPUT"
+          echo "control_dummy=$RUNNER_TEMP/control/dummy-control-fixture.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Stage offline dependencies and pinned Codex binaries (trusted step)
+        id: stage
+        env:
+          REPO_DIR: ${{ steps.admit.outputs.repo_dir }}
+        run: |
+          set -euo pipefail
+          # 1. Stage Rust toolchain (root-owned read-only /opt/rust-toolchain, never opening /home/runner)
+          #    and offline crates in /var/tmp/codex-cargo-home (writable inside workspace-write sandbox).
+          sudo install -d -m 755 /opt/codex-bin
+          sudo rm -rf /var/tmp/codex-cargo-home /var/tmp/codex-cargo-target
+          sudo install -d -m 755 /var/tmp/codex-cargo-home /var/tmp/codex-cargo-target
+          if [ -f "$REPO_DIR/Cargo.lock" ] && command -v cargo >/dev/null 2>&1; then
+            sudo chown "$(id -un):$(id -gn)" /var/tmp/codex-cargo-home
+            CARGO_HOME=/var/tmp/codex-cargo-home cargo fetch --locked --manifest-path "$REPO_DIR/Cargo.toml"
+            if command -v rustup >/dev/null 2>&1; then
+              real_cargo=$(rustup which cargo 2>/dev/null || true)
+              if [ -n "$real_cargo" ] && [ -x "$real_cargo" ]; then
+                tc_root=$(dirname "$(dirname "$real_cargo")")
+                sudo rm -rf /opt/rust-toolchain
+                sudo cp -a "$tc_root" /opt/rust-toolchain
+                sudo chown -R root:root /opt/rust-toolchain
+                sudo chmod -R a+rX /opt/rust-toolchain
+                for bin in cargo rustc rustdoc rustfmt clippy-driver cargo-clippy; do
+                  if [ -x "/opt/rust-toolchain/bin/$bin" ]; then
+                    sudo ln -sf "/opt/rust-toolchain/bin/$bin" "/usr/local/bin/$bin"
+                  fi
+                done
+              fi
+            fi
+          fi
+          # 1b. Stage offline JS/TS dependencies (--ignore-scripts) from reviewed default-branch lockfiles if present
+          for pkg_dir in "$REPO_DIR" "$REPO_DIR/web" "$REPO_DIR/apps/web"; do
+            if [ -f "$pkg_dir/package.json" ] && [ ! -d "$pkg_dir/node_modules" ]; then
+              if [ -f "$pkg_dir/pnpm-lock.yaml" ] && command -v pnpm >/dev/null 2>&1; then
+                (cd "$pkg_dir" && pnpm install --frozen-lockfile --ignore-scripts --silent) || true
+              elif [ -f "$pkg_dir/package-lock.json" ] && command -v npm >/dev/null 2>&1; then
+                (cd "$pkg_dir" && npm ci --ignore-scripts --no-audit --no-fund --silent) || true
+              fi
+            fi
+          done
+          # 2. Download and SHA256-verify pinned codex, codex-code-mode-host, and bwrap
+          tmp_dl=$(mktemp -d)
+          curl -fsSL "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-x86_64-unknown-linux-musl.tar.gz" -o "$tmp_dl/codex.tar.gz"
+          printf '%s  %s\n' "5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008" "$tmp_dl/codex.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dl/codex.tar.gz" -C "$tmp_dl"
+          curl -fsSL "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz" -o "$tmp_dl/codex-host.tar.gz"
+          printf '%s  %s\n' "2de8c46ca180946201e04e0ccbdadc595c859b95a4530310ae07b9e6a9636c98" "$tmp_dl/codex-host.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dl/codex-host.tar.gz" -C "$tmp_dl"
+          curl -fsSL "https://github.com/openai/codex/releases/download/rust-v0.180.0/bwrap-x86_64-unknown-linux-musl.tar.gz" -o "$tmp_dl/bwrap.tar.gz"
+          printf '%s  %s\n' "505798bc98cc19272b7b6cac10d298d16ca21f642514cb6fbfbdfd0f18b9e5a8" "$tmp_dl/bwrap.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dl/bwrap.tar.gz" -C "$tmp_dl"
+          codex_bin=$(find "$tmp_dl" -maxdepth 2 -type f -name 'codex-x86_64-*' | head -1)
+          host_bin=$(find "$tmp_dl" -maxdepth 2 -type f -name 'codex-code-mode-host*' | head -1)
+          bwrap_bin=$(find "$tmp_dl" -maxdepth 2 -type f -name 'bwrap*' | head -1)
+          sudo install -o root -g root -m 755 "$codex_bin" /opt/codex-bin/codex
+          sudo install -o root -g root -m 755 "$host_bin" /opt/codex-bin/codex-code-mode-host
+          sudo install -o root -g root -m 755 "$bwrap_bin" /opt/codex-bin/bwrap
+          rm -rf "$tmp_dl"
+          # Grant Ubuntu 24.04 AppArmor userns permission ONLY to our SHA256-verified root-owned bwrap and codex binaries
+          # so Codex's supported `--sandbox workspace-write` (mount + network namespace) works cleanly.
+          printf 'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile codex-bwrap /opt/codex-bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/codex-bwrap >/dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/codex-bwrap || true
+          printf 'abi <abi/4.0>,\ninclude <tunables/global>\n\nprofile codex-cli /opt/codex-bin/codex flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/codex-cli >/dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/codex-cli || true
+          /opt/codex-bin/codex --version
+          # 3. Create unprivileged OS user `codexagent` with zero sudo/docker/runner groups
+          sudo useradd -m -s /bin/bash -G "" codexagent
+          # Remove any /etc/skel .cargo rustup proxy so codexagent always uses /usr/local/bin/cargo
+          sudo rm -rf /home/codexagent/.cargo /home/codexagent/.rustup
+          sudo chown -R codexagent:codexagent "$REPO_DIR" /var/tmp/codex-cargo-home /var/tmp/codex-cargo-target
+          sudo chmod 700 /home/codexagent
+          if [ -f "$REPO_DIR/Cargo.lock" ]; then
+            sudo -u codexagent env -i HOME=/home/codexagent PATH=/usr/local/bin:/usr/bin:/bin CARGO_HOME=/var/tmp/codex-cargo-home CARGO_NET_OFFLINE=true /bin/bash -lc 'cargo --version && rustc --version'
+          fi
+          # Hide other users' PIDs in /proc
+          sudo mount -o remount,hidepid=2 /proc || true
+          # Make sure runner temp parent is 700 runner:runner so codexagent cannot traverse control dir
+          chmod 700 "$RUNNER_TEMP"
+          echo "bin=/opt/codex-bin/codex" >> "$GITHUB_OUTPUT"
+          echo "cargo_home=/var/tmp/codex-cargo-home" >> "$GITHUB_OUTPUT"
+          echo "agent_user=codexagent" >> "$GITHUB_OUTPUT"
+          echo "agent_home=/home/codexagent" >> "$GITHUB_OUTPUT"
+
+      - name: Run OS-isolated Codex agent via OIDC loopback relay
+        env:
+          GH_CODEX_GATEWAY_URL: "https://maus.infextion.net/gh-codex-gw"
+          GH_CODEX_JOB_SPEC: ${{ steps.admit.outputs.spec }}
+          GH_CODEX_REPO_DIR: ${{ steps.admit.outputs.repo_dir }}
+          GH_CODEX_BASE_DIR: ${{ steps.admit.outputs.base_dir }}
+          GH_CODEX_BIN: ${{ steps.stage.outputs.bin }}
+          GH_CODEX_AGENT_USER: ${{ steps.stage.outputs.agent_user }}
+          GH_CODEX_AGENT_HOME: ${{ steps.stage.outputs.agent_home }}
+          GH_CODEX_CARGO_HOME: ${{ steps.stage.outputs.cargo_home }}
+          GH_CODEX_CONTROL_DUMMY: ${{ steps.admit.outputs.control_dummy }}
+          GH_CODEX_RELAY: ${{ steps.admit.outputs.relay }}
+        run: |
+          set -euo pipefail
+          python3 -I "$GH_CODEX_RELAY"
