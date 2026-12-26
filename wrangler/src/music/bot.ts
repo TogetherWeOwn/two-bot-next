@@ -21,6 +21,8 @@ const soakSeconds = (env: MusicEnv) => {
   return Number.isInteger(seconds) && seconds > 0 && seconds <= 900 ? seconds : 0;
 };
 const RESUME_BYTES = 256 * 1024;
+/** The songs that can wait in a player. */
+const MAX_UPCOMING = 100;
 const START_RETRY_RESERVE_MS = 3_000;
 const START_RETRY_MIN_MS = 10_000;
 
@@ -34,6 +36,8 @@ type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number;
   live?: LiveHint };
 /** The saved queues still to come back, each as its `opened_ms` and its songs, and for how long they can. */
 export type Awaited = { saves: [number, number][]; ms: number };
+/** What a player tells of its queue. */
+type Told = { current: string | null; upcoming: string[]; opened_ms: number; restored?: number[] };
 export type EnqueueRefusal = "already_queued" | "queue_full";
 type RemoveMine = Extract<PlayerCommand, { action: "remove_mine" }>;
 type Join = { action: "join" };
@@ -178,6 +182,13 @@ export class MusicBot extends Container<MusicEnv> {
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
       || !Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isSafeInteger(expires)) return 400;
     if (!await MusicBot.#awake(this, room, expires)) return 409;
+    if (awaited) {
+      // An older player keeps no places free, so the queue that comes back would push songs out.
+      const told = await this.restored(room, expires);
+      if (!told) return 503;
+      const songs = awaited.saves.reduce((sum, [opened, count]) => sum + (opened === told.opened_ms ? 0 : count), 0);
+      if (!told.restored && told.upcoming.length + (told.current ? 1 : 0) + songs > MAX_UPCOMING) return "queue_full";
+    }
     const response = await MusicBot.#playerCommand(this, room, member,
       { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member,
         ...(requested_at_ms === undefined ? {} : { requested_at_ms }),
@@ -205,7 +216,7 @@ export class MusicBot extends Container<MusicEnv> {
 
   /** The player's `opened_ms`, and the saved queues it took. An older player does not tell those: it takes only the first,
    * answers 204 to every other, and has the first one's `opened_ms` from then on. */
-  async restored(room: Session, expires: number): Promise<{ opened_ms: number; restored?: number[] } | undefined> {
+  async restored(room: Session, expires: number): Promise<Told | undefined> {
     if (!await MusicBot.#awake(this, room, expires)) return;
     const response = await MusicBot.#sendCommand(this, room, { action: "status" }, expires);
     if (response.status === 200) return response.json();

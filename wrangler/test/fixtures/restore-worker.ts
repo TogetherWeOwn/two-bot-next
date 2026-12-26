@@ -574,6 +574,16 @@ for (const first of ["the newer", "the older"]) {
   }
 }
 
+test("an older player takes no song in the place of a full queue that still waits", async () => {
+  const { faults, replace, retry, queue, play, waiting } = room(true);
+  const saved = await replace(FULL);
+  faults.push("player unreachable");
+  assert.equal(await play(200), "queue_full");
+  assert.equal(waiting(), 1);
+  await retry(2);
+  assert.deepEqual(await queue(), saved);
+});
+
 for (const lost of ["the newer", "the older"]) {
   test(`only ${lost}'s answer got lost and the third player is replaced within a minute: the queue known to be back is given up, the other comes back once`, async () => {
     const { faults, replace, wait, retry, queue, play, waiting, epoch, end, click } = room();
