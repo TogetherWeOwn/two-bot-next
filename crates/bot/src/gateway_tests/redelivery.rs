@@ -238,15 +238,65 @@ async fn an_event_repeats_the_one_before_only_if_nothing_was_missed() {
 /// No join is stored for a member that is a bot, so nothing on record says that it came back.
 #[tokio::test]
 async fn each_real_leave_of_a_bot_counts() {
+    ensure_crypto_provider();
     let user = json!({"id":MEMBER,"username":"mock-bot","discriminator":"0","bot":true});
-    let left = ("GUILD_MEMBER_REMOVE", json!({"guild_id":GUILD,"user":user}));
-    let joined = json!({"guild_id":GUILD,"user":user,"roles":[],"deaf":false,"mute":false,"flags":0,
-        "pending":false,"joined_at":"2026-01-01T00:00:00.000000+00:00"});
+    let left = |seq: u64| json!({"op":0,"s":seq,"t":"GUILD_MEMBER_REMOVE","d":{"guild_id":GUILD,"user":user}});
+    let joined = json!({"op":0,"s":3,"t":"GUILD_MEMBER_ADD","d":{
+        "guild_id":GUILD,"user":user,"roles":[],"deaf":false,"mute":false,"flags":0,
+        "pending":false,"joined_at":"2026-01-01T00:00:00.000000+00:00"}});
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (send, mut frames) = mpsc::channel::<Value>(8);
+    let ready_url = url.clone();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_, mut ws) = ServerBuilder::new().accept(stream).await.unwrap();
+        ws.send(Message::text(
+            json!({"op":10,"d":{"heartbeat_interval":45000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        while let Some(Ok(message)) = ws.next().await {
+            if message.is_text()
+                && serde_json::from_str::<Value>(message.as_text().unwrap()).unwrap()["op"] == 2
+            {
+                ws.send(Message::text(ready(&ready_url, "bot-leaves").to_string()))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        while let Some(frame) = frames.recv().await {
+            ws.send(Message::text(frame.to_string())).await.unwrap();
+        }
+    });
     let db = database().await;
-    let events = vec![left.clone(), ("GUILD_MEMBER_ADD", joined), left];
-    let connection = Connection::open(db.pool(), events).await;
-    wait_sequence(&connection.store, connection.last).await;
-    connection.finish().await;
+    let store = store(db.pool()).with_resume_policy(
+        two_bot_core::gateway_session::ResumePolicy::for_bootstrap(Some("ws://127.0.0.1:1")),
+    );
+    let state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
+    let runner = tokio::spawn(run_shard(
+        transport::test_shard(None, &url, None).unwrap(),
+        Arc::new(build_pipeline(store.milestones().await.unwrap(), None)),
+        state,
+        store.clone(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        std::future::pending(),
+    ));
+    // Separate the two leaves by more than a millisecond so `events.idempotency_key` differs.
+    send.send(left(2)).await.unwrap();
+    send.send(joined).await.unwrap();
+    wait_sequence(&store, 3).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    send.send(left(4)).await.unwrap();
+    wait_sequence(&store, 4).await;
+    runner.abort();
+    let _ = runner.await;
+    peer.abort();
     let leaves: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE event_type = 'member_leave' AND member_id = $1",
     )

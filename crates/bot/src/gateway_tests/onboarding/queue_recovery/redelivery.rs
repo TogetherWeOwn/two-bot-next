@@ -89,7 +89,7 @@ async fn onboarding_queue_each_reaction_taken_back_in_the_pause_counts() {
         let channels = loop {
             let stored: Vec<String> = sqlx::query_scalar(
                 "SELECT channel_id FROM event_store
-                 WHERE event_type LIKE 'MESSAGE_REACTION_%' ORDER BY id",
+                 WHERE event_type LIKE 'MESSAGE_REACTION_%' ORDER BY channel_id",
             )
             .fetch_all(bench.db.pool())
             .await
