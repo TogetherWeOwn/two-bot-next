@@ -71,6 +71,9 @@ RELEASE_INPUTS = (
     "crates/music-audio/", "crates/core/", "crates/voice-probe/",
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
 )
+# Tests do not reach the image, except music-audio's: the worker embeds its test tone.
+RELEASE_TESTS = tuple(f":(exclude){item}tests/" for item in RELEASE_INPUTS
+                      if item.startswith("crates/") and item != "crates/music-audio/")
 PRODUCTION_TITLE = re.compile(r"music (release|production|drain) ([0-9a-f]{40})")
 # A staging player that never started has no VM to stop: its record reads inactive
 # with no start time and no location, and the staging rollout that follows every
@@ -789,6 +792,10 @@ def git_says(*args: str) -> int:
     return subprocess.run(["git", *args], capture_output=True).returncode
 
 
+def music_changed(old: str, new: str) -> bool:
+    return git_says("diff", "--quiet", "--no-renames", old, new, "--", *RELEASE_INPUTS, *RELEASE_TESTS) != 0
+
+
 def is_ancestor(old: str, new: str) -> bool:
     return git_says("merge-base", "--is-ancestor", old, new) == 0
 
@@ -816,7 +823,7 @@ def main(argv: list[str]) -> int:
         if args.check == "needed":
             deploy, reason = release_needed(
                 last_release(args.repo), args.sha, is_ancestor,
-                lambda old, new: git_says("diff", "--quiet", old, new, "--", *RELEASE_INPUTS) != 0)
+                music_changed)
             print(f"{'releasing' if deploy else 'skipping'} {args.sha}: {reason}")
             with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                 out.write(f"deploy={str(deploy).lower()}\n")

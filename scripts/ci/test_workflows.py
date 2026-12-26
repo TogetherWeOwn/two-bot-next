@@ -211,7 +211,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_production_deploys_one_at_a_time_from_main_only(self):
         workflow = self.workflows["deploy-production.yml"]
-        self.assertEqual(workflow["on"]["push"], {"branches": ["main"]})
+        self.assertEqual(workflow["on"]["push"], {"branches": ["main"], "paths-ignore": [
+            "crates/*/tests/**", ".github/workflows/deploy-production.yml"]})
         self.assertEqual(set(workflow["on"]), {"push", "workflow_dispatch"})
         self.assertEqual(workflow["concurrency"],
                          {"group": "two-bot-production", "cancel-in-progress": "false"})
