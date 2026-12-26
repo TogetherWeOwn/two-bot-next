@@ -28,7 +28,7 @@ use two_bot_core::automod_runtime::{
     AutomodClaimLedger, AutomodMatch, DeliveryKey, LedgerClaim, MessageDelivery, MessageSubject,
     StoredOutcome, ViolationRecord,
 };
-use two_bot_core::automod_store::AutomodStore;
+use two_bot_core::automod_store::{AutomodStore, ClaimStoreError};
 use two_bot_cutover::gateway_session::ReplayLimit;
 use two_bot_discord::{AuditLogObservation, InviteSource};
 
@@ -221,26 +221,26 @@ impl UnrecordedLedger {
 
 impl AutomodClaimLedger for UnrecordedLedger {
     type Claim = ();
-    type Error = sqlx::Error;
+    type Error = ClaimStoreError;
     const ON_RECORD: bool = false;
 
-    async fn ledger_claim(&self, _key: &DeliveryKey) -> Result<LedgerClaim<()>, sqlx::Error> {
+    async fn ledger_claim(&self, _key: &DeliveryKey) -> Result<LedgerClaim<()>, ClaimStoreError> {
         Ok(LedgerClaim::Acquired(()))
     }
 
-    async fn ledger_preserve(&self, _: &(), _: &AutomodMatch) -> Result<bool, sqlx::Error> {
+    async fn ledger_preserve(&self, _: &(), _: &AutomodMatch) -> Result<bool, ClaimStoreError> {
         Ok(true)
     }
 
-    async fn ledger_mark_started(&self, _: &()) -> Result<bool, sqlx::Error> {
+    async fn ledger_mark_started(&self, _: &()) -> Result<bool, ClaimStoreError> {
         Ok(true)
     }
 
-    async fn ledger_complete(&self, _: &(), _: &StoredOutcome) -> Result<bool, sqlx::Error> {
+    async fn ledger_complete(&self, _: &(), _: &StoredOutcome) -> Result<bool, ClaimStoreError> {
         Ok(true)
     }
 
-    async fn ledger_release(&self, _: &()) -> Result<bool, sqlx::Error> {
+    async fn ledger_release(&self, _: &()) -> Result<bool, ClaimStoreError> {
         Ok(true)
     }
 
@@ -250,12 +250,12 @@ impl AutomodClaimLedger for UnrecordedLedger {
         subject: &MessageSubject,
         filter: AutomodFilter,
         at_iso: &str,
-    ) -> Result<ViolationRecord, sqlx::Error> {
+    ) -> Result<ViolationRecord, ClaimStoreError> {
         if self.limit.on_record.contains(&subject.author_id) {
-            return self
+            return Ok(self
                 .store
                 .record_unclaimed_violation(subject, filter, at_iso)
-                .await;
+                .await?);
         }
         let mut violations = self
             .violations

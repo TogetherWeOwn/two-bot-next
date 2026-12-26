@@ -856,6 +856,11 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
         let now = current_delivery(&message, key.kind, &subject.guild_id, roles)?;
         let edited = !key.is_revision(&now);
         let snapshot = now.snapshot.as_ref()?;
+        if !subject.is_of(snapshot) {
+            // An answer about another message says nothing about this one.
+            lane.note_failed_read();
+            return None;
+        }
         Some(self.runtime().filter_now(matched, snapshot, edited))
     }
 

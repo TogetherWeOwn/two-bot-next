@@ -5,8 +5,6 @@
 //! Claim tokens fence stale completions. No lease automatically retries a
 //! mutation whose Discord outcome is uncertain. Never log SQL binds here.
 
-use std::future::Future;
-
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::automod::AutomodFilter;
@@ -57,64 +55,85 @@ impl From<ClaimResult> for LedgerClaim<DeliveryClaim> {
     }
 }
 
+/// Why the claim store failed. The text of an sqlx error can repeat a credential, so this
+/// keeps only the kind of failure, and the SQLSTATE if the database gave one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimStoreError(String);
+
+impl From<sqlx::Error> for ClaimStoreError {
+    fn from(error: sqlx::Error) -> Self {
+        let kind = match &error {
+            sqlx::Error::PoolTimedOut => "pool_timeout",
+            sqlx::Error::PoolClosed => "pool_closed",
+            sqlx::Error::Io(_) | sqlx::Error::Tls(_) => "connection",
+            sqlx::Error::InvalidArgument(_) => "invalid_argument",
+            sqlx::Error::Database(error) => match error.code() {
+                Some(code) => return Self(format!("database {code}")),
+                None => "database",
+            },
+            _ => "other",
+        };
+        Self(kind.to_owned())
+    }
+}
+
+impl std::fmt::Display for ClaimStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Production ledger: delegates 1:1 so the SQL above stays the single
 /// arbitration authority for the shared activation orchestrator.
 impl AutomodClaimLedger for AutomodStore {
     type Claim = DeliveryClaim;
-    type Error = sqlx::Error;
+    type Error = ClaimStoreError;
 
     async fn ledger_claim(
         &self,
         key: &DeliveryKey,
-    ) -> Result<LedgerClaim<DeliveryClaim>, sqlx::Error> {
-        self.claim(key).await.map(LedgerClaim::from)
+    ) -> Result<LedgerClaim<DeliveryClaim>, ClaimStoreError> {
+        Ok(self.claim(key).await?.into())
     }
 
-    fn ledger_preserve(
+    async fn ledger_preserve(
         &self,
         claim: &DeliveryClaim,
         matched: &AutomodMatch,
-    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send {
-        self.preserve_match(claim, matched)
+    ) -> Result<bool, ClaimStoreError> {
+        Ok(self.preserve_match(claim, matched).await?)
     }
 
-    fn ledger_mark_started(
-        &self,
-        claim: &DeliveryClaim,
-    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send {
-        self.mark_mutation_started(claim)
+    async fn ledger_mark_started(&self, claim: &DeliveryClaim) -> Result<bool, ClaimStoreError> {
+        Ok(self.mark_mutation_started(claim).await?)
     }
 
-    fn ledger_complete(
+    async fn ledger_complete(
         &self,
         claim: &DeliveryClaim,
         outcome: &StoredOutcome,
-    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send {
-        self.complete(claim, outcome)
+    ) -> Result<bool, ClaimStoreError> {
+        Ok(self.complete(claim, outcome).await?)
     }
 
-    fn ledger_release(
-        &self,
-        claim: &DeliveryClaim,
-    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send {
-        self.release_unmutated(claim)
+    async fn ledger_release(&self, claim: &DeliveryClaim) -> Result<bool, ClaimStoreError> {
+        Ok(self.release_unmutated(claim).await?)
     }
 
-    fn ledger_record(
+    async fn ledger_record(
         &self,
         claim: &DeliveryClaim,
         subject: &MessageSubject,
         filter: AutomodFilter,
         at_iso: &str,
-    ) -> impl Future<Output = Result<ViolationRecord, sqlx::Error>> + Send {
-        self.record_violation(claim, subject, filter, at_iso)
+    ) -> Result<ViolationRecord, ClaimStoreError> {
+        Ok(self
+            .record_violation(claim, subject, filter, at_iso)
+            .await?)
     }
 
-    fn ledger_waiting(
-        &self,
-        guild_id: &str,
-    ) -> impl Future<Output = Result<Vec<WaitingMatch>, sqlx::Error>> + Send {
-        self.waiting_matches(guild_id)
+    async fn ledger_waiting(&self, guild_id: &str) -> Result<Vec<WaitingMatch>, ClaimStoreError> {
+        Ok(self.waiting_matches(guild_id).await?)
     }
 }
 
@@ -579,6 +598,22 @@ async fn existing_count(
 mod tests {
     use super::*;
     use crate::automod_runtime::{FunnelDisposition, MessageDeliveryKind};
+
+    #[test]
+    fn a_claim_store_error_shows_only_its_kind() {
+        let text = || "fixture detail".to_owned();
+        for (error, kind) in [
+            (sqlx::Error::Io(std::io::Error::other(text())), "connection"),
+            (sqlx::Error::Tls(text().into()), "connection"),
+            (sqlx::Error::PoolTimedOut, "pool_timeout"),
+            (sqlx::Error::InvalidArgument(text()), "invalid_argument"),
+            (sqlx::Error::Configuration(text().into()), "other"),
+        ] {
+            let shown = ClaimStoreError::from(error);
+            assert_eq!(shown.to_string(), kind);
+            assert_eq!(format!("{shown:?}"), format!("ClaimStoreError({kind:?})"));
+        }
+    }
 
     #[test]
     fn claim_debug_redacts_capability_in_nested_results() {

@@ -1093,8 +1093,11 @@ async fn a_match_of_an_earlier_process_follows_the_stored_settings() {
     first.crash();
     holder.complete(None).await.unwrap();
     let database = std::env::var("TWO_GATEWAY_TEST_DATABASE_URL").unwrap();
-    let database = format!("{database}?options[search_path]={}", world.db.schema);
-    let poll = crate::settings_jobs::job(&database);
+    let mut database = url::Url::parse(&database).unwrap();
+    database
+        .query_pairs_mut()
+        .append_pair("options[search_path]", &world.db.schema);
+    let poll = crate::settings_jobs::job(database.as_str());
 
     let enforce = "TWO_AUTOMOD_ENFORCE";
     let off = Some(json!(false));

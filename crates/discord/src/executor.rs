@@ -436,15 +436,27 @@ impl Drop for UnsentStrict {
 struct HeldLane {
     key: two_bot_core::send_admission::TokenKey,
     permit: std::sync::Mutex<UnsentStrict>,
+    until: Instant,
 }
 
 impl HeldLane {
+    fn permit(&self) -> std::sync::MutexGuard<'_, UnsentStrict> {
+        self.permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keep the lane for the next call. After `until` it is given back instead.
     fn hold(&self, permit: AdmissionPermit) {
         let held = UnsentStrict(Some((permit, tokio::runtime::Handle::current())));
-        *self
-            .permit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = held;
+        if Instant::now() < self.until {
+            *self.permit() = held;
+        }
+    }
+
+    /// A call that has the lane at this moment gives it back itself when it ends.
+    fn give_back(&self) {
+        drop(self.permit().release());
     }
 }
 
@@ -465,11 +477,7 @@ impl two_bot_core::send_admission::SendAdmission for HeldLane {
         '_,
         Result<AdmissionPermit, two_bot_core::send_admission::AdmissionError>,
     > {
-        let mut held = self
-            .permit
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let permit = held.0.take().map(|(permit, _)| permit);
+        let permit = self.permit().0.take().map(|(permit, _)| permit);
         Box::pin(std::future::ready(
             permit.ok_or(two_bot_core::send_admission::AdmissionError::Blocked),
         ))
@@ -524,7 +532,9 @@ pub(crate) struct ReadyDelete {
     message: Id<MessageMarker>,
     transport: HyperTransport,
     held: Option<Arc<HeldLane>>,
-    taken_at: Instant,
+    until: Instant,
+    /// Gives the lane back at `until`, whatever the owner waits for then.
+    _end: tokio::task::JoinSet<()>,
 }
 
 pub(crate) const HELD_LANE_GUARD: Duration = Duration::from_secs(1);
@@ -3566,12 +3576,22 @@ impl ActionExecutor {
         } else {
             claim().await?
         };
+        let until = Instant::now() + HELD_LANE_MAX;
+        let mut end = tokio::task::JoinSet::new();
         let held = admission.as_ref().zip(permit).map(|(admission, permit)| {
             let held = Arc::new(HeldLane {
                 key: admission.token_key().clone(),
                 permit: std::sync::Mutex::new(UnsentStrict(None)),
+                until,
             });
             held.hold(permit);
+            let lane = Arc::downgrade(&held);
+            end.spawn(async move {
+                tokio::time::sleep_until(until).await;
+                if let Some(lane) = lane.upgrade() {
+                    lane.give_back();
+                }
+            });
             held
         });
         transport.admission = held.clone().map(|held| held as _);
@@ -3580,7 +3600,8 @@ impl ActionExecutor {
             message,
             transport,
             held,
-            taken_at: Instant::now(),
+            until,
+            _end: end,
         })
     }
 
@@ -3595,7 +3616,7 @@ impl ActionExecutor {
             .factory
             .delete_message(ready.channel, ready.message);
         let request = Self::request_of(delete.reason(&reason))?;
-        if ready.taken_at.elapsed() > HELD_LANE_MAX {
+        if Instant::now() >= ready.until {
             return Err(GuardError::AdmissionTimeout.into());
         }
         self.count();
@@ -5698,12 +5719,27 @@ mod tests {
             )),
         )
         .unwrap();
+        let given_back = || given_back.load(std::sync::atomic::Ordering::SeqCst);
         let ready = executor.ready_delete("1", "2", false).await.unwrap();
-        tokio::time::advance(HELD_LANE_MAX + Duration::from_secs(1)).await;
+        tokio::time::sleep(HELD_LANE_MAX - Duration::from_millis(1)).await;
+        assert_eq!(given_back(), 0);
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        assert_eq!(given_back(), 1, "its owner still waits for something else");
         let late = executor.send_ready_delete(ready, "test").await;
         assert!(late.is_err_and(|error| error.is_safe_pre_mutation()));
         tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(given_back.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(given_back(), 1);
+
+        // A read on the held lane is under way when the time ends.
+        let ready = executor.ready_delete("1", "2", false).await.unwrap();
+        let lent = LentLane(ready.held.clone().unwrap());
+        let read = lent.admit().await.unwrap();
+        tokio::time::sleep(HELD_LANE_MAX + Duration::from_secs(1)).await;
+        assert_eq!(given_back(), 1, "the read has the lane");
+        read.complete(None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(given_back(), 2);
+        assert!(lent.admit().await.is_err());
         assert_eq!(executor.requests(), 0, "nothing was sent");
     }
 

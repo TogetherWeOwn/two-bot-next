@@ -2686,9 +2686,12 @@ First response: read the sanction-refused count from the authorized
 `/ops/metrics` scrape, then the automod decision warn/error lines for the
 window — they carry the fixed refusal reason (missing permission, lost race
 with a manual delete, store write refused) without message text or user IDs.
-`automod delete not sent; counted message left up` means that Discord never
-got the delete, so the message is still up. A lone refusal next to landed
-deletes is one lost race — note it and watch the next windows. A refusal
+`automod delete not sent; counted message left up` is no lost race. Discord
+never got this delete, and automod does not try it again. Look at the message
+that `message_id` names, and remove it by hand if it still breaks a rule. Then
+look up its `cause` in the [automod guide](automod-operator-guide.md#signals).
+Without this line, a lone refusal next to landed deletes is one lost race —
+note it and watch the next windows. A refusal
 naming a missing permission needs the bot role fixed, not the rule. Do not
 restart the container to "clear" the counter; a replacement resets the
 baseline without landing the sanction.

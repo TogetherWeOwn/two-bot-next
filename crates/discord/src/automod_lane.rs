@@ -436,9 +436,14 @@ impl<'a> LaneUse<'a> {
 
     fn note<T>(self, result: Result<T, DiscordError>) -> Result<T, DiscordError> {
         if matches!(&result, Err(error) if !error.is_admission_blocked() && error.may_pass()) {
-            self.trouble.read_failed.store(true, Ordering::Release);
+            self.note_failed_read();
         }
         result
+    }
+
+    /// The same read may work later.
+    pub(crate) fn note_failed_read(self) {
+        self.trouble.read_failed.store(true, Ordering::Release);
     }
 
     /// A read failed for a reason that may pass.

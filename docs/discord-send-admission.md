@@ -242,8 +242,9 @@ boundary. Automod's background delete holds the lane for more than one exchange,
 usually two: a read of the message and the delete. It is four if automod
 [reads the server and the author again](automod-operator-guide.md#the-look-at-a-message-before-its-delete)
 first, and five if the server's role list lacks one of the bot's roles, because it
-then reads the bot's own roles too. It sends no delete once it has had the lane for
-30 s. The call that takes the lane and the delete itself end within 5 s each, so
+then reads the bot's own roles too. After 30 s it gives the lane back and sends no
+delete any more, even if it still waits for the claim store. The call that takes the
+lane ends within 5 s, and so does a call that has the lane when the 30 s end. So
 that makes 40 s at most, and the build fails if this sum reaches the 60 s. Only a new
 process past 60 s can reclaim, and those carry new intents — except the
 idempotent boot registry PUT and effect-claim-governed

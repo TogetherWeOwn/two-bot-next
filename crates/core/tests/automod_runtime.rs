@@ -711,6 +711,54 @@ fn a_repeat_match_keeps_how_long_before_it_its_earlier_copies_came() {
     assert_eq!(look(&edit), Some(vec![2_000, 8_000, 12_000]));
 }
 
+/// After a restart only the stored match knows the earlier copies.
+#[test]
+fn a_stored_repeat_keeps_its_place_in_the_filter_order() {
+    use two_bot_core::AutomodFilter::{BadWords, InviteLink, MentionSpam, RepeatedMessage};
+    let create = |id, content, at_ms| {
+        let mut create = timed_delivery(MessageDeliveryKind::Create, id, content, at_ms);
+        let five = (1..=5).map(|member: u8| member.to_string()).collect();
+        create.snapshot.as_mut().unwrap().mentioned_user_ids =
+            if content == "same" { five } else { vec![] };
+        create
+    };
+    for (content, alone) in [
+        ("discord.gg/example", Some(InviteLink)),
+        ("same", Some(MentionSpam)),
+        ("hello", None),
+        ("blocked discord.gg/example", Some(BadWords)),
+    ] {
+        let mut first = runtime(true);
+        let mut matched = None;
+        for (id, at_ms) in [("1", 0), ("2", 10_000), ("3", 20_000)] {
+            if let Inspection::Matched(found) = first.inspect(&create(id, content, at_ms)) {
+                matched = Some(found);
+            }
+        }
+        let mut matched = matched.unwrap();
+        let expected = if alone == Some(BadWords) {
+            matched.filter = RepeatedMessage;
+            matched.earlier_copies_ms = vec![10_000, 20_000];
+            BadWords
+        } else {
+            assert_eq!(matched.filter, RepeatedMessage, "{content}");
+            RepeatedMessage
+        };
+        let now = create("3", content, 20_000).snapshot.unwrap();
+        let mut restarted = runtime(true);
+        let filter = restarted.filter_now(&matched, &now, false);
+        assert_eq!(filter, Some(expected), "{content}");
+        assert_eq!(
+            restarted.filter_now(&matched, &now, true),
+            alone,
+            "{content}: edited"
+        );
+        matched.earlier_copies_ms = vec![10_000];
+        let too_few = restarted.filter_now(&matched, &now, false);
+        assert_eq!(too_few, alone, "{content}: too few copies");
+    }
+}
+
 #[test]
 fn a_copy_that_may_not_be_stored_counts_but_leaves_no_trace_in_a_later_match() {
     let mut runtime = runtime(true);

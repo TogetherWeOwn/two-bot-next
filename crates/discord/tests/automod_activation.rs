@@ -79,7 +79,7 @@ struct LedgerInner {
     state: Mutex<LedgerState>,
     refuse_fence: AtomicBool,
     fail_claims: AtomicBool,
-    slow: Mutex<Option<(Step, Duration)>>,
+    slow: Mutex<[Duration; 3]>,
     panic_at_claim: AtomicBool,
 }
 
@@ -151,7 +151,7 @@ impl MemLedger {
     }
 
     fn set_slow(&self, step: Step, answers_after: Duration) {
-        *self.0.slow.lock().unwrap() = Some((step, answers_after));
+        self.0.slow.lock().unwrap()[step as usize] = answers_after;
     }
 
     fn answer<T: Send>(
@@ -159,14 +159,9 @@ impl MemLedger {
         step: Step,
         result: Result<T, String>,
     ) -> impl Future<Output = Result<T, String>> + Send + use<T> {
-        let slow = self
-            .0
-            .slow
-            .lock()
-            .unwrap()
-            .filter(|(slow, _)| *slow == step);
+        let answers_after = self.0.slow.lock().unwrap()[step as usize];
         async move {
-            if let Some((_, answers_after)) = slow {
+            if !answers_after.is_zero() {
                 tokio::time::sleep(answers_after).await;
             }
             result
@@ -2253,26 +2248,29 @@ async fn a_match_that_waited_acts_only_on_what_its_message_is_now() {
     let id = "8131";
     let message = |message| Some(ScriptedResponse::json(200, message));
     let status = |status| Some(ScriptedResponse::status(status));
-    for (case, now, enforced) in [
-        ("unchanged", None, true),
+    for (case, now, enforced, open_claims) in [
+        ("unchanged", None, true, 0),
         (
             "edited, still bad",
             message(edited_json(id, "blocked, really")),
             true,
+            0,
         ),
-        ("edited clean", message(edited_json(id, "hello")), false),
-        ("gone", status(404), false),
-        ("cannot be read", status(500), false),
-        ("rate limited", status(429), false),
+        ("edited clean", message(edited_json(id, "hello")), false, 0),
+        ("gone", status(404), false, 0),
+        ("cannot be read", status(500), false, 1),
+        ("rate limited", status(429), false, 1),
         (
             "read too slowly",
             status(500).map(|answer| answer.delayed(Duration::from_secs(9))),
             false,
+            1,
         ),
         (
             "another message",
             message(message_json("8132", "blocked")),
             false,
+            1,
         ),
     ] {
         for replayed in [false, true] {
@@ -2302,6 +2300,7 @@ async fn a_match_that_waited_acts_only_on_what_its_message_is_now() {
             }
             assert_eq!(deletes(&mock).len(), usize::from(enforced), "{case}");
             assert_eq!(bot.ledger.violations(), u64::from(enforced), "{case}");
+            assert_eq!(bot.ledger.open_claims(), open_claims, "{case}");
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert!(!bot.lane.held.load(Ordering::SeqCst), "{case}: lane held");
             let pause = bot.lane.cooldown.lock().unwrap().is_some();
@@ -2608,6 +2607,41 @@ async fn facts_from_outside_the_crate_can_use_the_lane() {
     assert_eq!(deletes(&mock), [first, second]);
     assert_eq!(bot.ledger.violations(), 2);
     assert_eq!(bot.lane.holds.load(Ordering::SeqCst), 5);
+    mock.shutdown().await;
+}
+
+/// The database allows each statement 15 s, so none of these fails. Together they take longer
+/// than a delete may keep the lane.
+#[tokio::test(start_paused = true)]
+async fn a_slow_claim_store_does_not_keep_the_lane_from_other_calls() {
+    let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
+    let mock = discord([]).await;
+    let bot = governed(&mock, busy_at_the_delete(2));
+    let (log, _logging) = Log::start();
+    let first = bot.process(create("8149", "blocked")).await;
+    assert_eq!(first, ActivationOutcome::Waiting);
+    for step in [Step::Claim, Step::Count, Step::Fence] {
+        bot.ledger.set_slow(step, Duration::from_secs(14));
+    }
+    let (tick, mut kept, mut longest) =
+        (Duration::from_millis(100), Duration::ZERO, Duration::ZERO);
+    for _ in 0..600 {
+        tokio::time::sleep(tick).await;
+        let held = bot.lane.held.load(Ordering::SeqCst);
+        kept = if held { kept + tick } else { Duration::ZERO };
+        longest = longest.max(kept);
+    }
+    assert_eq!(bot.ledger.open_claims(), 0, "all three steps have ended");
+    let about_30_s = Duration::from_secs(29)..Duration::from_secs(31);
+    assert!(
+        about_30_s.contains(&longest),
+        "the delete kept the lane {longest:?}"
+    );
+    for step in [Step::Claim, Step::Count, Step::Fence] {
+        bot.ledger.set_slow(step, Duration::ZERO);
+    }
+    assert_eq!(bot.ledger.violations(), 1);
+    assert_never_sent(&bot, &mock, &log, "8149", "slow store").await;
     mock.shutdown().await;
 }
 
@@ -3642,8 +3676,15 @@ async fn a_read_that_failed_is_made_again_without_a_restart() {
         ("no answer", no_answer),
         ("rate limit", ScriptedResponse::rate_limited(2.0, "2")),
         ("cut off", cut_off),
+        (
+            "another message",
+            ScriptedResponse::json(200, message_json("8132", "hello")),
+        ),
     ] {
         for at in [STAGING_GUILD_ID, BOT, AUTHOR, READ_AGAIN] {
+            if failure == "another message" && at != READ_AGAIN {
+                continue;
+            }
             for (busy, times) in [(vec![], 1), (vec![], 3), (busy_at(0, 0, 1), 1)] {
                 let case = format!("{failure} at {at}, {times} times, busy {busy:?}");
                 let (mock, _) = discord_that_fails(at, answer.clone(), times).await;

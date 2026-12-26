@@ -167,6 +167,16 @@ pub struct MessageSubject {
     pub author_id: String,
 }
 
+impl MessageSubject {
+    #[must_use]
+    pub fn is_of(&self, message: &AutomodMessage) -> bool {
+        message.guild_id == self.guild_id
+            && message.channel_id == self.channel_id
+            && message.message_id == self.message_id
+            && message.author_id == self.author_id
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomodMatch {
     pub subject: MessageSubject,
@@ -418,26 +428,24 @@ impl AutomodRuntime {
         now: &AutomodMessage,
         edited: bool,
     ) -> Option<AutomodFilter> {
-        let subject = &matched.subject;
-        if now.guild_id != subject.guild_id
-            || now.channel_id != subject.channel_id
-            || now.message_id != subject.message_id
-            || now.author_id != subject.author_id
-            || self.config.policy.is_exempt(now)
-        {
+        if !matched.subject.is_of(now) || self.config.policy.is_exempt(now) {
             return None;
         }
         let repeated = !edited
             && matched.filter == AutomodFilter::RepeatedMessage
             && self.config.policy.is_repeat(&matched.earlier_copies_ms);
-        match_automod_with_clock(
+        let by_itself = match_automod_with_clock(
             now,
             &self.config.policy,
             &mut self.repeats,
             RepeatObservation::UnstampedUpdate,
         )
-        .map(|(filter, _)| filter)
-        .or(repeated.then_some(AutomodFilter::RepeatedMessage))
+        .map(|(filter, _)| filter);
+        // Only a bad word comes before a repeat.
+        if repeated && by_itself != Some(AutomodFilter::BadWords) {
+            return Some(AutomodFilter::RepeatedMessage);
+        }
+        by_itself
     }
 
     /// The current settings without repeat history.
@@ -645,6 +653,7 @@ pub struct WaitingMatch {
 /// preserved decision, and nothing releases a started or counted claim.
 pub trait AutomodClaimLedger: Send + Sync + 'static {
     type Claim: Send + Sync;
+    /// It goes to the log, so its text must hold no credential.
     type Error: std::fmt::Display + Send;
     /// Whether anything about a delivery on this ledger may be stored.
     const ON_RECORD: bool = true;
