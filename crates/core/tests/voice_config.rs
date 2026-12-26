@@ -10,10 +10,24 @@ proptest! {
     fn property_voice_import_never_panics_and_accepted_documents_round_trip(
         raw in proptest::collection::vec(any::<u8>(), 0..512),
     ) {
-        let (_, inventory) = fixture();
+        let (expected, inventory) = fixture();
         if let Ok(config) = import_configuration(&raw, &inventory) {
             let exported = export_configuration(&config, &inventory).unwrap();
             prop_assert_eq!(import_configuration(&exported, &inventory).unwrap(), config);
+        }
+
+        let original = serde_json::to_value(&expected).unwrap();
+        prop_assert_eq!(import_value(&original, &inventory).unwrap(), expected);
+        for (path, positional) in [
+            ("/aliases/0", json!(["A game", "遊び"])),
+            ("/logging", json!(["104", "verbose", ["301"], ["201"]])),
+        ] {
+            let mut document = original.clone();
+            *document.pointer_mut(path).unwrap() = positional;
+            prop_assert!(
+                matches!(import_value(&document, &inventory), Err(VoiceConfigError::Malformed { .. })),
+                "positional array must be rejected at {}", path
+            );
         }
     }
 
