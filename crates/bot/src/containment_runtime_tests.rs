@@ -562,7 +562,7 @@ fn ban_entry(entry_id: u64, executor_id: u64, target_id: u64) -> AuditLogObserva
 }
 
 async fn run_mixed(
-    source: impl SettingsSource,
+    source: impl containment_runtime::CheckedSettingsSource,
     store: ContainmentStore,
     mock: &MockRest,
     entries: impl IntoIterator<Item = DeliveryEntry>,
@@ -790,19 +790,31 @@ async fn containment_worker_counts_late_recorded_bans_with_retained_unrecorded_b
 
 #[tokio::test]
 async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
-    struct DelayedDelivery(i64);
+    struct DelayedDelivery {
+        remaining: i64,
+        first: i64,
+        second: i64,
+        window_ms: i64,
+    }
 
-    impl SettingsSource for DelayedDelivery {
-        async fn current(&mut self) -> ContainmentSettings {
-            if self.0 == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(62)).await;
-            }
-            self.0 -= 1;
-            ContainmentSettings {
-                window_ms: 60,
+    impl containment_runtime::CheckedSettingsSource for DelayedDelivery {
+        fn test_now_ms(&self) -> Option<i64> {
+            Some(if self.remaining >= 0 {
+                self.first
+            } else {
+                self.second
+            })
+        }
+
+        async fn try_current(
+            &mut self,
+        ) -> Result<ContainmentSettings, containment_runtime::ContainmentTuningRefusal> {
+            self.remaining -= 1;
+            Ok(ContainmentSettings {
+                window_ms: self.window_ms,
                 max_age_ms: 120_000,
                 ..settings(Some(CHANNEL))
-            }
+            })
         }
     }
 
@@ -848,7 +860,12 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
             .chain([ban(70, EXECUTOR + 1)])
             .chain(delayed.iter().map(|&offset| ban(offset, EXECUTOR)));
         run_mixed(
-            DelayedDelivery(delay_after as i64),
+            DelayedDelivery {
+                remaining: delay_after as i64,
+                first: base + 1_000,
+                second: base + 1_062,
+                window_ms: 60,
+            },
             ContainmentStore::from_pool(db.pool.clone()),
             &mock,
             entries,
@@ -863,5 +880,38 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
             (expected, expected),
             "{prompt:?} prompt bans then {delayed:?}, mixed={mixed}, role 77 restored"
         );
+    }
+
+    for late_slot in [0, 5] {
+        let db = TestSchema::new().await;
+        let mock = discord(Fixture::Open).await;
+        let base = now_ms() - 70_000;
+        let ban = |offset, executor| DeliveryEntry::Unrecorded {
+            observation: ban_entry(entry_id_at(base + offset), executor, 6100 + offset as u64),
+            executor_on_record: false,
+        };
+        let mut later = vec![20_000, 21_000, 22_000, 23_000, 24_000];
+        later.insert(late_slot, 4_500);
+        let entries = (0..5)
+            .map(|i| ban(i * 1_000, EXECUTOR))
+            .chain([ban(70_000, EXECUTOR + 1)])
+            .chain(later.into_iter().map(|at| ban(at, EXECUTOR)));
+        run_mixed(
+            DelayedDelivery {
+                remaining: 5,
+                first: base + 5_000,
+                second: base + 70_000,
+                window_ms: 60_000,
+            },
+            ContainmentStore::from_pool(db.pool.clone()),
+            &mock,
+            entries,
+            true,
+        )
+        .await;
+        let counts = (posts(&mock).len(), deletes(&mock).len());
+        mock.shutdown().await;
+        db.close().await;
+        assert_eq!(counts, (2, 2), "late slot {late_slot}, role 77 restored");
     }
 }

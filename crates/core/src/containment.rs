@@ -1779,6 +1779,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pre_intervention_ban_cannot_hide_a_later_qualifying_subset() {
+        let policy = ContainmentPolicy::default();
+        for slot in 0..=5 {
+            let mut times = vec![
+                0_i64, 1_000, 2_000, 3_000, 4_000, 20_000, 21_000, 22_000, 23_000, 24_000,
+            ];
+            times.insert(5 + slot, 4_500);
+            for split in 0..2048 {
+                let mut memory = UnrecordedContainment::default();
+                let mut starts = Vec::new();
+                for (i, &at) in times.iter().enumerate() {
+                    let now = if i < 5 { 5_000 } else { 70_000 };
+                    let row = claimed(&at.to_string(), DestructiveAction::MemberBan, at);
+                    memory.prune(&policy, now);
+                    if split & (1 << i) == 0 {
+                        memory.observe(&policy, row.event.clone(), now);
+                    } else {
+                        memory.remember_recorded(&row);
+                    }
+                    let burst = memory.burst(&policy, &row, &[], now);
+                    if burst.heat >= policy.heat_threshold() {
+                        starts.push((at, burst.heat));
+                        memory.mark_handled(burst);
+                    }
+                }
+                assert_eq!(
+                    starts,
+                    [(4_000, 5), (24_000, 5)],
+                    "slot {slot}, split {split}"
+                );
+            }
+        }
+    }
+
     mod proptest_unrecorded {
         use std::cmp::Reverse;
         use std::collections::HashMap;

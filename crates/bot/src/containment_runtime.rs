@@ -197,6 +197,11 @@ pub trait SettingsSource: Send + Sync + 'static {
 
 /// Live settings reads can refuse an observation before any durable claim.
 pub trait CheckedSettingsSource: Send + Sync + 'static {
+    #[cfg(test)]
+    fn test_now_ms(&self) -> Option<i64> {
+        None
+    }
+
     fn try_current(
         &mut self,
     ) -> impl Future<Output = Result<ContainmentSettings, ContainmentTuningRefusal>> + Send;
@@ -479,6 +484,8 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             occurred_at_ms: Some(occurred_at_ms),
         };
         let now_ms = processing_now_ms(occurred_at_ms);
+        #[cfg(test)]
+        let now_ms = self.settings.test_now_ms().unwrap_or(now_ms);
         if let Entry::Unrecorded {
             executor_on_record, ..
         } = queued
