@@ -687,6 +687,7 @@ impl LfgInteractions {
     /// flag is armed and whose backoff has elapsed share the same 20-row cap
     /// and per-tick budget as expiry work. An open post without a saved message
     /// waits for its orphan recovery.
+    /// People who left the server lose their seats on posts that have not started.
     pub async fn sweep_lifecycle(
         &self,
         executor: &ActionExecutor,
@@ -709,7 +710,11 @@ impl LfgInteractions {
              AND ((status = 'open'
                    AND (starts_at <= $2 OR (message_id IS NULL AND created_at <= $3)))
                   OR (close_refresh_pending AND (status = 'closed' OR message_id IS NOT NULL)
-                      AND (close_refresh_next_at IS NULL OR close_refresh_next_at <= $4)))
+                      AND (close_refresh_next_at IS NULL OR close_refresh_next_at <= $4))
+                  OR (status = 'open' AND starts_at > $4 AND EXISTS (
+                      SELECT FROM lfg_signups s JOIN members m ON m.member_id = s.user_id
+                      WHERE s.lfg_id = lfg_posts.id AND m.guild_id = $1
+                        AND m.left_at >= s.joined_at)))
              ORDER BY created_at, id LIMIT $5",
         )
         .bind(guild_id)
@@ -769,6 +774,10 @@ impl LfgInteractions {
         let orphan = post.message_id.is_none()
             && parse(&post.created_at)? <= now.saturating_sub(LFG_ORPHAN_AGE);
         if !expired && !orphan {
+            let freed = store::free_departed_lfg_seats(&self.pool, guild_id, id, now).await?;
+            if freed > 0 {
+                tracing::info!(freed, post_id = %id, "lfg seats freed; members left the server");
+            }
             return self.repair_message(executor, guild_id, &post, now).await;
         }
         let mut unrecovered = false;
