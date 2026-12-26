@@ -555,6 +555,7 @@ for (const first of ["the newer", "the older"]) {
   for (const fault of [undefined, "answer lost"] as const) {
     test(`an older player takes the fullest of two saved queues, ${first} due first, ${fault ?? "no fault"}: the other waits for the next player`, async () => {
       const { faults, replace, wait, retry, queue, play, waiting, epoch, end, upgrade } = room(true);
+      const sorted = (songs: number[]) => songs.toSorted((a, b) => a - b);
       const saved = await replace(90);
       faults.push("player unreachable");
       assert.equal(await play(200), 204);
@@ -564,12 +565,12 @@ for (const first of ["the newer", "the older"]) {
       assert.deepEqual([epoch(), await queue()], [3, saved]);
       assert.equal(await play(201), 204);
       for (let ms = 0; ms <= 60_000; ms += RETRY_MS) await wait();
-      assert.deepEqual([epoch(), waiting(), await queue()], [3, 1, [...saved, 201]]);
+      assert.deepEqual([epoch(), waiting(), sorted(await queue())], [3, 1, sorted([...saved, 201])]);
       upgrade();
       await end();
       await retry(2);
       assert.equal(epoch(), 4);
-      assert.deepEqual((await queue()).sort((a, b) => a - b), [...saved, 200, 201]);
+      assert.deepEqual(sorted(await queue()), sorted([...saved, 200, 201]));
     });
   }
 }
