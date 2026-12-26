@@ -1,6 +1,7 @@
 """Compare the rollback checker with the reviewed parent and audit shipped migrations.
 
-Run from the repository root with the parent and previous checker files as arguments.
+Run without arguments for the current checker. Pass the parent and previous checker
+files from the repository root to compare revisions and audit shipped migrations.
 """
 
 from pathlib import Path
@@ -91,13 +92,8 @@ def refused(results):
     return any(kind == "unreadable" or name in ("starts_at", "events") for kind, name in results)
 
 
-def compare(base, previous):
-    cases = list(dict.fromkeys(destructive_sql()))
-    caught = [{sql for sql in cases if refused(check(sql))} for check in (base, previous, current.findings)]
-    print(f"{len(cases)} cases, base/previous/head refusals {list(map(len, caught))}")
-    losses = caught[0] - caught[2]
-    print(f"{len(losses)} base losses, {len(caught[1] - caught[2])} previous losses")
-    for sql in sorted(set(cases) - caught[2]):
+def check_corpus(cases, caught):
+    for sql in sorted(set(cases) - caught):
         print("Missed:", sql)
     safe = (
         "SELECT run('BEGIN TRANSACTION; SELECT 1; COMMIT');",
@@ -116,6 +112,16 @@ def compare(base, previous):
     )
     alarms = [sql for sql in safe if current.findings(sql)]
     print(f"{len(safe)} safe cases, false alarms {alarms}")
+    return int(bool(alarms) or len(caught) != len(cases))
+
+
+def compare(cases, head, base_path, previous_path):
+    base = runpy.run_path(base_path)["findings"]
+    previous = runpy.run_path(previous_path)["findings"]
+    parent = {sql for sql in cases if refused(base(sql))}
+    reviewed = {sql for sql in cases if refused(previous(sql))}
+    print(f"{len(cases)} cases, base/previous/head refusals {[len(parent), len(reviewed), len(head)]}")
+    print(f"{len(parent - head)} base losses, {len(reviewed - head)} previous losses")
     paths = sorted(Path("crates").glob("*/migrations/*.sql"))
     print(f"Auditing {len(paths)} shipped migrations")
     for path in paths:
@@ -124,9 +130,11 @@ def compare(base, previous):
         if old != now or prior != now:
             print(path.name, "added vs base", sorted(now - old), "removed", sorted(old - now),
                   "added vs previous", sorted(now - prior), "removed", sorted(prior - now))
-    return int(bool(alarms) or len(caught[2]) != len(cases))
 
 
 if __name__ == "__main__":
-    base_path, previous_path = sys.argv[1:]
-    sys.exit(compare(runpy.run_path(base_path)["findings"], runpy.run_path(previous_path)["findings"]))
+    cases = list(dict.fromkeys(destructive_sql()))
+    head = {sql for sql in cases if refused(current.findings(sql))}
+    if sys.argv[1:]:
+        compare(cases, head, *sys.argv[1:])
+    sys.exit(check_corpus(cases, head))
