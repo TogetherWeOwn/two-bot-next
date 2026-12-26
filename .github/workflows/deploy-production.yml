@@ -82,7 +82,7 @@ jobs:
     outputs:
       applied: ${{ steps.apply.outputs.applied }}
     environment:
-      name: production-migrate-apply
+      name: production-migrate-apply-release
     container:
       image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
     defaults:
@@ -105,6 +105,16 @@ jobs:
           path: release
           run-id: ${{ inputs.candidate_run }}
           github-token: ${{ github.token }}
+
+      - name: Refuse an environment without its credentials
+        env:
+          MISSING: >- # names only, no value reaches this step
+            ${{ secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL == '' && 'TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL' || '' }}
+        run: |
+          if [ -n "${MISSING// /}" ]; then
+            echo "::error::this job changed nothing: environment production-migrate-apply-release has no ${MISSING}"
+            exit 1
+          fi
 
       - name: Apply the planned migrations
         id: apply
@@ -171,7 +181,7 @@ jobs:
       deployments: write
       statuses: write
     environment:
-      name: production
+      name: production-release
     env:
       SHA: ${{ needs.gate.outputs.source_sha }}
       BUILD_ID: ${{ needs.gate.outputs.build_id }}
@@ -207,6 +217,18 @@ jobs:
           python3 ../scripts/release_candidate.py payload --digest "$MANIFEST_SHA256" --payload "$RUNNER_TEMP/release"
           python3 ../scripts/release_candidate.py image --archive "$RUNNER_TEMP/release/worker/image.tar.gz" \
             --context "$RUNNER_TEMP/image" --sha "$SHA" --digest "$MANIFEST_SHA256" --build-id "$BUILD_ID" --deploy-id "$DEPLOY_ID"
+
+      - name: Refuse an environment without its credentials
+        env:
+          MISSING: >- # names only, no value reaches this step
+            ${{ secrets.CLOUDFLARE_API_TOKEN == '' && 'CLOUDFLARE_API_TOKEN' || '' }}
+            ${{ secrets.CLOUDFLARE_ACCOUNT_ID == '' && 'CLOUDFLARE_ACCOUNT_ID' || '' }}
+            ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN == '' && 'PRODUCTION_OWNERSHIP_CONTROL_TOKEN' || '' }}
+        run: |
+          if [ -n "${MISSING// /}" ]; then
+            echo "::error::this job changed nothing: environment production-release has no ${MISSING}"
+            exit 1
+          fi
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -390,7 +412,7 @@ jobs:
     permissions:
       contents: read
     environment:
-      name: production
+      name: production-release
     env:
       PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
       STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
@@ -427,6 +449,19 @@ jobs:
         with:
           name: production-rollback-snapshot
           path: ${{ runner.temp }}/snapshot
+
+      - name: Refuse an environment without its credentials
+        if: steps.snapshot.outcome == 'success'
+        env:
+          MISSING: >- # names only, no value reaches this step
+            ${{ secrets.CLOUDFLARE_API_TOKEN == '' && 'CLOUDFLARE_API_TOKEN' || '' }}
+            ${{ secrets.CLOUDFLARE_ACCOUNT_ID == '' && 'CLOUDFLARE_ACCOUNT_ID' || '' }}
+            ${{ secrets.PRODUCTION_OWNERSHIP_CONTROL_TOKEN == '' && 'PRODUCTION_OWNERSHIP_CONTROL_TOKEN' || '' }}
+        run: |
+          if [ -n "${MISSING// /}" ]; then
+            echo "::error::production is NOT rolled back: environment production-release has no ${MISSING}"
+            exit 1
+          fi
 
       - name: Read the active production version
         id: active

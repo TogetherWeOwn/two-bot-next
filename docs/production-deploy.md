@@ -16,7 +16,7 @@ another version than the approved one, also of the same commit.
    (environment `staging`).
 2. **`gate`** — accepts the approved candidate, once. Every later job uses only the commit and
    digests it returns.
-3. **`migrate_apply`** (environment `production-migrate-apply`) — runs
+3. **`migrate_apply`** (environment `production-migrate-apply-release`) — runs
    `staging-migrate --target production --apply` with exactly the pending
    versions of the approved plan and the plan's manifest hash. It
    refuses unless the downloaded plan and runner match the digest from the gate,
@@ -24,7 +24,7 @@ another version than the approved one, also of the same commit.
    that plan. So it applies only to the database the plan verified, and the
    migrator login must point there. It also refuses unless `/readyz` answers as the approved version.
    `release-prepare.yml` made the plan, in environment `production-migrate-plan` with the read-only login.
-4. **`deploy`** (environment `production`, 15-minute timeout) — loads the approved image, renders the
+4. **`deploy`** (environment `production-release`, 15-minute timeout) — loads the approved image, renders the
    Wrangler config with `scripts/production_deploy.py render`, checks that Cloudflare still serves the
    approved version, uploads the approved Worker bundle without building anything, takes over the gateway with
    `wrangler/scripts/production-ownership-control.mjs`, then checks `/health`
@@ -39,14 +39,17 @@ A migration failure blocks the deploy.
 
 | Environment | Secrets | Vars |
 | --- | --- | --- |
-| `production` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PRODUCTION_OWNERSHIP_CONTROL_TOKEN`, `PRODUCTION_METRICS_SCRAPE_TOKEN` (only `production-metrics-readback.yml`) | repo vars `PRODUCTION_WORKER_URL`, `STAGING_WORKER_URL` (deploy refuses if either is unset, not `https://`, or equal); `TWO_MUSIC_LYRICS_ENABLED` (optional, defaults off) |
+| `production-release` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PRODUCTION_OWNERSHIP_CONTROL_TOKEN` | repo vars `PRODUCTION_WORKER_URL`, `STAGING_WORKER_URL` (deploy refuses if either is unset, not `https://`, or equal); `TWO_MUSIC_LYRICS_ENABLED` (optional, defaults off) |
 | `production-migrate-plan` | `TWO_BOT_PRODUCTION_PLAN_DATABASE_URL` (read-only `two_bot_migrator_ro`) | `TWO_BOT_PRODUCTION_HOST`, `TWO_BOT_PRODUCTION_DATABASE`, `TWO_BOT_PRODUCTION_BRANCH_ID` |
-| `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — (the target comes from the plan's verified manifest) |
+| `production-migrate-apply-release` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — (the target comes from the plan's verified manifest) |
+| `production` | `PRODUCTION_METRICS_SCRAPE_TOKEN` (only `production-metrics-readback.yml`) | — |
 
-The `production` Environment's only protection is a main-only deployment
-branch policy — no required reviewers. `production-migrate-apply` has the same. That does not
-show who approved, so the gate asks for a signature. See
-[Turn promotion on](release-candidates.md#turn-promotion-on).
+The two `-release` environments need a main-only branch policy, the owner as required reviewer and no admin
+bypass. A promotion refuses without them, and a job stops when one of its secrets is missing. They do not
+exist yet. The owner creates them, and until the old credentials are deleted, `production` and
+`production-migrate-apply` still hold those too. See
+[the environments of the release jobs](release-candidates.md#the-environments-of-the-release-jobs).
+A review does not name the exact files, so the gate asks for a signature as well.
 
 ## Build identity and the `/readyz` gate
 
@@ -75,7 +78,8 @@ successful deploy and ownership takeover, `scripts/worker_container_rollback.py`
 restores the pre-deploy Worker version and container image it snapshotted
 before `deploy` ran, and re-verifies readiness on the restored build. The run
 still ends failed — the rollback restores service, it never certifies the
-failed build. No dispatch, input or reviewer is needed for this; the `rollback`
+failed build. It needs no dispatch or input, but **it waits for the owner's review** of
+`production-release`, like every job there. Approve it within a day, before its snapshot expires. The `rollback`
 job runs after `deploy` fails, times out or is cancelled, and does nothing when
 production still serves the pre-deploy version. If the rollback job itself
 fails, a re-run refuses: its snapshot may be older than what production serves by then. See

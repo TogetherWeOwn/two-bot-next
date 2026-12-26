@@ -112,10 +112,44 @@ class ProductionStatusTests(unittest.TestCase):
                 status.verify_dispatch(env, case["event"], Mock(return_value=head))
         settings, branches = (fixture[key] for key in ("github_production_environment", "github_branches"))
         branches["branch_policies"][0].pop("type")
-        status.environment_policy("true", Mock(side_effect=[settings, branches]))
+        status.environment_policy("production", "true", Mock(side_effect=[settings, branches]))
         branches["branch_policies"][0]["type"] = "tag"
         with self.assertRaisesRegex(status.GateError, "production_environment_not_main_only"):
-            status.environment_policy("true", Mock(side_effect=[settings, branches]))
+            status.environment_policy("production", "true", Mock(side_effect=[settings, branches]))
+
+    def test_the_release_environment_needs_its_own_protection_whatever_auto_approve_says(self):
+        status, branches = self.status, self.fixture["github_branches"]
+        reviewer = {"type": "required_reviewers", "reviewers": [{}]}
+        good = self.fixture["github_production_environment"] | {
+            "name": "production-release", "can_admins_bypass": False, "protection_rules": [{"type": "branch_policy"}, reviewer]}
+        asked = Mock(side_effect=[good, branches])
+        status.environment_policy("production-release", None, asked)
+        self.assertEqual({call.args[0].split("/")[1] for call in asked.call_args_list}, {"production-release"})
+        created_by_github = {"name": "production-release", "can_admins_bypass": True, "protection_rules": [], "deployment_branch_policy": None}
+        for answers, reason in (
+                ([status.GateError("read_client_failed")], "environment_missing_or_unreadable: production-release"),
+                ([created_by_github, {"total_count": 0, "branch_policies": []}], "invalid_api_schema|not_main_only"),
+                ([good | {"protection_rules": [{"type": "branch_policy"}]}, branches], "approval_missing"),
+                ([good | {"protection_rules": [{"type": "branch_policy"}, reviewer | {"reviewers": []}]}, branches], "approval_missing"),
+                ([good | {"can_admins_bypass": True}, branches], "admin_bypass"),
+                ([{key: value for key, value in good.items() if key != "can_admins_bypass"}, branches], "admin_bypass"),
+                ([good | {"name": "production"}, branches], "not_main_only")):
+            with self.subTest(reason=reason, answers=answers), self.assertRaisesRegex(status.GateError, reason):
+                status.environment_policy("production-release", "true", Mock(side_effect=answers))
+
+    def test_each_status_workflow_checks_the_environment_that_its_job_uses(self):
+        used = {}
+        for name in ("production-ownership-status.yml", "production-metrics-readback.yml"):
+            jobs = load_workflows()[name]["jobs"]
+            (used[name],) = {job["environment"]["name"] for job in jobs.values() if "environment" in job}
+            calls = re.findall(r"production_ownership_status\.py (?:guard|recheck)(.*)", "\n".join(
+                step.get("run", "") for job in jobs.values() for step in job["steps"]))
+            self.assertEqual({call.strip() for call in calls}, {used[name]}, name)
+        self.assertEqual(used, {"production-ownership-status.yml": "production-release", "production-metrics-readback.yml": "production"})
+        for argv in (["guard"], ["recheck"], ["guard", "staging"], ["guard", "production-migrate-apply"], ["status", "production"]):
+            with self.subTest(argv), patch.object(self.status, "verify_dispatch", side_effect=AssertionError), patch.object(sys, "stderr", Mock()) as printed:
+                self.assertEqual(self.status.main(argv, {}), 1)
+                self.assertIn("invalid_operation", str(printed.write.call_args_list))
 
     def test_running_mode_comes_only_from_the_active_running_version(self):
         version = "11111111-1111-1111-1111-111111111111"
@@ -297,15 +331,16 @@ sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[s
                 jobs.append(job | {"run_attempt": 1, "check_run_url": f"https://api.github.com/{base}/check-runs/{number}"})
                 answers[f"{base}/check-runs/{number}"] = job | {"check_suite": {"id": 9}, "app": {"id": 15368}}
             answers[f"{base}/actions/runs/7/attempts/1/jobs?per_page=100&page=1"] = {"jobs": jobs}
-            for environment in ("staging", "production"):
+            for environment in ("staging", "production-release"):
                 answers[f"{base}/environments/{environment}"] = {
+                    "can_admins_bypass": environment == "staging",
                     "protection_rules": [{"type": "required_reviewers", "reviewers": [{}]}],
                     "deployment_branch_policy": {"custom_branch_policies": True}}
                 answers[f"{base}/environments/{environment}/deployment-branch-policies"] = {"branch_policies": [{"name": "main"}]}
             return answers
 
         deploys = ("release", "staging", "production")
-        cases = [(action, sha, answer, reason) for action in deploys for sha, answer, reason in (
+        cases = [(action, sha, {f"{base}/compare/{floor}...{sha}?per_page=1": answer}, reason) for action in deploys for sha, answer, reason in (
             (floor, {"status": "identical"}, None),
             (newer, {"status": "ahead"}, None),
             (older, {"status": "behind"}, "loses saved queues"),
@@ -314,9 +349,22 @@ sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[s
             (newer, unread, "failing closed"),
         )]
         # These upload no older player, and a drain must work whatever production serves.
-        cases += [(action, older, unread, None) for action in ("drain", "catalogue-staging", "catalogue-production")]
-        for action, sha, answer, reason in cases:
-            with self.subTest(action=action, sha=sha, answer=answer), tempfile.TemporaryDirectory() as directory:
+        cases += [(action, older, {f"{base}/compare/{floor}...{older}?per_page=1": unread}, None)
+                  for action in ("drain", "catalogue-staging", "catalogue-production")]
+        # Every action that names production-release needs that environment to exist with its protection. No other action asks for it.
+        path = f"{base}/environments/production-release"
+        good, ahead = green(newer)[path], {f"{base}/compare/{floor}...{newer}?per_page=1": {"status": "ahead"}}
+        for change, reason in (
+                ({path: unread}, "may not exist"),
+                ({path: {"can_admins_bypass": True, "protection_rules": [], "deployment_branch_policy": None}}, "needs a required reviewer"),
+                ({path: good | {"protection_rules": [{"type": "branch_policy"}]}}, "needs a required reviewer"),
+                ({path: good | {"can_admins_bypass": True}}, "no admin bypass"),
+                ({path: good | {"deployment_branch_policy": None}}, "must restrict deployments to main"),
+                ({f"{path}/deployment-branch-policies": {"branch_policies": [{"name": "main"}, {"name": "*"}]}}, "from main only")):
+            cases += [(action, newer, ahead | change, reason if action in ("release", "production", "drain", "catalogue-production") else None)
+                      for action in ("release", "staging", "production", "drain", "catalogue-staging", "catalogue-production")]
+        for action, sha, answers, reason in cases:
+            with self.subTest(action=action, sha=sha, answers=answers), tempfile.TemporaryDirectory() as directory:
                 temp = Path(directory)
                 (temp / "gh").write_text(stub)
                 (temp / "gh").chmod(0o755)
@@ -324,8 +372,8 @@ sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[s
                 compared = f"{base}/compare/{floor}...{sha}?per_page=1"
                 env = {"PATH": f"{temp}:/usr/bin:/bin", "GITHUB_REPOSITORY": "o/r", "GITHUB_REF": "refs/heads/main",
                        "GITHUB_REF_PROTECTED": "true", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(temp / "output"),
-                       "SHA": sha, "ACTION": action, "STAGING_INTERACTIONS": "false", "ASKED": str(temp / "asked"),
-                       "ANSWERS": json.dumps(green(sha) | {compared: answer})}
+                       "SHA": sha, "ACTION": action, "STAGING_INTERACTIONS": "false", "AUTO_APPROVE": "true", "ASKED": str(temp / "asked"),
+                       "ANSWERS": json.dumps(green(sha) | answers)}
                 run = subprocess.run([sys.executable, "-c", guard], env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(run.returncode, 1 if reason else 0, run.stdout + run.stderr)
                 # Every later job checks out this output, so a refusal must leave it unset.

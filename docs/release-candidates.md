@@ -106,6 +106,9 @@ could report. A rerun does not replace it.
 `release-gate.yml` refuses unless all of these hold:
 
 - the run is a first attempt, dispatched on protected `main`
+- the environment of every bot job that the candidate needs exists, allows only `main`, and has a required
+  reviewer and no admin bypass. The `guard` job of the Music workflow asks the same, also for a drain.
+  See [the environments](#the-environments-of-the-release-jobs)
 - the candidate came from a successful first attempt of `release-prepare.yml` on `main`
 - the manifest is the named one, has not expired, and covers this component
 - Cloudflare still serves all traffic from the approved version, that version still names the
@@ -248,9 +251,11 @@ touch them. Do these steps in this order, from an account that agents cannot use
    [another project measured](https://github.com/bop-clocktower/canary/issues/1983) that such
    a pull request could merge without the review, and that 1 required approval stopped it. That is
    not tried here, so the test at the end of this section decides.
-4. Give `production`, `production-migrate-apply` and `production-backfill` the owner account as required
-   reviewer, without admin bypass. Until then any workflow on `main` can read their secrets without
-   calling the gate. Today the first two have only a branch policy.
+4. Create `production-release` and `production-migrate-apply-release`, as described in
+   [the environments](#the-environments-of-the-release-jobs). Do it before this workflow's first run. Give
+   `production-backfill` the owner account as required reviewer too, without admin bypass. Until the old
+   credentials are deleted, `production` and `production-migrate-apply` need the same: any workflow on
+   `main` can read their secrets without calling the gate. Today those two have only a branch policy.
 5. Add a tag ruleset for `v*` that only the owner can pass. `release.yml` very likely cannot be let
    through as it is, so this [stops publication](#the-pilot-leaves-publication-out).
 6. Create the key on the device:
@@ -266,6 +271,38 @@ change to the signer list, and a new file in each of the three folders, and fail
 touch. The touch flag is only as honest as the device that sets it, and it never says who touched it.
 The gate also refuses a candidate that was prepared before the signer list or the gate changed. That
 detects a change. It does not prevent one.
+
+### The environments of the release jobs
+
+| Environment | Jobs | Secrets it must hold |
+| --- | --- | --- |
+| `production-release` | `deploy` and `rollback` of `deploy-production.yml`, `production` and `drain` of `deploy-music-production.yml`, `status` of `production-ownership-status.yml` | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `PRODUCTION_OWNERSHIP_CONTROL_TOKEN` |
+| `production-migrate-apply-release` | `migrate_apply` of `deploy-production.yml` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` |
+
+Both allow deployments from the branch `main` only, have the owner account as required reviewer, and do
+not let admins bypass that. Leave "Prevent self-review" off when the owner also starts the runs. Set no
+variables there: a variable of an environment replaces the repository variable that the gate checked. Never
+store these four names as repository secrets. A job would find them there when its environment is empty.
+
+**GitHub creates a missing environment by itself, without protection, as soon as a job names it**
+([documentation](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)).
+So the gate and the Music `guard` job, which name no environment, look first and refuse. Nothing has
+changed then, and the approval is not used up. The reviewer is needed whatever `PRODUCTION_AUTO_APPROVE` says.
+If somebody created the environment by accident, protect it before you store a secret in it.
+
+GitHub does not tell a workflow which secrets an environment holds. So each job checks its own, before it
+uses any of them, and names the missing ones. The approval is used up by then. When migrations
+ran and `production-release` turns out to be empty, the migrations stay. They are safe for the release
+that is live. No check can see whether a value is right. `catalogue-production` also needs the secret
+`MUSIC_CATALOGUE_HMAC`, which no environment holds today. Its own step refuses without it.
+
+Expect each job to wait for its own review: a Worker release with migrations asks twice. **A rollback asks again,**
+and production stays as the failed deploy left it until then. Approve it within a day. Its snapshot is
+kept for one day, and without it the job ends green and restores nothing.
+
+`production-metrics-readback.yml` stays in `production`. It only reads, with its own
+`PRODUCTION_METRICS_SCRAPE_TOKEN`. GitHub Deployment records also keep the name `production`. It says
+where a commit runs, and holds no credential.
 
 ## Cut over
 
@@ -299,9 +336,18 @@ in those files.
 
 The owner does one of these. Neither is done yet:
 
-- **Quarantine.** Issue a new Cloudflare token, ownership token and migrator login. Store them only
-  in new environments that have the protection of step 4, and point the new workflows at those in a
-  reviewed pull request. Then revoke the old values and delete them from the old environments. Old runs find nothing that works.
+- **Quarantine.** The workflows already read only the [new environments](#the-environments-of-the-release-jobs).
+  1. Before the merge, create both. Issue a second Cloudflare token and a second migrator login and store
+     them only there, with the account ID and the current ownership token. Old and new credentials both work
+     until step 3.
+  2. After the merge, wait until the last old deploy has finished. Then replace the ownership token
+     in the Worker and in `production-release`. The Worker accepts only one, so nothing may deploy at that
+     time. Give the new Worker version the full live commit as its message, or [the gate refuses it](#limits).
+  3. Revoke the old Cloudflare token and the old migrator login. Delete the old values from `production`
+     and `production-migrate-apply`. Only `PRODUCTION_METRICS_SCRAPE_TOKEN` stays in `production`.
+
+  Old runs then find nothing that works. Copying an old value into a new environment does not do this: the
+  value would still work for whoever has it, so revoke it.
 - **Expiry.** Keep the owner's review on every merge until 30 days after the last run of an old file.
   The required reviewer from step 4 also covers old runs of jobs with an environment in that time.
 

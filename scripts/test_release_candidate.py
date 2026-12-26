@@ -442,7 +442,17 @@ class Command(World):
         if "ci.yml" in path:
             return {"workflow_runs": [{"id": 77, "run_attempt": 1, "run_number": 5, "head_sha": re.search("head_sha=([0-9a-f]{40})", path)[1],
                                        "status": "completed", "conclusion": "success"}]}
+        if path in self.environments():
+            return self.environments()[path]
         raise AssertionError(path)
+
+    @staticmethod
+    def environments(**changes):
+        """GitHub's answers about the environments of the bot's jobs, as the owner has to set them up."""
+        good = {"can_admins_bypass": False, "deployment_branch_policy": {"custom_branch_policies": True, "protected_branches": False},
+                "protection_rules": [{"type": "branch_policy"}, {"type": "required_reviewers", "reviewers": [{"type": "User"}]}]} | changes
+        return {path: answer for name in ("production-release", "production-migrate-apply-release") for path, answer in (
+            (f"environments/{name}", good), (f"environments/{name}/deployment-branch-policies", {"branch_policies": [{"name": "main", "type": "branch"}]}))}
 
     def resolve(self, source, scopes="worker", action="release", kind="release", present="present", github=None, live=None, **env):
         real = rc.git
@@ -474,7 +484,7 @@ class Command(World):
         self.assertEqual(code, 0, message)
         return self.seal(self.drafted())
 
-    def gate(self, component, raw, payload, answer=None, **serving):
+    def gate(self, component, raw, payload, answer=None, changed=None, **serving):
         """What the real `admit` says about a signed candidate while production serves `serving`. Empty when it is admitted."""
         (self.repo / rc.APPROVERS).parent.mkdir(exist_ok=True)
         (self.repo / rc.APPROVERS).write_text(self.owner.line())
@@ -482,6 +492,10 @@ class Command(World):
         manifest = json.loads(raw)
 
         def github(path):
+            if path in (changed or {}):
+                if changed[path] is None:
+                    raise rc.Refused(f"GitHub did not answer for {path}")
+                return changed[path]
             return {f"actions/runs/{RUN}": fixture.producer() | {"id": RUN}}.get(path) or ({"total_count": 0} if "artifacts" in path else self.github(path))
         with (mock.patch.object(rc, "github", github), mock.patch.object(rc, "pipeline_digest", return_value="a" * 64),
               mock.patch.object(rc, "live_revision", return_value=self.baseline if answer is None else answer), self.no_deployment_record()):
@@ -505,6 +519,27 @@ class Command(World):
                 for candidate in (waiting, again):
                     self.assertIn("changed in production", self.gate(component, *candidate, **self.serving(self.SECOND_BUILD)))
                 self.assertEqual(self.gate(component, *waiting), "", "a rollback to that same version makes it fit again")
+
+    def test_a_missing_or_unprotected_environment_is_refused_before_the_approval_is_used(self):
+        """GitHub makes a missing environment without protection when a job names it, so the gate has to look first."""
+        created_by_github = {"can_admins_bypass": True, "protection_rules": [], "deployment_branch_policy": None}
+        no_reviewer = [{"type": "branch_policy"}, {"type": "required_reviewers", "reviewers": []}]
+        for scopes, name in (("worker", "production-release"), ("migrations", "production-migrate-apply-release")):
+            candidate, path = self.candidate(self.source, scopes), f"environments/{name}"
+            self.assertEqual(self.gate("bot", *candidate, changed={other: None for other in self.environments() if not other.startswith(path)}), "",
+                             "an environment that no job of this candidate uses is not asked")
+            for reason, changed in (
+                    ("is missing or unreadable", {path: None}), ("is missing or unreadable", {f"{path}/deployment-branch-policies": None}),
+                    ("needs a required reviewer", {path: created_by_github}),
+                    ("needs a required reviewer", {path: self.environments(protection_rules=no_reviewer)[path]}),
+                    ("no admin bypass", {path: self.environments(can_admins_bypass=True)[path]}),
+                    ("from main only", {path: self.environments(deployment_branch_policy=None)[path]}),
+                    ("from main only", {f"{path}/deployment-branch-policies": {"branch_policies": []}}),
+                    ("from main only", {f"{path}/deployment-branch-policies": {"branch_policies": [{"name": "main", "type": "tag"}]}})):
+                with self.subTest(scopes, reason=reason, changed=changed):
+                    message = self.gate("bot", *candidate, changed=changed)
+                    self.assertIn(reason, message)
+                    self.assertIn(name, message)
 
     def test_a_change_of_something_else_leaves_an_approval_usable(self):
         other = self.serving(self.SECOND_BUILD, self.first)

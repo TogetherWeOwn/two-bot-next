@@ -421,6 +421,76 @@ class ProtectionScope(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (0, "ran\n"), "the reason why the docs protect folders")
 
 
+def environment(job):
+    named = job.get("environment")
+    return named.get("name") if isinstance(named, dict) else named
+
+
+class Environments(unittest.TestCase):
+    """Old runs keep their files and read today's secrets. They find nothing only while no new job needs the old environments."""
+
+    RELEASE, MIGRATE = "production-release", "production-migrate-apply-release"
+    JOBS = {("deploy-production.yml", "migrate_apply"): MIGRATE, ("deploy-production.yml", "deploy"): RELEASE,
+            ("deploy-production.yml", "rollback"): RELEASE, ("deploy-music-production.yml", "production"): RELEASE,
+            ("deploy-music-production.yml", "drain"): RELEASE, ("production-ownership-status.yml", "status"): RELEASE}
+    # The credentials that can write to production, and the environment that holds each.
+    CREDENTIALS = {"CLOUDFLARE_API_TOKEN": RELEASE, "PRODUCTION_OWNERSHIP_CONTROL_TOKEN": RELEASE,
+                   "TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL": MIGRATE}
+
+    @staticmethod
+    def every_job():
+        return {(name, job_name): job for name, workflow in WORKFLOWS.items() for job_name, job in workflow["jobs"].items()}
+
+    @staticmethod
+    def credentials(job):
+        """The secrets that a job hands to its steps. The check for missing ones only compares them with nothing."""
+        return set(re.findall(r"\$\{\{ secrets\.(\w+) \}\}", str(job)))
+
+    def test_no_job_uses_an_old_environment_except_the_metrics_read(self):
+        jobs = self.every_job()
+        self.assertEqual({key: environment(jobs[key]) for key in self.JOBS}, self.JOBS)
+        self.assertEqual({key for key, job in jobs.items() if environment(job) in ("production", "production-migrate-apply")},
+                         {("production-metrics-readback.yml", "readback")})
+        self.assertEqual({key for key, job in jobs.items() if environment(job) in (self.RELEASE, self.MIGRATE)}, set(self.JOBS))
+        self.assertEqual(self.credentials(jobs["production-metrics-readback.yml", "readback"]), {"PRODUCTION_METRICS_SCRAPE_TOKEN"})
+
+    def test_only_a_job_in_the_new_environment_reads_a_credential_that_writes(self):
+        for key, job in self.every_job().items():
+            for secret in re.findall(r"secrets\.(\w+)", str(job)):
+                if secret in self.CREDENTIALS:
+                    self.assertEqual(environment(job), self.CREDENTIALS[secret], f"{key}: {secret}")
+
+    def test_the_gate_checks_the_environment_that_each_job_of_the_bot_uses(self):
+        jobs = WORKFLOWS["deploy-production.yml"]["jobs"]
+        self.assertEqual(rc.ENVIRONMENTS, {scope: environment(jobs[rc.SCOPE_JOBS[scope]]) for scope in rc.COMPONENTS["bot"][1]})
+        self.assertEqual(environment(jobs["rollback"]), rc.ENVIRONMENTS["worker"])
+        self.assertFalse(any(environment(job) for job in WORKFLOWS["release-gate.yml"]["jobs"].values()), "naming one would create it")
+        self.assertIsNone(environment(WORKFLOWS["deploy-music-production.yml"]["jobs"]["guard"]), "naming one would create it")
+
+    def test_a_job_without_all_its_credentials_stops_before_it_uses_any(self):
+        for (name, job_name), home in self.JOBS.items():
+            steps = WORKFLOWS[name]["jobs"][job_name]["steps"]
+            at = next(i for i, s in enumerate(steps) if s.get("name") == "Refuse an environment without its credentials")
+            check, read = steps[at], self.credentials(steps) - {"MUSIC_CATALOGUE_HMAC"}  # only for a catalogue, whose step refuses without it
+            self.assertEqual(self.credentials(steps[:at + 1]), set(), f"{name}: {job_name} uses a secret before the check")
+            self.assertEqual(set(check) - {"name", "env", "run", "if"}, set())
+            later = {s.get("if") for s in steps[at + 1:] if self.credentials(s)}
+            self.assertTrue(check.get("if") is None or later <= {check["if"], "steps.changed.outputs.changed == 'true'"}, "the check runs whenever they do")
+            term = re.compile(r"\$\{\{ secrets\.(\w+) == '' && '(\w+)' \|\| '' \}\}")
+            terms = term.findall(check["env"]["MISSING"])
+            self.assertEqual({secret for secret, _ in terms}, read, f"{name}: {job_name}")
+            self.assertTrue(all(secret == said for secret, said in terms))
+            for absent in (set(), *({secret} for secret in read), read):
+                missing = term.sub(lambda m: m[1] if m[1] in absent else "", check["env"]["MISSING"])
+                self.assertNotIn("$", missing)
+                with self.subTest(name, job=job_name, absent=absent):
+                    done = subprocess.run(["bash", "-e", "-c", check["run"]], env={"MISSING": missing, "PATH": os.environ["PATH"]},
+                                          capture_output=True, text=True)
+                    self.assertEqual(done.returncode, 1 if absent else 0, done.stderr)
+                    self.assertEqual(done.stdout.startswith("::error::"), bool(absent))
+                    self.assertTrue(all(part in done.stdout for part in (absent and {home} | absent)))
+
+
 class OldEntryPoints(unittest.TestCase):
     """Runs from before the cutover can still dispatch today's files with yesterday's inputs."""
 
@@ -577,11 +647,11 @@ class Promotion(unittest.TestCase):
 
     def test_a_drain_runs_no_code_of_the_version_it_stops_and_ships_no_file(self):
         job = WORKFLOWS["deploy-music-production.yml"]["jobs"]["drain"]
-        self.assertEqual([s.get("uses", "").split("@")[0] for s in job["steps"]], ["", "actions/checkout", ""])
+        self.assertEqual([s.get("uses", "").split("@")[0] for s in job["steps"]], ["", "actions/checkout", "", ""])
         self.assertEqual(job["steps"][1]["with"], {"ref": "${{ github.sha }}", "persist-credentials": False})
         self.assertNotRegex(str(job), r"npm|npx|inputs\.sha|release_candidate|download")
-        self.assertEqual(job["steps"][2]["env"]["VERSION"], "${{ needs.gate.outputs.music_version }}")
-        self.assertIn('--version "$VERSION"', job["steps"][2]["run"])
+        self.assertEqual(job["steps"][3]["env"]["VERSION"], "${{ needs.gate.outputs.music_version }}")
+        self.assertIn('--version "$VERSION"', job["steps"][3]["run"])
 
     def test_a_drain_gets_the_approved_expiry_to_check_again_before_it_writes(self):
         (act,) = [s for s in WORKFLOWS["deploy-music-production.yml"]["jobs"]["drain"]["steps"] if s.get("id") == "drain"]
@@ -730,7 +800,8 @@ else:
 import json, sys
 path = sys.argv[-1]
 print(json.dumps({{"status": "ahead"}} if "/compare/" in path else {{"branch_policies": [{{"name": "main"}}]}} if "policies" in path
-    else {{"protection_rules": [{{"type": "required_reviewers", "reviewers": [1]}}], "deployment_branch_policy": {{"custom_branch_policies": True}}}}
+    else {{"protection_rules": [{{"type": "required_reviewers", "reviewers": [1]}}], "deployment_branch_policy": {{"custom_branch_policies": True}},
+          "can_admins_bypass": False}}
     if "/environments/" in path else {{"workflow_runs": [{{"id": 1, "run_number": 1, "event": "push", "head_sha": "{SHA}"}}]}} if "ci.yml" in path
     else {{"head_sha": "{SHA}", "status": "completed", "conclusion": "failure", "run_attempt": 2, "check_suite_id": 1, "id": 1}}))
 """)

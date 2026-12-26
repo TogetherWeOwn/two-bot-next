@@ -10,7 +10,7 @@ Production no longer has a parallel claim-based gate: `production-migrate.yml`
 and its claim step (`scripts/ci/production_migrate_claim.py`) are removed.
 `release-prepare.yml` plans pending production migrations (environment
 `production-migrate-plan`), and `deploy-production.yml` applies that exact plan
-(environment `production-migrate-apply`) once the owner approved the
+(environment `production-migrate-apply-release`) once the owner approved the
 [release candidate](release-candidates.md) that holds it. See
 [production-deploy.md](production-deploy.md) for that job pair. The
 `migration_target` marker, digest projection and host-identity checks

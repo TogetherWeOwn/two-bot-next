@@ -94,6 +94,8 @@ PIPELINE = (APPROVERS, "scripts/release_candidate.py", "scripts/build_identity.p
             "scripts/script_intake.py", "scripts/staging_rollout.py", "scripts/worker_container_rollback.py",
             "wrangler/scripts/music-deploy.py", ".github/workflows/release-gate.yml",
             *(f".github/workflows/{workflow}" for workflow, _ in COMPONENTS.values()))
+# Where the bot's jobs find the credentials that write. deploy-music-production.yml checks the environment of Music itself.
+ENVIRONMENTS = {"worker": "production-release", "migrations": "production-migrate-apply-release"}
 # What the rollback job of deploy-production.yml keeps, once its restore has passed every check.
 RESTORE_SNAPSHOT, RESTORE_EVIDENCE = "snapshot/production-rollback-snapshot.json", "production-auto-rollback-evidence.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -256,6 +258,21 @@ def green_ci(sha):
     newest = max(runs, key=lambda run: run["run_number"])
     require((newest["status"], newest["conclusion"]) == ("completed", "success"), f"the latest CI run on {sha} is not green")
     return {"run_id": newest["id"], "attempt": newest["run_attempt"]}
+
+
+def check_environment(name):
+    """GitHub creates a missing environment without protection as soon as a job names it. So this looks before any such job starts."""
+    try:
+        settings = github(f"environments/{name}")
+        policies = github(f"environments/{name}/deployment-branch-policies")["branch_policies"]
+    except Refused as error:
+        raise Refused(f"the environment {name} is missing or unreadable") from error
+    rules = settings.get("protection_rules") or []
+    require(any(rule["type"] == "required_reviewers" and rule.get("reviewers") for rule in rules)
+            and settings.get("can_admins_bypass") is False, f"the environment {name} needs a required reviewer and no admin bypass")
+    require((settings.get("deployment_branch_policy") or {}).get("custom_branch_policies") is True
+            and [(policy.get("type", "branch"), policy["name"]) for policy in policies] == [("branch", "main")],
+            f"the environment {name} must allow deployments from main only")
 
 
 def pipeline_digest(root=ROOT):
@@ -458,6 +475,9 @@ def command_admit(args, env):
     raw = (Path(args.payload) / "manifest.json").read_bytes()
     require(sha256(raw) == args.digest, "the manifest is not the one that was named")
     proposed = parse(raw)
+    for scope in COMPONENTS[args.component][1]:
+        if scope in proposed["components"] and scope in ENVIRONMENTS:
+            check_environment(ENVIRONMENTS[scope])
     manifest = admit(
         raw, component=args.component, digest=args.digest, approval=env.get("RELEASE_APPROVAL", ""),
         approvers=ROOT / APPROVERS, payload=args.payload, now=datetime.now(timezone.utc),

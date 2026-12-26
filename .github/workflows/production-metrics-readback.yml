@@ -30,7 +30,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AUTO_APPROVE: ${{ vars.PRODUCTION_AUTO_APPROVE }}
-        run: python3 scripts/production_ownership_status.py guard
+        run: python3 scripts/production_ownership_status.py guard production
       - name: Read both metrics views
         env:
           PRODUCTION_METRICS_SCRAPE_TOKEN: ${{ secrets.PRODUCTION_METRICS_SCRAPE_TOKEN }}

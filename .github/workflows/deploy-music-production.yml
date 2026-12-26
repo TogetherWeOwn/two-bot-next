@@ -60,7 +60,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ inputs.sha }}
           ACTION: ${{ inputs.action }}
-          AUTO_APPROVE: ${{ vars.PRODUCTION_AUTO_APPROVE }}
           STAGING_INTERACTIONS: ${{ inputs.staging_interactions }}
         shell: python3 {0}
         run: |
@@ -84,8 +83,8 @@ jobs:
 
           if action not in ("release", "staging", "production", "drain", "catalogue-staging", "catalogue-production"):
               refuse("unknown action")
-          environments = (("staging", "production") if action == "release" else
-                          ("staging",) if action in ("staging", "catalogue-staging") else ("production",))
+          environments = (("staging", "production-release") if action == "release" else
+                          ("staging",) if action in ("staging", "catalogue-staging") else ("production-release",))
           if os.environ["STAGING_INTERACTIONS"] == "true" and action != "staging":
               refuse("staging interactions can only be enabled by the staging action")
           if os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_REF_PROTECTED") != "true":
@@ -102,11 +101,12 @@ jobs:
               refuse(f"{sha} does not contain {QUEUE_FLOOR}, so its player loses saved queues; see docs/production-deploy.md")
 
           for environment in environments:
-              settings = api(f"repos/{repo}/environments/{environment}", f"the {environment} Environment")
+              # GitHub creates a missing environment without protection as soon as a job names it. This job names none.
+              settings = api(f"repos/{repo}/environments/{environment}", f"the {environment} Environment (it may not exist)")
               reviewers = sum(len(rule.get("reviewers") or []) for rule in settings.get("protection_rules") or []
                               if rule.get("type") == "required_reviewers")
-              if environment == "production" and not reviewers and os.environ.get("AUTO_APPROVE") != "true":
-                  refuse("the production Environment has no required reviewers")
+              if environment != "staging" and (not reviewers or settings.get("can_admins_bypass") is not False):
+                  refuse(f"the {environment} Environment needs a required reviewer and no admin bypass")
               if not (settings.get("deployment_branch_policy") or {}).get("custom_branch_policies"):
                   refuse(f"the {environment} Environment must restrict deployments to main")
               policies = api(f"repos/{repo}/environments/{environment}/deployment-branch-policies",
@@ -368,7 +368,7 @@ jobs:
       inputs.action == 'production')))
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: production
+    environment: production-release
     permissions:
       contents: read
       actions: read
@@ -411,6 +411,16 @@ jobs:
             --context "$RUNNER_TEMP/image" --sha "$SHA" --digest "$MANIFEST_SHA256"
           python3 ../scripts/release_candidate.py music-config --config music.wrangler.toml \
             --context "$RUNNER_TEMP/image" --out music.release.json
+      - name: Refuse an environment without its credentials
+        env:
+          MISSING: >- # names only, no value reaches this step
+            ${{ secrets.CLOUDFLARE_API_TOKEN == '' && 'CLOUDFLARE_API_TOKEN' || '' }}
+            ${{ secrets.CLOUDFLARE_ACCOUNT_ID == '' && 'CLOUDFLARE_ACCOUNT_ID' || '' }}
+        run: |
+          if [ -n "${MISSING// /}" ]; then
+            echo "::error::this job changed nothing: environment production-release has no ${MISSING}"
+            exit 1
+          fi
       - name: Verify the served catalogue
         if: startsWith(inputs.action, 'catalogue-')
         env:
@@ -488,7 +498,7 @@ jobs:
     if: inputs.action == 'drain'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: production
+    environment: production-release
     permissions:
       actions: read
       contents: read
@@ -501,6 +511,16 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Refuse an environment without its credentials
+        env:
+          MISSING: >- # names only, no value reaches this step
+            ${{ secrets.CLOUDFLARE_API_TOKEN == '' && 'CLOUDFLARE_API_TOKEN' || '' }}
+            ${{ secrets.CLOUDFLARE_ACCOUNT_ID == '' && 'CLOUDFLARE_ACCOUNT_ID' || '' }}
+        run: |
+          if [ -n "${MISSING// /}" ]; then
+            echo "::error::this job changed nothing: environment production-release has no ${MISSING}"
+            exit 1
+          fi
       - name: Empty the pool of the approved live version
         id: drain
         env:

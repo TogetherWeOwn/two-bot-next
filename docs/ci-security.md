@@ -49,7 +49,7 @@ while another open PR still holds the label). One preview serves at a time
 (concurrency group `two-bot-preview`). See [production-deploy.md](production-deploy.md#previews-replace-staging).
 
 `CLOUDFLARE_ACCOUNT_ID` is a shared secret across the `staging` and
-`production` Environments with no repository-scope copy. Staging jobs read
+`production-release` Environments with no repository-scope copy. Staging jobs read
 `STAGING_CLOUDFLARE_API_TOKEN` and `STAGING_OWNERSHIP_CONTROL_TOKEN`, scoped
 to Worker scripts `two-bot-next-staging`, `two-music-staging` and
 `two-music-followups-staging` (Individual Workers Editor) plus account-level
@@ -78,8 +78,10 @@ that plan, since staging deploys now come from `deploy-preview.yml` and
 `deploy-production.yml` is the one live deployment workflow for the bot. It runs only by hand on
 `main`, and its `gate` job accepts one approved [release candidate](release-candidates.md). No
 merge, schedule, tag or `workflow_run` reaches production. Music and publication use the same gate.
-The `production` and `production-migrate-apply` environments have only a branch policy, so they do
-not show who approved. See [production-deploy.md](production-deploy.md) for the
+Its jobs that change production use the environments `production-release` and
+`production-migrate-apply-release`, which need the owner's review
+([how to set them up](release-candidates.md#the-environments-of-the-release-jobs)). The older `production` and
+`production-migrate-apply` have only a branch policy. See [production-deploy.md](production-deploy.md) for the
 full job breakdown and the automatic rollback on a failed readiness check.
 
 Same-repo reusable calls (`staging-soak.yml`, `voice-synthetic.yml`) use a

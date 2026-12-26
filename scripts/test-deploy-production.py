@@ -52,7 +52,7 @@ class DeployProduction(unittest.TestCase):
 
     def test_deploy_job_is_main_only_with_one_branch_policy_environment(self):
         self.assertIn("github.ref == 'refs/heads/main'", self.deploy["if"])
-        self.assertEqual(self.deploy["environment"], {"name": "production"})
+        self.assertEqual(self.deploy["environment"], {"name": "production-release"})
         self.assertEqual(self.deploy["timeout-minutes"], 15)
         self.assertEqual(self.deploy["runs-on"], "ubuntu-latest")
 
@@ -78,7 +78,7 @@ class DeployProduction(unittest.TestCase):
         self.assertEqual(jobs["migrate_apply"]["needs"], "gate")
         plan = load("release-prepare.yml")["jobs"]["migrations"]
         self.assertEqual(plan["environment"], {"name": "production-migrate-plan"})
-        self.assertEqual(jobs["migrate_apply"]["environment"], {"name": "production-migrate-apply"})
+        self.assertEqual(jobs["migrate_apply"]["environment"], {"name": "production-migrate-apply-release"})
 
     def test_deploys_never_restore_caches_from_pull_request_checks(self):
         jobs = {**self.workflow["jobs"], **load("release-prepare.yml")["jobs"], **load("release-gate.yml")["jobs"]}

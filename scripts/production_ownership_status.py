@@ -16,6 +16,7 @@ from worker_container_rollback import VERSION_ID as UUID
 
 REPO = "TogetherWeOwn/two-bot-next"
 REF = "refs/heads/main"
+METRICS_ENVIRONMENT, RELEASE_ENVIRONMENT = "production", "production-release"
 WORKER, APPLICATION = WORKERS["production"], APPLICATIONS["production"]
 PRODUCTION_URL = f"https://{WORKER}.5150.workers.dev"
 NAMESPACE = re.compile(r"[0-9a-f]{32}")
@@ -81,18 +82,29 @@ def verify_dispatch(env, event, api=github_get):
     require(commit.get("type") == "commit" and commit.get("sha") == sha, "dispatch_is_not_current_main")
 
 
-def environment_policy(auto_approve, api=github_get):
-    settings = api("environments/production")
+def environment_policy(name, auto_approve, api=github_get):
+    """A digest of the protection of environment `name`, once it is main-only and reviewed.
+
+    GitHub creates a missing environment without protection as soon as a job names it, so its existence proves nothing.
+    PRODUCTION_AUTO_APPROVE stands in for a reviewer of `production` only, where production-metrics-readback finds its token."""
+    try:
+        settings = api(f"environments/{name}")
+        branches = api(f"environments/{name}/deployment-branch-policies?per_page=2")
+    except GateError:
+        raise GateError(f"environment_missing_or_unreadable: {name}") from None
     policy = mapping(settings.get("deployment_branch_policy"))
-    branches = api("environments/production/deployment-branch-policies?per_page=2")
-    require(settings.get("name") == "production" and policy.get("custom_branch_policies") is True
+    require(settings.get("name") == name and policy.get("custom_branch_policies") is True
             and policy.get("protected_branches") is False and number(branches.get("total_count")) == 1
             and [(mapping(row).get("type", "branch"), row.get("name")) for row in sequence(branches.get("branch_policies"))]
             == [("branch", "main")], "production_environment_not_main_only")
     rules = [mapping(rule) for rule in sequence(settings.get("protection_rules"))]
     require(sum(rule.get("type") == "branch_policy" for rule in rules) == 1, "branch_rule_missing")
     reviewers = [sequence(rule.get("reviewers")) for rule in rules if rule.get("type") == "required_reviewers"]
-    require(all(reviewers) if reviewers else auto_approve == "true", "production_environment_approval_missing")
+    if name == METRICS_ENVIRONMENT:
+        require(all(reviewers) if reviewers else auto_approve == "true", "production_environment_approval_missing")
+    else:
+        require(bool(reviewers) and all(reviewers), "production_environment_approval_missing")
+        require(settings.get("can_admins_bypass") is False, "production_environment_admin_bypass")
     return hashlib.sha256(json.dumps([rules, branches, auto_approve], sort_keys=True).encode()).hexdigest()
 
 
@@ -190,11 +202,13 @@ def main(argv, env):
         if argv == ["status"]:
             print(json.dumps(read_status(env), sort_keys=True))
             return 0
-        require(argv in (["guard"], ["recheck"]), "invalid_operation")
+        require(len(argv) == 2 and argv[0] in ("guard", "recheck")
+                and argv[1] in (METRICS_ENVIRONMENT, RELEASE_ENVIRONMENT), "invalid_operation")
+        operation, name = argv
         event = decode(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
         verify_dispatch(env, event)
-        policy = environment_policy(env.get("AUTO_APPROVE"))
-        if argv == ["guard"]:
+        policy = environment_policy(name, env.get("AUTO_APPROVE"))
+        if operation == "guard":
             with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
                 output.write(f"policy={policy}\n")
         else:
