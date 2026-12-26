@@ -339,7 +339,13 @@ impl ContainmentPolicy {
                 ))
             })
             .collect();
-        let prior = handled.filter(|ids| events.iter().any(|&(_, id, _)| ids.contains_key(id)));
+        let intervention = handled.and_then(|ids| {
+            events
+                .iter()
+                .filter_map(|&(_, id, _)| ids.get(id).map(|entry| entry.started_at))
+                .max()
+        });
+        let prior = handled.filter(|_| intervention.is_some());
         let mut available: Vec<_> = events
             .iter()
             .copied()
@@ -350,21 +356,39 @@ impl ContainmentPolicy {
             })
             .collect();
         available.sort_unstable_by_key(|(occurred, id, _)| (*occurred, *id));
-        let mut heat = 0;
-        let mut max_heat = 0;
-        let mut peak = 0..0;
-        let mut left = 0;
-        for (right, &(occurred, _, weight)) in available.iter().enumerate() {
-            heat += weight;
-            while left <= right && i128::from(occurred) - i128::from(available[left].0) >= window {
-                heat -= available[left].2;
-                left += 1;
+        let peak_from = |mut left: usize| {
+            let mut heat = 0;
+            let mut max_heat = 0;
+            let mut peak = 0..0;
+            for (right, &(occurred, _, weight)) in available.iter().enumerate().skip(left) {
+                heat += weight;
+                while !self.fits_one_window(available[left].0, occurred) {
+                    heat -= available[left].2;
+                    left += 1;
+                }
+                if i128::from(occurred) >= at && heat > max_heat {
+                    max_heat = heat;
+                    peak = left..right + 1;
+                }
             }
-            if i128::from(occurred) >= at && heat > max_heat {
-                max_heat = heat;
-                peak = left..right + 1;
+            (max_heat, peak)
+        };
+        // A late pre-intervention entry can inflate the peak while making
+        // it overlap a handled window. Prefer a qualifying suffix on its own.
+        if let Some(started) = intervention.filter(|&started| i128::from(started) < at) {
+            let first_new = available.partition_point(|&(time, _, _)| time <= started);
+            if first_new > 0 {
+                let (heat, peak) = peak_from(first_new);
+                if heat >= self.heat_threshold {
+                    return ContainmentBurst {
+                        heat,
+                        windows: vec![AssignedWindow::new(&available[peak], now_ms)],
+                        ..Default::default()
+                    };
+                }
             }
         }
+        let (max_heat, peak) = peak_from(0);
         let mut burst = ContainmentBurst {
             heat: max_heat,
             ..Default::default()
