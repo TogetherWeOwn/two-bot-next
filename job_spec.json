@@ -1,0 +1,62 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "issue-3800-patch-a1-d519c837157b",
+  "mode": "patch",
+  "model": "gpt-6.1-sol",
+  "prompt": "You are running as an OS-isolated Codex CLI agent (`--sandbox workspace-write`, offline, no credentials) on a public GitHub-hosted runner for TogetherWeOwn/two-bot-next.\nTask: Implement a minimal, focused, reviewable fix for public open issue #3800 ([Bug]: Two steps in the restore docs promise more than the bot does).\nIssue summary: ### Area Docs ### Steps to reproduce From reading the docs and the code on `main` at `0162cca1a`: 1. [`docs/backup.md`](https://github.com/TogetherWeOwn/two-bot-next/blob/main/docs/backup.md) says \"If the archive is at most 15 minutes old, the next start resumes that session and processes who left since\". 2. Step 4 under [Restored databases](https://github.com/TogetherWeOwn/two-bot-next/blob/main/docs/onboarding-operator-guide.md#restored-databases) says to set `TWO_ERASURE_ACTOR` \"as for `erase-member`\". ### Expected behavior 1. The bot resumes only if its saved position is at most 15 minutes old, and only if Discord allows it. Otherwise it doesn't learn who left. A new archive can hold an old position, for example if the bot was stopped an hour before the backup. 2. The limit for `repeat-privacy` is 120 characters, not the 128 of `erase-member`, because it adds `restore:` in front. ### Actual behavior 1. The start decides by `updated_at` of the saved position, in `crates/core/src/gateway_session.rs`, not by the age of the archive. 2. A name of 121 to 128 characters works for `erase-member`. `repeat-privacy --execute` refuses it with exit code 2 and names the limit of 120. ### Impact Cosmetic issue. The operator guide already has the right condition for a resume, except that it also goes by the age of the backup. #3720 and #3770 edit the same parts of these files, so this is e\n\nInstructions:\n1. Inspect the repository files relevant to issue #3800 and understand the root cause.\n2. If the issue is clearly actionable at this revision without network access or secrets, apply the smallest clean code/doc/test fix directly in the workspace.\n3. Run focused offline verification (cargo check --offline --tests) and record the exact command and exit code. Do NOT weaken tests or skip assertions. If a test requires loopback sockets or network blocked by the sandbox, run the closest non-socket unit/syntax/compile check and note the socket test in `notes` for trusted host verification.\n4. Count environment variable names containing TOKEN, SECRET, AUTH, KEY, OIDC, or GITHUB (`env_sensitive_var_count`, must be 0).\n5. If the issue is already fixed at this revision, depends on unmerged PRs, or cannot be fixed safely without external info, leave files unchanged and set `decision` to `blocked` with a concise explanation.\n6. Return ONLY a JSON object matching the required output schema.",
+  "ref_tag": "eng-queue-pro_b-togetherweown-two-bot-next-3800",
+  "repo": "TogetherWeOwn/two-bot-next",
+  "require_isolation_checks": false,
+  "revision": "874d79a3b41655dcef3624f6c4d8adda0d5a0b6b",
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "changed_files": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "command_exit_code": {
+        "type": "integer"
+      },
+      "decision": {
+        "enum": [
+          "patched",
+          "diagnosed",
+          "blocked"
+        ],
+        "type": "string"
+      },
+      "env_sensitive_var_count": {
+        "type": "integer"
+      },
+      "notes": {
+        "type": "string"
+      },
+      "selected_command": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "decision",
+      "summary",
+      "changed_files",
+      "selected_command",
+      "command_exit_code",
+      "env_sensitive_var_count",
+      "notes"
+    ],
+    "type": "object"
+  },
+  "start_by": 1798247299,
+  "task": "issue-3800-patch",
+  "timeout_seconds": 480,
+  "trusted_verify_commands": [
+    "cargo check --offline --tests"
+  ]
+}
