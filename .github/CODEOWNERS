@@ -1,0 +1,6 @@
+# The release approval path. See "Turn promotion on" in docs/release-candidates.md.
+# The last match wins, so keep these lines last.
+/.github/           @Rick7C2
+/scripts/           @Rick7C2
+/wrangler/scripts/  @Rick7C2
+.gitattributes      @Rick7C2
