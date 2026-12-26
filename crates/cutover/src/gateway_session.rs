@@ -16,7 +16,7 @@ use twilight_model::id::{
 use two_bot_core::analytics_family::{category_of_event, AnalyticsCategory};
 use two_bot_core::gateway_funnel::{FunnelBatch, SnapshotWrite};
 use two_bot_core::gateway_session::{BootDirective, DispatchAction, GatewaySession, ResumePolicy};
-use two_bot_core::onboarding_store::record_unconfirmed;
+use two_bot_core::onboarding_store::{record_unconfirmed, MarkedWelcome, MemberStayRecord};
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
@@ -159,6 +159,16 @@ pub struct QueuedMember {
     pub leaves_later: bool,
     /// When the bot last carried out a deletion they requested.
     pub deleted_at_ms: Option<i64>,
+}
+
+impl QueuedMember {
+    #[must_use]
+    pub fn stay_record(&self) -> MemberStayRecord {
+        MemberStayRecord {
+            joined_at_ms: self.joined_at_ms,
+            deleted_at_ms: self.deleted_at_ms,
+        }
+    }
 }
 
 pub async fn queued_member(
@@ -1439,7 +1449,7 @@ impl GatewaySessionStore {
             .execute(&mut *tx)
             .await?;
         let uncertain: Vec<(i64, String, i64)> = sqlx::query_as(
-            "SELECT id, substring(payload FROM '\"member_id\":([0-9]+)'), occurred_at_ms
+            "SELECT id, payload, occurred_at_ms
              FROM gateway_onboarding_jobs
              WHERE guild_id = $1 AND shard_id = $2 AND state = 'running'
                AND starts_with(payload, $3 || '\"Welcome\":')",
@@ -1449,11 +1459,18 @@ impl GatewaySessionStore {
         .bind(SENDING)
         .fetch_all(&mut *tx)
         .await?;
-        for (job_id, member, at) in uncertain {
-            let known = queued_member(&mut *tx, job_id, &self.guild_id, &member).await?;
-            if let Some(joined) = known.joined_at_ms {
-                let at = format_iso_millis(at.max(joined));
-                record_unconfirmed(&mut tx, &self.guild_id, &member, joined, &at).await?;
+        for (job_id, payload, occurred_at_ms) in uncertain {
+            let Some(welcome) = MarkedWelcome::parse(&payload, occurred_at_ms) else {
+                tracing::warn!(
+                    job_id,
+                    "marked welcome payload unreadable; no receipt recorded"
+                );
+                continue;
+            };
+            let known =
+                queued_member(&mut *tx, job_id, &self.guild_id, welcome.member_id()).await?;
+            if let Some(receipt) = welcome.receipt_for(known.stay_record()) {
+                record_unconfirmed(&mut tx, &self.guild_id, receipt).await?;
             }
         }
         let recovered: Vec<(i64, String)> = sqlx::query_as(
