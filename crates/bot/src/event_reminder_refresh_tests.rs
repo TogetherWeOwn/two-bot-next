@@ -1,0 +1,316 @@
+//! A reminder follows Discord's event list, not a stored copy that is minutes
+//! or hours old, and a list that can't be read does not cost the reminder.
+//! Requests use the durable send lane, as in production. Discord and the
+//! database are disposable doubles.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use two_bot_core::{
+    now_iso, put_scheduled,
+    rsvp::{RsvpRecord, RsvpStatus},
+    rsvp_store::put_rsvp,
+    send_admission::{PgSendAdmission, SendAdmission},
+    ScheduledWrite,
+};
+use two_bot_testsupport::TestDatabase;
+
+use super::*;
+use crate::{
+    discord_test_common::{MockRest, RestRequest, ScriptedResponse},
+    website_jobs::snapshot_events_once,
+};
+
+const GUILD: &str = "3333";
+const EVENT: &str = "1546451670500642999";
+const CHANNEL: &str = "1546451670500642111";
+const MEMBER: &str = "1546451670500642888";
+const FIXTURE_BOT: &str = "synthetic-reminder-test-bot";
+const MINUTE: u64 = 60_000;
+const LIST: &str = "read the event list";
+const REMINDER: &str = "Event reminder: Games night starts soon.\n<@1546451670500642888>";
+
+struct Server {
+    guild: &'static str,
+    db: TestDatabase,
+    discord: MockRest,
+    events: Arc<Mutex<ScriptedResponse>>,
+    lane: PgSendAdmission,
+    context: Context,
+    shutdown: watch::Sender<bool>,
+}
+
+fn event(guild: &str, starts_at: u64, status: u8) -> Value {
+    json!([{
+        "id": EVENT, "guild_id": guild, "name": "Games night", "channel_id": CHANNEL,
+        "scheduled_start_time": format_iso_ms(starts_at), "status": status,
+    }])
+}
+
+/// The audit rows of one reminder that was sent.
+fn posted() -> [(String, String); 2] {
+    [
+        ("rsvp.reminder", "posted"),
+        ("rsvp.reminder_attempt", "unknown"),
+    ]
+    .map(|(action, outcome)| (action.to_owned(), outcome.to_owned()))
+}
+
+impl Server {
+    /// An event with one attendee that starts in ten minutes, as the last poll stored it.
+    /// The bot remembers a rate limit per route, so such a test needs its own guild.
+    async fn with_due_event(guild: &'static str) -> Option<Self> {
+        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var("GITHUB_ACTIONS").is_err(),
+                "CI must supply the guarded test database"
+            );
+            eprintln!("SKIP event reminder refresh: TWO_TEST_DATABASE_URL is not set");
+            return None;
+        };
+        let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("create migrated disposable database");
+        let listed = event(guild, now_ms() + 10 * MINUTE, 1);
+        let events = Arc::new(Mutex::new(ScriptedResponse::json(200, listed)));
+        let list = events.clone();
+        let discord = MockRest::with_responder(move |request: &RestRequest| {
+            if request.method == "POST" {
+                return ScriptedResponse::json(200, json!({"id": "9001"}));
+            }
+            list.lock().expect("event list").clone()
+        })
+        .await;
+        crate::gateway::ensure_crypto_provider();
+        let lane = PgSendAdmission::new(db.pool().clone(), FIXTURE_BOT).expect("send lane");
+        let rest = ActionExecutor::with_admission(
+            FIXTURE_BOT.to_owned(),
+            Some(discord.origin()),
+            Arc::new(lane.clone()),
+        )
+        .expect("governed executor");
+        let context = Context::for_tests(url, db.pool().clone(), rest, guild.to_owned());
+        let server = Self {
+            guild,
+            db,
+            discord,
+            events,
+            lane,
+            context,
+            shutdown: watch::channel(false).0,
+        };
+        server.poll_runs().await;
+        put_rsvp(
+            server.db.pool(),
+            &RsvpRecord {
+                guild_id: guild.to_owned(),
+                event_id: EVENT.to_owned(),
+                user_id: MEMBER.to_owned(),
+                status: RsvpStatus::Going,
+                responded_at: now_iso(),
+            },
+        )
+        .await
+        .expect("store the RSVP");
+        Some(server)
+    }
+
+    fn discord_now_lists(&self, events: Value) {
+        self.discord_now_answers(ScriptedResponse::json(200, events));
+    }
+
+    fn discord_now_answers(&self, answer: ScriptedResponse) {
+        *self.events.lock().expect("event list") = answer;
+    }
+
+    async fn poll_runs(&self) {
+        snapshot_events_once(
+            self.db.pool(),
+            &self.context.rest,
+            self.guild,
+            &self.shutdown.subscribe(),
+            &now_iso(),
+        )
+        .await
+        .expect("the poll stores the events");
+    }
+
+    async fn scheduler_runs(&self) {
+        run(&self.context, &self.shutdown.subscribe())
+            .await
+            .expect("scheduler run");
+    }
+
+    /// Every request after the first poll: a read of the list, or the text of a message.
+    fn requests(&self) -> Vec<String> {
+        let requests = self.discord.requests().into_iter().skip(1);
+        requests
+            .map(|request| {
+                if request.method == "GET" {
+                    return LIST.to_owned();
+                }
+                let body: Value = serde_json::from_slice(&request.body).expect("JSON body");
+                body["content"].as_str().expect("content").to_owned()
+            })
+            .collect()
+    }
+
+    fn reminders(&self) -> usize {
+        let requests = self.requests();
+        requests.iter().filter(|text| *text == REMINDER).count()
+    }
+
+    /// The reminder's rows in the audit log, which allow no second attempt.
+    async fn attempts(&self) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT action, outcome FROM automation_audit_log
+              WHERE guild_id = $1 AND target_key = $2 ORDER BY action",
+        )
+        .bind(self.guild)
+        .bind(EVENT)
+        .fetch_all(self.db.pool())
+        .await
+        .expect("audit rows")
+    }
+
+    async fn lane_is_free_again(&self) {
+        let waited = tokio::time::Instant::now();
+        while !self.context.rest.send_lane_is_free().await {
+            assert!(waited.elapsed() < Duration::from_secs(5), "lane stays held");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn close(self) {
+        self.discord.shutdown().await;
+        self.db.close().await.expect("verified teardown");
+    }
+}
+
+#[tokio::test]
+async fn an_event_cancelled_since_the_last_poll_reminds_nobody() {
+    for cancelled in [json!([]), event(GUILD, now_ms() + 10 * MINUTE, 4)] {
+        let Some(server) = Server::with_due_event(GUILD).await else {
+            return;
+        };
+        server.discord_now_lists(cancelled);
+        server.scheduler_runs().await;
+        assert_eq!(server.requests(), [LIST]);
+        server.close().await;
+    }
+}
+
+#[tokio::test]
+async fn an_event_moved_since_the_last_poll_is_reminded_at_its_new_time_only() {
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    server.discord_now_lists(event(GUILD, now_ms() + 24 * 60 * MINUTE, 1));
+    server.scheduler_runs().await;
+    assert_eq!(server.reminders(), 0);
+
+    server.discord_now_lists(event(GUILD, now_ms() + 5 * MINUTE, 1));
+    server.poll_runs().await;
+    server.scheduler_runs().await;
+    assert_eq!(server.reminders(), 1);
+    server.close().await;
+}
+
+/// The stored event still reminds when Discord refuses the list, and Discord's
+/// list is read only while a reminder is due.
+#[tokio::test]
+async fn an_unreadable_event_list_keeps_the_reminder_and_one_read_is_enough() {
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    server.discord_now_answers(ScriptedResponse::status(403));
+    for _ in 0..2 {
+        server.scheduler_runs().await;
+        assert_eq!(server.requests(), [LIST, REMINDER]);
+    }
+    server.close().await;
+}
+
+/// The unanswered read still holds the send lane when the scheduler stops waiting for it.
+/// A reminder sent then is refused, and it has only one attempt.
+#[tokio::test]
+async fn an_unanswered_event_list_delays_the_reminder_until_the_lane_is_free() {
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    let late = ScriptedResponse::json(200, json!([])).delayed(Duration::from_secs(30));
+    server.discord_now_answers(late);
+    server.scheduler_runs().await;
+    if server.reminders() == 0 {
+        assert_eq!(server.attempts().await, []);
+        server.lane_is_free_again().await;
+        server.scheduler_runs().await;
+    }
+    assert_eq!(server.reminders(), 1);
+    assert_eq!(server.attempts().await, posted());
+    server.close().await;
+}
+
+/// A rate limit on the list pauses every request of the bot. The reminder waits for the end
+/// of the pause and does not read the list again, which could start the next pause. A
+/// scheduled message of the same run goes out before the read.
+#[tokio::test]
+async fn a_rate_limited_event_list_delays_only_the_reminder() {
+    const LIMITED_GUILD: &str = "3334";
+    let Some(server) = Server::with_due_event(LIMITED_GUILD).await else {
+        return;
+    };
+    let scheduled = ScheduledWrite {
+        id: "standup".to_owned(),
+        guild_id: LIMITED_GUILD.to_owned(),
+        channel_id: CHANNEL.to_owned(),
+        body: "standup".to_owned(),
+        next_run_at: now_iso(),
+        interval_seconds: None,
+        enabled: true,
+        created_by: MEMBER.to_owned(),
+        created_at: now_iso(),
+        updated_by: MEMBER.to_owned(),
+        updated_at: now_iso(),
+    };
+    put_scheduled(server.db.pool(), &scheduled)
+        .await
+        .expect("store the scheduled message");
+    server.discord_now_answers(ScriptedResponse::rate_limited(30.0, "30"));
+    for _ in 0..2 {
+        server.scheduler_runs().await;
+        assert_eq!(server.requests(), ["standup", LIST]);
+        assert_eq!(server.attempts().await, []);
+    }
+
+    sqlx::query("UPDATE public.discord_send_admission SET hold_until_ms = 0")
+        .execute(server.db.pool())
+        .await
+        .expect("end the pause");
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), ["standup", LIST, REMINDER]);
+    assert_eq!(server.attempts().await, posted());
+    server.close().await;
+}
+
+/// Another request has the lane. The reminder waits, and reads the list after that.
+#[tokio::test]
+async fn a_reminder_that_waited_for_the_lane_follows_the_current_list() {
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    let other = server.lane.admit().await.expect("take the lane");
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), Vec::<String>::new());
+    assert_eq!(server.attempts().await, []);
+
+    other.complete(None).await.expect("give the lane back");
+    server.discord_now_lists(json!([]));
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), [LIST]);
+    server.close().await;
+}

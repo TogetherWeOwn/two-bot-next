@@ -14,9 +14,10 @@
 //! outcomes only, never the body), including when recording or re-queuing the
 //! occurrence fails. An audit-write failure is logged and fails the tick.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use sqlx::PgPool;
+use tokio::sync::watch;
 use two_bot_core::{
     activation::LiveCapability, audit_scheduled, begin_scheduled_delivery, claim_due,
     clamp_retry_delay_ms, complete_run, format_iso_ms, lease_until_ms, neutralize_scheduled_body,
@@ -32,13 +33,14 @@ use crate::{
     activation::BootActivation,
     db_log::db_class,
     jobs::{self, ErrorClass, Job, JobAction},
-    website_jobs::Context,
+    website_jobs::{snapshot_events_once, Context},
 };
 
 pub const NAMES: [&str; 1] = ["scheduled_messages"];
 
 const AUDIT_ACTION: &str = "scheduled.run";
 const ORPHAN_REASON: &str = "Scheduled message run was not recorded";
+const EVENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 #[path = "scheduled_jobs_tests.rs"]
@@ -60,13 +62,21 @@ mod store_failure_acceptance_tests;
 #[path = "scheduled_confirmed_cleanup_tests.rs"]
 mod confirmed_cleanup_tests;
 
+#[cfg(test)]
+#[path = "event_reminder_refresh_tests.rs"]
+mod event_reminder_refresh_tests;
+
 /// The supervised ticker for the configured guild, or `None` while
 /// `TWO_AUTOMATIONS` is off (legacy only started the scheduler when automations
 /// were enabled, and a disabled scheduler fired zero jobs) or the boot
 /// identity does not permit automations (the live-identity fence, TOG-15758).
 /// A disabled, refused or misconfigured gate builds no job, so no row is
 /// claimed, posted or audited.
-pub(crate) fn register(context: Arc<Context>, activation: &BootActivation) -> Option<Job> {
+pub(crate) fn register(
+    context: Arc<Context>,
+    shutdown: watch::Receiver<bool>,
+    activation: &BootActivation,
+) -> Option<Job> {
     let gates = match FeatureGates::from_env() {
         Ok(gates) => gates,
         Err(_) => {
@@ -81,12 +91,56 @@ pub(crate) fn register(context: Arc<Context>, activation: &BootActivation) -> Op
         gates,
         activation,
         Arc::new(move || {
-            let context = context.clone();
-            Box::pin(async move {
-                tick(context.pool().await?, &context.rest, &context.guild, now_ms).await
-            })
+            let (context, shutdown) = (context.clone(), shutdown.clone());
+            Box::pin(async move { run(&context, &shutdown).await })
         }),
     )
+}
+
+async fn run(context: &Context, shutdown: &watch::Receiver<bool>) -> Result<(), ErrorClass> {
+    let pool = context.pool().await?;
+    let ready = reminders_ready(pool, context, shutdown);
+    tick_with(pool, &context.rest, &context.guild, now_ms, ready).await
+}
+
+/// Whether event reminders may go out in this run.
+///
+/// The stored events are as old as the last poll, or older after downtime. Before a
+/// reminder goes out, this stores Discord's current list, so a cancelled or moved event
+/// pings nobody. If Discord does not answer in time, the reminder uses the stored event.
+/// That holds for later runs too: a list that keeps failing, and blocks the send lane each
+/// time, must not keep the reminder back.
+async fn reminders_ready(
+    pool: &PgPool,
+    context: &Context,
+    shutdown: &watch::Receiver<bool>,
+) -> bool {
+    use two_bot_core::{event_reminder_store::due_event_reminders, now_iso};
+
+    let guild = &context.guild;
+    let Ok(due) = due_event_reminders(pool, guild, now_ms()).await else {
+        return true; // The reminder phase reports the failing database.
+    };
+    if due.is_empty() {
+        return false;
+    }
+    let starts: Vec<_> = due.into_iter().map(|e| (e.event_id, e.starts_at)).collect();
+    let mut unread = context.events_unread.lock().await;
+    if starts.iter().all(|start| unread.contains(start)) {
+        return true;
+    }
+    if !context.rest.send_lane_is_free().await {
+        tracing::warn!("event reminder waits for the send lane");
+        return false;
+    }
+    *unread = starts;
+    let now = now_iso();
+    let refresh = snapshot_events_once(pool, &context.rest, guild, shutdown, &now);
+    match tokio::time::timeout(EVENT_REFRESH_TIMEOUT, refresh).await {
+        Ok(Ok(())) => unread.clear(),
+        _ => tracing::warn!("events not refreshed; the reminder uses the stored event"),
+    }
+    true
 }
 
 /// Identity can only narrow the env gate: the ticker posts under the token's
@@ -162,23 +216,41 @@ enum Step {
 /// later phases when activation and ownership remain valid. Any phase
 /// failing reports the tick as unhealthy; committed work in every phase is
 /// retained. No detached work, no phase parallelism, no timeout reset.
-pub(crate) async fn tick(
+///
+/// `reminders_ready` runs right before the reminders and can hold them back for a later tick.
+async fn tick_with(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
     clock: impl Fn() -> u64 + Send + Sync,
+    reminders_ready: impl Future<Output = bool> + Send,
 ) -> Result<(), ErrorClass> {
     let started = tokio::time::Instant::now();
     let schedule_error = run_schedule_phase(pool, rest, guild, &clock).await;
-    let reminder_error = remind_event_attendees(pool, rest, guild, &clock)
-        .await
-        .err();
+    let reminder_error = if reminders_ready.await {
+        remind_event_attendees(pool, rest, guild, &clock)
+            .await
+            .err()
+    } else {
+        None
+    };
     let sticky_error = crate::scheduled_sticky::repost_buried(pool, rest, guild, &clock, started)
         .await
         .map_err(sticky_database)
         .err();
     let error = schedule_error.or(reminder_error).or(sticky_error);
     error.map_or(Ok(()), Err)
+}
+
+/// One attempt that takes the stored events as they are.
+#[cfg(test)]
+pub(crate) async fn tick(
+    pool: &PgPool,
+    rest: &ActionExecutor,
+    guild: &str,
+    clock: impl Fn() -> u64 + Send + Sync,
+) -> Result<(), ErrorClass> {
+    tick_with(pool, rest, guild, clock, async { true }).await
 }
 
 /// Claim and run due scheduled occurrences, stopping the batch on the first
@@ -231,6 +303,7 @@ async fn run_schedule_phase(
 /// Event reminders share this supervised, activation-fenced ticker, but are
 /// optional one-attempt effects. Never recycle their pre-wire audit fence,
 /// including after a definitive refusal, rendering failure or lost receipt.
+/// A held send lane proves that a POST would be refused, so the fence waits for it.
 async fn remind_event_attendees(
     pool: &PgPool,
     rest: &ActionExecutor,
@@ -245,6 +318,10 @@ async fn remind_event_attendees(
         .await
         .map_err(reminder_database)?
     {
+        if !rest.send_lane_is_free().await {
+            tracing::warn!("event reminder waits for the send lane");
+            break;
+        }
         if !begin_event_reminder_delivery_with_clock(pool, guild, &event, clock)
             .await
             .map_err(reminder_database)?

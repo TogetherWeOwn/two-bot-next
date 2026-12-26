@@ -1551,6 +1551,19 @@ impl ActionExecutor {
         Self::build(token, proxy_url, Some(admission))
     }
 
+    /// Whether the shared send lane takes a request now. For a caller that may try only
+    /// once: it can ask before it gives up its only attempt. This takes the lane and gives
+    /// it back unused, so a lane left by a dead holder is reclaimed here as a send would.
+    pub async fn send_lane_is_free(&self) -> bool {
+        let Some(admission) = &self.inner.transport.admission else {
+            return true;
+        };
+        match admission.admit().await {
+            Ok(permit) => permit.complete(None).await.is_ok(),
+            Err(_) => false,
+        }
+    }
+
     /// Explicit shared guard injection for isolated mock tests or embedding.
     /// Production callers must reuse one guard for every executor in a process
     /// and reach the wire through [`Self::with_admission`] instead.

@@ -99,6 +99,9 @@ until the durable hold allows it.
   again for up to 2.5 seconds too, for its post and for the delete of the copy it
   replaces. If the lane stays busy during the post, the sticky stays where it is, and
   the next message in the channel can move it.
+  An event reminder has only one attempt. Before it uses that attempt, the scheduler takes
+  the lane and gives it back unused. While the lane is held, the reminder waits for a later
+  run, and there is one every 15 seconds.
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An
