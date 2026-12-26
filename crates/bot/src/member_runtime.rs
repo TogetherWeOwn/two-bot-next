@@ -34,8 +34,9 @@ use twilight_model::{
 use two_bot_core::{
     member_moderation::{
         DiscordError as MemberDiscordError, MemberAuthority, MemberError, MemberExecution,
-        MemberModerationService, MemberOutcome, MemberResult, MAX_TEMPBAN_SECONDS,
-        MAX_TIMEOUT_SECONDS, MIN_DURATION_SECONDS, UNBAN_SWEEP_INTERVAL_SECONDS,
+        MemberModerationService, MemberModerationStore as _, MemberOutcome, MemberResult,
+        MAX_TEMPBAN_SECONDS, MAX_TIMEOUT_SECONDS, MIN_DURATION_SECONDS,
+        UNBAN_SWEEP_INTERVAL_SECONDS,
     },
     member_moderation_store::PgMemberModerationStore,
     moderation::{
@@ -260,6 +261,32 @@ impl MemberRuntime {
     /// Clone the shared guild store (commands and sweep share one consumer).
     pub(crate) fn store(&self) -> PgMemberModerationStore {
         self.store.clone()
+    }
+
+    /// A ban was lifted in Discord. If a deletion kept the saved unban, nobody needs it
+    /// any more. The event can be old, and the member can be banned again since. So only
+    /// Discord's answer counts, and no ban of this bot runs until it is used. Without an
+    /// answer the rows stay until the ban was to end.
+    pub(crate) async fn ban_removed(&self, executor: &ActionExecutor, user_id: &str) {
+        self.store
+            .serialize_member(&self.guild_id, user_id, || async {
+                match self.store.keeps_unban(user_id).await {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        return tracing::warn!(error = %error.message, "kept unban not read");
+                    }
+                }
+                match executor.is_banned(&self.guild_id, user_id).await {
+                    Ok(false) => {}
+                    Ok(true) => return,
+                    Err(error) => return tracing::warn!(%error, "kept unban not checked"),
+                }
+                if let Err(error) = self.store.cancel_kept_unban(user_id).await {
+                    tracing::warn!(error = %error.message, "kept unban not cancelled");
+                }
+            })
+            .await;
     }
 
     /// Private saved-state read. Unlike an effect it needs no target hierarchy,

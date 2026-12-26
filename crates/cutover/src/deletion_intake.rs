@@ -105,7 +105,7 @@ const RETAINED_LIMITS: &str = "Retained control-plane exceptions: privacy_opt_ou
     music_member_erasure_fences guild-scoped member digest and cutoff, if present; \
     retention_deletion_requests request/receipt ledger; for a temporary ban that has \
     not ended, moderation_scheduled_unbans and moderation_member_bans (your ID, times, \
-    request ID, no reason) until the unban is done, cancelled or replaced; operator-released \
+    request ID, no reason) until it has ended, is lifted or is replaced; operator-released \
     moderation_idempotency replay fence and its executions; guild_settings, \
     guild_settings_audit, audit_kill_switch, member_erasure_audit; moderation, \
     audit, ticket, voice-room and settings rows outside the member footprint. \
@@ -393,8 +393,8 @@ mod tests {
             .contains("music_member_erasure_fences guild-scoped member digest and cutoff"));
         assert!(RETAINED_LIMITS.contains(
             "for a temporary ban that has not ended, moderation_scheduled_unbans and \
-             moderation_member_bans (your ID, times, request ID, no reason) until the unban is \
-             done, cancelled or replaced"
+             moderation_member_bans (your ID, times, request ID, no reason) until it has \
+             ended, is lifted or is replaced"
         ));
         let scope = deletion_receipt_scope("711111111111111111", "744444444444444444");
         assert!(scope.contains("guild 711111111111111111 member 744444444444444444"));

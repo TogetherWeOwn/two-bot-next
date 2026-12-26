@@ -1408,11 +1408,10 @@ impl CommandRuntime {
                 let Some(member) = self.member.clone() else {
                     return false;
                 };
+                let executor = self.executor.clone();
                 let user_id = ban.user.id.to_string();
                 self.spawn(LANE_PRIVILEGED, async move {
-                    if let Err(err) = member.store().cancel_kept_unban(&user_id).await {
-                        warn!(error = err.message.as_str(), "kept unban not cancelled");
-                    }
+                    member.ban_removed(&executor, &user_id).await;
                 })
             }
             Event::Ready(ready) => {

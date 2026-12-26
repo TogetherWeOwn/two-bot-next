@@ -1900,22 +1900,30 @@ async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
 
 /// A deletion keeps the unban of a temporary ban. Staff can lift the ban in Discord
 /// first, or the sweep does it when it is due. Either way the next retention run
-/// deletes the rest. `STAYS` asked for no deletion.
+/// deletes the rest. An event alone proves nothing: it can be old, and the member can
+/// be banned again since. `STAYS` asked for no deletion.
 #[tokio::test(flavor = "current_thread")]
 async fn a_kept_temporary_ban_is_released_by_a_manual_unban_or_the_sweep() {
+    use two_bot_core::member_moderation::MemberModerationStore as _;
     use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
     const SERVER: u64 = 1_550_102_030_405_060_801;
     const LIFTED: u64 = 1_550_102_030_405_060_901;
-    const DUE: u64 = 1_550_102_030_405_060_902;
-    const STAYS: u64 = 1_550_102_030_405_060_903;
+    /// The bot stopped between Discord's answer to the ban and the next step.
+    const STAGED: u64 = 1_550_102_030_405_060_902;
+    /// A restore brought it back.
+    const RESTORED: u64 = 1_550_102_030_405_060_903;
+    const DUE: u64 = 1_550_102_030_405_060_904;
+    const STAYS: u64 = 1_550_102_030_405_060_905;
 
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
     let server = SERVER.to_string();
-    for (user, ends) in [
-        (LIFTED, "2099-01-01"),
-        (DUE, "2020-01-01"),
-        (STAYS, "2099-01-01"),
+    for (user, state, ends) in [
+        (LIFTED, "pending", "2099-01-01"),
+        (STAGED, "staged", "2020-01-01"),
+        (RESTORED, "quarantined", "2099-01-01"),
+        (DUE, "pending", "2020-01-01"),
+        (STAYS, "pending", "2099-01-01"),
     ] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "INSERT INTO moderation_member_bans (request_id, guild_id, user_id, state, created_at)
@@ -1923,39 +1931,51 @@ async fn a_kept_temporary_ban_is_released_by_a_manual_unban_or_the_sweep() {
              INSERT INTO moderation_scheduled_unbans
                (request_id, guild_id, user_id, execute_at, reason, state, created_at)
              VALUES ('r{user}', '{SERVER}', '{user}', '{ends}', 'Temporary ban expired: staff text',
-                     'pending', now());"
+                     '{state}', now());"
         )))
         .execute(db.pool())
         .await
         .expect("seed a temporary ban");
-    }
-    for user in [LIFTED, DUE] {
-        request_user_deletion(db.pool(), &server, &user.to_string())
-            .await
-            .unwrap();
+        if user != STAYS {
+            request_user_deletion(db.pool(), &server, &user.to_string())
+                .await
+                .unwrap();
+        }
     }
     let report = run_retention(db.pool(), RetentionMode::Execute)
         .await
         .unwrap();
-    assert_eq!(report.deletions_completed, 2);
-    let saved = |state: [&str; 3]| -> Vec<String> {
-        let users = [LIFTED, DUE, STAYS].into_iter().zip(state);
-        users
-            .map(|(user, state)| format!("{user} {state}"))
-            .collect()
-    };
+    assert_eq!(report.deletions_completed, 4);
     let states = || async {
         sqlx::query_scalar::<_, String>(
-            "SELECT concat_ws(' ', user_id, state) FROM moderation_scheduled_unbans ORDER BY 1",
+            "SELECT state FROM moderation_scheduled_unbans ORDER BY user_id",
         )
         .fetch_all(db.pool())
         .await
         .unwrap()
     };
-    assert_eq!(states().await, saved(["pending"; 3]));
+    let kept = ["pending", "staged", "quarantined", "pending", "pending"];
+    assert_eq!(states().await, kept);
 
     let member = MemberRuntime::for_test(db.pool().clone(), &server);
-    let (mock, origin) = MockRest::start(Vec::new()).await;
+    let answer = |status, code| RestResponse {
+        status,
+        body: Some(serde_json::json!({ "message": "synthetic", "code": code }).to_string()),
+        delay: Duration::ZERO,
+    };
+    let unknown_ban = || RestResponse {
+        delay: Duration::from_millis(300),
+        ..answer(404, 10026)
+    };
+    let (mock, origin) = MockRest::start_script(vec![
+        scripted_json(serde_json::json!({ "user": user(LIFTED, false), "reason": null })),
+        answer(404, 10004),
+        answer(500, 0),
+        unknown_ban(),
+        unknown_ban(),
+        unknown_ban(),
+    ])
+    .await;
     let runtime = CommandRuntime::new_with_member(
         db.pool().clone(),
         ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap(),
@@ -1970,21 +1990,53 @@ async fn a_kept_temporary_ban_is_released_by_a_manual_unban_or_the_sweep() {
             user: user(id, false),
         })
     };
+    let handled = |id: u64| {
+        let event = unbanned(SERVER, id);
+        preview_callback_acceptance::dispatch_worker(|| assert!(runtime.dispatch(&event)))
+    };
     assert!(
         !runtime.dispatch(&unbanned(GUILD, LIFTED)),
         "another server"
     );
-    for id in [STAYS, LIFTED] {
-        let event = unbanned(SERVER, id);
-        preview_callback_acceptance::dispatch_worker(|| assert!(runtime.dispatch(&event)))
-            .await
-            .unwrap();
+    handled(STAYS).await.unwrap();
+    // A ban without its answer can still land, and then it needs its unban.
+    let ban = |state: &'static str| {
+        sqlx::query("UPDATE moderation_member_bans SET state = $1 WHERE user_id = $2")
+            .bind(state)
+            .bind(LIFTED.to_string())
+            .execute(db.pool())
+    };
+    ban("prepared").await.unwrap();
+    handled(LIFTED).await.unwrap();
+    ban("accepted").await.unwrap();
+    assert!(mock.requests().is_empty(), "nothing to ask Discord about");
+    for why in ["banned again", "the bot left", "no answer"] {
+        handled(LIFTED).await.unwrap();
+        assert_eq!(states().await, kept, "{why}");
     }
+    assert_eq!(mock.requests().len(), 3);
+
+    // The next ban of this member starts only when the answer is used.
+    let lifted = handled(LIFTED);
+    wait_for(|| mock.requests().len() == 4, "the question").await;
+    let user_id = LIFTED.to_string();
+    let next_ban = member
+        .store()
+        .serialize_member(&server, &user_id, states)
+        .await;
+    assert_eq!(next_ban[0], "cancelled");
+    lifted.await.unwrap();
+    for id in [STAGED, RESTORED] {
+        handled(id).await.unwrap();
+    }
+    let path = format!("/guilds/{SERVER}/bans/{RESTORED}");
+    let last = mock.requests().pop().unwrap();
+    assert_eq!(last.method, "GET");
+    assert!(last.path.ends_with(&path), "{}", last.path);
     mock.shutdown().await;
     assert_eq!(
         states().await,
-        saved(["cancelled", "pending", "pending"]),
-        "an ordinary temporary ban stays as it is"
+        ["cancelled", "cancelled", "cancelled", "pending", "pending"]
     );
 
     let (mock, origin) = MockRest::start_script(vec![
@@ -1994,14 +2046,15 @@ async fn a_kept_temporary_ban_is_released_by_a_manual_unban_or_the_sweep() {
     .await;
     let rest = ActionExecutor::with_proxy("test-token".to_owned(), Some(origin)).unwrap();
     assert!((sweep_job(member, rest).action)().await.is_ok());
-    assert_eq!(mock.deletes().len(), 1);
+    let deletes = mock.deletes();
+    assert_eq!(deletes.len(), 1);
+    assert!(deletes[0].path.ends_with(&DUE.to_string()));
     mock.shutdown().await;
-    assert_eq!(states().await, saved(["cancelled", "done", "pending"]));
 
     run_retention(db.pool(), RetentionMode::Execute)
         .await
         .unwrap();
-    assert_eq!(states().await, [format!("{STAYS} pending")]);
+    assert_eq!(states().await, ["pending"], "an ordinary temporary ban");
     let named: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM moderation_member_bans WHERE user_id <> $1)
               + (SELECT count(*) FROM moderation_audit WHERE target_id <> $1)",

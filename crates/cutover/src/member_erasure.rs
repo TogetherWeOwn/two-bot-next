@@ -16,7 +16,8 @@
 //!
 //! A temporary ban that is still to end keeps its saved unban and its ban row, because
 //! only they lift it. The staff's reason goes, and the retention run deletes both rows
-//! once the unban is settled.
+//! once the unban is settled. A restore leaves an unban that only staff can carry out
+//! (`quarantined`). Such a one stays until the ban was to end.
 
 use serde::Deserialize;
 use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction};
@@ -297,21 +298,6 @@ const REPLAY_GUARDS: &[(&str, &str)] = &[
     ("voice_create_reservations", "settled_at IS NULL"),
 ];
 
-/// The plan keeps a temporary ban that is still to end. If another ban of the member
-/// is just being sent, deleting its row would let the kept unban lift that ban. It is
-/// no guard of the guild purge: the bot cannot unban in a server it left.
-const BAN_BEING_SENT: (&str, &str) = (
-    "moderation_member_bans",
-    "state = 'prepared'
-     AND EXISTS (SELECT 1 FROM moderation_scheduled_unbans AS job
-                  WHERE job.guild_id = moderation_member_bans.guild_id
-                    AND job.user_id = moderation_member_bans.user_id
-                    AND (job.state NOT IN ('done', 'cancelled', 'superseded')
-                         OR job.dispatch_uncertain))
-     AND NOT EXISTS (SELECT 1 FROM retention_guild_purge_queue AS left_guild
-                      WHERE left_guild.guild_id = moderation_member_bans.guild_id)",
-);
-
 /// The plan's predicate of one table.
 fn predicate(table: &str) -> String {
     let entry = plan().tables.into_iter().find(|entry| entry.table == table);
@@ -319,14 +305,15 @@ fn predicate(table: &str) -> String {
 }
 
 /// Clear what staff wrote in the saved unbans that the plan just kept. This also marks
-/// them for [`release_kept_unbans`].
+/// them for [`release_kept_unbans`], with the time of the deletion.
 pub(crate) async fn mark_kept_unbans(
     conn: &mut PgConnection,
     guild: &str,
     member: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE moderation_scheduled_unbans SET reason = $3 WHERE guild_id = $1 AND user_id = $2",
+        "UPDATE moderation_scheduled_unbans SET reason = $3, created_at = now()
+          WHERE guild_id = $1 AND user_id = $2",
     )
     .bind(guild)
     .bind(member)
@@ -336,26 +323,29 @@ pub(crate) async fn mark_kept_unbans(
     Ok(())
 }
 
-/// Delete what deletions kept for unbans that are settled now, and what the bot
-/// recorded about these unbans since. Every retention run looks again, so a stop
+/// Delete what deletions kept for unbans that nobody waits for any more, and what the
+/// bot recorded about these unbans since. Every retention run looks again, so a stop
 /// between the unban and this step only delays it.
 pub(crate) async fn release_kept_unbans(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     let members: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT guild_id, user_id FROM moderation_scheduled_unbans AS job
-          WHERE reason = $1 AND NOT EXISTS (
-                SELECT 1 FROM retention_guild_purge_queue AS left_guild
-                 WHERE left_guild.guild_id = job.guild_id)",
+        "SELECT DISTINCT guild_id, user_id FROM moderation_scheduled_unbans WHERE reason = $1",
     )
     .bind(ERASED_UNBAN_REASON)
     .fetch_all(&mut *conn)
     .await?;
     let settled = format!(
-        "FROM moderation_scheduled_unbans WHERE ({}) AND reason = $3",
+        "FROM moderation_scheduled_unbans AS kept WHERE ({}) AND reason = $3",
         predicate("moderation_scheduled_unbans")
     );
     for (guild, member) in &members {
         for sql in [
-            format!("DELETE FROM moderation_member_bans WHERE request_id IN (SELECT request_id {settled})"),
+            // Also a ban that was being sent when the deletion ran.
+            format!(
+                "DELETE FROM moderation_member_bans WHERE ({}) AND EXISTS (SELECT 1 {settled}
+                     AND (kept.request_id = moderation_member_bans.request_id
+                          OR kept.created_at >= moderation_member_bans.created_at))",
+                predicate("moderation_member_bans")
+            ),
             format!(
                 "DELETE FROM moderation_audit WHERE guild_id = $1 AND target_id = $2 AND request_id IN (
                      SELECT request_id || ':unban' {settled}
@@ -372,6 +362,26 @@ pub(crate) async fn release_kept_unbans(conn: &mut PgConnection) -> Result<(), s
         }
     }
     Ok(())
+}
+
+/// Whether another ban of a member whose temporary ban the plan keeps is just being
+/// sent. Its answer can still bring staff's words into the audit. In a server that
+/// waits for its purge nobody can answer, and the purge waits for the deletion.
+async fn ban_is_being_sent(
+    conn: &mut PgConnection,
+    guild: &str,
+    member: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM moderation_member_bans
+                         WHERE guild_id = $1 AND user_id = $2 AND state = 'prepared' AND NOT ({}))
+            AND NOT EXISTS (SELECT 1 FROM retention_guild_purge_queue WHERE guild_id = $1)",
+        predicate("moderation_member_bans")
+    )))
+    .bind(guild)
+    .bind(member)
+    .fetch_one(conn)
+    .await
 }
 
 /// How many rows of this member an erasure keeps until their temporary ban ended.
@@ -403,7 +413,7 @@ pub async fn has_unresolved_guards(
     member: &str,
 ) -> Result<bool, sqlx::Error> {
     let plan = plan();
-    for &(table, unresolved_predicate) in REPLAY_GUARDS.iter().chain([&BAN_BEING_SENT]) {
+    for &(table, unresolved_predicate) in REPLAY_GUARDS {
         let entry = plan
             .tables
             .iter()
@@ -422,7 +432,7 @@ pub async fn has_unresolved_guards(
             return Ok(true);
         }
     }
-    Ok(false)
+    ban_is_being_sent(conn, guild, member).await
 }
 
 /// Guild-wide unresolved replay-guard probe for the guild-purge path.

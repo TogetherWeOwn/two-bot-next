@@ -132,10 +132,14 @@ are outside this implementation's scope.
   to 365 days. It keeps the member ID, the request ID, the times and the state, and it
   clears the staff's reason. The first retention run after the unban is done, cancelled
   or replaced by a `/ban` deletes both rows and what the bot recorded about that unban.
-  An unban by staff in Discord cancels the saved one. Nothing is kept in a server that the
-  bot left. If another ban of the member is just being sent, erasure waits for its answer.
-  After a database restore the bot no longer lifts these bans itself, so the rows stay
-  until staff unban the member in Discord. `erase-member` prints how many rows it kept.
+  If staff lift the ban in Discord, the bot asks Discord whether the ban is gone and then
+  cancels the saved unban. Without that answer the rows stay until the ban was to end. In
+  a server that the bot left, the purge of the server deletes them. If another ban of the
+  member is just being sent, erasure waits for its answer. If the bot stopped while it
+  sent a ban or an unban, staff settle it with `reconcile-member`. After a database
+  restore the bot no longer lifts these bans itself. Then staff do it in Discord, and the
+  rows go at the latest when the ban was to end. `erase-member` prints how many rows it
+  kept.
 - Self-role audit and panel claims store member IDs, role effects, lease/recovery
   state and outcomes. Settled member records are covered; unresolved role effects
   or active leases refuse erasure rather than discard reconciliation evidence.
