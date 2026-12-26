@@ -1886,6 +1886,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn intermediate_group_keeps_its_qualifying_end() {
+        let policy = ContainmentPolicy::new(20_000, 120_000, 5).unwrap();
+        for end in [20_500, 20_001, 20_000, 19_999] {
+            for initial in 0..=1 {
+                for slot in 0..=5 {
+                    let mut later = vec![16_500, 17_500, 18_500, 19_500, end];
+                    later.insert(slot, if initial == 0 { 5_000 } else { 0 });
+                    let deliveries = (0..5)
+                        .map(|i| (41_000 + i * 100, 42_000))
+                        .chain((initial..initial + 5).map(|i| (i * 1_000, 63_000)))
+                        .chain(later.iter().map(|&at| (at, 84_000)));
+                    let mut memory = UnrecordedContainment::default();
+                    let mut starts = Vec::new();
+                    for (at, now) in deliveries {
+                        let ban = event(&at.to_string(), DestructiveAction::MemberBan, at);
+                        let UnrecordedObservation::Observed(trigger) =
+                            memory.observe(&policy, ban, now)
+                        else {
+                            panic!("fresh ban")
+                        };
+                        let burst = memory.burst(&policy, &trigger, &[], now);
+                        if burst.heat >= policy.heat_threshold() {
+                            starts.push(now);
+                            memory.mark_handled(burst);
+                        }
+                    }
+                    let mut expected = vec![42_000, 63_000];
+                    if end >= 20_000 {
+                        expected.push(84_000);
+                    }
+                    assert_eq!(starts, expected, "initial={initial}, later={later:?}");
+                }
+            }
+        }
+    }
+
     mod proptest_unrecorded {
         use std::cmp::Reverse;
         use std::collections::HashMap;

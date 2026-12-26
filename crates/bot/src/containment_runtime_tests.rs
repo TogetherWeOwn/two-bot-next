@@ -791,25 +791,23 @@ async fn containment_worker_counts_late_recorded_bans_with_retained_unrecorded_b
 #[tokio::test]
 async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
     struct DelayedDelivery {
-        remaining: i64,
-        first: i64,
-        second: i64,
+        delivered: usize,
+        schedule: Vec<(usize, i64)>,
         window_ms: i64,
     }
 
     impl containment_runtime::CheckedSettingsSource for DelayedDelivery {
         fn test_now_ms(&self) -> Option<i64> {
-            Some(if self.remaining >= 0 {
-                self.first
-            } else {
-                self.second
-            })
+            self.schedule
+                .iter()
+                .find(|(through, _)| self.delivered <= *through)
+                .map(|&(_, time)| time)
         }
 
         async fn try_current(
             &mut self,
         ) -> Result<ContainmentSettings, containment_runtime::ContainmentTuningRefusal> {
-            self.remaining -= 1;
+            self.delivered += 1;
             Ok(ContainmentSettings {
                 window_ms: self.window_ms,
                 max_age_ms: 120_000,
@@ -861,9 +859,8 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
             .chain(delayed.iter().map(|&offset| ban(offset, EXECUTOR)));
         run_mixed(
             DelayedDelivery {
-                remaining: delay_after as i64,
-                first: base + 1_000,
-                second: base + 1_062,
+                delivered: 0,
+                schedule: vec![(delay_after, base + 1_000), (usize::MAX, base + 1_062)],
                 window_ms: 60,
             },
             ContainmentStore::from_pool(db.pool.clone()),
@@ -925,9 +922,8 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
             .chain(later.into_iter().map(|at| ban(at, EXECUTOR)));
         run_mixed(
             DelayedDelivery {
-                remaining: 5,
-                first: base + first,
-                second: base + second,
+                delivered: 0,
+                schedule: vec![(5, base + first), (usize::MAX, base + second)],
                 window_ms,
             },
             ContainmentStore::from_pool(db.pool.clone()),
@@ -940,5 +936,40 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         mock.shutdown().await;
         db.close().await;
         assert_eq!(counts, (2, 2), "later {later:?}, role 77 restored");
+    }
+
+    for (initial, later) in [
+        (0, [5_000, 16_500, 17_500, 18_500, 19_500, 20_500]),
+        (1, [16_500, 17_500, 18_500, 19_500, 20_500, 0]),
+    ] {
+        let db = TestSchema::new().await;
+        let mock = discord(Fixture::Open).await;
+        let base = now_ms() - 84_000;
+        let ban = |offset, executor| DeliveryEntry::Unrecorded {
+            observation: ban_entry(entry_id_at(base + offset), executor, 6100 + offset as u64),
+            executor_on_record: false,
+        };
+        let entries = (0..5)
+            .map(|i| ban(41_000 + i * 100, EXECUTOR))
+            .chain([ban(63_000, EXECUTOR + 1)])
+            .chain((initial..initial + 5).map(|i| ban(i * 1_000, EXECUTOR)))
+            .chain([ban(84_000, EXECUTOR + 1)])
+            .chain(later.into_iter().map(|at| ban(at, EXECUTOR)));
+        run_mixed(
+            DelayedDelivery {
+                delivered: 0,
+                schedule: vec![(5, base + 42_000), (11, base + 63_000), (18, base + 84_000)],
+                window_ms: 20_000,
+            },
+            ContainmentStore::from_pool(db.pool.clone()),
+            &mock,
+            entries,
+            true,
+        )
+        .await;
+        let counts = (posts(&mock).len(), deletes(&mock).len());
+        mock.shutdown().await;
+        db.close().await;
+        assert_eq!(counts, (3, 3), "later {later:?}, role 77 restored");
     }
 }
