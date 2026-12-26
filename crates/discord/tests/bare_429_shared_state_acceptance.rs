@@ -15,7 +15,7 @@
 #[allow(dead_code)]
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, task::Poll, time::Duration};
 use tokio::time::Instant;
 use two_bot_discord::ratelimit_guard::RateLimitGuard;
 
@@ -33,15 +33,40 @@ fn bare_headers(retry_after: &str) -> http::HeaderMap {
     )])
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bare_retry_after_gates_only_its_own_route() {
-    let guard = guard();
-    guard.observe_bucket(ROUTE, &bare_headers("0.8"));
-    let started = Instant::now();
-    guard.admit_route(OTHER_ROUTE, false).await.unwrap();
-    let waited = started.elapsed();
-    assert!(
-        waited < Duration::from_millis(300),
-        "a bare 429 on one route stalled an unrelated route: {waited:?}"
-    );
+    // At t=0 the deadline is 800 + 250 = 1050 ms. At t=400, a 100 ms
+    // Retry-After must preserve it; an 800 ms retry extends it to 1450 ms.
+    for (second_retry_after, deadline_ms) in [("0.1", 1_050), ("0.8", 1_450)] {
+        let guard = guard();
+        let peer = Arc::clone(&guard);
+        guard.observe_bucket(ROUTE, &bare_headers("0.8"));
+        let started = Instant::now();
+        peer.admit_route(OTHER_ROUTE, false).await.unwrap();
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "a bare 429 on one route stalled an unrelated route"
+        );
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        guard.observe_bucket(ROUTE, &bare_headers(second_retry_after));
+
+        let admission = peer.admit_route(ROUTE, false);
+        tokio::pin!(admission);
+        assert_eq!(futures_util::poll!(&mut admission), Poll::Pending);
+        tokio::time::advance(Duration::from_millis(deadline_ms - 401)).await;
+        assert_eq!(
+            futures_util::poll!(&mut admission),
+            Poll::Pending,
+            "Retry-After {second_retry_after} released before {deadline_ms} ms"
+        );
+        // Cross the deadline by 1 ms to allow for timer tick rounding.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert_eq!(
+            futures_util::poll!(&mut admission),
+            Poll::Ready(Ok(())),
+            "Retry-After {second_retry_after} did not release at {deadline_ms} ms"
+        );
+    }
 }
