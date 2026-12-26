@@ -203,6 +203,15 @@ export class MusicBot extends Container<MusicEnv> {
     return response.status;
   }
 
+  /** The player's `opened_ms`, and the saved queues it took. An older player does not tell those: it takes only the first,
+   * answers 204 to every other, and has the first one's `opened_ms` from then on. */
+  async restored(room: Session, expires: number): Promise<{ opened_ms: number; restored?: number[] } | undefined> {
+    if (!await MusicBot.#awake(this, room, expires)) return;
+    const response = await MusicBot.#sendCommand(this, room, { action: "status" }, expires);
+    if (response.status === 200) return response.json();
+    void response.body?.cancel().catch(() => {});
+  }
+
   static async #awake(bot: MusicBot, room: Session, expires: number): Promise<boolean> {
     const { epoch } = room;
     const current = await MusicBot.#session(bot);

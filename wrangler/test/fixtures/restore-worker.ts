@@ -65,7 +65,9 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
 type Fault = "answer late" | "listeners unknown" | "player unreachable" | "answer lost" | "does not stop";
 
-function room() {
+/** `older` players take only their first saved queue and answer 204 to every other, as main's did before this Worker.
+ * A release starts the new Worker first, so it meets them until the new image is out. */
+function room(older = false) {
   const db = new DatabaseSync(":memory:");
   const values = new Map<string, unknown>();
   const pending: Promise<unknown>[] = [];
@@ -73,13 +75,22 @@ function room() {
   const told: string[] = [];
   const faults: Fault[] = [];
   const fails = (fault: Fault) => faults[0] === fault && !!faults.shift();
-  let origin = "", marker = "", clicks = 0, arrive = () => {};
+  let origin = "", marker = "", clicks = 0, arrive = () => {}, took = false;
   const container = {
     running: false,
     getTcpPort: () => ({ fetch: async (url: string, init: RequestInit) => {
       const restoring = url.endsWith("/restore");
       if (restoring && fails("player unreachable")) throw Error("player unreachable");
-      const response = await loopback(url.replace("http://music", origin), init);
+      const player = async (): Promise<Response> => {
+        if (older && restoring && took) return new Response(null, { status: 204 });
+        const { "x-music-saved": _, ...known } = init.headers as Record<string, string>;
+        const answer = await loopback(url.replace("http://music", origin), older ? { ...init, headers: known } : init);
+        if (restoring && answer.status === 204) took = true;
+        if (!older || answer.status !== 200 || init.body !== '{"action":"status"}') return answer;
+        const { restored: _new, ...told } = await answer.json<{ restored?: number[] }>();
+        return Response.json(told);
+      };
+      const response = await player();
       if (restoring && fails("answer lost")) throw Error("answer lost");
       if (restoring && fails("answer late")) await new Promise<void>((resolve) => { arrive = resolve; });
       return response;
@@ -109,6 +120,7 @@ function room() {
       const launched = await loopback(launchUrl, { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify(startOptions.envVars) });
       origin = await launched.text();
+      took = false;
       container.running = true;
     },
   }) as MusicBot;
@@ -173,13 +185,15 @@ function room() {
   /** What the player hands the Worker for its replacement, as the player itself writes it. */
   const save = async () => {
     const response = await loopback(`${origin}/save`), holds = response.headers.get("x-music-holds");
-    return { body: await response.text(), headers: holds === null ? {} : { "x-music-holds": holds } };
+    return { body: await response.text(), headers: older || holds === null ? {} : { "x-music-holds": holds } };
   };
   const replaced = async () => {
     await tell("resume", '"replaced"');
     await settled();
   };
   return { faults, play, press, wait, waiting, queue, tell, save, replaced,
+    /** Players launched from now on are of this version. */
+    upgrade: () => { older = false; },
     epoch: () => session()?.epoch,
     /** The late answer reaches the Worker. */
     arrive: () => arrive(),
@@ -533,6 +547,29 @@ for (const [lost, count] of [["both answers", 90], ["both answers", FULL - 1], [
       assert.deepEqual([await shown(), await click("restore")], [false, [ENDED]]);
       await wait();
       assert.deepEqual([epoch(), await queue()], [4, both.slice(1)]);
+    });
+  }
+}
+
+for (const first of ["the newer", "the older"]) {
+  for (const fault of [undefined, "answer lost"] as const) {
+    test(`an older player takes the fullest of two saved queues, ${first} due first, ${fault ?? "no fault"}: the other waits for the next player`, async () => {
+      const { faults, replace, wait, retry, queue, play, waiting, epoch, end, upgrade } = room(true);
+      const saved = await replace(90);
+      faults.push("player unreachable");
+      assert.equal(await play(200), 204);
+      await end();
+      if (fault) faults.push(fault);
+      await wait(first === "the newer" ? RESUME_SETTLE_MS : RETRY_MS);
+      assert.deepEqual([epoch(), await queue()], [3, saved]);
+      assert.equal(await play(201), 204);
+      for (let ms = 0; ms <= 60_000; ms += RETRY_MS) await wait();
+      assert.deepEqual([epoch(), waiting(), await queue()], [3, 1, [...saved, 201]]);
+      upgrade();
+      await end();
+      await retry(2);
+      assert.equal(epoch(), 4);
+      assert.deepEqual((await queue()).sort((a, b) => a - b), [...saved, 200, 201]);
     });
   }
 }

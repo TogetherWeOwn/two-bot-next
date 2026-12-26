@@ -437,7 +437,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return attempt;
   }
 
-  async #tryRestore({ identity, epoch, channel, state, ended }: Resume): Promise<void> {
+  async #tryRestore(row: Resume): Promise<void> {
+    const { identity, epoch, channel, state, ended } = row;
     const guild = this.env.MUSIC_GUILD_ID!;
     const forget = () => this.sql.exec("DELETE FROM resume WHERE identity = ? AND epoch = ?", identity, epoch);
     const waiting = () => this.#rows("SELECT identity FROM resume WHERE identity = ? AND epoch = ?", identity, epoch).length === 1;
@@ -447,6 +448,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (presence !== "occupied" || !waiting()) return;
     const grant = await this.lease(guild, channel);
     if ("busy" in grant) return;
+    const next = await this.#nextRestore(row, grant);
+    if (!next) return;
+    if (next.identity !== identity || next.epoch !== epoch) return this.#restore(next);
     const status = waiting()
       ? await this.#bot(grant.identity).restore({ guild, channel, ...grant }, state, Date.now() + RESUME_ATTEMPT_MS) : 409;
     // Once the player ended, its last save decides what came back. An answer after that decides nothing.
@@ -471,6 +475,18 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     // While another save waits, a member can still ask for it on its card.
     await this.#retireEndedCard(channel, this.#waiting(channel) && { identity, epoch });
     console.log(JSON.stringify({ event: "music_session_restored", after_ms: now - ended }));
+  }
+
+  /** The saved queue to send first. A player that takes only one gets the one with the most songs, and none after that:
+   * the others wait for the next player. */
+  async #nextRestore(row: Resume, player: { identity: number; epoch: number }): Promise<Resume | undefined> {
+    const waiting = this.#rows<Resume & { opened: number }>(`SELECT *, json_extract(state, '$.opened_ms') AS opened FROM resume
+      WHERE channel = ? AND due IS NOT NULL ORDER BY json_array_length(state, '$.queue.upcoming') DESC, ended`, row.channel);
+    const took = this.#rows("SELECT 1 FROM resume WHERE identity = ? AND epoch = ? AND restored IS NOT NULL", player.identity, player.epoch).length > 0;
+    if (waiting.length < 2 && !took) return row;
+    const told = await this.#bot(player.identity).restored({ guild: this.env.MUSIC_GUILD_ID!, channel: row.channel, ...player }, Date.now() + RESUME_ATTEMPT_MS);
+    if (!told || told.restored) return told && row;
+    return waiting.find(({ opened }) => opened === told.opened_ms) ?? (took ? undefined : waiting[0]);
   }
 
   async #retireEndedCard(channel: string, of?: { identity: number; epoch: number }) {
