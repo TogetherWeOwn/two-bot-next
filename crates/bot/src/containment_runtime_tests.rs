@@ -810,6 +810,9 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         (vec![0, 1, 2, 3], vec![4], false, 1),
         (vec![0, 1, 2, 3, 4], vec![5], false, 1),
         (vec![0, 1, 2, 3, 4], vec![5], true, 1),
+        ((0..10).collect(), vec![], false, 1),
+        ((0..9).collect(), vec![9], false, 1),
+        ((0..9).collect(), vec![9], true, 1),
         (vec![0, 1, 2, 3, 4], vec![61, 62, 63, 64], true, 1),
         (vec![0, 1, 2, 3, 4], vec![61, 62, 63, 64, 65], false, 2),
         (vec![0, 1, 2, 3, 4], vec![65, 64, 63, 62, 61], false, 2),
@@ -840,7 +843,7 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
             .chain([ban(70, EXECUTOR + 1)])
             .chain(delayed.iter().map(|&offset| ban(offset, EXECUTOR)));
         run_mixed(
-            DelayedDelivery(prompt.len() as i64),
+            DelayedDelivery(prompt.len() as i64 + i64::from(prompt.len() == 9)),
             ContainmentStore::from_pool(db.pool.clone()),
             &mock,
             entries,

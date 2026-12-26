@@ -1655,6 +1655,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tenth_ban_does_not_reopen_one_pre_intervention_burst() {
+        let policy = ContainmentPolicy::default();
+        for delayed in [false, true] {
+            let mut memory = UnrecordedContainment::default();
+            let mut starts = Vec::new();
+            for index in 0..=10 {
+                let now = if index == 10 { 121_700 } else { 61_600 };
+                let other = index == if delayed { 9 } else { 10 };
+                let at = if other { 61_600 } else { index.min(9) * 200 };
+                let mut ban = event(&at.to_string(), DestructiveAction::MemberBan, at);
+                if other {
+                    ban.executor_id = Some("other".into());
+                }
+                let UnrecordedObservation::Observed(trigger) = memory.observe(&policy, ban, now)
+                else {
+                    panic!("expected fresh ban at {at}");
+                };
+                let burst = memory.burst(&policy, &trigger, &[], now);
+                if burst.heat >= policy.heat_threshold()
+                    && starts
+                        .last()
+                        .is_none_or(|last| now - last >= policy.window_ms())
+                {
+                    starts.push(now);
+                    memory.mark_handled(burst);
+                }
+            }
+            assert_eq!(starts, [61_600], "delayed={delayed}");
+        }
+    }
+
     mod proptest_unrecorded {
         use std::cmp::Reverse;
         use std::collections::HashMap;
