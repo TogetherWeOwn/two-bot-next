@@ -1187,6 +1187,34 @@ mod tests {
         }
     }
 
+    /// Two visits end in the same millisecond, and the second start shares the key of the first in
+    /// `community_facts` so only the first visit is stored when the second leave arrives. The
+    /// second case is an unmeasured leave in the same millisecond after an earlier leave within
+    /// the skew. Both first sends must keep the second leave.
+    #[test]
+    fn a_second_leave_in_the_same_millisecond_is_kept() {
+        let mut table = Table::new(&[(1_000, Some(1_000))]);
+        let found = table.store_after(leave(1_000, 1_000), A, 1_000, measured_from(1_000));
+        let stored = vec![(1_000, Some(1_000)), (999, Some(1_000))];
+        assert_eq!(
+            (found, table.visits()),
+            (VisitMatch::Both { started_ms: 999 }, (stored, vec![]))
+        );
+
+        let mut table = Table::new(&[(0, Some(1_000)), (1_500, None)]);
+        table.push(A, 2_000, UNKNOWN);
+        let seen = Seen {
+            snapshot_ms: Some(2_000),
+            ..leave(None, 2_000)
+        };
+        let found = table.store_after(seen, A, 2_000, UNKNOWN);
+        let stored = vec![(0, Some(1_000)), (1_500, None)];
+        assert_eq!(
+            (found, table.visits()),
+            (VisitMatch::New, (stored, vec![2_000, 2_000]))
+        );
+    }
+
     #[test]
     fn an_end_without_a_start_is_measured_later() {
         let mut table = Table::new(&[(0, None)]);
