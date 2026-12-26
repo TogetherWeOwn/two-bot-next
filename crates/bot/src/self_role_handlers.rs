@@ -437,7 +437,8 @@ impl SelfRoleService {
         };
         let option_key = reaction_option_key(panel, emoji_id.as_deref(), emoji_name)?;
         use sha2::{Digest, Sha256};
-        let event_id = format!("reaction:gateway:{:x}:{sequence}", Sha256::digest(session));
+        let session = hex::encode(Sha256::digest(session.as_bytes()));
+        let event_id = format!("reaction:gateway:{session}:{sequence}");
         let now = self.reaction_order_ms(two_bot_core::funnel::now_millis_for_test().max(0) as u64);
         let request = SelfRoleRequest {
             event_order: event_order_for_event_id(&event_id, now),
