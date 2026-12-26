@@ -807,14 +807,18 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
     }
 
     for (prompt, delayed, mixed, expected) in [
-        (4, vec![4], false, 1),
-        (5, vec![5], false, 1),
-        (5, vec![5], true, 1),
-        (5, vec![61, 62, 63, 64], true, 1),
-        (5, vec![61, 62, 63, 64, 65], false, 2),
-        (5, vec![65, 64, 63, 62, 61], false, 2),
-        (5, vec![62, 63, 64, 65, 61], false, 2),
-        (5, vec![62, 63, 64, 65, 61], true, 2),
+        (vec![0, 1, 2, 3], vec![4], false, 1),
+        (vec![0, 1, 2, 3, 4], vec![5], false, 1),
+        (vec![0, 1, 2, 3, 4], vec![5], true, 1),
+        (vec![0, 1, 2, 3, 4], vec![61, 62, 63, 64], true, 1),
+        (vec![0, 1, 2, 3, 4], vec![61, 62, 63, 64, 65], false, 2),
+        (vec![0, 1, 2, 3, 4], vec![65, 64, 63, 62, 61], false, 2),
+        (vec![0, 1, 2, 3, 4], vec![62, 63, 64, 65, 61], false, 2),
+        (vec![0, 1, 2, 3, 4], vec![62, 63, 64, 65, 61], true, 2),
+        (vec![2, 3, 4, 5, 0, 61], vec![62, 63, 64, 65], false, 2),
+        (vec![2, 3, 4, 5, 61, 0], vec![62, 63, 64, 65], false, 2),
+        (vec![2, 3, 4, 5, 0, 61], vec![62, 63, 64, 65], true, 2),
+        (vec![2, 3, 4, 5, 61, 0], vec![62, 63, 64, 65], true, 2),
     ] {
         let db = TestSchema::new().await;
         let mock = discord(Fixture::Open).await;
@@ -830,12 +834,13 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
                 }
             }
         };
-        let entries = (0..prompt)
-            .map(|i| ban(i, EXECUTOR))
+        let entries = prompt
+            .iter()
+            .map(|&i| ban(i, EXECUTOR))
             .chain([ban(70, EXECUTOR + 1)])
             .chain(delayed.iter().map(|&offset| ban(offset, EXECUTOR)));
         run_mixed(
-            DelayedDelivery(prompt),
+            DelayedDelivery(prompt.len() as i64),
             ContainmentStore::from_pool(db.pool.clone()),
             &mock,
             entries,
@@ -848,7 +853,7 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         assert_eq!(
             counts,
             (expected, expected),
-            "{prompt} prompt bans then {delayed:?}, mixed={mixed}, role 77 restored"
+            "{prompt:?} prompt bans then {delayed:?}, mixed={mixed}, role 77 restored"
         );
     }
 }
