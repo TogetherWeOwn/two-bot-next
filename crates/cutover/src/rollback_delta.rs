@@ -114,6 +114,10 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         measure: TableMeasure::Unmeasurable("transient restart-recovery queue with no timestamp column (occurred_at_ms is a gateway event time); rows hold no durable member state", DISPOSITION_ACCEPT_WITH_REASON),
     },
     TableSpec { table: "gateway_sessions", measure: TableMeasure::Columns(&["updated_at"]) },
+    TableSpec {
+        table: "gateway_starts",
+        measure: TableMeasure::Unmeasurable("local gateway-start marker cleared on restore and import; holds no durable member state", DISPOSITION_ACCEPT_WITH_REASON),
+    },
     TableSpec { table: "giveaways", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "giveaway_entries", measure: TableMeasure::Columns(&["entered_at"]) },
     TableSpec { table: "giveaway_draws", measure: TableMeasure::Columns(&["drawn_at"]) },

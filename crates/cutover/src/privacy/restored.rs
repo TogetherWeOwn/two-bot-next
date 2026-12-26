@@ -13,9 +13,10 @@
 //! other tables is such a rest, so it stays here too.
 //!
 //! Once a gateway has started on the restored database, the choices there can be the
-//! later ones, and an opt-in leaves no receipt that says so. The saved gateway position
-//! shows such a start, and then nothing is repeated. The same goes for an opt-in there
-//! after an opt-out that both databases know, whatever the positions say.
+//! later ones, and an opt-in leaves no receipt that says so. Both the saved gateway
+//! position and `gateway_starts` (which survives session clearing and member erasure)
+//! show such a start, and then nothing is repeated. The same goes for an opt-in there
+//! after an opt-out that both databases know, whatever the gateway state says.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -57,7 +58,7 @@ pub enum RepeatError {
         "a gateway has run on the restored database since the restore, or the URLs are swapped"
     )]
     GatewayRan,
-    #[error("the saved gateway position in the restored database was not reset")]
+    #[error("the saved gateway state in the restored database was not reset")]
     PositionNotReset,
     #[error("{0} of these changes could not be made or verified")]
     Unconfirmed(usize),
@@ -88,6 +89,8 @@ struct Position {
 struct Evidence {
     /// By guild and shard.
     positions: HashMap<(String, i32), Position>,
+    /// When a gateway last ran here since restore or import (`gateway_starts`).
+    gateway_started_at: Option<OffsetDateTime>,
     receipts: HashSet<(Pair, OffsetDateTime)>,
     /// The latest receipt of each pair.
     purged: HashMap<Pair, OffsetDateTime>,
@@ -118,6 +121,18 @@ impl Evidence {
             .into_iter()
             .map(|(guild, shard, saved_at, reset)| ((guild, shard), Position { saved_at, reset }))
             .collect();
+        // Tolerate databases from before migration 0519.
+        let has_starts: bool = sqlx::query_scalar(
+            "SELECT to_regclass(format('%I.gateway_starts', current_schema())) IS NOT NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_starts {
+            evidence.gateway_started_at =
+                sqlx::query_scalar("SELECT started_at FROM gateway_starts LIMIT 1")
+                    .fetch_optional(&mut *tx)
+                    .await?;
+        }
         let receipts: Vec<(String, String, String, OffsetDateTime)> = sqlx::query_as(
             "SELECT guild_id, member_id, actor, opted_out_at FROM privacy_opt_out_audit",
         )
@@ -204,13 +219,6 @@ impl Work {
             let opted_out = previous.opted_out.get(pair).copied();
             let here_since = here.opted_out.get(pair);
             let purged = previous.purged.get(pair);
-            if opted_out.is_some_and(|since| purged >= Some(&since))
-                && here_since.is_none()
-                && here.purged.get(pair) >= purged
-            {
-                // The restored database knows this opt-out and no longer has it.
-                return Err(RepeatError::GatewayRan);
-            }
             let kept = previous.kept.get(pair).cloned().unwrap_or_default();
             let not_kept = |table: &str| !kept.contains(&table);
             let purge = purged > here.purged.get(pair)
@@ -246,11 +254,11 @@ impl Work {
     }
 }
 
-/// Fails if a gateway has started on the restored database since the restore. It saves
-/// its position before it answers a command, so a later choice comes with a later
-/// position. That stays so after an erasure or an import, which leave the time alone. A
-/// position that is not reset also shows a start, even if the previous database was in
-/// use again after it.
+/// Fails if a gateway has started on the restored database since the restore. It records
+/// `gateway_starts` on boot, checkpoint, and session clear, and saves its position before
+/// answering commands. `gateway_starts` survives session clearing and member erasure, and
+/// only restore or import removes it. Checks definite `GatewayRan` evidence before the
+/// `PositionNotReset` fallback.
 fn gateway_has_run(here: &Evidence, previous: &Evidence) -> Result<(), RepeatError> {
     let later = |(key, position): (&(String, i32), &Position)| {
         let before = previous.positions.get(key);
@@ -259,7 +267,29 @@ fn gateway_has_run(here: &Evidence, previous: &Evidence) -> Result<(), RepeatErr
     if here.positions.iter().any(later) {
         return Err(RepeatError::GatewayRan);
     }
-    if here.positions.values().any(|position| !position.reset) {
+    let previous_at = previous
+        .positions
+        .values()
+        .map(|position| position.saved_at)
+        .chain(previous.gateway_started_at)
+        .max();
+    if here
+        .gateway_started_at
+        .is_some_and(|at| previous_at.is_some_and(|before| at > before))
+    {
+        return Err(RepeatError::GatewayRan);
+    }
+    let later_opt_in = previous.opted_out.iter().any(|(pair, since)| {
+        let purged = previous.purged.get(pair);
+        purged >= Some(since)
+            && !here.opted_out.contains_key(pair)
+            && here.purged.get(pair) >= purged
+    });
+    if later_opt_in {
+        return Err(RepeatError::GatewayRan);
+    }
+    if here.gateway_started_at.is_some() || here.positions.values().any(|position| !position.reset)
+    {
         return Err(RepeatError::PositionNotReset);
     }
     Ok(())

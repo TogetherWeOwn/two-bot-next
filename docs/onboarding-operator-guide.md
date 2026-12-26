@@ -517,10 +517,10 @@ Before the gateway starts on the restored database:
 
 Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
 the choices in the previous database for the latest. It refuses and changes nothing once
-the gateway has saved a position on the restored database. Do not import an empty file
-to get past that. If the gateway started before you repeated everything, stop it,
-restore the backup into another database and begin again at step 1. That loses what was
-stored since the start, also later choices.
+the gateway has run on the restored database, also after an erasure or a cleared session.
+Do not import an empty file to get past that. If the gateway started before you repeated
+everything, stop it, restore the backup into another database and begin again at step 1.
+That loses what was stored since the start, also later choices.
 
 `repeat-privacy` does this:
 
@@ -542,11 +542,11 @@ stored since the start, also later choices.
   it and run the command again. A second run repeats only what is left.
 - It refuses to run if both URLs name one database, or if the restored database has
   later opt-outs than the previous one.
-- It also refuses if the restored database has a later gateway position than the
-  previous one, or a position that was not reset since the restore.
+- It also refuses if the restored database shows a gateway start that was not reset
+  since the restore, or one that is later than the previous database. Session clearing
+  (such as Discord close 4007 or 4009) and member erasure leave that marker in place.
 - It also refuses if a member opted in on the restored database after an opt-out that
-  both databases have on record. This does not depend on the positions. Without them
-  it cannot tell that a member whose deletion it repeated has come back since.
+  both databases have on record, whatever the gateway state says.
 
 For a rollback to a database from before a cutover, run steps 2 to 5 **before** you
 import the rows since then with `rollback-delta import`. Step 2 is needed because the
