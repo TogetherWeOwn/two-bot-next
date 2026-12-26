@@ -515,9 +515,9 @@ fn scheduler_bounds_every_branch_across_all_reachable_orders() {
     let pair = 2 * (max_inbox + 1);
     let limits = [
         (ActorBranch::Inbox, 3),
-        (ActorBranch::Dispatch, max_inbox + 2),
+        (ActorBranch::Dispatch, 2 * max_inbox + 2),
         (ActorBranch::Maintenance, pair),
-        (ActorBranch::Timer, pair + 1),
+        (ActorBranch::Timer, pair + 1 + max_inbox),
     ];
 
     for (branch, expected_limit) in limits {
@@ -682,7 +682,7 @@ async fn slow_joins_leave_inbox_capacity_for_the_next_member() {
 
 #[tokio::test(start_paused = true)]
 async fn slow_joins_keep_fifo_probe_latency_within_base() {
-    for (joins, displays, budget_ms) in [(0, 0, 0), (5, 0, 300), (5, 230, 2400)] {
+    for (joins, displays, budget_ms) in [(0, 0, 0), (5, 0, 300), (5, 230, 2000)] {
         for offset in [10, 25, 50, 75, 100, 125, 150, 200, 250] {
             let (runtime, _, handle) = slow_joins(joins, displays).await;
             tokio::time::sleep(Duration::from_millis(offset)).await;

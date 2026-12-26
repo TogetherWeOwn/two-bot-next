@@ -9480,13 +9480,25 @@ impl ActorScheduler {
                 ActorBranch::Inbox,
                 ActorBranch::Dispatch,
             ],
-            ActorBranch::Timer => [
-                ActorBranch::Timer,
+            ActorBranch::Timer if self.drain_before_timer() => [
                 ActorBranch::Inbox,
+                ActorBranch::Timer,
                 ActorBranch::Dispatch,
                 ActorBranch::Maintenance,
             ],
+            ActorBranch::Timer => [
+                ActorBranch::Timer,
+                ActorBranch::Dispatch,
+                ActorBranch::Inbox,
+                ActorBranch::Maintenance,
+            ],
         }
+    }
+
+    // When writes are backlogged, give commands a bounded turn between
+    // maintenance and the next tick. An empty inbox never delays either.
+    const fn drain_before_timer(&self) -> bool {
+        self.dispatch_ready && self.inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS
     }
 
     #[cfg(test)]
@@ -9506,6 +9518,10 @@ impl ActorScheduler {
     }
 
     fn record_inbox(&mut self, accepted: bool) -> bool {
+        if self.next_branch == ActorBranch::Timer && self.drain_before_timer() {
+            self.inbox_turns += 1;
+            return self.inbox_turns == VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS;
+        }
         self.dispatch_ready |= accepted;
         self.inbox_turns += 1;
         if self.inbox_turns >= VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS {
