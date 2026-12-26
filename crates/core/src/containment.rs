@@ -1491,47 +1491,71 @@ mod tests {
 
     #[test]
     fn swapping_deliveries_preserves_two_bursts_across_storage_splits() {
+        for pair in [[0, 60_100], [60_100, 0]] {
+            check_two_bursts(
+                [
+                    200, 300, 400, 500, pair[0], pair[1], 60_200, 60_300, 60_400, 60_500,
+                ],
+                123_000,
+            );
+        }
+    }
+
+    #[test]
+    fn late_reassignment_survives_first_entry_expiry() {
+        for pair in [[4_000, 59_000], [59_000, 4_000]] {
+            for now in [179_999, 180_000] {
+                check_two_bursts(
+                    [
+                        0, 1_000, 2_000, 3_000, pair[0], pair[1], 61_000, 62_000, 63_000, 64_000,
+                    ],
+                    now,
+                );
+            }
+        }
+    }
+
+    fn check_two_bursts(times: [i64; 10], final_delivery: i64) {
         let policy = ContainmentPolicy::default();
         for split in 0..1024 {
-            for pair in [[0, 60_100], [60_100, 0]] {
-                let mut memory = UnrecordedContainment::default();
-                let mut stored = Vec::new();
-                let mut starts = Vec::new();
-                let times: [i64; 10] = [
-                    200, 300, 400, 500, pair[0], pair[1], 60_200, 60_300, 60_400, 60_500,
-                ];
-                for (i, at) in times.into_iter().enumerate() {
-                    let now = match i {
-                        0..=4 => 61_000,
-                        5 => 62_000,
-                        _ => 123_000,
-                    };
-                    let row = claimed(&at.to_string(), DestructiveAction::MemberBan, at);
-                    memory.prune(&policy, now);
-                    if split & (1 << i) == 0 {
-                        memory.observe(&policy, row.event.clone(), now);
-                    } else {
-                        memory.remember_recorded(&row);
-                        stored.push(row.clone());
-                    }
-                    let nearby: Vec<_> = stored
-                        .iter()
-                        .filter(|entry| {
-                            entry
-                                .event
-                                .occurred_at_ms
-                                .is_some_and(|time| time > at - 60_000 && time <= at + 60_000)
-                        })
-                        .cloned()
-                        .collect();
-                    let burst = memory.burst(&policy, &row, &nearby, now);
-                    if burst.heat >= policy.heat_threshold() {
-                        starts.push(i);
-                        memory.mark_handled(burst);
-                    }
+            let mut memory = UnrecordedContainment::default();
+            let mut stored = Vec::new();
+            let mut starts = Vec::new();
+            for (i, at) in times.into_iter().enumerate() {
+                let now = match i {
+                    0..=4 => 61_000,
+                    5 => 62_000,
+                    _ => final_delivery,
+                };
+                let row = claimed(&at.to_string(), DestructiveAction::MemberBan, at);
+                memory.prune(&policy, now);
+                if split & (1 << i) == 0 {
+                    memory.observe(&policy, row.event.clone(), now);
+                } else {
+                    memory.remember_recorded(&row);
+                    stored.push(row.clone());
                 }
-                assert_eq!(starts, [4, 9], "split {split}, pair {pair:?}");
+                let nearby: Vec<_> = stored
+                    .iter()
+                    .filter(|entry| {
+                        entry
+                            .event
+                            .occurred_at_ms
+                            .is_some_and(|time| time > at - 60_000 && time <= at + 60_000)
+                    })
+                    .cloned()
+                    .collect();
+                let burst = memory.burst(&policy, &row, &nearby, now);
+                if burst.heat >= policy.heat_threshold() {
+                    starts.push(i);
+                    memory.mark_handled(burst);
+                }
             }
+            assert_eq!(
+                starts,
+                [4, 9],
+                "split {split}, times {times:?}, final {final_delivery}"
+            );
         }
     }
 
