@@ -193,6 +193,9 @@ fn discord(held: &Held, request: &RestRequest) -> ScriptedResponse {
                 held.entry(member.to_owned())
                     .or_default()
                     .insert(role.to_owned());
+                if held.remove("stall").is_some() {
+                    return ScriptedResponse::status(204).delayed(Duration::from_secs(20));
+                }
                 ScriptedResponse::status(204)
             }
             ("DELETE", Some((member, role))) => {
@@ -402,6 +405,155 @@ async fn restart_replays_a_single_choice_switch_in_order() -> TestResult {
             ]
         );
         menu.mock.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
+/// Pass the time a five-minute lease needs.
+async fn leases_end(pool: &PgPool) -> TestResult {
+    for sql in [
+        "UPDATE self_role_audit SET processing_expires_at=clock_timestamp() WHERE outcome='processing'",
+        "UPDATE self_role_audit SET repair_expires_at=NULL WHERE repair_expires_at IS NOT NULL",
+        "UPDATE self_role_panel_claims SET processing_expires_at=clock_timestamp()",
+    ] {
+        sqlx::raw_sql(sql).execute(pool).await?;
+    }
+    Ok(())
+}
+
+async fn sweeps(menu: &Burst, n: usize) -> TestResult {
+    for _ in 0..n {
+        leases_end(&menu.pool).await?;
+        ok(menu.recovery.recover_once().await)?;
+    }
+    Ok(())
+}
+
+fn writes(menu: &Burst) -> usize {
+    menu.mock
+        .requests()
+        .iter()
+        .filter(|r| r.method != "GET")
+        .count()
+}
+
+/// Role `a` is sent to Discord, Discord applies it, and the bot stops before
+/// the reply. Returns the next process on the same database.
+async fn restart_in_mid_send(pool: &PgPool, exclusive: bool) -> TestResult<Burst> {
+    let old = Burst::new(pool.clone(), exclusive).await?;
+    old.held
+        .lock()
+        .unwrap()
+        .insert("stall".into(), BTreeSet::new());
+    old.burst(MEMBER, &["+a"]).await;
+    for _ in 0..2000 {
+        if writes(&old) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(writes(&old), 1);
+    drop(old.command.dispatch_guard());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let new = Burst::new(pool.clone(), exclusive).await?;
+    *new.held.lock().unwrap() = old.held.lock().unwrap().clone();
+    new.held.lock().unwrap().remove("stall");
+    new.sequence.store(100, Ordering::Relaxed);
+    Ok(new)
+}
+
+#[tokio::test]
+async fn single_choice_after_restart_in_mid_send() -> TestResult {
+    isolated(|pool| async move {
+        let menu = restart_in_mid_send(&pool, true).await?;
+        sweeps(&menu, 3).await?;
+        menu.burst(MEMBER, &["+b"]).await;
+        menu.settle(1).await?;
+        let first = menu.held(MEMBER);
+        sweeps(&menu, 6).await?;
+        let last = menu.held(MEMBER);
+        menu.burst(MEMBER, &["-b", "+c"]).await;
+        menu.settle(9).await?;
+        sweeps(&menu, 6).await?;
+        assert_eq!((first.as_str(), last.as_str()), ("b", "b"));
+        assert_eq!(menu.held(MEMBER), "c");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn multi_choice_after_restart_in_mid_send() -> TestResult {
+    isolated(|pool| async move {
+        let menu = restart_in_mid_send(&pool, false).await?;
+        sweeps(&menu, 3).await?;
+        menu.burst(MEMBER, &["+a"]).await;
+        menu.settle(1).await?;
+        let first = menu.held(MEMBER);
+        sweeps(&menu, 6).await?;
+        assert_eq!(first, "a");
+        assert_eq!(menu.held(MEMBER), "a");
+        Ok(())
+    })
+    .await
+}
+
+/// A member whose oldest row never settles must not stop recovery for others.
+#[tokio::test]
+async fn blocked_member_does_not_stop_recovery_of_others() -> TestResult {
+    isolated(|pool| async move {
+        let menu = restart_in_mid_send(&pool, true).await?;
+        sweeps(&menu, 2).await?;
+        for action in ["+b", "+c", "+d", "+e"] {
+            menu.burst(MEMBER, &[action]).await;
+            menu.settle(9).await?;
+        }
+        let other = MEMBER + 1000;
+        let _slots: Vec<_> = (0..PER_USER_IN_FLIGHT)
+            .map(|_| menu.command.acquire_user_slot_for_test(other).unwrap())
+            .collect();
+        menu.burst(other, &["+a"]).await;
+        drop(menu.command.dispatch_guard());
+        // The real clock: only the oldest row has a lease to wait for.
+        for _ in 0..10 {
+            ok(menu.recovery.recover_once().await)?;
+        }
+        assert_eq!(menu.held(other), "a");
+        Ok(())
+    })
+    .await
+}
+
+/// Live dispatch and recovery work on the same rows at the same time.
+#[tokio::test]
+async fn live_and_recovery_race_keeps_order_and_applies_once() -> TestResult {
+    isolated(|pool| async move {
+        for exclusive in [false, true] {
+            let menu = Burst::new(pool.clone(), exclusive).await?;
+            menu.sequence
+                .store(if exclusive { 500 } else { 0 }, Ordering::Relaxed);
+            let member = MEMBER + 1000 * u64::from(exclusive);
+            let actions = ["+a", "-a", "+b", "+a", "-b", "+c", "-a", "+a"];
+            let live = async {
+                menu.burst(member, &actions).await;
+                menu.settle(100).await
+            };
+            let race = async {
+                for _ in 0..12 {
+                    menu.recovery.recover_once().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            };
+            let (settled, ()) = tokio::join!(live, race);
+            settled?;
+            for _ in 0..6 {
+                ok(menu.recovery.recover_once().await)?;
+            }
+            let want = if exclusive { "a" } else { "ac" };
+            assert_eq!(menu.held(member), want);
+            assert_eq!(writes(&menu), if exclusive { 9 } else { 8 });
+        }
         Ok(())
     })
     .await
