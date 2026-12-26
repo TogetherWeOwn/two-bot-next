@@ -438,3 +438,98 @@ async fn voice_startup_uses_dml_role_without_migration_ledger_access() {
         "DML-only voice startup must not attempt migrations"
     );
 }
+
+#[tokio::test]
+async fn voice_startup_failure_closes_voice_pool() {
+    let db = TestDb::new().await;
+    let url = database_guard::test_options().to_url_lossy();
+    let config = two_bot_core::Config {
+        discord_token: Some(two_bot_core::Secret::new("bad\ntoken".to_owned())),
+        database_url: Some(two_bot_core::Secret::new(url.to_string())),
+        listen_addr: "127.0.0.1:0".to_owned(),
+        guild_id: None,
+    };
+    let boot = crate::gateway::connect_voice_runtime(&config, true)
+        .await
+        .expect("voice pool connects before setup fails");
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(boot.pool())
+        .await
+        .expect("records voice pool backend pid");
+    let (_shutdown, latched) = tokio::sync::watch::channel(false);
+    let sink = crate::gateway::build_voice_runtime(Some(boot), latched).await;
+    assert!(sink.is_none(), "invalid voice setup must disable voice");
+
+    let mut remaining = 1_i64;
+    for _ in 0..250 {
+        remaining = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = $1")
+            .bind(pid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("reads pg_stat_activity");
+        if remaining == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    db.close().await;
+    assert_eq!(
+        remaining, 0,
+        "voice startup failure must close the voice pool backend (pid {pid})"
+    );
+}
+
+#[tokio::test]
+async fn voice_runtime_gives_back_its_idle_connections() {
+    let url = database_guard::test_options().to_url_lossy();
+    let config = two_bot_core::Config {
+        discord_token: Some(two_bot_core::Secret::new(TOKEN.to_owned())),
+        database_url: Some(two_bot_core::Secret::new(url.to_string())),
+        listen_addr: "127.0.0.1:0".to_owned(),
+        guild_id: None,
+    };
+    let boot = crate::gateway::connect_voice_runtime(&config, true)
+        .await
+        .expect("voice pool connects");
+    let pool = boot.pool().clone();
+    let (shutdown, latched) = tokio::sync::watch::channel(false);
+    let (sink, flush) = crate::gateway::build_voice_runtime(Some(boot), latched)
+        .await
+        .expect("voice runtime builds");
+
+    let all = || futures_util::future::try_join_all((0..5).map(|_| pool.acquire()));
+    let settles_at = async |size: u32| {
+        for _ in 0..500 {
+            if pool.size() == size && pool.num_idle() == size as usize - 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pool.size()
+    };
+
+    let mut burst = all().await.expect("acquire five connections");
+    let mut in_use = burst.pop().expect("five connections");
+    drop(burst);
+    assert_eq!(settles_at(5).await, 5, "one is in use and four are idle");
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    assert_eq!(settles_at(2).await, 2, "one is in use and one stays ready");
+    sqlx::query("SELECT 1")
+        .execute(&mut *in_use)
+        .await
+        .expect("in-use connection still works");
+    drop(in_use);
+
+    assert_eq!(
+        all().await.expect("regrow to five").len(),
+        5,
+        "the pool can grow again"
+    );
+    shutdown.send(true).expect("flush loop holds the receiver");
+    flush.await.expect("flush loop joins after shutdown");
+    drop(sink);
+    pool.close().await;
+}

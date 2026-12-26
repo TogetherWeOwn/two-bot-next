@@ -257,6 +257,7 @@ impl Context {
                 )
                 .await
                 .map_err(|_| ErrorClass::Database)?;
+                two_bot_core::database_pool::release_idle(db.pool(), 0);
                 Ok(db.pool().clone())
             })
             .await
@@ -405,9 +406,12 @@ pub async fn serve(
     let mut parked = Vec::new();
     let activation = BootActivation::from_config(config);
     if let Ok((token, url, guild)) = crate::gateway_prerequisites(config) {
-        registered.push(crate::settings_jobs::job(url));
+        registered.push(crate::settings_jobs::job_on(url, gateway.database.clone()));
         let rest = admission_pool(url).and_then(|pool| {
-            governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool)
+            let executor =
+                governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool.clone())?;
+            two_bot_core::database_pool::release_idle(&pool, 0);
+            Ok(executor)
         });
         match rest {
             Ok(rest) => {
@@ -589,6 +593,7 @@ fn retention_registration(
     };
     match crate::retention_jobs::pool_from_url(&url) {
         Ok(pool) => {
+            two_bot_core::database_pool::release_idle(&pool, 0);
             let heat = match (mode, crate::gateway_prerequisites(config)) {
                 (two_bot_cutover::retention::RetentionMode::Execute, Ok((_, _, guild))) => {
                     Some((pool.clone(), guild))
