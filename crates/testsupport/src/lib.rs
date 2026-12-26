@@ -1,5 +1,6 @@
 //! Dev-only disposable Postgres fixtures. Never depend on this crate at runtime.
 
+pub mod exhaustive;
 pub mod pipeline_integrity;
 
 use anyhow::{bail, Context, Result};

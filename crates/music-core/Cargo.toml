@@ -22,3 +22,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+two-bot-testsupport = { path = "../testsupport", version = "0.4.0" }
