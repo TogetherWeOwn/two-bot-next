@@ -610,20 +610,22 @@ async fn slow_joins(
 
 #[tokio::test(start_paused = true)]
 async fn room_access_replies_during_slow_joins() {
-    let (runtime, _, handle) = slow_joins(5, 0).await;
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    let started = tokio::time::Instant::now();
-    let reply = runtime
-        .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
-        .await;
-    assert!(
-        reply.is_some(),
-        "room access timed out after {:?}",
-        started.elapsed()
-    );
-    assert!(started.elapsed() < Duration::from_secs(2));
-    drop(runtime);
-    handle.await.unwrap();
+    for displays in [0, 230] {
+        let (runtime, _, handle) = slow_joins(5, displays).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let started = tokio::time::Instant::now();
+        let reply = runtime
+            .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
+            .await;
+        assert!(
+            reply.is_some(),
+            "room access with {displays} displays timed out after {:?}",
+            started.elapsed()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(runtime);
+        handle.await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
