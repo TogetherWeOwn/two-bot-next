@@ -485,6 +485,136 @@ fn staff_command(name: &str, id: &str) -> Interaction {
     .unwrap()
 }
 
+/// The entry button, clicked by a member at `at`.
+fn click_at(id: &str, member: u64, at: OffsetDateTime, seq: u64) -> Interaction {
+    let at_ms = (at.unix_timestamp_nanos() / 1_000_000) as u64;
+    let interaction = ((at_ms - 1_420_070_400_000) << 22) | (seq & 0x3f_ffff);
+    serde_json::from_value(json!({
+        "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
+        "id": interaction.to_string(), "token": format!("fixture-{seq}"), "type": 3, "version": 1,
+        "attachment_size_limit": 10485760, "guild_id": GUILD,
+        "channel": {"id": CHANNEL, "type": 0},
+        "member": {"permissions": "0", "roles": [], "deaf": false, "mute": false, "flags": 0,
+            "user": {"id": (FIRST_MEMBER + member).to_string(), "username": "member",
+                "discriminator": "0"}},
+        "data": {"custom_id": format!("gw:{id}"), "component_type": 2}
+    }))
+    .unwrap()
+}
+
+/// The entry button, clicked by a member right now.
+fn click(id: &str, member: u64) -> Interaction {
+    click_at(id, member, OffsetDateTime::now_utc(), member)
+}
+
+/// Clicks take turns with each other, with commands and with draws, so the turn
+/// of a click can come after the end.
+#[tokio::test]
+async fn a_click_before_the_end_counts_when_its_turn_comes_after_it() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("closing").await;
+    let in_time = click("closing", 1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let end = "UPDATE giveaways SET ends_at = clock_timestamp() WHERE id = 'closing'";
+    assert_eq!(world.run(end.into()).await, 1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let too_late = click("closing", 2);
+
+    let runtime = world.runtime();
+    runtime.enter(&in_time, "gw:closing").await;
+    runtime.enter(&too_late, "gw:closing").await;
+    let entries = store::list_entries(world.pool(), GUILD, "closing").await;
+    let mut members: Vec<_> = entries.unwrap().into_iter().map(|e| e.user_id).collect();
+    members.sort();
+    let expected = [FIRST_MEMBER, FIRST_MEMBER + 1].map(|member| member.to_string());
+    assert_eq!(members, expected);
+
+    assert!(world.tick().await);
+    assert_eq!(world.draws("closing").await[0].eligible_count, 2);
+    world.close().await;
+}
+
+/// Delayed clicks still consume the durable per-minute entry budget at
+/// processing time and keep processing time as `entered_at`.
+#[tokio::test]
+async fn delayed_clicks_keep_the_durable_entry_limit_across_restarts() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let member = (FIRST_MEMBER + 1).to_string();
+    let runtime = world.runtime();
+    let before = OffsetDateTime::now_utc();
+    for i in 0..10u64 {
+        let id = format!("delayed-budget-{i}");
+        world.giveaway(&id).await;
+        let open =
+            format!("UPDATE giveaways SET ends_at = now() + interval '1 hour' WHERE id = '{id}'");
+        assert_eq!(world.run(open).await, 1);
+        let delayed = OffsetDateTime::now_utc() - time::Duration::seconds(65);
+        let button = click_at(&id, 1, delayed, i + 1);
+        runtime.enter(&button, &format!("gw:{id}")).await;
+        store::cancel_audited(world.pool(), GUILD, &id, STAFF)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM giveaway_entries WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(GUILD)
+    .bind(&member)
+    .fetch_one(world.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 10);
+    let earliest: OffsetDateTime = sqlx::query_scalar(
+        "SELECT MIN(entered_at) FROM giveaway_entries WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(GUILD)
+    .bind(&member)
+    .fetch_one(world.pool())
+    .await
+    .unwrap();
+    assert!(
+        earliest >= before - time::Duration::seconds(30),
+        "entered_at must record processing time, got {earliest} (before {before})"
+    );
+
+    drop(runtime);
+    let restarted = world.runtime();
+    for (seq, id, at) in [
+        (11u64, "delayed-budget-10", OffsetDateTime::now_utc()),
+        (
+            12u64,
+            "delayed-budget-11",
+            OffsetDateTime::now_utc() - time::Duration::seconds(65),
+        ),
+    ] {
+        world.giveaway(id).await;
+        let open =
+            format!("UPDATE giveaways SET ends_at = now() + interval '1 hour' WHERE id = '{id}'");
+        assert_eq!(world.run(open).await, 1);
+        restarted
+            .enter(&click_at(id, 1, at, seq), &format!("gw:{id}"))
+            .await;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM giveaway_entries WHERE guild_id = $1 AND user_id = $2",
+        )
+        .bind(GUILD)
+        .bind(&member)
+        .fetch_one(world.pool())
+        .await
+        .unwrap();
+        assert_eq!(total, 10, "{id} must not exceed the durable limit");
+        let requests = world.rest.requests();
+        let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+        assert!(reply.contains("rate limit reached"), "{id}: {reply}");
+    }
+    world.close().await;
+}
+
 #[tokio::test]
 async fn one_tick_draws_edits_the_card_and_posts_the_winner() {
     let Some(world) = World::start().await else {

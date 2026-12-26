@@ -1035,6 +1035,21 @@ pub async fn admit_entry(
     standing: &crate::giveaway::MemberStanding,
     now: OffsetDateTime,
 ) -> Result<EntryAdmission, sqlx::Error> {
+    admit_entry_at(pool, guild_id, id, user_id, standing, now, now).await
+}
+
+/// Like [`admit_entry`], but checks the giveaway deadline against `clicked_at`
+/// while keeping processing time `now` for the rolling write budget and stored
+/// `entered_at`.
+pub async fn admit_entry_at(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    id: &str,
+    user_id: &str,
+    standing: &crate::giveaway::MemberStanding,
+    clicked_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Result<EntryAdmission, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let row: Option<GiveawayRow> =
         sqlx::query_as("SELECT * FROM giveaways WHERE guild_id = $1 AND id = $2 FOR UPDATE")
@@ -1046,7 +1061,7 @@ pub async fn admit_entry(
         return Ok(EntryAdmission::Closed);
     };
     if row.status != "open"
-        || row.ends_at <= now
+        || row.ends_at <= clicked_at
         || row.claim_token.is_some()
         || row.message_id == "pending"
     {
