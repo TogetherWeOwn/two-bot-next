@@ -361,6 +361,21 @@ class Findings(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertEqual(self.kinds(sql), expected)
 
+    def test_quoted_languages_and_execute_arguments(self):
+        drop = "ALTER TABLE events DROP COLUMN starts_at"
+        helper = f"pg_temp.run('{drop}')"
+        for sql in (
+            f'CREATE FUNCTION retire() RETURNS void LANGUAGE "plpgsql" AS $$ BEGIN {drop}; END $$;',
+            f'CREATE PROCEDURE retire() AS $$ BEGIN {drop}; END $$ LANGUAGE "plpgsql";',
+            f'CREATE FUNCTION retire() RETURNS trigger LANGUAGE "plpgsql" AS $$ BEGIN {drop}; RETURN NEW; END $$;',
+            f"DO $$ BEGIN EXECUTE 'SELECT $1' USING {helper}; END $$;",
+            f"DO $$ DECLARE n int; BEGIN EXECUTE 'SELECT $2' INTO n USING 1, {helper}; END $$;",
+            f"DO $$ DECLARE c refcursor; BEGIN OPEN c FOR EXECUTE 'SELECT $1' USING {helper}; END $$;",
+            f"DO $$ DECLARE r record; BEGIN FOR r IN EXECUTE 'SELECT $1' USING {helper} LOOP NULL; END LOOP; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [("drop", "starts_at")])
+
     def test_harmless_format_and_concat_uses_stay_accepted(self):
         for sql in (
             "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.events ALTER COLUMN recorded_at DROP DEFAULT', c.table_schema); END $$;",

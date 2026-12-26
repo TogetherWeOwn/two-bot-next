@@ -1107,6 +1107,15 @@ class StagedCommitTests(unittest.TestCase):
                 "[production-read-incompatible] drops, renames or tightens 'live_col'",
             ),
             (
+                'CREATE FUNCTION retire() RETURNS void LANGUAGE "plpgsql" AS $$ '
+                "BEGIN ALTER TABLE members DROP COLUMN live_col; END $$; SELECT retire();\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE 'SELECT $1' USING pg_temp.run('ALTER TABLE members DROP COLUMN live_col'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
                 "SELECT pg_temp.run('ALTER TABLE members DROP COLUMN live_col');\n",
                 "[production-read-incompatible] drops, renames or tightens 'live_col'",
             ),
