@@ -370,8 +370,14 @@ impl ContainmentPolicy {
             ..Default::default()
         };
         if handled.is_some() && max_heat >= self.heat_threshold {
-            burst.windows.push(window_entries(&available[peak]));
-        } else if let Some(ids) = prior {
+            let candidate = &available[peak];
+            if !prior.is_some_and(|ids| self.shares_handled_window(&events, ids, candidate)) {
+                burst.windows.push(window_entries(candidate));
+                return burst;
+            }
+            burst.heat = 0;
+        }
+        if let Some(ids) = prior {
             events.retain(|&(_, id, _)| ids.get(id).is_none_or(|entry| entry.group.is_some()));
             events.sort_unstable();
             if let Some(reassigned) = self.regroup(&events, ids, &trigger.event.audit_entry_id) {
@@ -379,6 +385,32 @@ impl ContainmentPolicy {
             }
         }
         burst
+    }
+
+    fn shares_handled_window(
+        &self,
+        events: &[WeightedEntry<'_>],
+        handled: &HashMap<String, HandledEntry>,
+        candidate: &[WeightedEntry<'_>],
+    ) -> bool {
+        let mut bounds = HashMap::new();
+        for &(time, id, _) in events {
+            if let Some(group) = handled.get(id).and_then(|entry| entry.group) {
+                let span = bounds
+                    .entry(group)
+                    .or_insert((candidate[0].0, candidate[candidate.len() - 1].0));
+                span.0 = span.0.min(time);
+                span.1 = span.1.max(time);
+            }
+        }
+        bounds
+            .values()
+            .any(|&(first, last)| self.fits_one_window(first, last))
+    }
+
+    /// Distinct audit IDs can still describe a single occurrence window.
+    fn fits_one_window(&self, first: i64, last: i64) -> bool {
+        i128::from(last) - i128::from(first) < i128::from(self.window_ms)
     }
 
     /// Taking the earliest qualifying end leaves the longest possible suffix
@@ -399,7 +431,7 @@ impl ContainmentPolicy {
         let mut heat = 0;
         for (right, &(at, _, weight)) in events.iter().enumerate() {
             heat += weight;
-            while i128::from(at) - i128::from(events[left].0) >= i128::from(self.window_ms) {
+            while !self.fits_one_window(events[left].0, at) {
                 heat -= events[left].2;
                 left += 1;
             }
@@ -418,6 +450,12 @@ impl ContainmentPolicy {
         }
         let trigger_heat = trigger_heat?;
         let heat = if groups.len() == replaced.len() + 1 {
+            if groups
+                .windows(2)
+                .any(|pair| self.fits_one_window(pair[0][0].0, pair[1][pair[1].len() - 1].0))
+            {
+                return None;
+            }
             trigger_heat
         } else if groups.len() == replaced.len() {
             // Moving a boundary must preserve each prior incident, even if
@@ -1684,6 +1722,32 @@ mod tests {
                 }
             }
             assert_eq!(starts, [61_600], "delayed={delayed}");
+        }
+    }
+
+    #[test]
+    fn disjoint_ids_still_need_separate_occurrence_windows() {
+        let policy = ContainmentPolicy::default();
+        for (last, expected) in [(59_999, 1), (60_000, 2)] {
+            for reversed in [false, true] {
+                let mut memory = UnrecordedContainment::default();
+                let mut starts = 0;
+                let mut times: [i64; 10] = [0, 100, 200, 300, 400, 500, 600, 700, 800, last];
+                if reversed {
+                    times.reverse();
+                }
+                for (i, at) in times.into_iter().enumerate() {
+                    let now = if i < 5 { 60_000 } else { 120_000 };
+                    let row = claimed(&at.to_string(), DestructiveAction::MemberBan, at);
+                    memory.remember_recorded(&row);
+                    let burst = memory.burst(&policy, &row, &[], now);
+                    if burst.heat >= policy.heat_threshold() {
+                        starts += 1;
+                        memory.mark_handled(burst);
+                    }
+                }
+                assert_eq!(starts, expected, "last={last}, reversed={reversed}");
+            }
         }
     }
 

@@ -837,13 +837,18 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
                 }
             }
         };
+        let delay_after = if delayed.is_empty() {
+            prompt.len()
+        } else {
+            prompt.len() + 1
+        };
         let entries = prompt
             .iter()
             .map(|&i| ban(i, EXECUTOR))
             .chain([ban(70, EXECUTOR + 1)])
             .chain(delayed.iter().map(|&offset| ban(offset, EXECUTOR)));
         run_mixed(
-            DelayedDelivery(prompt.len() as i64 + i64::from(prompt.len() == 9)),
+            DelayedDelivery(delay_after as i64),
             ContainmentStore::from_pool(db.pool.clone()),
             &mock,
             entries,
