@@ -684,6 +684,134 @@ async fn a_restart_between_two_posts_finishes_the_list() {
     world.close().await;
 }
 
+/// The restart comes while `/giveaway end` checks the members, days before the
+/// deadline or during a pause. Entries are closed from then on.
+#[tokio::test]
+async fn a_restart_during_giveaway_end_only_delays_the_winners() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    for status in ["open", "paused"] {
+        world.giveaway(status).await;
+        let early = format!(
+            "UPDATE giveaways SET ends_at = now() + interval '3 days', status = '{status}'
+              WHERE id = '{status}'"
+        );
+        assert_eq!(world.run(early).await, 1);
+        let now = OffsetDateTime::now_utc();
+        let claimed = store::claim_specific(world.pool(), GUILD, status, now, now, "end").await;
+        claimed.unwrap().unwrap();
+    }
+    assert!(world.tick().await);
+    assert_eq!(world.posts(), 0, "the command may still be running");
+
+    world.pass(601).await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(1), [2]);
+    for id in ["open", "paused"] {
+        assert_eq!(world.draws(id).await.len(), 1);
+        assert!(world.announced(id).await);
+    }
+    world.close().await;
+}
+
+/// A paused giveaway carrying a draw claim must refuse `/giveaway resume` so
+/// it cannot reopen days early and still be drawn by the next tick.
+#[tokio::test]
+async fn a_claimed_paused_giveaway_cannot_resume_and_instead_finishes_its_draw() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let runtime = world.runtime();
+    world.giveaway("paused-claim").await;
+    world
+        .run(
+            "UPDATE giveaways SET ends_at = now() + interval '6 days' WHERE id = 'paused-claim'"
+                .into(),
+        )
+        .await;
+    runtime
+        .command(&staff_command("pause", "paused-claim"))
+        .await;
+    let paused = store::get_giveaway(world.pool(), GUILD, "paused-claim")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused.status, "paused");
+    let now = OffsetDateTime::now_utc();
+    store::claim_specific(world.pool(), GUILD, "paused-claim", now, now, "end")
+        .await
+        .unwrap()
+        .unwrap();
+    world.pass(601).await;
+
+    runtime
+        .command(&staff_command("resume", "paused-claim"))
+        .await;
+    let requests = world.rest.requests();
+    let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(reply.contains("mid-draw"), "{reply}");
+    let still_claimed = store::get_giveaway(world.pool(), GUILD, "paused-claim")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_claimed.status, "paused");
+    assert!(still_claimed.claim_token.is_some());
+    let resume_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM automation_audit_log
+          WHERE guild_id = $1 AND action = 'giveaway.resume' AND target_key = 'paused-claim'",
+    )
+    .bind(GUILD)
+    .fetch_one(world.pool())
+    .await
+    .unwrap();
+    assert_eq!(resume_audits, 0);
+
+    assert!(world.tick().await);
+    assert_eq!(world.draws("paused-claim").await.len(), 1);
+    assert_eq!(world.posts(), 1);
+    assert!(world.announced("paused-claim").await);
+
+    // Control: once a transient claim is released, resume reopens normally.
+    world.giveaway("paused-free").await;
+    world
+        .run(
+            "UPDATE giveaways SET ends_at = now() + interval '6 days' WHERE id = 'paused-free'"
+                .into(),
+        )
+        .await;
+    runtime
+        .command(&staff_command("pause", "paused-free"))
+        .await;
+    let now = OffsetDateTime::now_utc();
+    store::claim_specific(world.pool(), GUILD, "paused-free", now, now, "transient")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        store::release_claim(world.pool(), GUILD, "paused-free", "transient", now)
+            .await
+            .unwrap()
+    );
+    runtime
+        .command(&staff_command("resume", "paused-free"))
+        .await;
+    let requests = world.rest.requests();
+    let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(reply.contains("Giveaway resumed."), "{reply}");
+    let reopened = store::get_giveaway(world.pool(), GUILD, "paused-free")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.status, "open");
+    assert!(reopened.claim_token.is_none());
+    assert!(world.tick().await);
+    assert!(world.tick().await);
+    assert!(world.draws("paused-free").await.is_empty());
+    assert_eq!(world.posts(), 1);
+    world.close().await;
+}
+
 #[tokio::test]
 async fn winners_wait_for_as_long_as_the_bot_may_not_post() {
     let Some(world) = World::start().await else {
