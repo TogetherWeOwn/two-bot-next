@@ -299,7 +299,7 @@ impl ContainmentPolicy {
         trigger: &ClaimedContainmentEvent,
         evidence: impl Iterator<Item = &'a ClaimedContainmentEvent>,
         now_ms: i64,
-        handled: Option<&HashMap<String, (i64, u64)>>,
+        handled: Option<&HashMap<String, HandledEntry>>,
     ) -> ContainmentBurst {
         if trigger.state != ContainmentEventState::Observe
             || handled.is_some_and(|ids| ids.contains_key(&trigger.event.audit_entry_id))
@@ -372,6 +372,7 @@ impl ContainmentPolicy {
         if handled.is_some() && max_heat >= self.heat_threshold {
             burst.windows.push(window_entries(&available[peak]));
         } else if let Some(ids) = prior {
+            events.retain(|&(_, id, _)| ids.get(id).is_none_or(|entry| entry.group.is_some()));
             events.sort_unstable();
             if let Some(reassigned) = self.regroup(&events, ids, &trigger.event.audit_entry_id) {
                 return reassigned;
@@ -385,12 +386,12 @@ impl ContainmentPolicy {
     fn regroup(
         &self,
         events: &[WeightedEntry<'_>],
-        handled: &HashMap<String, (i64, u64)>,
+        handled: &HashMap<String, HandledEntry>,
         trigger: &str,
     ) -> Option<ContainmentBurst> {
         let replaced: HashSet<_> = events
             .iter()
-            .filter_map(|&(_, id, _)| handled.get(id).map(|&(_, group)| group))
+            .filter_map(|&(_, id, _)| handled.get(id).and_then(|entry| entry.group))
             .collect();
         let mut groups = Vec::new();
         let mut trigger_heat = None;
@@ -559,6 +560,13 @@ pub struct ContainmentBurst {
     replaced: HashSet<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandledEntry {
+    at: i64,
+    /// Once any member expires, the remaining IDs stay used but cannot be reassigned.
+    group: Option<u64>,
+}
+
 /// Retained evidence from both storage paths and incidents that must not be persisted.
 ///
 /// Retention derives from [`ContainmentPolicy::retains_evidence`] so no
@@ -568,7 +576,7 @@ pub struct ContainmentBurst {
 pub struct UnrecordedContainment {
     events: Vec<ClaimedContainmentEvent>,
     incidents: Vec<ContainmentIncident>,
-    handled: HashMap<String, (i64, u64)>,
+    handled: HashMap<String, HandledEntry>,
     next_group: u64,
 }
 
@@ -580,18 +588,38 @@ impl UnrecordedContainment {
                 .is_some_and(|at| policy.retains_evidence(at, now_ms))
         });
         self.incidents.retain(|incident| incident.is_active(now_ms));
-        self.handled
-            .retain(|_, (at, _)| policy.retains_evidence(*at, now_ms));
+        let mut incomplete = HashSet::<u64>::new();
+        self.handled.retain(|_, entry| {
+            let keep = policy.retains_evidence(entry.at, now_ms);
+            if !keep {
+                incomplete.extend(entry.group);
+            }
+            keep
+        });
+        if !incomplete.is_empty() {
+            for entry in self.handled.values_mut() {
+                entry.group = entry.group.filter(|group| !incomplete.contains(group));
+            }
+        }
     }
 
     /// Only a started incident consumes evidence. Audit IDs are unique across guilds.
     pub fn mark_handled(&mut self, burst: ContainmentBurst) {
-        self.handled
-            .retain(|_, (_, group)| !burst.replaced.contains(group));
+        self.handled.retain(|_, entry| {
+            entry
+                .group
+                .is_none_or(|group| !burst.replaced.contains(&group))
+        });
         for window in burst.windows {
             self.next_group += 1;
             for (id, at) in window {
-                self.handled.insert(id, (at, self.next_group));
+                self.handled.insert(
+                    id,
+                    HandledEntry {
+                        at,
+                        group: Some(self.next_group),
+                    },
+                );
             }
         }
     }
@@ -1544,6 +1572,28 @@ mod tests {
                     [last, pair[0], 120_500],
                     "last={last}, pair={pair:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn surviving_entry_cannot_count_toward_a_new_incident() {
+        let policy = ContainmentPolicy::default();
+        let mut memory = UnrecordedContainment::default();
+        for at in [
+            2_996_i64, 2_997, 2_998, 2_999, 3_001, 62_997, 62_998, 62_999, 63_000,
+        ] {
+            let now = if at < 5_000 { 5_000 } else { at + 120_000 };
+            let ban = event(&at.to_string(), DestructiveAction::MemberBan, at);
+            let UnrecordedObservation::Observed(trigger) = memory.observe(&policy, ban, now) else {
+                panic!("expected fresh ban at {at}");
+            };
+            let burst = memory.burst(&policy, &trigger, &[], now);
+            if at == 3_001 {
+                assert_eq!(burst.heat, 5);
+                memory.mark_handled(burst);
+            } else if at == 63_000 {
+                assert_eq!(burst.heat, 4);
             }
         }
     }
