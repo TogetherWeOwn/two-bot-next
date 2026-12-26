@@ -435,28 +435,28 @@ impl Drop for UnsentStrict {
 
 struct HeldLane {
     key: two_bot_core::send_admission::TokenKey,
-    permit: std::sync::Mutex<UnsentStrict>,
-    until: Instant,
+    /// `None` once the time of the hold is over.
+    permit: std::sync::Mutex<Option<UnsentStrict>>,
 }
 
 impl HeldLane {
-    fn permit(&self) -> std::sync::MutexGuard<'_, UnsentStrict> {
+    fn permit(&self) -> std::sync::MutexGuard<'_, Option<UnsentStrict>> {
         self.permit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Keep the lane for the next call. After `until` it is given back instead.
+    /// Keep the lane for the next call. When the time is over it is given back instead.
     fn hold(&self, permit: AdmissionPermit) {
         let held = UnsentStrict(Some((permit, tokio::runtime::Handle::current())));
-        if Instant::now() < self.until {
-            *self.permit() = held;
+        if let Some(slot) = self.permit().as_mut() {
+            *slot = held;
         }
     }
 
-    /// A call that has the lane at this moment gives it back itself when it ends.
+    /// The time is over. A call that has the lane at this moment gives it back when it ends.
     fn give_back(&self) {
-        drop(self.permit().release());
+        drop(self.permit().take());
     }
 }
 
@@ -477,7 +477,8 @@ impl two_bot_core::send_admission::SendAdmission for HeldLane {
         '_,
         Result<AdmissionPermit, two_bot_core::send_admission::AdmissionError>,
     > {
-        let permit = self.permit().0.take().map(|(permit, _)| permit);
+        let held = self.permit().as_mut().and_then(|slot| slot.0.take());
+        let permit = held.map(|(permit, _)| permit);
         Box::pin(std::future::ready(
             permit.ok_or(two_bot_core::send_admission::AdmissionError::Blocked),
         ))
@@ -3581,8 +3582,7 @@ impl ActionExecutor {
         let held = admission.as_ref().zip(permit).map(|(admission, permit)| {
             let held = Arc::new(HeldLane {
                 key: admission.token_key().clone(),
-                permit: std::sync::Mutex::new(UnsentStrict(None)),
-                until,
+                permit: std::sync::Mutex::new(Some(UnsentStrict(None))),
             });
             held.hold(permit);
             let lane = Arc::downgrade(&held);
@@ -5740,6 +5740,15 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(given_back(), 2);
         assert!(lent.admit().await.is_err());
+
+        // The timer runs right before a read that ended in time gives its permit back.
+        let ready = executor.ready_delete("1", "2", false).await.unwrap();
+        let held = ready.held.clone().unwrap();
+        let read = LentLane(Arc::clone(&held)).admit().await.unwrap();
+        held.give_back();
+        read.complete(None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(given_back(), 3, "nothing would give it back later");
         assert_eq!(executor.requests(), 0, "nothing was sent");
     }
 
