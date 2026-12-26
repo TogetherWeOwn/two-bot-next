@@ -418,7 +418,7 @@ Some messages do not come back this way:
   these in `waiting` but not in `stored`.
 - A match is older than 15 minutes, or it is not among the oldest 3,000.
 - The author has left the server, so automod cannot read their roles.
-- A repeated message was stored by a build from before migration `0519`, which kept
+- A repeated message was stored by a build from before migration `0521`, which kept
   nothing about the earlier copies.
 
 If Discord does send one of these messages again, automod handles it then. However
