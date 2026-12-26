@@ -593,22 +593,19 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         received: tokio::time::Instant,
     ) -> bool {
-        // Include executor scheduling/HTTP in one receive-relative deadline,
-        // leaving margin below Discord's three-second limit. Never retry a defer
-        // that may have left. One that the busy send lane refused did not.
-        matches!(
-            tokio::time::timeout_at(
-                received + Duration::from_millis(2500),
-                self.executor.answer_interaction_since_receipt(
-                    interaction.id.get(),
-                    &interaction.token,
-                    &defer_ephemeral(),
-                    received,
-                ),
+        // Start an attempt only before the 2.5 s receipt cutoff, retrying only
+        // pre-wire lane refusals. Once sent, let the executor's moderation
+        // timeout finish it instead of cutting it off on the wire with the lane
+        // still held; never retry an attempt that may have reached Discord.
+        self.executor
+            .answer_interaction_since_receipt(
+                interaction.id.get(),
+                &interaction.token,
+                &defer_ephemeral(),
+                received,
             )
-            .await,
-            Ok(Ok(()))
-        )
+            .await
+            .is_ok()
     }
 
     pub async fn unconfirmed_interaction(
