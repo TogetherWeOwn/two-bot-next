@@ -560,3 +560,144 @@ fn scheduler_bounds_every_branch_across_all_reachable_orders() {
         );
     }
 }
+
+async fn slow_joins(
+    joins: u64,
+    displays: usize,
+) -> (
+    VoiceRuntime<Store, Http>,
+    Trace,
+    tokio::task::JoinHandle<()>,
+) {
+    let (live, store, mut http, trace) = fixture();
+    http.join_delay = Some(Duration::from_millis(300));
+    let mut worker = GuildRoomWorker::load(live.clone(), store, http)
+        .await
+        .unwrap();
+    let runtime = test_runtime(trace.clone());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let backpressure = ActorInboxBackpressure::default();
+    runtime.actors.lock().unwrap().insert(
+        GUILD,
+        GuildActor {
+            live,
+            tx,
+            backpressure: backpressure.clone(),
+        },
+    );
+    for member in MEMBER..MEMBER + joins {
+        assert!(runtime.voice_frame(GUILD, member, Some(CREATOR), Some(false), "room".to_owned()));
+    }
+    send_churn(&runtime.live_actor(GUILD).unwrap().tx, CHURN_BASE, displays);
+    let handle = tokio::spawn(async move {
+        run_actor_with_limits(
+            &mut worker,
+            rx,
+            Duration::from_millis(250),
+            ActorLimits::default(),
+            &backpressure,
+        )
+        .await;
+    });
+    (runtime, trace, handle)
+}
+
+#[tokio::test(start_paused = true)]
+async fn room_access_replies_during_slow_joins() {
+    let (runtime, _, handle) = slow_joins(5, 0).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let started = tokio::time::Instant::now();
+    let reply = runtime
+        .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
+        .await;
+    assert!(
+        reply.is_some(),
+        "room access timed out after {:?}",
+        started.elapsed()
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(runtime);
+    handle.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_during_slow_joins_finishes_only_the_in_flight_create() {
+    let (runtime, trace, handle) = slow_joins(5, 0).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(runtime);
+    let started = tokio::time::Instant::now();
+    handle.await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_millis(290));
+    assert!(trace.lock().unwrap().iter().any(|entry| entry == "create"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_joins_leave_inbox_capacity_for_the_next_member() {
+    let (runtime, trace, handle) = slow_joins(5, 0).await;
+    let actor = runtime.live_actor(GUILD).unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    for member_id in CHURN_BASE..CHURN_BASE + 256 {
+        assert!(actor.try_send_command(ActorCommand::Display {
+            member_id,
+            display: "display".to_owned(),
+        }));
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    let accepted = runtime.voice_frame(
+        GUILD,
+        MEMBER + 5,
+        Some(CREATOR),
+        Some(false),
+        "sixth".to_owned(),
+    );
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let dropped = actor.backpressure.overflow_dropped.load(Ordering::Relaxed);
+    let calls = trace.lock().unwrap().clone();
+    assert!(
+        accepted && dropped == 0,
+        "dropped {dropped}, calls {calls:?}"
+    );
+    assert!(calls.iter().any(|call| call.starts_with("move:305:")));
+    drop(actor);
+    drop(runtime);
+    handle.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_joins_keep_fifo_probe_latency_within_base() {
+    for (joins, displays, budget_ms) in [(0, 0, 0), (5, 0, 300), (5, 230, 2400)] {
+        for offset in [10, 25, 50, 75, 100, 125, 150, 200, 250] {
+            let (runtime, _, handle) = slow_joins(joins, displays).await;
+            tokio::time::sleep(Duration::from_millis(offset)).await;
+            let actor = runtime.live_actor(GUILD).unwrap();
+            let started = tokio::time::Instant::now();
+            assert!(runtime.voice_frame(
+                GUILD,
+                MEMBER + 6,
+                Some(CREATOR),
+                Some(false),
+                "new".to_owned()
+            ));
+            assert!(runtime.voice_frame(GUILD, MEMBER + 6, None, Some(false), String::new()));
+            let (reply, rx) = oneshot::channel();
+            actor
+                .tx
+                .send(ActorCommand::RoomAccess {
+                    actor_id: MEMBER,
+                    is_admin: false,
+                    page: PageArg::Missing,
+                    reply,
+                })
+                .unwrap();
+            rx.await.unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed <= Duration::from_millis(u64::saturating_sub(budget_ms, offset)),
+                "{joins} joins, {displays} displays, offset {offset} ms took {elapsed:?}"
+            );
+            drop(actor);
+            drop(runtime);
+            handle.await.unwrap();
+        }
+    }
+}
