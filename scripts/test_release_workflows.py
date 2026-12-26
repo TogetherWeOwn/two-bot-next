@@ -788,6 +788,94 @@ print(json.dumps({{"status": "ahead"}} if "/compare/" in path else {{"branch_pol
         self.assertLess(result.index(fetch), result.index(compare))
         self.assertIn('--restored "$RUNNER_TEMP/restored"', compare["run"])
 
+    def test_a_snapshot_outlives_the_wait_for_an_approval(self):
+        jobs = WORKFLOWS["deploy-production.yml"]["jobs"]
+        fetch = next(s for s in jobs["rollback"]["steps"] if s.get("id") == "snapshot")
+        (keep,) = [s for s in jobs["deploy"]["steps"] if s.get("with", {}).get("name") == fetch["with"]["name"]]
+        # A job may wait 30 days for its approval: https://docs.github.com/en/actions/reference/limits. This repository keeps artifacts for 90 at most.
+        self.assertTrue(30 < keep["with"]["retention-days"] <= 90)
+
+    def test_a_rollback_without_a_snapshot_passes_only_when_the_deploy_says_it_took_none(self):
+        """The deploy's output is empty when its runner was lost, or when nobody let it start."""
+        jobs = WORKFLOWS["deploy-production.yml"]["jobs"]
+        steps, deploy = jobs["rollback"]["steps"], jobs["deploy"]["steps"]
+        keep = next(i for i, s in enumerate(deploy) if s.get("name") == "Keep the rollback snapshot")
+        self.assertEqual(jobs["deploy"]["outputs"], {"snapshot": f"${{{{ steps.{deploy[keep]['id']}.outcome }}}}"})
+        self.assertTrue({"if", "continue-on-error"}.isdisjoint(deploy[keep]), "skipped only when a step before it stopped the job")
+        self.assertLess(keep, next(i for i, s in enumerate(deploy) if s.get("id") == "deploy"))
+        at = next(i for i, s in enumerate(steps) if s.get("id") == "snapshot")
+        refuse, later = steps[at + 1], steps[at + 2:]
+        self.assertEqual(set(refuse), {"name", "if", "run"}, "no ignored failure")
+        for fetched in ("success", "failure", "cancelled"):
+            for said in ("success", "failure", "cancelled", "", "skipped"):
+                facts = {"success": True, "failure": False, "cancelled": False, "steps.snapshot.outcome": fetched, "needs.deploy.outputs.snapshot": said}
+                with self.subTest(fetched=fetched, said=said):
+                    self.assertEqual(evaluate(refuse["if"], facts), fetched != "success" and said != "skipped")
+                    if fetched != "success":
+                        self.assertFalse(any(evaluate(s.get("if", "success()"), facts) for s in later))
+        with tempfile.TemporaryDirectory() as directory:
+            done = Shell(directory).run(refuse)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("::error::production is NOT rolled back", done.stdout)
+
+    def test_a_late_rollback_undoes_only_what_its_own_run_uploaded(self):
+        """The real step against a stand-in Cloudflare. The same commit can be a newer release or a changed secret."""
+        decide = step("deploy-production.yml", "rollback", "Decide whether the deploy changed production")
+        self.assertEqual(set(decide), {"name", "id", "if", "env", "run"}, "no ignored failure")
+        upload = step("deploy-production.yml", "deploy", "Deploy to production")["with"]["command"]
+        self.assertIn(f" --tag {decide['env']['UPLOAD']} ", upload)
+        self.assertEqual(decide["env"]["UPLOAD"], "run-${{ github.run_id }}")
+        image = lambda digit: f"registry.cloudflare.com/{'c' * 32}/app@sha256:{digit * 64}"  # noqa: E731
+        rollout = lambda digit, day, status="completed": {"id": f"r{day}", "created_at": f"2026-12-0{day}T00:00:00Z", "status": status,  # noqa: E731
+                                                          "target_configuration": {"image": image(digit)}}
+        before = {"has_previous": True, "worker": "bot", "application": "app", "application_id": "app-1", "serving_version": OLD, "serving_image": image("a")}
+        first, second = rollout("a", 1), rollout("b", 2)
+        whole = lambda version: [{"version_id": version, "percentage": 100}]  # noqa: E731
+        half = [{"version_id": v, "percentage": 50} for v in (OLD, NEW)]
+        cases = {
+            "this run's upload": (before, whole(NEW), {"workers/tag": "run-77"}, [first, second], "true"),
+            "this run's upload before its container": (before, whole(NEW), {"workers/tag": "run-77"}, [first], "true"),
+            "nothing changed": (before, whole(OLD), {}, [first], "false"),
+            "already restored with its image": (before, whole(OLD), {}, [first, second, rollout("a", 3)], "false"),
+            "a newer release": (before, whole(NEW), {"workers/tag": "run-78", "workers/message": SHA}, [first, second], None),
+            "a manual deploy of the same commit": (before, whole(NEW), {"workers/message": SHA}, [first, second], None),
+            "a version without annotations": (before, whole(NEW), None, [first, second], None),
+            "only the Worker went back": (before, whole(OLD), {}, [second, first], None),
+            "a container that is still rolling out": (before, whole(OLD), {}, [first, rollout("b", 2, "progressing")], None),
+            "split traffic": (before, half, {"workers/tag": "run-77"}, [first], None),
+            "Cloudflare does not answer": (before, None, {}, [first], None),
+            "no version to go back to": ({"has_previous": False, "worker": "bot", "application": "app"}, whole(NEW), {"workers/tag": "run-77"}, [first], None),
+            "a broken snapshot": ({}, whole(NEW), {"workers/tag": "run-77"}, [first], None),
+        }
+        for name, (snapshot, serves, annotations, rollouts, changed) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                shell = Shell(Path(directory) / "wrangler")
+                (shell.root / "snapshot").mkdir(parents=True)
+                (shell.root / "snapshot/production-rollback-snapshot.json").write_text(json.dumps(snapshot))
+                (Path(directory) / "scripts").mkdir()
+                (Path(directory) / "scripts/worker_container_rollback.py").write_text(f"""
+import json, os, sys
+sys.path[0] = {str(ROOT / "scripts")!r}
+del sys.modules["worker_container_rollback"]
+import worker_container_rollback as real
+def api(self, path):
+    answer = json.loads(os.environ["ANSWER"])
+    if answer["serves"] is None:
+        raise real.GateError("api_transport_failure")
+    if path == "/workers/scripts/bot/deployments":
+        return {{"deployments": [{{"versions": answer["serves"]}}]}}
+    if path.startswith("/containers/applications/app-1/rollouts?"):
+        return answer["rollouts"]
+    assert path == "/workers/scripts/bot/versions/" + answer["serves"][0]["version_id"], path
+    return {{"annotations": answer["annotations"]}}
+real.RollbackClient.api = api
+""")
+                done = shell.run(decide, UPLOAD="run-77", ANSWER=json.dumps({"serves": serves, "annotations": annotations, "rollouts": rollouts}))
+                said = (shell.root / "output").read_text() if (shell.root / "output").exists() else ""
+                self.assertEqual((done.returncode, said), (0, f"changed={changed}\n") if changed else (1, ""), done.stdout + done.stderr)
+                self.assertEqual("::error::production is NOT rolled back: " in done.stdout, changed is None)
+                self.assertNotIn("Traceback", done.stderr)
+
     def test_a_refused_rerun_leaves_no_trace_on_the_commit_or_in_production(self):
         """The refusal fails the job, and a later step that runs after a failure would write over what attempt 1 reported."""
         late = 0

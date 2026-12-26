@@ -661,7 +661,7 @@ def outcome(manifest, component, results, observed):
 def restored_worker(manifest, directory):
     """The Worker version and image that a rollback put back, when its own evidence names exactly what served before the deploy.
 
-    The job's colour proves nothing: it is also green when it found no snapshot or nothing to undo. Nor does the commit that
+    The job's colour proves nothing: it is also green when the deploy changed nothing. Nor does the commit that
     answers: a new build of the same commit gives the same answer."""
     try:
         before, after = (decode_json((Path(directory) / name).read_bytes()) for name in (RESTORE_SNAPSHOT, RESTORE_EVIDENCE))

@@ -70,7 +70,7 @@ class DeployProduction(unittest.TestCase):
         upload = next(s for s in self.deploy["steps"] if "upload-artifact" in s.get("uses", ""))
         download = next(s for s in jobs["rollback"]["steps"] if "download-artifact" in s.get("uses", ""))
         self.assertEqual(download["with"]["name"], upload["with"]["name"])
-        self.assertIs(download["continue-on-error"], True, "a deploy that stopped before its snapshot changed nothing")
+        self.assertIs(download["continue-on-error"], True, "the next step decides whether a missing snapshot is an error")
 
     def test_migrations_apply_before_the_deploy_job(self):
         jobs = self.workflow["jobs"]

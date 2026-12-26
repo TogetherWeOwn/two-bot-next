@@ -837,7 +837,7 @@ class Results(World):
                 self.rerun("bot", ran | {"rollback": "failure"}, first=ran, live=live, manifest=manifest, restored=restored)}
 
     def test_a_green_rollback_job_without_proof_is_never_rolled_back(self):
-        """No snapshot, or nothing to undo: the job is green and restored nothing. The same commit can also be a different build."""
+        """Nothing to undo: the job is green and restored nothing. The same commit can also be a different build."""
         worker, again = self.draft(["worker"]), self.draft(["worker"])
         again["components"]["worker"] |= {"baseline": self.source, "adds": []}
         for name, manifest, live in (("the previous commit answers", worker, self.baseline), ("the same commit was built again", again, self.source)):
@@ -845,6 +845,13 @@ class Results(World):
                 self.assertEqual(self.rollbacks(manifest, live), {"failed"})
                 self.assertEqual(self.rollbacks(manifest, live, Path(self.tmp.name) / "no-artifact"), {"failed"})
                 self.assertEqual(self.rollbacks(manifest, live, self.proof(live)), {"rolled_back"})
+
+    def test_a_rollback_whose_snapshot_expired_is_a_failure(self):
+        """Its job fails and leaves no proof, whatever production serves by then."""
+        ran = {"migrate_apply": "skipped", "deploy": "failure", "rollback": "failure"}
+        for live in (self.baseline, self.source, self.later, None):
+            with self.subTest(live=live):
+                self.assertEqual(self.rerun("bot", ran, live=live, manifest=self.draft(["worker"]), attempt="1"), "failed")
 
     def test_proof_of_anything_but_the_previous_version_and_image_is_no_proof(self):
         worker = self.draft(["worker"])

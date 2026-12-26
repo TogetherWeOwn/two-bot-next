@@ -170,8 +170,9 @@ could read the evidence). Treat `unverified` as unknown and look at production.
 
 `rolled_back` needs two things. The old commit answers again, and the rollback left proof that it put
 back the same Worker version and image that the snapshot recorded before the deploy. `observed.rollback`
-in the result names them. A green rollback job is no proof. It is also green when it found no snapshot
-or nothing to undo, and then the result is `failed`. Look at what production serves in that case.
+in the result names them. A green rollback job is no proof. It is also green when the deploy
+changed nothing, and then the result is `failed`. A rollback that cannot fetch its snapshot fails, and
+so does the result. Look at what production serves in both cases.
 
 The result is a report. It never decides what counts as live. Music reads that from Cloudflare, and an
 unreadable or unproven answer stops the promotion. So a red report cannot make an older release look
@@ -251,6 +252,9 @@ touch them. Do these steps in this order, from an account that agents cannot use
 4. Give `production`, `production-migrate-apply` and `production-backfill` the owner account as required
    reviewer, without admin bypass. Until then any workflow on `main` can read their secrets without
    calling the gate. Today the first two have only a branch policy.
+   From then on each job waits for its own review: a Worker release with migrations asks twice. **A rollback asks again,**
+   and production stays as the failed deploy left it until then. See
+   [A rollback that waits](production-deploy.md#a-rollback-that-waits).
 5. Add a tag ruleset for `v*` that only the owner can pass. `release.yml` very likely cannot be let
    through as it is, so this [stops publication](#the-pilot-leaves-publication-out).
 6. Create the key on the device:
