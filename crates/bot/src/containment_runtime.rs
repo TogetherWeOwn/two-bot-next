@@ -516,7 +516,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 Err(_) => error!("containment_store_failed: evidence not read"),
             }
         }
-        if heat < policy.heat_threshold() || self.blocked_unrecorded(&trigger, heat, now_ms) {
+        if heat < policy.heat_threshold() || self.blocked(&policy, &trigger, heat, now_ms) {
             return;
         }
         let incident = match self
@@ -543,6 +543,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 return;
             }
         };
+        self.unrecorded.mark_handled(&trigger.event);
         self.contain(&settings, &event, &incident, heat, now_ms)
             .await;
     }
@@ -576,7 +577,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
         let Some(executor_id) = trigger.event.executor_id.clone() else {
             return;
         };
-        if heat < policy.heat_threshold() || self.blocked_unrecorded(&trigger, heat, now_ms) {
+        if heat < policy.heat_threshold() || self.blocked(policy, &trigger, heat, now_ms) {
             return;
         }
         match self.store.blocker(&guild_id, &executor_id, now_ms).await {
@@ -604,6 +605,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             state: ContainmentIncidentState::Containing,
             cooldown_until_ms: now_ms.saturating_add(policy.window_ms()),
         };
+        self.unrecorded.mark_handled(&trigger.event);
         let completion = self.outcome(settings, &incident, heat, now_ms).await;
         incident.state = completion.outcome;
         self.unrecorded.record_incident(incident.clone(), now_ms);
@@ -630,17 +632,18 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             .occurrence_heat(policy, trigger, &stored, now_ms))
     }
 
-    /// Whether an incident that is only in memory blocks another one.
-    fn blocked_unrecorded(
+    fn blocked(
         &self,
+        policy: &ContainmentPolicy,
         trigger: &ClaimedContainmentEvent,
         heat: u64,
         now_ms: i64,
     ) -> bool {
         let executor = trigger.event.executor_id.as_deref().unwrap_or_default();
-        let blocked = self
-            .unrecorded
-            .blocks(&trigger.event.guild_id, executor, now_ms);
+        let blocked = self.unrecorded.already_handled(policy, &trigger.event)
+            || self
+                .unrecorded
+                .blocks(&trigger.event.guild_id, executor, now_ms);
         if blocked {
             error!(heat, "containment_alert_suppressed");
         }

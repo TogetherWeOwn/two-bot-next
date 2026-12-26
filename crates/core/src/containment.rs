@@ -290,6 +290,15 @@ impl ContainmentPolicy {
         evidence: &[ClaimedContainmentEvent],
         now_ms: i64,
     ) -> u64 {
+        self.heat_from_rows(trigger, evidence.iter(), now_ms)
+    }
+
+    fn heat_from_rows<'a>(
+        &self,
+        trigger: &ClaimedContainmentEvent,
+        evidence: impl Iterator<Item = &'a ClaimedContainmentEvent>,
+        now_ms: i64,
+    ) -> u64 {
         if trigger.state != ContainmentEventState::Observe
             || self.disposition(&trigger.event, now_ms).state != ContainmentEventState::Observe
         {
@@ -307,7 +316,6 @@ impl ContainmentPolicy {
         let upper = (at + window).min(i128::from(now_ms) + i128::from(CONTAINMENT_FUTURE_SKEW_MS));
         let mut seen = HashSet::new();
         let mut events: Vec<_> = evidence
-            .iter()
             .filter(|row| {
                 matches!(
                     row.state,
@@ -462,6 +470,13 @@ pub enum UnrecordedObservation {
     Duplicate,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandledBurst {
+    guild_id: String,
+    executor_id: String,
+    trigger_at_ms: i64,
+}
+
 /// In-memory containment evidence and incidents for audit entries that must not
 /// be persisted.
 ///
@@ -472,6 +487,7 @@ pub enum UnrecordedObservation {
 pub struct UnrecordedContainment {
     events: Vec<ClaimedContainmentEvent>,
     incidents: Vec<ContainmentIncident>,
+    handled: Vec<HandledBurst>,
 }
 
 impl UnrecordedContainment {
@@ -482,6 +498,34 @@ impl UnrecordedContainment {
                 .is_some_and(|at| policy.retains_evidence(at, now_ms))
         });
         self.incidents.retain(|incident| incident.is_active(now_ms));
+        self.handled
+            .retain(|burst| policy.retains_evidence(burst.trigger_at_ms, now_ms));
+    }
+
+    /// Processing cooldown can expire while a ban from the same burst is still fresh.
+    pub fn mark_handled(&mut self, trigger: &DestructiveAuditEvent) {
+        if let (Some(executor), Some(at)) = (&trigger.executor_id, trigger.occurred_at_ms) {
+            self.handled.push(HandledBurst {
+                guild_id: trigger.guild_id.clone(),
+                executor_id: executor.clone(),
+                trigger_at_ms: at,
+            });
+        }
+    }
+
+    #[must_use]
+    pub fn already_handled(
+        &self,
+        policy: &ContainmentPolicy,
+        trigger: &DestructiveAuditEvent,
+    ) -> bool {
+        self.handled.iter().any(|burst| {
+            burst.guild_id == trigger.guild_id
+                && trigger.executor_id.as_ref() == Some(&burst.executor_id)
+                && trigger.occurred_at_ms.is_some_and(|at| {
+                    at.abs_diff(burst.trigger_at_ms) < policy.window_ms().unsigned_abs()
+                })
+        })
     }
 
     pub fn observe(
@@ -540,13 +584,11 @@ impl UnrecordedContainment {
         stored_evidence: &[ClaimedContainmentEvent],
         now_ms: i64,
     ) -> u64 {
-        if stored_evidence.is_empty() {
-            return policy.occurrence_heat(trigger, &self.events, now_ms);
-        }
-        let mut combined = Vec::with_capacity(stored_evidence.len() + self.events.len());
-        combined.extend_from_slice(stored_evidence);
-        combined.extend_from_slice(&self.events);
-        policy.occurrence_heat(trigger, &combined, now_ms)
+        policy.heat_from_rows(
+            trigger,
+            stored_evidence.iter().chain(&self.events),
+            now_ms,
+        )
     }
 
     #[must_use]
@@ -1312,6 +1354,23 @@ mod tests {
         assert_eq!(memory.incident_count(), 1);
         assert!(!memory.blocks("guild", "exec-a", NOW + 60_000));
         assert!(memory.blocks("guild", "exec-b", NOW + 60_000));
+    }
+
+    #[test]
+    fn handled_burst_tracks_occurrence_time_after_cooldown() {
+        let policy = ContainmentPolicy::default();
+        let mut memory = UnrecordedContainment::default();
+        let ban = |at| event("late", DestructiveAction::MemberBan, at);
+        memory.mark_handled(&event("first", DestructiveAction::MemberBan, NOW + 400));
+        memory.prune(&policy, NOW + 62_000);
+        assert!(memory.already_handled(&policy, &ban(NOW + 500)));
+        assert!(memory.already_handled(&policy, &ban(NOW)));
+        assert!(!memory.already_handled(&policy, &ban(NOW + 60_400)));
+        let mut other = ban(NOW + 500);
+        other.executor_id = Some("other".into());
+        assert!(!memory.already_handled(&policy, &other));
+        memory.prune(&policy, NOW + 180_400);
+        assert!(!memory.already_handled(&policy, &ban(NOW + 500)));
     }
 
     mod proptest_unrecorded {
