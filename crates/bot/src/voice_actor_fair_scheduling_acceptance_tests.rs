@@ -469,10 +469,17 @@ fn scheduler_bounds_every_branch_across_all_reachable_orders() {
         let node = nodes[id];
         let picked = node.scheduler.next_turn(node.inbox_due, node.timer_due);
         if node.scheduler.complete_join_pair {
+            let expected = if node.inbox_due
+                && node.scheduler.inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS
+            {
+                ActorBranch::Inbox
+            } else {
+                ActorBranch::Dispatch
+            };
             assert_eq!(
                 picked,
-                Some(ActorBranch::Dispatch),
-                "join-pair priority move must run next"
+                Some(expected),
+                "only a bounded inbox drain may precede the move"
             );
         }
         if node.scheduler.maintenance_ready {
