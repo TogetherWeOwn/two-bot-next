@@ -9431,7 +9431,6 @@ async fn load_actor_worker<S: RoomPersistence, H: RoomWrites>(
 /// maintenance, or timer work. Exposed as the
 /// `two_bot_voice_actor_inbox_turn_bound` gauge.
 const VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS: u8 = 32;
-const VOICE_ACTOR_DISPATCH_BUDGET: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ActorBranch {
@@ -9445,7 +9444,6 @@ enum ActorBranch {
 struct ActorScheduler {
     next_branch: ActorBranch,
     inbox_turns: u8,
-    dispatch_turns: u8,
     dispatch_ready: bool,
     maintenance_ready: bool,
     complete_join_pair: bool,
@@ -9456,7 +9454,6 @@ impl ActorScheduler {
         Self {
             next_branch: ActorBranch::Inbox,
             inbox_turns: 0,
-            dispatch_turns: 0,
             dispatch_ready: false,
             maintenance_ready: false,
             complete_join_pair: false,
@@ -9510,14 +9507,9 @@ impl ActorScheduler {
 
     fn record_inbox(&mut self, accepted: bool) -> bool {
         self.dispatch_ready |= accepted;
-        // Interleaving inbox and dispatch must not replenish either budget.
-        // A fallback inbox turn starts a new round when no other work was ready.
-        if self.next_branch != ActorBranch::Inbox {
-            self.inbox_turns = 0;
-            self.dispatch_turns = 0;
-        }
         self.inbox_turns += 1;
         if self.inbox_turns >= VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS {
+            self.inbox_turns = 0;
             self.next_branch = ActorBranch::Dispatch;
             true
         } else {
@@ -9527,32 +9519,22 @@ impl ActorScheduler {
     }
 
     fn record_dispatch(&mut self, progressed: bool, join_pair_queued: bool) -> bool {
-        let was_join_pair = self.complete_join_pair;
         self.dispatch_ready = progressed;
-        self.complete_join_pair = progressed && join_pair_queued && !was_join_pair;
-        self.dispatch_turns += 1;
-        if !self.complete_join_pair
-            && (!progressed || self.dispatch_turns >= VOICE_ACTOR_DISPATCH_BUDGET)
-        {
-            self.inbox_turns = 0;
-            self.dispatch_turns = 0;
-            self.next_branch = ActorBranch::Maintenance;
-            return progressed;
-        }
-        // Check for commands and shutdown between writes. A priority move
-        // still precedes maintenance and timer work, even at the dispatch cap.
-        self.next_branch = if self.inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS {
+        self.inbox_turns = 0;
+        // Allow one bounded inbox drain before a priority move. Only that
+        // move can defer housekeeping, never a chain of unrelated creates.
+        self.complete_join_pair = progressed && join_pair_queued && !self.complete_join_pair;
+        self.next_branch = if self.complete_join_pair {
             ActorBranch::Inbox
         } else {
-            ActorBranch::Dispatch
+            ActorBranch::Maintenance
         };
-        false
+        progressed && !self.complete_join_pair
     }
 
     fn record_maintenance(&mut self) {
         self.maintenance_ready = false;
         self.inbox_turns = 0;
-        self.dispatch_turns = 0;
         self.next_branch = ActorBranch::Timer;
     }
 
@@ -9560,7 +9542,6 @@ impl ActorScheduler {
         self.dispatch_ready = has_pending_dispatch;
         self.maintenance_ready = true;
         self.inbox_turns = 0;
-        self.dispatch_turns = 0;
         self.next_branch = ActorBranch::Inbox;
     }
 }

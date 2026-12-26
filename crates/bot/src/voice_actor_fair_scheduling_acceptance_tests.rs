@@ -469,9 +469,7 @@ fn scheduler_bounds_every_branch_across_all_reachable_orders() {
         let node = nodes[id];
         let picked = node.scheduler.next_turn(node.inbox_due, node.timer_due);
         if node.scheduler.complete_join_pair {
-            let expected = if node.inbox_due
-                && node.scheduler.inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS
-            {
+            let expected = if node.inbox_due && node.scheduler.next_branch == ActorBranch::Inbox {
                 ActorBranch::Inbox
             } else {
                 ActorBranch::Dispatch
@@ -513,12 +511,13 @@ fn scheduler_bounds_every_branch_across_all_reachable_orders() {
     }
 
     let max_inbox = usize::from(VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS);
-    let max_dispatch = usize::from(VOICE_ACTOR_DISPATCH_BUDGET);
+    // A create and its move can each follow at most one inbox drain.
+    let pair = 2 * (max_inbox + 1);
     let limits = [
-        (ActorBranch::Inbox, max_dispatch + 3),
+        (ActorBranch::Inbox, 3),
         (ActorBranch::Dispatch, max_inbox + 2),
-        (ActorBranch::Maintenance, max_inbox + max_dispatch + 1),
-        (ActorBranch::Timer, max_inbox + max_dispatch + 2),
+        (ActorBranch::Maintenance, pair),
+        (ActorBranch::Timer, pair + 1),
     ];
 
     for (branch, expected_limit) in limits {
@@ -664,7 +663,16 @@ async fn slow_joins_leave_inbox_capacity_for_the_next_member() {
         accepted && dropped == 0,
         "dropped {dropped}, calls {calls:?}"
     );
-    assert!(calls.iter().any(|call| call.starts_with("move:305:")));
+    for member in MEMBER..MEMBER + 6 {
+        let prefix = format!("move:{member}:");
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.starts_with(&prefix))
+                .count(),
+            1
+        );
+    }
     drop(actor);
     drop(runtime);
     handle.await.unwrap();
