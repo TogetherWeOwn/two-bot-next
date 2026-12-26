@@ -361,6 +361,16 @@ class Findings(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertEqual(self.kinds(sql), expected)
 
+    def test_unreadable_nested_blocks_fail_closed(self):
+        for sql in (
+            "SELECT run('DO LANGUAGE other $x$ BEGIN NULL; END $x$');",
+            "SELECT mk('BEGIN PERFORM 1;');",
+            "SELECT mk('CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS unknown_body');",
+            r"CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS U&'BEGIN ALTER TABLE t DROP COLUMN a\0062; END';",
+        ):
+            with self.subTest(sql=sql):
+                self.assertIn("unreadable", [kind for kind, _ in self.kinds(sql)])
+
     def test_quoted_languages_and_execute_arguments(self):
         drop = "ALTER TABLE events DROP COLUMN starts_at"
         helper = f"pg_temp.run('{drop}')"

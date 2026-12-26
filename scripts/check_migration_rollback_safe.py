@@ -725,10 +725,14 @@ def parse_plpgsql(body):
 
 def do_block_body(stmt):
     """The body of a DO statement and its offset. Raises ValueError unless it is a plain PL/pgSQL block."""
-    literal = LITERAL_RE.search(stmt)
-    around = (stmt[: literal.start()] + " " + stmt[literal.end() :]).lower().split() if literal else []
-    body = literal_text(literal.group()) if literal and not literal.group().startswith('"') else None
-    if body is None or around not in (["do"], ["do", "language", "plpgsql"]):
+    language = r"""LANGUAGE\s*(?:plpgsql\b|"plpgsql"|'plpgsql')"""
+    prefix = re.match(rf"DO\b\s*({language})?\s*", stmt, re.I)
+    literal = LITERAL_RE.match(stmt, prefix.end()) if prefix else None
+    if not literal or literal.group().startswith('"'):
+        raise ValueError("it is not a plain PL/pgSQL block")
+    suffix = stmt[literal.end() :].strip()
+    body = literal_text(literal.group())
+    if body is None or (suffix and (prefix.group(1) or not re.fullmatch(language, suffix, re.I))):
         raise ValueError("it is not a plain PL/pgSQL block")
     return body, literal.start()
 
@@ -980,10 +984,9 @@ def _check_execute(statement, env, seen, pending, schema):
     if clauses:
         _scan_embedded_strings(clauses, pending, env=env, schema=schema)
     found = []
-    saw_unreadable = False
+    _scan_embedded_strings(expr, pending, env=env, schema=schema)
     for text in eval_text_variants(expr, env, schema, typed_unknowns=True):
         if UNKNOWN_TEXT in text or _has_unknown_inside_token(text):
-            saw_unreadable = True
             found.append(("unreadable", exec_label))
             filled = text.replace(UNKNOWN_TEXT, f"\n{UNKNOWN_IDENT}\n")
             pending.append((filled, False))
@@ -992,8 +995,6 @@ def _check_execute(statement, env, seen, pending, schema):
             found.extend(
                 _statement_findings(inner, seen, pending, from_execute=True, source_label=exec_label, strict=True)
             )
-    if saw_unreadable or re.search(r"\bCASE\b", mask_literals(expr), re.I):
-        _scan_embedded_strings(expr, pending, env=env, schema=schema)
     return found
 
 
@@ -1084,12 +1085,12 @@ def _plpgsql_findings(body, seen, pending, *, label, schema="public"):
     return found
 
 
-def _do_findings(statement, seen, pending, *, strict=True, schema="public"):
+def _do_findings(statement, seen, pending, *, schema="public"):
     label = shorten(statement)
     try:
         body, _ = do_block_body(statement)
     except ValueError:
-        return [("unreadable", label)] if strict else []
+        return [("unreadable", label)]
     return _plpgsql_findings(body, seen, pending, label=label, schema=schema)
 
 
@@ -1119,18 +1120,22 @@ def _create_routine_findings(statement, seen, pending, *, label, strict=True, sc
 
     body = None
     for as_kw in re.finditer(r"\bAS\b\s*", masked, re.I):
-        joined = ADJACENT_STRINGS_RE.match(statement, as_kw.end())
-        if joined:
-            body = eval_text(joined.group(), {}, schema)
-            if UNKNOWN_TEXT in body:
-                return [("unreadable", label)] if strict else []
-            break
-        lit = LITERAL_RE.match(statement, as_kw.end())
+        start = as_kw.end()
+        unicode_body = statement[start : start + 2].lower() == "u&"
+        if unicode_body:
+            start += 2
+        lit = ADJACENT_STRINGS_RE.match(statement, start) or LITERAL_RE.match(statement, start)
         if lit and not lit.group().startswith('"'):
-            body = literal_text(lit.group())
+            body = eval_text(lit.group(), {}, schema)
+            if UNKNOWN_TEXT in body:
+                return [("unreadable", label)]
+            if unicode_body and ("\\" in body or re.match(r"\s*UESCAPE\b", statement[lit.end() :], re.I)):
+                return [("unreadable", label)]
             break
     if body is None:
         _scan_embedded_strings(statement, pending, schema=schema)
+        if re.search(r"\bAS\b", masked):
+            return [("unreadable", label)]
         return []
     if lang == "plpgsql":
         return _plpgsql_findings(body, seen, pending, label=label, schema=schema)
@@ -1139,7 +1144,7 @@ def _create_routine_findings(statement, seen, pending, *, label, strict=True, sc
         return []
     if lang in ("c", "internal"):
         return []
-    found = [("unreadable", label)] if strict else []
+    found = [("unreadable", label)]
     pending.append((body, False))
     return found
 
@@ -1149,7 +1154,7 @@ def _statement_findings(statement, seen, pending, *, from_execute=False, source_
         return []
     label = source_label or shorten(statement)
     if re.match(r"^\s*DO\b", statement, re.I):
-        return _do_findings(statement, seen, pending, strict=strict, schema=schema)
+        return _do_findings(statement, seen, pending, schema=schema)
     if CREATE_ROUTINE.match(statement):
         return _create_routine_findings(statement, seen, pending, label=label, strict=strict, schema=schema)
     if re.match(r"^\s*DROP\b", statement, re.I):
@@ -1211,6 +1216,11 @@ def findings(sql):
         if key in seen:
             continue
         seen.add(key)
+        if not is_strict:
+            block = BLOCK_LABEL_RE.sub("", strip_sql_comments(text).lstrip())
+            if re.match(r"(?:BEGIN|DECLARE)\s+[^;\s]", block, re.I) and ";" in block:
+                found.extend(_plpgsql_findings(text, seen, pending, label=shorten(text)))
+                continue
         for statement in split_top_level_statements(text):
             found.extend(_statement_findings(statement, seen, pending, strict=is_strict))
     return list(dict.fromkeys(found))
