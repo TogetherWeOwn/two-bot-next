@@ -326,14 +326,131 @@ mod clocks {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum NextRunMode {
+        FromRun,
+        FromSlot,
+    }
+
+    trait AdvanceNextRun<Marker> {
+        fn advance(&self, slot: &str, ran_at: &str, interval: i64)
+            -> (Option<String>, NextRunMode);
+    }
+
+    impl<F: Fn(&str, i64) -> Option<String>> AdvanceNextRun<[(); 2]> for F {
+        fn advance(
+            &self,
+            _slot: &str,
+            ran_at: &str,
+            interval: i64,
+        ) -> (Option<String>, NextRunMode) {
+            (self(ran_at, interval), NextRunMode::FromRun)
+        }
+    }
+
+    impl<F: Fn(&str, &str, i64) -> Option<String>> AdvanceNextRun<[(); 3]> for F {
+        fn advance(
+            &self,
+            slot: &str,
+            ran_at: &str,
+            interval: i64,
+        ) -> (Option<String>, NextRunMode) {
+            (self(slot, ran_at, interval), NextRunMode::FromSlot)
+        }
+    }
+
+    fn advance_next<Marker, F: AdvanceNextRun<Marker>>(
+        f: F,
+        slot: &str,
+        ran_at: &str,
+        interval: i64,
+    ) -> (Option<String>, NextRunMode) {
+        f.advance(slot, ran_at, interval)
+    }
+
+    /// Works against both the two-argument `advance_next_run_iso(ran_at, interval)` on `main` and
+    /// the three-argument `advance_next_run_iso(slot, ran_at, interval)` from #3735.
     #[test]
     fn repeating_post_is_never_early_and_never_twice() {
+        let slot = 1_790_000_000_000u64;
+        let slot_iso = format_iso_ms(slot);
+        let (bad_run, mode) = advance_next(advance_next_run_iso, &slot_iso, "not-a-time", 3_600);
+        assert_eq!(bad_run, None);
+
         for interval in [3_600, 86_400, 604_800, 31_536_000] {
+            let interval_ms = interval as u64 * 1_000;
             for late in 0..=60_000u64 {
-                let ran_at = 1_790_000_000_000 + late;
-                let next = advance_next_run_iso(&format_iso_ms(ran_at), interval).expect("a time");
-                assert_eq!(parse_iso_ms(&next), Some(ran_at + interval as u64 * 1_000));
+                let ran_at = slot + late;
+                let (next, call_mode) = advance_next(
+                    advance_next_run_iso,
+                    &slot_iso,
+                    &format_iso_ms(ran_at),
+                    interval,
+                );
+                let next_ms = parse_iso_ms(&next.expect("a time")).expect("valid iso");
+                let expected = match call_mode {
+                    NextRunMode::FromRun => ran_at + interval_ms,
+                    NextRunMode::FromSlot => slot + interval_ms,
+                };
+                assert_eq!(next_ms, expected);
             }
+        }
+
+        for interval in [60, 3_600, 86_400, 604_800, 31_536_000] {
+            let interval_ms = interval as u64 * 1_000;
+            let half = interval_ms / 2;
+            for missed in [0u64, 1, 2, 5] {
+                for offset in [0, 1, half - 1, half, half + 1, interval_ms - 1] {
+                    let ran_at = slot + missed * interval_ms + offset;
+                    let (next, call_mode) = advance_next(
+                        advance_next_run_iso,
+                        &slot_iso,
+                        &format_iso_ms(ran_at),
+                        interval,
+                    );
+                    let next_ms = parse_iso_ms(&next.expect("a time")).expect("valid iso");
+                    match call_mode {
+                        NextRunMode::FromRun => assert_eq!(next_ms, ran_at + interval_ms),
+                        NextRunMode::FromSlot => {
+                            let expected_slots = if offset < half {
+                                missed + 1
+                            } else {
+                                missed + 2
+                            };
+                            assert_eq!((next_ms - slot) % interval_ms, 0);
+                            assert!(next_ms > ran_at + half);
+                            assert!(next_ms <= ran_at + interval_ms + half);
+                            assert_eq!(next_ms, slot + expected_slots * interval_ms);
+                        }
+                    }
+                }
+            }
+
+            let early_run = slot - 1_000;
+            let (early_next, _) = advance_next(
+                advance_next_run_iso,
+                &slot_iso,
+                &format_iso_ms(early_run),
+                interval,
+            );
+            let early_ms = parse_iso_ms(&early_next.expect("a time")).expect("valid iso");
+            let expected_early = match mode {
+                NextRunMode::FromRun => early_run + interval_ms,
+                NextRunMode::FromSlot => slot + interval_ms,
+            };
+            assert_eq!(early_ms, expected_early);
+
+            let ran_at = slot + 5_000;
+            let (fallback, _) = advance_next(
+                advance_next_run_iso,
+                "not-a-time",
+                &format_iso_ms(ran_at),
+                interval,
+            );
+            assert_eq!(
+                parse_iso_ms(&fallback.expect("a time")),
+                Some(ran_at + interval_ms)
+            );
         }
     }
 
