@@ -81,6 +81,8 @@ function fixtureGitEnv(overrides = null) {
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_COMMON_DIR;
+  delete env.CI;
+  delete env.GITHUB_ACTIONS;
   if (overrides) {
     Object.assign(env, overrides);
   }
@@ -609,7 +611,7 @@ def unsafe_gate() -> bool:
 `;
 
 test("repository passes pinned ruff, basedpyright, and rollback probe tests", () => {
-  const res = runLint(ROOT);
+  const res = runLint(ROOT, [], fixtureGitEnv({ CI: "true" }));
   assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
 });
 
@@ -2212,15 +2214,42 @@ test("forwarding helpers, comprehensions, map/literals/methods, valid guards, st
     writeFileSync(join(dir, "scripts", "staging_rollout.py"), stagingSrc, "utf8");
     git(dir, ["add", "scripts/staging_rollout.py"]);
 
-    // 6. Local full lint never rewrites .basedpyright/baseline.json when a baselined type error is fixed.
+    // 6. Local full lint (CI unset) never rewrites .basedpyright/baseline.json when a baselined
+    // type error is fixed, while CI=true refuses the outdated type baseline (exit 3).
     const baselinePath = join(dir, ".basedpyright", "baseline.json");
     const baselineBefore = readFileSync(baselinePath, "utf8");
     assert.ok(baselineBefore.includes("baselined_fix.py"), "expected baselined_fix.py in baseline.json");
     writeFileSync(join(dir, "scripts", "baselined_fix.py"), "def bad() -> int:\n    return 1\n", "utf8");
-    const localFull = runLint(dir);
-    assert.equal(localFull.status, 0, `local full lint failed after fixing type error: ${localFull.stdout}\n${localFull.stderr}`);
-    const baselineAfter = readFileSync(baselinePath, "utf8");
-    assert.equal(baselineAfter, baselineBefore, "local lint-python.sh must not mutate .basedpyright/baseline.json");
+
+    const localEnv = fixtureGitEnv();
+    delete localEnv.CI;
+    delete localEnv.GITHUB_ACTIONS;
+    const localFull = runLint(dir, [], localEnv);
+    assert.equal(
+      localFull.status,
+      0,
+      `local full lint failed after fixing type error: ${localFull.stdout}\n${localFull.stderr}`,
+    );
+    assert.equal(
+      readFileSync(baselinePath, "utf8"),
+      baselineBefore,
+      "local lint-python.sh must not mutate .basedpyright/baseline.json",
+    );
+
+    const ciEnv = fixtureGitEnv({ CI: "true" });
+    delete ciEnv.GITHUB_ACTIONS;
+    const ciFull = runLint(dir, [], ciEnv);
+    assert.equal(
+      ciFull.status,
+      3,
+      `CI full lint must exit 3 on outdated type baseline: ${ciFull.stdout}\n${ciFull.stderr}`,
+    );
+    assert.match(ciFull.stdout + ciFull.stderr, /baselined errors changed|--baselinemode=lock/);
+    assert.equal(
+      readFileSync(baselinePath, "utf8"),
+      baselineBefore,
+      "CI lint-python.sh must not mutate .basedpyright/baseline.json",
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

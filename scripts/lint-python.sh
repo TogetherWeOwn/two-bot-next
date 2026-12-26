@@ -208,6 +208,11 @@ run_checks() {
     full_mode=1
   fi
 
+  local bp_mode_args=()
+  if [[ ( -z "${CI:-}" || "${CI:-}" == "false" ) && ( -z "${GITHUB_ACTIONS:-}" || "${GITHUB_ACTIONS:-}" == "false" ) ]]; then
+    bp_mode_args=(--baselinemode=discard)
+  fi
+
   if [[ "$update_baseline" -eq 1 ]]; then
     (
       cd "$workdir"
@@ -263,13 +268,13 @@ run_checks() {
     (
       cd "$workdir"
       "$ruff_bin" check --no-cache -- .
-      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --baselinemode=discard
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" "${bp_mode_args[@]+"${bp_mode_args[@]}"}"
     )
     if [[ "$has_gh_py" -eq 1 ]]; then
       [[ -f "$workdir/.github/scripts/pyrightconfig.json" ]] || { echo "lint-python: missing .github/scripts/pyrightconfig.json" >&2; return 1; }
       (
         cd "$workdir/.github/scripts"
-        env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --baselinemode=discard
+        env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" "${bp_mode_args[@]+"${bp_mode_args[@]}"}"
       )
     fi
     if [[ "$has_any_py" -eq 1 ]]; then
@@ -303,13 +308,13 @@ run_checks() {
     cd "$workdir"
     "$ruff_bin" check --no-cache -- "$@"
     if [[ "${#other_py[@]}" -gt 0 ]]; then
-      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --baselinemode=discard "${other_py[@]}"
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" "${bp_mode_args[@]+"${bp_mode_args[@]}"}" "${other_py[@]}"
     fi
   )
   if [[ "${#gh_py[@]}" -gt 0 && -f "$workdir/.github/scripts/pyrightconfig.json" ]]; then
     (
       cd "$workdir/.github/scripts"
-      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" --baselinemode=discard "${gh_py[@]}"
+      env -u VIRTUAL_ENV -u CONDA_PREFIX node "$bp_entry" --pythonpath "$stdlib_py" "${bp_mode_args[@]+"${bp_mode_args[@]}"}" "${gh_py[@]}"
     )
   fi
   (
