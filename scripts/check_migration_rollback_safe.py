@@ -803,10 +803,16 @@ def plpgsql_constants(declarations, assigned, schema, *, typed_unknowns=False):
     return variables
 
 
-def plpgsql_executed_expr(text):
+def _execute_parts(text):
     expression = text[len("EXECUTE") :].strip()
     clause = _first_top_level(expression, "(?:USING|INTO)")
-    return expression[: clause.start()].strip() if clause else expression
+    if clause:
+        return expression[: clause.start()].strip(), expression[clause.start() :]
+    return expression, ""
+
+
+def plpgsql_executed_expr(text):
+    return _execute_parts(text)[0]
 
 
 def bare(name):
@@ -967,7 +973,11 @@ def _scan_embedded_strings(text, pending, *, env=None, schema="public"):
                 pending.append((variant, False))
 
 
-def _check_execute_expr(expr, env, exec_label, seen, pending, schema):
+def _check_execute(statement, env, seen, pending, schema):
+    exec_label = shorten(statement)
+    expr, clauses = _execute_parts(statement)
+    if clauses:
+        _scan_embedded_strings(clauses, pending, env=env, schema=schema)
     found = []
     saw_unreadable = False
     for text in eval_text_variants(expr, env, schema, typed_unknowns=True):
@@ -1032,7 +1042,7 @@ def _plpgsql_findings(body, seen, pending, *, label, schema="public"):
         found = [("unreadable", label)]
         for stmt in _fallback_plpgsql_statements(body):
             if re.match(r"EXECUTE\b", stmt, re.I):
-                found.extend(_check_execute_expr(plpgsql_executed_expr(stmt), {}, shorten(stmt), seen, pending, schema))
+                found.extend(_check_execute(stmt, {}, seen, pending, schema))
             else:
                 pending.append((stmt, False))
         return found
@@ -1046,21 +1056,15 @@ def _plpgsql_findings(body, seen, pending, *, label, schema="public"):
         for node in children:
             if node.kind == "statement":
                 if re.match(r"EXECUTE\b", node.text, re.I):
-                    exec_label = shorten(node.text)
-                    expr = plpgsql_executed_expr(node.text)
-                    found.extend(_check_execute_expr(expr, env, exec_label, seen, pending, schema))
+                    found.extend(_check_execute(node.text, env, seen, pending, schema))
                 elif open_exec := re.match(r"OPEN\s+.+?\s+FOR\s+(EXECUTE\b.*)$", node.text, re.I | re.S):
-                    exec_label = shorten(open_exec.group(1))
-                    expr = plpgsql_executed_expr(open_exec.group(1))
-                    found.extend(_check_execute_expr(expr, env, exec_label, seen, pending, schema))
+                    found.extend(_check_execute(open_exec.group(1), env, seen, pending, schema))
                 else:
                     found.extend(_statement_findings(node.text, seen, pending, strict=True, env=env, schema=schema))
             elif node.kind == "loop":
                 dyn_loop = re.match(r"FOR\s+.+?\s+IN\s+(EXECUTE\b.*)$", node.text, re.I | re.S)
                 if dyn_loop:
-                    exec_label = shorten(dyn_loop.group(1))
-                    expr = plpgsql_executed_expr(dyn_loop.group(1))
-                    found.extend(_check_execute_expr(expr, env, exec_label, seen, pending, schema))
+                    found.extend(_check_execute(dyn_loop.group(1), env, seen, pending, schema))
                 else:
                     _scan_embedded_strings(node.text, pending, env=env, schema=schema)
                 rows = plpgsql_literal_rows(node.text, env, assigned, schema)
@@ -1097,14 +1101,18 @@ def _create_routine_findings(statement, seen, pending, *, label, strict=True, sc
         return []
 
     lang = ""
-    lang_kw = re.search(r"\bLANGUAGE\b", masked, re.I)
-    if lang_kw:
-        lang_val = re.match(r"\s*('[^']*'|[A-Za-z_]\w*)", statement[lang_kw.end() :])
-        if lang_val:
-            lang = lang_val.group(1).strip("'").lower()
+    for lang_kw in re.finditer(r"\bLANGUAGE\b", masked, re.I):
+        value = statement[lang_kw.end() :].lstrip()
+        if literal := LITERAL_RE.match(value):
+            token = literal.group()
+            lang = token[1:-1].lower() if token.startswith('"') else (literal_text(token) or "").lower()
+            break
+        if name := re.match(IDENT, value):
+            lang = name.group().lower()
+            break
 
     body = None
-    for as_kw in re.finditer(r"\bAS\s+", masked, re.I):
+    for as_kw in re.finditer(r"\bAS\b\s*", masked, re.I):
         lit = LITERAL_RE.match(statement, as_kw.end())
         if lit and not lit.group().startswith('"'):
             body = literal_text(lit.group())
@@ -1153,6 +1161,7 @@ def _statement_findings(statement, seen, pending, *, from_execute=False, source_
                 found.append(("unreadable", label))
         return found
     if re.match(r"^\s*ALTER\b", statement, re.I):
+        _scan_embedded_strings(statement, pending, env=env, schema=schema)
         if re.match(r"^\s*ALTER\s+TABLE\b", statement, re.I):
             return _alter_table_findings(statement, label, strict=strict)
         found = []
