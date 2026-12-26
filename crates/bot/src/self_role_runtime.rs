@@ -1267,12 +1267,14 @@ impl SelfRoleRuntime {
         request: &SelfRoleRequest,
         panel: &SelfRolePanel,
         revision: i64,
+        dry_run: bool,
         replaced: Option<&str>,
     ) -> Result<Option<String>, RuntimeError> {
         store_io(self.store.enqueue_reaction(
             &Self::request_audit(request, panel),
             revision,
             panel.exclusive,
+            dry_run,
             replaced,
         ))
         .await
@@ -1319,6 +1321,13 @@ impl SelfRoleRuntime {
         panel: &SelfRolePanel,
         limit: usize,
     ) -> Result<Vec<RecoverableAudit>, RuntimeError> {
+        if panel.mode == PanelMode::Reaction && !panel.exclusive {
+            store_io(
+                self.store
+                    .retire_superseded_reactions(&self.guild_id, &panel.id, limit),
+            )
+            .await?;
+        }
         store_io(self.store.recoverable_audits(
             &self.guild_id,
             &panel.id,

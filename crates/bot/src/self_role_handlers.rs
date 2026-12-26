@@ -469,7 +469,13 @@ impl SelfRoleService {
         let revision = snapshot.as_ref().map_or(0, |snapshot| snapshot.revision());
         match self
             .runtime
-            .enqueue_reaction(&input.request, &input.panel, revision, replaced)
+            .enqueue_reaction(
+                &input.request,
+                &input.panel,
+                revision,
+                self.dry_run,
+                replaced,
+            )
             .await
         {
             Ok(Some(order)) => {
@@ -611,7 +617,7 @@ impl SelfRoleService {
                 return SelfRoleResult::Pending;
             }
         };
-        let result = if self.dry_run {
+        let result = if self.dry_run || prepared.event.dry_run {
             self.runtime
                 .settle_dry_run(&mut prepared, panel)
                 .await

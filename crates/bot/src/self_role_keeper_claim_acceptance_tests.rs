@@ -131,6 +131,7 @@ fn event_claim(renew_after_ms: u64) -> EventClaim {
         token: Secret::new(EVENT_SENTINEL.to_owned()),
         generation: 1,
         recovered: false,
+        dry_run: false,
         intent_initialized: true,
         compensating: false,
         exchange_pending: false,
