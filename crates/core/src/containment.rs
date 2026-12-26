@@ -456,40 +456,44 @@ impl ContainmentPolicy {
             .iter()
             .filter_map(|&(_, id, _)| handled.get(id).and_then(|entry| entry.group))
             .collect();
-        let mut groups = Vec::new();
-        let mut trigger_group = None;
+        let mut reservations = Vec::new();
         let mut left = 0;
         let mut heat = 0;
-        let mut right = 0;
-        while right < events.len() {
-            let (at, _, weight) = events[right];
-            right += 1;
+        for (right, &(at, _, weight)) in events.iter().enumerate() {
             heat += weight;
             while !self.fits_one_window(events[left].0, at) {
                 heat -= events[left].2;
                 left += 1;
             }
-            if heat < self.heat_threshold {
-                continue;
+            if heat >= self.heat_threshold {
+                reservations.push(left..right + 1);
+                left = right + 1;
+                heat = 0;
             }
-            // Only earlier groups need to reserve a suffix. The final group
-            // needs its full span, including a trigger past the threshold.
-            if groups.len() == replaced.len() {
-                while right < events.len() && self.fits_one_window(events[left].0, events[right].0)
-                {
-                    heat += events[right].2;
-                    right += 1;
+        }
+
+        // A correction must leave spare entries available for a future burst.
+        // For an additional burst, include each qualifying end up to the next reservation.
+        let mut groups = Vec::new();
+        let mut trigger_group = None;
+        for (index, range) in reservations.iter().enumerate() {
+            let mut end = range.end;
+            if reservations.len() > replaced.len() {
+                let limit = reservations
+                    .get(index + 1)
+                    .map_or(events.len(), |next| next.start);
+                while end < limit && self.fits_one_window(events[range.start].0, events[end].0) {
+                    end += 1;
                 }
             }
-            let group = &events[left..right];
+            let group = &events[range.start..end];
             if group.iter().any(|&(_, id, _)| id == trigger) {
+                let heat = group.iter().map(|&(_, _, weight)| weight).sum();
                 trigger_group = Some((groups.len(), heat));
                 groups.push(group);
             } else if group.iter().any(|&(_, id, _)| handled.contains_key(id)) {
                 groups.push(group);
             }
-            left = right;
-            heat = 0;
         }
         let (trigger_index, trigger_heat) = trigger_group?;
         let additional = groups.len() == replaced.len() + 1;
