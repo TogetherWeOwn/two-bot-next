@@ -456,7 +456,10 @@ jobs:
           # mostly wait too, so more of them run at once than there are cores.
           renewals=self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals
           tests --bin two-bot "$renewals"
-          RUST_TEST_THREADS=16 tests --lib --bins -- --skip "$renewals" \
+          # Voice takeovers can push the shared program past its 900-second limit.
+          visits=gateway_tests::voice_visits::
+          tests --bin two-bot "$visits"
+          RUST_TEST_THREADS=16 tests --lib --bins -- --skip "$renewals" --skip "$visits" \
             --skip ticket_runtime::cursor_budget --skip settings_jobs::tests::ops_overrides_acceptance_tests::
           tests --bin two-bot settings_jobs::tests::ops_overrides_acceptance_tests:: -- --test-threads=1
 
