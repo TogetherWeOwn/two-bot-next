@@ -416,11 +416,26 @@ impl ContainmentPolicy {
             left = right + 1;
             heat = 0;
         }
-        if groups.len() != replaced.len() + 1 {
+        let trigger_heat = trigger_heat?;
+        let heat = if groups.len() == replaced.len() + 1 {
+            trigger_heat
+        } else if groups.len() == replaced.len() {
+            // Moving a boundary must preserve each prior incident, even if
+            // there is no additional incident to start yet.
+            let mut covered = HashSet::new();
+            for group in &groups {
+                let prior = group
+                    .iter()
+                    .filter_map(|&(_, id, _)| handled.get(id)?.group)
+                    .find(|id| !covered.contains(id))?;
+                covered.insert(prior);
+            }
+            0
+        } else {
             return None;
-        }
+        };
         Some(ContainmentBurst {
-            heat: trigger_heat?,
+            heat,
             windows: groups.into_iter().map(window_entries).collect(),
             replaced,
         })
@@ -552,7 +567,7 @@ fn window_entries(rows: &[WeightedEntry<'_>]) -> Vec<(String, i64)> {
         .collect()
 }
 
-/// Peak heat and the proposed allocation of evidence if the incident starts.
+/// Heat and the evidence allocation for an incident or a correction to prior windows.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ContainmentBurst {
     pub heat: u64,
@@ -603,7 +618,7 @@ impl UnrecordedContainment {
         }
     }
 
-    /// Only a started incident consumes evidence. Audit IDs are unique across guilds.
+    /// Assign evidence to incidents that have already started.
     pub fn mark_handled(&mut self, burst: ContainmentBurst) {
         self.handled.retain(|_, entry| {
             entry
@@ -683,11 +698,29 @@ impl UnrecordedContainment {
         stored_evidence: &[ClaimedContainmentEvent],
         now_ms: i64,
     ) -> u64 {
-        self.burst(policy, trigger, stored_evidence, now_ms).heat
+        self.candidate(policy, trigger, stored_evidence, now_ms)
+            .heat
     }
 
+    /// Save a correction to already handled windows before any of their IDs
+    /// expire. A new incident still needs the worker's cooldown and store checks.
     #[must_use]
     pub fn burst(
+        &mut self,
+        policy: &ContainmentPolicy,
+        trigger: &ClaimedContainmentEvent,
+        stored_evidence: &[ClaimedContainmentEvent],
+        now_ms: i64,
+    ) -> ContainmentBurst {
+        let candidate = self.candidate(policy, trigger, stored_evidence, now_ms);
+        if !candidate.windows.is_empty() && candidate.windows.len() == candidate.replaced.len() {
+            self.mark_handled(candidate);
+            return ContainmentBurst::default();
+        }
+        candidate
+    }
+
+    fn candidate(
         &self,
         policy: &ContainmentPolicy,
         trigger: &ClaimedContainmentEvent,
