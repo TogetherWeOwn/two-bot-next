@@ -521,7 +521,7 @@ impl GiveawayRuntime {
         };
         let clicked = clicked_at(interaction, now);
         let admission =
-            store::admit_entry(&self.pool, &guild, id, actor, &standing, clicked).await?;
+            store::admit_entry_at(&self.pool, &guild, id, actor, &standing, clicked, now).await?;
         Ok(match admission {
             EntryAdmission::Entered => {
                 let row = store::get_giveaway(&self.pool, &guild, id).await?;
