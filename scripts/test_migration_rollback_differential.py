@@ -37,8 +37,13 @@ def destructive_sql():
         "'ALTER TABLE events ADD COLUMN z int DEFAULT ' || n + 1 || ', DROP COLUMN starts_at'",
     ):
         yield f"DO $$ BEGIN EXECUTE {expr}; END $$;"
-        if "n + 1" not in expr:
-            yield f"SELECT run({expr});"
+        yield f"SELECT run({expr}) FROM (VALUES (3)) t(n);"
+    for name in ("current_setting('my.table')", "quote_ident(t)"):
+        arg = f"'ALTER TABLE ' || {name} || ' DROP COLUMN starts_at'"
+        yield f"SELECT run({arg});"
+        yield f"DO $$ BEGIN EXECUTE format('SELECT %L', run({arg})); END $$;"
+        yield f"SELECT mk('BEGIN ALTER TABLE ' || {name} || ' DROP COLUMN starts_at; END');"
+    yield f"SELECT run('BEGIN TRANSACTION; {DROP}; COMMIT');"
     for target in ('"v"', 'blk.v', '"blk"."v"'):
         yield f"""DO $$ <<blk>> DECLARE v text := 'SELECT 1'; BEGIN {target} := '{DROP}'; EXECUTE v; END $$;"""
     yield f"CREATE FUNCTION f() RETURNS void LANGUAGE sql AS 'SELECT 1;'\n '{DROP}'; SELECT f();"
@@ -95,6 +100,8 @@ def compare(base, previous):
     for sql in sorted(set(cases) - caught[2]):
         print("Missed:", sql)
     safe = (
+        "SELECT run('BEGIN TRANSACTION; SELECT 1; COMMIT');",
+        "SELECT run('BEGIN WORK; SELECT 1; COMMIT');",
         "DO $$ BEGIN EXECUTE 'SELECT 1 -- ' || 'ALTER TABLE events DROP COLUMN starts_at'; END $$;",
         "DO $$ BEGIN EXECUTE '-- note' || concat('ALTER TABLE events DROP COLUMN starts_at'); END $$;",
         "DO $$ BEGIN EXECUTE 'ALTER TABLE events ADD COLUMN z text NOT NULL ' || format('DEFAULT %L', w); END $$;",

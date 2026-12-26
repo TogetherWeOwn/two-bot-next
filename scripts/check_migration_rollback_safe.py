@@ -960,22 +960,22 @@ def _scan_embedded_strings(text, pending, *, env=None, schema="public"):
         pieces = [literal_text(m.group()) for m in LITERAL_RE.finditer(joined.group())]
         if pieces and all(piece is not None for piece in pieces):
             pending.append(("".join(pieces), False))
+
+    def queue_variants(expr):
+        for variant in eval_text_variants(expr, env, schema, typed_unknowns=True):
+            # Preserve the surrounding SQL even when a value or table name is dynamic.
+            pending.append((variant.replace(UNKNOWN_TEXT, f"\n{UNKNOWN_IDENT}\n"), False))
+
     masked = mask_literals(text)
     for call in EMBEDDED_CALL_RE.finditer(masked):
         _, end = extract_balanced_parens(text, call.end() - 1)
-        expr = text[call.start() : end]
-        for variant in eval_text_variants(expr, env, schema, typed_unknowns=True):
-            filled = variant.replace(UNKNOWN_TEXT, f"\n{UNKNOWN_IDENT}\n")
-            pending.append((filled, False))
+        queue_variants(text[call.start() : end])
     pos = 0
     while (concat_pos := masked.find("||", pos)) != -1:
         expr, end = _extract_concat_expr(text, masked, concat_pos)
         pos = max(end, concat_pos + 2)
-        if not expr:
-            continue
-        for variant in eval_text_variants(expr, env, schema, typed_unknowns=True):
-            if UNKNOWN_TEXT not in variant:
-                pending.append((variant, False))
+        if expr:
+            queue_variants(expr)
 
 
 def _check_execute(statement, env, seen, pending, schema):
@@ -985,7 +985,9 @@ def _check_execute(statement, env, seen, pending, schema):
         _scan_embedded_strings(clauses, pending, env=env, schema=schema)
     found = []
     variants = eval_text_variants(expr, env, schema, typed_unknowns=True)
-    parts = [expr] if any(UNKNOWN_TEXT in text for text in variants) else _split_at(expr, mask_case_and_nested(expr), r"\|\|")
+    parts = [expr]
+    if all(UNKNOWN_TEXT not in text for text in variants):
+        parts = _split_at(expr, mask_case_and_nested(expr), r"\|\|")
     for part in parts:
         # A literal fragment can be a comment or an incomplete clause in the joined SQL.
         # Calls inside a fragment still run, even if their result is never used.
@@ -1229,7 +1231,7 @@ def findings(sql):
         seen.add(key)
         if not is_strict:
             block = BLOCK_LABEL_RE.sub("", strip_sql_comments(text).lstrip())
-            if re.match(r"(?:BEGIN|DECLARE)\s+[^;\s]", block, re.I) and ";" in block:
+            if re.match(r"(?:BEGIN(?!\s+(?:TRANSACTION|WORK)\b)|DECLARE)\s+[^;\s]", block, re.I) and ";" in block:
                 found.extend(_plpgsql_findings(text, seen, pending, label=shorten(text)))
                 continue
         for statement in split_top_level_statements(text):

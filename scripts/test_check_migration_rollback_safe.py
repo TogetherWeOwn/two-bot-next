@@ -361,6 +361,13 @@ class Findings(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertEqual(self.kinds(sql), expected)
 
+    def test_review_corpus_refuses_live_drops(self):
+        from test_migration_rollback_differential import destructive_sql, refused
+
+        for sql in dict.fromkeys(destructive_sql()):
+            with self.subTest(sql=sql):
+                self.assertTrue(refused(self.kinds(sql)))
+
     def test_unreadable_nested_blocks_fail_closed(self):
         for sql in (
             "SELECT run('DO LANGUAGE other $x$ BEGIN NULL; END $x$');",
