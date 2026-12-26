@@ -533,3 +533,50 @@ async fn everyone_else_keeps_their_seat() {
         bot.finish().await;
     }
 }
+
+/// A member whose return event was missed confirms their seat by selecting
+/// their existing role again before the sweep runs.
+#[tokio::test]
+async fn returning_member_reselecting_same_role_keeps_their_seat() {
+    let bot = Fixture::new(Some(CARD)).await;
+    let pool = bot.db.pool();
+    save_join(pool).await;
+    bot.restart(NOW).await;
+    let original = store::list_lfg_signups(pool, POST).await.unwrap()[0]
+        .joined_at
+        .clone();
+    server_event(pool, GUILD, "member_leave", MEMBER, LEFT).await;
+
+    // A stale replay at or before the leave must not defeat it.
+    let stale = store::signup_lfg(pool, GUILD, POST, "tank", MEMBER, LEFT)
+        .await
+        .unwrap();
+    assert_eq!(stale, SignupOutcome::Joined);
+    assert_eq!(
+        store::list_lfg_signups(pool, POST).await.unwrap()[0].joined_at,
+        original
+    );
+
+    // Selecting the same role after the leave renews the seat.
+    let executor = governed(pool, bot.rest.origin());
+    let reply = LfgInteractions::new(pool.clone())
+        .execute(&executor, join(), GUILD, MEMBER, CLICK, BOT.parse().unwrap())
+        .await;
+    assert_eq!(reply.unwrap(), "LFG joined.");
+    let _ = bot.edits();
+
+    let edits = bot.restart(NOW).await;
+    let seats = store::list_lfg_signups(pool, POST).await.unwrap();
+    assert_eq!(seats.len(), 1, "returning member must keep their seat");
+    assert!(edits.is_empty(), "expected no removal edit, got {edits:?}");
+
+    // A later leave still frees the renewed seat.
+    let later = lfg::iso_millis_utc(OffsetDateTime::now_utc() + Duration::minutes(1));
+    server_event(pool, GUILD, "member_leave", MEMBER, &later).await;
+    bot.restart(NOW).await;
+    assert!(store::list_lfg_signups(pool, POST)
+        .await
+        .unwrap()
+        .is_empty());
+    bot.finish().await;
+}

@@ -574,6 +574,27 @@ pub async fn signup_lfg(
         .execute(&mut *tx)
         .await?;
         arm_lfg_message_refresh(&mut tx, id).await?;
+    } else if outcome == SignupOutcome::Joined {
+        // A returning member whose member_join was missed can confirm their
+        // existing seat by selecting the same role again. Renew joined_at only
+        // when a recorded leave would otherwise free this seat and this click
+        // is strictly after that leave, so normal repeat clicks and stale
+        // replays leave joined_at, tuple state and queue order untouched.
+        sqlx::query(
+            "UPDATE lfg_signups s
+             SET joined_at = $3::timestamptz
+             FROM members m
+             WHERE s.lfg_id = $1 AND s.user_id = $2
+               AND m.guild_id = $4 AND m.member_id = s.user_id
+               AND m.left_at >= s.joined_at
+               AND $3::timestamptz > m.left_at",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(joined_at)
+        .bind(guild_id)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(outcome)
