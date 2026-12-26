@@ -194,7 +194,10 @@ async fn deletion_burst_closes_post_without_starving_messages() {
         json!({"id": "5000", "channel_id": CHANNEL, "guild_id": guild}),
     );
     assert!(admit(&bot, &post), "LFG post deletion refused");
-    assert!(admit(&bot, &member_message(8000, GUILD)), "member MESSAGE_CREATE refused");
+    assert!(
+        admit(&bot, &member_message(8000, GUILD)),
+        "member MESSAGE_CREATE refused"
+    );
     assert_eq!(bot.dispatch_drops_total(LANE_MESSAGES), 0);
     assert_eq!(bot.dispatch_drops_total(LANE_LFG_DELETES), 0);
     let idle = || (0..DISPATCH_LIMITS.len()).all(|lane| bot.lane_in_flight(lane) == 0);
