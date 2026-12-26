@@ -56,6 +56,8 @@ pub enum EventClaim {
         disposition: ContainmentDisposition,
         /// Occurrence heat at claim time; zero unless the event counts.
         heat: u64,
+        /// Counted rows from the same transaction, for merging with in-memory evidence.
+        evidence: Vec<ClaimedContainmentEvent>,
     },
     /// The audit ID was already claimed. Its recorded disposition stands and
     /// nothing is recounted (legacy `{ claimed: false, heat: 0 }`).
@@ -171,19 +173,19 @@ impl ContainmentStore {
             event: event.clone(),
             state: disposition.state,
         };
-        let heat = match event.executor_id.as_deref() {
+        let evidence = match event.executor_id.as_deref() {
             Some(executor) if disposition.state == ContainmentEventState::Observe => {
-                let evidence =
-                    heat_evidence(&mut tx, policy, event, executor, occurred_ms, now_ms).await?;
-                policy.occurrence_heat(&claimed, &evidence, now_ms)
+                heat_evidence(&mut tx, policy, event, executor, occurred_ms, now_ms).await?
             }
-            _ => 0,
+            _ => Vec::new(),
         };
+        let heat = policy.occurrence_heat(&claimed, &evidence, now_ms);
         tx.commit().await?;
         Ok(EventClaim::Claimed {
             event: claimed,
             disposition,
             heat,
+            evidence,
         })
     }
 

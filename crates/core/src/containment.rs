@@ -7,7 +7,7 @@
 //! `containment_store` serializes claims. The future adapter must enforce the
 //! staging/identity fence before executing a plan.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::onboarding::MentionPolicy;
 use crate::raid::StaffAlertMessage;
@@ -290,25 +290,28 @@ impl ContainmentPolicy {
         evidence: &[ClaimedContainmentEvent],
         now_ms: i64,
     ) -> u64 {
-        self.heat_from_rows(trigger, evidence.iter(), now_ms)
+        self.burst_from_rows(trigger, evidence.iter(), now_ms, None)
+            .heat
     }
 
-    fn heat_from_rows<'a>(
+    fn burst_from_rows<'a>(
         &self,
         trigger: &ClaimedContainmentEvent,
         evidence: impl Iterator<Item = &'a ClaimedContainmentEvent>,
         now_ms: i64,
-    ) -> u64 {
+        handled: Option<&HashMap<String, i64>>,
+    ) -> ContainmentBurst {
         if trigger.state != ContainmentEventState::Observe
+            || handled.is_some_and(|ids| ids.contains_key(&trigger.event.audit_entry_id))
             || self.disposition(&trigger.event, now_ms).state != ContainmentEventState::Observe
         {
-            return 0;
+            return ContainmentBurst::default();
         }
         let (Some(at), Some(executor)) = (
             trigger.event.occurred_at_ms,
             trigger.event.executor_id.as_deref(),
         ) else {
-            return 0;
+            return ContainmentBurst::default();
         };
         let at = i128::from(at);
         let window = i128::from(self.window_ms);
@@ -324,9 +327,10 @@ impl ContainmentPolicy {
                     && row.event.executor_id.as_deref() == Some(executor)
             })
             .filter_map(|row| {
-                let occurred = i128::from(row.event.occurred_at_ms?);
-                (occurred > lower
-                    && occurred <= upper
+                let occurred = row.event.occurred_at_ms?;
+                (i128::from(occurred) > lower
+                    && i128::from(occurred) <= upper
+                    && !handled.is_some_and(|ids| ids.contains_key(&row.event.audit_entry_id))
                     && seen.insert(row.event.audit_entry_id.as_str()))
                 .then_some((
                     occurred,
@@ -338,18 +342,31 @@ impl ContainmentPolicy {
         events.sort_unstable_by_key(|(occurred, id, _)| (*occurred, *id));
         let mut heat = 0;
         let mut max_heat = 0;
+        let mut peak = 0..0;
         let mut left = 0;
         for (right, &(occurred, _, weight)) in events.iter().enumerate() {
             heat += weight;
-            while left <= right && occurred - events[left].0 >= window {
+            while left <= right && i128::from(occurred) - i128::from(events[left].0) >= window {
                 heat -= events[left].2;
                 left += 1;
             }
-            if occurred >= at {
-                max_heat = max_heat.max(heat);
+            if i128::from(occurred) >= at && heat > max_heat {
+                max_heat = heat;
+                peak = left..right + 1;
             }
         }
-        max_heat
+        let entries = if handled.is_some() && max_heat >= self.heat_threshold {
+            events[peak]
+                .iter()
+                .map(|&(at, id, _)| (id.to_owned(), at))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        ContainmentBurst {
+            heat: max_heat,
+            entries,
+        }
     }
 
     /// Propose, but do not claim, an incident. The adapter must recheck blockers
@@ -470,11 +487,11 @@ pub enum UnrecordedObservation {
     Duplicate,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HandledBurst {
-    guild_id: String,
-    executor_id: String,
-    trigger_at_ms: i64,
+/// Peak heat and the audit entries that contributed to a qualifying window.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ContainmentBurst {
+    pub heat: u64,
+    entries: Vec<(String, i64)>,
 }
 
 /// In-memory containment evidence and incidents for audit entries that must not
@@ -487,7 +504,7 @@ struct HandledBurst {
 pub struct UnrecordedContainment {
     events: Vec<ClaimedContainmentEvent>,
     incidents: Vec<ContainmentIncident>,
-    handled: Vec<HandledBurst>,
+    handled: HashMap<String, i64>,
 }
 
 impl UnrecordedContainment {
@@ -499,33 +516,12 @@ impl UnrecordedContainment {
         });
         self.incidents.retain(|incident| incident.is_active(now_ms));
         self.handled
-            .retain(|burst| policy.retains_evidence(burst.trigger_at_ms, now_ms));
+            .retain(|_, at| policy.retains_evidence(*at, now_ms));
     }
 
-    /// Processing cooldown can expire while a ban from the same burst is still fresh.
-    pub fn mark_handled(&mut self, trigger: &DestructiveAuditEvent) {
-        if let (Some(executor), Some(at)) = (&trigger.executor_id, trigger.occurred_at_ms) {
-            self.handled.push(HandledBurst {
-                guild_id: trigger.guild_id.clone(),
-                executor_id: executor.clone(),
-                trigger_at_ms: at,
-            });
-        }
-    }
-
-    #[must_use]
-    pub fn already_handled(
-        &self,
-        policy: &ContainmentPolicy,
-        trigger: &DestructiveAuditEvent,
-    ) -> bool {
-        self.handled.iter().any(|burst| {
-            burst.guild_id == trigger.guild_id
-                && trigger.executor_id.as_ref() == Some(&burst.executor_id)
-                && trigger.occurred_at_ms.is_some_and(|at| {
-                    at.abs_diff(burst.trigger_at_ms) < policy.window_ms().unsigned_abs()
-                })
-        })
+    /// Only a started incident consumes evidence. Audit IDs are unique across guilds.
+    pub fn mark_handled(&mut self, burst: ContainmentBurst) {
+        self.handled.extend(burst.entries);
     }
 
     pub fn observe(
@@ -584,7 +580,23 @@ impl UnrecordedContainment {
         stored_evidence: &[ClaimedContainmentEvent],
         now_ms: i64,
     ) -> u64 {
-        policy.heat_from_rows(trigger, stored_evidence.iter().chain(&self.events), now_ms)
+        self.burst(policy, trigger, stored_evidence, now_ms).heat
+    }
+
+    #[must_use]
+    pub fn burst(
+        &self,
+        policy: &ContainmentPolicy,
+        trigger: &ClaimedContainmentEvent,
+        stored_evidence: &[ClaimedContainmentEvent],
+        now_ms: i64,
+    ) -> ContainmentBurst {
+        policy.burst_from_rows(
+            trigger,
+            stored_evidence.iter().chain(&self.events),
+            now_ms,
+            Some(&self.handled),
+        )
     }
 
     #[must_use]
@@ -1353,20 +1365,25 @@ mod tests {
     }
 
     #[test]
-    fn handled_burst_tracks_occurrence_time_after_cooldown() {
+    fn handled_burst_consumes_only_the_qualifying_window() {
         let policy = ContainmentPolicy::default();
-        let mut memory = UnrecordedContainment::default();
-        let ban = |at| event("late", DestructiveAction::MemberBan, at);
-        memory.mark_handled(&event("first", DestructiveAction::MemberBan, NOW + 400));
-        memory.prune(&policy, NOW + 62_000);
-        assert!(memory.already_handled(&policy, &ban(NOW + 500)));
-        assert!(memory.already_handled(&policy, &ban(NOW)));
-        assert!(!memory.already_handled(&policy, &ban(NOW + 60_400)));
-        let mut other = ban(NOW + 500);
-        other.executor_id = Some("other".into());
-        assert!(!memory.already_handled(&policy, &other));
-        memory.prune(&policy, NOW + 180_400);
-        assert!(!memory.already_handled(&policy, &ban(NOW + 500)));
+        for order in [[1, 2, 3, 4, 5], [2, 3, 4, 5, 1], [5, 4, 3, 2, 1]] {
+            let mut memory = UnrecordedContainment::default();
+            let ban = |at: i64| claimed(&at.to_string(), DestructiveAction::MemberBan, NOW + at);
+            let mut rows: Vec<_> = (0..5).map(|i| ban(i * 100)).collect();
+            let first = memory.burst(&policy, &rows[4], &rows, NOW + 1_000);
+            assert_eq!(first.heat, 5);
+            memory.mark_handled(first);
+            memory.prune(&policy, NOW + 63_000);
+            for (index, offset) in order.into_iter().enumerate() {
+                let trigger = ban(60_000 + offset * 100);
+                rows.push(trigger.clone());
+                let burst = memory.burst(&policy, &trigger, &rows, NOW + 63_000);
+                assert_eq!(burst.heat, index as u64 + 1);
+            }
+            memory.prune(&policy, NOW + 180_400);
+            assert!(memory.handled.is_empty());
+        }
     }
 
     mod proptest_unrecorded {

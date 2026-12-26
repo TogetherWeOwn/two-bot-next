@@ -790,14 +790,14 @@ async fn containment_worker_counts_late_recorded_bans_with_retained_unrecorded_b
 
 #[tokio::test]
 async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
-    struct DelayedDelivery(usize);
+    struct DelayedDelivery(i64);
 
     impl SettingsSource for DelayedDelivery {
         async fn current(&mut self) -> ContainmentSettings {
             if self.0 == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(62)).await;
             }
-            self.0 = self.0.saturating_sub(1);
+            self.0 -= 1;
             ContainmentSettings {
                 window_ms: 60,
                 max_age_ms: 120_000,
@@ -806,35 +806,49 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         }
     }
 
-    for (prompt, delayed, expected) in [
-        (4, vec![4], 1),
-        (5, vec![5], 1),
-        (5, vec![65, 64, 63, 62, 61], 2),
+    for (prompt, delayed, mixed, expected) in [
+        (4, vec![4], false, 1),
+        (5, vec![5], false, 1),
+        (5, vec![5], true, 1),
+        (5, vec![61, 62, 63, 64], true, 1),
+        (5, vec![61, 62, 63, 64, 65], false, 2),
+        (5, vec![65, 64, 63, 62, 61], false, 2),
+        (5, vec![62, 63, 64, 65, 61], false, 2),
+        (5, vec![62, 63, 64, 65, 61], true, 2),
     ] {
         let db = TestSchema::new().await;
         let mock = discord(Fixture::Open).await;
         let base = now_ms() - 1_000;
-        let ban = |offset, executor| DeliveryEntry::Unrecorded {
-            observation: ban_entry(entry_id_at(base + offset), executor, 6100 + offset as u64),
-            executor_on_record: false,
+        let ban = |offset, executor| {
+            let observation = ban_entry(entry_id_at(base + offset), executor, 6100 + offset as u64);
+            if mixed && offset % 2 == 0 {
+                DeliveryEntry::Recorded(observation)
+            } else {
+                DeliveryEntry::Unrecorded {
+                    observation,
+                    executor_on_record: false,
+                }
+            }
         };
         let entries = (0..prompt)
             .map(|i| ban(i, EXECUTOR))
             .chain([ban(70, EXECUTOR + 1)])
             .chain(delayed.iter().map(|&offset| ban(offset, EXECUTOR)));
         run_mixed(
-            DelayedDelivery(prompt as usize),
+            DelayedDelivery(prompt),
             ContainmentStore::from_pool(db.pool.clone()),
             &mock,
             entries,
             true,
         )
         .await;
+        let counts = (posts(&mock).len(), deletes(&mock).len());
+        mock.shutdown().await;
         db.close().await;
         assert_eq!(
-            (posts(&mock).len(), deletes(&mock).len()),
+            counts,
             (expected, expected),
-            "{prompt} prompt bans then {delayed:?}, with role 77 present on every read"
+            "{prompt} prompt bans then {delayed:?}, mixed={mixed}, role 77 restored"
         );
     }
 }

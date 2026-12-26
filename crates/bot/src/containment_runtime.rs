@@ -44,9 +44,7 @@ use two_bot_core::containment::{
     UnrecordedObservation, DEFAULT_CONTAINMENT_HEAT_THRESHOLD, DEFAULT_CONTAINMENT_MAX_AGE_MS,
     DEFAULT_CONTAINMENT_WINDOW_MS,
 };
-use two_bot_core::containment_store::{
-    ContainmentStore, ContainmentStoreError, EventClaim, IncidentClaim,
-};
+use two_bot_core::containment_store::{ContainmentStore, EventClaim, IncidentClaim};
 use two_bot_core::onboarding::MentionPolicy;
 use two_bot_core::settings::SettingsCache;
 use two_bot_cutover::parse::snowflake_to_date_ms;
@@ -494,10 +492,14 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             Ok(EventClaim::Claimed {
                 event,
                 disposition,
+                evidence,
                 heat,
             }) => {
                 log_disposition(&disposition);
-                (event, heat)
+                if heat < policy.heat_threshold() && !self.unrecorded.has_events() {
+                    return;
+                }
+                (event, evidence)
             }
             Ok(EventClaim::Duplicate(_)) => {
                 // Already claimed: a replay must not recount or re-alert.
@@ -509,14 +511,10 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 return;
             }
         };
-        let (trigger, mut heat) = claimed;
-        if self.unrecorded.has_events() {
-            match self.heat_with_unrecorded(&policy, &trigger, now_ms).await {
-                Ok(total) => heat = total,
-                Err(_) => error!("containment_store_failed: evidence not read"),
-            }
-        }
-        if heat < policy.heat_threshold() || self.blocked(&policy, &trigger, heat, now_ms) {
+        let (trigger, evidence) = claimed;
+        let burst = self.unrecorded.burst(&policy, &trigger, &evidence, now_ms);
+        let heat = burst.heat;
+        if heat < policy.heat_threshold() || self.blocked(&trigger, heat, now_ms) {
             return;
         }
         let incident = match self
@@ -543,7 +541,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 return;
             }
         };
-        self.unrecorded.mark_handled(&trigger.event);
+        self.unrecorded.mark_handled(burst);
         self.contain(&settings, &event, &incident, heat, now_ms)
             .await;
     }
@@ -569,15 +567,17 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 return;
             }
         };
-        let Ok(heat) = self.heat_with_unrecorded(policy, &trigger, now_ms).await else {
+        let Ok(stored) = self.store.evidence(policy, &trigger.event, now_ms).await else {
             error!("containment_store_failed: evidence not read");
             return;
         };
+        let burst = self.unrecorded.burst(policy, &trigger, &stored, now_ms);
+        let heat = burst.heat;
         let guild_id = trigger.event.guild_id.clone();
         let Some(executor_id) = trigger.event.executor_id.clone() else {
             return;
         };
-        if heat < policy.heat_threshold() || self.blocked(policy, &trigger, heat, now_ms) {
+        if heat < policy.heat_threshold() || self.blocked(&trigger, heat, now_ms) {
             return;
         }
         match self.store.blocker(&guild_id, &executor_id, now_ms).await {
@@ -605,7 +605,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             state: ContainmentIncidentState::Containing,
             cooldown_until_ms: now_ms.saturating_add(policy.window_ms()),
         };
-        self.unrecorded.mark_handled(&trigger.event);
+        self.unrecorded.mark_handled(burst);
         let completion = self.outcome(settings, &incident, heat, now_ms).await;
         incident.state = completion.outcome;
         self.unrecorded.record_incident(incident.clone(), now_ms);
@@ -620,30 +620,11 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
         self.alert(settings, &named, &incident, &completion).await;
     }
 
-    async fn heat_with_unrecorded(
-        &self,
-        policy: &ContainmentPolicy,
-        trigger: &ClaimedContainmentEvent,
-        now_ms: i64,
-    ) -> Result<u64, ContainmentStoreError> {
-        let stored = self.store.evidence(policy, &trigger.event, now_ms).await?;
-        Ok(self
-            .unrecorded
-            .occurrence_heat(policy, trigger, &stored, now_ms))
-    }
-
-    fn blocked(
-        &self,
-        policy: &ContainmentPolicy,
-        trigger: &ClaimedContainmentEvent,
-        heat: u64,
-        now_ms: i64,
-    ) -> bool {
+    fn blocked(&self, trigger: &ClaimedContainmentEvent, heat: u64, now_ms: i64) -> bool {
         let executor = trigger.event.executor_id.as_deref().unwrap_or_default();
-        let blocked = self.unrecorded.already_handled(policy, &trigger.event)
-            || self
-                .unrecorded
-                .blocks(&trigger.event.guild_id, executor, now_ms);
+        let blocked = self
+            .unrecorded
+            .blocks(&trigger.event.guild_id, executor, now_ms);
         if blocked {
             error!(heat, "containment_alert_suppressed");
         }
