@@ -351,25 +351,47 @@ fn skip_vote_forgets_people_who_left() {
             SkipVotes::default(),
             BTreeSet::from(people),
             BTreeSet::new(),
+            false,
         )
     };
-    every_sequence(4, &ops, start, |(votes, room, voted), op| {
+    every_sequence(4, &ops, start, |(votes, room, voted, decided), op| {
         match op {
             Op::Leave(who) => drop(room.remove(&who)),
             Op::Return(who) => drop(room.insert(who)),
             Op::Vote(who) => {
                 let inside: Vec<u64> = room.iter().copied().collect();
                 let passed = votes.vote(who, &inside, 50);
-                if room.contains(&who) {
+                if !*decided && room.contains(&who) {
                     voted.retain(|voter| room.contains(voter));
                     voted.insert(who);
                 }
                 let due = room.contains(&who) && voted.len() * 2 >= room.len();
-                ensure(!passed || due, || {
-                    format!("skipped with {voted:?} of {inside:?}")
+                ensure(passed == (!*decided && due), || {
+                    format!("passed {passed} (decided={decided}) with {voted:?} of {inside:?}")
                 })?;
+                *decided |= passed;
             }
         }
         Ok(())
     });
+
+    // A prior voter's ballot becomes sufficient after departures and decides only once.
+    let mut votes = SkipVotes::default();
+    assert!(!votes.vote(1, &[1, 2, 3, 4], 50));
+    assert!(votes.vote(1, &[1, 4], 50));
+    assert!(!votes.vote(4, &[1, 4], 50));
+
+    // Departures also lower a stricter threshold once a current occupant votes.
+    let mut votes = SkipVotes::default();
+    assert!(!votes.vote(1, &[1, 2, 3, 4], 60));
+    assert!(!votes.vote(2, &[1, 2, 3, 4], 60));
+    assert!(votes.vote(2, &[1, 2, 3], 60));
+    assert!(!votes.vote(3, &[1, 2, 3], 60));
+
+    // Pruning a departed voter still lets remaining votes pass after further departures.
+    let mut votes = SkipVotes::default();
+    assert!(!votes.vote(1, &[1, 2, 3, 4], 50));
+    assert!(!votes.vote(2, &[2, 3, 4], 50));
+    assert!(votes.vote(2, &[2, 3], 50));
+    assert!(!votes.vote(3, &[2, 3], 50));
 }
