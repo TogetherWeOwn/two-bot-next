@@ -4,7 +4,7 @@ Experiment for [#3464](https://github.com/TogetherWeOwn/two-bot-next/issues/3464
 
 **Verdict: a smaller proven gain.** Sent twice in a row, 13 of 80 cases still leave something extra, down from 67. On `main` a leave that arrives twice in a row gets no goodbye at all. Here it gets one. Welcomes and XP were already safe. Every real repeat in the replay still counts. Eleven of the 13 are extra history rows kept on purpose, and two are an extra line in the role history. A copy that comes after a restart, or after anything the bot may have missed, [counts again](#correction-real-events-after-something-the-bot-missed).
 
-Earlier versions of this page missed nine mistakes. All are fixed:
+Earlier versions of this page missed eleven mistakes. All are fixed:
 
 - The first version of the change [lost real typing](#correction-typing-that-arrives-out-of-order).
 - A typing repeat after five quiet minutes [could count twice](#correction-a-repeat-after-five-quiet-minutes).
@@ -15,8 +15,10 @@ Earlier versions of this page missed nine mistakes. All are fixed:
 - A real reaction or ban [was lost](#correction-real-events-after-something-the-bot-missed) when the clear or the unban before it was saved late or missed.
 - The key of an invite row [kept a hash of the code](#correction-invites-and-edits-without-an-author) when its inviter had opted out.
 - An edit without its author [could hide the same edit](#correction-invites-and-edits-without-an-author) with the author.
+- When a bot account was removed twice within five minutes, [the second leave was lost](#correction-bot-accounts-and-the-catch-up-after-an-erasure).
+- So was a reaction taken back twice [while the bot caught up after an erasure](#correction-bot-accounts-and-the-catch-up-after-an-erasure).
 
-The last seven fixes are newer than the two full replays below. A [short replay](#short-replay-of-the-hash-fixes) covers the first three of them, a [full replay on `main`](#full-replay-on-main) the first five, and a [full replay on #3720](#full-replay-on-3720) all. No replay case removes the bot from a server, opts an inviter out or sends an edit without its author. Tests cover those.
+The last nine fixes are newer than the two full replays below. A [short replay](#short-replay-of-the-hash-fixes) covers the first three of them, a [full replay on `main`](#full-replay-on-main) the first five, and a [full replay on #3720](#full-replay-on-3720) the first seven. No replay case removes the bot from a server, opts an inviter out, sends an edit without its author, removes a bot account twice, or sends reactions during an erasure catch-up. Tests cover those.
 
 The bot no longer stores typing ([#3532](https://github.com/TogetherWeOwn/two-bot-next/pull/3532)). Every typing number on this page is from before that. The two typing cases, the typing tests and `quiet.py` are gone, so the replay now sends 80 cases.
 
@@ -267,6 +269,21 @@ An edit without its author is stored only if the bot has the message itself. Whe
 
 `raw/unnamed-tests.txt` has the output of the tests.
 
+## Correction: bot accounts and the catch-up after an erasure
+
+The independent review of `81dc57b21` found both on 25 December. The code was never on `main`.
+
+The bot stores no join of another bot. When a bot account was removed, added and removed again within five minutes, the second leave looked like a copy of the first, and the `events` table got one leave instead of two. Now every leave of a bot account counts there. The price is that a copy of such a leave counts too, as without this change.
+
+After an erasure or a restore the bot passes over events that name somebody who is not on record. A reaction names the author of the message, and its removal does not. So a member could take a reaction back, react again and take it back again, and the bot saw only the two removals. The second one looked like a copy. Now a passed-over event counts as something the bot missed.
+
+| Sent | Real | `81dc57b21` | Now |
+|---|---|---|---|
+| a bot account's leave, its return and its leave: leaves in `events` | 2 | **1** | 2 |
+| a reaction taken back, given again and taken back, and a copy of the last, during the catch-up: removals | 2 | **1** | 2 |
+
+`raw/catch-up-tests.txt` has the output of the tests.
+
 ## Full replay on main
 
 `main` at `0162cca1a`, which has #3486, and this change on top of it at `76fb06876`, side by side, with 80 cases and two rounds. Cases that left something extra, the same in both rounds unless it says otherwise:
@@ -379,6 +396,7 @@ Kept on purpose, because a copy and a real second event look exactly the same an
 - cleared reactions
 - anything that can happen twice, such as a ban, a reaction or a leave, when the copy comes after a restart, a new session, a gap, an outage or a failed save. What undid the first one may be missing.
 - the same for the copy that a second connection gets
+- the leave of a bot account, in the `events` table only
 - invites whose inviter is unknown or has opted out, and edits without their author
 - anything that the version before this change had saved just before a crash, when the bot resumes on this version. Its rows have no hashes to compare. The same goes for a rollback.
 
@@ -429,7 +447,7 @@ python3 compare.py raw/stack-run/before.json.xz raw/stack-run/now.json.xz   # th
 
 These tests cover the same rule in the test suite:
 
-- all six tests in `crates/bot/src/gateway_tests/redelivery.rs`, and `onboarding_queue_one_goodbye_for_each_real_leave`
+- all tests in `crates/bot/src/gateway_tests/redelivery.rs`, `onboarding_queue_one_goodbye_for_each_real_leave` and `onboarding_queue_each_reaction_taken_back_in_the_pause_counts`
 - `each_removal_of_the_bot_is_stored` in `crates/bot/src/gateway_lifecycle_capture.rs`
 - the six tests in `crates/bot/src/gateway_edit_capture_tests.rs`, five of them for both parts of the bot that store edits
 - `lifecycle_capture_persists_metadata_and_blanks_invites` in `crates/bot/src/gateway_capture_tests.rs`
@@ -445,5 +463,5 @@ These tests cover the same rule in the test suite:
 - `raw/removal-tests.txt` has the output of the tests before and after the fix for two removals.
 - `raw/main-run/` has the full replay on `main`. The two files that end in `-without-outage` are `once` and `later` without the case `server unavailable and back`.
 - `raw/stack-run/` has the full replay on #3720, with the same four files. `before` is #3720 alone. `before-earlier-run` is the run with the lost goodbyes.
-- `raw/missed-events-tests.txt` has the output of the tests before and after the rule for missed events, and `raw/unnamed-tests.txt` of those for invites and edits without an author.
+- `raw/missed-events-tests.txt` has the output of the tests before and after the rule for missed events, `raw/catch-up-tests.txt` of those for bot accounts and the catch-up, and `raw/unnamed-tests.txt` of those for invites and edits without an author.
 - `late-sticky-copy.patch` fixes [#3506](https://github.com/TogetherWeOwn/two-bot-next/issues/3506) and has its own test. It is not applied because #3451 changes the same file.
