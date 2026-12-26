@@ -471,6 +471,21 @@ fn round(giveaway: &store::GiveawayRow, draw_no: i32, winners: u64) -> NewDraw {
     }
 }
 
+fn staff_command_with_id(name: &str, id: &str, interaction_id: u64) -> Interaction {
+    serde_json::from_value(json!({
+        "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
+        "id": interaction_id.to_string(), "token": format!("fixture-{interaction_id}"),
+        "type": 2, "version": 1,
+        "attachment_size_limit": 10485760, "guild_id": GUILD,
+        "channel": {"id": CHANNEL, "type": 0},
+        "member": {"permissions": "32", "roles": [], "deaf": false, "mute": false, "flags": 0,
+            "user": {"id": STAFF, "username": "staff", "discriminator": "0"}},
+        "data": {"id": "4444", "name": "giveaway", "type": 1, "options": [
+            {"name": name, "type": 1, "options": [{"name": "id", "type": 3, "value": id}]}]}
+    }))
+    .unwrap()
+}
+
 fn staff_command(name: &str, id: &str) -> Interaction {
     serde_json::from_value(json!({
         "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
@@ -610,6 +625,114 @@ async fn a_reroll_while_another_process_posts_replaces_the_rest_of_the_old_round
     assert_eq!(posts.len(), 2);
     assert!(posts[1].contains(&next.seed));
     assert!(world.announced("crossed").await);
+    world.close().await;
+}
+
+/// One staff member presses twice, or two of them reroll at the same time.
+#[tokio::test]
+async fn a_reroll_sent_before_the_new_winners_were_announced_leaves_them_alone() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("twice").await;
+    assert!(world.tick().await);
+    let runtime = world.runtime();
+    let reroll = staff_command("reroll", "twice");
+    tokio::join!(runtime.command(&reroll), runtime.command(&reroll));
+    assert_eq!(world.draws("twice").await.len(), 2);
+    assert_eq!(world.posts(), 2, "the first winners and one reroll");
+    let requests = world.rest.requests();
+    let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(reply.contains("Giveaway not rerolled"), "{reply}");
+
+    // Now they know the new winners, so another reroll is what they want.
+    runtime.command(&reroll).await;
+    assert_eq!(world.draws("twice").await.len(), 3);
+    assert_eq!(world.posts(), 3);
+    world.close().await;
+}
+
+/// Discord accepts the first reroll post, then the completion update fails once
+/// so `announced_at` stays NULL. The queued reroll must preserve that reroll.
+#[tokio::test]
+async fn a_queued_reroll_preserves_the_first_reroll_when_recording_announcement_fails() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("reroll-announce-fail").await;
+    for offset in 1..8u64 {
+        sqlx::query(
+            "INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, entered_at)
+             VALUES ($1, $2, $3, now())",
+        )
+        .bind(GUILD)
+        .bind("reroll-announce-fail")
+        .bind((FIRST_MEMBER + offset).to_string())
+        .execute(world.pool())
+        .await
+        .unwrap();
+    }
+    assert!(world.tick().await);
+    assert_eq!(world.draws("reroll-announce-fail").await.len(), 1);
+    assert_eq!(world.posts(), 1);
+
+    for sql in [
+        "CREATE SEQUENCE fail_announce_once",
+        "CREATE FUNCTION fail_announce_once_fn() RETURNS trigger AS $$
+         BEGIN
+             IF nextval('fail_announce_once') = 1 THEN
+                 RAISE EXCEPTION 'injected announcement completion failure';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_announce_once_trg
+         BEFORE UPDATE ON giveaways
+         FOR EACH ROW
+         WHEN (OLD.announced_at IS NULL AND NEW.announced_at IS NOT NULL)
+         EXECUTE FUNCTION fail_announce_once_fn()",
+    ] {
+        world.run(sql.into()).await;
+    }
+
+    let runtime = world.runtime();
+    let first = staff_command_with_id("reroll", "reroll-announce-fail", 1_550_102_030_405_060_871);
+    let second = staff_command_with_id("reroll", "reroll-announce-fail", 1_550_102_030_405_060_872);
+    let before_replies = world.rest.requests().len();
+    tokio::join!(runtime.command(&first), runtime.command(&second));
+
+    assert_eq!(world.draws("reroll-announce-fail").await.len(), 2);
+    assert_eq!(world.posts(), 2);
+    assert!(!world.announced("reroll-announce-fail").await);
+    let replies: Vec<String> = world.rest.requests()[before_replies..]
+        .iter()
+        .filter(|request| request.method == "PATCH" && request.path.contains("/webhooks/"))
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect();
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains("its announcement will retry shortly")),
+        "{replies:?}"
+    );
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains("Giveaway not rerolled")),
+        "{replies:?}"
+    );
+
+    world.pass(11).await;
+    assert!(world.tick().await);
+    assert!(world.announced("reroll-announce-fail").await);
+    assert_eq!(world.draws("reroll-announce-fail").await.len(), 2);
+    assert_eq!(world.posts(), 2);
+
+    let third = staff_command_with_id("reroll", "reroll-announce-fail", 1_550_102_030_405_060_873);
+    runtime.command(&third).await;
+    assert_eq!(world.draws("reroll-announce-fail").await.len(), 3);
+    assert_eq!(world.posts(), 3);
+    assert!(world.announced("reroll-announce-fail").await);
     world.close().await;
 }
 
