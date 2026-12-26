@@ -30,7 +30,6 @@ use two_bot_cutover::self_role_store::SelfRoleStore;
 use two_bot_discord::ActionExecutor;
 
 use crate::{
-    command_runtime::new_id,
     jobs::{self, ErrorClass, Job},
     self_role_runtime::{
         Admission, RuntimeError, Selection, SelfRoleRequest, SelfRoleRuntime, StoreErrorKind,
@@ -414,6 +413,8 @@ impl SelfRoleService {
         &self,
         reaction: &GatewayReaction,
         remove: bool,
+        session: &str,
+        sequence: u64,
     ) -> Option<SelfRoleInput> {
         if reaction.guild_id?.get().to_string() != self.runtime.guild_id
             || reaction.user_id.get().to_string() == self.runtime.bot_id
@@ -435,7 +436,8 @@ impl SelfRoleService {
             EmojiReactionType::Unicode { name } => Some(name.as_str()),
         };
         let option_key = reaction_option_key(panel, emoji_id.as_deref(), emoji_name)?;
-        let event_id = format!("reaction:{}", new_id());
+        use sha2::{Digest, Sha256};
+        let event_id = format!("reaction:gateway:{:x}:{sequence}", Sha256::digest(session));
         let now = self.reaction_order_ms(two_bot_core::funnel::now_millis_for_test().max(0) as u64);
         let request = SelfRoleRequest {
             event_order: event_order_for_event_id(&event_id, now),
@@ -450,6 +452,32 @@ impl SelfRoleService {
             panel: panel.clone(),
             request,
         })
+    }
+
+    pub async fn enqueue_reaction(
+        &self,
+        input: &mut SelfRoleInput,
+        replaced: Option<&str>,
+    ) -> Result<bool, RuntimeError> {
+        let snapshot = self.live_source().map(|live| live.snapshot());
+        let panels =
+            panels_from_snapshot(&self.runtime.guild_id, &self.panels, snapshot.as_deref());
+        if !panels.contains(&input.panel) {
+            return Ok(false);
+        }
+        let revision = snapshot.as_ref().map_or(0, |snapshot| snapshot.revision());
+        match self
+            .runtime
+            .enqueue_reaction(&input.request, &input.panel, revision, replaced)
+            .await
+        {
+            Ok(Some(order)) => {
+                input.request.event_order = order;
+                Ok(true)
+            }
+            Ok(None) | Err(RuntimeError::CatalogueChanged) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn handle(&self, input: &SelfRoleInput) -> SelfRoleResult {

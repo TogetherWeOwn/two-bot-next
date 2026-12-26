@@ -465,7 +465,7 @@ impl SelfRoleStore {
 
     /// Bounded, configured-source discovery. The result is a hint, never a claim;
     /// concurrent sweepers still arbitrate through `claim_pending_audit`.
-    /// Oldest lease expiry first lets a newly recovered row yield to others.
+    /// Recover gateway reactions in delivery order even when an earlier lease expired later.
     pub async fn recoverable_audits(
         &self,
         guild_id: &str,
@@ -484,7 +484,8 @@ impl SelfRoleStore {
              option_key,role_id,operation FROM self_role_audit
              WHERE outcome='processing' AND guild_id=$1 AND panel_id=$2
              AND source_id=$3 AND source=$4 AND processing_expires_at <= $5
-             ORDER BY processing_expires_at,event_id COLLATE \"C\" LIMIT $6",
+             ORDER BY CASE WHEN event_id LIKE 'reaction:gateway:%' THEN event_order END
+                COLLATE \"C\", processing_expires_at,event_id COLLATE \"C\" LIMIT $6",
         )
         .bind(guild_id)
         .bind(panel_id)
@@ -807,6 +808,72 @@ impl SelfRoleStore {
         self.claim_audit_inner(row, true, None).await
     }
 
+    /// Store the delivery before the gateway advances. Generation zero has no
+    /// owner, so either the live queue or recovery can take the first lease.
+    pub async fn enqueue_reaction(
+        &self,
+        row: &SelfRoleAudit,
+        revision: i64,
+        exclusive: bool,
+        replaced: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let current: i64 = sqlx::query_scalar(
+            "SELECT revision FROM guild_settings_revision WHERE singleton=TRUE FOR SHARE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if current != revision {
+            return Err(StoreError::CatalogueChanged);
+        }
+        let now = self.now(&mut tx).await?;
+        let created = now
+            .to_offset(time::UtcOffset::UTC)
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| StoreError::InvalidLease)?;
+        // The serial gateway writer can restart while its previous burst's
+        // logical clock is still ahead of the wall clock.
+        let order: Option<String> = sqlx::query_scalar(
+            "INSERT INTO self_role_audit
+             (event_id,event_order,guild_id,panel_id,member_id,source_id,option_key,role_id,
+              source,operation,outcome,added_role_ids,removed_role_ids,processing_expires_at,
+              created_at,intent_initialized,code)
+             VALUES ($1, greatest($2::text COLLATE \"C\",
+                 (SELECT lpad((left(max(event_order COLLATE \"C\"),13)::bigint+1)::text,13,'0')
+                    || ':generated:' || $1 FROM self_role_audit
+                  WHERE guild_id=$3 AND member_id=$5 AND event_id LIKE 'reaction:gateway:%')),
+                 $3,$4,$5,$6,$7,$8,$9,$10,'processing','[]','[]',$11,$12,false,$13)
+             ON CONFLICT (event_id) DO NOTHING RETURNING event_order",
+        )
+        .bind(&row.event_id)
+        .bind(&row.event_order)
+        .bind(&row.guild_id)
+        .bind(&row.panel_id)
+        .bind(&row.member_id)
+        .bind(&row.source_id)
+        .bind(&row.option_key)
+        .bind(&row.role_id)
+        .bind(row.source.as_str())
+        .bind(row.operation.as_str())
+        .bind(now)
+        .bind(created)
+        .bind(exclusive.then_some("queued_exclusive"))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = replaced.filter(|_| order.is_some()) {
+            sqlx::query(
+                "UPDATE self_role_audit SET outcome='rejected',code='queue_replaced',
+                 processing_expires_at=NULL WHERE event_id=$1 AND claim_generation=0
+                 AND outcome='processing'",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(order)
+    }
+
     /// Runtime admission before lane acquisition and authoritative REST reads.
     /// Supplied snapshot/effect fields must be empty; initialization is a
     /// separate fenced write and is required before the first mutation.
@@ -936,7 +1003,15 @@ impl SelfRoleStore {
                  AND guild_id=$2 AND member_id=$3 AND panel_id=$4 AND source_id=$5
                  AND source=$6 AND event_order IS NOT DISTINCT FROM $7
                  AND option_key IS NOT DISTINCT FROM $8 AND role_id IS NOT DISTINCT FROM $9
-                 AND operation=$10 FOR UPDATE",
+                 AND operation=$10
+                 AND (event_id NOT LIKE 'reaction:gateway:%' OR NOT EXISTS (
+                     SELECT 1 FROM self_role_audit prior
+                     WHERE prior.guild_id=$2 AND prior.member_id=$3 AND prior.outcome='processing'
+                     AND prior.event_id LIKE 'reaction:gateway:%'
+                     AND prior.event_order COLLATE \"C\" < $7 COLLATE \"C\"
+                     AND (prior.role_id=$9 OR (self_role_audit.code='queued_exclusive'
+                          AND prior.panel_id=$4))))
+                 FOR UPDATE",
             )
             .bind(&row.event_id)
             .bind(&row.guild_id)
