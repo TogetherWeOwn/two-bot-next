@@ -882,26 +882,53 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         );
     }
 
-    for late_slot in [0, 5] {
+    for (first, second, window_ms, initial, later) in [
+        (
+            5_000,
+            70_000,
+            60_000,
+            0,
+            [4_500, 20_000, 21_000, 22_000, 23_000, 24_000],
+        ),
+        (
+            5_000,
+            70_000,
+            60_000,
+            0,
+            [20_000, 21_000, 22_000, 23_000, 24_000, 4_500],
+        ),
+        (
+            40_000,
+            71_000,
+            30_000,
+            0,
+            [5_000, 26_500, 27_500, 28_500, 29_500, 30_500],
+        ),
+        (
+            40_000,
+            71_000,
+            30_000,
+            1,
+            [26_500, 27_500, 28_500, 29_500, 30_500, 0],
+        ),
+    ] {
         let db = TestSchema::new().await;
         let mock = discord(Fixture::Open).await;
-        let base = now_ms() - 70_000;
+        let base = now_ms() - second;
         let ban = |offset, executor| DeliveryEntry::Unrecorded {
             observation: ban_entry(entry_id_at(base + offset), executor, 6100 + offset as u64),
             executor_on_record: false,
         };
-        let mut later = vec![20_000, 21_000, 22_000, 23_000, 24_000];
-        later.insert(late_slot, 4_500);
-        let entries = (0..5)
+        let entries = (initial..initial + 5)
             .map(|i| ban(i * 1_000, EXECUTOR))
-            .chain([ban(70_000, EXECUTOR + 1)])
+            .chain([ban(second, EXECUTOR + 1)])
             .chain(later.into_iter().map(|at| ban(at, EXECUTOR)));
         run_mixed(
             DelayedDelivery {
                 remaining: 5,
-                first: base + 5_000,
-                second: base + 70_000,
-                window_ms: 60_000,
+                first: base + first,
+                second: base + second,
+                window_ms,
             },
             ContainmentStore::from_pool(db.pool.clone()),
             &mock,
@@ -912,6 +939,6 @@ async fn containment_worker_late_ban_only_quarantines_an_unhandled_burst() {
         let counts = (posts(&mock).len(), deletes(&mock).len());
         mock.shutdown().await;
         db.close().await;
-        assert_eq!(counts, (2, 2), "late slot {late_slot}, role 77 restored");
+        assert_eq!(counts, (2, 2), "later {later:?}, role 77 restored");
     }
 }
