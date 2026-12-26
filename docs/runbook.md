@@ -3548,7 +3548,7 @@ There is no SHA or rollback dispatch input. To undo a bad
 change, merge a revert and promote a candidate that contains it. A failed post-deploy readiness check rolls back the Worker
 version and container image automatically in the `rollback` job
 ([production-deploy.md#recovery](production-deploy.md#recovery)). It needs no dispatch or
-input, but it waits for the owner's review of `production-release`.
+input, but it [waits for the owner's review](production-deploy.md#a-rollback-that-waits) of `production-release`.
 
 For staging, the manual `npm --prefix wrangler run deploy -- --env staging`
 and `npm --prefix wrangler run rollback -- "${VERSION_ID}" --env staging`

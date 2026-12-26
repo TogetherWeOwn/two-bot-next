@@ -79,7 +79,7 @@ restores the pre-deploy Worker version and container image it snapshotted
 before `deploy` ran, and re-verifies readiness on the restored build. The run
 still ends failed — the rollback restores service, it never certifies the
 failed build. It needs no dispatch or input, but **it waits for the owner's review** of
-`production-release`, like every job there. Approve it within a day, before its snapshot expires. The `rollback`
+`production-release`, like every job there. See [A rollback that waits](#a-rollback-that-waits). The `rollback`
 job runs after `deploy` fails, times out or is cancelled, and does nothing when
 production still serves the pre-deploy version. If the rollback job itself
 fails, a re-run refuses: its snapshot may be older than what production serves by then. See
@@ -95,6 +95,32 @@ never rolls back a healthy deploy. A re-run of the deploy job refuses and writes
 **Fix forward / redeploy.** There is no SHA or rollback input. To undo a bad
 change, merge a revert and promote a candidate that contains it. To deploy the same commit again,
 prepare a new candidate for it.
+
+### A rollback that waits
+
+GitHub lets a job wait [30 days for an approval](https://docs.github.com/en/actions/reference/limits).
+The snapshot is kept for 90 days. A late rollback restores production or ends red with
+"production is NOT rolled back". It does that when:
+
+- it cannot fetch the snapshot, unless the deploy reported that it stopped before taking one. A deploy
+  that nobody approved, or whose runner was lost, reports nothing, so its rollback ends red too;
+- production serves a version that this run did not upload, such as a newer release, a manual
+  Wrangler deploy or a changed secret. Every upload carries its run as the tag `run-<run id>`;
+- somebody put back only the Worker version, and the container still runs another image.
+
+**Expect the next deploy to wait behind it.** The run holds the group `two-bot-production` until it ends, so
+to ship a fix, first decide about the waiting rollback:
+
+- **Approve it.** Production goes back, and a candidate that was prepared for that version still fits.
+- **Reject it, or cancel the run.** The failed release stays live. Prepare the fix from there, because
+  a candidate for the previous version is refused.
+
+The group does not stop a manual deploy or a dashboard edit. The check above does, up to the moment
+the restore starts.
+
+The repository is public, so anybody signed in to GitHub can download the snapshot for those 90 days. It
+names the Worker, its version, the container application, its namespace and rollout, the image with the
+Cloudflare account ID, the commit and the time. These are identifiers. None gives access without an API token.
 
 ## TWO Music
 

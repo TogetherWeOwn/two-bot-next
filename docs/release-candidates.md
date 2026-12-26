@@ -173,8 +173,9 @@ could read the evidence). Treat `unverified` as unknown and look at production.
 
 `rolled_back` needs two things. The old commit answers again, and the rollback left proof that it put
 back the same Worker version and image that the snapshot recorded before the deploy. `observed.rollback`
-in the result names them. A green rollback job is no proof. It is also green when it found no snapshot
-or nothing to undo, and then the result is `failed`. Look at what production serves in that case.
+in the result names them. A green rollback job is no proof. It is also green when the deploy
+changed nothing, and then the result is `failed`. A rollback that cannot fetch its snapshot fails, and
+so does the result. Look at what production serves in both cases.
 
 The result is a report. It never decides what counts as live. Music reads that from Cloudflare, and an
 unreadable or unproven answer stops the promotion. So a red report cannot make an older release look
@@ -297,8 +298,8 @@ that is live. No check can see whether a value is right. `catalogue-production` 
 `MUSIC_CATALOGUE_HMAC`, which no environment holds today. Its own step refuses without it.
 
 Expect each job to wait for its own review: a Worker release with migrations asks twice. **A rollback asks again,**
-and production stays as the failed deploy left it until then. Approve it within a day. Its snapshot is
-kept for one day, and without it the job ends green and restores nothing.
+and production stays as the failed deploy left it until then. The next deploy waits behind it. See
+[A rollback that waits](production-deploy.md#a-rollback-that-waits).
 
 `production-metrics-readback.yml` stays in `production`. It only reads, with its own
 `PRODUCTION_METRICS_SCRAPE_TOKEN`. GitHub Deployment records also keep the name `production`. It says
