@@ -1219,7 +1219,7 @@ pub async fn resume_audited(
     let Some(row) = row else {
         return Ok(None);
     };
-    if row.status != "paused" {
+    if row.status != "paused" || row.claim_token.is_some() {
         return Ok(None);
     }
     let paused_ms = row.paused_at.map_or(epoch_ms(now), epoch_ms);
