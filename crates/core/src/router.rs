@@ -551,6 +551,11 @@ impl InteractionRouter {
         }
     }
 
+    /// Whether members can use LFG posts, in full or in the pilot.
+    pub fn serves_lfg(&self) -> bool {
+        self.gates.announcements || self.lfg_pilot.is_some()
+    }
+
     pub fn lfg_pilot_channel(&self, guild: Option<u64>, application: u64) -> Option<u64> {
         let (app, channel) = self.lfg_pilot?;
         (self.guild_ok(guild) && app == application).then_some(channel)
@@ -1191,7 +1196,7 @@ impl InteractionRouter {
             }
             ComponentHandler::PrivacyOptOut
         } else if let Some(_suffix) = custom_id.strip_prefix(LFG_PREFIX) {
-            if !(self.gates.announcements || self.lfg_pilot.is_some()) || !self.guild_ok(guild_id) {
+            if !self.serves_lfg() || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
             ComponentHandler::LfgSignup
