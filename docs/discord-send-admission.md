@@ -146,7 +146,13 @@ until the durable hold allows it.
     permission again and sends it with the same nonce. Only a post that may have reached
     Discord is looked up instead of sent again.
   - A paced kick and the registry publish at boot, which repeat on their own.
+  - The gateway worker's try at an automod delete, so that the next event does not wait.
+    Automod's background task then waits for its turn.
   - Member actions and voice moves from the website, which fail at once.
+
+  Automod's background task makes one call after the other. If the lane refused any call
+  of this process since the task last looked, the task leaves the lane free for 60 ms
+  before its next call. A command that tries again every 20 ms gets the lane then.
 - **Website-contract jobs (added to main during this change):** the supervised
   counter/rank/events adapters construct a governed ActionExecutor from the same
   gateway `DATABASE_URL`. Community presence probes reuse that same executor for
@@ -256,8 +262,15 @@ served. The 60 s value is load-bearing, not arbitrary: one admitted attempt
 holds the lane for a single HTTP exchange, and every in-process retry loop is
 bounded (5 tries at 5 s plus 500/1000/2000/4000 ms backoffs: under 35 s
 all-in), so the same process can never retry the same intent across the lease
-boundary. Only a new process past 60 s can reclaim, and those carry new
-intents — except the idempotent boot registry PUT and effect-claim-governed
+boundary. Automod's background delete holds the lane for more than one exchange,
+usually two: a read of the message and the delete. It is four if automod
+[reads the server and the author again](automod-operator-guide.md#the-look-at-a-message-before-its-delete)
+first, and five if the server's role list lacks one of the bot's roles, because it
+then reads the bot's own roles too. It sends no delete once it has had the lane for
+30 s. The call that takes the lane and the delete itself end within 5 s each, so
+that makes 40 s at most, and the build fails if this sum reaches the 60 s. Only a new
+process past 60 s can reclaim, and those carry new intents — except the
+idempotent boot registry PUT and effect-claim-governed
 resume paths, which own intent safety at their own layer (nonces, idempotent
 verbs, claim fences). Cross-restart resend of an uncertain mutation is the
 consciously accepted trade for never wedging boot forever. When the lease

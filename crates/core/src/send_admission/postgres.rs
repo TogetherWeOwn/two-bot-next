@@ -57,7 +57,9 @@ fn finite_delay(cooldown: Option<SendCooldown>) -> Option<i64> {
 
 /// A held lane self-heals past this age (database clock, ms). One admitted
 /// attempt holds the lane for a single HTTP exchange (5 s wire plus 5 s body
-/// budgets and receipt validation), and every in-process retry loop is bounded
+/// budgets and receipt validation). Automod's background delete holds it for up
+/// to four reads (server, own roles, author, message) and the delete, which it
+/// sends only within 30 s. Every in-process retry loop is bounded
 /// (5 tries, 5 s each, 500/1000/2000/4000 ms backoffs: under 35 s all-in), so
 /// 60 s can never be consumed by the same process retrying the same intent.
 /// Only a new process past 60 s can reclaim, and those carry new intents,

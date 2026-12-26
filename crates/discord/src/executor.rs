@@ -105,7 +105,7 @@ const RESPONSE_BODY_LIMIT: usize = 8 * 1024 * 1024;
 /// Extra time for a governed read to settle storage after its wire deadline.
 /// This never extends the wire attempt or authorizes another request. If
 /// completion cannot be confirmed within the bound, admission stays occupied.
-const READ_SETTLEMENT_GRACE_MS: u64 = 1_000;
+pub(crate) const READ_SETTLEMENT_GRACE_MS: u64 = 1_000;
 const STRICT_UNSENT_SETTLEMENT_GRACE_MS: u64 = 1_000;
 const STRICT_REFUSAL_SETTLEMENT_GRACE_MS: u64 = 1_000;
 /// Wire marker for a stalled response body: headers arrived but the body never
@@ -241,6 +241,16 @@ impl DiscordError {
     pub fn is_admission_storage(&self) -> bool {
         matches!(self, Self::Unavailable(detail)
             if detail == &two_bot_core::send_admission::AdmissionError::Storage.to_string())
+    }
+
+    /// True when the same read may work later. After a rejection or an invalid
+    /// token, somebody has to change something first.
+    #[must_use]
+    pub fn may_pass(&self) -> bool {
+        !matches!(
+            self,
+            Self::Rejected(_) | Self::Guard(GuardError::TokenInvalid)
+        )
     }
 
     /// True when the failure proves the request had no effect: everything
@@ -422,6 +432,109 @@ impl Drop for UnsentStrict {
         drop(self.release());
     }
 }
+
+struct HeldLane {
+    key: two_bot_core::send_admission::TokenKey,
+    permit: std::sync::Mutex<UnsentStrict>,
+}
+
+impl HeldLane {
+    fn hold(&self, permit: AdmissionPermit) {
+        let held = UnsentStrict(Some((permit, tokio::runtime::Handle::current())));
+        *self
+            .permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = held;
+    }
+}
+
+impl std::fmt::Debug for HeldLane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldLane").finish_non_exhaustive()
+    }
+}
+
+impl two_bot_core::send_admission::SendAdmission for HeldLane {
+    fn token_key(&self) -> &two_bot_core::send_admission::TokenKey {
+        &self.key
+    }
+
+    fn admit(
+        &self,
+    ) -> two_bot_core::send_admission::AdmissionFuture<
+        '_,
+        Result<AdmissionPermit, two_bot_core::send_admission::AdmissionError>,
+    > {
+        let mut held = self
+            .permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let permit = held.0.take().map(|(permit, _)| permit);
+        Box::pin(std::future::ready(
+            permit.ok_or(two_bot_core::send_admission::AdmissionError::Blocked),
+        ))
+    }
+}
+
+#[derive(Debug)]
+struct LentLane(Arc<HeldLane>);
+
+struct LentPermit(AdmissionPermit, Arc<HeldLane>);
+
+impl two_bot_core::send_admission::SendAdmission for LentLane {
+    fn token_key(&self) -> &two_bot_core::send_admission::TokenKey {
+        &self.0.key
+    }
+
+    fn admit(
+        &self,
+    ) -> two_bot_core::send_admission::AdmissionFuture<
+        '_,
+        Result<AdmissionPermit, two_bot_core::send_admission::AdmissionError>,
+    > {
+        Box::pin(async {
+            let permit = self.0.admit().await?;
+            let lent = LentPermit(permit, Arc::clone(&self.0));
+            Ok(AdmissionPermit::new(Box::new(lent)))
+        })
+    }
+}
+
+impl two_bot_core::send_admission::SendCompletion for LentPermit {
+    fn complete(
+        self: Box<Self>,
+        cooldown: Option<two_bot_core::send_admission::SendCooldown>,
+    ) -> two_bot_core::send_admission::AdmissionFuture<
+        'static,
+        Result<(), two_bot_core::send_admission::AdmissionError>,
+    > {
+        let Self(permit, lane) = *self;
+        Box::pin(async move {
+            if cooldown.is_some() {
+                return permit.complete(cooldown).await;
+            }
+            lane.hold(permit);
+            Ok(())
+        })
+    }
+}
+
+pub(crate) struct ReadyDelete {
+    channel: Id<ChannelMarker>,
+    message: Id<MessageMarker>,
+    transport: HyperTransport,
+    held: Option<Arc<HeldLane>>,
+    taken_at: Instant,
+}
+
+pub(crate) const HELD_LANE_GUARD: Duration = Duration::from_secs(1);
+const HELD_LANE_MAX: Duration = Duration::from_secs(30);
+#[cfg(feature = "db")]
+const _: () = assert!(
+    HELD_LANE_MAX.as_millis() as i64 + 2 * (MODERATION_TIMEOUT_MS as i64)
+        < two_bot_core::send_admission::IN_FLIGHT_LEASE_MS,
+    "the call that took the lane, the hold and the delete must end within the lease"
+);
 
 // Tokio's timeout polls work before its timer. Never start another I/O poll
 // at the cutoff, but retain evidence obtained by a poll that started in time.
@@ -926,7 +1039,7 @@ impl HyperTransport {
             (Some(admission), Some(at)) if read && !strict => {
                 use two_bot_core::send_admission::AdmissionError;
                 Some(
-                    match attribute_blocked(request, admission.admit_until(at).await) {
+                    match attribute_blocked(&self.turns, request, admission.admit_until(at).await) {
                         Err(AdmissionError::Deadline) => {
                             return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
                         }
@@ -940,7 +1053,7 @@ impl HyperTransport {
                 } else {
                     admission.admit()
                 };
-                let take = async { attribute_blocked(request, take.await) };
+                let take = async { attribute_blocked(&self.turns, request, take.await) };
                 Some(match deadline {
                     None => take.await?,
                     Some(at) if strict => poll_until(at, take)
@@ -1375,9 +1488,34 @@ fn bucket_route_key(request: &Request) -> String {
     format!("{} {path}", request.method().name())
 }
 
+fn send_failure(detail: String) -> DiscordError {
+    if detail == BODY_TIMEOUT_MESSAGE || detail == HEADER_TIMEOUT_MESSAGE {
+        DiscordError::Timeout
+    } else {
+        DiscordError::Unavailable(detail)
+    }
+}
+
+fn bot_user_id(res: &RawResponse) -> Result<u64, DiscordError> {
+    let body = serde_json::from_slice(&res.body)
+        .map_err(|_| DiscordError::Unavailable("invalid bot user response".into()))?;
+    bot_user_id_in(&body)
+}
+
+pub(crate) fn bot_user_id_in(body: &serde_json::Value) -> Result<u64, DiscordError> {
+    body["id"]
+        .as_str()
+        .and_then(|value| value.parse::<u64>().ok().map(|id| (value, id)))
+        .filter(|(value, id)| *id != 0 && id.to_string() == *value)
+        .map(|(_, id)| id)
+        .filter(|_| body["bot"].as_bool() == Some(true))
+        .ok_or_else(|| DiscordError::Unavailable("invalid bot user identity".into()))
+}
+
 /// Count a refused claim under its route class. The result passes through
 /// unchanged: admission stays fail-closed and every retry path sees `Blocked`.
 fn attribute_blocked<T>(
+    turns: &LookupTurns,
     request: &Request,
     result: Result<T, two_bot_core::send_admission::AdmissionError>,
 ) -> Result<T, two_bot_core::send_admission::AdmissionError> {
@@ -1385,6 +1523,7 @@ fn attribute_blocked<T>(
         result,
         Err(two_bot_core::send_admission::AdmissionError::Blocked)
     ) {
+        turns.count_refusal();
         two_bot_core::metrics::global()
             .send_admission_blocked(crate::executor_metrics::blocked_route_class(request));
     }
@@ -1847,13 +1986,7 @@ impl ActionExecutor {
                 .transport
                 .send_request_with_callback_admission(request, Some(deadline), callback_admission)
                 .await
-                .map_err(|detail| {
-                    if detail == BODY_TIMEOUT_MESSAGE || detail == HEADER_TIMEOUT_MESSAGE {
-                        DiscordError::Timeout
-                    } else {
-                        DiscordError::Unavailable(detail)
-                    }
-                })
+                .map_err(send_failure)
         })
     }
 
@@ -1881,6 +2014,10 @@ impl ActionExecutor {
     /// For how long a call without a deadline of its own waits for a lookup.
     fn turn_wait(&self) -> Duration {
         2 * self.inner.moderation_timeout
+    }
+
+    pub(crate) fn lookup_turns(&self) -> Arc<LookupTurns> {
+        Arc::clone(&self.inner.transport.turns)
     }
 
     /// A turn for a call that may not wait once it is authorized.
@@ -1933,6 +2070,7 @@ impl ActionExecutor {
         deadline: Instant,
         callback_admission: CallbackAdmission,
     ) -> Result<(RawResponse, bool), DiscordError> {
+        let asked = Instant::now();
         wait_for_headers(
             Some(deadline),
             request.method() == Method::Get,
@@ -1940,6 +2078,9 @@ impl ActionExecutor {
         )
         .await
         .ok_or(GuardError::AdmissionTimeout)??;
+        if asked.elapsed() > self.inner.pace_interval {
+            self.inner.transport.turns.count_wait();
+        }
         if is_interaction_callback(request) && Instant::now() >= deadline {
             return Err(DiscordError::Timeout);
         }
@@ -2818,6 +2959,43 @@ impl ActionExecutor {
             .await
     }
 
+    pub(crate) async fn get_json_strict_in_turn(
+        &self,
+        path: &str,
+    ) -> Result<Option<serde_json::Value>, DiscordError> {
+        let route = raw_get_route(path).map_err(DiscordError::Rejected)?;
+        let request = Request::from_route(&route);
+        present_json(&self.call_once_raw_paced(request, &[200, 404]).await?)
+    }
+
+    /// A read on the lane that is held for a delete. The rate limit guard has already passed
+    /// the read of that message. Any other read asks it now, for a short time only, because
+    /// everybody else waits for the lane.
+    pub(crate) async fn get_json_strict_on(
+        &self,
+        ready: &ReadyDelete,
+        path: &str,
+    ) -> Result<Option<serde_json::Value>, DiscordError> {
+        let route = raw_get_route(path).map_err(DiscordError::Rejected)?;
+        let request = Request::from_route(&route);
+        if path != format!("/channels/{}/messages/{}", ready.channel, ready.message) {
+            tokio::time::timeout(HELD_LANE_GUARD, self.admit(&request, Some(false)))
+                .await
+                .map_err(|_| GuardError::AdmissionTimeout)??;
+        }
+        let mut transport = ready.transport.clone();
+        if let Some(held) = &ready.held {
+            transport.admission = Some(Arc::new(LentLane(Arc::clone(held))));
+        }
+        self.count();
+        let deadline = Instant::now() + self.inner.moderation_timeout;
+        let (res, _) = transport
+            .send_request(&request, Some(deadline))
+            .await
+            .map_err(send_failure)?;
+        present_json(&accept(res, &[200, 404])?)
+    }
+
     /// Deadline-aware [`Self::get_json_strict`], capped by the moderation
     /// budget (five seconds max), plus up to one second for settlement.
     pub async fn get_json_strict_until(
@@ -3345,6 +3523,91 @@ impl ActionExecutor {
         let mut response = self
             .delete_message_raw(channel_id, message_id, reason)
             .await?;
+        response.complete().await;
+        Ok(())
+    }
+
+    pub(crate) async fn ready_delete(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        wait_for_lookup: bool,
+    ) -> Result<ReadyDelete, DiscordError> {
+        use two_bot_core::send_admission::AdmissionError;
+        let channel: Id<ChannelMarker> = snowflake(channel_id)?;
+        let message: Id<MessageMarker> = snowflake(message_id)?;
+        let factory = &self.inner.factory;
+        let request = Self::request_of(factory.delete_message(channel, message))?;
+        let read = Self::request_of(factory.message(channel, message))?;
+        let mut transport = self.inner.transport.clone();
+        let admission = transport.admission.take();
+        let claim = || async {
+            let deadline = Instant::now() + self.inner.moderation_timeout;
+            let guard = async {
+                self.admit(&read, None).await?;
+                self.admit(&request, None).await
+            };
+            tokio::time::timeout_at(deadline, guard)
+                .await
+                .map_err(|_| GuardError::AdmissionTimeout)??;
+            let Some(admission) = &admission else {
+                return Ok(None);
+            };
+            let taken = admission.admit_until(deadline).await;
+            attribute_blocked(&transport.turns, &request, taken)
+                .map(Some)
+                .map_err(|error| match error {
+                    AdmissionError::Deadline => GuardError::AdmissionTimeout.into(),
+                    error => DiscordError::Unavailable(error.to_string()),
+                })
+        };
+        let permit = if wait_for_lookup {
+            transport.turns.admit(self.turn_wait(), claim).await?
+        } else {
+            claim().await?
+        };
+        let held = admission.as_ref().zip(permit).map(|(admission, permit)| {
+            let held = Arc::new(HeldLane {
+                key: admission.token_key().clone(),
+                permit: std::sync::Mutex::new(UnsentStrict(None)),
+            });
+            held.hold(permit);
+            held
+        });
+        transport.admission = held.clone().map(|held| held as _);
+        Ok(ReadyDelete {
+            channel,
+            message,
+            transport,
+            held,
+            taken_at: Instant::now(),
+        })
+    }
+
+    pub(crate) async fn send_ready_delete(
+        &self,
+        ready: ReadyDelete,
+        reason: &str,
+    ) -> Result<(), DiscordError> {
+        let reason = audit_reason(reason)?;
+        let delete = self
+            .inner
+            .factory
+            .delete_message(ready.channel, ready.message);
+        let request = Self::request_of(delete.reason(&reason))?;
+        if ready.taken_at.elapsed() > HELD_LANE_MAX {
+            return Err(GuardError::AdmissionTimeout.into());
+        }
+        self.count();
+        let deadline = Instant::now() + self.inner.moderation_timeout;
+        let (mut response, _) = ready
+            .transport
+            .send_request(&request, Some(deadline))
+            .await
+            .map_err(send_failure)?;
+        if !matches!(response.status, 200 | 204) {
+            return Err(throw_for_status(&response));
+        }
         response.complete().await;
         Ok(())
     }
@@ -4082,16 +4345,12 @@ impl ActionExecutor {
         if res.status != 200 {
             return Err(status_error(&res));
         }
-        let body: serde_json::Value = serde_json::from_slice(&res.body)
-            .map_err(|_| DiscordError::Unavailable("invalid bot user response".into()))?;
-        let id = body["id"]
-            .as_str()
-            .and_then(|value| value.parse::<u64>().ok().map(|id| (value, id)))
-            .filter(|(value, id)| *id != 0 && id.to_string() == *value)
-            .map(|(_, id)| id)
-            .filter(|_| body["bot"].as_bool() == Some(true))
-            .ok_or_else(|| DiscordError::Unavailable("invalid bot user identity".into()))?;
-        Ok(id)
+        Ok(bot_user_id(&res)?)
+    }
+
+    pub(crate) async fn current_bot_user_id_in_turn(&self) -> Result<u64, DiscordError> {
+        let request = Self::request_of(self.inner.factory.current_user())?;
+        bot_user_id(&self.call_once_raw_paced(request, &[200]).await?)
     }
 
     /// Resolve the authenticated bot's application via `GET /applications/@me`,
@@ -5052,6 +5311,15 @@ fn is_unknown_message_response(res: &RawResponse) -> bool {
             == Some(DISCORD_CODE_UNKNOWN_MESSAGE)
 }
 
+fn present_json(res: &RawResponse) -> Result<Option<serde_json::Value>, DiscordError> {
+    if res.status == 404 {
+        return Ok(None);
+    }
+    serde_json::from_slice(&res.body)
+        .map(Some)
+        .map_err(|_| DiscordError::Unavailable("invalid JSON response".into()))
+}
+
 fn accept(res: RawResponse, accepted: &[u16]) -> Result<RawResponse, DiscordError> {
     if accepted.contains(&res.status) {
         return Ok(res);
@@ -5389,6 +5657,54 @@ mod tests {
         fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
             Box::pin(async { Err(AdmissionError::Blocked) })
         }
+    }
+
+    #[derive(Debug)]
+    struct GrantingAdmission(TokenKey, Arc<std::sync::atomic::AtomicUsize>);
+
+    struct GivenBack(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl two_bot_core::send_admission::SendCompletion for GivenBack {
+        fn complete(
+            self: Box<Self>,
+            _: Option<two_bot_core::send_admission::SendCooldown>,
+        ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    impl SendAdmission for GrantingAdmission {
+        fn token_key(&self) -> &TokenKey {
+            &self.0
+        }
+
+        fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+            let permit = AdmissionPermit::new(Box::new(GivenBack(self.1.clone())));
+            Box::pin(std::future::ready(Ok(permit)))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_never_goes_out_on_a_lane_held_for_too_long() {
+        let _ = two_bot_testsupport::rustls_provider().install_default();
+        let given_back = Arc::default();
+        let executor = ActionExecutor::with_admission(
+            "fixture-token".to_owned(),
+            Some("http://127.0.0.1:9".to_owned()),
+            Arc::new(GrantingAdmission(
+                TokenKey::for_bot_token("fixture-token").unwrap(),
+                Arc::clone(&given_back),
+            )),
+        )
+        .unwrap();
+        let ready = executor.ready_delete("1", "2", false).await.unwrap();
+        tokio::time::advance(HELD_LANE_MAX + Duration::from_secs(1)).await;
+        let late = executor.send_ready_delete(ready, "test").await;
+        assert!(late.is_err_and(|error| error.is_safe_pre_mutation()));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(given_back.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(executor.requests(), 0, "nothing was sent");
     }
 
     #[tokio::test]

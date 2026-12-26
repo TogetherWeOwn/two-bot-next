@@ -691,3 +691,55 @@ fn delayed_create_batch_keeps_repeat_history_on_message_clock() {
         matches!(delayed.inspect(&late), Inspection::Matched(m) if m.filter == two_bot_core::AutomodFilter::RepeatedMessage)
     );
 }
+
+#[test]
+fn a_repeat_match_keeps_how_long_before_it_its_earlier_copies_came() {
+    let mut runtime = runtime(true);
+    let mut look = |delivery: &MessageDelivery| match runtime.inspect(delivery) {
+        Inspection::Matched(matched) => Some(matched.earlier_copies_ms),
+        _ => None,
+    };
+    let create =
+        |id, content, at_ms| timed_delivery(MessageDeliveryKind::Create, id, content, at_ms);
+    assert_eq!(look(&create("1", "same", 0)), None);
+    assert_eq!(look(&create("2", "same", 4_000)), None);
+    assert_eq!(look(&create("9", "blocked", 5_000)), Some(vec![]));
+    let third = look(&create("3", "same", 10_000));
+    assert_eq!(third, Some(vec![6_000, 10_000]));
+    let mut edit = timed_delivery(MessageDeliveryKind::Update, "4", "same", 12_000);
+    edit.edited_timestamp_ms = Some(12_000);
+    assert_eq!(look(&edit), Some(vec![2_000, 8_000, 12_000]));
+}
+
+#[test]
+fn a_copy_that_may_not_be_stored_counts_but_leaves_no_trace_in_a_later_match() {
+    let mut runtime = runtime(true);
+    let create = |id, at_ms| timed_delivery(MessageDeliveryKind::Create, id, "same", at_ms);
+    let matched = |inspection| match inspection {
+        Inspection::Matched(matched) => Some(matched.earlier_copies_ms),
+        _ => None,
+    };
+    assert_eq!(matched(runtime.inspect(&create("1", 0))), None);
+    let unrecorded = runtime.inspect_unrecorded(&create("2", 4_000));
+    assert_eq!(matched(unrecorded), None);
+    let third = matched(runtime.inspect(&create("3", 10_000)));
+    assert_eq!(third, Some(vec![10_000]), "nothing about the second one");
+    let fourth = matched(runtime.inspect_unrecorded(&create("4", 11_000)));
+    assert_eq!(fourth, Some(vec![1_000, 11_000]));
+}
+
+#[test]
+fn a_key_knows_whether_its_message_was_edited_since() {
+    let created = delivery(MessageDeliveryKind::Create, "same");
+    let mut edited = delivery(MessageDeliveryKind::Update, "same");
+    edited.edited_timestamp_ms = Some(20_000);
+    for first in [created, edited] {
+        let key = DeliveryKey::from_delivery(&first, false).unwrap();
+        let mut now = first.clone();
+        now.observed_timestamp_ms += 60_000;
+        now.snapshot.as_mut().unwrap().role_ids = vec!["777777777777777777".into()];
+        assert!(key.is_revision(&now), "{:?}: only read later", first.kind);
+        now.edited_timestamp_ms = Some(30_000);
+        assert!(!key.is_revision(&now), "{:?}: edited since", first.kind);
+    }
+}

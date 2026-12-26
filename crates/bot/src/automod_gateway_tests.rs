@@ -11,6 +11,8 @@ use two_bot_core::automod_runtime::{
 };
 use two_bot_core::AutomodFilter;
 use two_bot_discord::automod_activation::FetchedMessage;
+use two_bot_discord::automod_lane::LaneUse;
+use two_bot_discord::DiscordError;
 
 #[path = "fail_open_automod_acceptance_tests.rs"]
 mod fail_open_automod_acceptance;
@@ -148,10 +150,23 @@ impl AutomodFacts for HangingFacts {
         _: &str,
         _: &str,
         _: &str,
+        _: &LaneUse<'_>,
     ) -> impl Future<Output = Option<FetchedMessage>> + Send {
         pending()
     }
-    fn target_facts(&self, _: &MessageSubject) -> impl Future<Output = Option<TargetFacts>> + Send {
+    fn target_facts(
+        &self,
+        _: &MessageSubject,
+        _: &LaneUse<'_>,
+    ) -> impl Future<Output = Option<TargetFacts>> + Send {
+        pending()
+    }
+    fn current_message(
+        &self,
+        _: &MessageSubject,
+        _: &LaneUse<'_>,
+    ) -> impl Future<Output = Result<Option<twilight_model::channel::Message>, DiscordError>> + Send
+    {
         pending()
     }
 }

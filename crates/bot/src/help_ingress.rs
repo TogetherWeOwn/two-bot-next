@@ -70,6 +70,7 @@ impl DispatchTasks {
         &mut self,
         actor: u64,
         id: u64,
+        from_button: bool,
         work: impl FnOnce(bool) -> F,
         on_capacity_drop: impl FnOnce(),
     ) -> Option<usize> {
@@ -94,10 +95,15 @@ impl DispatchTasks {
             on_capacity_drop();
             return None;
         };
+        // A busy reply takes the send lane as long as the page does. A member's second
+        // `/help` gets the page while there is room. Two page buttons could end in the
+        // wrong order.
+        let refuse =
+            lane == LANE_HELP_REFUSAL && (from_button || lanes[LANE_HELP].len() >= HELP_LIMIT);
         lanes[lane].push(HelpTask {
             actor,
             id,
-            handle: tokio::spawn(work(lane == LANE_HELP_REFUSAL)).abort_handle(),
+            handle: tokio::spawn(work(refuse)).abort_handle(),
         });
         Some(lane)
     }
@@ -231,7 +237,8 @@ impl CommandRuntime {
             });
             two_bot_discord::flow::in_flow(flow.clone(), work)
         };
-        let _ = tasks.spawn_help(actor.get(), id, work, drop_unanswered);
+        let from_button = interaction.kind == InteractionType::MessageComponent;
+        let _ = tasks.spawn_help(actor.get(), id, from_button, work, drop_unanswered);
         true
     }
 

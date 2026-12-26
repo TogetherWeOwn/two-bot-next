@@ -26,7 +26,9 @@ use two_bot_core::onboarding::{
 };
 use two_bot_core::self_roles::{parse_self_role_dry_run, parse_self_role_panels};
 use two_bot_core::send_admission::PgSendAdmission;
-use two_bot_discord::channel_access::{guild_permissions, resolve_channel_access};
+use two_bot_discord::channel_access::{
+    channel_permissions, guild_permissions, resolve_channel_access,
+};
 use two_bot_discord::executor::HyperTransport;
 
 pub const USAGE: &str = "\
@@ -148,6 +150,8 @@ struct Targets {
     level_roles_known: bool,
     role_writes: bool,
     ticket_complete: bool,
+    /// The channels that automod leaves alone. `None`: automod does not run.
+    automod_exempt: Option<Vec<u64>>,
 }
 
 fn snowflake(raw: &str) -> Result<u64, &'static str> {
@@ -211,6 +215,7 @@ impl Targets {
             level_roles_known: !role_writes || level_ids.is_some(),
             role_writes,
             ticket_complete,
+            automod_exempt: None,
         };
         if let Some(raw) = level_ids {
             let rewards = ids(raw).map_err(|_| "invalid --level-role-ids CSV")?;
@@ -299,6 +304,7 @@ impl Targets {
             for (&id, target) in &mut targets.channels {
                 target.moderate = !exempt.contains(&id);
             }
+            targets.automod_exempt = Some(exempt);
         }
         Ok(targets)
     }
@@ -634,6 +640,56 @@ async fn check_discord(
             if target.category { "/GuildCategory" } else { "" },
         ));
     }
+    let Some(exempt) = &targets.automod_exempt else {
+        return Ok(());
+    };
+    let channels: Vec<Channel> = read_discord(
+        transport,
+        "automod channels",
+        client.guild_channels(guild_id).try_into_request(),
+    )
+    .await?;
+    let mut checked = 0;
+    for channel in &channels {
+        let needed = match channel.kind {
+            ChannelType::GuildCategory | ChannelType::GuildDirectory => continue,
+            ChannelType::GuildVoice | ChannelType::GuildStageVoice => {
+                Permissions::READ_MESSAGE_HISTORY | Permissions::CONNECT
+            }
+            _ => Permissions::READ_MESSAGE_HISTORY,
+        };
+        let held = channel_permissions(
+            targets.guild_id,
+            user.id.get(),
+            &member.roles,
+            &roles,
+            channel.permission_overwrites.as_deref().unwrap_or_default(),
+        );
+        let deletes = held.contains(Permissions::VIEW_CHANNEL | Permissions::MANAGE_MESSAGES);
+        if !deletes || exempt.contains(&channel.id.get()) {
+            continue;
+        }
+        checked += 1;
+        let missing = needed & !held;
+        if !missing.is_empty() {
+            report.checks.push(Check::fail(
+                format!("automod channel {}", channel.id),
+                format!(
+                    "automod deletes nothing here without {}",
+                    missing
+                        .iter_names()
+                        .map(|(name, _)| name)
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                ),
+            ));
+        }
+    }
+    report.add(
+        Status::Pass,
+        "automod channels",
+        format!("message history checked in {checked} channels where the bot can delete messages"),
+    );
     Ok(())
 }
 
@@ -697,7 +753,7 @@ pub async fn dispatch(args: &[String]) -> i32 {
         }
         position += 1;
     }
-    let targets = match Targets::from_env(level_ids) {
+    let mut targets = match Targets::from_env(level_ids) {
         Ok(targets) => targets,
         Err(error) => {
             report.checks.push(Check::fail("configuration", error));
@@ -719,6 +775,9 @@ pub async fn dispatch(args: &[String]) -> i32 {
     }
     let activation =
         crate::activation::BootActivation::from_token(Some(targets.guild_id), Some(&token));
+    if !activation.permitted(two_bot_core::activation::LiveCapability::Automod) {
+        targets.automod_exempt = None;
+    }
     let mut builder = Client::builder().token(token.clone()).ratelimiter(None);
     let proxy = env("DISCORD_PREFLIGHT_API_BASE");
     if !proxy.is_empty() {

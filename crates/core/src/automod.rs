@@ -227,6 +227,14 @@ impl AutomodPolicy {
         }
     }
 
+    /// Whether a message is a repeat, given how many milliseconds before it its
+    /// identical earlier ones came.
+    pub(crate) fn is_repeat(&self, earlier_copies_ms: &[u64]) -> bool {
+        let window_ms = self.repeated_message_window_seconds.saturating_mul(1000);
+        let in_window = earlier_copies_ms.iter().filter(|age| **age <= window_ms);
+        in_window.count() + 1 >= self.repeated_message_count.max(1) as usize
+    }
+
     /// Service-level exemptions, pure and unit-testable (legacy
     /// `AutomodService.inspect` early returns): bots, exempt channels, and
     /// bypass-role holders are never inspected.
@@ -362,6 +370,8 @@ pub struct RepeatTracker {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RepeatObservation {
     Create,
+    /// A create of which nothing may be stored.
+    UnrecordedCreate,
     Revision,
     UnstampedUpdate,
 }
@@ -371,6 +381,7 @@ struct RepeatRow {
     message_id: String,
     digest: u64,
     at_ms: u64,
+    on_record: bool,
 }
 
 fn digest_content(normalized: &str) -> u64 {
@@ -406,17 +417,20 @@ impl RepeatTracker {
         policy: &AutomodPolicy,
     ) -> bool {
         self.observe_with_clock(message, normalized, policy, RepeatObservation::Create)
+            .is_some()
     }
 
+    /// The ages that [`AutomodPolicy::is_repeat`] matched on, if it did. Without those of
+    /// earlier copies that may not be stored, because the match is stored with them.
     fn observe_with_clock(
         &mut self,
         message: &AutomodMessage,
         normalized: &str,
         policy: &AutomodPolicy,
         observation: RepeatObservation,
-    ) -> bool {
+    ) -> Option<Vec<u64>> {
         if normalized.is_empty() {
-            return false;
+            return None;
         }
         let window_ms = policy.repeated_message_window_seconds.saturating_mul(1000);
         let cutoff = message.observed_timestamp_ms.saturating_sub(window_ms);
@@ -430,21 +444,31 @@ impl RepeatTracker {
             message.observed_timestamp_ms,
             keep,
         );
-        if observation != RepeatObservation::Create {
-            return probe.window_matches(self.rows.get(&key).map_or(&[], Vec::as_slice));
-        }
+        let repeat = |rows: &[RepeatRow]| {
+            policy
+                .is_repeat(&probe.earlier_copies_ms(rows, |_| true))
+                .then(|| probe.earlier_copies_ms(rows, |row| row.on_record))
+        };
+        let on_record = match observation {
+            RepeatObservation::Create => true,
+            RepeatObservation::UnrecordedCreate => false,
+            RepeatObservation::Revision | RepeatObservation::UnstampedUpdate => {
+                return repeat(self.rows.get(&key).map_or(&[], Vec::as_slice));
+            }
+        };
         let rows = self.rows.entry(key).or_default();
         if rows.iter().any(|row| {
             row.message_id == message.message_id && row.at_ms > message.observed_timestamp_ms
         }) {
-            return probe.window_matches(rows);
+            return repeat(rows);
         }
         rows.retain(|row| row.message_id != message.message_id && row.at_ms >= cutoff);
-        let matched = probe.window_matches(rows);
+        let matched = repeat(rows);
         rows.push(RepeatRow {
             message_id: message.message_id.clone(),
             digest,
             at_ms: message.observed_timestamp_ms,
+            on_record,
         });
         rows.sort_by_key(|row| row.at_ms);
         if rows.len() > keep {
@@ -473,14 +497,15 @@ impl RepeatTracker {
         let key = format!("{}:{}", message.guild_id, message.author_id);
         let digest = digest_content(normalized);
         let keep = policy.repeated_message_count.max(1) as usize;
-        RepeatProbe::new(
+        let probe = RepeatProbe::new(
             &message.message_id,
             digest,
             cutoff,
             message.observed_timestamp_ms,
             keep,
-        )
-        .window_matches(self.rows.get(&key).map_or(&[], Vec::as_slice))
+        );
+        let rows = self.rows.get(&key).map_or(&[][..], Vec::as_slice);
+        policy.is_repeat(&probe.earlier_copies_ms(rows, |_| true))
     }
 }
 
@@ -507,7 +532,7 @@ impl RepeatProbe {
         }
     }
 
-    fn window_matches(&self, rows: &[RepeatRow]) -> bool {
+    fn earlier_copies_ms(&self, rows: &[RepeatRow], wanted: fn(&RepeatRow) -> bool) -> Vec<u64> {
         rows.iter()
             .rev()
             .filter(|row| {
@@ -516,10 +541,9 @@ impl RepeatProbe {
                     && row.at_ms <= self.now_ms
             })
             .take(self.keep)
-            .filter(|row| row.digest == self.digest)
-            .count()
-            + 1
-            >= self.keep
+            .filter(|row| row.digest == self.digest && wanted(row))
+            .map(|row| self.now_ms - row.at_ms)
+            .collect()
     }
 }
 
@@ -535,39 +559,42 @@ pub fn match_automod(
     repeats: &mut RepeatTracker,
 ) -> Option<AutomodFilter> {
     match_automod_with_clock(message, policy, repeats, RepeatObservation::Create)
+        .map(|(filter, _)| filter)
 }
 
+/// The filter, and for [`AutomodFilter::RepeatedMessage`] the ages it matched on.
 pub(crate) fn match_automod_with_clock(
     message: &AutomodMessage,
     policy: &AutomodPolicy,
     repeats: &mut RepeatTracker,
     observation: RepeatObservation,
-) -> Option<AutomodFilter> {
+) -> Option<(AutomodFilter, Vec<u64>)> {
+    let by_itself = |filter| Some((filter, Vec::new()));
     let normalized = normalize_content(&message.content);
     let link_content: String = normalized
         .chars()
         .filter(|c| !ZERO_WIDTH.contains(c))
         .collect();
     if has_bad_word(&normalized, &policy.bad_words) {
-        return Some(AutomodFilter::BadWords);
+        return by_itself(AutomodFilter::BadWords);
     }
-    if repeats.observe_with_clock(message, &normalized, policy, observation) {
-        return Some(AutomodFilter::RepeatedMessage);
+    if let Some(copies) = repeats.observe_with_clock(message, &normalized, policy, observation) {
+        return Some((AutomodFilter::RepeatedMessage, copies));
     }
     if message.mentioned_user_ids.len() >= policy.mention_limit {
-        return Some(AutomodFilter::MentionSpam);
+        return by_itself(AutomodFilter::MentionSpam);
     }
     if has_invite(&link_content) {
-        return Some(AutomodFilter::InviteLink);
+        return by_itself(AutomodFilter::InviteLink);
     }
     if has_external_link(&link_content, &policy.allowed_domains) {
-        return Some(AutomodFilter::ExternalLink);
+        return by_itself(AutomodFilter::ExternalLink);
     }
     if has_blocked_attachment(
         &message.attachment_names,
         &policy.blocked_attachment_extensions,
     ) {
-        return Some(AutomodFilter::AttachmentType);
+        return by_itself(AutomodFilter::AttachmentType);
     }
     None
 }

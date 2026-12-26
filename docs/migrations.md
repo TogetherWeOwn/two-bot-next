@@ -111,6 +111,17 @@ matches an unrelated use of a generic name, acknowledge it in the migration with
 `-- rollback-safe-drop: <name>`. The check reads only this repository; a column
 two-web-next still reads needs the same care.
 
+A normal start runs no migrations and does not refuse a newer schema. A build without
+`0519_automod_repeat_evidence.sql`, for example, starts on a database that has it and
+ignores the new column.
+
+A start with `--row-staging` is different, because it runs the migrations. A build
+refuses a database that has a migration it does not know. On a row staging database
+with `0519`, a build without `0519` exits with `database initialization failed; exiting
+for supervisor restart`. The same is true for any migration that the older build lacks.
+To go back to an older build in a row staging lane, give the lane a new, empty database
+first. Do not edit the migration history to get past the refusal.
+
 ## Website views
 
 `sql/web_v1.sql` and its copy in `crates/store/sql` define the views the website

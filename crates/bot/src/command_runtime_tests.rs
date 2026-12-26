@@ -5407,6 +5407,7 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
     use two_bot_core::AutomodConfig;
     use two_bot_discord::automod::event_to_automod;
     use two_bot_discord::automod_activation::{AutomodActivation, AutomodFacts, FetchedMessage};
+    use two_bot_discord::automod_lane::LaneUse;
 
     use crate::automod_gateway::{process, WorkerVerdict};
     use crate::command_runtime::LANE_MESSAGES;
@@ -5414,11 +5415,25 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
 
     struct NoFetch;
     impl AutomodFacts for NoFetch {
-        async fn fetch_message(&self, _: &str, _: &str, _: &str) -> Option<FetchedMessage> {
+        async fn fetch_message(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &LaneUse<'_>,
+        ) -> Option<FetchedMessage> {
             panic!("complete create needs no REST enrichment");
         }
-        async fn target_facts(&self, _: &MessageSubject) -> Option<TargetFacts> {
+        async fn target_facts(&self, _: &MessageSubject, _: &LaneUse<'_>) -> Option<TargetFacts> {
             panic!("clean create needs no enforcement facts");
+        }
+        async fn current_message(
+            &self,
+            _: &MessageSubject,
+            _: &LaneUse<'_>,
+        ) -> Result<Option<twilight_model::channel::Message>, two_bot_discord::DiscordError>
+        {
+            panic!("clean create needs no second look");
         }
     }
 

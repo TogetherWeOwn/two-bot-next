@@ -222,6 +222,7 @@ impl UnrecordedLedger {
 impl AutomodClaimLedger for UnrecordedLedger {
     type Claim = ();
     type Error = sqlx::Error;
+    const ON_RECORD: bool = false;
 
     async fn ledger_claim(&self, _key: &DeliveryKey) -> Result<LedgerClaim<()>, sqlx::Error> {
         Ok(LedgerClaim::Acquired(()))

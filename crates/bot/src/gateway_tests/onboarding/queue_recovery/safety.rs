@@ -43,6 +43,17 @@ struct Protection {
 /// One start with all protection that this server's role gets. Discord sends what
 /// the bot missed, and the bot stops when it has done everything about it.
 async fn protects_after(bench: &Bench, missed: &[Value]) -> Protection {
+    protects_while(bench, missed, None, async {}).await
+}
+
+/// [`protects_after`] with a send lane for automod, on which something happens
+/// `meanwhile`.
+async fn protects_while(
+    bench: &Bench,
+    missed: &[Value],
+    lane: Option<Arc<SharedLane>>,
+    meanwhile: impl Future<Output = ()>,
+) -> Protection {
     let already = bench.mock.requests().len();
     let mut ws = gateway(true).await;
     sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
@@ -90,7 +101,13 @@ async fn protects_after(bench: &Bench, missed: &[Value]) -> Protection {
         workers.push(worker);
     }
     let resolved = automod_gateway::resolve(&vars, server()).unwrap().unwrap();
-    let automod = automod_gateway::build(resolved, pool(), executor());
+    let automod = match lane.clone() {
+        Some(lane) => {
+            ActionExecutor::with_admission(TOKEN.into(), Some(bench.mock.origin()), lane).unwrap()
+        }
+        None => executor(),
+    };
+    let automod = automod_gateway::build(resolved, pool(), automod);
 
     let state = Arc::new(RwLock::new(GatewayState::Armed));
     let mut recording = ShardState::from(state.clone());
@@ -105,7 +122,7 @@ async fn protects_after(bench: &Bench, missed: &[Value]) -> Protection {
         None,
         Some(Arc::new(onboarding)),
         None,
-        Some(automod),
+        Some(Arc::clone(&automod)),
         None,
         std::future::pending(),
     ));
@@ -116,15 +133,27 @@ async fn protects_after(bench: &Bench, missed: &[Value]) -> Protection {
     };
     assert_eq!(ws.mock.authentication().await["op"], 6);
     for event in missed {
+        if event["t"] == "MESSAGE_CREATE" {
+            // Automod reads a message again before it deletes it.
+            let message = event["d"].clone();
+            bench.world().messages.insert(event_id(event), message);
+        }
         ws.send(event.clone()).await;
     }
     let last = missed.last().unwrap()["s"].as_u64().unwrap() + 1;
     ws.send(resumed(last)).await;
-    saved(bench, last).await;
+    tokio::join!(saved(bench, last), meanwhile);
     while bench.open_jobs().await > 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     runner.stop().await;
+    // As at a stop of the bot. Without the lane its background task cannot finish anything.
+    let grace = if lane.is_some_and(|lane| lane.held.load(Ordering::SeqCst)) {
+        Duration::ZERO
+    } else {
+        automod_gateway::PROCESS_MAX
+    };
+    automod.finish(grace).await;
     // Nothing is queued for them any more, so they end when their work is done.
     for worker in workers {
         worker.await.unwrap();
@@ -373,6 +402,122 @@ async fn onboarding_queue_automod_checks_what_the_bot_must_not_record() {
             unknown.extend([ERASED.to_string(), event_id(&missed[5])]);
         }
         nothing_about(bench, unknown).await;
+    })
+    .await;
+}
+
+fn edits(seq: u64, author: u64, content: &str) -> (Value, Value) {
+    let mut edited = says(seq, author, content);
+    edited["d"]["edited_timestamp"] = joined_at_wire(now_millis_for_test()).into();
+    let edit = json!({"op":0,"s":seq,"t":"MESSAGE_UPDATE","d":{
+        "id":edited["d"]["id"],"channel_id":"12","guild_id":server().to_string(),
+        "content":content}});
+    (edited, edit)
+}
+
+async fn claimed(bench: &Bench) -> Vec<String> {
+    sqlx::query_scalar("SELECT message_id FROM automod_delivery_claims ORDER BY message_id")
+        .fetch_all(bench.db.pool())
+        .await
+        .unwrap()
+}
+
+/// Another call has the send lane when automod gets to messages of an erased member.
+/// Automod waits with them in memory and does not save their position, so Discord sends
+/// them again after a crash. No later start finds them, however long the lane is busy.
+#[tokio::test]
+async fn onboarding_queue_automod_waits_for_the_lane_with_an_erased_member_in_memory() {
+    for gets_the_lane in [true, false] {
+        in_every_pause(&[Pause::Erasure], async |_, bench, first| {
+            let now = now_millis_for_test();
+            for (member, at) in [(STAYS, JOINED_AT), (ERASED, now)] {
+                bench.world().here.insert(member, at);
+            }
+            let (edited, edit) = edits(first + 2, ERASED, FORBIDDEN);
+            bench
+                .world()
+                .messages
+                .insert(event_id(&edited), edited["d"].clone());
+            let missed = [
+                says(first, STAYS, "hello"),
+                says(first + 1, ERASED, FORBIDDEN),
+                edit,
+                says(first + 3, STAYS, FORBIDDEN),
+            ];
+            let ids = missed.each_ref().map(event_id);
+            let lane = Arc::new(SharedLane {
+                key: TokenKey::for_bot_token(TOKEN).unwrap(),
+                attempts: AtomicUsize::new(0),
+                busy: 0..0,
+                held: AtomicBool::new(true),
+                pause_at: usize::MAX,
+                reached: tokio::sync::Notify::new(),
+                resume: tokio::sync::Notify::new(),
+            });
+            let meanwhile = async {
+                if !is_staging() {
+                    return;
+                }
+                while lane.attempts.load(Ordering::SeqCst) < 20 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(bench.sequence().await, first, "it is not saved yet");
+                assert_eq!(claimed(bench).await, ids[..1]);
+                lane.held.store(!gets_the_lane, Ordering::SeqCst);
+            };
+            let protection =
+                protects_while(bench, &missed, Some(Arc::clone(&lane)), meanwhile).await;
+
+            let store = two_bot_core::automod_store::AutomodStore::new(bench.db.pool().clone());
+            let left = store.waiting_matches(&server().to_string()).await.unwrap();
+            let left: Vec<_> = left.into_iter().map(|left| left.key.message_id).collect();
+            let mut expected = Protection::default();
+            if is_staging() {
+                assert_eq!(claimed(bench).await, [ids[0].clone(), ids[3].clone()]);
+            }
+            if is_staging() && gets_the_lane {
+                expected.deleted = ids[1..].to_vec();
+                assert_eq!(violations(bench).await, [(STAYS.to_string(), 1)]);
+            }
+            if is_staging() && !gets_the_lane {
+                assert_eq!(left, ids[3..], "only the message that is on record");
+            } else {
+                assert!(left.is_empty(), "{left:?}");
+            }
+            assert_eq!(protection, expected);
+            let erased = ERASED.to_string();
+            nothing_about(bench, [erased, ids[1].clone(), ids[2].clone()]).await;
+        })
+        .await;
+    }
+}
+
+/// A repeat breaks a rule, also when one of the equal messages names somebody who is not
+/// on record. The claim store keeps when the earlier ones came, but not that one.
+#[tokio::test]
+async fn onboarding_queue_automod_does_not_store_when_an_unrecorded_copy_came() {
+    in_every_pause(&[Pause::Erasure], async |_, bench, first| {
+        bench.world().here.insert(STAYS, JOINED_AT);
+        let mut missed = [first, first + 1, first + 2].map(|seq| says(seq, STAYS, "same words"));
+        missed[0]["d"]["mentions"] = json!([user(NEWCOMER)]);
+        let protection = protects_after(bench, &missed).await;
+        let ids = missed.each_ref().map(event_id);
+        let stored: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT message_id, cardinality(matched_earlier_copies_ms)
+             FROM automod_delivery_claims WHERE matched_filter IS NOT NULL",
+        )
+        .fetch_all(bench.db.pool())
+        .await
+        .unwrap();
+        let mut expected = Protection::default();
+        if is_staging() {
+            expected.deleted = ids[2..].to_vec();
+            assert_eq!(stored, [(ids[2].clone(), 1)]);
+        } else {
+            assert!(stored.is_empty(), "{stored:?}");
+        }
+        assert_eq!(protection, expected);
+        nothing_about(bench, [NEWCOMER.to_string(), ids[0].clone()]).await;
     })
     .await;
 }

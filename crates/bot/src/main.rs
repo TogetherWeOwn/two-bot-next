@@ -669,6 +669,8 @@ async fn run(cli_args: &[String], row_staging: bool) {
         let music_callback = state.music_callback();
         let state = Arc::clone(&gateway);
         let slot = Arc::clone(&automod_slot);
+        let waiting_automod = Arc::clone(&automod_slot);
+        settings_jobs::will_poll();
         let voice_cache = Arc::clone(&voice_cache);
         let site_cache = Arc::clone(&voice_cache);
         let gateway_membership = Arc::clone(&membership);
@@ -1107,7 +1109,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                     sqlx::Error::InvalidArgument("gateway task panicked".into()),
                 )),
             };
-            match failed {
+            let result = match failed {
                 None => Ok(()),
                 Some(failed) => {
                     let linger = shutdown::failure_linger(failed.class);
@@ -1115,7 +1117,11 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         .await;
                     Err(failed.error)
                 }
+            };
+            if let Some(automod) = waiting_automod.get() {
+                automod.finish(std::time::Duration::ZERO).await;
             }
+            result
         };
         Some(tokio::spawn(task.instrument(gateway_span)))
     } else {

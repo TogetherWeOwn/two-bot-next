@@ -2684,12 +2684,14 @@ refusal every window means the ladder is broken for a live abuse class.
 
 First response: read the sanction-refused count from the authorized
 `/ops/metrics` scrape, then the automod decision warn/error lines for the
-window — they carry the fixed refusal reason (missing permission, lost
-race with a manual delete, store write refused) without message text or
-user IDs. A lone refusal next to landed deletes is one lost race — note it
-and watch the next windows. A refusal naming a missing permission needs the
-bot role fixed, not the rule. Do not restart the container to "clear" the
-counter; a replacement resets the baseline without landing the sanction.
+window — they carry the fixed refusal reason (missing permission, lost race
+with a manual delete, store write refused) without message text or user IDs.
+`automod delete not sent; counted message left up` means that Discord never
+got the delete, so the message is still up. A lone refusal next to landed
+deletes is one lost race — note it and watch the next windows. A refusal
+naming a missing permission needs the bot role fixed, not the rule. Do not
+restart the container to "clear" the counter; a replacement resets the
+baseline without landing the sanction.
 
 Escalate when refusals repeat across windows on the same reason (the ladder
 is systematically broken), when they coincide with Discord-error or

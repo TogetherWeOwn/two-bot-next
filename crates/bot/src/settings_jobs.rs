@@ -25,7 +25,7 @@ use std::{
 };
 
 use sqlx::PgPool;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{watch, Mutex, OnceCell};
 use two_bot_core::settings::{
     live_channel, IgnoreReason, LiveSettings, LiveSettingsWriter, RefreshReport, SettingsSnapshot,
     POLL_SECONDS,
@@ -52,6 +52,20 @@ static LIVE: OnceLock<LiveSettings> = OnceLock::new();
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn live() -> Option<LiveSettings> {
     LIVE.get().cloned()
+}
+
+static READ: OnceLock<watch::Sender<bool>> = OnceLock::new();
+
+/// Announce the poll job. The gateway starts before the job is registered, and
+/// [`first_read`] must not take that for a process without one.
+pub fn will_poll() -> watch::Sender<bool> {
+    READ.get_or_init(|| watch::Sender::new(false)).clone()
+}
+
+pub async fn first_read() {
+    if let Some(read) = READ.get() {
+        let _ = read.subscribe().wait_for(|read| *read).await;
+    }
 }
 
 /// The supervised job: fixed-phase `POLL_SECONDS` cadence, jittered start,
@@ -92,6 +106,7 @@ struct Poll {
     /// never opens a pool.
     pool: OnceCell<PgPool>,
     guild: Mutex<GuildPoll>,
+    read: watch::Sender<bool>,
 }
 
 /// Bound detection of count drift even if the revision row survives unchanged.
@@ -113,6 +128,7 @@ impl Poll {
                 writer,
                 last_count: None,
             }),
+            read: will_poll(),
         }
     }
 
@@ -129,13 +145,16 @@ impl Poll {
                     writer,
                     last_count: None,
                 }),
+                read: watch::Sender::new(false),
             },
             reader,
         )
     }
 
     async fn tick(&self) -> Result<(), ErrorClass> {
-        if let Some(fetched) = poll_ops_record().await {
+        let fetched = poll_ops_record().await;
+        let ops_known = !matches!(fetched, Some(Err(_)));
+        if let Some(fetched) = fetched {
             let mut guild = self.guild.lock().await;
             let outcome = guild
                 .writer
@@ -156,7 +175,11 @@ impl Poll {
             .lock()
             .await
             .tick(&SettingsStore::new(pool), Instant::now())
-            .await
+            .await?;
+        if ops_known {
+            self.read.send_replace(true);
+        }
+        Ok(())
     }
 }
 

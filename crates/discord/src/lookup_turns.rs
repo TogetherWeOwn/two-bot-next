@@ -50,6 +50,10 @@ pub(crate) struct LookupTurns {
     turn: Arc<tokio::sync::Mutex<()>>,
     /// How many lookups have ended.
     ended: AtomicU64,
+    /// How many calls have waited for a turn or for a rate limit.
+    waited: AtomicU64,
+    /// How many tries of any call the lane has refused.
+    refused: AtomicU64,
 }
 
 impl LookupTurns {
@@ -59,6 +63,26 @@ impl LookupTurns {
             LazyLock::new(Mutex::default);
         let mut hosts = HOSTS.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(hosts.entry(host.to_owned()).or_default())
+    }
+
+    pub(crate) fn ended(&self) -> u64 {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn waited(&self) -> u64 {
+        self.waited.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn count_wait(&self) {
+        self.waited.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn refused(&self) -> u64 {
+        self.refused.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn count_refusal(&self) {
+        self.refused.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Wait up to `wait` for a turn. A call that may not wait once it is authorized takes it
@@ -97,24 +121,53 @@ impl LookupTurns {
     where
         F: Future<Output = Result<(RawResponse, bool), DiscordError>>,
     {
-        let ended = self.ended.load(Ordering::SeqCst);
-        let sent = attempt().await;
-        if !matches!(&sent, Err(error) if error.is_admission_blocked()) {
-            return sent;
-        }
-        let lookup = self.turn.try_lock().is_err() || self.ended.load(Ordering::SeqCst) != ended;
-        if !lookup {
-            return sent;
-        }
-        let Some(turn) = self.take(wait).await else {
-            return sent;
-        };
-        let mut sent = attempt().await;
-        if let Ok((response, _)) = &mut sent {
+        let (mut sent, turn) = self.after_lookup(wait, attempt).await;
+        if let (Ok((response, _)), Some(turn)) = (&mut sent, turn) {
             let permit = response.completion.take();
             response.completion =
                 permit.map(|permit| AdmissionPermit::new(Box::new(InTurn(permit, turn))));
         }
         sent
+    }
+
+    pub(crate) async fn admit<F>(
+        &self,
+        wait: Duration,
+        attempt: impl Fn() -> F,
+    ) -> Result<Option<AdmissionPermit>, DiscordError>
+    where
+        F: Future<Output = Result<Option<AdmissionPermit>, DiscordError>>,
+    {
+        let (permit, turn) = self.after_lookup(wait, attempt).await;
+        Ok(match (permit?, turn) {
+            (Some(permit), Some(turn)) => {
+                Some(AdmissionPermit::new(Box::new(InTurn(permit, turn))))
+            }
+            (permit, _) => permit,
+        })
+    }
+
+    async fn after_lookup<T, F>(
+        &self,
+        wait: Duration,
+        attempt: impl Fn() -> F,
+    ) -> (Result<T, DiscordError>, Option<Turn>)
+    where
+        F: Future<Output = Result<T, DiscordError>>,
+    {
+        let ended = self.ended.load(Ordering::SeqCst);
+        let sent = attempt().await;
+        if !matches!(&sent, Err(error) if error.is_admission_blocked()) {
+            return (sent, None);
+        }
+        let lookup = self.turn.try_lock().is_err() || self.ended.load(Ordering::SeqCst) != ended;
+        if !lookup {
+            return (sent, None);
+        }
+        let Some(turn) = self.take(wait).await else {
+            return (sent, None);
+        };
+        self.count_wait();
+        (attempt().await, Some(turn))
     }
 }

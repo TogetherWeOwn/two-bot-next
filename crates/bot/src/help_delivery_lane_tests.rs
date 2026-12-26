@@ -292,3 +292,68 @@ async fn a_help_above_the_limits_is_one_failure_too() {
     assert_eq!(bench.errored(), [expected.len() as u64, 0]);
     bench.close().await;
 }
+
+/// A second `/help` gets the page while there is room. A second page button does not: the
+/// two edits could arrive in the wrong order.
+#[tokio::test]
+async fn a_members_second_help_gets_the_page_but_a_second_button_does_not() {
+    let bench = Bench::new().await;
+    assert!(bench.send(&with_id(pages(8), 80)));
+    bench.until_finished(1).await;
+    let page = bench.discord.requests().pop().expect("the first page");
+    let page: serde_json::Value = serde_json::from_slice(&page.body).unwrap();
+    let press = |id| with_id(next_page(8, &page["data"]), id);
+
+    bench.fail_lobby_callback().await;
+    for id in [71, 72, 73] {
+        assert!(bench.send(&with_id(pages(7), id)));
+    }
+    for id in [81, 82] {
+        assert!(bench.send(&press(id)));
+    }
+    bench.end_lease().await;
+    bench.until_finished(6).await;
+    let outcomes = [
+        (71, "ok/none"),
+        (72, "ok/none"),
+        (73, "failed/help_dropped"),
+        (80, "ok/none"),
+        (81, "ok/none"),
+        (82, "failed/help_unavailable"),
+    ];
+    let expected = outcomes.map(|(id, outcome)| (id, vec![outcome.to_owned()]));
+    assert_eq!(bench.finished(), BTreeMap::from(expected));
+    let sent = [71, 72, 80, 81, 82, LOBBY_PRESS].map(|id| (id, 1));
+    assert_eq!(bench.callbacks(), BTreeMap::from(sent));
+    bench.close().await;
+}
+
+fn with_id(mut event: Event, id: u64) -> Event {
+    if let Event::InteractionCreate(interaction) = &mut event {
+        interaction.0.id = Id::new(id);
+    }
+    event
+}
+
+/// Member `actor` presses the button for the next page on `page`, their own help message.
+fn next_page(actor: u64, page: &serde_json::Value) -> Event {
+    let custom_id = page["components"][0]["components"][0]["custom_id"].as_str();
+    let mut pressed = stale_unknown_component(
+        custom_id.expect("a second page"),
+        ComponentType::Button,
+        Vec::new(),
+    );
+    let mut source = message(1, CHANNEL, true, Some(GUILD));
+    source.author.id = Id::new(1111);
+    source.flags = Some(MessageFlags::EPHEMERAL);
+    source.components = serde_json::from_value(page["components"].clone()).unwrap();
+    let asked = serde_json::json!({
+        "id": "1",
+        "type": 2,
+        "user": { "id": actor.to_string(), "username": "actor", "discriminator": "0" },
+        "authorizing_integration_owners": { "0": GUILD.to_string() },
+    });
+    source.interaction_metadata = serde_json::from_value(asked).unwrap();
+    pressed.message = Some(source);
+    interaction_event(from_member(pressed, actor, Permissions::empty()))
+}
