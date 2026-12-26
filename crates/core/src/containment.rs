@@ -460,7 +460,10 @@ impl ContainmentPolicy {
         let mut trigger_group = None;
         let mut left = 0;
         let mut heat = 0;
-        for (right, &(at, _, weight)) in events.iter().enumerate() {
+        let mut right = 0;
+        while right < events.len() {
+            let (at, _, weight) = events[right];
+            right += 1;
             heat += weight;
             while !self.fits_one_window(events[left].0, at) {
                 heat -= events[left].2;
@@ -469,14 +472,23 @@ impl ContainmentPolicy {
             if heat < self.heat_threshold {
                 continue;
             }
-            let group = &events[left..=right];
+            // Only earlier groups need to reserve a suffix. The final group
+            // needs its full span, including a trigger past the threshold.
+            if groups.len() == replaced.len() {
+                while right < events.len() && self.fits_one_window(events[left].0, events[right].0)
+                {
+                    heat += events[right].2;
+                    right += 1;
+                }
+            }
+            let group = &events[left..right];
             if group.iter().any(|&(_, id, _)| id == trigger) {
                 trigger_group = Some((groups.len(), heat));
                 groups.push(group);
             } else if group.iter().any(|&(_, id, _)| handled.contains_key(id)) {
                 groups.push(group);
             }
-            left = right + 1;
+            left = right;
             heat = 0;
         }
         let (trigger_index, trigger_heat) = trigger_group?;
