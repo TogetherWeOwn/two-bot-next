@@ -456,13 +456,16 @@ pub async fn close_deleted_lfg_posts(
     message_ids: &[String],
     closed_at: &str,
 ) -> Result<u64, sqlx::Error> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
     let result = sqlx::query(
         "UPDATE lfg_posts
          SET status = 'closed', closed_at = $1::timestamptz,
              close_refresh_pending = FALSE, close_refresh_attempts = 0,
              close_refresh_next_at = NULL
          WHERE guild_id = $2 AND channel_id = $3 AND message_id = ANY($4)
-           AND status = 'open'",
+           AND message_id IS NOT NULL AND status = 'open'",
     )
     .bind(closed_at)
     .bind(guild_id)

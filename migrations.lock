@@ -660,6 +660,10 @@
     "crates/cutover/migrations/0515_two_rank_web_views.sql": {
       "sha256": "c19862eb30f5689578a1a898d506de66cc055b40c863d28e9d34705be6b6544e",
       "justification": "Replaces web_v1.rank_counts, rank_ladder and members in place so existing databases publish Prospect and Member only (#3581). No table, stored row, owner or grant changes, and it does nothing where the views do not exist yet."
+    },
+    "crates/cutover/migrations/0520_lfg_open_message_index.sql": {
+      "sha256": "bbf66c1640d5bf06cbae3af6e2366340973665e3227aff1dd7a61e6d38e8944b",
+      "justification": "Add a partial index on open LFG posts by (guild_id, channel_id, message_id) so message-delete lookups never scan closed history (#3789)."
     }
   }
 }
