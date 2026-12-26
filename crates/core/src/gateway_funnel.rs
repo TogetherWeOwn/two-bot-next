@@ -44,6 +44,8 @@ pub struct FunnelBatch {
     pub bots: Vec<(Snowflake, Snowflake)>,
     pub snapshots: Vec<SnapshotWrite>,
     pub invite_snapshots: Vec<InviteSnapshotWrite>,
+    /// Whose join in `events` has the time that Discord gave, and that time.
+    pub discord_join: Option<(Snowflake, String)>,
 }
 
 #[derive(Clone, Default)]

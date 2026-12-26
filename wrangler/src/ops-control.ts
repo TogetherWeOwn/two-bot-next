@@ -31,6 +31,7 @@ const PUT_REFUSED_FLAGS: ReadonlySet<string> = new Set([
   "TWO_ANTI_NUKE_TRUSTED_USER_IDS",
   "TWO_TEMP_VOICE_SYNTHETIC_HUMAN_IDS",
   "TWO_ASSISTANT_ENDPOINT",
+  "TWO_LIVE_SITE_ORIGIN",
   "TWO_ASSISTANT_MODEL",
   "TWO_SELF_ROLE_PANELS",
 ]);
@@ -501,13 +502,13 @@ export class OpsControl {
   }
 }
 
-export function opsRefused(error: unknown, isRead: boolean): Response {
+export function opsRefused(error: unknown, isRead: boolean, requestId?: string): Response {
+  const reason = error instanceof OpsRefused ? error.reason : "operation_failed";
+  console.warn(JSON.stringify({ event: "ops_control_refused", reason, request_id: requestId }));
   if (error instanceof OpsRefused) {
     if (error.reason === "epoch_conflict") {
-      console.warn(JSON.stringify({ event: "ops_control_refused", reason: error.reason }));
       return json(409, { error: "ops_conflict", reason: error.reason });
     }
-    console.warn(JSON.stringify({ event: "ops_control_refused", reason: error.reason }));
     if (error.reason === "response_too_large") {
       return json(error.status, {
         error: "ops_unavailable", reason: error.reason, code: error.reason, next_action: "escalate_deployment",
@@ -524,7 +525,7 @@ export function opsRefused(error: unknown, isRead: boolean): Response {
     }
     return json(error.status, { error: "ops_unavailable", reason: error.reason });
   }
-  return json(503, { error: "ops_unavailable", reason: "operation_failed" });
+  return json(503, { error: "ops_unavailable", reason });
 }
 
 export { json as opsJson };

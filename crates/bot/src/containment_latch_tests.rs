@@ -199,6 +199,7 @@ async fn worker(
         bot_user_id: "999".into(),
         armed,
         entries,
+        unrecorded: Unrecorded::default(),
         shutdown: Arc::clone(shutdown),
     }
 }

@@ -1,4 +1,5 @@
 import { DEPLOYMENT_HEADER, deploymentId } from "./ownership.ts";
+import { REQUEST_ID_HEADER } from "./request-id.ts";
 import { withSecurityHeaders } from "./security-headers.ts";
 import { abortable, cancelBestEffort, readBoundedText, releaseReader } from "./stream-read.ts";
 
@@ -100,6 +101,7 @@ async function containerGet(
   env: McpEnv,
   path: "/health" | "/readyz" | "/ops/audit",
   signal: AbortSignal,
+  requestId?: string,
 ): Promise<Response> {
   const deployment = deploymentId(
     (env as { CF_VERSION_METADATA?: { id: string } }).CF_VERSION_METADATA?.id,
@@ -115,6 +117,7 @@ async function containerGet(
         headers: {
           [DEPLOYMENT_HEADER]: deployment,
           ...(path === "/ops/audit" ? { [MCP_AUDIT_READ_HEADER]: "1" } : {}),
+          ...(requestId ? { [REQUEST_ID_HEADER]: requestId } : {}),
         },
         signal,
       }),
@@ -200,10 +203,11 @@ async function readContainerJson(
   env: McpEnv,
   path: "/health" | "/readyz" | "/ops/audit",
   signal: AbortSignal,
+  requestId?: string,
 ): Promise<{ ok: true; data: unknown } | { ok: false; oversize: boolean }> {
   let upstream: Response;
   try {
-    upstream = await containerGet(env, path, signal);
+    upstream = await containerGet(env, path, signal, requestId);
   } catch {
     return { ok: false, oversize: false };
   }
@@ -274,11 +278,12 @@ async function callTool(
   id: unknown,
   name: McpToolName,
   fullEnv: Record<string, string | undefined>,
+  requestId?: string,
 ): Promise<Response> {
   const signal = combineSignals(request, MCP_FETCH_TIMEOUT_MS);
   switch (name) {
     case "get_status": {
-      const res = await readContainerJson(env, "/health", signal);
+      const res = await readContainerJson(env, "/health", signal, requestId);
       if (!res.ok) {
         return jsonError(
           id,
@@ -289,7 +294,7 @@ async function callTool(
       return toolResult(id, res.data);
     }
     case "get_gateway": {
-      const res = await readContainerJson(env, "/readyz", signal);
+      const res = await readContainerJson(env, "/readyz", signal, requestId);
       if (!res.ok) {
         return jsonError(
           id,
@@ -300,7 +305,7 @@ async function callTool(
       return toolResult(id, gatewayExcerpt(res.data));
     }
     case "get_backfill_progress": {
-      const res = await readContainerJson(env, "/readyz", signal);
+      const res = await readContainerJson(env, "/readyz", signal, requestId);
       if (!res.ok) {
         return jsonError(
           id,
@@ -322,7 +327,7 @@ async function callTool(
       });
     }
     case "get_audit": {
-      const res = await readContainerJson(env, "/ops/audit", signal);
+      const res = await readContainerJson(env, "/ops/audit", signal, requestId);
       if (!res.ok) {
         return jsonError(
           id,
@@ -399,6 +404,7 @@ export async function handleMcp(
   request: Request,
   env: McpEnv,
   fullEnv?: Record<string, string | undefined>,
+  requestId?: string,
 ): Promise<Response> {
   const intake = await readInboundText(
     request,
@@ -488,7 +494,7 @@ export async function handleMcp(
       if (fullEnv) {
         for (const [k, v] of Object.entries(fullEnv)) snapshot[k] = v;
       }
-      return callTool(env, request, id, name, snapshot);
+      return callTool(env, request, id, name, snapshot, requestId);
     }
     case "ping": {
       return jsonResult(id, {});

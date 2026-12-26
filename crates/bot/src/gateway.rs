@@ -18,6 +18,7 @@ use std::sync::{
 };
 
 use crate::community_classifier::classifier_config_from_live;
+use crate::gateway_replay::{LimitedReplay, Unrecorded, UnrecordedLedger};
 use crate::membership::{is_foreign_return, written_return, Membership};
 use crate::onboarding::OnboardingJob;
 
@@ -25,21 +26,25 @@ use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
-use twilight_model::id::{marker::GuildMarker, Id};
+use twilight_model::{
+    gateway::payload::outgoing::RequestGuildMembers,
+    id::{marker::GuildMarker, Id},
+};
 use two_bot::live_gateway::LiveGateway;
 use two_bot::voice_rooms::{build_production_runtime, VoiceEventSink};
-use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
+use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
 use two_bot_core::gateway_session::{
     boot_decision_with_policy, dispatch_action, invalidates_session, BootAction, BootDecision,
     DispatchAction, GatewaySession, ResumePolicy,
 };
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
-    FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
-    MusicDeparture,
+    is_onboarding_queue_full, FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore,
+    LifecycleCapture, MusicDeparture,
 };
 use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
+use two_bot_discord::pipeline::legacy_stamp;
 use two_bot_discord::{
     gateway_intents, needs_message_content, AwardRequest, CommunityFactsError, InviteSource,
     LevelingRuntime, LevelingRuntimeError, OrderedLevelingPipeline,
@@ -243,7 +248,8 @@ pub async fn load_boot_session(
                 record_resume_endpoint_policy_refusal(decision, configured.as_deref());
                 Ok(None)
             }
-            BootAction::Identify => Ok(None),
+            // The new session does not bring what the old one missed.
+            BootAction::Identify => store.unverify().await.map(|()| None),
         }
     })
     .await
@@ -265,6 +271,14 @@ pub const GATEWAY_POOL_MAX: u32 = 1;
 #[cfg(test)]
 pub const FEATURE_POOL_MAX: u32 = two_bot_cutover::DB_POOL_MAX_DEFAULT - GATEWAY_POOL_MAX;
 const ONBOARDING_WORKER_LIMIT: usize = 2;
+/// A drain is cut off after `DISPATCH_DRAIN_MAX`. It claims no job after this
+/// point, so the last one usually has time to end.
+const DRAIN_CLAIM_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+/// A drain starts no message after this point. One takes at most five seconds
+/// and its database writes, so the cut does not hit a message on its way.
+pub(crate) const DRAIN_SEND_MAX: std::time::Duration = std::time::Duration::from_secs(23);
+/// Set once, when a drain begins.
+pub(crate) type DrainBegan = Arc<std::sync::OnceLock<tokio::time::Instant>>;
 const ACK_LIMIT: usize = 32;
 
 const CHECKPOINT_IO_MAX: std::time::Duration = std::time::Duration::from_secs(5);
@@ -346,7 +360,7 @@ struct Header {
     t: Option<String>,
 }
 
-const TYPED_DISPATCHES: EventTypeFlags =
+pub(crate) const TYPED_DISPATCHES: EventTypeFlags =
     EventTypeFlags::all().difference(EventTypeFlags::AUTO_MODERATION_ACTION_EXECUTION);
 
 #[derive(serde::Deserialize)]
@@ -612,6 +626,9 @@ pub(crate) fn onboarding_worker_failure(cause: OnboardingWorkerFailure) -> sqlx:
         OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Store) => {
             "onboarding worker failed (store); durable job retained for bounded restart recovery"
         }
+        OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::DrainOver) => {
+            "onboarding worker failed (drain over); durable job retained for bounded restart recovery"
+        }
         OnboardingWorkerFailure::Timeout => {
             "onboarding worker failed (timeout); durable job retained for bounded restart recovery"
         }
@@ -631,7 +648,7 @@ fn ingress_capacity_failure() -> sqlx::Error {
 /// Fatal-runner reason fence: at most 512 chars of the dispatch-supervisor
 /// reason reach the surfaced runner error (logs + `operation`). Log-volume
 /// class `session`: the runner fails at most a handful of times per process
-/// lifetime. Today every reason is one of six `&'static str` literals from
+/// lifetime. Today every reason is one of five `&'static str` literals from
 /// `dispatch_bounded` (the `JoinError` payload is discarded there), so the
 /// bound is defense in depth: it holds even if a future supervisor returns a
 /// larger payload. Char-boundary truncation keeps the surfaced string valid
@@ -891,14 +908,15 @@ impl CheckpointLiveness {
         })
     }
 
-    /// Reception queued work that commits the current cursor.
-    fn covered(&self) {
+    /// Reception queued work that commits the current cursor. True when a
+    /// dispatch is missing since the work before it.
+    fn covered(&self) -> bool {
         self.trailing.store(false, Ordering::Release);
-        self.gapped.store(false, Ordering::Release);
         *self
             .shutdown_cursor
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.gapped.swap(false, Ordering::AcqRel)
     }
 
     /// Reception passed a presence update the writer applies without a commit.
@@ -1108,7 +1126,15 @@ enum ReceivedWork {
         Option<GatewaySession>,
         Vec<ActivityRow>,
     ),
-    Activity(std::time::Duration, GatewaySession, Vec<ActivityRow>),
+    /// True when the commit has to unverify the checkpoint first. It also takes the
+    /// cursor past an event of a limited replay that must not be recorded.
+    Activity(
+        std::time::Duration,
+        GatewaySession,
+        Vec<ActivityRow>,
+        bool,
+        Option<Box<Unrecorded>>,
+    ),
     /// Commit only the cursor, past dispatches the writer applied without a
     /// commit. Queued behind them, so it never skips unapplied work.
     Advance(std::time::Duration, GatewaySession),
@@ -1124,6 +1150,8 @@ enum ReceivedWork {
         lifecycle_message: Option<LifecycleMessage>,
         extra_capture: Option<Box<GatewayCapture>>,
         checkpoint: GatewaySession,
+        /// Member events may be missing before this dispatch.
+        unverified: bool,
         deadline: std::time::Duration,
         generation: u64,
         acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
@@ -1161,6 +1189,17 @@ impl ReceivedWork {
             _ => None,
         }
     }
+}
+
+/// Discord sends no member events while a server is unavailable, and skips no
+/// sequence number for them. These events begin and end that.
+fn hides_member_events(event: &Event, guild: &str) -> bool {
+    matches!(
+        event,
+        Event::GuildCreate(_) | Event::GuildDelete(_) | Event::UnavailableGuild(_)
+    ) && event
+        .guild_id()
+        .is_some_and(|id| id.get().to_string() == guild)
 }
 
 struct PendingGatewayCommit {
@@ -1465,6 +1504,7 @@ fn apply_dispatch<I: InviteSource>(
     let timer = crate::gateway_metrics::DispatchTimer::start();
     let mut connected: Option<&str> = None;
     let mut onboarding_job = None;
+    let mut discord_join = None;
     let disposition = automod.as_ref().and_then(|automod| {
         let (delivery, at) = match (edit, dispatch.as_deref()) {
             (Some(edit), _) => *edit,
@@ -1519,6 +1559,11 @@ fn apply_dispatch<I: InviteSource>(
         onboarding_job = writer_onboarding
             .as_ref()
             .and_then(|runtime| runtime.capture(&dispatch.event, pipeline));
+        if let Event::MemberAdd(member) = &dispatch.event {
+            discord_join = member
+                .joined_at
+                .map(|at| (member.user.id.get(), legacy_stamp(at)));
+        }
         audit_events = crate::audit_gateway::translate(
             &dispatch.event,
             pipeline.cache(),
@@ -1709,7 +1754,10 @@ fn apply_dispatch<I: InviteSource>(
             "pre_commit",
         )
     } else {
-        let batch = pipeline.handlers().store().take_batch();
+        let batch = FunnelBatch {
+            discord_join,
+            ..pipeline.handlers().store().take_batch()
+        };
         let capture = match (event_capture, extra_capture) {
             (Some(mut legacy), Some(extra)) => {
                 legacy.activity = extra.activity;
@@ -1889,6 +1937,8 @@ impl DispatchCapture {
 pub struct ShardState {
     pub readiness: Arc<RwLock<GatewayState>>,
     pub snapshot_owner: Option<Arc<RwLock<LiveGateway>>>,
+    /// The website feed is on: list every member and follow scheduled events.
+    pub feeds_site: bool,
     pub capture: Option<two_bot::event_capture::Capture>,
     pub(crate) capture_guild:
         Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
@@ -1901,7 +1951,7 @@ pub struct ShardState {
 
 impl ShardState {
     pub fn intents(&self, mut base: Intents) -> Intents {
-        if self.snapshot_owner.is_some() || self.capture_guild.is_some() {
+        if self.snapshot_owner.is_some() || self.feeds_site || self.capture_guild.is_some() {
             base.insert(Intents::GUILD_SCHEDULED_EVENTS);
         }
         if self.guild_dispatch_capture.metadata {
@@ -1925,6 +1975,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
         Self {
             readiness,
             snapshot_owner: None,
+            feeds_site: false,
             capture: None,
             capture_guild: None,
             lifecycle_guild: None,
@@ -1970,6 +2021,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let ShardState {
         readiness: state,
         snapshot_owner: live,
+        feeds_site,
         capture,
         capture_guild,
         lifecycle_guild,
@@ -1983,17 +2035,23 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let generation = Arc::new(AtomicU64::new(0));
     let generation_wake = Arc::new(tokio::sync::Notify::new());
     let checkpoint_failures = Arc::new(AtomicU64::new(0));
-    let saved = crate::logging::time_startup(
+    let (saved, replay_limit) = crate::logging::time_startup(
         "checkpoint_runner_state",
         checkpoint_io(
             &state,
             &generation,
             &checkpoint_failures,
             CHECKPOINT_IO_MAX,
-            store.load(),
+            async { Ok((store.load().await?, store.limits_replay_to().await?)) },
         ),
     )
     .await?;
+    let replay_limit = replay_limit.map(Arc::new);
+    let unrecorded_ledger = automod
+        .as_ref()
+        .zip(replay_limit.as_ref())
+        .map(|(automod, limit)| UnrecordedLedger::new(automod.ledger().clone(), Arc::clone(limit)));
+    let limited_replay = replay_limit.map(|limit| LimitedReplay::new(limit, store.guild_id()));
     if let Some(voice) = &voice {
         let executor = runtime
             .as_ref()
@@ -2115,6 +2173,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             seeding_tick,
             activity_tick,
             Vec::new(),
+            limited_replay,
         ),
         move |(
             mut shard,
@@ -2127,6 +2186,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut seeding_tick,
             mut activity_tick,
             mut activity,
+            mut limited_replay,
         )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
@@ -2149,9 +2209,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 let work: Result<Option<ReceivedWork>, sqlx::Error> = async {
                     if let Some(committed) = bootstrap.take() {
                         // A cold RESUME replayed missed dispatches but cannot
-                        // populate a fresh cache or list the servers. IDENTIFY
-                        // only once RESUMED has committed; READY + GuildCreate
-                        // then rebuild both.
+                        // populate a fresh cache or list the servers, and only a new
+                        // session ends a limited replay. IDENTIFY only once RESUMED
+                        // has committed; READY + GuildCreate then rebuild both.
                         if committed.await.is_err() {
                             return Ok(None);
                         }
@@ -2170,8 +2230,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             biased;
                             _ = activity_tick.tick(), if !activity.is_empty() => {
                                 if let Some(cursor) = received.clone() {
-                                    liveness.covered();
-                                    return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity))));
+                                    let unverified = liveness.covered();
+                                    return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity), unverified, None)));
                                 }
                                 continue;
                             }
@@ -2330,6 +2390,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             crate::roster_watch::RosterWatch::global().mark_dirty();
                             disconnect_live(live.as_deref()).await;
                         }
+                        // Not at RESUMED. Discord may send the one of an earlier start
+                        // again, and then more from before the change.
+                        if !same_session {
+                            limited_replay = None;
+                        }
+                        if let Some(replay) = limited_replay.as_mut().filter(|replay| !replay.takes(&text)) {
+                            crate::roster_watch::RosterWatch::global().mark_dirty();
+                            let unrecorded = replay.pass_over(text, &observed_at, automod_enabled)?;
+                            received = Some(checkpoint.clone());
+                            let unverified = liveness.covered();
+                            return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, unrecorded.map(Box::new))));
+                        }
                         let was_empty = activity.is_empty();
                         if header.t.as_deref().is_some_and(|kind|
                             guild_dispatch_capture.collect_activity(kind, &text, &checkpoint, &mut activity)
@@ -2337,8 +2409,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if was_empty { activity_tick.reset(); }
                             received = Some(checkpoint.clone());
                             if activity.len() == ACTIVITY_BATCH {
-                                liveness.covered();
-                                return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity))));
+                                let unverified = liveness.covered();
+                                return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified, None)));
                             }
                             continue;
                         }
@@ -2449,6 +2521,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             false
                         });
+                        if let (true, Some(Event::GuildCreate(created))) = (feeds_site, &event) {
+                            // This frame lists only the bot and the members in voice.
+                            let everyone = RequestGuildMembers::builder(created.id()).query("", None);
+                            if shard.sender().command(&everyone).is_err() {
+                                warn!(msg = "member_list_request_failed", "member list request failed");
+                            }
+                        }
                         let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
@@ -2552,7 +2631,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let mut committed = None;
                         if let Some(dispatch) = dispatch.as_ref() {
-                            if matches!(dispatch.event, Event::Resumed) && (live.is_some() ||
+                            if matches!(dispatch.event, Event::Resumed) && (limited_replay.is_some() || live.is_some() ||
                                 membership.as_ref().is_some_and(|membership| !membership.known()) ||
                                 voice.as_ref().is_some_and(|voice| voice.needs_bootstrap(pipeline.cache()))) {
                                 let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -2564,12 +2643,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             && !dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))))
                             .then(|| Box::new(GatewayCapture { extra: extra_capture,
                                 activity: std::mem::take(&mut activity), ..GatewayCapture::default() }));
-                        if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
+                        let unverified = if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
                             liveness.skipped(&checkpoint, !activity.is_empty());
+                            false
                         } else {
-                            liveness.covered();
-                        }
-                        return Ok(Some(ReceivedWork::Dispatch { dispatch, foreign_return, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay }));
+                            liveness.covered()
+                                || dispatch.as_ref().is_some_and(|d| hides_member_events(&d.event, refresh_store.guild_id()))
+                        };
+                        return Ok(Some(ReceivedWork::Dispatch { dispatch, foreign_return, edit, lifecycle_message, extra_capture, checkpoint, unverified, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay }));
                     }
                     Ok(None)
                 }.await;
@@ -2588,6 +2669,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     seeding_tick,
                     activity_tick,
                     activity,
+                    limited_replay,
                 );
                 match work {
                     Ok(Some(work)) => Some((work, next)),
@@ -2607,7 +2689,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let writer_live = Arc::clone(&live_interactions);
     let writer_signal = Arc::clone(&queue_signal);
     let writer_onboarding = onboarding.clone();
-    let writer_drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drain_began = DrainBegan::default();
     let drain_signal = Arc::clone(&queue_signal);
     let queue_worker = onboarding.clone().map(|runtime| {
         onboarding_queue(
@@ -2620,7 +2702,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             OnboardingQueueSignals {
                 signal: Arc::clone(&queue_signal),
                 generation_wake: Arc::clone(&generation_wake),
-                writer_drained: Arc::clone(&writer_drained),
+                drain_began: Arc::clone(&drain_began),
                 opening_confirmed: opening_rx,
             },
         )
@@ -2641,13 +2723,24 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 return;
             }
             let apply = |work, group: Option<&mut Vec<PendingGatewayCommit>>| match work {
-                ReceivedWork::Activity(deadline, cursor, activity) => {
+                ReceivedWork::Activity(deadline, cursor, activity, unverified, unrecorded) => {
+                    if let Some(unrecorded) = unrecorded {
+                        handle.block_on(unrecorded.protect(
+                            &pipeline,
+                            automod.as_deref().zip(unrecorded_ledger.as_ref()),
+                        ));
+                    }
                     let committed = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
                         &checkpoint_failures,
                         deadline,
-                        store.commit_activity(&cursor, activity),
+                        async {
+                            if unverified {
+                                store.unverify().await?;
+                            }
+                            store.commit_activity(&cursor, activity).await
+                        },
                     ));
                     if committed.is_ok() {
                         writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
@@ -2715,12 +2808,22 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     lifecycle_message,
                     extra_capture,
                     checkpoint,
+                    unverified,
                     deadline,
                     generation: observed_generation,
                     acknowledgement,
                     committed,
                     restart_replay,
                 } => {
+                    if unverified {
+                        handle.block_on(checkpoint_io(
+                            &worker_state,
+                            &generation,
+                            &checkpoint_failures,
+                            deadline,
+                            store.unverify(),
+                        ))?;
+                    }
                     let returned = foreign_return
                         .as_deref()
                         .or(dispatch.as_deref().map(|dispatch| &dispatch.event))
@@ -2885,16 +2988,26 @@ pub async fn run_shard<I: InviteSource + 'static>(
             tokio::select! {
                 result = dispatch => {
                     let result = result.map_err(bounded_runner_reason);
-                    if result.is_ok() && error.lock().expect("gateway error lock").is_none() {
-                        writer_drained.store(true, Ordering::Release);
+                    let queue_full = {
+                        let failure = error.lock().expect("gateway error lock");
+                        writer_drained_cleanly = result.is_ok() && failure.is_none();
+                        failure.as_ref().is_some_and(is_onboarding_queue_full)
+                    };
+                    if writer_drained_cleanly || queue_full {
+                        let _ = drain_began.set(tokio::time::Instant::now());
                         drain_signal.notify_one();
-                        writer_drained_cleanly = true;
-                        match tokio::time::timeout(
+                        let drained = tokio::time::timeout(
                             crate::dispatch::DISPATCH_DRAIN_MAX,
                             &mut queue_worker,
                         )
-                        .await
-                        {
+                        .await;
+                        match drained {
+                            // A full queue already failed this start. The drain only
+                            // makes room, so the next one can accept the refused event.
+                            Ok(Err(worker_error)) if queue_full => {
+                                warn!(error = %worker_error, "onboarding queue drain stopped early");
+                                result
+                            }
                             Ok(Err(worker_error)) => {
                                 *state.write().await = GatewayState::Draining;
                                 Err(worker_error)
@@ -2981,7 +3094,7 @@ async fn commit_shutdown_cursor(store: &GatewaySessionStore, liveness: &Checkpoi
 struct OnboardingQueueSignals {
     signal: Arc<tokio::sync::Notify>,
     generation_wake: Arc<tokio::sync::Notify>,
-    writer_drained: Arc<std::sync::atomic::AtomicBool>,
+    drain_began: DrainBegan,
     opening_confirmed: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -3004,7 +3117,7 @@ async fn onboarding_queue(
         if *signals.opening_confirmed.borrow() {
             break;
         }
-        if signals.writer_drained.load(Ordering::Acquire) {
+        if signals.drain_began.get().is_some() {
             return Ok(());
         }
         tokio::select! {
@@ -3021,7 +3134,7 @@ async fn onboarding_queue(
                     // raced this await safe; recheck the flag each wake.
                     loop {
                         let drained = signals.signal.notified();
-                        if signals.writer_drained.load(Ordering::Acquire) {
+                        if signals.drain_began.get().is_some() {
                             return Ok(());
                         }
                         drained.await;
@@ -3034,6 +3147,9 @@ async fn onboarding_queue(
     }
     let deadline = CHECKPOINT_IO_MAX;
     let mut feature_jobs = tokio::task::JoinSet::new();
+    // One welcome or goodbye at a time, in order. Discord takes one request at a
+    // time, so a second would only starve on the send lane.
+    let mut delivery = None;
     let mut queue_dirty = true;
     let mut queue_tick = tokio::time::interval(std::time::Duration::from_millis(50));
     queue_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3046,18 +3162,21 @@ async fn onboarding_queue(
     )
     .await?;
     loop {
-        let draining = signals.writer_drained.load(Ordering::Acquire);
-        if draining {
-            queue_dirty = true;
+        let drain_began = signals.drain_began.get();
+        if let Some(began) = drain_began {
+            queue_dirty = began.elapsed() < DRAIN_CLAIM_MAX;
+            if !queue_dirty && feature_jobs.is_empty() {
+                return Ok(());
+            }
         }
         if queue_dirty && feature_jobs.len() < ONBOARDING_WORKER_LIMIT {
-            if let Some(saved) = checkpoint_io(
-                &state,
-                &generation,
-                &failures,
-                deadline,
-                store.claim_onboarding_job(),
-            )
+            if let Some(saved) = checkpoint_io(&state, &generation, &failures, deadline, async {
+                if delivery.is_some() {
+                    store.claim_onboarding_interaction().await
+                } else {
+                    store.claim_onboarding_job().await
+                }
+            })
             .await?
             {
                 let live = live_interactions
@@ -3072,9 +3191,13 @@ async fn onboarding_queue(
                     })?
                 };
                 if let Some(job) = job {
+                    if live.is_none() {
+                        delivery = Some(saved.id);
+                    }
                     let runtime = Arc::clone(&runtime);
                     let generation = Arc::clone(&generation);
                     let generation_wake = Arc::clone(&signals.generation_wake);
+                    let drain_began = Arc::clone(&signals.drain_began);
                     feature_jobs.spawn(async move {
                         let interrupted =
                             tokio::time::timeout(std::time::Duration::from_secs(90), async {
@@ -3091,7 +3214,7 @@ async fn onboarding_queue(
                                         } => result?,
                                     }
                                 } else {
-                                    runtime.handle(job, saved.occurred_at_ms).await?;
+                                    runtime.deliver(job, &saved, drain_began).await?;
                                 }
                                 Ok::<_, crate::onboarding::RuntimeError>(false)
                             })
@@ -3116,7 +3239,7 @@ async fn onboarding_queue(
                 }
             } else {
                 queue_dirty = false;
-                if draining && feature_jobs.is_empty() {
+                if drain_began.is_some() && feature_jobs.is_empty() {
                     return Ok(());
                 }
             }
@@ -3127,6 +3250,22 @@ async fn onboarding_queue(
             result = feature_jobs.join_next(), if !feature_jobs.is_empty() => {
                 let (id, interrupted) = match result {
                     Some(Ok(Ok(finished))) => finished,
+                    // Its message was put off on purpose. The next start sends it.
+                    Some(Ok(Err(OnboardingWorkerFailure::Runtime(
+                        crate::onboarding::RuntimeError::DrainOver,
+                    )))) => {
+                        if let Some(id) = delivery.take() {
+                            checkpoint_io(
+                                &state,
+                                &generation,
+                                &failures,
+                                deadline,
+                                store.release_onboarding_job(id),
+                            )
+                            .await?;
+                        }
+                        continue;
+                    }
                     Some(Ok(Err(cause))) => return Err(onboarding_worker_failure(cause)),
                     _ => return Err(onboarding_worker_failure(OnboardingWorkerFailure::Join)),
                 };
@@ -3138,6 +3277,7 @@ async fn onboarding_queue(
                     store.finish_onboarding_job(id, interrupted),
                 )
                 .await?;
+                delivery = delivery.filter(|running| *running != id);
                 queue_dirty = true;
             }
         }
@@ -4352,9 +4492,9 @@ mod tests {
             "CaptureOnly prefix candidate is counted by the worker path"
         );
         assert_eq!(
-            runtime.lane_in_flight(crate::command_runtime::LANE_MESSAGES),
+            runtime.lane_in_flight(crate::command_runtime::LANE_TEXT_COMMANDS),
             0,
-            "refused prefix telemetry starts no message-lane work"
+            "refused prefix telemetry starts no text command work"
         );
         let accept_event = message_event("4000000000000000002", STAGING_GUILD_ID);
         assert_eq!(
@@ -4624,10 +4764,10 @@ mod shutdown_cursor_tests {
         liveness.presence_applied("a".into(), 45);
         assert!(liveness.take_shutdown_cursor().is_none(), "gapped");
 
-        liveness.covered();
+        assert!(liveness.covered(), "the next commit has to know of the gap");
         liveness.skipped(&cursor("a", 46), false);
         liveness.presence_applied("a".into(), 46);
-        liveness.covered();
+        assert!(!liveness.covered(), "but only the next one");
         assert!(liveness.take_shutdown_cursor().is_none(), "covered");
     }
 

@@ -32,6 +32,7 @@ async fn refused_worker_does_not_claim_alert_or_remove_roles() {
                     bot_user_id: "999".into(),
                     armed,
                     entries,
+                    unrecorded: Unrecorded::default(),
                     shutdown: Arc::new(crate::raid_runtime::WorkerShutdown::default()),
                 };
                 let entry = AuditLogObservation {
@@ -46,7 +47,8 @@ async fn refused_worker_does_not_claim_alert_or_remove_roles() {
                 };
                 let start = logs.records().len();
                 for _ in 0..3 {
-                    tokio::time::timeout(Duration::from_secs(2), worker.handle(entry.clone()))
+                    let entry = Entry::Recorded(entry.clone());
+                    tokio::time::timeout(Duration::from_secs(2), worker.handle(entry))
                         .await
                         .expect("refusal must not wait on effects");
                 }
@@ -68,7 +70,7 @@ async fn refused_worker_does_not_claim_alert_or_remove_roles() {
                     .settings
                     .apply_refresh(Ok(Some(snapshot(&[]))))
                     .is_ok());
-                worker.handle(entry).await;
+                worker.handle(Entry::Recorded(entry)).await;
                 let after = logs.records();
                 assert_eq!(
                     after[start..]

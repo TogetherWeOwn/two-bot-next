@@ -62,6 +62,8 @@ mod actor_inbox_backpressure_acceptance;
 mod admission_config_acceptance;
 #[path = "voice_boot_settings_acceptance_tests.rs"]
 mod boot_settings_acceptance;
+#[path = "voice_busy_reply_tests.rs"]
+mod busy_reply;
 #[path = "voice_cold_authority_tests.rs"]
 mod cold_authority;
 #[path = "voice_control_plane_overflow_acceptance_tests.rs"]

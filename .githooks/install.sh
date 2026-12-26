@@ -40,6 +40,15 @@ enable_worktree_config() {
 current="$(git config --type=path --get core.hooksPath 2>/dev/null || true)"
 
 if [ -z "$current" ]; then
+  for entry in "$common_dir"/hooks/*; do
+    if [ -f "$entry" ] && [ -x "$entry" ] && [[ "$entry" != *.sample ]]; then
+      current="$common_dir/hooks"
+      break
+    fi
+  done
+fi
+
+if [ -z "$current" ]; then
   if [ "$git_dir" != "$common_dir" ]; then
     enable_worktree_config
     git config --worktree core.hooksPath .githooks
@@ -89,7 +98,7 @@ if [ -d "$current" ]; then
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="$(basename "$entry")"
     case "$name" in
-      pre-commit|pre-push|*.conf|*.previous|tmp*) continue ;;
+      pre-commit|pre-push|*.conf|*.previous|*.sample|tmp*) continue ;;
     esac
     if [ -x "$entry" ] && [ ! -d "$entry" ]; then
       target_q="$(printf '%q' "$entry")"
@@ -107,24 +116,18 @@ cat > "$chained/pre-push" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 prev=$(printf '%q' "$current")
-updates="\$(mktemp)"
-own_stamp=""
-if [ -n "\${TWO_BOT_PREPUSH_STAMP:-}" ]; then
-  stamp="\$TWO_BOT_PREPUSH_STAMP"
-else
-  own_stamp="\$(mktemp)"
-  stamp="\$own_stamp"
-fi
-trap 'rm -f -- "\$updates" "\$own_stamp"' EXIT
-cat > "\$updates"
+state="\$(mktemp -d)"
+trap 'rm -rf -- "\$state"' EXIT
+export TWO_BOT_PREPUSH_REMOTE="\${1:-}"
+export TWO_BOT_PREPUSH_STAMP="\$state/stamp"
+export TWO_BOT_PREPUSH_UPDATES="\$state/updates"
+cat > "\$TWO_BOT_PREPUSH_UPDATES"
 if [ -x "\$prev/pre-push" ]; then
-  TWO_BOT_PREPUSH_STAMP="\$stamp" TWO_BOT_PREPUSH_REMOTE="\${1:-}" "\$prev/pre-push" "\$@" < "\$updates"
+  "\$prev/pre-push" "\$@" < "\$TWO_BOT_PREPUSH_UPDATES"
 fi
-if [ ! -s "\$stamp" ]; then
-  root="\$(git rev-parse --show-toplevel)"
-  if [ -x "\$root/.githooks/pre-push" ]; then
-    TWO_BOT_PREPUSH_STAMP="\$stamp" TWO_BOT_PREPUSH_REMOTE="\${1:-}" "\$root/.githooks/pre-push" "\$@" < "\$updates"
-  fi
+root="\$(git rev-parse --show-toplevel)"
+if [ -x "\$root/.githooks/pre-push" ]; then
+  "\$root/.githooks/pre-push" "\$@" < "\$TWO_BOT_PREPUSH_UPDATES"
 fi
 EOF
 chmod 0755 "$chained/pre-push"

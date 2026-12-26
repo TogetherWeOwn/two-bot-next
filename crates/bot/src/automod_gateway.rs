@@ -341,6 +341,25 @@ pub(crate) async fn process<L: AutomodClaimLedger, F: AutomodFacts>(
     }
 }
 
+/// [`process`] with a ledger for a delivery that names somebody who is not on record.
+/// It has no verdict, because neither the funnel nor a trigger sees the message.
+pub(crate) async fn process_unrecorded<L, F, T>(
+    activation: &AutomodActivation<L, F>,
+    ledger: &T,
+    delivery: MessageDelivery,
+    at_iso: &str,
+) where
+    L: AutomodClaimLedger,
+    F: AutomodFacts,
+    T: AutomodClaimLedger,
+{
+    refresh_from_poller(activation, delivery.guild_id.as_deref());
+    let processed = activation.process_with(ledger, delivery, at_iso);
+    if tokio::time::timeout(PROCESS_MAX, processed).await.is_err() {
+        warn!("automod delivery timed out; it has no claim");
+    }
+}
+
 /// Text automations (sticky and friends) run only for an accepted create: a
 /// matched, unavailable or timed-out create is rejected for them too.
 pub(crate) fn runs_text_automations(disposition: Option<FunnelDisposition>) -> bool {

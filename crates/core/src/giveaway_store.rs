@@ -1238,10 +1238,10 @@ pub async fn resume_audited(
 
 /// Extend an open or paused giveaway's deadline by `extra_seconds` (validated
 /// by the caller with [`crate::giveaway::extend_deadline_ms`]). Returns the
-/// new deadline, or `None` when the giveaway is unknown, drawn or cancelled,
-/// or the new deadline is unrepresentable.
-/// The row lock serializes racing extends against each other and the resume
-/// math above. Extending a paused row keeps it paused.
+/// new deadline, or `None` when the giveaway is unknown, drawn, cancelled or
+/// claimed for a draw, or the new deadline is unrepresentable.
+/// The row lock serializes racing extends against each other, draw claims and
+/// the resume math above. Extending a paused row keeps it paused.
 pub async fn extend_giveaway(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -1271,7 +1271,7 @@ pub async fn extend_audited(
     let Some(row) = row else {
         return Ok(None);
     };
-    if row.status != "open" && row.status != "paused" {
+    if !matches!(row.status.as_str(), "open" | "paused") || row.claim_token.is_some() {
         return Ok(None);
     }
     let Ok(ends_ms) = crate::giveaway::extend_deadline_ms(epoch_ms(row.ends_at), extra_seconds)

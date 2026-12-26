@@ -5,10 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use sqlx::PgPool;
+use tokio::time::Instant;
 use twilight_model::application::interaction::application_command::CommandOptionValue;
 use twilight_model::application::interaction::{Interaction, InteractionData};
 use twilight_model::channel::message::{component::ComponentType, MessageFlags};
 use twilight_model::gateway::event::Event;
+use twilight_model::util::Timestamp;
 use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
 use two_bot_core::onboarding::*;
 use two_bot_core::onboarding_store::*;
@@ -16,15 +18,18 @@ use two_bot_core::settings::SettingsCache;
 use two_bot_core::{
     ComponentHandler, ComponentOutcome, HandlerId, InteractionRouter, RouterGates, SlashOutcome,
 };
+use two_bot_cutover::gateway_session::{
+    mark_onboarding_send, queued_member, unmark_onboarding_send, ClaimedGatewayJob, QueuedMember,
+};
 use two_bot_cutover::settings::SettingsStore;
 use two_bot_discord::onboarding_config::OnboardingConfig;
 use two_bot_discord::onboarding_messages::{
     defer_ephemeral, picker_components, picker_components_with_apply_id,
 };
 use two_bot_discord::onboarding_permissions::MemberAccess;
-use two_bot_discord::{route_interaction, ActionExecutor, RoutedInteraction};
+use two_bot_discord::{route_interaction, ActionExecutor, DiscordError, RoutedInteraction};
 
-use crate::gateway::GatewayPipeline;
+use crate::gateway::{DrainBegan, GatewayPipeline, DRAIN_SEND_MAX};
 
 #[path = "welcome_preview.rs"]
 mod welcome_preview;
@@ -70,6 +75,11 @@ const PREVIEW_UNAVAILABLE_REPLY: &str = "Preview — roles not changed. I couldn
 const PREVIEW_CATALOG_CHANGED_REPLY: &str = "Preview — roles not changed. One of those game roles is no longer available (the catalog changed). Nothing was changed. Please open /reopen games again and choose from the current menu.";
 const PREVIEW_DISALLOWED_REPLY: &str = "Preview — roles not changed. I can't apply one of those roles (missing Manage Roles permission or hierarchy). Nothing was changed. Please ask a server admin, then open /reopen games again.";
 
+/// How long one delivery waits for the token-wide send lane. A request holds it
+/// for five seconds at most, so this outlasts a member list of several pages.
+const LANE_WAIT_MAX: Duration = Duration::from_secs(30);
+const LANE_RETRY: Duration = Duration::from_millis(50);
+
 /// Values own pre-pipeline state: cache updates/removals cannot erase the
 /// pending transition or joined-at used by the asynchronous feature worker.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -90,7 +100,8 @@ pub enum OnboardingJob {
         /// Who left, so the completed goodbye can release their prompt guard
         /// and a rejoin is welcomed again. `None` for payloads captured
         /// before the clearing path existed (serde leaves a missing `Option`
-        /// as `None`): the goodbye still posts, only the clearing is skipped.
+        /// as `None`): a queued one is not posted, because nobody can tell
+        /// whether that member was deleted since.
         member_id: Option<u64>,
     },
     #[serde(skip)]
@@ -129,11 +140,90 @@ pub enum RuntimeError {
     Role,
     Discord,
     Store,
+    /// The runner is ending, with too little time left to send a message.
+    DrainOver,
 }
 
 enum FreshRecipient {
-    Eligible { roles: Vec<String> },
+    Eligible {
+        roles: Vec<String>,
+        joined_at_ms: Option<i64>,
+    },
     Ineligible,
+}
+
+/// The queue row a job came from.
+struct QueueRow {
+    id: i64,
+    /// Start of the stay the message is for, if that stay was proven when the job
+    /// was queued: Discord gave the time, and the bot missed no member event since.
+    /// Earlier versions left it out of a welcome.
+    proven_join_ms: Option<i64>,
+    /// When the bot got the leave that a goodbye is for.
+    left_at_ms: Option<i64>,
+    drain_began: DrainBegan,
+}
+
+impl QueueRow {
+    fn new(job: &ClaimedGatewayJob, drain_began: DrainBegan) -> Self {
+        let payload: serde_json::Value = serde_json::from_str(&job.payload).unwrap_or_default();
+        let proven = |message| payload[message]["proven_join_ms"].as_i64();
+        Self {
+            id: job.id,
+            proven_join_ms: proven("Welcome").or_else(|| proven("Goodbye")),
+            left_at_ms: payload["Goodbye"]["left_at_ms"].as_i64(),
+            drain_began,
+        }
+    }
+
+    fn drain_over(&self) -> bool {
+        self.drain_began
+            .get()
+            .is_some_and(|began| began.elapsed() >= DRAIN_SEND_MAX)
+    }
+
+    /// The proven join, while it is on record and no deletion came after it. An
+    /// erasure and an opt-out remove the record, and a later stay replaces it. A
+    /// restore can bring it back, and then it takes the proof out of the job.
+    fn join_on_record(&self, member: &QueuedMember) -> Option<i64> {
+        self.proven_join_ms.filter(|joined| {
+            member.joined_at_ms == Some(*joined)
+                && member.deleted_at_ms.is_none_or(|deleted| *joined > deleted)
+        })
+    }
+
+    /// A welcome needs a proven stay, and Discord has to say that the member is in
+    /// that stay now, with exactly the same join time (`live`). The bot may have yet
+    /// to hear of a leave and a rejoin, so a time close to it or none does not count.
+    fn is_for_the_current_stay(&self, live: Option<i64>, member: &QueuedMember) -> bool {
+        self.join_on_record(member)
+            .is_some_and(|joined| live == Some(joined))
+            && member.left_at_ms.is_none()
+            && !member.leaves_later
+    }
+
+    fn withheld(&self, reason: &str) {
+        tracing::warn!(
+            job_id = self.id,
+            reason,
+            "queued onboarding message not sent"
+        );
+    }
+}
+
+/// A goodbye names the member only if their stay was proven when they left, and
+/// that join and that leave are still on record. An erasure and an opt-out remove
+/// both, and a later stay replaces them. A member list proves nothing, because it
+/// does not say what happened to an earlier record.
+fn goodbye_stands(row: &QueueRow, member: &QueuedMember) -> bool {
+    row.join_on_record(member).is_some() && member.left_at_ms == row.left_at_ms
+}
+
+/// Whether the member may be in another stay than the one that began at `ended`.
+/// `live` is their member document, if Discord still finds them. It can lag behind
+/// the leave.
+fn may_be_back(ended: Option<i64>, live: Option<&serde_json::Value>) -> bool {
+    live.is_some_and(|body| joined_at(body).is_none_or(|began| Some(began) != ended))
 }
 
 /// Parse one strict member document. Missing `bot` or `pending` means false
@@ -181,10 +271,17 @@ fn fresh_recipient(
         current.push(id.to_owned());
     }
     if bot || pending {
-        Ok(FreshRecipient::Ineligible)
-    } else {
-        Ok(FreshRecipient::Eligible { roles: current })
+        return Ok(FreshRecipient::Ineligible);
     }
+    Ok(FreshRecipient::Eligible {
+        roles: current,
+        joined_at_ms: joined_at(body),
+    })
+}
+
+fn joined_at(member: &serde_json::Value) -> Option<i64> {
+    let at = Timestamp::parse(member.get("joined_at")?.as_str()?).ok()?;
+    Some(at.as_micros() / 1000)
 }
 
 pub struct OnboardingRuntime {
@@ -570,7 +667,29 @@ impl OnboardingRuntime {
         self.interaction(&config, interaction, &occurred_at).await
     }
 
+    #[cfg(test)]
     pub async fn handle(&self, job: OnboardingJob, now_ms: i64) -> Result<(), RuntimeError> {
+        self.run(job, now_ms, None).await
+    }
+
+    /// Run one claimed queue job. Its row outlives an interruption, so it also
+    /// remembers whether a message may already be out.
+    pub async fn deliver(
+        &self,
+        job: OnboardingJob,
+        claimed: &ClaimedGatewayJob,
+        drain_began: DrainBegan,
+    ) -> Result<(), RuntimeError> {
+        let row = QueueRow::new(claimed, drain_began);
+        self.run(job, claimed.occurred_at_ms, Some(row)).await
+    }
+
+    async fn run(
+        &self,
+        job: OnboardingJob,
+        now_ms: i64,
+        row: Option<QueueRow>,
+    ) -> Result<(), RuntimeError> {
         if let OnboardingJob::Interaction(interaction) = job {
             let Some(interaction) = self.resolve_interaction(&interaction) else {
                 return Ok(());
@@ -586,6 +705,7 @@ impl OnboardingRuntime {
         }
         let config = self.config().await?;
         let occurred_at = two_bot_core::funnel::format_iso_millis(now_ms);
+        let lane_deadline = Instant::now() + LANE_WAIT_MAX;
         match job {
             OnboardingJob::Welcome {
                 guild_id,
@@ -601,8 +721,15 @@ impl OnboardingRuntime {
                 {
                     return Ok(());
                 }
-                self.welcome(&config, member_id, now_ms / 1000, &occurred_at)
-                    .await
+                self.welcome(
+                    &config,
+                    member_id,
+                    now_ms / 1000,
+                    &occurred_at,
+                    row.as_ref(),
+                    lane_deadline,
+                )
+                .await
             }
             OnboardingJob::Goodbye {
                 guild_id,
@@ -627,7 +754,7 @@ impl OnboardingRuntime {
                     return Ok(());
                 }
                 let channel = self
-                    .first_postable(&config, &config.goodbye_channel_ids)
+                    .first_postable(&config, &config.goodbye_channel_ids, Some(lane_deadline))
                     .await?;
                 if let Some(GoodbyeEffect::Post {
                     channel_id,
@@ -640,10 +767,33 @@ impl OnboardingRuntime {
                     channel.as_deref(),
                     config.gates.dry_run,
                 ) {
-                    self.executor
-                        .post_channel_message(&channel_id, &content, &[], mentions)
-                        .await
-                        .map_err(|_| RuntimeError::Discord)?;
+                    loop {
+                        let live = match member_id {
+                            Some(id) => {
+                                self.member_document(guild_id, id, row.as_ref(), lane_deadline)
+                                    .await?
+                            }
+                            None => None,
+                        };
+                        let hold = hold_off_deletions(&self.pool)
+                            .await
+                            .map_err(|_| RuntimeError::Store)?;
+                        if !self
+                            .may_say_goodbye(row.as_ref(), member_id, live.as_ref())
+                            .await?
+                            || !self.may_send(row.as_ref()).await?
+                        {
+                            break;
+                        }
+                        let sent = self
+                            .executor
+                            .post_channel_message(&channel_id, &content, &[], mentions)
+                            .await;
+                        drop(hold);
+                        let Err(error) = sent else { break };
+                        self.after_failed_send(row.as_ref(), &error, lane_deadline)
+                            .await?;
+                    }
                 }
                 Ok(())
             }
@@ -657,20 +807,22 @@ impl OnboardingRuntime {
         &self,
         config: &OnboardingConfig,
         channels: &[u64],
+        lane_deadline: Option<Instant>,
     ) -> Result<Option<String>, RuntimeError> {
         if channels.is_empty() {
             return Ok(None);
         }
-        let Some(access) = MemberAccess::load(&self.executor, config.guild_id, self.bot_id)
-            .await
-            .map_err(|_| RuntimeError::Discord)?
+        let Some(access) =
+            MemberAccess::load_by(&self.executor, config.guild_id, self.bot_id, lane_deadline)
+                .await
+                .map_err(|_| RuntimeError::Discord)?
         else {
             return Ok(None);
         };
         for channel in channels {
             let channel = channel.to_string();
             if access
-                .permits(&self.executor, &channel, true)
+                .permits_by(&self.executor, &channel, true, lane_deadline)
                 .await
                 .map_err(|_| RuntimeError::Discord)?
             {
@@ -687,13 +839,113 @@ impl OnboardingRuntime {
         &self,
         guild_id: u64,
         member_id: u64,
+        row: Option<&QueueRow>,
+        lane_deadline: Instant,
     ) -> Result<FreshRecipient, RuntimeError> {
+        self.member_document(guild_id, member_id, row, lane_deadline)
+            .await?
+            .map_or(Ok(FreshRecipient::Ineligible), |body| {
+                fresh_recipient(member_id, &body)
+            })
+    }
+
+    /// What Discord says about a member now. `None` when they are not in the
+    /// server.
+    async fn member_document(
+        &self,
+        guild_id: u64,
+        member_id: u64,
+        row: Option<&QueueRow>,
+        lane_deadline: Instant,
+    ) -> Result<Option<serde_json::Value>, RuntimeError> {
         let path = format!("/guilds/{guild_id}/members/{member_id}");
-        match self.executor.get_json_strict(&path).await {
-            Ok(Some(body)) => fresh_recipient(member_id, &body),
-            Ok(None) => Ok(FreshRecipient::Ineligible),
-            Err(_) => Err(RuntimeError::Member),
+        loop {
+            match self.executor.get_json_strict(&path).await {
+                Ok(body) => return Ok(body),
+                Err(error) if error.is_admission_blocked() && Instant::now() < lane_deadline => {
+                    if row.is_some_and(QueueRow::drain_over) {
+                        return Err(RuntimeError::DrainOver);
+                    }
+                    tokio::time::sleep(LANE_RETRY).await;
+                }
+                Err(_) => return Err(RuntimeError::Member),
+            }
         }
+    }
+
+    async fn may_say_goodbye(
+        &self,
+        row: Option<&QueueRow>,
+        member_id: Option<u64>,
+        live: Option<&serde_json::Value>,
+    ) -> Result<bool, RuntimeError> {
+        let Some(row) = row else { return Ok(true) };
+        let Some(member_id) = member_id else {
+            row.withheld("it does not say who left");
+            return Ok(false);
+        };
+        let member = self.queued_member(row, member_id).await?;
+        let reason = if !goodbye_stands(row, &member) {
+            "no proof of the stay that ended"
+        } else if may_be_back(row.proven_join_ms, live) {
+            "the member may be back"
+        } else {
+            return Ok(true);
+        };
+        row.withheld(reason);
+        Ok(false)
+    }
+
+    async fn queued_member(
+        &self,
+        row: &QueueRow,
+        member_id: u64,
+    ) -> Result<QueuedMember, RuntimeError> {
+        let (guild, member) = (self.guild_id.to_string(), member_id.to_string());
+        queued_member(&self.pool, row.id, &guild, &member)
+            .await
+            .map_err(|_| RuntimeError::Store)
+    }
+
+    /// Mark the queue row before its message leaves. False when the row was
+    /// deleted with its member. The caller holds off deletions, so the row
+    /// cannot go between this and the message.
+    async fn may_send(&self, row: Option<&QueueRow>) -> Result<bool, RuntimeError> {
+        let Some(row) = row else { return Ok(true) };
+        let marked = mark_onboarding_send(&self.pool, row.id)
+            .await
+            .map_err(|_| RuntimeError::Store)?;
+        // Last, because the mark may have waited for the database.
+        if row.drain_over() {
+            unmark_onboarding_send(&self.pool, row.id)
+                .await
+                .map_err(|_| RuntimeError::Store)?;
+            return Err(RuntimeError::DrainOver);
+        }
+        Ok(marked)
+    }
+
+    /// `Ok` once a busy lane may be tried again. The mark of [`Self::may_send`]
+    /// stays unless the error proves that Discord did not act on the message.
+    async fn after_failed_send(
+        &self,
+        row: Option<&QueueRow>,
+        error: &DiscordError,
+        lane_deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        let busy = error.is_admission_blocked();
+        if let Some(row) =
+            row.filter(|_| busy || error.is_admission_storage() || error.proves_no_effect())
+        {
+            unmark_onboarding_send(&self.pool, row.id)
+                .await
+                .map_err(|_| RuntimeError::Store)?;
+        }
+        if !busy || Instant::now() >= lane_deadline {
+            return Err(RuntimeError::Discord);
+        }
+        tokio::time::sleep(LANE_RETRY).await;
+        Ok(())
     }
 
     async fn welcome(
@@ -702,73 +954,102 @@ impl OnboardingRuntime {
         member_id: u64,
         now_secs: i64,
         at: &str,
+        row: Option<&QueueRow>,
+        lane_deadline: Instant,
     ) -> Result<(), RuntimeError> {
         if welcome_delivery_disabled(config) {
             return Ok(());
         }
         let guild = config.guild_id.to_string();
         let member = member_id.to_string();
-        if has_onboarding_prompt(&self.pool, &guild, &member)
+        let joined_ms = row.and_then(|row| row.proven_join_ms);
+        // Discord's clock may be ahead of ours. The receipt belongs to this stay.
+        let joined_at = joined_ms.map(two_bot_core::funnel::format_iso_millis);
+        let at = joined_at.as_deref().map_or(at, |joined| joined.max(at));
+        if has_prompt_for_stay(&self.pool, &guild, &member, joined_ms)
             .await
             .map_err(|_| RuntimeError::Store)?
         {
             return Ok(());
         }
         let Some(channel) = self
-            .first_postable(config, welcome_channels(config))
+            .first_postable(config, welcome_channels(config), Some(lane_deadline))
             .await?
         else {
             return Ok(());
         };
-        let FreshRecipient::Eligible { roles } =
-            self.current_recipient(config.guild_id, member_id).await?
-        else {
-            return Ok(());
-        };
-        let WelcomeEffect::Post {
-            channel_id,
-            mut content,
-            mention_user_id,
-            picker,
-        } = adjudicate_welcome(
-            config.gates.mode,
-            member_id,
-            Some(&channel),
-            &channel,
-            now_secs,
-            SUNDAY_SQUAD,
-            config.gates.dry_run,
-        )
-        else {
-            return Ok(());
-        };
-        if config.gates.mode == OnboardingMode::Anchor {
-            content = replace_anchor_channel(&content, &channel);
-        }
-        let Some(guard) = begin_prompt(&self.pool, &guild, &member)
-            .await
-            .map_err(|_| RuntimeError::Store)?
-        else {
-            return Ok(());
-        };
-        let role_refs: Vec<_> = roles.iter().map(String::as_str).collect();
-        let components = picker_components(picker, &role_refs, &config.session_picks);
-        self.executor
-            .post_channel_message(
-                &channel_id,
-                &content,
-                &components,
-                MentionPolicy::Member(mention_user_id),
+        loop {
+            let FreshRecipient::Eligible {
+                roles,
+                joined_at_ms,
+            } = self
+                .current_recipient(config.guild_id, member_id, row, lane_deadline)
+                .await?
+            else {
+                return Ok(());
+            };
+            let WelcomeEffect::Post {
+                channel_id,
+                mut content,
+                mention_user_id,
+                picker,
+            } = adjudicate_welcome(
+                config.gates.mode,
+                member_id,
+                Some(&channel),
+                &channel,
+                now_secs,
+                SUNDAY_SQUAD,
+                config.gates.dry_run,
             )
-            .await
-            .map_err(|_| RuntimeError::Discord)?;
-        if config.gates.mode == OnboardingMode::Anchor {
-            guard.record_anchor_sent(&channel_id, at).await
-        } else {
-            guard.record_sent(&channel_id, at).await
+            else {
+                return Ok(());
+            };
+            if config.gates.mode == OnboardingMode::Anchor {
+                content = replace_anchor_channel(&content, &channel);
+            }
+            let Some(guard) = begin_prompt_for_stay(&self.pool, &guild, &member, joined_ms)
+                .await
+                .map_err(|_| RuntimeError::Store)?
+            else {
+                return Ok(());
+            };
+            // The guard also holds off deletions, so what follows stays true until
+            // the message has its answer.
+            if let Some(row) = row {
+                let stored = self.queued_member(row, member_id).await?;
+                if !row.is_for_the_current_stay(joined_at_ms, &stored) {
+                    row.withheld("no proof that it is for the current stay");
+                    return Ok(());
+                }
+            }
+            if !self.may_send(row).await? {
+                return Ok(());
+            }
+            let role_refs: Vec<_> = roles.iter().map(String::as_str).collect();
+            let components = picker_components(picker, &role_refs, &config.session_picks);
+            let sent = self
+                .executor
+                .post_channel_message(
+                    &channel_id,
+                    &content,
+                    &components,
+                    MentionPolicy::Member(mention_user_id),
+                )
+                .await;
+            if let Err(error) = sent {
+                drop(guard);
+                self.after_failed_send(row, &error, lane_deadline).await?;
+                continue;
+            }
+            return if config.gates.mode == OnboardingMode::Anchor {
+                guard.record_anchor_sent(&channel_id, at).await
+            } else {
+                guard.record_sent(&channel_id, at).await
+            }
+            .map(|_| ())
+            .map_err(|_| RuntimeError::Store);
         }
-        .map_err(|_| RuntimeError::Store)?;
-        Ok(())
     }
 
     async fn interaction(
@@ -880,8 +1161,11 @@ impl OnboardingRuntime {
     }
 
     async fn start_member_roles(&self, member_id: u64) -> Result<Vec<String>, &'static str> {
-        match self.current_recipient(self.guild_id, member_id).await {
-            Ok(FreshRecipient::Eligible { roles }) => Ok(roles),
+        match self
+            .current_recipient(self.guild_id, member_id, None, Instant::now())
+            .await
+        {
+            Ok(FreshRecipient::Eligible { roles, .. }) => Ok(roles),
             Ok(FreshRecipient::Ineligible) => {
                 Err("Accept the server rules, then open onboarding again.")
             }
@@ -1551,6 +1835,105 @@ mod tests {
             replace_anchor_channel(&content, SUNDAY_SQUAD.channel_id),
             content
         );
+    }
+
+    /// The proven stay began at 1000.
+    #[test]
+    fn welcome_needs_the_proven_stay_on_record_and_at_discord() {
+        let known = QueuedMember {
+            joined_at_ms: Some(1000),
+            ..Default::default()
+        };
+        let no_record = QueuedMember::default();
+        let left = QueuedMember {
+            left_at_ms: Some(5000),
+            ..known
+        };
+        let leaving = QueuedMember {
+            leaves_later: true,
+            ..known
+        };
+        let deleted_at = |at| QueuedMember {
+            deleted_at_ms: Some(at),
+            ..known
+        };
+        let seen = Some(1000);
+        for (case, proven, live, member, sends) in [
+            ("the same join", seen, seen, known, true),
+            ("not proven", None, seen, known, false),
+            ("a millisecond later", seen, Some(1001), known, false),
+            ("a millisecond earlier", seen, Some(999), known, false),
+            ("no time", seen, None, known, false),
+            ("no time and no record", None, None, no_record, false),
+            ("no record", seen, seen, no_record, false),
+            ("another stay", Some(9000), Some(9000), known, false),
+            ("left", seen, seen, left, false),
+            ("leaves later", seen, seen, leaving, false),
+            ("deleted before", seen, seen, deleted_at(999), true),
+            ("deleted as they join", seen, seen, deleted_at(1000), false),
+            ("deleted after", seen, seen, deleted_at(1001), false),
+        ] {
+            let row = QueueRow {
+                id: 1,
+                proven_join_ms: proven,
+                left_at_ms: None,
+                drain_began: DrainBegan::default(),
+            };
+            assert_eq!(row.is_for_the_current_stay(live, &member), sends, "{case}");
+        }
+    }
+
+    /// The proven stay began at 1000 and ended at 5000.
+    #[test]
+    fn goodbye_needs_the_proven_stay_on_record() {
+        let row = |proven_join_ms| QueueRow {
+            id: 1,
+            proven_join_ms,
+            left_at_ms: Some(5000),
+            drain_began: DrainBegan::default(),
+        };
+        let record = QueuedMember {
+            joined_at_ms: Some(1000),
+            left_at_ms: Some(5000),
+            ..Default::default()
+        };
+        let deleted_at = |at| QueuedMember {
+            deleted_at_ms: Some(at),
+            ..record
+        };
+        for (case, proven, member, stands) in [
+            ("proven", Some(1000), record, true),
+            ("not proven", None, record, false),
+            ("another join is proven", Some(1001), record, false),
+            ("no record", Some(1000), QueuedMember::default(), false),
+            ("deleted before", Some(1000), deleted_at(999), true),
+            ("deleted as they join", Some(1000), deleted_at(1000), false),
+            ("deleted after", Some(1000), deleted_at(1001), false),
+        ] {
+            assert_eq!(goodbye_stands(&row(proven), &member), stands, "{case}");
+        }
+        for left_at_ms in [None, Some(5001)] {
+            let member = QueuedMember {
+                left_at_ms,
+                ..record
+            };
+            assert!(!goodbye_stands(&row(Some(1000)), &member), "{left_at_ms:?}");
+        }
+    }
+
+    #[test]
+    fn member_whom_discord_still_finds_may_be_back() {
+        let since = |at| serde_json::json!({ "joined_at": at });
+        let ended = Some(1_790_780_400_000);
+        for (live, back) in [
+            (None, false),
+            (Some(since(Some("2026-09-30T15:00:00.000000+00:00"))), false),
+            (Some(since(Some("2026-09-30T15:00:00.400000+00:00"))), true),
+            (Some(since(Some("2026-09-30T16:00:00.000000+00:00"))), true),
+            (Some(since(None)), true),
+        ] {
+            assert_eq!(may_be_back(ended, live.as_ref()), back, "{live:?}");
+        }
     }
 
     /// Goodbye payloads captured before the clearing path existed carry no

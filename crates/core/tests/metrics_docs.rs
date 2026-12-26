@@ -322,6 +322,7 @@ const KNOWN_COUNTERS: &[&str] = &[
     "two_bot_gateway_disconnects_total",
     "two_bot_gateway_missed_events_total",
     "two_bot_gateway_rsvp_refused_total",
+    "two_bot_gateway_dispatch_waits_total",
     "two_bot_onboarding_start_opens_total",
     "two_bot_onboarding_start_completions_total",
     "two_bot_rest_requests_total",

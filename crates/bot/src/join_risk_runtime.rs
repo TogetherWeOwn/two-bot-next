@@ -520,6 +520,11 @@ impl JoinObserver for Fanout {
         self.first.observe_join(join.clone());
         self.second.observe_join(join);
     }
+
+    fn observe_unrecorded_join(&self, guild_id: u64, joined_at_ms: i64) {
+        self.first.observe_unrecorded_join(guild_id, joined_at_ms);
+        self.second.observe_unrecorded_join(guild_id, joined_at_ms);
+    }
 }
 
 /// Spawn the worker. [`JoinRiskRuntime::shutdown`] latches the bounded drain

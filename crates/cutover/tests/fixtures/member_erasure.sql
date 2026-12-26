@@ -49,6 +49,10 @@ BEGIN
         VALUES ('PRESENCE_UPDATE', g, u, presence_at::timestamptz,
         'PRESENCE_UPDATE:' || g || ':' || u || ':' || presence_at,
         'online', 0, NULL, FALSE, '[]', 'c-' || k, 'm-' || k);
+      INSERT INTO gateway_onboarding_jobs
+        (guild_id, shard_id, session_id, seq, occurred_at_ms, payload)
+        VALUES (g, 0, k, 1, 0, '{"Goodbye":{"guild_id":' || g || ',"member_id":' || u ||
+          ',"username":"fixture","bot":false,"joined_at_ms":null}}');
       INSERT INTO invite_snapshots (guild_id, code, uses, inviter_id, updated_at)
         VALUES (g, u, 1, u, now());
       INSERT INTO member_levels (guild_id, member_id, xp, message_xp, updated_at)

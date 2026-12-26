@@ -44,6 +44,14 @@ fn parse(args: &[String]) -> Result<Args, ()> {
     })
 }
 
+/// Who the receipts say did it.
+pub(crate) fn actor(max_len: usize) -> Option<String> {
+    let actor = std::env::var("TWO_ERASURE_ACTOR").ok()?;
+    let is_valid =
+        !actor.trim().is_empty() && actor.len() <= max_len && !actor.chars().any(char::is_control);
+    is_valid.then_some(actor)
+}
+
 pub(crate) async fn dispatch(args: &[String]) -> i32 {
     if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
         print!("{USAGE}");
@@ -53,11 +61,9 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
         eprintln!("erase-member: invalid arguments.\n{USAGE}");
         return 2;
     };
-    let actor = std::env::var("TWO_ERASURE_ACTOR").ok();
+    let actor = actor(128);
     let mode = if args.execute {
-        let Some(actor) = actor.as_deref().filter(|actor| {
-            !actor.trim().is_empty() && actor.len() <= 128 && !actor.chars().any(char::is_control)
-        }) else {
+        let Some(actor) = actor.as_deref() else {
             eprintln!("erase-member: --execute requires a nonempty TWO_ERASURE_ACTOR (max 128 characters, no control characters)");
             return 2;
         };
