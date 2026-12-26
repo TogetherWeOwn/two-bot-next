@@ -1507,6 +1507,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn partial_expiry_does_not_block_two_later_bursts() {
+        let policy = ContainmentPolicy::default();
+        for last in [3_000, 3_001] {
+            for pair in [[60_000, 120_100], [120_100, 60_000]] {
+                let mut memory = UnrecordedContainment::default();
+                let mut starts = Vec::new();
+                for (now, times) in [
+                    (5_000, &[2_996, 2_997, 2_998, 2_999, last][..]),
+                    (121_000, &[60_200, 60_300, 60_400, 60_500, pair[0]]),
+                    (122_000, &[pair[1]]),
+                    (183_000, &[120_200, 120_300, 120_400, 120_500]),
+                ] {
+                    if now == 121_000 {
+                        let mut other = event("other", DestructiveAction::MemberBan, now);
+                        other.executor_id = Some("other".into());
+                        memory.observe(&policy, other, now);
+                    }
+                    for &at in times {
+                        let ban = event(&at.to_string(), DestructiveAction::MemberBan, at);
+                        let UnrecordedObservation::Observed(trigger) =
+                            memory.observe(&policy, ban, now)
+                        else {
+                            panic!("expected fresh ban at {at}");
+                        };
+                        let burst = memory.burst(&policy, &trigger, &[], now);
+                        if burst.heat >= policy.heat_threshold() {
+                            starts.push(at);
+                            memory.mark_handled(burst);
+                        }
+                    }
+                }
+                assert_eq!(
+                    starts,
+                    [last, pair[0], 120_500],
+                    "last={last}, pair={pair:?}"
+                );
+            }
+        }
+    }
+
     mod proptest_unrecorded {
         use std::cmp::Reverse;
         use std::collections::HashMap;
