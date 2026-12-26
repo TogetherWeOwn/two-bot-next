@@ -40,12 +40,11 @@ use two_bot_core::containment::{
     plan_quarantine, quarantine_outcome, ClaimedContainmentEvent, ContainmentAlert,
     ContainmentDisposition, ContainmentIncident, ContainmentIncidentState, ContainmentPolicy,
     ContainmentReason, ContainmentRole, DestructiveAction, DestructiveAuditEvent,
-    QuarantineFailure, QuarantinePlan, QuarantineRefusal, DEFAULT_CONTAINMENT_HEAT_THRESHOLD,
-    DEFAULT_CONTAINMENT_MAX_AGE_MS, DEFAULT_CONTAINMENT_WINDOW_MS,
+    QuarantineFailure, QuarantinePlan, QuarantineRefusal, UnrecordedContainment,
+    UnrecordedObservation, DEFAULT_CONTAINMENT_HEAT_THRESHOLD, DEFAULT_CONTAINMENT_MAX_AGE_MS,
+    DEFAULT_CONTAINMENT_WINDOW_MS,
 };
-use two_bot_core::containment_store::{
-    ContainmentStore, ContainmentStoreError, EventClaim, IncidentClaim,
-};
+use two_bot_core::containment_store::{ContainmentStore, EventClaim, IncidentClaim};
 use two_bot_core::onboarding::MentionPolicy;
 use two_bot_core::settings::SettingsCache;
 use two_bot_cutover::parse::snowflake_to_date_ms;
@@ -198,6 +197,11 @@ pub trait SettingsSource: Send + Sync + 'static {
 
 /// Live settings reads can refuse an observation before any durable claim.
 pub trait CheckedSettingsSource: Send + Sync + 'static {
+    #[cfg(test)]
+    fn test_now_ms(&self) -> Option<i64> {
+        None
+    }
+
     fn try_current(
         &mut self,
     ) -> impl Future<Output = Result<ContainmentSettings, ContainmentTuningRefusal>> + Send;
@@ -355,7 +359,7 @@ struct ContainmentWorker<S> {
     bot_user_id: String,
     armed: bool,
     entries: mpsc::Receiver<Entry>,
-    unrecorded: Unrecorded,
+    unrecorded: UnrecordedContainment,
     shutdown: Arc<crate::raid_runtime::WorkerShutdown>,
 }
 
@@ -377,14 +381,6 @@ impl Entry {
         let (Self::Recorded(entry) | Self::Unrecorded { entry, .. }) = self;
         entry
     }
-}
-
-/// Entries that the bot must not store, and the incidents that they started. They
-/// count together with the stored ones.
-#[derive(Default)]
-struct Unrecorded {
-    events: Vec<ClaimedContainmentEvent>,
-    incidents: Vec<ContainmentIncident>,
 }
 
 impl<S: CheckedSettingsSource> ContainmentWorker<S> {
@@ -488,11 +484,8 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             occurred_at_ms: Some(occurred_at_ms),
         };
         let now_ms = processing_now_ms(occurred_at_ms);
-        self.unrecorded.events.retain(|row| {
-            row.event
-                .occurred_at_ms
-                .is_some_and(|at| at > occurred_at_ms - policy.window_ms())
-        });
+        #[cfg(test)]
+        let now_ms = self.settings.test_now_ms().unwrap_or(now_ms);
         if let Entry::Unrecorded {
             executor_on_record, ..
         } = queued
@@ -501,14 +494,17 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 .await;
             return;
         }
+        self.unrecorded.prune(&policy, now_ms);
         let claimed = match self.store.claim_event(&policy, &event, now_ms).await {
             Ok(EventClaim::Claimed {
                 event,
                 disposition,
-                heat,
+                evidence,
+                ..
             }) => {
                 log_disposition(&disposition);
-                (event, heat)
+                self.unrecorded.remember_recorded(&event);
+                (event, evidence)
             }
             Ok(EventClaim::Duplicate(_)) => {
                 // Already claimed: a replay must not recount or re-alert.
@@ -520,14 +516,10 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 return;
             }
         };
-        let (trigger, mut heat) = claimed;
-        if !self.unrecorded.events.is_empty() {
-            match self.heat_with_unrecorded(&policy, &trigger, now_ms).await {
-                Ok(total) => heat = total,
-                Err(_) => error!("containment_store_failed: evidence not read"),
-            }
-        }
-        if heat < policy.heat_threshold() || self.blocked_unrecorded(&trigger, heat, now_ms) {
+        let (trigger, evidence) = claimed;
+        let burst = self.unrecorded.burst(&policy, &trigger, &evidence, now_ms);
+        let heat = burst.heat;
+        if heat < policy.heat_threshold() || self.blocked(&trigger, heat, now_ms) {
             return;
         }
         let incident = match self
@@ -554,6 +546,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
                 return;
             }
         };
+        self.unrecorded.mark_handled(burst);
         self.contain(&settings, &event, &incident, heat, now_ms)
             .await;
     }
@@ -568,22 +561,28 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
         executor_on_record: bool,
         now_ms: i64,
     ) {
-        let disposition = policy.disposition(&event, now_ms);
-        log_disposition(&disposition);
-        let trigger = ClaimedContainmentEvent {
-            event,
-            state: disposition.state,
+        let trigger = match self.unrecorded.observe(policy, event, now_ms) {
+            UnrecordedObservation::Observed(trigger) => trigger,
+            UnrecordedObservation::Rejected(disposition) => {
+                log_disposition(&disposition);
+                return;
+            }
+            UnrecordedObservation::Duplicate => {
+                debug!("containment_duplicate");
+                return;
+            }
         };
-        self.unrecorded.events.push(trigger.clone());
-        let Ok(heat) = self.heat_with_unrecorded(policy, &trigger, now_ms).await else {
+        let Ok(stored) = self.store.evidence(policy, &trigger.event, now_ms).await else {
             error!("containment_store_failed: evidence not read");
             return;
         };
+        let burst = self.unrecorded.burst(policy, &trigger, &stored, now_ms);
+        let heat = burst.heat;
         let guild_id = trigger.event.guild_id.clone();
         let Some(executor_id) = trigger.event.executor_id.clone() else {
             return;
         };
-        if heat < policy.heat_threshold() || self.blocked_unrecorded(&trigger, heat, now_ms) {
+        if heat < policy.heat_threshold() || self.blocked(&trigger, heat, now_ms) {
             return;
         }
         match self.store.blocker(&guild_id, &executor_id, now_ms).await {
@@ -611,9 +610,10 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
             state: ContainmentIncidentState::Containing,
             cooldown_until_ms: now_ms.saturating_add(policy.window_ms()),
         };
+        self.unrecorded.mark_handled(burst);
         let completion = self.outcome(settings, &incident, heat, now_ms).await;
         incident.state = completion.outcome;
-        self.unrecorded.incidents.push(incident.clone());
+        self.unrecorded.record_incident(incident.clone(), now_ms);
         let executor = trigger.event.executor_id.filter(|_| executor_on_record);
         incident.executor_id = executor.clone().unwrap_or_else(|| UNRECORDED.to_owned());
         let named = DestructiveAuditEvent {
@@ -625,30 +625,11 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
         self.alert(settings, &named, &incident, &completion).await;
     }
 
-    async fn heat_with_unrecorded(
-        &self,
-        policy: &ContainmentPolicy,
-        trigger: &ClaimedContainmentEvent,
-        now_ms: i64,
-    ) -> Result<u64, ContainmentStoreError> {
-        let mut evidence = self.store.evidence(policy, &trigger.event, now_ms).await?;
-        evidence.extend(self.unrecorded.events.iter().cloned());
-        Ok(policy.occurrence_heat(trigger, &evidence, now_ms))
-    }
-
-    /// Whether an incident that is only in memory blocks another one.
-    fn blocked_unrecorded(
-        &self,
-        trigger: &ClaimedContainmentEvent,
-        heat: u64,
-        now_ms: i64,
-    ) -> bool {
+    fn blocked(&self, trigger: &ClaimedContainmentEvent, heat: u64, now_ms: i64) -> bool {
         let executor = trigger.event.executor_id.as_deref().unwrap_or_default();
         let blocked = self
             .unrecorded
-            .incidents
-            .iter()
-            .any(|incident| incident.blocks(&trigger.event.guild_id, executor, now_ms));
+            .blocks(&trigger.event.guild_id, executor, now_ms);
         if blocked {
             error!(heat, "containment_alert_suppressed");
         }
@@ -1060,7 +1041,7 @@ pub fn start<S: CheckedSettingsSource>(
         bot_user_id: String::new(),
         armed,
         entries: receiver,
-        unrecorded: Unrecorded::default(),
+        unrecorded: UnrecordedContainment::default(),
         shutdown: Arc::clone(&shutdown),
     };
     (
