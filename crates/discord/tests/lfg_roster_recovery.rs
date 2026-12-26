@@ -560,7 +560,14 @@ async fn returning_member_reselecting_same_role_keeps_their_seat() {
     // Selecting the same role after the leave renews the seat.
     let executor = governed(pool, bot.rest.origin());
     let reply = LfgInteractions::new(pool.clone())
-        .execute(&executor, join(), GUILD, MEMBER, CLICK, BOT.parse().unwrap())
+        .execute(
+            &executor,
+            join(),
+            GUILD,
+            MEMBER,
+            CLICK,
+            BOT.parse().unwrap(),
+        )
         .await;
     assert_eq!(reply.unwrap(), "LFG joined.");
     let _ = bot.edits();
