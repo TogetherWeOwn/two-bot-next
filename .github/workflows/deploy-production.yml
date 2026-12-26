@@ -8,10 +8,17 @@ on:
     branches:
       - main
     # A push that changes only these files deploys nothing: the bot image does not contain them. The rerun check below
-    # repeats this list. The last entry means that an edit to only this workflow waits for the next deploy or a manual run.
+    # reads this list too.
+    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
+    # deploy or a manual run.
     paths-ignore:
       - crates/*/tests/**
       - .github/workflows/deploy-production.yml
+      - docs/production-deploy.md
+      - scripts/ci/test_workflows.py
+      - scripts/test-deploy-production.py
+      - wrangler/scripts/music-deploy.py
+      - wrangler/scripts/test-music-deploy.py
   workflow_dispatch:
 
 permissions:
@@ -210,8 +217,12 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --quiet --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" refs/heads/main
-          if ! git diff --quiet --no-renames "$SHA" FETCH_HEAD -- . \
-            ':(exclude,glob)crates/*/tests/**' ':(exclude).github/workflows/deploy-production.yml'; then
+          # The newest workflow decides which pushes start a run, so its list counts.
+          ignored=$(git show FETCH_HEAD:.github/workflows/deploy-production.yml |
+            sed -n '/^    paths-ignore:$/,/^  [^ ]/s/^      - \(.*\)$/:(exclude,glob)\1/p')
+          [ -n "$ignored" ] || { echo "::error::no paths-ignore on main"; exit 1; }
+          mapfile -t ignored <<< "$ignored"
+          if ! git diff --quiet --no-renames "$SHA" FETCH_HEAD -- . "${ignored[@]}"; then
             echo "::error::main ($(git rev-parse FETCH_HEAD)) has changes to deploy after $SHA; merge or dispatch the newer commit instead"
             exit 1
           fi

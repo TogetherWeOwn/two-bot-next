@@ -41,7 +41,14 @@ class DeployProduction(unittest.TestCase):
         triggers = self.workflow["on"]
         self.assertEqual(set(triggers), {"push", "workflow_dispatch"})
         self.assertEqual(triggers["push"], {"branches": ["main"], "paths-ignore": [
-            "crates/*/tests/**", ".github/workflows/deploy-production.yml"]})
+            "crates/*/tests/**",
+            ".github/workflows/deploy-production.yml",
+            "docs/production-deploy.md",
+            "scripts/ci/test_workflows.py",
+            "scripts/test-deploy-production.py",
+            "wrangler/scripts/music-deploy.py",
+            "wrangler/scripts/test-music-deploy.py",
+        ]})
         self.assertFalse((triggers["workflow_dispatch"] or {}).get("inputs"), "no SHA or rollback inputs")
 
     def test_serializes_without_cancelling_a_running_deploy(self):
@@ -88,17 +95,24 @@ class DeployProduction(unittest.TestCase):
         checkout, check = self.deploy["steps"][:2]
         self.assertIn("actions/checkout@", checkout["uses"])
         self.assertEqual(check.get("if"), "github.run_attempt != '1'")
-        source, test = "crates/a/src/lib.rs", "crates/a/tests/it.rs"
-        for name, merges, passes in (
+        source, test, path = "crates/a/src/lib.rs", "crates/a/tests/it.rs", ".github/workflows/deploy-production.yml"
+        workflow = (ROOT / path).read_text()
+        entry = "      - crates/*/tests/**\n"
+        for case, merges, passes in (
             ("nothing merged", [], True),
-            ("tests and this workflow", [{test: "b"}, {".github/workflows/deploy-production.yml": "b"}], True),
+            ("tests and this workflow", [{test: "b"}, {path: workflow + "# b\n"}], True),
+            ("a file that steers a Music release", [{"wrangler/scripts/music-deploy.py": "b"}], True),
+            ("a file that the same merge starts to ignore",
+             [{path: workflow.replace(entry, entry + "      - docs/new.md\n"), "docs/new.md": "b"}], True),
+            ("a test that the same merge stops ignoring", [{path: workflow.replace(entry, ""), test: "b"}], False),
+            ("another script", [{"wrangler/scripts/build.py": "b"}], False),
             ("source", [{source: "b"}], False),
             ("source, then tests", [{source: "b"}, {test: "b"}], False),
             ("a unit test file", [{"crates/a/src/lib_tests.rs": "b"}], False),
             ("source moved into tests", [{source: None, "crates/a/tests/lib.rs": "a"}], False),
             ("main cannot be read", None, False),
         ):
-            with self.subTest(name), tempfile.TemporaryDirectory() as temp:
+            with self.subTest(case), tempfile.TemporaryDirectory() as temp:
                 origin, clone = Path(temp, "origin"), Path(temp, "clone")
                 env = {"PATH": os.environ["PATH"], "HOME": temp, "GIT_CONFIG_COUNT": "1",
                        "GIT_CONFIG_KEY_0": f"url.file://{origin}.insteadOf",
@@ -110,10 +124,10 @@ class DeployProduction(unittest.TestCase):
 
                 origin.mkdir()
                 git("init", "-qb", "main")
-                for index, files in enumerate([{source: "a", test: "a"}, *(merges or [])]):
-                    for path, text in files.items():
-                        (origin / path).parent.mkdir(parents=True, exist_ok=True)
-                        (origin / path).unlink() if text is None else (origin / path).write_text(text)
+                for index, files in enumerate([{source: "a", test: "a", path: workflow}, *(merges or [])]):
+                    for name, text in files.items():
+                        (origin / name).parent.mkdir(parents=True, exist_ok=True)
+                        (origin / name).unlink() if text is None else (origin / name).write_text(text)
                     git("add", "-A")
                     git("commit", "-qm", "merge")
                     if index == 0:

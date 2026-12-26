@@ -1,7 +1,7 @@
 # Production Worker deploy
 
-Every merge to `main` that changes more than `crates/*/tests/` or the deploy
-workflow deploys production automatically. There is no staging
+Every merge to `main` that changes more than the `paths-ignore` files in the
+deploy workflow, mainly tests, deploys production automatically. There is no staging
 soak, no required reviewer, and no SHA input: `.github/workflows/deploy-production.yml`
 runs on `push` to `main` and on `workflow_dispatch` (which redeploys `main`
 from whichever branch it is run on — only run it from `main`). It follows
