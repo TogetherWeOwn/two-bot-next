@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-probe-two-bot-next-909dd4786-a1-44001d7d308a",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-probe-two-bot-next-909dd4786af656-r1",
+  "repo": "TogetherWeOwn/two-bot-next",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "874d79a3b41655dcef3624f6c4d8adda0d5a0b6b",
+  "setup": "full",
+  "start_by": 1798289201,
+  "task": "job-probe-two-bot-next-909dd4786af656-r1",
+  "timeout_seconds": 3600
+}
