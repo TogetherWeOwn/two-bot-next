@@ -263,27 +263,28 @@ impl MemberRuntime {
         self.store.clone()
     }
 
-    /// A ban was lifted in Discord. If a deletion kept the saved unban, nobody needs it
-    /// any more. The event can be old, and the member can be banned again since. So only
-    /// Discord's answer counts, and no ban of this bot runs until it is used. Without an
-    /// answer the rows stay until the ban was to end.
+    /// A ban was lifted in Discord, so nobody needs its saved unban any more. This does
+    /// not wait for a deletion of the member's data: one that comes later would keep the
+    /// unban, and no second event comes. The event can be old, and the member can be
+    /// banned again since. So only Discord's answer counts, and no ban of this bot runs
+    /// until it is used. Without an answer the unban stays until the ban was to end.
     pub(crate) async fn ban_removed(&self, executor: &ActionExecutor, user_id: &str) {
         self.store
             .serialize_member(&self.guild_id, user_id, || async {
-                match self.store.keeps_unban(user_id).await {
+                match self.store.has_open_unban(user_id).await {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(error) => {
-                        return tracing::warn!(error = %error.message, "kept unban not read");
+                        return tracing::warn!(error = %error.message, "saved unban not read");
                     }
                 }
                 match executor.is_banned(&self.guild_id, user_id).await {
                     Ok(false) => {}
                     Ok(true) => return,
-                    Err(error) => return tracing::warn!(%error, "kept unban not checked"),
+                    Err(error) => return tracing::warn!(%error, "saved unban not checked"),
                 }
-                if let Err(error) = self.store.cancel_kept_unban(user_id).await {
-                    tracing::warn!(error = %error.message, "kept unban not cancelled");
+                if let Err(error) = self.store.cancel_open_unban(user_id).await {
+                    tracing::warn!(error = %error.message, "saved unban not cancelled");
                 }
             })
             .await;

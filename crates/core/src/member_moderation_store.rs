@@ -209,31 +209,29 @@ impl PgMemberModerationStore {
             .collect()
     }
 
-    /// Whether a deletion kept a saved unban that [`Self::cancel_kept_unban`] settles.
-    pub async fn keeps_unban(&self, user_id: &str) -> Result<bool, StoreError> {
+    /// Whether the member has a saved unban that [`Self::cancel_open_unban`] settles.
+    pub async fn has_open_unban(&self, user_id: &str) -> Result<bool, StoreError> {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM moderation_scheduled_unbans WHERE {KEPT_UNBAN})"
+            "SELECT EXISTS (SELECT 1 FROM moderation_scheduled_unbans WHERE {OPEN_UNBAN})"
         )))
         .bind(&self.guild_id)
         .bind(user_id)
-        .bind(ERASED_UNBAN_REASON)
         .fetch_one(&self.pool)
         .await
         .map_err(db_error)
     }
 
-    /// The member is not banned any more. If a deletion kept the saved unban, settle it,
-    /// so that its rows can go now and not at the end of the ban. Call this in the
+    /// The member is not banned any more, so settle the saved unban. A deletion can then
+    /// delete its rows, before or after this, and it lifts no later ban. Call this in the
     /// member's queue, and only if Discord just said so: an old event is no proof.
-    pub async fn cancel_kept_unban(&self, user_id: &str) -> Result<(), StoreError> {
+    pub async fn cancel_open_unban(&self, user_id: &str) -> Result<(), StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE moderation_scheduled_unbans SET state = 'cancelled', completed_at = NOW(),
                dispatch_uncertain = FALSE
-             WHERE {KEPT_UNBAN}"
+             WHERE {OPEN_UNBAN}"
         )))
         .bind(&self.guild_id)
         .bind(user_id)
-        .bind(ERASED_UNBAN_REASON)
         .execute(&self.pool)
         .await
         .map_err(db_error)?;
@@ -290,9 +288,9 @@ impl PgMemberModerationStore {
     }
 }
 
-/// A saved unban that a deletion kept and that nobody is sending. One that is being sent
+/// A saved unban that is still to run and that nobody is sending. One that is being sent
 /// settles itself. A ban without its answer can still land, and then it needs its unban.
-const KEPT_UNBAN: &str = "guild_id = $1 AND user_id = $2 AND reason = $3
+const OPEN_UNBAN: &str = "guild_id = $1 AND user_id = $2
     AND state IN ('staged', 'pending', 'quarantined')
     AND NOT EXISTS (SELECT 1 FROM moderation_member_bans AS ban
                      WHERE ban.guild_id = $1 AND ban.user_id = $2 AND ban.state = 'prepared')";

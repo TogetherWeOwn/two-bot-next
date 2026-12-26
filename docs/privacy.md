@@ -132,9 +132,10 @@ are outside this implementation's scope.
   to 365 days. It keeps the member ID, the request ID, the times and the state, and it
   clears the staff's reason. The first retention run after the unban is done, cancelled
   or replaced by a `/ban` deletes both rows and what the bot recorded about that unban.
-  If staff lift the ban in Discord, the bot asks Discord whether the ban is gone and then
-  cancels the saved unban. Without that answer the rows stay until the ban was to end. In
-  a server that the bot left, the purge of the server deletes them. If another ban of the
+  If staff lift the ban in Discord, before or after the deletion, the bot asks Discord
+  whether the ban is gone and then cancels the saved unban. If the bot misses the lift or
+  gets no answer, the rows stay until the ban was to end. In a server that the bot left,
+  the purge of the server deletes them. If another ban of the
   member is just being sent, erasure waits for its answer. If the bot stopped while it
   sent a ban or an unban, staff settle it with `reconcile-member`. After a database
   restore the bot no longer lifts these bans itself. Then staff do it in Discord, and the
