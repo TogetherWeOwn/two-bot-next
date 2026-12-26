@@ -379,6 +379,26 @@ class Findings(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertEqual(self.kinds(sql), [("drop", "starts_at")])
 
+    def test_routine_and_case_expressions(self):
+        helper = "pg_temp.run('ALTER TABLE events DROP COLUMN starts_at')"
+        for sql in (
+            "CREATE FUNCTION retire() RETURNS void LANGUAGE sql AS 'ALTER TABLE events DROP COL'\n 'UMN starts_at';",
+            f"CREATE PROCEDURE retire(n int DEFAULT {helper}) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;",
+            f"CREATE FUNCTION retire(n int = {helper}) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT n; END;",
+            f"DO $$ DECLARE c refcursor; BEGIN OPEN c FOR EXECUTE CASE {helper} "
+            "WHEN 1 THEN 'SELECT 1' ELSE 'SELECT 2' END; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [("drop", "starts_at")])
+
+        for sql in (
+            "CREATE FUNCTION ok(n int DEFAULT length('safe')) RETURNS int LANGUAGE sql AS 'SELECT '\n 'n';",
+            "DO $$ BEGIN CASE length('safe') WHEN 4 THEN NULL; END CASE; END $$;",
+            "DO $$ BEGIN EXECUTE CASE WHEN length('safe') = 4 THEN 'SELECT 1' ELSE 'SELECT 2' END; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [])
+
     def test_harmless_format_and_concat_uses_stay_accepted(self):
         for sql in (
             "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.events ALTER COLUMN recorded_at DROP DEFAULT', c.table_schema); END $$;",

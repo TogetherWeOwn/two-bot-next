@@ -701,8 +701,9 @@ def parse_plpgsql(body):
                 condition, rest = upto(after, "THEN")
                 stack[-1].branches.append([condition, []])
             elif word == "CASE":
-                push(PlpgsqlNode("case"))
-                rest = "WHEN " + upto(rest, "WHEN")[1]
+                selector, rest = upto(after, "WHEN")
+                push(PlpgsqlNode("case", condition=selector))
+                rest = "WHEN " + rest
             elif word == "ELSE":
                 stack[-1].branches.append(["true", []])
                 rest = after
@@ -991,7 +992,7 @@ def _check_execute(statement, env, seen, pending, schema):
             found.extend(
                 _statement_findings(inner, seen, pending, from_execute=True, source_label=exec_label, strict=True)
             )
-    if saw_unreadable:
+    if saw_unreadable or re.search(r"\bCASE\b", mask_literals(expr), re.I):
         _scan_embedded_strings(expr, pending, env=env, schema=schema)
     return found
 
@@ -1094,6 +1095,11 @@ def _do_findings(statement, seen, pending, *, strict=True, schema="public"):
 
 def _create_routine_findings(statement, seen, pending, *, label, strict=True, schema="public"):
     masked = mask_nested(statement)
+    args_start = masked.find("(")
+    if args_start >= 0:
+        args, _ = extract_balanced_parens(statement, args_start)
+        _scan_embedded_strings(args, pending, schema=schema)
+
     atomic = re.search(r"\bBEGIN\s+ATOMIC\b", masked, re.I)
     if atomic:
         body = re.sub(r"\bEND\s*$", "", statement[atomic.end() :], flags=re.I)
@@ -1113,6 +1119,12 @@ def _create_routine_findings(statement, seen, pending, *, label, strict=True, sc
 
     body = None
     for as_kw in re.finditer(r"\bAS\b\s*", masked, re.I):
+        joined = ADJACENT_STRINGS_RE.match(statement, as_kw.end())
+        if joined:
+            body = eval_text(joined.group(), {}, schema)
+            if UNKNOWN_TEXT in body:
+                return [("unreadable", label)] if strict else []
+            break
         lit = LITERAL_RE.match(statement, as_kw.end())
         if lit and not lit.group().startswith('"'):
             body = literal_text(lit.group())
