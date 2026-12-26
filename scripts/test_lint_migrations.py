@@ -1053,6 +1053,31 @@ class StagedCommitTests(unittest.TestCase):
                 self._add_migration(rel, f"DO $$ BEGIN EXECUTE {text}; END $$;\n")
                 self._assert_refused("[production-read-incompatible] drops, renames or tightens 'live_col'")
 
+    def test_embedded_plpgsql_and_execute_helpers(self):
+        drop = "ALTER TABLE members DROP COLUMN live_col"
+        helper = f"run('{drop}')"
+        for sql in (
+            f"CREATE FUNCTION retire() RETURNS void LANGUAGE plpgsql AS U&'BEGIN {drop}; END'; SELECT retire();",
+            f"DO $$ BEGIN EXECUTE format('SELECT %L', {helper}); END $$;",
+            f"DO $$ BEGIN EXECUTE format('SELECT 1 AS %I', {helper}); END $$;",
+            f"DO $$ BEGIN EXECUTE format('SELECT 1', {helper}); END $$;",
+            f"DO $$ BEGIN EXECUTE 'SELECT ' || quote_literal({helper}); END $$;",
+            f"SELECT run('DO LANGUAGE ''plpgsql'' $x$ BEGIN {drop}; END $x$');",
+            f"""SELECT run('DO LANGUAGE "plpgsql" $x$ BEGIN {drop}; END $x$');""",
+            f"SELECT mk('BEGIN {drop}; END');",
+        ):
+            self._add_migration("crates/cutover/migrations/0002_drop.sql", sql + "\n")
+            staged = run("make", "staged-migrations", cwd=self.root, check=False)
+            run("git", "commit", "-q", "--no-verify", "-m", "migration fixture", cwd=self.root)
+            rollback = run(
+                sys.executable, "scripts/check_migration_rollback_safe.py", "--base", self.base_sha,
+                cwd=self.root, check=False,
+            )
+            for path, result in (("staged", staged), ("rollback", rollback), ("ci", self._ci_check(self.base_sha))):
+                with self.subTest(sql=sql, path=path):
+                    self.assertEqual(result.returncode, 2 if path == "staged" else 1)
+                    self.assertIn("drops, renames or tightens 'live_col'", result.stdout + result.stderr)
+
     def test_issue_3776_format_and_concat_drops_are_refused_at_commit_and_in_ci(self):
         rel = "crates/cutover/migrations/0002_drop.sql"
         for sql, expected in (
