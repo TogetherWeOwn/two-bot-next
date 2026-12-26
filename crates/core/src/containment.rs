@@ -584,11 +584,7 @@ impl UnrecordedContainment {
         stored_evidence: &[ClaimedContainmentEvent],
         now_ms: i64,
     ) -> u64 {
-        policy.heat_from_rows(
-            trigger,
-            stored_evidence.iter().chain(&self.events),
-            now_ms,
-        )
+        policy.heat_from_rows(trigger, stored_evidence.iter().chain(&self.events), now_ms)
     }
 
     #[must_use]
