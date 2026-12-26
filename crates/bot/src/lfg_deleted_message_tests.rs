@@ -82,6 +82,10 @@ fn member_message(id: u64, guild: u64) -> Event {
     }))
 }
 
+fn admit(bot: &Arc<CommandRuntime>, event: &Event) -> bool {
+    bot.dispatch_received(event, true, tokio::time::Instant::now(), NOW)
+}
+
 /// Hands the bot a frame as the gateway does and waits until it is handled.
 async fn receive(bot: &Arc<CommandRuntime>, kind: &str, data: Value) {
     bot.dispatch_remaining(&parse_event(kind, data));
@@ -183,17 +187,14 @@ async fn deletion_burst_closes_post_without_starving_messages() {
     for id in 9000..9100 {
         let frame = json!({"id": id.to_string(), "channel_id": CHANNEL, "guild_id": guild});
         let ev = parse_event("MESSAGE_DELETE", frame);
-        assert!(bot.dispatch_remaining(&ev), "deletion {id} refused");
+        assert!(admit(&bot, &ev), "deletion {id} refused");
     }
     let post = parse_event(
         "MESSAGE_DELETE",
         json!({"id": "5000", "channel_id": CHANNEL, "guild_id": guild}),
     );
-    assert!(bot.dispatch_remaining(&post), "LFG post deletion refused");
-    assert!(
-        bot.dispatch_remaining(&member_message(8000, GUILD)),
-        "member MESSAGE_CREATE refused"
-    );
+    assert!(admit(&bot, &post), "LFG post deletion refused");
+    assert!(admit(&bot, &member_message(8000, GUILD)), "member MESSAGE_CREATE refused");
     assert_eq!(bot.dispatch_drops_total(LANE_MESSAGES), 0);
     assert_eq!(bot.dispatch_drops_total(LANE_LFG_DELETES), 0);
     let idle = || (0..DISPATCH_LIMITS.len()).all(|lane| bot.lane_in_flight(lane) == 0);
@@ -230,13 +231,13 @@ async fn locked_lfg_posts_does_not_starve_message_lane() {
     for id in 9000..9039 {
         let frame = json!({"id": id.to_string(), "channel_id": CHANNEL, "guild_id": guild});
         let ev = parse_event("MESSAGE_DELETE", frame);
-        assert!(bot.dispatch_remaining(&ev), "deletion {id} refused");
+        assert!(admit(&bot, &ev), "deletion {id} refused");
     }
     let post = parse_event(
         "MESSAGE_DELETE",
         json!({"id": "5000", "channel_id": CHANNEL, "guild_id": guild}),
     );
-    assert!(bot.dispatch_remaining(&post), "LFG post deletion refused");
+    assert!(admit(&bot, &post), "LFG post deletion refused");
 
     wait_for_timeout(
         || bot.lane_in_flight(LANE_LFG_DELETES) == 1,
@@ -248,7 +249,7 @@ async fn locked_lfg_posts_does_not_starve_message_lane() {
     assert_eq!(bot.lane_in_flight(LANE_MESSAGES), 0);
 
     assert!(
-        bot.dispatch_remaining(&member_message(8001, GUILD)),
+        admit(&bot, &member_message(8001, GUILD)),
         "member MESSAGE_CREATE refused while lfg_posts locked"
     );
     wait_for_timeout(
