@@ -1053,6 +1053,106 @@ class StagedCommitTests(unittest.TestCase):
                 self._add_migration(rel, f"DO $$ BEGIN EXECUTE {text}; END $$;\n")
                 self._assert_refused("[production-read-incompatible] drops, renames or tightens 'live_col'")
 
+    def test_issue_3776_format_and_concat_drops_are_refused_at_commit_and_in_ci(self):
+        rel = "crates/cutover/migrations/0002_drop.sql"
+        for sql, expected in (
+            (
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE %I DROP COLUMN live_col', 'members'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.members DROP COLUMN live_col', 'public'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'members'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'members'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE concat('ALTER TABLE members', ' DROP COLUMN live_col'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE members DROP COLUMN %I', 'live_col'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE ('ALTER TABLE members') || ' DROP COLUMN live_col'; END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE 'ALTER TABLE members'\n  ' DROP COLUMN live_col'; END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE FUNCTION retire_live() RETURNS void LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE members DROP COLUMN live_col;\nEND $$;\n"
+                "SELECT retire_live();\nDROP FUNCTION retire_live();\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE PROCEDURE retire_live() LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE members DROP COLUMN live_col;\nEND $$;\n"
+                "CALL retire_live();\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE FUNCTION trig_live() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE members DROP COLUMN live_col;\n  RETURN NEW;\nEND $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE FUNCTION retire_live() RETURNS void LANGUAGE sql AS $$\n"
+                "  ALTER TABLE members DROP COLUMN live_col;\n$$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                'CREATE FUNCTION retire() RETURNS void LANGUAGE "plpgsql" AS $$ '
+                "BEGIN ALTER TABLE members DROP COLUMN live_col; END $$; SELECT retire();\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE 'SELECT $1' USING pg_temp.run('ALTER TABLE members DROP COLUMN live_col'); END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE FUNCTION retire() RETURNS void LANGUAGE sql AS 'SELECT 1;'\n"
+                " 'ALTER TABLE members DROP COLUMN live_col';\n"
+                "SELECT retire();\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "CREATE FUNCTION retire(n int DEFAULT pg_temp.run('ALTER TABLE members DROP COLUMN live_col'))\n"
+                "RETURNS int LANGUAGE sql AS $$ SELECT n $$;\n"
+                "SELECT retire();\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ BEGIN CASE pg_temp.run('ALTER TABLE members DROP COLUMN live_col')\n"
+                "WHEN 1 THEN NULL; END CASE; END $$;\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "SELECT pg_temp.run('ALTER TABLE members DROP COLUMN live_col');\n",
+                "[production-read-incompatible] drops, renames or tightens 'live_col'",
+            ),
+            (
+                "DO $$ DECLARE q text; BEGIN q := 'ALTER TABLE members'; q := q || ' DROP COLUMN live_col'; EXECUTE q; END $$;\n",
+                "[production-read-incompatible] cannot verify rollback safety of dynamic SQL",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                self._add_migration(rel, sql)
+                self._assert_refused(expected)
+
+        for sql in (
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.members ALTER COLUMN live_col DROP DEFAULT', current_schema()); END $$;\n",
+            "DO $$ BEGIN EXECUTE concat('ALTER TABLE members', ' ADD COLUMN extra text'); END $$;\n",
+        ):
+            with self.subTest(accepted=sql):
+                self._add_migration(rel, sql)
+                self._assert_accepted()
+
     def test_store_migrations_apply_after_cutover_migrations(self):
         self._edit_web_sql("SELECT 1 AS member_id;", "SELECT 2 AS member_id;")
         (self.root / "crates/store/migrations").mkdir()

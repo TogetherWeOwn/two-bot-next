@@ -118,24 +118,31 @@ class Findings(unittest.TestCase):
             "('ALTER TABLE t'::text || E'\\nDROP COLUMN a')",
             "'ALTER TABLE t' /* one */ || -- two\n ' DROP COLUMN a'",
             "'ALTER TABLE ' || quote_ident(t) || ' DROP COLUMN a'",
-            "'ALTER TABLE ' || s || '.t DROP COLUMN a' USING 1",
+            "'ALTER TABLE ' || quote_ident(s) || '.t DROP COLUMN a' USING 1",
             "'ALTER TABLE t ADD COLUMN s text DEFAULT ' || quote_literal(';(') || ', DROP COLUMN a'",
             "'ALTER TABLE t' || CASE WHEN x THEN ' ' ELSE '' END || ' DROP COLUMN a'",
+            "'-- note' || concat(E'\\n', 'ALTER TABLE t DROP COLUMN a')",
         ):
             with self.subTest(text=text):
                 self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"), [("drop", "a")])
 
     def test_an_unknown_part_of_execute_text_does_not_hide_a_drop(self):
         for text in (
-            "'ALTER TABLE t DROP COLUMN a' || suffix",
             "'-- note' || chr(10) || 'ALTER TABLE t DROP COLUMN a'",
             "'SELECT 1' || CASE WHEN x THEN '; ALTER TABLE t DROP COLUMN a' END || ' '",
             "'ALTER TABLE t ADD COLUMN b int' || CASE WHEN x THEN ', DROP COLUMN a' ELSE '' END",
-            "'-- note' || concat('ALTER TABLE t DROP COLUMN a')",
-            "'SELECT ' || n + 1 || '; ALTER TABLE t DROP COLUMN a'",
         ):
             with self.subTest(text=text):
                 self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"), [("drop", "a")])
+        for text in (
+            "'ALTER TABLE ' || s || '.t DROP COLUMN a' USING 1",
+            "'ALTER TABLE t DROP COLUMN a' || suffix",
+            "'-- note' || unknown_fn('ALTER TABLE t DROP COLUMN a')",
+            "'SELECT ' || n + 1 || '; ALTER TABLE t DROP COLUMN a'",
+        ):
+            with self.subTest(unreadable=text):
+                found = self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;")
+                self.assertTrue(any(kind == "unreadable" for kind, _ in found), found)
 
     def test_an_operator_between_joined_strings_does_not_hide_a_drop(self):
         for value in (
@@ -153,7 +160,12 @@ class Findings(unittest.TestCase):
                 f"'ALTER TABLE t ALTER COLUMN i RESTART WITH ' || {value} || ', DROP COLUMN a' USING n",
             ):
                 with self.subTest(text=text):
-                    self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"), [("drop", "a")])
+                    found = self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;")
+                    self.assertIn(("drop", "a"), found)
+                    if value == "'x' COLLATE \"C\"":
+                        self.assertEqual(found, [("drop", "a")])
+                    else:
+                        self.assertTrue(any(kind == "unreadable" for kind, _ in found), found)
 
     def test_sql_after_joined_text_is_still_read(self):
         for start in (
@@ -170,7 +182,8 @@ class Findings(unittest.TestCase):
                 "EXECUTE 'ALTER TABLE t ADD COLUMN b int DEFAULT ' || n + 1 || ', DROP COLUMN a';",
             ):
                 with self.subTest(start=start, drop=drop):
-                    self.assertEqual(self.kinds(f"DO $$ BEGIN {start} {drop} END $$;"), [("drop", "a")])
+                    found = self.kinds(f"DO $$ BEGIN {start} {drop} END $$;")
+                    self.assertIn(("drop", "a"), found)
 
     def test_deeply_nested_text_is_read_once(self):
         for start, end in (("f(", ")"), ("interval ", "")):
@@ -179,6 +192,10 @@ class Findings(unittest.TestCase):
                 text = f"SELECT $x{level}$x$x{level}$ || {start}$y{level}${text}$y{level}${end}"
             with self.subTest(start=start):
                 self.assertEqual(self.kinds(text), [("drop", "a")])
+        deep = "DROP TABLE a"
+        for level in range(400):
+            deep = f"SELECT $y{level}${deep}$y{level}$"
+        self.assertEqual(self.kinds(deep), [("drop", "a")])
 
     def test_joining_strings_keeps_what_each_string_alone_shows(self):
         for text, name in (
@@ -186,20 +203,222 @@ class Findings(unittest.TestCase):
             ("'ALTER TABLE t DROP COLUMN '\n    || 'a'", "a"),
             ("'/* note ' || x || 'SELECT 1; ALTER TABLE t DROP COLUMN a'", "a"),
             ("'UPDATE t SET b = ''' || x || '; ALTER TABLE t DROP COLUMN a'", "a"),
-            ("coalesce(x, 'ALTER TABLE t ALTER b SET DEFAULT ''(') || '''' || (SELECT ', DROP COLUMN a')", "a"),
-            # The column is unknown. Reading "column" as its name refuses the migration, because live code has that word.
-            ("'ALTER TABLE t DROP COLUMN ' || quote_ident(c)", "column"),
         ):
             with self.subTest(text=text):
                 self.assertIn(("drop", name), self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"))
+        for text in (
+            "coalesce(x, 'ALTER TABLE t ALTER b SET DEFAULT ''(') || '''' || (SELECT ', DROP COLUMN a')",
+            "'ALTER TABLE t DROP COLUMN ' || quote_ident(c)",
+            "'DROP VIEW ' || v",
+            "'ALTER TABLE ' || t || ' RENAME TO x'",
+        ):
+            with self.subTest(unreadable=text):
+                found = self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;")
+                self.assertTrue(any(kind == "unreadable" for kind, _ in found), found)
 
     def test_concatenated_text_without_a_drop_stays_accepted(self):
         for text in (
             "'ALTER TABLE t' || ' ADD COLUMN a text'",
-            "'ALTER TABLE t ADD COLUMN z int DEFAULT ' || n + 1 || ', ADD COLUMN a text'",
+            "'SELECT 1 -- ' || 'ALTER TABLE t DROP COLUMN a'",
+            "'-- note' || concat('ALTER TABLE t DROP COLUMN a')",
+            "'ALTER TABLE t ADD COLUMN s text DEFAULT ''' || ', DROP COLUMN a' || ''''",
+            "'ALTER TABLE t ADD COLUMN z text NOT NULL ' || format('DEFAULT %L', w)",
         ):
             with self.subTest(text=text):
                 self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {text}; END $$;"), [])
+        found = self.kinds(
+            "DO $$ BEGIN EXECUTE 'ALTER TABLE t ADD COLUMN z int DEFAULT ' || n + 1 || ', ADD COLUMN a text'; END $$;"
+        )
+        self.assertTrue(any(kind == "unreadable" for kind, _ in found), found)
+
+    def test_issue_3776_format_and_concat_drops_are_found(self):
+        for sql, expected in (
+            ("DO $$ BEGIN EXECUTE format('ALTER TABLE %I DROP COLUMN starts_at', 'events'); END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE format('ALTER TABLE %I.events DROP COLUMN starts_at', 'public'); END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'events'); END $$;",
+             [("drop", "events")]),
+            ("DO $$ BEGIN EXECUTE concat('ALTER TABLE events', ' DROP COLUMN starts_at'); END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE format('ALTER TABLE events DROP COLUMN %I', 'starts_at'); END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE ('ALTER TABLE events') || ' DROP COLUMN starts_at'; END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE 'ALTER TABLE events'\n  ' DROP COLUMN starts_at'; END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE pg_catalog.format('ALTER TABLE %1$I DROP COLUMN %2$I', 'events', 'starts_at'); END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE format('ALTER TABLE %I DROP COLUMN starts_at', dynamic_table); END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE format('ALTER TABLE events DROP COLUMN %I', 'default'); END $$;",
+             [("drop", "default")]),
+            ("DO $$ BEGIN EXECUTE concat_ws(' ', 'ALTER TABLE', 'events', 'DROP COLUMN', 'starts_at'); END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE concat('ALTER TABLE ', quote_ident(dynamic_table), ' DROP COLUMN starts_at'); END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ BEGIN EXECUTE format('ALTER TYPE rank_kind RENAME VALUE %L TO %L', 'prospect', 'rookie'); END $$;",
+             [("drop", "prospect")]),
+            (r"DO $$ BEGIN EXECUTE E'\x41LTER TABLE events DROP COLUMN starts_at'; END $$;",
+             [("drop", "starts_at")]),
+            ("DO $$ DECLARE q text := format('ALTER TABLE %I DROP COLUMN starts_at', 'events'); BEGIN EXECUTE q; END $$;",
+             [("drop", "starts_at")]),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), expected)
+
+    def test_unreadable_execute_and_do_blocks_are_refused(self):
+        for sql in (
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE events DROP COLUMN %I', col_var); END $$;",
+            "DO $$ BEGIN EXECUTE format('DROP TABLE %I', tbl_var); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE %I RENAME TO new_t', tbl_var); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN %I TYPE timestamptz USING %I::timestamptz', "
+            "c.table_schema, c.table_name, c.column_name, c.column_name); END $$;",
+            "DO $$ BEGIN EXECUTE format('DROP TABLE %s', reference_name); END $$;",
+            "DO $$ BEGIN EXECUTE format('SELECT 1; %s', dyn_sql); END $$;",
+            "DO $$ BEGIN EXECUTE concat('ALTER TABLE events ', dyn_clause); END $$;",
+            "DO $$ BEGIN EXECUTE 'ALTER TABLE events DROP COLUMN ' || col_var; END $$;",
+            "DO $$ DECLARE q text; BEGIN q := 'ALTER TABLE events'; q := q || ' DROP COLUMN starts_at'; EXECUTE q; END $$;",
+            "DO $$ BEGIN EXECUTE format('%I TABLE events', op); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE events %I COLUMN starts_at', op); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE events ALTER COLUMN starts_at %I NOT NULL', op); END $$;",
+            "DO $$ BEGIN EXECUTE format('SELECT ''%I''', x); END $$;",
+            "DO $$ BEGIN EXECUTE format('-- %I', x); END $$;",
+            "DO $$ BEGIN EXECUTE format('DO %L', dyn_body); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TYPE rank_kind RENAME VALUE %L TO ''x''', old_v); END $$;",
+            "DO LANGUAGE plpython3u $$ plpy.execute('DROP TABLE events') $$;",
+            "DO $$ DECLARE v text := 'SELECT 1'; BEGIN \"v\" := 'ALTER TABLE events'; EXECUTE v; END $$;",
+            "DO $$ <<blk>> DECLARE v text := 'SELECT 1'; BEGIN blk.v := 'ALTER TABLE events'; EXECUTE v; END blk; $$;",
+            "DO $$ <<\"blk\">> DECLARE \"v\" text := 'SELECT 1'; BEGIN \"blk\".\"v\" := 'ALTER TABLE events'; EXECUTE \"v\"; END \"blk\"; $$;",
+            "DO $$ DECLARE v text := 'SELECT 1'; BEGIN SELECT 'ALTER TABLE events' INTO \"v\"; EXECUTE v; END $$;",
+            "DO $$ DECLARE c refcursor; BEGIN OPEN c FOR EXECUTE dyn_sql; END $$;",
+            "CREATE FUNCTION f() RETURNS void LANGUAGE plpython3u AS $$ plpy.execute('DROP TABLE events') $$;",
+        ):
+            with self.subTest(sql=sql):
+                found = self.kinds(sql)
+                self.assertTrue(any(kind == "unreadable" for kind, _ in found), found)
+
+    def test_drops_in_function_procedure_trigger_and_call_arguments_are_found(self):
+        for sql, expected in (
+            (
+                "CREATE FUNCTION retire_starts_at() RETURNS void LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE events DROP COLUMN starts_at;\nEND $$;\n"
+                "SELECT retire_starts_at();\nDROP FUNCTION retire_starts_at();",
+                [("drop", "starts_at"), ("drop", "retire_starts_at")],
+            ),
+            (
+                "CREATE PROCEDURE retire_starts_at() LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE events DROP COLUMN starts_at;\nEND $$;\n"
+                "CALL retire_starts_at();",
+                [("drop", "starts_at")],
+            ),
+            (
+                "CREATE FUNCTION trig_retire() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  ALTER TABLE events DROP COLUMN starts_at;\n  RETURN NEW;\nEND $$;\n"
+                "CREATE TRIGGER trg AFTER INSERT ON events FOR EACH ROW EXECUTE FUNCTION trig_retire();",
+                [("drop", "starts_at")],
+            ),
+            (
+                "CREATE FUNCTION retire_starts_at() RETURNS void LANGUAGE sql AS $$\n"
+                "  ALTER TABLE events DROP COLUMN starts_at;\n$$;\nSELECT retire_starts_at();",
+                [("drop", "starts_at")],
+            ),
+            (
+                "CREATE FUNCTION retire_starts_at() RETURNS void LANGUAGE sql\n"
+                "BEGIN ATOMIC\n  ALTER TABLE events DROP COLUMN starts_at;\nEND;",
+                [("drop", "starts_at")],
+            ),
+            (
+                "CREATE FUNCTION retire_starts_at() RETURNS void LANGUAGE plpgsql AS $$\n"
+                "BEGIN\n  EXECUTE format('ALTER TABLE %I DROP COLUMN starts_at', 'events');\nEND $$;",
+                [("drop", "starts_at")],
+            ),
+            (
+                "SELECT pg_temp.run('ALTER TABLE events DROP COLUMN starts_at');",
+                [("drop", "starts_at")],
+            ),
+            (
+                "SELECT pg_temp.run(format('ALTER TABLE %I DROP COLUMN starts_at', 'events'));",
+                [("drop", "starts_at")],
+            ),
+            (
+                "SELECT pg_temp.run(concat('ALTER TABLE events', ' DROP COLUMN starts_at'));",
+                [("drop", "starts_at")],
+            ),
+            (
+                "SELECT pg_temp.run(('ALTER TABLE events') || ' DROP COLUMN starts_at');",
+                [("drop", "starts_at")],
+            ),
+            (
+                "DO $$ DECLARE v text := 'ALTER TABLE events DROP COLUMN starts_at'; BEGIN PERFORM pg_temp.run(v); END $$;",
+                [("drop", "starts_at")],
+            ),
+            (
+                "DO $$ BEGIN IF pg_temp.run('ALTER TABLE events DROP COLUMN starts_at') THEN NULL; END IF; END $$;",
+                [("drop", "starts_at")],
+            ),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), expected)
+
+    def test_quoted_languages_and_execute_arguments(self):
+        drop = "ALTER TABLE events DROP COLUMN starts_at"
+        helper = f"pg_temp.run('{drop}')"
+        for sql in (
+            f'CREATE FUNCTION retire() RETURNS void LANGUAGE "plpgsql" AS $$ BEGIN {drop}; END $$;',
+            f'CREATE PROCEDURE retire() AS $$ BEGIN {drop}; END $$ LANGUAGE "plpgsql";',
+            f'CREATE FUNCTION retire() RETURNS trigger LANGUAGE "plpgsql" AS $$ BEGIN {drop}; RETURN NEW; END $$;',
+            f"""CREATE FUNCTION language() RETURNS void LANGUAGE "plpgsql" AS'BEGIN {drop}; END';""",
+            f"ALTER TABLE other ADD COLUMN z int DEFAULT {helper};",
+            "DO $$ BEGIN EXECUTE 'SELECT $1' USING pg_temp.run(format('ALTER TABLE %I DROP COLUMN starts_at', 'events')); END $$;",
+            f"DO $$ BEGIN EXECUTE 'SELECT $1' USING {helper}; END $$;",
+            f"DO $$ DECLARE n int; BEGIN EXECUTE 'SELECT $2' INTO n USING 1, {helper}; END $$;",
+            f"DO $$ DECLARE c refcursor; BEGIN OPEN c FOR EXECUTE 'SELECT $1' USING {helper}; END $$;",
+            f"DO $$ DECLARE r record; BEGIN FOR r IN EXECUTE 'SELECT $1' USING {helper} LOOP NULL; END LOOP; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [("drop", "starts_at")])
+
+    def test_routine_and_case_expressions(self):
+        helper = "pg_temp.run('ALTER TABLE events DROP COLUMN starts_at')"
+        for sql in (
+            "CREATE FUNCTION retire() RETURNS void LANGUAGE sql AS 'ALTER TABLE events DROP COL'\n 'UMN starts_at';",
+            f"CREATE PROCEDURE retire(n int DEFAULT {helper}) LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;",
+            f"CREATE FUNCTION retire(n int = {helper}) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT n; END;",
+            f"DO $$ DECLARE c refcursor; BEGIN OPEN c FOR EXECUTE CASE {helper} "
+            "WHEN 1 THEN 'SELECT 1' ELSE 'SELECT 2' END; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [("drop", "starts_at")])
+
+        for sql in (
+            "CREATE FUNCTION ok(n int DEFAULT length('safe')) RETURNS int LANGUAGE sql AS 'SELECT '\n 'n';",
+            "DO $$ BEGIN CASE length('safe') WHEN 4 THEN NULL; END CASE; END $$;",
+            "DO $$ BEGIN EXECUTE CASE WHEN length('safe') = 4 THEN 'SELECT 1' ELSE 'SELECT 2' END; END $$;",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [])
+
+    def test_harmless_format_and_concat_uses_stay_accepted(self):
+        for sql in (
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.events ALTER COLUMN recorded_at DROP DEFAULT', c.table_schema); END $$;",
+            "DO $$ BEGIN EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE %I.%I TO two_bot_runtime', schema_name, table_name); END $$;",
+            "DO $$ BEGIN EXECUTE pg_catalog.format('SELECT COALESCE(max(version), 0) FROM %I.guild_settings', target_schema) INTO stored_max; END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.events ADD COLUMN extra text', current_schema()); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.events ALTER COLUMN %I DROP DEFAULT', s, c); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE events ADD COLUMN extra text DEFAULT %L', dyn_val); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE events RENAME CONSTRAINT %I TO %I', old_c, new_c); END $$;",
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE events ATTACH PARTITION %I FOR VALUES IN (1)', part_t); END $$;",
+            "DO $$ BEGIN EXECUTE concat('ALTER TABLE events', ' ADD COLUMN extra text'); END $$;",
+            "DO $$ BEGIN EXECUTE concat('GRANT SELECT ON ', quote_ident(s), '.events TO app'); END $$;",
+            "DO $$ BEGIN EXECUTE concat_ws(' ', 'ALTER TABLE', 'events', 'ADD COLUMN extra text'); END $$;",
+            "DO $$ BEGIN EXECUTE 'ALTER TABLE events'\n  ' ADD COLUMN extra text'; END $$;",
+            "DO $$ DECLARE q text := format('GRANT SELECT ON TABLE %I.events TO app', current_schema()); BEGIN EXECUTE q; END $$;",
+            "CREATE FUNCTION harmless() RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Do not modify rows'; END $$;",
+            "COMMENT ON COLUMN events.starts_at IS 'Do not drop';",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.kinds(sql), [])
 
     def test_safe_statements(self):
         for sql in (
@@ -262,13 +481,111 @@ class Repo(unittest.TestCase):
             "'UPDATE things SET live_col = ''' || 'x' || '/*''; ALTER TABLE things DROP COLUMN live_col'",
             "$q$ALTER TABLE things$q$ || ' DROP COLUMN live_col'",
             "'ALTER TABLE things' || ' DROP COLUMN live_col'",
-            "'ALTER TABLE things ADD COLUMN z int DEFAULT ' || n + 1 || ', DROP COLUMN live_col'",
-            "'ALTER TABLE things ADD COLUMN z text DEFAULT ' || now() - interval '1 day' || ', DROP COLUMN live_col'",
         ):
             with self.subTest(text=text):
                 sql = f"DO $$ BEGIN EXECUTE {text}; END $$;\n"
                 self.assertEqual(self.check(sql), 1)
                 self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\n{sql}"), 0)
+        for text in (
+            "'ALTER TABLE things ADD COLUMN z int DEFAULT ' || n + 1 || ', DROP COLUMN live_col'",
+            "'ALTER TABLE things ADD COLUMN z text DEFAULT ' || now() - interval '1 day' || ', DROP COLUMN live_col'",
+        ):
+            with self.subTest(unreadable=text):
+                sql = f"DO $$ BEGIN EXECUTE {text}; END $$;\n"
+                self.assertEqual(self.check(sql), 1)
+
+    def test_issue_3776_format_and_concat_live_drops_fail_and_unused_pass(self):
+        for sql, live_name, dead_sql in (
+            (
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE %I DROP COLUMN live_col', 'things'); END $$;\n",
+                "live_col",
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE %I DROP COLUMN dead_col', 'things'); END $$;\n",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.things DROP COLUMN live_col', 'public'); END $$;\n",
+                "live_col",
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.things DROP COLUMN dead_col', 'public'); END $$;\n",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'things'); END $$;\n",
+                "things",
+                "DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'dead_things'); END $$;\n",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE concat('ALTER TABLE things', ' DROP COLUMN live_col'); END $$;\n",
+                "live_col",
+                "DO $$ BEGIN EXECUTE concat('ALTER TABLE things', ' DROP COLUMN dead_col'); END $$;\n",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE things DROP COLUMN %I', 'live_col'); END $$;\n",
+                "live_col",
+                "DO $$ BEGIN EXECUTE format('ALTER TABLE things DROP COLUMN %I', 'dead_col'); END $$;\n",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE ('ALTER TABLE things') || ' DROP COLUMN live_col'; END $$;\n",
+                "live_col",
+                "DO $$ BEGIN EXECUTE ('ALTER TABLE things') || ' DROP COLUMN dead_col'; END $$;\n",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE 'ALTER TABLE things'\n  ' DROP COLUMN live_col'; END $$;\n",
+                "live_col",
+                "DO $$ BEGIN EXECUTE 'ALTER TABLE things'\n  ' DROP COLUMN dead_col'; END $$;\n",
+            ),
+            (
+                "DO $$ DECLARE q text := format('ALTER TABLE %I DROP COLUMN live_col', 'things'); BEGIN EXECUTE q; END $$;\n",
+                "live_col",
+                "DO $$ DECLARE q text := format('ALTER TABLE %I DROP COLUMN dead_col', 'things'); BEGIN EXECUTE q; END $$;\n",
+            ),
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.check(sql), 1)
+                self.assertEqual(self.check(f"-- rollback-safe-drop: {live_name}\n{sql}"), 0)
+                self.assertEqual(self.check(dead_sql), 0)
+
+    def test_drops_in_functions_procedures_triggers_and_calls_fail(self):
+        for sql in (
+            "CREATE FUNCTION retire_live() RETURNS void LANGUAGE plpgsql AS $$\n"
+            "BEGIN\n  ALTER TABLE things DROP COLUMN live_col;\nEND $$;\n"
+            "SELECT retire_live();\nDROP FUNCTION retire_live();\n",
+            "CREATE PROCEDURE retire_live() LANGUAGE plpgsql AS $$\n"
+            "BEGIN\n  ALTER TABLE things DROP COLUMN live_col;\nEND $$;\n"
+            "CALL retire_live();\n",
+            "CREATE FUNCTION trig_live() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+            "BEGIN\n  ALTER TABLE things DROP COLUMN live_col;\n  RETURN NEW;\nEND $$;\n",
+            "CREATE FUNCTION retire_live() RETURNS void LANGUAGE sql AS $$\n"
+            "  ALTER TABLE things DROP COLUMN live_col;\n$$;\n",
+            "CREATE FUNCTION retire_live() RETURNS void LANGUAGE sql\n"
+            "BEGIN ATOMIC\n  ALTER TABLE things DROP COLUMN live_col;\nEND;\n",
+            "CREATE FUNCTION retire() RETURNS void LANGUAGE sql AS 'SELECT 1;'\n"
+            " 'ALTER TABLE members DROP COLUMN live_col';\n"
+            "SELECT retire();\n",
+            "CREATE FUNCTION retire(n int DEFAULT pg_temp.run('ALTER TABLE members DROP COLUMN live_col'))\n"
+            "RETURNS int LANGUAGE sql AS $$ SELECT n $$;\n"
+            "SELECT retire();\n",
+            "DO $$ BEGIN CASE pg_temp.run('ALTER TABLE members DROP COLUMN live_col')\n"
+            "WHEN 1 THEN NULL; END CASE; END $$;\n",
+            "DO $$ BEGIN EXECUTE CASE WHEN pg_temp.run('ALTER TABLE members DROP COLUMN live_col') = 1 THEN 'SELECT 1' ELSE 'SELECT 2' END; END $$;\n",
+            "SELECT pg_temp.run('ALTER TABLE things DROP COLUMN live_col');\n",
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(self.check(sql), 1)
+                self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\n{sql}"), 0)
+
+    def test_unreadable_execute_fails_even_for_unused_names_and_harmless_passes(self):
+        for sql in (
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE things DROP COLUMN %I', col_var); END $$;\n",
+            "DO $$ BEGIN EXECUTE format('DROP TABLE %I', tbl_var); END $$;\n",
+            "DO $$ DECLARE q text; BEGIN q := 'ALTER TABLE things'; q := q || ' DROP COLUMN live_col'; EXECUTE q; END $$;\n",
+            "DO $$ BEGIN EXECUTE 'ALTER TABLE things DROP COLUMN ' || col_var; END $$;\n",
+        ):
+            with self.subTest(refused=sql):
+                self.assertEqual(self.check(sql), 1)
+        for sql in (
+            "DO $$ BEGIN EXECUTE format('ALTER TABLE %I.things ALTER COLUMN live_col DROP DEFAULT', c.table_schema); END $$;\n",
+            "DO $$ BEGIN EXECUTE concat('ALTER TABLE things', ' ADD COLUMN extra text'); END $$;\n",
+        ):
+            with self.subTest(accepted=sql):
+                self.assertEqual(self.check(sql), 0)
 
     def test_dropping_an_unused_name_passes(self):
         self.assertEqual(self.check("ALTER TABLE things DROP COLUMN dead_col;\n"), 0)
