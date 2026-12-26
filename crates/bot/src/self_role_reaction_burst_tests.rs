@@ -32,6 +32,7 @@ struct Burst {
     held: Held,
     mock: MockRest,
     command: Arc<CommandRuntime>,
+    recovery: SelfRoleService,
 }
 
 impl Burst {
@@ -50,7 +51,7 @@ impl Burst {
             Some(mock.origin()),
             RENDEZVOUS,
         )?;
-        let feature = SelfRoleRuntime {
+        let feature = || SelfRoleRuntime {
             store: SelfRoleStore::new(pool.clone()),
             executor: executor.clone(),
             guild_id: GUILD.into(),
@@ -62,7 +63,8 @@ impl Burst {
             .zip(FIRST_ROLE..)
             .map(|(emoji, role)| option(emoji, &role.to_string(), emoji))
             .collect();
-        let service = Arc::new(recovery_service(feature, &panel)?);
+        let recovery = recovery_service(feature(), &panel)?;
+        let service = Arc::new(recovery_service(feature(), &panel)?);
         let router = InteractionRouter::new(RouterGates {
             configured_guild: Some(GUILD.parse()?),
             scorecard: false,
@@ -89,6 +91,7 @@ impl Burst {
             held,
             mock,
             command,
+            recovery,
         })
     }
 
@@ -313,6 +316,30 @@ async fn a_full_lane_delays_a_pick_and_does_not_lose_it() -> TestResult {
         menu.settle(1).await?;
         assert_eq!(menu.held(MEMBER), "a");
         assert_eq!(menu.history().await?, ["a:assigned"]);
+        menu.mock.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn restart_recovers_waiting_removals_once() -> TestResult {
+    isolated(|pool| async move {
+        let menu = Burst::new(pool, false).await?;
+        let roles = (FIRST_ROLE..).take(3).map(|role| role.to_string());
+        menu.held
+            .lock()
+            .unwrap()
+            .insert(MEMBER.to_string(), roles.collect());
+        let _slots: Vec<_> = (0..PER_USER_IN_FLIGHT)
+            .map(|_| menu.command.acquire_user_slot_for_test(MEMBER).unwrap())
+            .collect();
+        menu.burst(MEMBER, &["-a", "-b", "-c"]);
+        drop(menu.command.dispatch_guard());
+        ok(menu.recovery.recover_once().await)?;
+        ok(menu.recovery.recover_once().await)?;
+        assert_eq!(menu.held(MEMBER), "", "{:?}", menu.history().await?);
+        assert_eq!(menu.history().await?, ["a:removed", "b:removed", "c:removed"]);
         menu.mock.shutdown().await;
         Ok(())
     })
