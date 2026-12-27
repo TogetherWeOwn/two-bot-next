@@ -21,6 +21,7 @@ use crate::community_classifier::classifier_config_from_live;
 use crate::gateway_replay::{LimitedReplay, Unrecorded, UnrecordedLedger};
 use crate::membership::{is_foreign_return, written_return, Membership};
 use crate::onboarding::OnboardingJob;
+use crate::roster_watch::RosterWatch;
 
 use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
@@ -1967,6 +1968,7 @@ pub struct ShardState {
     pub(crate) guild_dispatch_capture: DispatchCapture,
     pub(crate) membership: Option<Arc<Membership>>,
     pub(crate) fact_capture: Arc<crate::community_jobs::CaptureSpan>,
+    pub(crate) roster_watch: &'static RosterWatch,
 }
 
 impl ShardState {
@@ -2003,6 +2005,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             guild_dispatch_capture: DispatchCapture::default(),
             membership: None,
             fact_capture: Arc::default(),
+            roster_watch: RosterWatch::global(),
         }
     }
 }
@@ -2049,6 +2052,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         guild_dispatch_capture,
         membership,
         fact_capture,
+        roster_watch,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
@@ -2278,6 +2282,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 disconnect_live(live.as_deref()).await;
                                 transport_disconnected(&state, &generation, &generation_wake).await;
                                 voice_disconnected(voice.as_ref());
+                                roster_watch.disconnected();
                                 // Twilight already backed off the failed connect.
                                 // Decorrelate shards without stacking a growing wait.
                                 let delay = two_bot::gateway_backoff::wait_reconnect_spread(
@@ -2302,6 +2307,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             crate::logging::shard_closed(&message);
                             transport_disconnected(&state, &generation, &generation_wake).await;
                             voice_disconnected(voice.as_ref());
+                            roster_watch.disconnected();
                             let rejected = matches!(message, Message::Close(Some(ref frame)) if matches!(frame.code, 4007 | 4009));
                             let clear = rejected || shard.session().is_none();
                             if rejected { shard = Shard::with_config(shard.id(), shard.config().clone()); }
@@ -2310,6 +2316,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let observed_at = two_bot_core::now_iso();
                         let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
+                        // Twilight can drop a connection without a Close message, and a cold
+                        // resume replaces it. So a reconnect request and the next Hello
+                        // count as a disconnect too.
+                        if matches!(header.op, 7 | 9 | 10) {
+                            roster_watch.disconnected();
+                        }
                         if matches!(header.op, 7 | 9) {
                             restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
@@ -2407,7 +2419,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             shard.state() == twilight_gateway::ShardState::Active, missed,
                         );
                         if missed > 0 || !same_session {
-                            crate::roster_watch::RosterWatch::global().mark_dirty();
+                            roster_watch.mark_dirty();
                             disconnect_live(live.as_deref()).await;
                         }
                         // Not at RESUMED. Discord may send the one of an earlier start
@@ -2416,7 +2428,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             limited_replay = None;
                         }
                         if let Some(replay) = limited_replay.as_mut().filter(|replay| !replay.takes(&text)) {
-                            crate::roster_watch::RosterWatch::global().mark_dirty();
+                            roster_watch.mark_dirty();
                             let unrecorded = replay.pass_over(text, &observed_at, automod_enabled)?;
                             received = Some(checkpoint.clone());
                             let unverified = liveness.covered();
@@ -2489,6 +2501,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         received = Some(checkpoint.clone());
                         let parsed = parsed.map(Event::from);
+                        if let Some(event) = &parsed {
+                            roster_watch.observe(event, refresh_store.guild_id());
+                        }
                         if let (Some(membership), Some(event)) = (&membership, &parsed) {
                             membership.observe(event);
                             if matches!(event, Event::Ready(_) | Event::GuildCreate(_) | Event::GuildDelete(_)) {
@@ -2512,9 +2527,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 Event::MemberAdd(_) | Event::MemberUpdate(_) | Event::MemberRemove(_)
                             );
                             if is_home(&refresh_store, guild) {
-                                if member {
-                                    crate::roster_watch::RosterWatch::global().mark_dirty();
-                                }
                                 return true;
                             }
                             if is_foreign_outage_or_presence(event) {
@@ -2757,8 +2769,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             store.commit_activity(&cursor, activity).await
                         },
                     ));
-                    if committed.is_ok() {
-                        writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
+                    match &committed {
+                        Ok(()) => {
+                            writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
+                        }
+                        Err(_) => {
+                            two_bot_core::metrics::global().checkpoint_failure("commit");
+                        }
                     }
                     committed
                 }
