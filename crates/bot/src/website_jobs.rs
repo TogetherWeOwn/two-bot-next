@@ -456,11 +456,14 @@ pub async fn serve(
                     observation: ObservationLane::with_watch(None, RosterWatch::global()),
                     events_gate: JobGate::default(),
                 });
-                for (kind, cadence, startup_jitter) in website_tick_schedules(rand::random()) {
+                for (name, (kind, cadence, startup_jitter)) in NAMES
+                    .into_iter()
+                    .zip(website_tick_schedules(rand::random()))
+                {
                     let context = context.clone();
                     let shutdown = shutdown.subscribe();
                     registered.push(Job {
-                        name: kind.name(),
+                        name,
                         cadence,
                         cadence_source: None,
                         startup_jitter,
