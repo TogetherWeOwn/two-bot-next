@@ -15,6 +15,7 @@ import { notifyOps } from "./ops-alert.ts";
 import type { DiscordFollowups, FollowupOutcome } from "./discord-followups.ts";
 import { canManageQueue, historyRequest, historySongs } from "./history.ts";
 import { channelPermissions, musicRefusal } from "./permissions.ts";
+import { permissionUnverified, startRefusal } from "../music-bridge.ts";
 import { readBoundedText } from "../stream-read.ts";
 
 export { SNOWFLAKE } from "./discord-ids.ts";
@@ -40,6 +41,8 @@ export interface MusicEnv extends LyricsEnv {
 }
 
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
+type Lease = { identity: number; epoch: number } | { busy: string[] };
+type Start = { user: string; until: number; checkedIdentity: number | undefined };
 type AutoplayTurn = { identity: number; epoch: number; attempt: string; expires: number };
 type Resume = { identity: number; epoch: number; channel: string; state: string; ended: number };
 export const RESUME_SETTLE_MS = 3_000;
@@ -287,7 +290,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     ];
   }
 
-  async lease(guild: string, channel: string): Promise<{ identity: number; epoch: number } | { busy: string[] }> {
+  lease(guild: string, channel: string, start: Start): Promise<Lease | { refused: 403 | 408 | 503 }>;
+  lease(guild: string, channel: string): Promise<Lease>;
+  async lease(guild: string, channel: string, start?: Start) {
     this.#bind(guild);
     if (!SNOWFLAKE.test(channel)) throw RangeError("invalid channel");
     const pool = poolSize(this.env);
@@ -295,6 +300,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     for (const slot of this.#candidates(channel)) {
       const same = slot.channel === channel;
       if (same && slot.expires! > now && slot.stopping === 0) return { identity: slot.identity, epoch: slot.epoch };
+      // A lookup or a failed stop can change which player is free. Check that player before claiming its slot.
+      if (start && start.checkedIdentity !== slot.identity) {
+        const refused = await this.#startRefusal(slot.identity, channel, { guild, ...start });
+        if (refused) return { refused };
+        if (start.until <= Date.now()) return { refused: 408 as const };
+      }
       if (slot.expires !== null && !await this.#reap(slot)) {
         if (same) break;
         continue;
@@ -628,7 +639,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const channel = await this.#voiceChannel(token, press, now);
     if (channel === undefined) return UNAVAILABLE;
     if (channel === null) return NOT_IN_VOICE;
-    const refused = await musicRefusal(token, press.guild, channel, press.user, AbortSignal.timeout(START_CHECK_MS));
+    // The card owner found the member's room. Only its serving player can confirm access there.
+    const checkedIdentity = this.#candidates(channel)[0]?.identity ?? 1;
+    const refused = await this.#startRefusal(checkedIdentity, channel, press, press.identity);
     if (refused) return refused === 403 ? notPermitted(channel) : UNAVAILABLE;
     if (action === "autoplay" && !(BigInt(press.permissions) & (ADMINISTRATOR | MANAGE_GUILD))) return STAFF_ONLY;
     if (action === "restore" && this.#waiting(channel)) {
@@ -643,8 +656,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     let settleStart: ((started: boolean) => Promise<void>) | undefined;
     try {
       await this.#restoreFirst(channel, Math.min(press.until, Date.now() + RESTORE_WAIT_MS));
-      const grant = await this.lease(press.guild, channel);
-      if ("busy" in grant) refusal = BUSY;
+      const grant = await this.lease(press.guild, channel, { user: press.user, until: press.until, checkedIdentity });
+      if ("refused" in grant) refusal = grant.refused === 403 ? notPermitted(channel) : UNAVAILABLE;
+      else if ("busy" in grant) refusal = BUSY;
       else {
         if (action === "autoplay") settleStart = await this.#startAutoplay();
         const room = { guild: press.guild, channel, ...grant }, expires = Date.now() + ENDED_PRESS_MS;
@@ -734,13 +748,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return first;
   }
 
-  async #startRefusal(guild: string, channel: string, user: string, until: number): Promise<403 | 503 | undefined> {
-    // Ask as the player that would serve the room: another may not be able to see it. A full pool has none, so player 1 answers.
-    const token = this.env[`MUSIC_BOT_TOKEN_${this.#candidates(channel)[0]?.identity ?? 1}`];
+  async #startRefusal(identity: number, channel: string, member: Pick<Press, "guild" | "user" | "until">,
+    voiceReadBy?: number): Promise<403 | 503 | undefined> {
+    const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token) return 503;
-    const voice = await this.#voiceChannel(token, { guild, user, until }, Date.now());
-    if (voice === undefined) return 503;
-    return voice === channel ? musicRefusal(token, guild, channel, user, AbortSignal.timeout(START_CHECK_MS)) : 403;
+    if (voiceReadBy !== identity) {
+      const voice = await this.#voiceChannel(token, member, Date.now()).catch(() => undefined);
+      if (voice === undefined) return 503;
+      if (voice !== channel) return 403;
+    }
+    return musicRefusal(token, member.guild, channel, member.user, AbortSignal.timeout(START_CHECK_MS));
   }
 
   #poolFull(pool: number, channel: string): boolean {
@@ -771,11 +788,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!pool || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
     try {
       // Refuse before a player, a saved queue or a live request is spent. MusicBot asks again once the player is up.
-      const playing = () => this.#rows("SELECT identity FROM slots WHERE channel = ?", channel).length > 0;
-      const checked = live || !playing();
-      if (checked) {
-        const refused = await this.#startRefusal(guild, channel, member, expires);
-        if (refused) return reply(refused);
+      const playing = this.#rows("SELECT identity FROM slots WHERE channel = ?", channel).length > 0;
+      const checkedIdentity = live || !playing ? this.#candidates(channel)[0]?.identity ?? 1 : undefined;
+      const start = { user: member, until: expires, checkedIdentity };
+      if (checkedIdentity) {
+        const refused = await this.#startRefusal(checkedIdentity, channel, { guild, ...start });
+        if (refused) return startRefusal(refused);
       }
       let duration: number | undefined;
       let fetching: LiveHint | undefined;
@@ -794,12 +812,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
       await this.#restoreFirst(channel, expires - ENQUEUE_RESERVE_MS);
-      if (!checked && !playing()) {
-        const refused = await this.#startRefusal(guild, channel, member, expires);
-        if (refused) return reply(refused);
-      }
       if (expires <= Date.now()) return reply(408);
-      const grant = await this.lease(guild, channel);
+      const grant = await this.lease(guild, channel, start);
+      if ("refused" in grant) return grant.refused === 408 ? reply(408) : startRefusal(grant.refused);
       if ("busy" in grant) {
         if (this.#poolFull(pool, channel) && expires > Date.now()) return Response.json({ kind: "pool_busy" }, { headers });
         return reply(409);
@@ -810,6 +825,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const result = await this.#bot(grant.identity).enqueue({ guild, channel, ...grant }, member, recording, duration,
         Math.min(expires, slot.expires!), play_next, requested_at_ms, fetching);
       if (result === 204 && fetching) return Response.json({ kind: "live_started" }, { headers });
+      if (result === "permission_unverified") return startRefusal(503);
       return result === "already_queued" ? Response.json({ kind: result }, { headers }) : reply(result);
     } catch { return reply(503); }
   }
@@ -873,6 +889,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
       void response.body?.cancel().catch(() => {});
       if (cancelled && response.status === 409) return reject(204);
+      if (permissionUnverified(response)) return startRefusal(503);
       return reject((response.status === 204 && !read) || [403, 408, 409, 410].includes(response.status) ? response.status : 503);
     } catch (error) { return reject(error instanceof RangeError ? 400 : 503); }
   }

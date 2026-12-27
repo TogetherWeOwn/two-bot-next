@@ -171,6 +171,7 @@ pub enum Reply {
     PoolBusy,
     /// The member is not in the voice channel, or may not use music there.
     NotPermitted,
+    PermissionUnverified,
     AlreadyQueued,
     LiveStarted,
     /// NNTune could not confirm a source for the song.
@@ -820,12 +821,18 @@ impl MusicControl for SignedMusic {
                     .send(path, body)
                     .await
                     .ok_or(ControlError::Unavailable)?;
+                let starts_audio = play || matches!(control, Control::Resume | Control::Previous);
                 match response.status() {
                     hyper::StatusCode::NO_CONTENT => Ok(Reply::Done),
-                    hyper::StatusCode::FORBIDDEN
-                        if play || matches!(control, Control::Resume | Control::Previous) =>
+                    hyper::StatusCode::FORBIDDEN if starts_audio => Ok(Reply::NotPermitted),
+                    hyper::StatusCode::SERVICE_UNAVAILABLE
+                        if starts_audio
+                            && response
+                                .headers()
+                                .get("x-music-permission")
+                                .is_some_and(|value| value == "unverified") =>
                     {
-                        Ok(Reply::NotPermitted)
+                        Ok(Reply::PermissionUnverified)
                     }
                     hyper::StatusCode::OK if play => {
                         let limit = [
@@ -1419,6 +1426,9 @@ async fn queue_playlist(music: &dyn MusicControl, at: &Invocation, tracks: Vec<S
                 return "All music slots are busy. Try again in a moment.".into()
             }
             Ok(Ok(Reply::NotPermitted)) if queued == 0 => return NOT_PERMITTED.into(),
+            Ok(Ok(Reply::PermissionUnverified)) if queued == 0 => {
+                return PERMISSION_UNVERIFIED.into()
+            }
             _ => break,
         }
     }
@@ -1642,6 +1652,7 @@ async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: b
         Ok(Reply::RequestLimit) => "Live plays are used up for now. Try again later.".to_owned(),
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::NotPermitted) => NOT_PERMITTED.to_owned(),
+        Ok(Reply::PermissionUnverified) => PERMISSION_UNVERIFIED.to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
         _ => unconfirmed(LIVE_UNAVAILABLE).to_owned(),
     }
@@ -1812,6 +1823,7 @@ async fn execute(
         },
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
         Ok(Reply::NotPermitted) => NOT_PERMITTED.to_owned(),
+        Ok(Reply::PermissionUnverified) => PERMISSION_UNVERIFIED.to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
         Ok(Reply::NowPlaying(None) | Reply::Timestamp(None)) => "Nothing is playing.".to_owned(),
         Ok(Reply::Timestamp(Some(time))) => {
@@ -1926,6 +1938,8 @@ const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
 const NOT_IN_VOICE: &str = "Please join a voice channel first.";
 const NOT_PERMITTED: &str =
     "You need to be in the voice channel and have permission to use music there.";
+const PERMISSION_UNVERIFIED: &str =
+    "Discord couldn't verify your permission to use music in this voice channel. Try again.";
 /// Green and orange of the reply embeds.
 const ADDED_COLOR: u32 = 0x00_FF_00;
 const NOT_FOUND_COLOR: u32 = 0xFF_B5_3F;

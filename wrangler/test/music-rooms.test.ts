@@ -107,6 +107,67 @@ test("the player that would serve the room answers for it, and its refusal takes
   }
 });
 
+function hideLounge(identity: number) {
+  const fixture = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+    if (init?.method === "PATCH") return new Response(null, { status: 204 });
+    if (String(input).endsWith(`/channels/${LOUNGE}`) && new Headers(init?.headers).get("authorization") === `Bot token-${identity}`) {
+      return new Response(null, { status: 403 });
+    }
+    return fixture(input, init);
+  }) as typeof fetch;
+}
+
+test("ended cards use the free player's access and leave it free on refusal", async (t) => {
+  for (const action of ["join", "restore", "autoplay"]) for (const blocked of [1, 2]) {
+    await t.test(`${action}, player ${blocked} cannot see the room`, async (t) => {
+      const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY, [THIRD]: RESTRICTED });
+      discord.roles = { [THIRD]: [REGULAR] };
+      const sim = musicRooms(t, discord, SAMPLES);
+      const { music } = sim;
+      const marker = "abcdefghij0123456789", message = "300000000000000001", customId = `twm:${marker}:4:${action}`;
+      hideLounge(blocked);
+      await music.lease(GUILD, TEMPORARY);
+      await music.cardBegin(1, 1, marker);
+      await music.cardSettled(1, 1, marker, message);
+      const body = { components: [{ type: 2, custom_id: customId }] };
+      assert.equal((await music.publishCard(1, 1, { marker, body, create: false, fallback: null, restore: [[ONE, 60_000]] })).status, 204);
+      await music.release(1, 1);
+      assert.equal(await sim.play(OTHER, TEMPORARY, TWO), 204);
+      const reply = await music.press({ id: "1", identity: 1, guild: GUILD, channel: TEMPORARY, message, user: MEMBER,
+        roles: [], permissions: "32", customId, until: Date.now() + 10_000 });
+      if (blocked === 1) {
+        assert.deepEqual(sim.commands(LOUNGE), [action === "restore" ? "enqueue" : "join"]);
+        assert.equal(sim.rooms()[LOUNGE]?.identity, 2);
+      } else {
+        assert.equal(reply, UNAVAILABLE);
+        assert.deepEqual(sim.launches, [TEMPORARY]);
+        assert.equal(await sim.play(THIRD, RESTRICTED, THREE), 204);
+      }
+    });
+  }
+});
+
+test("a player selected during lookup must be able to check the room before taking a slot", async (t) => {
+  for (const blocked of [1, 2]) {
+    await t.test(`player 1 becomes ${blocked === 1 ? "free" : "busy"}`, async (t) => {
+      const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY, [THIRD]: RESTRICTED });
+      discord.roles = { [THIRD]: [REGULAR] };
+      const sim = musicRooms(t, discord, SAMPLES);
+      hideLounge(blocked);
+      if (blocked === 1) assert.equal(await sim.play(OTHER, TEMPORARY, TWO), 204);
+      sim.hooks.reading = async () => {
+        sim.hooks.reading = undefined;
+        if (blocked === 1) await sim.bots.get(1)!.exit(0);
+        else assert.equal(await sim.play(OTHER, TEMPORARY, TWO), 204);
+      };
+      assert.equal(await sim.play(MEMBER, LOUNGE, ONE), 503);
+      assert.deepEqual(sim.launches, [TEMPORARY]);
+      assert.equal(await sim.play(THIRD, RESTRICTED, THREE), 204);
+    });
+  }
+});
+
 test("a missing track, a disconnect and an old command stay in their own room", async (t) => {
   const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY, [THIRD]: RESTRICTED });
   discord.roles = { [THIRD]: [REGULAR] };

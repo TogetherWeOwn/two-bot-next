@@ -1,5 +1,5 @@
 import { Container } from "@cloudflare/containers";
-import { MUSIC_HOST } from "../music-bridge.ts";
+import { MUSIC_HOST, permissionUnverified, startRefusal } from "../music-bridge.ts";
 import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, notListening, notPermitted, SNOWFLAKE, STALE, START_CHECK_MS,
   UNAVAILABLE } from "./guild.ts";
 import { control, NEEDS_HISTORY, type Press, type PressResult } from "./interactions.ts";
@@ -195,7 +195,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   async enqueue(room: Session, member: string, recording: string, duration: number, expires: number, playNext = false,
-    requested_at_ms?: number, live?: LiveHint): Promise<number | "already_queued"> {
+    requested_at_ms?: number, live?: LiveHint): Promise<number | "already_queued" | "permission_unverified"> {
     const { guild, channel, epoch, identity } = room;
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
@@ -207,6 +207,7 @@ export class MusicBot extends Container<MusicEnv> {
         ...(live && { live }),
         ...(playNext && { play_next: true }) }, expires);
     void response.body?.cancel().catch(() => {});
+    if (permissionUnverified(response)) return "permission_unverified";
     if (response.status === 200 && response.headers.get("x-music-enqueue-result") === "already_queued") return "already_queued";
     return [204, 403, 408, 409].includes(response.status) ? response.status : 503;
   }
@@ -305,21 +306,22 @@ export class MusicBot extends Container<MusicEnv> {
     if (!live(await MusicBot.#session(bot))) return reject(409);
     const left = expires - Date.now();
     if (left <= 0) return reject(408);
-    const away = await absent(token, guild, channel, member, left);
-    if (away) return reject(away);
-    const body = command.action === "remove_mine" ? { ...command, requester: member } : command;
     // These start or restart audio. Pause, skip and stop stay open so any member in the room can always quiet it.
-    if (!["enqueue", "join", "resume", "previous"].includes(command.action)) return MusicBot.#sendCommand(bot, room, body, expires);
+    const starts = ["enqueue", "join", "resume", "previous"].includes(command.action);
+    const away = await absent(token, guild, channel, member, left);
+    if (away) return starts ? startRefusal(away) : reject(away);
+    const body = command.action === "remove_mine" ? { ...command, requester: member } : command;
+    if (!starts) return MusicBot.#sendCommand(bot, room, body, expires);
     const remaining = expires - Date.now();
     if (remaining <= 0) return reject(408);
     // Read after voice, so a permission lost during the voice read is caught.
     const refused = await musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(remaining, START_CHECK_MS)));
-    if (refused) return reject(refused);
+    if (refused) return startRefusal(refused);
     const session = await MusicBot.#session(bot);
     const rest = expires - Date.now();
     if (rest <= 0) return reject(408);
     const again = (await startRefusals(token, guild, channel, member, rest)).find(Boolean);
-    if (again) return reject(again);
+    if (again) return startRefusal(again);
     return MusicBot.#dispatch(bot, room, body, expires, session);
   }
 

@@ -138,6 +138,21 @@ function playFixture(t: TestContext) {
   };
 }
 
+test("the signed relay distinguishes an unverified start from a music outage", async (t) => {
+  const { first, play, setEnqueueStatus } = playFixture(t);
+  const fixture = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL, init?: RequestInit) => String(input).endsWith(`/channels/${first}`)
+    ? new Response(null, { status: 429 }) : fixture(input, init)) as typeof fetch;
+  const refused = await play(first);
+  assert.equal(refused.status, 503);
+  assert.equal(refused.headers.get("x-music-permission"), "unverified");
+  globalThis.fetch = fixture;
+  setEnqueueStatus(503);
+  const outage = await play(first);
+  assert.equal(outage.status, 503);
+  assert.equal(outage.headers.get("x-music-permission"), null);
+});
+
 test("a live play asks NNTune first and answers only fixed kinds", async (t) => {
   const { first, play, enqueue, stop, metadata } = playFixture(t);
   const mbid = "10000000-0000-4000-8000-000000000001";
