@@ -70,3 +70,15 @@ async fn schedule_list_reports_no_refusal_after_a_posted_run() {
         assert!(!list.contains("refused"), "{list}");
     }
 }
+
+#[tokio::test]
+async fn schedule_list_reports_uncertainty_after_a_refusal_and_a_lost_receipt() {
+    let lost_receipt = RestResponse {
+        body: Some("{".into()),
+        ..RestResponse::status(200)
+    };
+    let list = list_after_runs("every-minutes", vec![refused(404), lost_receipt]).await;
+    assert!(list.contains("the post may have appeared"), "{list}");
+    assert!(!list.contains("refused"), "{list}");
+    assert!(!list.contains("nothing was posted"), "{list}");
+}

@@ -726,8 +726,8 @@ impl DeliveryHold {
     }
 }
 
-/// One list row, and the refusal of its last run. A finished run that stored no message is
-/// one that Discord refused, for example because the channel is gone.
+/// A fenced send may already have posted. Its completion fields still
+/// describe the previous run, so they cannot establish a refusal.
 fn schedule_row_line(row: &ScheduledMessageRow) -> String {
     let mut line = schedule_list_line_localized(
         &row.id,
@@ -740,7 +740,11 @@ fn schedule_row_line(row: &ScheduledMessageRow) -> String {
             row.delivery_uncertain,
         ),
     );
-    if let (Some(ran_at), None) = (&row.last_run_at, &row.last_message_id) {
+    if let (Some(ran_at), None, false) = (
+        &row.last_run_at,
+        &row.last_message_id,
+        row.delivery_uncertain,
+    ) {
         line.push_str(&format!(
             " Discord refused the last run{}, so nothing was posted. Check that the channel \
              exists and that the bot can post there.",
