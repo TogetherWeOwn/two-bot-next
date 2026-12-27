@@ -772,8 +772,9 @@ class RollbackRunTests(unittest.TestCase):
     TAKEN = {"owner": {"phase": "active", "epoch": 11, "actor": "rollback-700",
                        "deploymentId": GOOD_VERSION}, "running": False}
 
-    def fence_rollback(self, *after_fence, variant="production",
-                       error="Ownership control request timeout attempts=1 elapsed=15s"):
+    TIMEOUT = "Ownership control request timeout attempts=1 elapsed=15s"
+
+    def fence_rollback(self, *after_fence, variant="production", error=TIMEOUT):
         routes, state = self.routes()
         clock = Clock()
         control = rollback.control_client(variant, "t" * 32, "https://w.example",
@@ -786,6 +787,10 @@ class RollbackRunTests(unittest.TestCase):
             if command[2] == "observe":
                 self.assertLessEqual(kwargs["timeout"], 30 - clock.t)
             reply = next(replies)
+            if command[2] == "observe" and reply == self.TIMEOUT:
+                clock.t += min(15, kwargs["timeout"])
+                if kwargs["timeout"] < 15:
+                    raise rollback.subprocess.TimeoutExpired(command, kwargs["timeout"])
             if isinstance(reply, str):
                 return rollback.subprocess.CompletedProcess(command, 1, "", reply)
             body = json.dumps({"deploymentId": state.history[0], **reply})
@@ -802,7 +807,7 @@ class RollbackRunTests(unittest.TestCase):
         self.assertEqual(calls, [["status"], ["fence", "9"], ["observe"], ["status"], ["takeover", "10"]])
 
     def test_production_takeover_waits_for_timed_out_fence_to_stop(self):
-        for pending in (self.ACTIVE, dict(self.FENCED, running=True)):
+        for pending in (self.ACTIVE, dict(self.FENCED, running=True), self.TIMEOUT):
             with self.subTest(pending=pending):
                 rb, _, clock, calls = self.fence_rollback(pending, self.FENCED, self.TAKEN)
                 rb.take_over(GOOD_VERSION)
@@ -828,7 +833,7 @@ class RollbackRunTests(unittest.TestCase):
                 self.assertFalse(any(call[0] == "POST" for call in client.calls))
 
     def test_timed_out_fence_refuses_at_deadline_without_another_fence(self):
-        for pending in (self.ACTIVE, dict(self.FENCED, running=True)):
+        for pending in (self.ACTIVE, dict(self.FENCED, running=True), self.TIMEOUT):
             with self.subTest(pending=pending):
                 rb, client, clock, calls = self.fence_rollback(*([pending] * 30))
                 with self.assertRaises(base.GateError):

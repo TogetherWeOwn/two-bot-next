@@ -497,6 +497,11 @@ def owner_of(state):
     return owner if isinstance(owner, dict) else {}
 
 
+def control_timed_out(error):
+    return (str(error) == "ownership_control_failed"
+            and error.detail == "Ownership control request timeout")
+
+
 class Rollback:
     def __init__(self, client, control, url, variant, worker, application, app_id,
                  expected_sha, run_id, *, now=time.time, sleep=time.sleep, log=print,
@@ -622,14 +627,20 @@ class Rollback:
         try:
             self.control("fence", epoch)
         except GateError as error:
-            if (self.variant != "production" or not self.actor
-                    or str(error) != "ownership_control_failed"
-                    or error.detail != "Ownership control request timeout"):
+            if self.variant != "production" or not self.actor or not control_timed_out(error):
                 raise
             # "observe" reads status once. The normal "status" can retry for 330s.
             deadline = self.now() + FENCE_CONFIRM_SECONDS
             while (remaining := deadline - self.now()) > 0:
-                observed = self.control("observe", timeout=remaining)
+                try:
+                    observed = self.control("observe", timeout=remaining)
+                except GateError as read_error:
+                    # The Worker serves one request at a time, so a read waits
+                    # behind the running fence and can time out as well.
+                    if not control_timed_out(read_error):
+                        raise
+                    self.sleep(min(FENCE_POLL_SECONDS, max(0, deadline - self.now())))
+                    continue
                 owner = owner_of(observed)
                 remaining = deadline - self.now()
                 if (remaining <= 0 or type(owner.get("epoch")) is not int
