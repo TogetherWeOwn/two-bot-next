@@ -201,13 +201,10 @@ fn payload(
         },
     });
     let song = usize::try_from(view.play).unwrap_or(usize::MAX);
-    let (first, base) = match (view.queue_page, view.history) {
-        (Some((page, _)), Some(songs)) => (card::history_page(songs, page).1.start, 1),
-        (Some((page, _)), None) => (
-            card::queue_page(song, view.queued, page).1.start,
-            view.play + 1,
-        ),
-        _ => (0, 0),
+    let first = match (view.queue_page, view.history) {
+        (Some((page, _)), Some(songs)) => card::history_page(songs, page).1.start,
+        (Some((page, _)), None) => card::queue_page(song, view.queued, page).1.start,
+        _ => 0,
     };
     let upcoming: Vec<_> = view
         .upcoming
@@ -223,7 +220,7 @@ fn payload(
             let field = |name| row.and_then(|row| row[name].as_str()).unwrap_or("");
             let title = Some(field("title")).filter(|title| !title.is_empty());
             let title = title.unwrap_or("Unknown track").to_owned();
-            let position = base + (first + index) as u64;
+            let position = (first + index + 1) as u64;
             (position, title, field("artist").to_owned(), *member)
         })
         .collect();
