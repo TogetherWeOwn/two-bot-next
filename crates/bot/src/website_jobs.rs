@@ -14,9 +14,11 @@ use two_bot_core::{
     build_community_snapshot, build_counter_reading,
     database_tls::{self, TlsPolicy},
     diagnose_rank_roles, match_rank_roles, normalize_events, now_iso, read_raid_windows,
-    replace_events, write_counter, write_rank_snapshot, Config, JobGate, RankKey, RankRole,
-    RankRungProblem, RawScheduledEvent, RosterMember, ScheduledEventsSkip, WebsiteStoreError,
-    LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
+    replace_events,
+    website_store::write_rank_snapshot_at,
+    write_counter, Config, JobGate, RankKey, RankRole, RankRungProblem, RawScheduledEvent,
+    RosterMember, ScheduledEventsSkip, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS,
+    RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
 };
 use two_bot_discord::executor::{ActionExecutor, DiscordError};
 use two_bot_discord::internal_events::canonical_snowflake;
@@ -193,6 +195,8 @@ pub(crate) const ROSTER_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 
 pub(crate) struct CounterRoster {
     pub(crate) guild: String,
     pub(crate) started_at: Instant,
+    /// Ordering stamp for ranks. Reusing the roster must not advance it.
+    pub(crate) observed_at: String,
     pub(crate) generation: u64,
     pub(crate) members: Vec<RosterMember>,
 }
@@ -235,6 +239,7 @@ impl Default for ObservationLane {
 /// during the scan leaves the result stale. `None`: truncated at the budget.
 async fn scan_roster(
     kind: Kind,
+    tick_started_at: String,
     rest: &ActionExecutor,
     guild: &str,
     lane: &ObservationLane,
@@ -257,6 +262,12 @@ async fn scan_roster(
             return Ok(Some(CounterRoster {
                 guild: guild.to_owned(),
                 started_at: first_send,
+                // A counter hands off its completed scan. A rank tick owns its
+                // observation from before its first read.
+                observed_at: match kind {
+                    Kind::Rank => tick_started_at,
+                    _ => now_iso(),
+                },
                 generation,
                 members,
             }));
@@ -293,6 +304,7 @@ impl Context {
                 )
                 .await
                 .map_err(|_| ErrorClass::Database)?;
+                two_bot_core::database_pool::release_idle(db.pool(), 0);
                 Ok(db.pool().clone())
             })
             .await
@@ -441,9 +453,12 @@ pub async fn serve(
     let mut parked = Vec::new();
     let activation = BootActivation::from_config(config);
     if let Ok((token, url, guild)) = crate::gateway_prerequisites(config) {
-        registered.push(crate::settings_jobs::job(url));
+        registered.push(crate::settings_jobs::job_on(url, gateway.database.clone()));
         let rest = admission_pool(url).and_then(|pool| {
-            governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool)
+            let executor =
+                governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool.clone())?;
+            two_bot_core::database_pool::release_idle(&pool, 0);
+            Ok(executor)
         });
         match rest {
             Ok(rest) => {
@@ -621,6 +636,7 @@ fn retention_registration(
     };
     match crate::retention_jobs::pool_from_url(&url) {
         Ok(pool) => {
+            two_bot_core::database_pool::release_idle(&pool, 0);
             let heat = match (mode, crate::gateway_prerequisites(config)) {
                 (two_bot_cutover::retention::RetentionMode::Execute, Ok((_, _, guild))) => {
                     Some((pool.clone(), guild))
@@ -1136,6 +1152,7 @@ async fn snapshot_once(
         return Ok(());
     }
     let previous = lane.take();
+    let tick_started_at = now_iso();
     let Some(windows) = read_raid_windows(pool, guild)
         .await
         .map_err(|_| ErrorClass::Database)?
@@ -1159,7 +1176,7 @@ async fn snapshot_once(
         Some(previous) if previous.is_current(guild, Instant::now(), generation, max_age) => {
             previous
         }
-        _ => match scan_roster(kind, rest, guild, observation).await? {
+        _ => match scan_roster(kind, tick_started_at, rest, guild, observation).await? {
             Some(scanned) => scanned,
             None => return Ok(()),
         },
@@ -1190,12 +1207,19 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    write_rank_snapshot(pool, guild, &now_iso(), &snapshot)
-        .await
-        .map_err(|error| match error {
-            WebsiteStoreError::Invariant { .. } => ErrorClass::Configuration,
-            _ => ErrorClass::Database,
-        })?;
-    *lane = Some(observed);
-    Ok(())
+    match write_rank_snapshot_at(pool, guild, &observed.observed_at, &now_iso(), &snapshot).await {
+        Ok(()) => {
+            *lane = Some(observed);
+            Ok(())
+        }
+        Err(WebsiteStoreError::Stale) => {
+            tracing::warn!(
+                job = "rank",
+                "a newer snapshot is already published; publication skipped"
+            );
+            Ok(())
+        }
+        Err(WebsiteStoreError::Invariant { .. }) => Err(ErrorClass::Configuration),
+        Err(WebsiteStoreError::Db(_)) => Err(ErrorClass::Database),
+    }
 }

@@ -715,8 +715,8 @@ pub async fn insert_reroll_draw(
     Ok(draw)
 }
 
-/// List every draw row of a giveaway in round order. Rerolls append rows;
-/// the first draw row is never updated.
+/// List every draw row of a giveaway in round order. Rerolls append rows and
+/// change none. Only a member erasure changes one: it writes zeros over that member.
 pub async fn get_draws(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -874,12 +874,16 @@ pub async fn count_held_announcements(
 /// Take the right to send the next winners post of `draw`, and save that
 /// Discord may have it from now on. Returns its index, or `None` when another
 /// process is sending it, sending it again could repeat it, or nothing is owed.
+///
+/// Also returns the winners that are saved now. An erasure can have taken one out
+/// after `draw` was read, so only these may be named. Both lock `giveaways`, so an
+/// erasure is either visible here or comes after this claim.
 pub async fn claim_winners_post(
     pool: &Pool<Postgres>,
     draw: &GiveawayDrawRow,
     now: OffsetDateTime,
-) -> Result<Option<usize>, sqlx::Error> {
-    let post: Option<i32> = sqlx::query_scalar(concat!(
+) -> Result<Option<(usize, serde_json::Value)>, sqlx::Error> {
+    let post: Option<(i32, serde_json::Value)> = sqlx::query_as(concat!(
         "UPDATE giveaways g
             SET claim_token = COALESCE(g.claim_token, $5),
                 claimed_at = COALESCE(g.claimed_at, $2), updated_at = $2
@@ -888,7 +892,7 @@ pub async fn claim_winners_post(
             AND d.guild_id = g.guild_id AND d.giveaway_id = g.id AND d.draw_no = $4
             AND ",
         may_send!(),
-        " RETURNING split_part(g.claim_token, ':', 3)::int"
+        " RETURNING split_part(g.claim_token, ':', 3)::int, d.winner_ids"
     ))
     .bind(&draw.guild_id)
     .bind(now)
@@ -897,7 +901,7 @@ pub async fn claim_winners_post(
     .bind(announcement(draw.draw_no, 0))
     .fetch_optional(pool)
     .await?;
-    Ok(post.and_then(|post| usize::try_from(post).ok()))
+    Ok(post.and_then(|(post, winners)| Some((usize::try_from(post).ok()?, winners))))
 }
 
 /// Discord has winners post `post`: move on to the next one, or record the
