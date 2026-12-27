@@ -698,6 +698,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const channel = await this.#voiceChannel(token, press, now);
     if (channel === undefined) return UNAVAILABLE;
     if (channel === null) return NOT_IN_VOICE;
+    if (expired()) return ENDED;
+    if (this.#poolFull(poolSize(this.env), channel)) return BUSY;
     // The card owner found the member's room. Only its serving player can confirm access there.
     const refused = await this.#startRefusal(this.#firstPlayer(channel), channel, press, press.identity);
     if (refused) return refused === 403 ? notPermitted(channel) : UNAVAILABLE;
@@ -855,6 +857,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const playing = this.#rows("SELECT identity FROM slots WHERE channel = ?", channel).length > 0;
       const start = { user: member, until: expires };
       if (live || !playing) {
+        if (this.#poolFull(pool, channel)) return Response.json({ kind: "pool_busy" }, { headers });
         const refused = await this.#startRefusal(this.#firstPlayer(channel), channel, { guild, ...start });
         if (refused) return startRefusal(refused);
       }

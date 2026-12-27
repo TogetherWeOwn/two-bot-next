@@ -134,8 +134,17 @@ test("ended cards use the free player's access and leave it free on refusal", as
       assert.equal((await music.publishCard(1, 1, { marker, body, create: false, fallback: null, restore: [[ONE, 60_000]] })).status, 204);
       await music.release(1, 1);
       assert.equal(await sim.play(OTHER, TEMPORARY, TWO), 204);
-      const reply = await music.press({ id: "1", identity: 1, guild: GUILD, channel: TEMPORARY, message, user: MEMBER,
+      const press = (id: string) => music.press({ id, identity: 1, guild: GUILD, channel: TEMPORARY, message, user: MEMBER,
         roles: [], permissions: "32", customId, until: Date.now() + 10_000 });
+      if (blocked === 1) {
+        const last = await music.lease(GUILD, RESTRICTED);
+        assert.ok("identity" in last);
+        assert.equal(await sim.play(MEMBER, LOUNGE, ONE), "pool_busy");
+        assert.equal(await sim.play(MEMBER, LOUNGE, ONE, { live: true }), "pool_busy");
+        assert.equal(await press("1"), "Every music player is in use right now.");
+        await music.release(last.identity, last.epoch);
+      }
+      const reply = await press("2");
       if (blocked === 1) {
         assert.deepEqual(sim.commands(LOUNGE), [action === "restore" ? "enqueue" : "join"]);
         assert.equal(sim.rooms()[LOUNGE]?.identity, 2);
