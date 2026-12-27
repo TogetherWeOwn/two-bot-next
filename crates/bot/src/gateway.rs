@@ -340,7 +340,7 @@ impl LiveCache {
     }
 }
 
-type LiveInteractions = Arc<std::sync::Mutex<LiveCache>>;
+type LiveInteractions = Arc<tokio::sync::Mutex<LiveCache>>;
 
 async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, expected: u64) {
     loop {
@@ -1397,6 +1397,26 @@ async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Opti
     }
 }
 
+fn is_home(store: &GatewaySessionStore, guild: Id<GuildMarker>) -> bool {
+    store.guild_id().parse() == Ok(guild.get())
+}
+
+/// Another guild's dispatches that still enter the ordered dispatch stream.
+/// Outage and removal frames touch only state keyed by that guild, so its
+/// leave is still recorded. Its return is taken out before this check, see
+/// `is_foreign_return`. A presence keeps its checkpoint skip, and
+/// `apply_dispatch` stops it before the voice sink.
+fn is_foreign_outage_or_presence(event: &Event) -> bool {
+    match event {
+        Event::GuildDelete(_) | Event::UnavailableGuild(_) | Event::PresenceUpdate(_) => true,
+        Event::GuildCreate(created) => matches!(
+            created.as_ref(),
+            twilight_model::gateway::payload::incoming::GuildCreate::Unavailable(_)
+        ),
+        _ => false,
+    }
+}
+
 /// True for a real guild removal (`unavailable != Some(true)`): the only
 /// dispatch that writes the purge queue, so the only skip that needs the
 /// Operator replay. Rejoin-cancels and outage payloads write nothing durable.
@@ -1489,7 +1509,7 @@ fn apply_dispatch<I: InviteSource>(
                 let transport = worker_state.blocking_read();
                 let intake = *transport != GatewayState::Draining
                     && generation.load(Ordering::Acquire) == observed_generation;
-                if intake {
+                if intake && is_home(store, update.guild_id) {
                     voice.presence(update);
                 }
                 intake
@@ -1753,6 +1773,14 @@ fn apply_dispatch<I: InviteSource>(
             None
         }
     };
+    // A worker can claim the job as soon as it commits. Hold the cache until the reply
+    // token is in it, so that the worker cannot miss it.
+    let registration = match onboarding_job {
+        Some(OnboardingJob::Interaction(interaction)) => {
+            Some((handle.block_on(writer_live.lock()), interaction))
+        }
+        _ => None,
+    };
     let (checkpoint_result, checkpoint_stage) = if let Some(error) = dispatch_error {
         (Err(error), "pre_commit")
     } else if acknowledgement_held {
@@ -1820,20 +1848,17 @@ fn apply_dispatch<I: InviteSource>(
             }
             let mut ticket_error: Option<sqlx::Error> = None;
             if let Some(id) = job_id {
-                if let Some(OnboardingJob::Interaction(interaction)) = onboarding_job {
+                if let Some((mut live, interaction)) = registration {
                     match acknowledgement {
                         Some(ticket) => {
-                            writer_live
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(
-                                    id,
-                                    LiveInteraction {
-                                        interaction,
-                                        ticket,
-                                        generation: observed_generation,
-                                    },
-                                );
+                            live.insert(
+                                id,
+                                LiveInteraction {
+                                    interaction,
+                                    ticket,
+                                    generation: observed_generation,
+                                },
+                            );
                         }
                         None => {
                             ticket_error = Some(missing_ingress_ticket_failure());
@@ -2508,22 +2533,17 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             parsed => (parsed, None),
                         };
                         let event = parsed.filter(|event| {
-                            let (dispatch_kind, guild, member) = match event {
-                                Event::MemberAdd(member) => ("GUILD_MEMBER_ADD", member.guild_id, true),
-                                Event::MemberUpdate(member) => ("GUILD_MEMBER_UPDATE", member.guild_id, true),
-                                Event::MemberRemove(member) => ("GUILD_MEMBER_REMOVE", member.guild_id, true),
-                                Event::VoiceStateUpdate(voice) => match voice.guild_id {
-                                    Some(guild) => ("VOICE_STATE_UPDATE", guild, false),
-                                    None => return true,
-                                },
-                                Event::MessageCreate(message) => match message.guild_id {
-                                    Some(guild) => ("MESSAGE_CREATE", guild, false),
-                                    None => return true,
-                                },
-                                Event::InviteCreate(invite) => ("INVITE_CREATE", invite.guild_id, false),
-                                _ => return true,
+                            let Some(guild) = event.guild_id() else {
+                                return true;
                             };
-                            if guild.get().to_string() == refresh_store.guild_id() {
+                            let member = matches!(
+                                event,
+                                Event::MemberAdd(_) | Event::MemberUpdate(_) | Event::MemberRemove(_)
+                            );
+                            if is_home(&refresh_store, guild) {
+                                return true;
+                            }
+                            if is_foreign_outage_or_presence(event) {
                                 return true;
                             }
                             // Discord delivers every guild on the shard, and the
@@ -2533,7 +2553,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if member {
                                 tracing::warn!(
                                     msg = "gateway_member_dispatch_skipped",
-                                    dispatch_kind,
+                                    dispatch_kind = event.kind().name().unwrap_or_default(),
                                     source_guild_id = %guild,
                                     shard = ?shard.id(),
                                     sequence,
@@ -3201,10 +3221,7 @@ async fn onboarding_queue(
             })
             .await?
             {
-                let live = live_interactions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&saved.id);
+                let live = live_interactions.lock().await.remove(&saved.id);
                 let job = if let Some(live) = &live {
                     Some(OnboardingJob::Interaction(live.interaction.clone()))
                 } else {
@@ -3229,11 +3246,14 @@ async fn onboarding_queue(
                                         _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
                                         result = async {
                                             if live.ticket.await.unwrap_or(false) {
-                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await
+                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await.map(|()| true)
                                             } else {
                                                 runtime.unconfirmed_interaction(&live.interaction).await
                                             }
-                                        } => result?,
+                                        } => if !result? {
+                                            warn!(job_id = saved.id, "onboarding interaction expired before its acknowledgement; member must reselect");
+                                            return Ok(true);
+                                        },
                                     }
                                 } else {
                                     runtime.deliver(job, &saved, drain_began).await?;
@@ -3495,6 +3515,13 @@ pub(crate) struct VoiceBoot<'a> {
     pool: sqlx::PgPool,
 }
 
+#[cfg(test)]
+impl VoiceBoot<'_> {
+    pub(crate) fn pool(&self) -> &sqlx::PgPool {
+        &self.pool
+    }
+}
+
 /// Open the voice pool before constructing any voice services.
 pub(crate) async fn connect_voice_runtime(
     config: &Config,
@@ -3572,6 +3599,7 @@ pub(crate) async fn build_voice_runtime(
                 }
                 None => runtime,
             };
+            two_bot_core::database_pool::release_idle(&pool, 1);
             info!("voice rooms enabled; gateway sink attached");
             let flush = tokio::spawn(two_bot::voice_rooms::game_activity::flush_loop(
                 pool,
@@ -3582,6 +3610,7 @@ pub(crate) async fn build_voice_runtime(
         }
         Err(err) => {
             warn!(error = %err, "voice HTTP setup failed; voice rooms disabled");
+            pool.close().await;
             None
         }
     }
@@ -3606,6 +3635,10 @@ mod deferred_poison_acceptance;
 #[cfg(test)]
 #[path = "gateway_fact_loss_tests.rs"]
 mod fact_loss_tests;
+
+#[cfg(test)]
+#[path = "gateway_early_claim_tests.rs"]
+mod early_claim_tests;
 
 #[cfg(test)]
 mod tests {
