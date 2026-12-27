@@ -154,6 +154,13 @@ async fn in_flow(
 /// flow completes `failed`. A silent (gated) outage replies nothing and is ok.
 #[tokio::test]
 async fn gateway_lookup_outage_in_a_flow_shows_its_reference_and_fails_the_flow() {
+    // Keep a second dispatcher live alongside a sibling's capture while we
+    // wait for the child. Otherwise tracing can register a shared callsite
+    // against only the first uncaptured thread and silence the sibling.
+    let _parent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let pool = closed_pool().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let commands = commands(pool.clone(), &mock, true);
@@ -181,4 +188,28 @@ async fn gateway_lookup_outage_in_a_flow_shows_its_reference_and_fails_the_flow(
     assert_eq!(completed["outcome"], "ok");
     silent.shutdown().await;
     pool.close().await;
+}
+
+#[test]
+fn sibling_flow_keeps_its_completion_when_an_uncaptured_flow_finishes_first() {
+    #[tokio::main(flavor = "current_thread")]
+    async fn complete(id: u64) {
+        two_bot_discord::flow::in_interaction_flow(&slash(id, "faq"), async {}).await;
+    }
+
+    // Keep a sibling's capture live across the outage test. The isolation
+    // helper reruns this test by name, so the child runs the outage inline.
+    let capture = crate::logging::Capture::default();
+    let _default =
+        tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
+    gateway_lookup_outage_in_a_flow_shows_its_reference_and_fails_the_flow();
+
+    std::thread::spawn(|| complete(532)).join().unwrap();
+    complete(533);
+    assert!(
+        capture.lines().iter().any(|line| {
+            line["msg"] == "interaction_completed" && line["interaction_id"] == "533"
+        }),
+        "missing sibling completion"
+    );
 }
