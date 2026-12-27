@@ -87,15 +87,6 @@ struct Connection {
 impl Connection {
     /// The real shard runner with every collector on. The mock sends READY and a leave, then `dispatches`.
     async fn open(pool: &PgPool, dispatches: Vec<(&'static str, Value)>) -> Self {
-        Self::open_with(pool, dispatches, GatewaySessionStore::clone).await
-    }
-
-    /// `for_activity` picks the store of the activity writer. The bot has one store for everything.
-    async fn open_with(
-        pool: &PgPool,
-        dispatches: Vec<(&'static str, Value)>,
-        for_activity: impl FnOnce(&GatewaySessionStore) -> GatewaySessionStore,
-    ) -> Self {
         ensure_crypto_provider();
         let guild: u64 = GUILD.parse().unwrap();
         let last = dispatches.len() as u64 + 2;
@@ -115,13 +106,9 @@ impl Connection {
         let (capture, presence_writer) =
             two_bot::event_capture::Capture::start(guild, pool.clone(), closed, gaps());
         capture.follow(store.clone());
-        let (activity, activity_writer) = two_bot::channel_activity::Capture::start(
-            for_activity(&store),
-            guild,
-            Some("1"),
-            gaps(),
-        )
-        .unwrap();
+        let (activity, activity_writer) =
+            two_bot::channel_activity::Capture::start(store.clone(), guild, Some("1"), gaps())
+                .unwrap();
         state.capture = Some(capture);
         state.channel_activity = Some(activity);
         state.capture_guild = GUILD.parse().ok();
@@ -341,36 +328,84 @@ async fn a_reaction_after_a_clear_counts_whichever_is_saved_first() {
         ("MESSAGE_REACTION_REMOVE_ALL", on_message.clone()),
         ("MESSAGE_REACTION_REMOVE_EMOJI", on_emoji),
     ] {
-        for (behind, saved_first) in [
-            (format!("gateway:{GUILD}:0"), reaction.0),
-            (format!("event-identity:{GUILD}"), clear),
-        ] {
+        let mut elsewhere = reaction.clone();
+        elsewhere.1["message_id"] = json!("48");
+        // The last two are copies.
+        let events = vec![
+            elsewhere.clone(),
+            reaction.clone(),
+            (clear, cleared.clone()),
+            reaction.clone(),
+            reaction.clone(),
+            elsewhere,
+        ];
+        let expected = BTreeMap::from([(reaction.0.to_owned(), 3), (clear.to_owned(), 1)]);
+        assert_eq!(stored_after(events.clone()).await, expected, "{clear}");
+
+        // Exercise both commit orders without blocking READY or racing the shard's
+        // checkpoint deadline. The channel writer observes the same sequence in both.
+        for clear_first in [true, false] {
             let db = database().await;
-            let held = hold(db.pool(), &behind).await;
-            let mut elsewhere = reaction.clone();
-            elsewhere.1["message_id"] = json!("48");
-            // The last two are copies.
-            let events = vec![
-                elsewhere.clone(),
-                reaction.clone(),
-                (clear, cleared.clone()),
-                reaction.clone(),
-                reaction.clone(),
-                elsewhere,
-            ];
-            // In one store the reactions wait for a commit that is running, so this one has two.
-            let connection = Connection::open_with(db.pool(), events, |_| store(db.pool())).await;
-            wait_until(saved_first, async || {
-                counts(db.pool()).await.contains_key(saved_first)
-            })
-            .await;
-            held.rollback().await.unwrap();
-            wait_sequence(&connection.store, connection.last).await;
-            connection.finish().await;
+            let gateway = store(db.pool());
+            let cursor = GatewaySession {
+                session_id: "one".into(),
+                sequence: 3,
+                resume_url: "wss://gateway.discord.gg".into(),
+                updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
+            };
+            let save_clear = async {
+                let text = json!({"d": cleared}).to_string();
+                let extra = two_bot_cutover::guild_dispatch_capture::GuildDispatchCapture::project(
+                    GUILD.parse().unwrap(),
+                    clear,
+                    &text,
+                )
+                .unwrap();
+                gateway
+                    .commit_dispatch_with_capture(
+                        &cursor,
+                        Default::default(),
+                        None,
+                        Some(two_bot_cutover::gateway_session::GatewayCapture {
+                            extra: Some(extra),
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            };
+            let save_reactions = async {
+                let (capture, writer) = start_activity(db.pool());
+                for (seq, (kind, data)) in (1..).zip(&events) {
+                    capture.observe(
+                        two_bot::channel_activity::Kind::from_dispatch(kind),
+                        &json!({"d":data}).to_string(),
+                        &cursor.session_id,
+                        seq,
+                        cursor.updated_at_ms,
+                    );
+                }
+                drop(capture);
+                writer.await.unwrap();
+            };
+            if clear_first {
+                save_clear.await;
+                assert_eq!(
+                    counts(db.pool()).await,
+                    BTreeMap::from([(clear.to_owned(), 1)])
+                );
+                save_reactions.await;
+            } else {
+                save_reactions.await;
+                assert_eq!(
+                    counts(db.pool()).await,
+                    BTreeMap::from([(reaction.0.to_owned(), 3)])
+                );
+                save_clear.await;
+            }
             let stored = counts(db.pool()).await;
             db.close().await.unwrap();
-            let expected = BTreeMap::from([(reaction.0.to_owned(), 3), (clear.to_owned(), 1)]);
-            assert_eq!(stored, expected, "{saved_first} was saved first");
+            assert_eq!(stored, expected, "{clear}, clear first: {clear_first}");
         }
     }
 }
