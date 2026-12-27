@@ -1698,6 +1698,8 @@ class SchemaState:
                 gone.extend(self._functions(kind, schema, name))
             else:
                 gone.append((kind, schema, name))
+            if kind in ("view", "materialized view"):
+                gone.append(("comment on", "", f"{kind} {schema}.{name}"))
             if kind == "table":
                 gone.extend(
                     k for k, v in self.defs.items()
@@ -1764,7 +1766,17 @@ class SchemaState:
     def _run_other_object(self, stmt):
         comment = re.fullmatch(r"COMMENT\s+ON\s+(.*?)\s+IS\s+(\S.*)", stmt, re.I | re.S)
         if comment:
-            self.defs[("comment on", "", normalize_expr(comment.group(1)))] = normalize_expr(comment.group(2))
+            target = normalize_expr(comment.group(1))
+            view = re.fullmatch(rf"((?:materialized )?view) ({QUALIFIED})", target)
+            if view:
+                schema, name = split_qualified(view.group(2))
+                target = f"{view.group(1)} {schema or self.schema}.{name}"
+            key = ("comment on", "", target)
+            value = normalize_expr(comment.group(2))
+            if value == "null":
+                self.defs.pop(key, None)
+            else:
+                self.defs[key] = value
             return True
         created = CREATE_OTHER_RE.match(stmt)
         altered = ALTER_OTHER_RE.match(stmt)
@@ -2067,7 +2079,7 @@ def check_large_table_indexes(changed_migrations, root):
         stmts = split_top_level_statements(cleaned)
         in_block = any(re.match(r"DO\b", stmt, re.I) for stmt in stmts)
 
-        if CONCURRENT_DDL_RE.search(cleaned):
+        if any(CONCURRENT_DDL_RE.search(stmt) for stmt in stmts if not re.match(r"COMMENT\s+ON\b", stmt, re.I)):
             if not is_sqlx_no_transaction(sql):
                 problems.append(
                     f"{rel}: [ban-concurrent-index-creation-in-transaction] CONCURRENTLY cannot run "
@@ -2305,19 +2317,6 @@ def _platform_key():
     return (sys_name, arch)
 
 
-def _squawk_version_matches(binary):
-    try:
-        result = subprocess.run(
-            [str(binary), "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and result.stdout.strip().startswith(f"squawk {SQUAWK_VERSION}")
-
-
 def _sha256_file(path):
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
@@ -2327,18 +2326,17 @@ def _sha256_file(path):
 
 
 def resolve_squawk():
-    override = os.environ.get("SQUAWK_BIN", "").strip()
-    if override:
-        return override
-
-    on_path = shutil.which("squawk")
-    if on_path and _squawk_version_matches(on_path):
-        return on_path
-
     key = _platform_key()
     if key not in SQUAWK_RELEASES:
         raise LintError(f"unsupported platform for squawk {SQUAWK_VERSION}: {key[0]}/{key[1]}")
     asset, expected_sha = SQUAWK_RELEASES[key]
+
+    override = os.environ.get("SQUAWK_BIN", "").strip()
+    local = override or shutil.which("squawk")
+    if local and Path(local).is_file() and _sha256_file(Path(local)) == expected_sha:
+        return str(Path(local).resolve())
+    if override:
+        raise LintError(f"SQUAWK_BIN must point to the verified squawk {SQUAWK_VERSION} binary")
 
     cache_base = Path(
         os.environ.get("RUNNER_TEMP")
