@@ -1387,6 +1387,94 @@ async fn a_backup_without_a_saved_position_is_no_sign_of_a_bot() {
     run.close().await;
 }
 
+/// Ben and Eve have no row of their own in the backup. Only the texts of other members'
+/// rows name Ben, and Eve once started a vote about Dan.
+#[tokio::test]
+async fn a_removed_member_goes_from_the_rows_of_others_too() {
+    let mut problems = Vec::new();
+    for removal in REMOVALS {
+        let mut run = Rollback::new().await;
+        for member in [ANN, CAT, DAN] {
+            run.store(member, "member_join", -3000).await;
+        }
+        for (member, text) in [
+            (ANN, "metadata = '{\"inviterId\":\"' || $2 || '\"}'"),
+            (CAT, "idempotency_key = idempotency_key || ':' || $2"),
+        ] {
+            let sql = format!("UPDATE events SET {text} WHERE member_id = $1");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(member)
+                .bind(BEN)
+                .execute(run.live.pool())
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO voice_vote_kick_audit (guild_id, vote_id, event, room_id, initiator_id,
+                 target_id, outcome, occurred_at)
+             VALUES ($1, '1', 'vote_started', '1', $2, $3, 'started', clock_timestamp())",
+        )
+        .bind(GUILD)
+        .bind(EVE)
+        .bind(DAN)
+        .execute(run.live.pool())
+        .await
+        .unwrap();
+        run.back_up().await;
+        for member in [BEN, EVE] {
+            remove(&run.live, member, removal).await;
+        }
+        let last = run.export().await;
+        // An opt-out leaves the vote.
+        let covered = if let Removal::OptOut = removal { 2 } else { 3 };
+        for (n, wanted) in [(1, covered), (2, 0)] {
+            let outcome = run.import(&last).await;
+            if outcome.erased != wanted {
+                problems.push(format!(
+                    "{removal:?}, import {n}: {} erased",
+                    outcome.erased
+                ));
+            }
+            for (name, member) in EVERYBODY.into_iter().chain([("Eve", EVE)]) {
+                let (there, live) =
+                    tokio::join!(about(&run.target, member), about(&run.live, member));
+                let case = format!("{removal:?}, import {n}: {name}");
+                problems.extend(difference(&case, &there, &live));
+            }
+        }
+        run.close().await;
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// After a native restore, an operator imports an empty file to end the trust in the saved
+/// position. It says nothing about who is opted out.
+#[tokio::test]
+async fn an_empty_file_names_nobody() {
+    let mut run = Rollback::new().await;
+    run.store(ANN, "member_join", -3000).await;
+    opt_out(&run.live, GUILD, ANN).await;
+    checkpoint(&run.live).await;
+    run.back_up().await;
+    sqlx::query("UPDATE gateway_sessions SET verified_checkpoint = 'trusted'")
+        .execute(run.target.pool())
+        .await
+        .unwrap();
+    let output = run.program_import("").await;
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    assert!(!said.contains(ANN), "{said}");
+    let trusted: i64 =
+        sqlx::query_scalar("SELECT count(verified_checkpoint) FROM gateway_sessions")
+            .fetch_one(run.target.pool())
+            .await
+            .unwrap();
+    assert_eq!(trusted, 0);
+    let target = CutoverDb::from_pool(run.target.pool().clone());
+    assert!(is_opted_out(&target, GUILD, ANN).await.unwrap());
+    run.close().await;
+}
+
 /// Each statement of the program has a time limit. An export that looks for all removed
 /// members in one statement does not finish in time.
 #[tokio::test]

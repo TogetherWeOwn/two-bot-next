@@ -590,6 +590,46 @@ async fn a_stuck_journal_does_not_hold_up_late_messages() {
     close(db, second).await;
 }
 
+/// The message moves the second milestone, and the third is new. Somebody holds the member's
+/// row, which only the third needs. Every save of the bot waits for this, so it gives up.
+#[tokio::test]
+async fn a_held_member_does_not_hold_up_the_bot_after_a_move() {
+    let Some((db, second)) = database().await else {
+        return;
+    };
+    let member = 9_100;
+    let mut bot = Process::start(db.pool(), "bot").await;
+    for message in [1, 3] {
+        bot.message(member, message, Path::Funnel).await;
+    }
+    let mut stuck = second.begin().await.unwrap();
+    sqlx::query("SELECT FROM rollback_watermarks WHERE table_name = 'events' FOR UPDATE")
+        .execute(&mut *stuck)
+        .await
+        .unwrap();
+    bot.message(member, 2, Path::Funnel).await;
+    stuck.rollback().await.unwrap();
+    assert_eq!(milestones(db.pool(), member).await, ladder(&[1, 3]));
+
+    let mut stuck = second.begin().await.unwrap();
+    let held = sqlx::query("SELECT FROM members WHERE member_id = $1 FOR UPDATE")
+        .bind(member.to_string())
+        .execute(&mut *stuck)
+        .await
+        .unwrap();
+    assert_eq!(held.rows_affected(), 1);
+    let short = std::time::Duration::from_secs(3);
+    tokio::time::timeout(short, bot.store.settle_late_messages())
+        .await
+        .expect("a save would wait just as long")
+        .expect_err("the member is held");
+    stuck.rollback().await.unwrap();
+    assert_eq!(milestones(db.pool(), member).await, ladder(&[1, 3]));
+    assert_eq!(bot.store.settle_late_messages().await.unwrap(), 0);
+    assert_eq!(milestones(db.pool(), member).await, ladder(&[1, 2, 3]));
+    close(db, second).await;
+}
+
 #[tokio::test]
 async fn a_late_message_respects_an_opt_out_and_a_disabled_guild() {
     let Some((db, second)) = database().await else {
