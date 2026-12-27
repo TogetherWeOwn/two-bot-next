@@ -387,6 +387,57 @@ async fn stalled_settings_poll_leaves_rank_and_readiness_working() {
 }
 
 #[tokio::test]
+async fn gateway_privately_refuses_moderation_registered_in_another_guild() {
+    let db = TestDb::new().await;
+    let mut script = bootstrap_responses();
+    script.push(ScriptedResponse::status(200));
+    let rest = MockRest::start(script, ScriptedResponse::status(204)).await;
+    let commands = bootstrap(&db, &rest, &vars(Some("0"))).await;
+    let mut gateway = CommandGateway::start(45000).await;
+    let (runner, _) = spawn_runner_with_commands(&db, &gateway.url, Some(commands)).await;
+    assert_eq!(gateway.authentication().await["op"], 2);
+    gateway.send(ready(&gateway.url, "command-session")).await;
+    wait_requests(&rest, 3).await;
+
+    let mut command = slash(2, 102);
+    let data = &mut command["d"];
+    data["guild_id"] = json!("9999");
+    data["authorizing_integration_owners"] = json!({"0": "9999"});
+    data["member"]["permissions"] = json!("4");
+    data["data"]["guild_id"] = json!("9999");
+    data["data"]["name"] = json!("tempban-list");
+    gateway.send(command).await;
+    wait_sequence(&db.store, 2).await;
+
+    let callback = tokio::time::timeout(BOUND, async {
+        loop {
+            if let Some(request) = rest.requests().into_iter().find(|r| {
+                r.path
+                    .ends_with("/interactions/102/custom-command-fixture/callback")
+            }) {
+                break request;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("missing callback for the other guild's moderation command");
+    let reply: Value = serde_json::from_slice(&callback.body).unwrap();
+    assert_eq!(reply["type"], 4);
+    assert_eq!(reply["data"]["flags"], 64);
+    assert!(reply["data"]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with(two_bot_core::router::GUILD_RESTRICTED_REPLY));
+
+    runner.abort();
+    let _ = runner.await;
+    gateway.stop().await;
+    rest.shutdown().await;
+    db.close().await;
+}
+
+#[tokio::test]
 async fn ready_routes_custom_slash_and_accepted_prefix_before_checkpoint() {
     let db = TestDb::new().await;
     seed(&db).await;

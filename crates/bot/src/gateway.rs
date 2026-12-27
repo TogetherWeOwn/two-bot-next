@@ -28,6 +28,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
 use twilight_model::{
+    application::interaction::InteractionType,
     gateway::payload::outgoing::RequestGuildMembers,
     id::{marker::GuildMarker, Id},
 };
@@ -2545,6 +2546,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             if is_foreign_outage_or_presence(event) {
                                 return true;
+                            }
+                            // A command registered in another guild can still need
+                            // the router's private refusal. Only the router sees it.
+                            if let (Some(runtime), Event::InteractionCreate(interaction)) = (&runtime, event) {
+                                if interaction.kind == InteractionType::ApplicationCommand {
+                                    runtime.dispatch_received(event, interactions.is_some(), received_at, &observed_at);
+                                }
                             }
                             // Discord delivers every guild on the shard, and the
                             // checkpoint refuses another guild's effects. Keep this
