@@ -233,12 +233,30 @@ struct DispatchTasks {
 #[derive(Default)]
 struct StickyWait {
     newest_message: u64,
-    waiting: bool,
-    had_no_turn: bool,
+    waiting: Option<tokio::task::AbortHandle>,
+    retry: Option<StickyRetry>,
     running_reposts: usize,
 }
 
+struct StickyRetry {
+    attempt: u64,
+    rate_limited: bool,
+}
+
 impl StickyWait {
+    fn cancel_wait(&mut self) {
+        if let Some(wait) = self.waiting.take() {
+            wait.abort();
+        }
+    }
+
+    fn cancel_rate_limit(&mut self) {
+        if self.retry.as_ref().is_some_and(|retry| retry.rate_limited) {
+            self.cancel_wait();
+            self.retry = None;
+        }
+    }
+
     fn start_repost<'a>(
         &mut self,
         tasks: &'a Mutex<DispatchTasks>,
@@ -263,7 +281,7 @@ impl Drop for RunningRepost<'_> {
             return;
         };
         state.running_reposts -= 1;
-        if state.running_reposts == 0 && !state.waiting {
+        if state.running_reposts == 0 && state.waiting.is_none() {
             tasks.sticky_waits.remove(&self.channel);
         }
     }
@@ -2456,29 +2474,39 @@ impl CommandRuntime {
         .await
     }
 
-    fn sticky_had_no_turn(&self, channel: u64) -> bool {
+    fn sticky_retrying(&self, channel: u64) -> bool {
         let tasks = self.tasks.lock().expect("command task scope");
         let state = tasks.sticky_waits.get(&channel);
-        state.is_some_and(|state| state.had_no_turn)
+        state.is_some_and(|state| state.retry.is_some())
     }
 
     fn repost_sticky_later(&self, channel: u64, message: u64, wait: Duration) {
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        self.repost_sticky_later_locked(&mut tasks, channel, message, wait);
+    }
+
+    fn repost_sticky_later_locked(
+        &self,
+        tasks: &mut DispatchTasks,
+        channel: u64,
+        message: u64,
+        wait: Duration,
+    ) {
         let Some(runtime) = self.weak_self.upgrade() else {
             return;
         };
-        let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped {
             return;
         }
         let state = tasks.sticky_waits.entry(channel).or_default();
         state.newest_message = message.max(state.newest_message);
-        if std::mem::replace(&mut state.waiting, true) {
+        if state.waiting.is_some() {
             return;
         }
         let task = tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             let mut turn = None;
-            if runtime.sticky_had_no_turn(channel) {
+            if runtime.sticky_retrying(channel) {
                 let next_try = runtime.refused_stickies.lock().await;
                 tokio::time::sleep_until(*next_try).await;
                 turn = Some(next_try);
@@ -2488,7 +2516,11 @@ impl CommandRuntime {
                 let Some(state) = tasks.sticky_waits.get_mut(&channel) else {
                     return;
                 };
-                state.waiting = false;
+                // Cancellation can race with waking up. Only the current wait may take the turn.
+                if state.waiting.as_ref().map(|wait| wait.id()) != Some(tokio::task::id()) {
+                    return;
+                }
+                state.waiting = None;
                 (
                     state.newest_message,
                     state.start_repost(&runtime.tasks, channel),
@@ -2500,6 +2532,7 @@ impl CommandRuntime {
             };
             runtime.repost_sticky(channel, message, look).await;
         });
+        state.waiting = Some(task.abort_handle());
         tasks.sticky_tasks.retain(|task| !task.is_finished());
         tasks.sticky_tasks.push(task.abort_handle());
     }
@@ -2581,11 +2614,30 @@ impl CommandRuntime {
                 .post_sticky(&channel_id, &grant.body, attempt, &claim_token)
                 .await
         };
-        let no_turn = matches!(&posted, Err(failed) if failed.had_no_turn());
+        let rate_limited =
+            matches!(&posted, Err(failed) if matches!(failed.error, DiscordError::RateLimited));
+        let retry = rate_limited || matches!(&posted, Err(failed) if failed.had_no_turn());
         let already_audited = {
             let mut tasks = self.tasks.lock().expect("command task scope");
             let state = tasks.sticky_waits.get_mut(&channel);
-            state.is_some_and(|state| std::mem::replace(&mut state.had_no_turn, no_turn)) && no_turn
+            state.is_some_and(|state| {
+                let was_retrying = state.retry.is_some();
+                // A new Discord answer supersedes the last 429. A busy lane got no answer.
+                if retry {
+                    if rate_limited {
+                        state.cancel_wait();
+                    }
+                    let prior_limit = state.retry.as_ref().is_some_and(|retry| retry.rate_limited);
+                    state.retry = Some(StickyRetry {
+                        attempt,
+                        rate_limited: rate_limited || prior_limit,
+                    });
+                } else {
+                    state.cancel_rate_limit();
+                    state.retry = None;
+                }
+                was_retrying && retry
+            })
         };
         let outcome = match posted {
             Ok(message_id)
@@ -2718,18 +2770,23 @@ impl CommandRuntime {
                 ActivityOutcome::Held
             }
         };
-        let newest = {
-            let tasks = self.tasks.lock().expect("command task scope");
+        {
+            let mut tasks = self.tasks.lock().expect("command task scope");
             let state = tasks.sticky_waits.get(&channel);
-            state.map(|state| state.newest_message)
-        };
-        if no_turn {
-            self.repost_sticky_later(channel, message, POST_TIMEOUT);
-        } else if let Some(newest) = newest.filter(|newest| *newest > message) {
-            self.repost_sticky_later(channel, newest, next_look);
+            // The claim is released before the audit completes. A later answer or
+            // removal can replace or cancel this retry while the write is in flight.
+            let book_retry = state
+                .and_then(|state| state.retry.as_ref())
+                .is_some_and(|pending| pending.attempt == attempt);
+            let newest = state.map(|state| state.newest_message);
+            if book_retry {
+                self.repost_sticky_later_locked(&mut tasks, channel, message, POST_TIMEOUT);
+            } else if let Some(newest) = newest.filter(|newest| !retry && *newest > message) {
+                self.repost_sticky_later_locked(&mut tasks, channel, newest, next_look);
+            }
         }
         if let StickyLook::AfterRefusal(next_try) = look {
-            let pause = if no_turn {
+            let pause = if retry {
                 POST_TIMEOUT
             } else {
                 LANE_GAP_BETWEEN_REPOSTS
@@ -2877,6 +2934,16 @@ impl CommandRuntime {
             Ok(RemoveOutcome::Removed {
                 previous_message_id,
             }) => {
+                {
+                    let channel = channel_id.parse::<u64>().expect("interaction channel id");
+                    let mut tasks = self.tasks.lock().expect("command task scope");
+                    if let Some(state) = tasks.sticky_waits.get_mut(&channel) {
+                        state.cancel_rate_limit();
+                        if state.running_reposts == 0 && state.waiting.is_none() {
+                            tasks.sticky_waits.remove(&channel);
+                        }
+                    }
+                }
                 if let Some(previous) = previous_message_id {
                     self.delete_quiet(&channel_id, &previous, REMOVE_REASON)
                         .await;
