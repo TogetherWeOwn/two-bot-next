@@ -857,8 +857,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       const playing = this.#rows("SELECT identity FROM slots WHERE channel = ?", channel).length > 0;
       const start = { user: member, until: expires };
       if (live || !playing) {
-        if (this.#poolFull(pool, channel)) return Response.json({ kind: "pool_busy" }, { headers });
         const refused = await this.#startRefusal(this.#firstPlayer(channel), channel, { guild, ...start });
+        // A full pool has no serving player. Its fallback reader may lack access to this room.
+        if (refused === 503 && this.#poolFull(pool, channel)) return Response.json({ kind: "pool_busy" }, { headers });
         if (refused) return startRefusal(refused);
       }
       let duration: number | undefined;
