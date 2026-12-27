@@ -39,6 +39,7 @@ LITERAL = (
     r"|(?<![\w$])(\$(?:[A-Za-z_]\w*)?\$).*?\1"
 )
 LITERAL_RE = re.compile(LITERAL, re.S)
+STRING_JOIN = re.compile(r"\s*(?:\|\|\s*(?:([A-Za-z_][\w$]*)\s*\|\|\s*)?|\n\s*)", re.I)
 LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
@@ -118,14 +119,11 @@ def unquote_literal(literal):
     return None
 
 
-def _strip_inside_literal(literal):
-    text = literal.group()
-    if text.startswith('"'):
-        return text
+def _string_value(text):
     if text[0] in "eE":
         escapes = {"n": "\n", "r": "\r", "t": "\t", "'": "''"}
         text = re.sub(r"\\(.)", lambda e: escapes.get(e.group(1), e.group(1)), text[1:], flags=re.S)
-    return "'" + strip_comments(unquote_literal(text)) + "'"
+    return unquote_literal(text)
 
 
 def strip_comments(sql):
@@ -133,7 +131,31 @@ def strip_comments(sql):
 
     A comment marker inside a string never hides the SQL after that string.
     """
-    return LITERAL_RE.sub(_strip_inside_literal, strip_sql_comments(sql))
+    cleaned = strip_sql_comments(sql)
+    out = []
+    pos = 0
+    while literal := LITERAL_RE.search(cleaned, pos):
+        out.append(cleaned[pos:literal.start()])
+        pos = literal.end()
+        if literal.group().startswith('"'):
+            out.append(literal.group())
+            continue
+
+        # Comment boundaries in EXECUTE belong to the assembled SQL string.
+        parts = [_string_value(literal.group())]
+        while join := STRING_JOIN.match(cleaned, pos):
+            following = LITERAL_RE.match(cleaned, join.end())
+            if not following or following.group().startswith('"'):
+                break
+            if join.group(1):
+                # A nonliteral between the comment delimiters is not SQL to scan.
+                if "/*" not in parts[-1] or "*/" not in following.group():
+                    break
+                parts.append(" ")
+            parts.append(_string_value(following.group()))
+            pos = following.end()
+        out.append("'" + strip_comments("".join(parts)) + "'")
+    return "".join(out) + cleaned[pos:]
 
 
 def bare(name):
