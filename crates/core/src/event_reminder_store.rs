@@ -6,6 +6,11 @@
 //! The immutable system-actor audit fact survives mirror replacement, member
 //! erasure and backup/restore. Never prune these facts: they are replay guards,
 //! not expiring telemetry. At capacity new reminders fail closed.
+//!
+//! An event keeps its id when it moves, so that fact alone would also block the
+//! new start. Every claim therefore adds one `rsvp.reminder_start` row that names
+//! its start. The row only matters until that start passes, so it is deleted
+//! soon after two hours and does not count towards the cap.
 
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 
@@ -18,6 +23,31 @@ pub const EVENT_REMINDER_LEAD_MS: u64 = DEFAULT_LEAD_MINUTES as u64 * 60_000;
 const EVENT_REMINDER_BATCH_LIMIT: i64 = 2;
 /// Replay evidence is retained, not recycled. A full guild stops admission.
 const DELIVERY_CAP: i64 = 10_000;
+
+/// Whether the current start of event row `e` may still be claimed at the bound
+/// time. The start must have no row of its own. An attempt whose start is not on
+/// record, written by a version that kept none, blocks every start for two
+/// hours. That is the longest lead `guild_event_tools` allows, so the start it
+/// was for has passed by then.
+macro_rules! start_is_unclaimed {
+    ($now:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM automation_audit_log s
+                          WHERE s.id = 'event:reminder:' || e.guild_id || ':' || e.event_id
+                                       || ':' || e.starts_at)
+             AND NOT EXISTS (
+                 SELECT 1 FROM automation_audit_log d
+                  WHERE d.id = 'event:reminder:' || e.guild_id || ':' || e.event_id
+                    AND d.created_at > ",
+            $now,
+            "::text::timestamptz - interval '2 hours'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM automation_audit_log s
+                         WHERE s.guild_id = d.guild_id AND s.created_at = d.created_at
+                           AND s.target_key = d.target_key AND s.action = 'rsvp.reminder_start'))"
+        )
+    };
+}
 
 #[derive(sqlx::FromRow)]
 pub struct EventReminder {
@@ -52,7 +82,7 @@ pub async fn due_event_reminders_before(
     latest_start: u64,
 ) -> Result<Vec<EventReminder>, sqlx::Error> {
     let lead_ms = reminder_lead_ms(pool, guild).await?;
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT e.event_id, e.name, e.starts_at, e.channel_id,
                 ARRAY(SELECT r.user_id FROM event_rsvps r
                       WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
@@ -67,10 +97,10 @@ pub async fn due_event_reminders_before(
             AND EXISTS (SELECT 1 FROM event_rsvps r
                          WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
                            AND r.status IN ('going', 'interested'))
-            AND NOT EXISTS (SELECT 1 FROM automation_audit_log d
-                             WHERE d.id = 'event:reminder:' || e.guild_id || ':' || e.event_id)
-          ORDER BY e.starts_at, e.event_id LIMIT $4",
-    )
+            AND ",
+        start_is_unclaimed!("$2"),
+        " ORDER BY e.starts_at, e.event_id LIMIT $4"
+    ))
     .bind(guild)
     .bind(format_iso_ms(now))
     .bind(format_iso_ms(latest_start.min(now.saturating_add(lead_ms))))
@@ -183,9 +213,12 @@ pub async fn set_lead_minutes(
     Ok(())
 }
 
-/// Revalidate the mirror, attendees and time at dispatch, then atomically arm a
-/// per-(guild,event) fence in the existing automation audit log. ONLY a committed
+/// Revalidate the mirror, attendees and time at dispatch, then atomically arm the
+/// fence for this start in the existing automation audit log. ONLY a committed
 /// new claim authorizes POST; an unknown commit result authorizes nothing.
+/// An event's first claim also writes its retained per-(guild,event) fact, so a
+/// version that looks for nothing else never sends for that event again. Later
+/// starts need no further slot.
 /// Serializing guild admission also makes the retained-fence cap race-safe.
 /// NULL actor and event-only target contain no member data to erase.
 /// This variant uses a supplied reference time; live dispatch must use
@@ -211,27 +244,43 @@ pub async fn begin_event_reminder_delivery_with_clock(
     lock_guild(&mut tx, guild).await?;
     let lead_ms = reminder_lead_ms(&mut *tx, guild).await?;
     let now = clock();
-    let inserted = sqlx::query(
-        "INSERT INTO automation_audit_log
+    let inserted = sqlx::query(concat!(
+        "WITH claimed AS (
+             SELECT e.guild_id, e.event_id, e.starts_at,
+                    'event:reminder:' || e.guild_id || ':' || e.event_id AS fact_id
+               FROM scheduled_events e
+              WHERE e.guild_id = $1 AND e.event_id = $2 AND e.status = 'scheduled'
+                AND e.channel_id = $3 AND e.starts_at = $4
+                AND e.starts_at > $5 AND e.starts_at <= $6 AND e.name = $7
+                AND ARRAY(SELECT r.user_id FROM event_rsvps r
+                           WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
+                             AND r.status IN ('going', 'interested')
+                           ORDER BY r.user_id LIMIT $10) = $9
+                AND (SELECT count(*) FROM event_rsvps r
+                      WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
+                        AND r.status IN ('going', 'interested')) = $11
+                AND ",
+        start_is_unclaimed!("$5"),
+        "), first AS (
+             INSERT INTO automation_audit_log
+               (id, guild_id, actor_id, action, target_key, outcome, reason, created_at)
+             SELECT fact_id, guild_id, NULL, 'rsvp.reminder_attempt', event_id,
+                    'unknown', 'delivery_pending', $5::text::timestamptz
+               FROM claimed
+              WHERE (SELECT count(*) FROM automation_audit_log
+                      WHERE guild_id = $1 AND action = 'rsvp.reminder_attempt') < $8
+             ON CONFLICT (id) DO NOTHING
+             RETURNING id
+         )
+         INSERT INTO automation_audit_log
            (id, guild_id, actor_id, action, target_key, outcome, reason, created_at)
-         SELECT 'event:reminder:' || e.guild_id || ':' || e.event_id,
-                e.guild_id, NULL, 'rsvp.reminder_attempt', e.event_id,
-                'unknown', 'delivery_pending', $5::text::timestamptz
-           FROM scheduled_events e
-          WHERE e.guild_id = $1 AND e.event_id = $2 AND e.status = 'scheduled'
-            AND e.channel_id = $3 AND e.starts_at = $4
-            AND e.starts_at > $5 AND e.starts_at <= $6 AND e.name = $7
-            AND ARRAY(SELECT r.user_id FROM event_rsvps r
-                       WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
-                         AND r.status IN ('going', 'interested')
-                       ORDER BY r.user_id LIMIT $10) = $9
-            AND (SELECT count(*) FROM event_rsvps r
-                  WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
-                    AND r.status IN ('going', 'interested')) = $11
-            AND (SELECT count(*) FROM automation_audit_log
-                  WHERE guild_id = $1 AND action = 'rsvp.reminder_attempt') < $8
-         ON CONFLICT (id) DO NOTHING",
-    )
+         SELECT fact_id || ':' || starts_at, guild_id, NULL, 'rsvp.reminder_start', event_id,
+                'claimed', NULL, $5::text::timestamptz
+           FROM claimed
+          WHERE EXISTS (SELECT 1 FROM first)
+             OR EXISTS (SELECT 1 FROM automation_audit_log d WHERE d.id = fact_id)
+         ON CONFLICT (id) DO NOTHING"
+    ))
     .bind(guild)
     .bind(&event.event_id)
     .bind(&event.channel_id)
@@ -248,4 +297,23 @@ pub async fn begin_event_reminder_delivery_with_clock(
     let admitted = inserted.rows_affected() == 1;
     tx.commit().await?;
     Ok(admitted)
+}
+
+/// Delete the start rows that no longer block anything. The ten minutes over the
+/// longest lead keep a start on record while another host's clock runs behind.
+pub async fn delete_passed_reminder_starts(
+    pool: &PgPool,
+    guild: &str,
+    now: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM automation_audit_log
+          WHERE guild_id = $1 AND action = 'rsvp.reminder_start'
+            AND created_at < $2::text::timestamptz - interval '130 minutes'",
+    )
+    .bind(guild)
+    .bind(format_iso_ms(now))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
