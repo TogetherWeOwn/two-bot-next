@@ -190,7 +190,10 @@ class Replay:
         self.bots.append(subprocess.Popen([self.spec["bot"]], env=env, stdout=log, stderr=log, cwd=self.work))
         self.starting = True
         connection = self.gateway.wait(number)
-        self.settle([connection])
+        # A replacement takes ownership even when it replaces the first of two bots.
+        self.owner = connection
+        if not self.settle():
+            raise RuntimeError(f"startup checkpoint missing for {connection.session}")
         self.starting = False
         time.sleep(1)
         return self.bots[-1], connection
@@ -208,20 +211,16 @@ class Replay:
         row = self.db.psql("SELECT session_id, seq FROM gateway_sessions ORDER BY shard_id LIMIT 1", self.name).strip()
         return tuple(row.split("|")) if row else (None, "0")
 
-    def settle(self, connections, timeout=15):
-        """Wait until the bot has stored everything sent. With two bots the row flips, so wait for quiet."""
-        if len(connections) == 1:
-            end = time.monotonic() + timeout
-            while time.monotonic() < end:
-                session, seq = self.saved()
-                if session == connections[0].session and int(seq) >= connections[0].seq:
-                    return True
-                self.alive()
-                time.sleep(0.02)
-            return False
-        time.sleep(0.25)
-        self.alive()
-        return True
+    def settle(self, timeout=15):
+        """Wait for the newest bot. Older bots need not save membership events."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            self.alive()  # May replace the owner. Its exit stays in the results.
+            session, seq = self.saved()
+            if session == self.owner.session and int(seq) >= self.owner.seq:
+                return True
+            time.sleep(0.02)
+        return False
 
     def quiet(self, roles, members):
         """Let the Discord calls an event started finish before the next event."""
@@ -264,7 +263,7 @@ class Replay:
             # Batched kinds save the cursor only at their next flush, so do not insist for them. A join must be
             # saved before the leave goes out: nobody is welcomed after they left.
             members = event[0] in ("GUILD_MEMBER_ADD", "GUILD_MEMBER_REMOVE")
-            if not self.settle([c for _, c in self.connections], timeout=15 if members else 0.5) and members:
+            if not self.settle(timeout=15 if members else 0.5) and members:
                 raise RuntimeError(f"{event[0]} was not saved in 15 s")
             self.quiet(roles, members)
 
@@ -307,8 +306,8 @@ class Replay:
                 self.stop_bot(bot)
 
     def finish(self):
-        if not self.settle([c for _, c in self.connections], 30):
-            raise RuntimeError(f"cursor stuck at {self.saved()}, sent {self.connections[0][1].seq}")
+        if not self.settle(30):
+            raise RuntimeError(f"cursor stuck at {self.saved()}, sent {self.owner.session} sequence {self.owner.seq}")
         before = None
         while (now := self.fingerprint()) != before:  # capture batches land up to five seconds later
             before = now

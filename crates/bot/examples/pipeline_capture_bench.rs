@@ -278,6 +278,10 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         .then(|| event_capture::Capture::start(GUILD, pool.clone(), drain, Default::default()))
         .unzip();
 
+    if let Some(capture) = &voice {
+        capture.follow(store.clone());
+    }
+
     let (mut messages, mut voice_presence, mut members) =
         (Family::default(), Family::default(), Family::default());
     let start = Instant::now();
