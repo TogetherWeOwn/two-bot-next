@@ -1,16 +1,24 @@
 //! Same effective-options guard as raid_list_db tests; owned schema only.
 //! The reengagement query is the inactivity selector's quiet members for one
-//! guild: row-for-row the sweep's WHERE clause, guild-scoped, read-only
+//! guild: row-for-row what `flag_inactive` selects, guild-scoped, read-only
 //! (no `member_inactive` events, no `inactive_flagged_at` projection).
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
     ConnectOptions,
 };
 use std::str::FromStr;
+use two_bot_core::analytics_family::AnalyticsCategory;
+use two_bot_core::funnel::{format_iso_millis, parse_iso_millis};
+use two_bot_core::gateway_funnel::{ActivityTouch, FunnelBatch};
+use two_bot_core::gateway_session::GatewaySession;
 use two_bot_core::inactivity::{
     parse_reengagement_csv, render_reengagement_csv, InactivityOutcome,
 };
+use two_bot_core::inactivity_store::run_sweep;
+use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_cutover::reengagement::list_reengagement;
+use two_bot_cutover::staging_migrate::MIGRATOR;
+use two_bot_testsupport::TestDatabase;
 
 fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     if url.contains(['?', '#']) {
@@ -283,4 +291,74 @@ async fn list_is_guild_scoped_selector_shaped_and_read_only() {
         .await
         .unwrap();
     admin.close().await;
+}
+
+/// The sweep flags a quiet spell once. The list hides the member while that
+/// flag is recent and shows them once it is older than the cutoff, until they
+/// are active again.
+#[tokio::test]
+async fn long_quiet_member_is_listed_after_one_flag_until_they_return() {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        eprintln!("skipping reengagement list test: TWO_TEST_DATABASE_URL not set");
+        return;
+    };
+    let database = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
+    let pool = database.pool();
+    let gateway = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+    let start = parse_iso_millis("2026-01-15T12:00:00.000Z").unwrap();
+    let day = |n: i64| format_iso_millis(start + n * 86_400_000);
+    let active = async |n: i64| {
+        let session = GatewaySession {
+            session_id: "fixture-session".into(),
+            sequence: n.unsigned_abs() + 1,
+            resume_url: "wss://gateway.discord.gg".into(),
+            updated_at_ms: start,
+        };
+        let batch = FunnelBatch {
+            activity: vec![ActivityTouch {
+                guild_id: GUILD.parse().unwrap(),
+                member_id: 100_000_000_000_000_001,
+                at: day(n),
+                family: AnalyticsCategory::Activity,
+            }],
+            ..Default::default()
+        };
+        gateway.commit_dispatch(&session, batch).await.unwrap();
+    };
+    let sweep = async |n: i64| run_sweep(pool, &day(n), 14).await.unwrap().flagged.len();
+    let listed = async |n: i64| {
+        let rows = list_reengagement(pool, GUILD, &day(n), 14).await.unwrap();
+        rows.len()
+    };
+    let flags = async || {
+        sqlx::query_as::<_, (i64, bool)>(
+            "SELECT (SELECT COUNT(*) FROM events WHERE event_type = 'member_inactive'),
+                    (SELECT inactive_flagged_at = $1::timestamptz FROM members)",
+        )
+        .bind(day(15))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let one_flag_from_day_15 = (1, true);
+
+    active(0).await;
+    assert_eq!(sweep(15).await, 1);
+    assert_eq!(flags().await, one_flag_from_day_15);
+    for n in [15, 29] {
+        assert_eq!(listed(n).await, 0, "day {n}: recent flag");
+    }
+    for n in [30, 45, 60] {
+        assert_eq!(listed(n).await, 1, "day {n}: old flag");
+        assert_eq!(sweep(n).await, 0, "day {n}: same spell");
+        assert_eq!(flags().await, one_flag_from_day_15, "day {n}");
+        assert_eq!(listed(n).await, 1, "day {n}: after the sweep");
+    }
+    active(61).await;
+    for n in [61, 75] {
+        assert_eq!(listed(n).await, 0, "day {n}: active again");
+        assert_eq!(sweep(n).await, 0, "day {n}: next spell not started");
+    }
+    assert_eq!(flags().await, one_flag_from_day_15);
+    database.close().await.unwrap();
 }
