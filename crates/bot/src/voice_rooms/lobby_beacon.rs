@@ -64,7 +64,10 @@ impl LobbyBeacons {
         let mut service = Self::new(guild, settings, pool, executor, aliases);
         service.name_policy = name_policy;
         let service = Arc::new(service);
-        service.restore().await.ok()?;
+        service
+            .restore(OffsetDateTime::now_utc().into())
+            .await
+            .ok()?;
         let weak = Arc::downgrade(&service);
         let wake = Arc::clone(&service.wake);
         tokio::spawn(async move {
@@ -103,10 +106,10 @@ impl LobbyBeacons {
         }
     }
 
-    pub async fn restore(&self) -> Result<(), sqlx::Error> {
+    /// `wall` is the time of the restart, so a card keeps the age that it really has.
+    pub async fn restore(&self, wall: Moment) -> Result<(), sqlx::Error> {
         let rows = store::load_open(&self.pool, self.guild).await?;
         let now = self.now();
-        let wall = Moment::from(OffsetDateTime::now_utc());
         let mut state = self.state();
         for row in rows {
             let age = wall.elapsed_since(row.created_at).duration();
@@ -558,7 +561,10 @@ mod tests {
             .await
             .expect("restore an unclosed receipt");
         service.state().cards.clear();
-        service.restore().await.expect("restore receipt");
+        service
+            .restore(OffsetDateTime::now_utc().into())
+            .await
+            .expect("restore receipt");
         assert!(service.state().cards[&200].card.closed.is_some());
         service.observe(&ready, &cache, || None);
         assert!(!service.state().may_send);
@@ -575,7 +581,10 @@ mod tests {
             .execute(db.pool())
             .await
             .expect("open receipt");
-        service.restore().await.expect("restore receipt");
+        service
+            .restore(OffsetDateTime::now_utc().into())
+            .await
+            .expect("restore receipt");
         let mut card = Beacon::new(200, 20, "Starter".to_owned(), service.now(), 0);
         card.published(card.render());
         service.state().cards.get_mut(&200).expect("card").card = card;
