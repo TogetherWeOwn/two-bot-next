@@ -42,7 +42,7 @@
 //! Runnable recipe (disposable test DB only, never staging/production):
 //! ```sh
 //! cargo fmt --all -- --check
-//! TWO_GATEWAY_TEST_DATABASE_URL='postgres://agent_test:@agent-testdb:5432/agent_test' \
+//! TWO_TEST_DATABASE_URL='postgres://agent_test:@agent-testdb:5432/two_bot_test_ci' \
 //!   python3 scripts/cargo_cache.py run -- test -p two-bot --bin two-bot \
 //!   --features two-bot-core/db schedule_strict_decode -- --nocapture
 //! ```

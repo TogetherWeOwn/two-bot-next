@@ -12,7 +12,7 @@
 //!    claim collision, debounce hold, REST-failure cleanup, the feed slice's
 //!    CRUD + `announcements_audit_log` journeys, and the schedule slice's
 //!    CRUD + `automation_audit_log` journeys. These run in CI via
-//!    `TWO_GATEWAY_TEST_DATABASE_URL` (same approved service as the gateway
+//!    `TWO_TEST_DATABASE_URL` (same approved service as the gateway
 //!    suite — never the runtime DATABASE_URL).
 
 #![cfg(test)]
@@ -105,7 +105,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -134,6 +134,7 @@ use two_bot_core::{
     MANAGE_EVENTS_REQUIRED, MANAGE_SERVER_REQUIRED,
 };
 use two_bot_discord::ActionExecutor;
+use two_bot_testsupport::TestDatabase;
 
 use crate::command_runtime::{
     actor_id, feed_add_options_strict, feed_remove_option_strict, router_with_commands,
@@ -3004,75 +3005,34 @@ async fn shared_runtime_routes_leveling_once_with_legacy_visibility_and_guild_fe
     db.close().await.expect("drop own disposable database");
 }
 
+/// Every test has a database of its own. The migrator locks a whole database, so tests that
+/// share one migrate one after the other.
 struct TestDb {
     pool: PgPool,
-    admin: PgPool,
-    schema: String,
+    fixture: TestDatabase,
 }
 
 impl TestDb {
     async fn new() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let url = std::env::var("TWO_GATEWAY_TEST_DATABASE_URL")
+        let url = std::env::var("TWO_TEST_DATABASE_URL")
             .expect("set the dedicated test URL; runtime DATABASE_URL is never used");
-        let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
-        let host = match url.as_str() {
-            "postgres://agent_test:@agent-testdb:5432/agent_test" => "agent-testdb",
-            "postgresql://agent_test@localhost:5432/agent_test" if ci => "localhost",
-            _ => panic!("non-test database refused"),
-        };
-        assert!(std::env::var_os("PGOPTIONS").is_none());
-        let options = PgConnectOptions::new_without_pgpass()
-            .host(host)
-            .port(5432)
-            .username("agent_test")
-            .password("")
-            .database("agent_test")
-            .ssl_mode(PgSslMode::Disable);
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
+        let migrations = sqlx::migrate!("../cutover/migrations");
+        let fixture = TestDatabase::create_with_max_connections(&url, &migrations, 1)
             .await
-            .expect("agent test database");
-        let schema = format!(
-            "sticky_test_{}_{}_{}",
-            std::process::id(),
-            now_millis_for_test(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        assert!(schema
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .expect("create isolated schema");
+            .expect("own migrated database");
+        // Some tests hold a statement up for longer than the fixture's own pool allows.
+        let options = fixture.pool().connect_options().as_ref().clone();
         let pool = PgPoolOptions::new()
             .max_connections(4)
-            .connect_with(options.options([("search_path", schema.clone())]))
+            .connect_with(options.options([("statement_timeout", "0")]))
             .await
-            .expect("scoped test pool");
-        sqlx::migrate!("../cutover/migrations")
-            .run(&pool)
-            .await
-            .expect("migrations");
-        Self {
-            pool,
-            admin,
-            schema,
-        }
+            .expect("pool on the test's own database");
+        Self { pool, fixture }
     }
 
     async fn close(self) {
         self.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .expect("drop own test schema");
-        self.admin.close().await;
+        self.fixture.close().await.expect("drop own database");
     }
 
     /// Seed a sticky row directly so `last_message_id`/`last_posted_at` are
