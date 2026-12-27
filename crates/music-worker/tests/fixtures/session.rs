@@ -1651,6 +1651,129 @@ async fn card_history_view_pages_its_songs_and_closes_with_the_queue_view() {
     assert!(shared.lock().unwrap().history.is_none());
 }
 
+/// Nine songs and a second member's request for one of them, after two skips and a Previous.
+fn replayed_session() -> Session {
+    let mut session = Session::new();
+    let requests = (1..=9).map(|n| (n, REQUESTER));
+    for (n, requester) in requests.chain([(5, OTHER_REQUESTER)]) {
+        let body = json!({"action": "enqueue", "duration_ms": 1000, "requester": requester,
+            "recording_mbid": format!("10000000-0000-4000-8000-{n:012}")});
+        session
+            .apply(serde_json::from_value(body).unwrap())
+            .unwrap();
+    }
+    for control in [Control::Skip, Control::Skip, Control::Previous] {
+        session.apply(control).unwrap();
+    }
+    session
+}
+
+const OTHER_REQUESTER: &str = "987654321098765432";
+
+/// The waiting songs as the queue command counts them, in the card's row format.
+async fn command_rows(shared: &Arc<Shared>) -> Vec<String> {
+    let status = json!({"action": "status"}).to_string();
+    let response = post(&app(shared.clone()), KEY, &status).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 8192).await;
+    let status: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+    let requesters = status["requesters"].as_array().unwrap();
+    let songs = status["upcoming"].as_array().unwrap().iter();
+    songs
+        .zip(requesters)
+        .enumerate()
+        .map(|(index, (song, requester))| {
+            let title = song.as_str().unwrap().chars().last().unwrap();
+            let requester = requester.as_str().unwrap();
+            format!("**Song {title}**\n-# `{:02}`・<@{requester}>", index + 1)
+        })
+        .collect()
+}
+
+/// The playing song's text, then every waiting row, read from each page of the published card.
+async fn card_rows(shared: &Arc<Shared>) -> (String, Vec<String>) {
+    let mut texts = Vec::new();
+    let pages = shared.lock().unwrap().queue_window(1).0;
+    for page in 1..=pages {
+        shared.lock().unwrap().queue_page = Some(page);
+        let config = CardConfig::from_env(&|key| {
+            (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
+        });
+        let client = Client::new("https://api.nntune.com", "ntk_fixture")
+            .unwrap()
+            .with_fixture(|request| {
+                let title = format!("Song {}", request.url().path().chars().last().unwrap());
+                let body = json!({ "title": title }).to_string();
+                Ok(reqwest::Response::from(axum::http::Response::new(body)))
+            });
+        let sent = Mutex::new(None);
+        now_playing::publish(
+            config.unwrap(),
+            Arc::new(client),
+            || {
+                let unsent = sent.lock().unwrap().is_none();
+                unsent.then(|| shared.lock().unwrap().card_view())
+            },
+            |body, _, _| {
+                *sent.lock().unwrap() = Some(body);
+                std::future::ready(Delivery::Delivered)
+            },
+        )
+        .await;
+        let update = sent.into_inner().unwrap().unwrap();
+        let parts = update["body"]["components"][0]["components"].as_array();
+        let content = parts.unwrap().iter().filter_map(|part| {
+            let text = part["content"].as_str()?;
+            text.contains("Song ").then(|| text.to_owned())
+        });
+        texts.extend(content);
+    }
+    (texts.remove(0), texts)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_card_numbers_waiting_songs_as_the_queue_command_does() {
+    let shared = Arc::new(shared(replayed_session(), String::new()));
+    let edits = [
+        None,
+        Some(Control::Remove { from: 2 }),
+        Some(Control::Move { from: 1, to: 7 }),
+        Some(Control::Skip),
+    ];
+    for edit in edits {
+        if let Some(edit) = edit {
+            shared.lock().unwrap().apply(edit).unwrap();
+        }
+        let (playing, rows) = card_rows(&shared).await;
+        assert_eq!(rows, command_rows(&shared).await);
+        assert!(playing.contains("-# Now playing・<@"), "{playing}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_number_read_from_the_card_removes_the_song_it_names() {
+    let shared = Arc::new(shared(replayed_session(), String::new()));
+    let (_, rows) = card_rows(&shared).await;
+    // The same recording waits twice; only the row's number tells the two apart.
+    assert_eq!(rows.iter().filter(|row| row.contains("Song 5")).count(), 2);
+    let picked = rows
+        .iter()
+        .position(|row| row.contains("Song 5") && row.contains(REQUESTER))
+        .unwrap();
+    let from = rows[picked].split('`').nth(1).unwrap().parse().unwrap();
+    let names = |rows: &[String]| -> Vec<String> {
+        let row = |row: &String| {
+            let mut parts = row.split('`');
+            format!("{:?} {:?}", parts.next(), parts.nth(1))
+        };
+        rows.iter().map(row).collect()
+    };
+    let mut expected = names(&rows);
+    expected.remove(picked);
+    let remove = Control::Remove { from };
+    shared.lock().unwrap().apply(remove).unwrap();
+    assert_eq!(names(&card_rows(&shared).await.1), expected);
+}
+
 #[test]
 fn a_replacement_player_carries_the_queue_order_position_and_pause() {
     let id = |n: u8| format!("10000000-0000-4000-8000-{n:012x}");

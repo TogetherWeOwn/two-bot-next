@@ -238,12 +238,9 @@ async fn tick_with(
 ) -> Result<(), ErrorClass> {
     let started = tokio::time::Instant::now();
     let schedule_error = run_schedule_phase(pool, rest, guild, &clock).await;
-    let reminder_error = match reminders_ready.await {
-        Some(latest_start) => remind_event_attendees(pool, rest, guild, &clock, latest_start)
-            .await
-            .err(),
-        None => None,
-    };
+    let reminder_error = remind_event_attendees(pool, rest, guild, &clock, reminders_ready.await)
+        .await
+        .err();
     let sticky_error = crate::scheduled_sticky::repost_buried(pool, rest, guild, &clock, started)
         .await
         .map_err(sticky_database)
@@ -311,24 +308,30 @@ async fn run_schedule_phase(
 }
 
 /// Event reminders share this supervised, activation-fenced ticker, but are
-/// optional one-attempt effects. Never recycle their pre-wire audit fence,
-/// including after a definitive refusal, rendering failure or lost receipt.
-/// A held send lane proves that a POST would be refused, so the fence waits for it.
+/// optional effects with one attempt per event start. Never recycle their
+/// pre-wire audit fence for a start that can still come due, including after a
+/// definitive refusal, rendering failure or lost receipt.
+/// Wait for a free send lane before claiming the start.
 async fn remind_event_attendees(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
     clock: &impl Fn() -> u64,
-    latest_start: u64,
+    latest_start: Option<u64>,
 ) -> Result<(), ErrorClass> {
     use two_bot_core::event_reminder_store::{
-        begin_event_reminder_delivery_with_clock, due_event_reminders_before,
+        begin_event_reminder_delivery_with_clock, delete_passed_reminder_starts,
+        due_event_reminders_before,
     };
 
-    for event in due_event_reminders_before(pool, guild, clock(), latest_start)
-        .await
-        .map_err(reminder_database)?
-    {
+    // Even when no reminder is ready, expire old start claims below.
+    let due = match latest_start {
+        Some(start) => due_event_reminders_before(pool, guild, clock(), start)
+            .await
+            .map_err(reminder_database)?,
+        None => Vec::new(),
+    };
+    for event in due {
         if !rest.send_lane_is_free().await {
             tracing::warn!("event reminder waits for the send lane");
             break;
@@ -372,7 +375,9 @@ async fn remind_event_attendees(
             .await
             .map_err(reminder_database)?;
     }
-    Ok(())
+    delete_passed_reminder_starts(pool, guild, clock())
+        .await
+        .map_err(reminder_database)
 }
 
 fn event_reminder_content(

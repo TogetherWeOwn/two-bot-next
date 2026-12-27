@@ -55,10 +55,11 @@ fn event(guild: &str, starts_at: u64, status: u8) -> Value {
 }
 
 /// The audit rows of one reminder that was sent.
-fn posted() -> [(String, String); 2] {
+fn posted() -> [(String, String); 3] {
     [
         ("rsvp.reminder", "posted"),
         ("rsvp.reminder_attempt", "unknown"),
+        ("rsvp.reminder_start", "claimed"),
     ]
     .map(|(action, outcome)| (action.to_owned(), outcome.to_owned()))
 }
