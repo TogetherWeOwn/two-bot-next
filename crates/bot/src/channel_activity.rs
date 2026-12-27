@@ -454,7 +454,15 @@ mod tests {
         enqueue(&capture, 0..1);
         drop(capture);
         let writer = CaptureWriter(health.clone());
-        write_batches(pool, GUILD.to_owned(), receiver, metrics::global(), writer).await;
+        let gateway = GatewaySessionStore::new(pool, GUILD.to_owned(), 0);
+        write_batches(
+            gateway,
+            GUILD.to_owned(),
+            receiver,
+            metrics::global(),
+            writer,
+        )
+        .await;
         assert!(!health.healthy());
         // The failed batch is the reason, not the writer that ends after it.
         assert!(invalidation(&logs, USER).contains(r#"reason="write_failed""#));
