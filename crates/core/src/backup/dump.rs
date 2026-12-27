@@ -670,17 +670,6 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
                         .await?;
                 }
                 restart_sequence(&mut tx, &[(table, column)], sequence, mark).await?;
-                // pg_sequences shows a restarted sequence as never used, which
-                // would hide the issued ids from the readiness probe. RESTART gave
-                // it new storage in this transaction, so this setval rolls back.
-                let state = sequence_state(&mut tx, sequence).await?;
-                if state.last_value != state.start {
-                    sqlx::query("SELECT setval($1::regclass, $2)")
-                        .bind(sequence)
-                        .bind(state.last_value - state.increment)
-                        .execute(&mut *tx)
-                        .await?;
-                }
             }
             None if mark.is_none() => {}
             None => {

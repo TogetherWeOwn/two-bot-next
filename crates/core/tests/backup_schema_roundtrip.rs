@@ -938,6 +938,16 @@ async fn sequences_verdict(pool: &PgPool, directory: &ArchiveDirectory) -> Strin
     verdict_for(&live, directory)
 }
 
+/// The same for the music sequences only. `seed` inserts explicit ids, so its other
+/// sequences pass their marks on every restore and would crowd these out of the line.
+async fn music_verdict(pool: &PgPool, directory: &ArchiveDirectory) -> String {
+    let mut live = live_sequences(&mut pool.acquire().await.unwrap()).await;
+    let rows = live.as_array_mut().unwrap();
+    rows.retain(|row| row["table"].as_str().unwrap().starts_with("music_"));
+    assert_eq!(rows.len(), 2);
+    verdict_for(&live, directory)
+}
+
 fn verdict_for(live: &Value, directory: &ArchiveDirectory) -> String {
     let path = directory.path("live-sequences.json");
     std::fs::write(&path, live.to_string()).unwrap();
@@ -1066,8 +1076,8 @@ async fn excluded_allocators_agree_across_dump_restore_and_readiness() {
     }
     assert!(restore(fresh.pool(), &unused_path).await.unwrap().ok);
     assert_eq!(excluded_next(fresh.pool()).await, [1, 1, 1]);
-    let verdict = sequences_verdict(fresh.pool(), &unused_v21).await;
-    assert!(!verdict.contains("music_"), "{verdict}");
+    let verdict = music_verdict(fresh.pool(), &unused_v21).await;
+    assert!(verdict.starts_with("PASS "), "{verdict}");
 
     // The first use after a backup makes both archives stale.
     use_music_ids(pool, 4, 5).await;
@@ -1114,12 +1124,12 @@ async fn excluded_allocators_agree_across_dump_restore_and_readiness() {
     assert!(restore(older.pool(), &used_v21_path).await.unwrap().ok);
     assert_eq!(excluded_next(older.pool()).await, [1, 1, 1]);
     // Nothing is allocated yet, but the ids below the restart are taken.
-    let verdict = sequences_verdict(fresh.pool(), &used_v21).await;
+    let verdict = music_verdict(fresh.pool(), &used_v21).await;
     for live in ["music_favorites.id (live 4", "music_playlists.id (live 5"] {
         assert!(verdict.contains(live), "{verdict}");
     }
-    let verdict = sequences_verdict(fresh.pool(), &used).await;
-    assert!(!verdict.contains("music_"), "{verdict}");
+    let verdict = music_verdict(fresh.pool(), &used).await;
+    assert!(verdict.starts_with("PASS "), "{verdict}");
 
     // A target ahead of the archive keeps its own position.
     use_music_ids(ahead.pool(), 9, 2).await;
@@ -1325,9 +1335,8 @@ async fn readiness_probe_covers_both_migration_chains_and_detects_stale_settings
     tx.rollback().await.unwrap();
     let verdict = verdict_for(&unreadable, &renewed);
     assert!(
-        verdict.ends_with(
-            ": guild_settings.cas_version (no SELECT/USAGE on public.guild_settings_cas_seq)"
-        ),
+        verdict
+            .ends_with(": guild_settings.cas_version (no SELECT on public.guild_settings_cas_seq)"),
         "{verdict}"
     );
 

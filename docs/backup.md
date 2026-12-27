@@ -539,10 +539,10 @@ archive. Take a new backup with the writers stopped.
 Restore never moves the sequences of other excluded tables. The probe accepts
 that for `gateway_onboarding_jobs.id`, because the id is not used outside the bot.
 
-`pg_sequences` shows a restarted sequence as never used until its next
-allocation. For the two music sequences and the journal, restore also records the last
-value before the restart, so the probe can compare a database that was just
-restored with an older archive.
+A restore or a rollback import sets the next id of a sequence without allocating
+it, and `pg_sequences` shows such a sequence as never used. The probe therefore
+reads each sequence itself and counts every id before the next one as issued. The
+login that runs its query needs `SELECT` on every sequence. `USAGE` is not enough.
 
 PostgreSQL behavior references:
 - [Serial/identity ownership discovery](https://www.postgresql.org/docs/16/functions-info.html)
@@ -943,8 +943,11 @@ cutover plan and gates separately; these examples are scratch-only.
 ## S6 hook (Founding Engineer)
 
 `cmd_restore` does **not** run migrations. Provision the target with the current
-`crates/cutover/migrations` schema through the separately authorized cutover path;
-backup/restore refuses a missing required table rather than migrating implicitly.
+`crates/cutover/migrations` schema through the separately authorized cutover path.
+Those migrations do not create `rollback_journal`, so also apply
+`crates/store/migrations/0406_rollback_journal.sql`, as the restore drill does.
+Backup/restore refuses a missing required table rather than migrating implicitly,
+and a v23 archive needs `rollback_journal`.
 The reader tolerates archived columns the target lacks (`dropped_columns` report,
 target types win), but it never silently drops nonempty archived legacy tables
 that have no target. Cutover execution and production restore remain separately

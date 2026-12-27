@@ -64,14 +64,17 @@ EXCLUDED_ID_USED_OUTSIDE_DATABASE = {
 }
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
 # allocators that exist, mirroring STANDALONE_SEQUENCES of the restore
-# (crates/core/src/backup/dump.rs). Also reports whether last_value is readable:
-# pg_sequences reports NULL both for "never called" and "no privilege", and
-# information_schema would leave out every table the login may not read.
+# (crates/core/src/backup/dump.rs). `last_value` is the last id that counts as
+# issued, or NULL while the sequence still stands at its start. It is read from the
+# sequence itself: pg_sequences also shows NULL after a rollback import or a restore,
+# which set the next id with is_called = false. information_schema would leave out
+# every table the login may not read.
 SEQUENCES_QUERY = """\
 SELECT coalesce(json_agg(json_build_object(
          'table', t.table_name, 'column', t.column_name, 'sequence', t.seq,
-         'last_value', s.last_value,
-         'readable', has_sequence_privilege(t.seq, 'SELECT,USAGE'))
+         'last_value', CASE WHEN p.is_called THEN p.last_value
+                            WHEN p.last_value <> s.start_value THEN p.last_value - s.increment_by END,
+         'readable', has_sequence_privilege(t.seq, 'SELECT'))
        ORDER BY t.table_name, t.column_name), '[]'::json)
 FROM (SELECT relname AS table_name, attname AS column_name,
              pg_get_serial_sequence(quote_ident(nspname) || '.' || quote_ident(relname), attname) AS seq
@@ -86,6 +89,12 @@ FROM (SELECT relname AS table_name, attname AS column_name,
            AS standalone (table_name, column_name, seq)
       WHERE to_regclass(seq) IS NOT NULL) t
 JOIN pg_sequences s ON format('%I.%I', s.schemaname, s.sequencename) = t.seq
+CROSS JOIN LATERAL (
+  SELECT (xpath('/row/last_value/text()', position))[1]::text::bigint AS last_value,
+         (xpath('/row/is_called/text()', position))[1]::text::boolean AS is_called
+  FROM (SELECT CASE WHEN has_sequence_privilege(t.seq, 'SELECT') THEN
+                 query_to_xml(format('SELECT last_value, is_called FROM %s', t.seq), false, true, '')
+               END AS position) AS state) p
 WHERE t.seq IS NOT NULL;
 """
 
@@ -338,7 +347,7 @@ def check_sequences(manifest, rows):
         if excluded and key not in EXCLUDED_ID_USED_OUTSIDE_DATABASE:
             problems.append(f"{where} (table not in the backup)")
         elif not row["readable"]:
-            problems.append(f"{where} (no SELECT/USAGE on {row['sequence']})")
+            problems.append(f"{where} (no SELECT on {row['sequence']})")
         elif excluded and used_outside and row["last_value"] is not None:
             problems.append(f"{where} (live {row['last_value']}, not in the backup, "
                             "a fresh target would reuse ids, take a new backup)")

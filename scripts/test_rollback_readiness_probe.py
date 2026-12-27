@@ -413,7 +413,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
                                "gateway_onboarding_jobs.other (table not in the backup)"),
             "unknown unused table": (live("new_table", None), "new_table.id (table not in the backup)"),
             **{f"unreadable {table}": (live(table, None, readable=False),
-                                       f"no SELECT/USAGE on public.{table}_id_seq")
+                                       f"no SELECT on public.{table}_id_seq")
                for table in (jobs, favorites, playlists)},
         }
         for label, (row, reason) in cases.items():
@@ -448,7 +448,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             "used after the backup": (22, both, [live(favorites, 5)], f"music_favorites.id (live 5 > manifest 4, {rewind})"),
             "first use after the backup": (22, both, [live(playlists, 1)],
                                            f"music_playlists.id (live 1 = manifest 1, {rewind})"),
-            "unreadable": (22, both, [live(favorites, None, readable=False)], "no SELECT/USAGE on public.music_favorites"),
+            "unreadable": (22, both, [live(favorites, None, readable=False)], "no SELECT on public.music_favorites"),
             "v21 used": (21, [], [live(favorites, 4)], "music_favorites.id (live 4, not in the backup, "
                                                        "a fresh target would reuse ids, take a new backup)"),
             "v21 never used": (21, [], [live(favorites, None), live(playlists, None)], None),
@@ -461,7 +461,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             "v23 journal first used": (23, [*both, mark(journal, 1, called=False)], [live(journal, 1)],
                                        f"rollback_journal.id (live 1 = manifest 1, {rewind})"),
             "v23 journal unreadable": (23, current, [live(journal, None, readable=False)],
-                                       "no SELECT/USAGE on public.rollback_journal_id_seq"),
+                                       "no SELECT on public.rollback_journal_id_seq"),
         }
         owned = [mark("events", 42), mark("rsvp_events", 7)]
         for label, (version, marks, rows, reason) in cases.items():
@@ -606,7 +606,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
                 {}, "sequences", "new_table.id (table not in the backup)"),
             "unreadable live sequence": (
                 lambda: self.fx.write_live([{**LIVE[0], "last_value": None, "readable": False}, LIVE[1]]),
-                {}, "sequences", "no SELECT/USAGE on public.events_id_seq"),
+                {}, "sequences", "no SELECT on public.events_id_seq"),
             "empty live result": (
                 lambda: self.fx.write_live([]), {}, "sequences", "returned no sequences"),
             "live result has the wrong shape": (
@@ -694,7 +694,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             "first use after the backup": ([mark(-1, called=False)], live(-1),
                                            "(live -1 = manifest -1, would rewind, take a new backup)"),
             "unreadable": ([mark(-5)], live(None, readable=False),
-                           "(no SELECT/USAGE on public.guild_settings_cas_seq)"),
+                           "(no SELECT on public.guild_settings_cas_seq)"),
             "missing mark": ([], live(-5), "(no manifest high-water)"),
             "legacy table mark": (None, live(-5), "(no manifest high-water)"),
         }
