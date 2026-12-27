@@ -3229,11 +3229,14 @@ async fn onboarding_queue(
                                         _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
                                         result = async {
                                             if live.ticket.await.unwrap_or(false) {
-                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await
+                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await.map(|()| true)
                                             } else {
                                                 runtime.unconfirmed_interaction(&live.interaction).await
                                             }
-                                        } => result?,
+                                        } => if !result? {
+                                            warn!(job_id = saved.id, "onboarding interaction expired before its acknowledgement; member must reselect");
+                                            return Ok(true);
+                                        },
                                     }
                                 } else {
                                     runtime.deliver(job, &saved, drain_began).await?;
@@ -3495,6 +3498,13 @@ pub(crate) struct VoiceBoot<'a> {
     pool: sqlx::PgPool,
 }
 
+#[cfg(test)]
+impl VoiceBoot<'_> {
+    pub(crate) fn pool(&self) -> &sqlx::PgPool {
+        &self.pool
+    }
+}
+
 /// Open the voice pool before constructing any voice services.
 pub(crate) async fn connect_voice_runtime(
     config: &Config,
@@ -3572,6 +3582,7 @@ pub(crate) async fn build_voice_runtime(
                 }
                 None => runtime,
             };
+            two_bot_core::database_pool::release_idle(&pool, 1);
             info!("voice rooms enabled; gateway sink attached");
             let flush = tokio::spawn(two_bot::voice_rooms::game_activity::flush_loop(
                 pool,
@@ -3582,6 +3593,7 @@ pub(crate) async fn build_voice_runtime(
         }
         Err(err) => {
             warn!(error = %err, "voice HTTP setup failed; voice rooms disabled");
+            pool.close().await;
             None
         }
     }
