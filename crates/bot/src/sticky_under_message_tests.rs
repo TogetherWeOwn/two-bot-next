@@ -1753,6 +1753,17 @@ async fn a_repost_without_a_turn_is_made_once_when_the_lane_is_free() {
 async fn a_lane_that_stays_busy_is_asked_again_every_five_seconds() {
     fixture(|db| {
         Box::pin(async move {
+            sqlx::raw_sql(
+                "CREATE FUNCTION slow_release() RETURNS trigger AS $$
+                 BEGIN PERFORM pg_sleep(0.150); RETURN NEW; END; $$ LANGUAGE plpgsql;
+                 CREATE TRIGGER slow_release BEFORE UPDATE ON sticky_messages FOR EACH ROW
+                 WHEN (OLD.claim_token IS NOT NULL AND NEW.claim_token IS NULL
+                       AND NEW.last_message_id IS NOT DISTINCT FROM OLD.last_message_id)
+                 EXECUTE FUNCTION slow_release();",
+            )
+            .execute(db.pool())
+            .await
+            .expect("slow the claim release so overlapping waits are observable");
             let discord = Discord::start(FirstPost::Confirm, Cleanup::Deleted).await;
             let (quiet, other_call) = NoTurn::for_the_repost(&discord, db.pool()).await;
             let mut members = JoinSet::new();
