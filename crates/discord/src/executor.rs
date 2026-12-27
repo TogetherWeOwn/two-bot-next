@@ -4375,7 +4375,7 @@ impl ActionExecutor {
     }
 
     /// [`Self::retry_admission_blocked`] with the caller's budget and backoff.
-    async fn retry_admission_blocked_before<T, F, Fut>(
+    pub(crate) async fn retry_admission_blocked_before<T, F, Fut>(
         &self,
         deadline: Instant,
         sleep: Duration,

@@ -4211,8 +4211,8 @@ not expire or clear on process restart.
 The paced floor is 110 ms (kick floor 350 ms). Sticky message POST and interaction
 callback/edit use single five-second attempts without that pacing path; a sticky
 POST that provably left nothing in the channel releases its claim so later message
-activity can try again. A lane refusal is such a proof, and the sticky first waits up
-to 2.5 seconds for the lane.
+activity can try again. A lane refusal is such a proof. The sticky first waits up to
+2.5 seconds for the lane, and then tries again every five seconds without new activity.
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 
