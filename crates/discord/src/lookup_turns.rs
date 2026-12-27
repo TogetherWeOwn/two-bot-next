@@ -50,6 +50,9 @@ pub(crate) struct LookupTurns {
     turn: Arc<tokio::sync::Mutex<()>>,
     /// How many lookups have ended.
     ended: AtomicU64,
+    /// Each gateway startup call holds a read guard even between admission
+    /// polls. A website job only probes the lock and never joins the queue.
+    bootstrap: tokio::sync::RwLock<()>,
 }
 
 impl LookupTurns {
@@ -59,6 +62,14 @@ impl LookupTurns {
             LazyLock::new(Mutex::default);
         let mut hosts = HOSTS.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(hosts.entry(host.to_owned()).or_default())
+    }
+
+    pub(crate) async fn bootstrap(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.bootstrap.read().await
+    }
+
+    pub(crate) fn bootstrap_pending(&self) -> bool {
+        self.bootstrap.try_write().is_err()
     }
 
     /// Wait up to `wait` for a turn. A call that may not wait once it is authorized takes it
@@ -89,13 +100,13 @@ impl LookupTurns {
     }
 
     /// Any other call. If a lookup kept it from the lane, it waits up to `wait` for its turn.
-    pub(crate) async fn call<F>(
+    pub(crate) async fn call<F, T>(
         &self,
         wait: Duration,
         attempt: impl Fn() -> F,
-    ) -> Result<(RawResponse, bool), DiscordError>
+    ) -> Result<(RawResponse, T), DiscordError>
     where
-        F: Future<Output = Result<(RawResponse, bool), DiscordError>>,
+        F: Future<Output = Result<(RawResponse, T), DiscordError>>,
     {
         let ended = self.ended.load(Ordering::SeqCst);
         let sent = attempt().await;

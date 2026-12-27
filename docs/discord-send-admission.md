@@ -276,26 +276,25 @@ the lease activates on its own once the migration lands. Fence the production
 live sender.
 
 <a id="boot-window"></a>
-**Boot window.** The gateway's bootstrap reads (`GET /oauth2/applications/@me`,
-`GET /guilds/{id}`) and the boot registry publish race the supervised jobs'
-first reads for this single-flight lane, and a predecessor killed mid-request
-leaves its occupancy for up to the lease. A refusal there fails the gateway,
-which lingers 15 s (the startup linger) and exits for a container restart (October 2026: three to four
-starts and a 92-139 s staging redeploy; `custom_commands_init_failed` after every
-deploy). For `BOOT_WINDOW_MS` (120 s) after an executor is built,
-`current_application_id`, `guild_name` and `publish_guild_commands` therefore
-re-attempt **only** a pre-wire `Blocked` refusal (the publish only on its first
-send: a retry after its own 429/5xx re-checks admission once and refuses), polling every
-`BOOT_BLOCKED_RETRY_SLEEP_MS` (250 ms) for up to `BOOT_ADMISSION_BUDGET_MS`
-(65 s, just above the 60 s lease so a dead holder always clears inside the wait).
-If a lookup about the bot's servers has the lane, the two reads queue behind it instead of
-polling. That wait counts toward the 65 s and not toward the 5 s of the read.
-A `Blocked` attempt never reached the wire, so nothing is resent and the lease
-argument above is untouched; every other error returns at once, and past the
-window every caller gets the single bounded attempt as before. An indefinite
-hold never clears, so it now fails after the wait instead of after the first
-refusal; a finite cooldown clears when it expires, inside the wait if it is shorter
-than the budget.
+**Boot window.** During the first 120 s after an executor starts
+(`BOOT_WINDOW_MS`), the gateway's `current_application_id`, `guild_name` and
+`publish_guild_commands` wait for the send lane. The counter and rank roster
+pages, rank guild read and scheduled events read opt into the same wait.
+Each read or publish gets up to 65 s (`BOOT_ADMISSION_BUDGET_MS`) to outlast
+a dead predecessor's 60 s lease. The three website jobs have a 120 s timeout
+for the whole run.
+
+Only a `Blocked` refusal before the first send qualifies. The executor polls
+every 250 ms (`BOOT_BLOCKED_RETRY_SLEEP_MS`). A waiting job stays out of the
+lookup queue and yields to pending gateway calls, including a publish between
+roster pages. Gateway reads can queue behind a server lookup. That wait counts
+toward the 65 s budget and leaves the read its own 5 s.
+
+Each roster page still sends at most one request. A retry after a Discord
+response follows the caller's usual policy. The boot wait never restarts after
+a 429 or 5xx. Outside the window, all calls use their usual limits. Ordinary
+`get_json` calls, including emergency quarantine and onboarding, keep those
+limits even during boot.
 
 Indefinite holds require explicitly authorized reconciliation. There is
 intentionally no startup reset or "force send" switch. Before any manual

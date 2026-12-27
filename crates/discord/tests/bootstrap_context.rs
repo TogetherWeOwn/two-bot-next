@@ -1,6 +1,6 @@
 //! Custom-command bootstrap metadata reads over the shared REST executor.
 //! All traffic stays on the existing loopback-only MockRest; no gateway,
-//! database, live Discord, or command publication is involved.
+//! database or live Discord is involved.
 //! Also: a lookup about the bot's servers must not cost other calls their turn.
 
 #[allow(dead_code)]
@@ -233,6 +233,54 @@ async fn boot_reads_wait_out_a_held_lane_instead_of_failing_the_gateway() {
     mock.shutdown().await;
 }
 
+const FIRST_PAGE: &str = "/guilds/2222/members?after=0&limit=1000";
+
+#[tokio::test]
+async fn job_read_waits_out_a_held_lane() {
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!([]))).await;
+    let (executor, _) = governed_executor(&mock, 6);
+    let events = executor
+        .get_job_json_by(
+            "/guilds/2222/scheduled-events?with_user_count=true",
+            executor.boot_lane_deadline(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(events, Some((json!([]), 2)));
+    assert_eq!(mock.requests().len(), 1);
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_roster_page_waits_for_a_held_lane() {
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!([]))).await;
+    let (executor, _) = governed_executor(&mock, 6);
+    let page = executor
+        .get_job_json_once_by(FIRST_PAGE, executor.boot_lane_deadline())
+        .await
+        .unwrap();
+    assert_eq!(page.unwrap().0, json!([]));
+    assert_eq!(mock.requests().len(), 1);
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn roster_waits_before_the_send_but_never_repeats_a_503() {
+    let mock = MockRest::start(
+        vec![ScriptedResponse::status(503)],
+        ScriptedResponse::json(200, json!([])),
+    )
+    .await;
+    let (executor, _) = governed_executor(&mock, 1);
+    let error = executor
+        .get_job_json_once_by(FIRST_PAGE, executor.boot_lane_deadline())
+        .await
+        .unwrap_err();
+    assert_eq!(error.cause(), "unavailable");
+    assert_eq!(mock.requests().len(), 1);
+    mock.shutdown().await;
+}
+
 /// The first retention run asks for this list while other reads hold the lane.
 #[tokio::test]
 async fn the_server_list_waits_for_a_held_lane_but_not_for_long() {
@@ -337,6 +385,77 @@ fn two_clients(mock: &MockRest) -> (ActionExecutor, ActionExecutor, Arc<AtomicBo
         ActionExecutor::with_admission(TOKEN.to_owned(), Some(mock.origin()), lane).unwrap()
     };
     (client(), client(), taken)
+}
+
+#[tokio::test]
+async fn a_waiting_first_page_lets_the_gateway_finish_its_lookups() {
+    let _ = two_bot_testsupport::rustls_provider().install_default();
+    let (mock, gate) = MockRest::start_gated(
+        vec![ScriptedResponse::json(
+            200,
+            json!({"id": APP_ID.to_string()}),
+        )],
+        ScriptedResponse::json(200, json!({"id": GUILD_ID.to_string(), "name": "TWO"})),
+    )
+    .await;
+    let (gateway, jobs, _) = two_clients(&mock);
+    let start = async {
+        gateway.current_application_id().await.unwrap();
+        gateway.guild_name(GUILD_ID).await.unwrap();
+    };
+    let page = async {
+        gate.wait_for_request().await;
+        let read = jobs.get_job_json_once_by(FIRST_PAGE, jobs.boot_lane_deadline());
+        tokio::pin!(read);
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut read)
+            .await
+            .is_err());
+        gate.release();
+        read.await.unwrap().unwrap();
+    };
+    tokio::join!(start, page);
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            APPLICATION_PATH,
+            GUILD_PATH,
+            &format!("/api/v10{FIRST_PAGE}")
+        ]
+    );
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_gateway_publishes_between_roster_pages() {
+    let _ = two_bot_testsupport::rustls_provider().install_default();
+    let (mock, gate) = MockRest::start_gated(
+        vec![ScriptedResponse::json(200, json!([]))],
+        ScriptedResponse::json(200, json!([])),
+    )
+    .await;
+    let (gateway, jobs, _) = two_clients(&mock);
+    let scan = async {
+        for after in [0, 1000, 2000] {
+            let path = format!("/guilds/2222/members?limit=1000&after={after}");
+            jobs.get_job_json_once_by(&path, jobs.boot_lane_deadline())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    };
+    let publish = async {
+        gate.wait_for_request().await;
+        gate.release();
+        gateway
+            .publish_guild_commands(APP_ID, GUILD_ID, &[])
+            .await
+            .unwrap();
+    };
+    tokio::join!(scan, publish);
+    let methods: Vec<_> = mock.requests().into_iter().map(|r| r.method).collect();
+    assert_eq!(methods, ["GET", "PUT", "GET", "GET"]);
+    mock.shutdown().await;
 }
 
 async fn create(tickets: &ActionExecutor) -> Result<String, DiscordError> {
