@@ -1,6 +1,7 @@
 //! Store-boundary acceptance: mutate independently BETWEEN selection and claim.
 //! These tests reject stale-snapshot admission, per-event-only capacity locking,
 //! expiring retained facts, and off-by-one admission at the lifetime guild cap.
+//! They also reject a missed or repeated reminder when an event moves.
 
 #![cfg(test)]
 
@@ -130,6 +131,220 @@ async fn dispatch_time_expiry_and_outside_window_are_rejected_without_audit() {
         audits(db.pool(), GUILD, E1).await,
         [pending_attempt(GUILD, E1)]
     );
+    db.close().await.expect("verified teardown");
+}
+
+const WEEK: u64 = 7 * 86_400_000;
+
+async fn move_event(pool: &PgPool, guild: &str, start: u64, now: u64) {
+    let mut moved = event(E1, "Games night");
+    moved.starts_at = format_iso_ms(start);
+    assert!(replace_events(pool, guild, &format_iso_ms(now), &[moved])
+        .await
+        .expect("move the mirrored event")
+        .is_none());
+}
+
+async fn count_starts(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM automation_audit_log WHERE action = 'rsvp.reminder_start'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("count starts on record")
+}
+
+/// Every order of four moves and checks.
+#[tokio::test]
+async fn event_reminder_goes_out_before_each_start() {
+    let db = required_fixture().await;
+    let pool = db.pool();
+    for order in 0..16_u64 {
+        let guild = (1_546_451_670_500_660_000 + order).to_string();
+        let (mut now, mut start, mut owed) = (T0, START, true);
+        move_event(pool, &guild, start, now).await;
+        rsvp(pool, &guild, E1, U1, RsvpStatus::Going).await;
+        for step in 0..4 {
+            if (order >> step) & 1 == 0 {
+                now += 1_000;
+                start += WEEK;
+                owed = true;
+                move_event(pool, &guild, start, now).await;
+                continue;
+            }
+            now = start - 600_000;
+            let mut sent = false;
+            for due in due_event_reminders(pool, &guild, now).await.unwrap() {
+                sent |= begin_event_reminder_delivery(pool, &guild, &due, now)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(sent, owed, "order {order:04b}, step {step}");
+            owed = false;
+        }
+    }
+    db.close().await.expect("verified teardown");
+}
+
+/// No claim here is followed by a post, as after a crash.
+#[tokio::test]
+async fn moved_event_admits_one_claim_per_start_and_never_reopens_an_old_one() {
+    let db = required_fixture().await;
+    let pool = db.pool();
+    seed_one(pool).await;
+    let first = candidate(pool, GUILD).await;
+    assert!(begin_event_reminder_delivery(pool, GUILD, &first, T0)
+        .await
+        .unwrap());
+
+    let next = START + WEEK;
+    let mut now = next - 900_000;
+    for start in [next, next + 300_000] {
+        move_event(pool, GUILD, start, now).await;
+        assert!(!begin_event_reminder_delivery(pool, GUILD, &first, now)
+            .await
+            .unwrap());
+        let mut due = due_event_reminders(pool, GUILD, now).await.unwrap();
+        let due = Arc::new(due.pop().expect("the new start is due"));
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut claims = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let peer = db.independent_pool().await.unwrap();
+            let (due, barrier) = (due.clone(), barrier.clone());
+            claims.spawn(async move {
+                barrier.wait().await;
+                begin_event_reminder_delivery(&peer, GUILD, &due, now)
+                    .await
+                    .unwrap()
+            });
+        }
+        let won = claims.join_all().await.into_iter().filter(|won| *won);
+        assert_eq!(won.count(), 1, "one winner for {start}");
+        now += 300_000;
+    }
+
+    move_event(pool, GUILD, next, now).await;
+    let due = due_event_reminders(pool, GUILD, now).await.unwrap();
+    assert!(due.is_empty(), "moving back does not send again");
+    assert_eq!(audits(pool, GUILD, E1).await, [pending_attempt(GUILD, E1)]);
+    db.close().await.expect("verified teardown");
+}
+
+#[tokio::test]
+async fn late_uncertain_result_neither_blocks_the_new_start_nor_retries_the_old() {
+    let db = required_fixture().await;
+    let pool = db.pool();
+    seed_one(pool).await;
+    let sent = ScriptedResponse::json(200, json!({"id": "9001"}));
+    let (mock, gate) = MockRest::start_gated(vec![sent.clone().truncated_body()], sent).await;
+    let first = tokio::spawn({
+        let (pool, rest) = (db.independent_pool().await.unwrap(), executor(&mock));
+        async move { tick(&pool, &rest, GUILD, || T0).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), gate.wait_for_request())
+        .await
+        .expect("the first reminder is on the wire");
+
+    let rest = executor(&mock);
+    let later = START + 300_000;
+    move_event(pool, GUILD, later, T0 + 1).await;
+    successful_tick(pool, &rest, GUILD, T0 + 2).await;
+    assert_eq!(posts(&mock).len(), 1, "the new start is not due yet");
+    successful_tick(pool, &rest, GUILD, later - 600_000).await;
+    assert_eq!(posts(&mock).len(), 2, "one reminder for the new start");
+
+    gate.release();
+    first.await.expect("worker joined").expect("late result");
+    successful_tick(pool, &rest, GUILD, later - 599_000).await;
+    move_event(pool, GUILD, START, later - 598_000).await;
+    successful_tick(pool, &rest, GUILD, later - 597_000).await;
+    assert_eq!(posts(&mock).len(), 2, "no start is reminded twice");
+    let mut outcomes: Vec<String> = audits(pool, GUILD, E1)
+        .await
+        .into_iter()
+        .map(|row| row.outcome)
+        .collect();
+    outcomes.sort();
+    assert_eq!(outcomes, ["delivery_uncertain", "posted", "unknown"]);
+    mock.shutdown().await;
+    db.close().await.expect("verified teardown");
+}
+
+#[tokio::test]
+async fn attempt_without_its_start_on_record_blocks_every_start_for_two_hours() {
+    let db = required_fixture().await;
+    let pool = db.pool();
+    seed_one(pool).await;
+    let first = candidate(pool, GUILD).await;
+    assert!(begin_event_reminder_delivery(pool, GUILD, &first, T0)
+        .await
+        .unwrap());
+    move_event(pool, GUILD, START + 300_000, START - 600_000).await;
+    let mut due = due_event_reminders(pool, GUILD, START - 600_000)
+        .await
+        .unwrap();
+    let mut due = due.pop().expect("a start on record blocks no other");
+    sqlx::query("DELETE FROM automation_audit_log WHERE action = 'rsvp.reminder_start'")
+        .execute(pool)
+        .await
+        .expect("leave what an older version leaves");
+
+    let two_hours = T0 + 120 * 60_000;
+    for (now, owed) in [
+        (START - 600_000, false),
+        (two_hours - 1, false),
+        (two_hours, true),
+    ] {
+        due.starts_at = format_iso_ms(now + 600_000);
+        move_event(pool, GUILD, now + 600_000, now).await;
+        let selected = due_event_reminders(pool, GUILD, now).await.unwrap();
+        assert_eq!(selected.len(), usize::from(owed), "selection at {now}");
+        assert_eq!(
+            begin_event_reminder_delivery(pool, GUILD, &due, now)
+                .await
+                .unwrap(),
+            owed,
+            "admission at {now}"
+        );
+    }
+    db.close().await.expect("verified teardown");
+}
+
+#[tokio::test]
+async fn moved_event_uses_no_second_slot_and_its_starts_are_deleted() {
+    let db = required_fixture().await;
+    let pool = db.pool();
+    seed_one(pool).await;
+    seed_retained_attempts(pool, GUILD, 9999).await;
+    let mock = success_mock().await;
+    let rest = executor(&mock);
+    successful_tick(pool, &rest, GUILD, T0).await;
+    assert_eq!(count_attempts(pool, GUILD).await, 10000);
+
+    let mut moved = event(E1, "Games night");
+    moved.starts_at = format_iso_ms(START + 300_000);
+    let now = T0 + 300_000;
+    let refused = event(E2, "No slot left");
+    assert!(
+        replace_events(pool, GUILD, &format_iso_ms(now), &[moved, refused])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    rsvp(pool, GUILD, E2, U1, RsvpStatus::Going).await;
+    successful_tick(pool, &rest, GUILD, now).await;
+    let sent = posts(&mock);
+    assert_eq!(sent.len(), 2, "only the moved event is reminded");
+    assert!(sent[1]["content"].as_str().unwrap().contains("Games night"));
+    assert_eq!(count_attempts(pool, GUILD).await, 10000);
+
+    let kept = 130 * 60_000;
+    for (at, starts) in [(T0 + kept, 2), (T0 + kept + 1, 1), (now + kept + 1, 0)] {
+        successful_tick(pool, &rest, GUILD, at).await;
+        assert_eq!(count_starts(pool).await, starts, "starts on record at {at}");
+    }
+    assert_eq!(count_attempts(pool, GUILD).await, 10000);
+    mock.shutdown().await;
     db.close().await.expect("verified teardown");
 }
 
