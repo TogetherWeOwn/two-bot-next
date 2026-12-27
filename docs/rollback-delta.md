@@ -1,11 +1,12 @@
 # Next-window delta report for rollback decisions
 
-`rollback-delta` measures the full captured Next delta from the `T_f`
-baseline, read-only. It answers the cutover rollback question: how many rows were inserted or updated after `T_f`, per
-bot-owned table. It never copies rows forward and never imports anything
-back: a reverse import stays out of scope. Code:
-`crates/cutover/src/rollback_delta.rs`, CLI:
-`crates/cutover/src/bin/rollback_delta.rs`.
+`rollback-delta` reports how many rows Next inserted or updated after
+`T_f` in each measurable bot-owned table. The report and `--export` are
+read-only. `rollback-delta import` checks the file offline by default.
+With `--apply --allow-live-target`, it inserts rows that do not conflict.
+
+See `crates/cutover/src/rollback_delta.rs`, `crates/cutover/src/rollback_import.rs`,
+and `crates/cutover/src/bin/rollback_delta.rs`.
 
 ## Invocation
 
@@ -23,12 +24,114 @@ python3 scripts/cargo_cache.py run -- build -p two-bot-cutover --bin rollback-de
   > <run-scratch>/rollback-delta.json
 ```
 
-`--since` is required, RFC3339, and must not be in the future; a missing,
-malformed, or future value exits 2 with no database connection attempt.
-`TWO_DATABASE_URL` is required; no migrations are applied. Exit **0** means a
-complete summary was written; **2** means refused arguments or an export-cap
-refusal; **1** means the database could not be opened. Database errors and
-URLs are not printed.
+Reports and exports require `TWO_DATABASE_URL` and an RFC3339 timestamp
+for `--since`. A missing, malformed, or future timestamp causes exit **2**
+before the tool connects. Other invalid arguments and exports over the row
+limit also cause exit **2**. Exit **0** means success. A failed connection
+gives exit **1**. The tool runs no migrations and hides database errors and URLs.
+
+## Importing an export after a restore
+
+For a plain restore, follow
+[Restored databases](onboarding-operator-guide.md#restored-databases).
+Do not copy or export the previous database. Step 2 permits a bounded
+export only for an authorized cutover rollback. Keep it only for that
+window under the source database's retention rules.
+
+Exports preserve row IDs. On a fresh target, `events.id` resumes at its
+backup position if the archive records it. With v21 and v22 archives,
+`rollback_journal.id` starts at 1. If the bot reuses an ID, the importer
+skips the exported row.
+
+1. Stop the bot on the source database and let nobody write to it.
+2. If the frozen source is reachable and you need an export, take one
+   fresh export after all privacy actions. Follow the `--export` example
+   above with `--since` set to `T_f`. Use this file in place of older
+   exports. Read `N` on the source.
+
+   ```sql
+   SELECT last_value FROM public.rollback_journal_id_seq;
+   ```
+
+   If the source does not answer, set `N` to the highest `rollback_journal.id`
+   across all exports, or 1 if none has journal rows. If files may be
+   missing, choose a value far above that maximum. Gaps do no harm.
+3. Restore the backup into a separate database. Keep the bot off. For a
+   logical restore, set `TWO_RESTORE_URL` to a fresh, migrated database. Run
+   `two-bot restore backup.ndjson.gz --force` with your archive path.
+   An empty database without the schema fails with exit **1**.
+4. On the restored database, set the `rollback_journal.id` sequence if the
+   archive lacks its position. This includes every v21 and v22 archive.
+   After a native PostgreSQL restore, do this if any post-backup export
+   may be missing. Substitute the number from step 2 for `N`.
+
+   ```sql
+   SELECT setval('public.rollback_journal_id_seq', GREATEST(N, (SELECT last_value FROM public.rollback_journal_id_seq)), true);
+   ```
+
+5. Set `TWO_DATABASE_URL` to the restored database and
+   `TWO_PREVIOUS_DATABASE_URL` to the source. For a native restore with
+   no export to import, run the empty import in step 2 of
+   [Restored databases](onboarding-operator-guide.md#restored-databases).
+   This ends stay proofs and clears `gateway_sessions.verified_checkpoint`.
+   For every restore, complete that guide's privacy steps 3 to 5 before
+   importing any export. If you cannot read the source, keep the bot off.
+
+   `rollback-delta import` does not check opt-outs, deletion requests, or
+   erasure fences. An older export can bring back rows removed by a later
+   opt-out or erasure. Even a fresh export can restore post-backup rows
+   for a pending deletion. They remain until the bot's retention job
+   fulfills the request after startup or an operator completes that
+   pending erasure. `two-bot erase-member` defaults to a dry run.
+   Never repeat an opt-out or erasure after import. A second erasure
+   can delete new rows for a member who came back.
+
+   Never import an export taken before a later opt-out or erasure. If the
+   source is reachable, use only the fresh export from step 2 and discard
+   older ones. If only older exports exist, import one only after removing
+   the rows of every member who opted out or was erased after it was
+   taken. If you cannot tell who that is, do not import it and keep the
+   bot off.
+6. Import every required export before starting the bot. Run this for
+   each file with its own path.
+
+   ```sh
+   rollback-delta import --file rollback-rows.ndjson --apply --allow-live-target
+   ```
+
+   On exit **3**, the importer has already committed the nonconflicting
+   rows. Inspect every `divergent <table>:<key>` line and each table's
+   count. Only the first 50 keys appear. Compare the export with the
+   target for the rest.
+
+   - Stop if any `rollback_journal` or `events` row diverges. Stop on a
+     serial ID collision in any table. Keep the bot off.
+   - After step 5, accept conflicts in `steam_member_erasure_fences` and
+     `music_member_erasure_fences` if the target kept the newer cutoffs.
+   - Expect `rollback_watermarks` conflicts with multiple files after a
+     logical restore, or on the first file after a native PostgreSQL restore.
+     A skipped row leaves the target's `last_journal_id` unchanged.
+   - Any mutable row updated after `--since` can diverge.
+     `ON CONFLICT DO NOTHING` keeps the backup row and drops the update.
+     Examples include `members`, `member_levels`, `guild_settings`,
+     `gateway_sessions`, `tickets`, `giveaways`, and `scheduled_events`.
+
+   Before startup, reconcile skipped updates and every
+   [`manual-reconcile-required` table](#dispositions-for-unmeasurable-tables)
+   by hand. On a rerun, `--acknowledge-divergent` changes exit **3** to
+   **0**. It still skips conflicting rows.
+
+   After the last import and the reconciliation, run
+   `two-bot repeat-privacy` again as a dry run. Confirm **0 opt-outs** and
+   **0 requested deletions**. This check alone does not prove that an older
+   export brought nobody back. Keep the bot off unless you can verify that
+   no erased or opted-out member's data returned.
+7. Start the bot on the current version. After that, never import an
+   export into this database.
+8. If you are rolling back to an older version, do it only now. Follow
+   [Rollback](onboarding-operator-guide.md#rollback). Let the current
+   version catch up on the onboarding queue, verify that no rows remain
+   open, then switch versions.
 
 ## What the report proves
 
