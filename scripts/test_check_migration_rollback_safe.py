@@ -64,6 +64,22 @@ class Findings(unittest.TestCase):
             with self.subTest(sql=sql):
                 self.assertEqual(self.kinds(sql), [("drop", "a")])
 
+    def test_comments_in_joined_execute_text(self):
+        for expression in (
+            "'ALTER TABLE t DROP /* ' || 'old' || ' */ COLUMN a'",
+            "'ALTER TABLE t DROP /* ' || current_user || ' */ COLUMN a'",
+            "'ALTER TABLE t DROP /* old'\n' */ COLUMN a'",
+            "'ALTER TABLE t ' || 'DROP COLUMN a'",
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {expression}; END $$;"), [("drop", "a")])
+        for expression in (
+            "'SELECT 1 -- ' || 'ALTER TABLE t DROP COLUMN a'",
+            "'/* ' || 'ALTER TABLE t DROP COLUMN a' || ' */ SELECT 1'",
+        ):
+            with self.subTest(expression=expression):
+                self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {expression}; END $$;"), [])
+
     def test_real_comments_stay_ignored(self):
         drop = "ALTER TABLE t DROP COLUMN a;"
         for sql in (
