@@ -396,3 +396,42 @@ async fn onboarding_queue_old_welcome_respects_an_opt_out() {
     .await;
     bench.finish(result).await;
 }
+
+#[tokio::test]
+async fn interruption_repeated_join_at_welcome_boundary() {
+    use crate::gateway_tests::schedule::Schedule;
+
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        let mut joins = Schedule::new([JOINED_AT, JOINED_AT + 1_000]);
+        joins.repeat(1);
+        let (before, after) = joins.stop_after(2);
+        bench.world().post_delay = Duration::from_secs(30);
+        let (ws, runner) = bench.start().await;
+        for (seq, &stamp) in (2..).zip(before) {
+            bench.world().here.insert(MEMBER, stamp);
+            ws.send(join(seq, MEMBER, stamp)).await;
+            if seq == 2 {
+                wait_request(&bench.mock, "POST", WELCOMES).await;
+            }
+            super::restart::saved(&bench, seq).await;
+        }
+        runner.stop().await;
+        drop(ws);
+
+        bench.world().post_delay = Duration::ZERO;
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(4)).await;
+        assert_eq!(bench.settled(2).await, ("interrupted".into(), 1));
+        assert_eq!(bench.settled(3).await, ("completed".into(), 1));
+        for (seq, &stamp) in (5..).zip(after) {
+            ws.send(join(seq, MEMBER, stamp)).await;
+            assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+        }
+        assert_eq!(bench.welcomed(), [MEMBER]);
+        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
