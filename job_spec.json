@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-repair-two-bot-next-cb161659-a1-d246e26659c3",
+  "mode": "patch",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-repair-two-bot-next-cb161659-r1",
+  "repo": "TogetherWeOwn/two-bot-next",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "7df8c8455fe552d5953a83ed8aba0f890942526a",
+  "setup": "full",
+  "start_by": 1798367785,
+  "task": "job-repair-two-bot-next-cb161659-r1",
+  "timeout_seconds": 3600
+}
