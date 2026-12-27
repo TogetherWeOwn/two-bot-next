@@ -19,7 +19,6 @@ const QUEUE: usize = 2_048;
 const BATCH: usize = 128;
 const BATCH_LINGER: Duration = Duration::from_secs(1);
 const PROBE_RETRY: Duration = Duration::from_secs(5);
-const MAX_THREADS: usize = 1_000;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -190,7 +189,7 @@ fn project(
     let delivery = format!("activity:dispatch:{guild}:{session}:{sequence}");
     let rows = if kind == Kind::ThreadListSync {
         let Envelope { d }: Envelope<ListSync> = serde_json::from_str(text).ok()?;
-        if d.guild_id != guild || d.threads.len() > MAX_THREADS {
+        if d.guild_id != guild {
             return None;
         }
         d.threads
@@ -338,6 +337,7 @@ async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Er
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event_capture::{invalidation, tracing_capture};
 
     use futures_util::FutureExt;
     use serde_json::{json, Value};
@@ -399,6 +399,58 @@ mod tests {
         assert_eq!(rows.len(), 2);
         rows.clear();
         assert!(!receive_batch(&mut receiver, &mut rows).await);
+    }
+
+    fn thread_sync(threads: usize) -> String {
+        let threads: Vec<_> = (1..=threads)
+            .map(|id| json!({"id": id.to_string(), "owner_id": USER}))
+            .collect();
+        json!({"d": {"guild_id": GUILD, "threads": threads}}).to_string()
+    }
+
+    #[test]
+    fn a_dropped_dispatch_ends_active_capture() {
+        // Every thread of a large sync is queued. One that cannot fit is a loss.
+        let (capture, receiver) = queue(QUEUE);
+        capture.health.committed();
+        capture.observe(Kind::ThreadListSync, &thread_sync(1_001), "session", 1, 0);
+        assert_eq!(receiver.len(), 1_001);
+        assert!(capture.health().healthy());
+
+        for (threads, closed, reason) in
+            [(QUEUE + 1, false, "queue_full"), (1, true, "queue_closed")]
+        {
+            let logs = tracing_capture::Capture::default();
+            tracing::subscriber::with_default(logs.subscriber(), || {
+                let (capture, receiver) = queue(QUEUE);
+                capture.health.committed();
+                let _open = (!closed).then_some(receiver);
+                capture.observe(Kind::ThreadListSync, &thread_sync(threads), "session", 1, 0);
+                assert!(!capture.health().healthy(), "{reason}");
+            });
+            assert!(invalidation(&logs, USER)
+                .contains(&format!(r#"writer="channel_activity" reason="{reason}""#)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_ends_active_capture() {
+        let logs = tracing_capture::Capture::default();
+        let _logs = tracing::subscriber::set_default(logs.subscriber());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(1))
+            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
+            .unwrap();
+        let (capture, receiver) = queue(QUEUE);
+        let health = capture.health();
+        health.committed();
+        enqueue(&capture, 0..1);
+        drop(capture);
+        let writer = CaptureWriter(health.clone());
+        write_batches(pool, GUILD.to_owned(), receiver, metrics::global(), writer).await;
+        assert!(!health.healthy());
+        // The failed batch is the reason, not the writer that ends after it.
+        assert!(invalidation(&logs, USER).contains(r#"reason="write_failed""#));
     }
 
     #[tokio::test]

@@ -64,6 +64,7 @@ mod gateway_failure;
 mod gateway_metrics;
 mod gateway_replay;
 mod gateway_restart;
+mod gateway_rsvp;
 #[cfg(test)]
 mod gateway_tests;
 mod giveaway_runtime;
@@ -127,6 +128,7 @@ mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
+mod reaction_queue;
 mod repeat_privacy_cli;
 mod restore_drill;
 mod retention_alerts;
@@ -417,6 +419,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         match logging::time_startup("feature_pool", connect).await {
             Ok(Ok(store)) => {
                 metrics_http::register_pool(store.pool().clone());
+                two_bot_core::database_pool::release_idle(store.pool(), 2);
                 Some(store)
             }
             _ => {
@@ -1034,6 +1037,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                         membership: Some(gateway_membership),
                         fact_capture: community_jobs::CaptureSpan::global(),
+                        roster_watch: roster_watch::RosterWatch::global(),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {

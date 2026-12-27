@@ -1809,6 +1809,9 @@ impl MusicControl for SlowThenFast {
 
 #[tokio::test]
 async fn a_newer_autocomplete_replaces_the_search_still_running() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let logs = crate::tuning_test_support::Capture::default();
     let _guard = tracing::subscriber::set_default(logs.subscriber());
     let music = Arc::new(SlowThenFast(Notify::new(), Mutex::default()));
@@ -1863,7 +1866,7 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
     let records = logs.records();
     let [replaced, reply, released] = records.as_slice() else {
         panic!(
-            "expected exactly three autocomplete records, got {}",
+            "expected exactly three autocomplete records, got {}: {records:?}",
             records.len()
         );
     };
@@ -1884,6 +1887,9 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
 
 #[tokio::test(start_paused = true)]
 async fn play_autocomplete_reports_a_reply_timeout_without_logging_other_suggestions() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let logs = crate::tuning_test_support::Capture::default();
     let _guard = tracing::subscriber::set_default(logs.subscriber());
     for name in ["play", "play-next", "remove-favorite"] {
@@ -2312,4 +2318,29 @@ async fn a_live_play_the_worker_cannot_start_tells_the_member_to_try_again() {
     let (music, _) = serve("503 Service Unavailable", String::new()).await;
     let at = Invocation::default();
     assert_eq!(live_play(&music, at, MBID, false).await, LIVE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_denied_start_or_restart_tells_the_member_why_and_is_not_an_outage() {
+    for control in [
+        Control::Play(MBID.into()),
+        Control::PlayNext(MBID.into()),
+        Control::LivePlay(MBID.into(), false),
+        Control::Resume,
+        Control::Previous,
+    ] {
+        let (music, _) = serve("403 Forbidden", String::new()).await;
+        let at = Invocation::default();
+        let text = execute(&music, at, control, &mut Extras::default()).await;
+        assert_eq!(
+            text,
+            "You need to be in the voice channel and have permission to use music there."
+        );
+    }
+    let (music, _) = serve("403 Forbidden", String::new()).await;
+    let text = queue_playlist(&music, &Invocation::default(), vec![MBID.into()]).await;
+    assert_eq!(
+        text,
+        "You need to be in the voice channel and have permission to use music there."
+    );
 }

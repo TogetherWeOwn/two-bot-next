@@ -11,6 +11,7 @@ import { control, interaction, type InteractionEnv, NEEDS_HISTORY, type Press } 
 import { cardLook, lyricsPanel } from "../src/music/panel.ts";
 import worker from "../src/music/index.ts";
 import { REQUEST_ID_HEADER } from "../src/request-id.ts";
+import { discordAnswer } from "./fixtures/music-discord.ts";
 import emojis from "../src/music/emojis.json" with { type: "json" };
 
 const [GUILD, CHANNEL, OTHER, USER, APP, MESSAGE, ROLE, PRESS_ID] = ["100000000000000001", "200000000000000001", "200000000000000002",
@@ -802,12 +803,15 @@ function bot(answer: () => Response, phase = "running", running = true, stopped 
   const session = { guild: GUILD, channel: CHANNEL, identity: 1, epoch: 3, key: "ab".repeat(16), phase, cardMarker: MARKER };
   const port = { fetch: async (url: string, init: RequestInit) => (sent.push(new Request(url, init)), answer()) };
   const container = { running, getTcpPort: (number: number) => (assert.equal(number, 8080), port) };
-  const instance = Object.assign(Object.create(MusicBot.prototype), { stopped, defaultPort: 8080, ctx: { container, storage: { get: async () => session } },
+  const instance = Object.assign(Object.create(MusicBot.prototype), { stopped, defaultPort: 8080, env: { MUSIC_BOT_TOKEN_1: "token-1" },
+    ctx: { container, storage: { get: async () => session } },
     containerFetch: () => assert.fail("containerFetch would start a stopped container") }) as MusicBot;
   return { instance, sent };
 }
 
-test("MusicBot hands a press to its own epoch's running process and bounds the refusal text", async () => {
+test("MusicBot hands a press to its own epoch's running process and bounds the refusal text", async (t) => {
+  // Previous starts audio, so the player reads the presser's voice state and permission first.
+  t.mock.method(globalThis, "fetch", async (input: string | URL) => discordAnswer(input, { guild: GUILD, voice: { [USER]: CHANNEL } }));
   const applied = bot(status(204));
   assert.equal(await applied.instance.press(3, PRESS, LIVE), null);
   const [request] = applied.sent;

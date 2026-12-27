@@ -601,7 +601,7 @@ fn bounded_audit_reason(
 fn error(code: ErrorCode, message: impl Into<String>) -> ActionError {
     ActionError::new(code, message, "internal_channel_moderation")
 }
-fn definitive_database_rejection(failure: &sqlx::Error) -> bool {
+pub(crate) fn definitive_database_rejection(failure: &sqlx::Error) -> bool {
     match failure {
         sqlx::Error::Database(db) => db
             .code()
