@@ -713,14 +713,25 @@ fn members_of(removals: &str, plan: &[TablePlan]) -> String {
         for column in entry.columns.iter().filter(|name| is_identity_column(name)) {
             ids.push(format!("SELECT {column}::text FROM {}", entry.table));
         }
-        // A removal also covers rows that have the ID in another column, or in a text.
+        // A removal also covers rows that have the ID in another column, or in a text. There
+        // are many other numbers in these, so only the IDs of removed members go on. Both
+        // callers have the removals as `live`. `OFFSET 0` makes PostgreSQL hash each ID once
+        // per server, and not once per removal.
         let others = entry.columns.iter().map(String::as_str);
         let others: Vec<&str> = others
             .filter(|name| !is_identity_column(name) && *name != "guild_id")
             .collect();
         if !others.is_empty() {
             ids.push(format!(
-                "SELECT (regexp_matches(concat_ws(' ', {}), '[0-9]{{17,}}', 'g'))[1] FROM {}",
+                "SELECT id FROM (
+                     SELECT guild_id, id,
+                         sha256(convert_to(guild_id || ':' || id, 'UTF8')) AS member_key
+                     FROM (SELECT DISTINCT
+                               (regexp_matches(concat_ws(' ', {}), '[0-9]{{17,}}', 'g'))[1] AS id
+                           FROM {}) AS texts
+                     CROSS JOIN (SELECT DISTINCT guild_id FROM live) AS guilds
+                     OFFSET 0
+                 ) AS hashed JOIN live USING (guild_id, member_key)",
                 others.join(", "),
                 entry.table
             ));
