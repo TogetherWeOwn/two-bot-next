@@ -284,6 +284,7 @@ async fn rank_rescans_after_a_stale_handoff_or_a_failed_counter_tick() {
             Some(CounterRoster {
                 guild: handoff_guild.to_owned(),
                 started_at: Instant::now() - age,
+                observed_at: now_iso(),
                 generation: roster_watch.generation() + u64::from(!current_generation),
                 members: Vec::new(),
             }),

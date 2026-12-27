@@ -217,6 +217,18 @@ pub async fn write_rank_snapshot(
     observed_at: &str,
     snapshot: &CommunitySnapshot,
 ) -> Result<(), WebsiteStoreError> {
+    write_rank_snapshot_at(pool, guild_id, observed_at, observed_at, snapshot).await
+}
+
+/// Like [`write_rank_snapshot`], with a separate publication time for a live
+/// scan. Only the rank aggregates use the observation time for ordering.
+pub async fn write_rank_snapshot_at(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    observed_at: &str,
+    published_at: &str,
+    snapshot: &CommunitySnapshot,
+) -> Result<(), WebsiteStoreError> {
     if snapshot.ranked_member_count > snapshot.human_member_count {
         return Err(WebsiteStoreError::Invariant {
             ranked: snapshot.ranked_member_count,
@@ -227,7 +239,7 @@ pub async fn write_rank_snapshot(
     write_counter_tables(
         &mut tx,
         guild_id,
-        observed_at,
+        published_at,
         snapshot.human_member_count as i32,
     )
     .await?;
@@ -282,7 +294,7 @@ pub async fn write_rank_snapshot(
         .bind(guild_id)
         .bind(&member.member_id)
         .bind(member.rank_key.map(|k| k.key()))
-        .bind(observed_at)
+        .bind(published_at)
         .execute(&mut *tx)
         .await?;
     }
@@ -297,7 +309,7 @@ pub async fn write_rank_snapshot(
         )
         .bind(guild_id)
         .bind(member_id)
-        .bind(observed_at)
+        .bind(published_at)
         .execute(&mut *tx)
         .await?;
     }
