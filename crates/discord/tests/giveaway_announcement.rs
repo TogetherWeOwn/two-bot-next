@@ -12,8 +12,11 @@
 mod common;
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use common::{MockRest, RestRequest, ScriptedResponse};
@@ -66,6 +69,16 @@ impl Staff {
         sql.trim().trim_end_matches(';').replace("<guild>", GUILD)
     }
 }
+
+/// The two ways to delete a member's data.
+#[derive(Clone, Copy)]
+enum Erasure {
+    /// `/privacy delete`
+    OnRequest,
+    /// `erase-member`
+    ByOperator,
+}
+use Erasure::{ByOperator, OnRequest};
 
 /// What Discord does with one `POST`.
 #[derive(Clone, Copy)]
@@ -381,6 +394,65 @@ impl World {
         .unwrap()
     }
 
+    /// Delete the data of a member who is named in a saved draw.
+    async fn erase(&self, how: Erasure, member: u64) {
+        use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
+        let member = (FIRST_MEMBER + member).to_string();
+        assert!(self.saved().await.to_string().contains(&member));
+        match how {
+            OnRequest => {
+                request_user_deletion(self.pool(), GUILD, &member)
+                    .await
+                    .unwrap();
+                let report = run_retention(self.pool(), RetentionMode::Execute).await;
+                assert_eq!(report.unwrap().deletions_completed, 1);
+            }
+            ByOperator => {
+                let execute = ErasureMode::Execute { actor: STAFF };
+                erase_member(self.pool(), GUILD, &member, execute)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(!self.saved().await.to_string().contains(&member));
+    }
+
+    /// Run `work` until the bot sent its write number `count`. It stops there until
+    /// it is awaited again. The check comes before every step, so the bot cannot act
+    /// on the answer to that write.
+    async fn run_until_write<F: Future>(&self, count: usize, mut work: Pin<&mut F>) {
+        std::future::poll_fn(|context| {
+            if self.writes().len() >= count {
+                return Poll::Ready(());
+            }
+            let step = work.as_mut().poll(context);
+            assert!(step.is_pending(), "finished before write {count}");
+            Poll::Pending
+        })
+        .await;
+        assert_eq!(self.writes().len(), count);
+    }
+
+    /// Wait until somebody waits for a lock on `table`.
+    async fn wait_for_lock(&self, table: &str) {
+        for _ in 0..200 {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                    AND relation = $1::regclass
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+            )
+            .bind(table)
+            .fetch_one(self.pool())
+            .await
+            .unwrap();
+            if waits {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("nobody waits for {table}");
+    }
+
     async fn draws(&self, id: &str) -> Vec<store::GiveawayDrawRow> {
         store::get_draws(self.pool(), GUILD, id).await.unwrap()
     }
@@ -492,6 +564,10 @@ fn staff_command_with_id(name: &str, id: &str, interaction_id: u64) -> Interacti
 }
 
 fn staff_command(name: &str, id: &str) -> Interaction {
+    staff_command_with(name, json!([{"name": "id", "type": 3, "value": id}]))
+}
+
+fn staff_command_with(name: &str, options: Value) -> Interaction {
     serde_json::from_value(json!({
         "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
         "id": "1550102030405060870", "token": "fixture", "type": 2, "version": 1,
@@ -500,7 +576,7 @@ fn staff_command(name: &str, id: &str) -> Interaction {
         "member": {"permissions": "32", "roles": [], "deaf": false, "mute": false, "flags": 0,
             "user": {"id": STAFF, "username": "staff", "discriminator": "0"}},
         "data": {"id": "4444", "name": "giveaway", "type": 1, "options": [
-            {"name": name, "type": 1, "options": [{"name": "id", "type": 3, "value": id}]}]}
+            {"name": name, "type": 1, "options": options}]}
     }))
     .unwrap()
 }
@@ -709,6 +785,70 @@ async fn an_entrant_whose_data_is_deleted_during_the_draw_does_not_win() {
     world.close().await;
 }
 
+/// A reroll checks the entrants the same way. Here the member who leaves was to win
+/// again, to keep a seat, or to win for the first time.
+#[tokio::test]
+async fn an_entrant_whose_data_is_deleted_during_a_reroll_does_not_win() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let member = |n: u64| (FIRST_MEMBER + n).to_string();
+    for (id, winners, entrants, replaced, leaver) in [
+        ("again", 1, 1, None, member(0)),
+        ("kept", 2, 3, Some(member(0)), member(1)),
+        ("new", 1, 2, Some(member(0)), member(1)),
+    ] {
+        world.drawn(id, winners).await;
+        sqlx::query(
+            "INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, entered_at)
+             SELECT $1, $2, ($3 + n)::text, now() FROM generate_series(1, $4 - 1) AS n",
+        )
+        .bind(GUILD)
+        .bind(id)
+        .bind(FIRST_MEMBER as i64)
+        .bind(entrants)
+        .execute(world.pool())
+        .await
+        .unwrap();
+        world.discord.lock().unwrap().member_delay = Duration::ZERO;
+        assert!(world.tick().await);
+        let (posts, before) = (world.posts(), world.rest.requests().len());
+
+        world.discord.lock().unwrap().member_delay = Duration::from_secs(1);
+        let mut options = vec![json!({"name": "id", "type": 3, "value": id})];
+        options.extend(replaced.map(|user| json!({"name": "user", "type": 6, "value": user})));
+        let command = staff_command_with("reroll", json!(options));
+        let runtime = world.runtime();
+        let deletion = async {
+            let checks = || {
+                let requests = world.rest.requests();
+                let mut new = requests[before..].iter();
+                new.any(|request| request.path.contains("/members/"))
+            };
+            while !checks() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            request_user_deletion(world.pool(), GUILD, &leaver)
+                .await
+                .unwrap();
+            run_retention(world.pool(), RetentionMode::Execute)
+                .await
+                .unwrap()
+        };
+        let (_, report) = tokio::join!(runtime.command(&command), deletion);
+        assert_eq!(report.deletions_completed, 1);
+        assert!(!world.saved().await.to_string().contains(&leaver), "{id}");
+        assert_eq!(world.posts(), posts, "{id}");
+        let requests = world.rest.requests();
+        let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+        assert!(
+            reply.contains("Giveaway was not rerolled; try again."),
+            "{reply}"
+        );
+    }
+    world.close().await;
+}
+
 #[tokio::test]
 async fn a_list_longer_than_one_message_names_every_winner_once() {
     let Some(world) = World::start().await else {
@@ -767,6 +907,125 @@ async fn a_reroll_posts_only_its_own_round() {
     assert!(posts[0].contains(&both[0].seed) && posts[1].contains(&both[1].seed));
     assert!(world.announced("again").await);
     world.close().await;
+}
+
+#[tokio::test]
+async fn a_winner_who_deletes_their_data_costs_no_other_winner_their_prize() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.drawn("owed", 3).await;
+    world.script_posts([Reply::Refuse(403)]);
+    assert!(!world.tick().await);
+    assert_eq!(world.named(3), [0, 0, 0]);
+
+    // The second winner uses `/privacy delete` before Discord takes the post.
+    world.erase(OnRequest, 1).await;
+    world.pass(60).await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(3), [1, 0, 1]);
+    assert!(world.announced("owed").await);
+    world.close().await;
+}
+
+/// The bot has read the draw and edits the card when the winner's data goes.
+#[tokio::test]
+async fn a_winner_erased_before_the_claim_is_not_named() {
+    for how in [OnRequest, ByOperator] {
+        let Some(world) = World::start().await else {
+            return;
+        };
+        let runtime = world.runtime();
+        world.drawn("raced", 3).await;
+        let mut tick = Box::pin(runtime.tick(GUILD));
+        world.run_until_write(1, tick.as_mut()).await;
+        world.erase(how, 1).await;
+        assert!(tick.await.is_ok());
+        assert_eq!(world.named(4), [1, 0, 1, 0]);
+        assert!(world.announced("raced").await);
+
+        // The same in a reroll, which draws members 0, 2 and 3.
+        world
+            .run(format!(
+                "UPDATE giveaways SET winners_count = 3;
+                 INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, entered_at)
+                 SELECT '{GUILD}', 'raced', ({FIRST_MEMBER} + n)::text, now() FROM (VALUES (2), (3)) m(n)"
+            ))
+            .await;
+        let reroll = staff_command("reroll", "raced");
+        let mut reroll = Box::pin(runtime.command(&reroll));
+        world.run_until_write(3, reroll.as_mut()).await;
+        world.erase(how, 3).await;
+        reroll.await;
+        assert_eq!(world.draws("raced").await.len(), 2);
+        assert_eq!(world.named(4), [2, 0, 2, 0]);
+        assert!(world.announced("raced").await);
+        world.close().await;
+    }
+}
+
+/// The bot reaches the claim while the erasure has not finished.
+#[tokio::test]
+async fn a_claim_waits_for_an_erasure_that_is_still_running() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let runtime = world.runtime();
+    world.drawn("raced", 3).await;
+    let mut tick = Box::pin(runtime.tick(GUILD));
+    world.run_until_write(1, tick.as_mut()).await;
+    // The erasure locks its tables by name, so it has `giveaways` when it stops here.
+    let mut held = world.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE voice_rooms IN ROW EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let ((), ticked) = tokio::join!(world.erase(ByOperator, 1), async {
+        world.wait_for_lock("voice_rooms").await;
+        let release = async {
+            world.wait_for_lock("giveaways").await;
+            held.commit().await.unwrap();
+        };
+        tokio::join!(tick, release).0
+    });
+    assert!(ticked.is_ok());
+    assert_eq!(world.named(3), [1, 0, 1]);
+    world.close().await;
+}
+
+/// The first of two posts is on its way when a winner is erased. Everybody else is
+/// named once, also after a retry with the same nonce. `named` is how often the
+/// channel names the erased winner, in a post that Discord took before the erasure.
+#[tokio::test]
+async fn an_erasure_between_two_posts_moves_no_other_winner() {
+    for (how, reply, member, named) in [
+        (OnRequest, Reply::Accept, 10, 1),
+        (ByOperator, Reply::AcceptThenLose, 10, 1),
+        (OnRequest, Reply::Refuse(503), 10, 0),
+        (ByOperator, Reply::Accept, MANY - 1, 0),
+        (OnRequest, Reply::AcceptThenLose, MANY - 1, 0),
+    ] {
+        let Some(world) = World::start().await else {
+            return;
+        };
+        let runtime = world.runtime();
+        world.drawn("many", MANY).await;
+        world.script_posts([reply]);
+        let mut tick = Box::pin(runtime.tick(GUILD));
+        world.run_until_write(2, tick.as_mut()).await;
+        world.erase(how, member).await;
+        if tick.await.is_err() {
+            assert!(!world.announced("many").await);
+            world.pass(LANE_LEASE).await;
+            assert!(world.tick().await);
+        }
+        let mut expected = [1; MANY as usize];
+        expected[member as usize] = named;
+        assert_eq!(world.named(MANY), expected);
+        assert_eq!(world.posts(), 2);
+        assert!(world.announced("many").await);
+        world.close().await;
+    }
 }
 
 #[tokio::test]

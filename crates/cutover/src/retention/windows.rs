@@ -84,7 +84,11 @@ pub(super) const DETAIL: Window = Window {
 pub(super) const SAFETY_MONTHS: i32 = 36;
 
 pub(super) fn utc_month_bound(months: i32) -> String {
-    format!("((now() AT TIME ZONE 'UTC' - make_interval(months => {months})) AT TIME ZONE 'UTC')")
+    utc_month_bound_from("now()", months)
+}
+
+pub(super) fn utc_month_bound_from(clock: &str, months: i32) -> String {
+    format!("(({clock} AT TIME ZONE 'UTC' - make_interval(months => {months})) AT TIME ZONE 'UTC')")
 }
 
 // A strict comparison against a PostgreSQL timestamp (microsecond resolution)

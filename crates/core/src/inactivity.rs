@@ -57,7 +57,7 @@ pub fn parse_inactivity_days(raw: Option<&str>) -> Result<u64, InactivityGateErr
 pub struct InactivityCandidate {
     pub guild_id: String,
     pub member_id: String,
-    /// `COALESCE(last_active_at, joined_at)`: `None` when neither is known —
+    /// `GREATEST(last_active_at, joined_at)`: `None` when neither is known —
     /// SQL three-valued logic excludes such rows, and so do we.
     pub last_seen_ms: Option<i64>,
     /// `inactive_flagged_at`: `None` when never flagged.
@@ -79,8 +79,9 @@ pub fn inactivity_cutoff_ms(now_ms: i64, days: u64) -> i64 {
 
 /// Whether one member trips the sweep (legacy `flagInactive` WHERE clause):
 /// still present, not a bot, last seen before the cutoff, and either never
-/// flagged or last flagged before the cutoff (so a re-run never double-flags
-/// the same quiet spell).
+/// flagged or last flagged before the cutoff. A long quiet spell passes again
+/// once its flag is that old, so the sweep also checks that the flag is not
+/// for the current spell.
 #[must_use]
 pub fn should_flag(candidate: &InactivityCandidate, cutoff_ms: i64) -> bool {
     if candidate.is_bot || candidate.has_left {

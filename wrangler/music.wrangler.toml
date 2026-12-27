@@ -62,6 +62,8 @@ preview_urls = false
 
 [env.production.vars]
 MUSIC_POOL_SIZE = "1"
+# Discord's own answer to production's token (applications/@me). See docs/production-deploy.md.
+MUSIC_BOT_APP_1 = "1087892796129685564"
 
 [env.production.observability]
 enabled = true

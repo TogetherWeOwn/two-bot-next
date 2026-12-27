@@ -4,6 +4,7 @@
 use std::sync::Mutex as StdMutex;
 
 use serde_json::json;
+use twilight_gateway::Event;
 use two_bot_core::apply_web_contract;
 use two_bot_testsupport::TestDatabase;
 
@@ -23,12 +24,21 @@ fn truth() -> Truth {
 }
 
 async fn discord(truth: &Truth) -> MockRest {
+    discord_with(truth, |_| {}).await
+}
+
+/// `after_page` runs once Discord has read a member page, before it answers.
+async fn discord_with(
+    truth: &Truth,
+    after_page: impl Fn(&Truth) + Send + Sync + 'static,
+) -> MockRest {
     let truth = Arc::clone(truth);
     MockRest::with_responder(move |request: &RestRequest| {
         if request.path.starts_with(PAGE) {
             let page: Vec<_> = truth.lock().unwrap().iter().map(|(id, bot, roles)| {
                 json!({"user": {"id": id.to_string(), "bot": bot}, "roles": roles})
             }).collect();
+            after_page(&truth);
             return ScriptedResponse::json(200, json!(page));
         }
         if request.path.ends_with("/guilds/2222") {
@@ -132,6 +142,67 @@ async fn idle_counter_replay_matches_a_scan_every_tick() {
         let full_lane = ObservationLane::default();
         tick(Kind::Counter, &db, &full_rest, &full_lane).await;
         assert_eq!(reused, count(&db).await, "step {index}");
+    }
+    db.close().await.unwrap();
+}
+
+/// No event reports a member who leaves during an outage, so every counter tick
+/// has to look. One stale mark at the disconnect would miss the second leaver.
+#[tokio::test]
+async fn an_outage_scans_every_counter_tick_and_a_resume_restores_reuse() {
+    let Some(db) = database().await else { return };
+    let truth = truth();
+    let mock = discord(&truth).await;
+    let rest = rest(&mock);
+    let lane = ObservationLane::default();
+    let minute = Duration::from_secs(60);
+    let leave = |id: u64| truth.lock().unwrap().retain(|member| member.0 != id);
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    let humans = count(&db).await;
+
+    lane.watch.disconnected();
+    for (left, id) in [(1, 3), (2, 4)] {
+        leave(id);
+        age(&lane, minute).await;
+        tick(Kind::Counter, &db, &rest, &lane).await;
+        assert_eq!(count(&db).await, humans - left);
+        assert_eq!(scans(&mock) as i32, 1 + left);
+        tick(Kind::Rank, &db, &rest, &lane).await;
+        assert_eq!(scans(&mock) as i32, 1 + left, "rank shares the fresh scan");
+    }
+
+    lane.watch.observe(&Event::Resumed, GUILD);
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 3, "the idle fast path is back");
+    db.close().await.unwrap();
+}
+
+/// The generation is read before the first page request: a member who leaves
+/// after Discord read the page is gone from the next tick, not in 15 minutes.
+#[tokio::test]
+async fn a_change_during_a_scan_makes_the_next_tick_scan_again() {
+    let Some(db) = database().await else { return };
+    let truth = truth();
+    let lane = ObservationLane::default();
+    let watch = lane.watch;
+    let mock = discord_with(&truth, move |truth| {
+        let mut members = truth.lock().unwrap();
+        let before = members.len();
+        members.retain(|member| member.0 != 3);
+        if members.len() != before {
+            watch.mark_dirty();
+        }
+    })
+    .await;
+    let rest = rest(&mock);
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    let humans = count(&db).await;
+    for (scanned, left) in [(2, 1), (2, 1)] {
+        age(&lane, Duration::from_secs(60)).await;
+        tick(Kind::Counter, &db, &rest, &lane).await;
+        assert_eq!(scans(&mock), scanned);
+        assert_eq!(count(&db).await, humans - left);
     }
     db.close().await.unwrap();
 }
