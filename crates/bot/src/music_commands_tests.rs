@@ -2316,6 +2316,23 @@ async fn a_live_play_the_worker_cannot_start_tells_the_member_to_try_again() {
 
 #[tokio::test]
 async fn a_denied_start_or_restart_tells_the_member_why_and_is_not_an_outage() {
+    assert_start_refusal(
+        "403 Forbidden",
+        "You need to be in the voice channel and have permission to use music there.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_unverified_start_explains_the_failed_permission_check() {
+    assert_start_refusal(
+        "503 Service Unavailable\r\nx-music-permission: unverified",
+        "Discord couldn't verify your permission to use music in this voice channel. Try again.",
+    )
+    .await;
+}
+
+async fn assert_start_refusal(response: &str, expected: &str) {
     for control in [
         Control::Play(MBID.into()),
         Control::PlayNext(MBID.into()),
@@ -2323,18 +2340,12 @@ async fn a_denied_start_or_restart_tells_the_member_why_and_is_not_an_outage() {
         Control::Resume,
         Control::Previous,
     ] {
-        let (music, _) = serve("403 Forbidden", String::new()).await;
+        let (music, _) = serve(response, String::new()).await;
         let at = Invocation::default();
         let text = execute(&music, at, control, &mut Extras::default()).await;
-        assert_eq!(
-            text,
-            "You need to be in the voice channel and have permission to use music there."
-        );
+        assert_eq!(text, expected);
     }
-    let (music, _) = serve("403 Forbidden", String::new()).await;
+    let (music, _) = serve(response, String::new()).await;
     let text = queue_playlist(&music, &Invocation::default(), vec![MBID.into()]).await;
-    assert_eq!(
-        text,
-        "You need to be in the voice channel and have permission to use music there."
-    );
+    assert_eq!(text, expected);
 }
