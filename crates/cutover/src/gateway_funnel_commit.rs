@@ -111,7 +111,6 @@ struct CheckpointReply {
     previous_sequence: Option<u64>,
     failures: Vec<(i64, String)>,
     created: bool,
-    mark: Option<String>,
 }
 
 impl CheckpointReply {
@@ -442,12 +441,12 @@ impl GatewaySessionStore {
             let next = next(&row, self.shard_id);
             let request = FunnelDispatch::request(&writes);
             let reply = self
-                .write_group(&mut tx, &row, next, &cursor, request)
+                .write_group(&mut tx, &row, &next, &cursor, request)
                 .await?;
             match (reply, row.held()) {
-                (Some((reply, saved)), held) if held.is_none() || !reply.created => {
+                (Some(reply), held) if held.is_none() || !reply.created => {
                     tx.commit().await?;
-                    *row = Row::Held(saved);
+                    *row = Row::Held(next);
                     reply.warn_of_failures();
                     return Ok(receipts(&reply));
                 }
@@ -493,35 +492,27 @@ impl GatewaySessionStore {
         let next = next(&row, place);
         let request = FunnelDispatch::request(&writes);
         let reply = self
-            .write_group(&mut tx, &row, next, &cursor, request)
+            .write_group(&mut tx, &row, &next, &cursor, request)
             .await?;
-        let Some((reply, saved)) = reply else {
+        let Some(reply) = reply else {
             tx.rollback().await?;
             return Ok(vec![DispatchAction::Duplicate; sequences.len()]);
         };
         tx.commit().await?;
-        *row = Row::Held(saved);
+        *row = Row::Held(next);
         reply.warn_of_failures();
         Ok(receipts(&reply))
     }
 
-    /// Save a group in the row of `next`, if that is still as in `row`. Returns also what
-    /// the row then has, because an earlier version may have moved the position.
+    /// Save a group in the row of `next`, if that is still as in `row`.
     async fn write_group(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         row: &Row,
-        next: Held,
+        next: &Held,
         cursor: &GatewaySession,
         request: Value,
-    ) -> Result<Option<(CheckpointReply, Held)>, sqlx::Error> {
-        let sequence = i64::try_from(cursor.sequence).map_err(decode_error)?;
-        let moved = Held::saved(
-            next.place,
-            &next.session_id,
-            sequence,
-            next.trust.if_moved(),
-        );
+    ) -> Result<Option<CheckpointReply>, sqlx::Error> {
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
             "WITH gateway_funnel_input AS MATERIALIZED (
                 SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true),
@@ -532,10 +523,7 @@ impl GatewaySessionStore {
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
                 session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
                 resume_url = EXCLUDED.resume_url,
-                verified_checkpoint =
-                    CASE WHEN gateway_sessions.verified_checkpoint =
-                              gateway_sessions.session_id || ':' || gateway_sessions.seq
-                         THEN EXCLUDED.verified_checkpoint ELSE $10 END,
+                verified_checkpoint = EXCLUDED.verified_checkpoint,
                 updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
                                   THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
                                   ELSE EXCLUDED.updated_at END
@@ -544,28 +532,19 @@ impl GatewaySessionStore {
                 CASE WHEN current_setting('two_bot.gateway_funnel_lock_mode', true) = 'locked'
                      THEN nullif(current_setting('two_bot.gateway_funnel_reply', true), '') END,
                 'missing gateway funnel lock or receipt'
-             )::jsonb || jsonb_build_object('created', gateway_sessions.xmax = 0,
-                                            'mark', gateway_sessions.verified_checkpoint)",
+             )::jsonb || jsonb_build_object('created', gateway_sessions.xmax = 0)",
         )
         .bind(&self.guild_id)
         .bind(next.place)
         .bind(&cursor.session_id)
-        .bind(sequence)
+        .bind(i64::try_from(cursor.sequence).map_err(decode_error)?)
         .bind(self.resume_policy.normalize(&cursor.resume_url))
         .bind(cursor.updated_at_ms)
         .bind(sqlx::types::Json(request))
         .bind(&next.stored)
         .bind(row.stored())
-        .bind(&moved.stored)
         .fetch_optional(&mut **tx)
         .await?;
-        Ok(reply.map(|sqlx::types::Json(reply)| {
-            let saved = if reply.mark == next.stored {
-                next
-            } else {
-                moved
-            };
-            (reply, saved)
-        }))
+        Ok(reply.map(|sqlx::types::Json(reply)| reply))
     }
 }

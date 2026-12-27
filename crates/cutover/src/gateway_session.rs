@@ -68,17 +68,6 @@ enum Trust {
     Replay(u64),
 }
 
-impl Trust {
-    /// What is left once an earlier version has moved the position. That one leaves the
-    /// mark as it is, and this process did not get what came in between.
-    fn if_moved(self) -> Self {
-        match self {
-            Self::Whole => Self::Gap,
-            trust => trust,
-        }
-    }
-}
-
 /// The bot that began its session last has its row at the number of the shard. The row
 /// of a bot from before it, which may still run, is this much higher, or a multiple.
 const OLDER: i32 = 1_000_000;
@@ -641,17 +630,18 @@ impl GatewaySessionStore {
         let Some(held) = row.held() else {
             return Ok(false);
         };
-        let trust = row.trust_in(&session.session_id);
-        let next = |trust| Held::saved(held.place, &session.session_id, sequence, trust);
-        let (next, moved) = (next(trust), next(trust.if_moved()));
-        let mark: Option<Option<String>> = sqlx::query_scalar(
+        let next = Held::saved(
+            held.place,
+            &session.session_id,
+            sequence,
+            row.trust_in(&session.session_id),
+        );
+        let advanced = sqlx::query(
             "UPDATE gateway_sessions
              SET seq = $4, updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000)),
-                 verified_checkpoint =
-                     CASE WHEN verified_checkpoint = session_id || ':' || seq THEN $6 ELSE $8 END
+                 verified_checkpoint = $6
              WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq < $4
-               AND verified_checkpoint IS NOT DISTINCT FROM $7
-             RETURNING verified_checkpoint",
+               AND verified_checkpoint IS NOT DISTINCT FROM $7",
         )
         .bind(&self.guild_id)
         .bind(held.place)
@@ -660,15 +650,14 @@ impl GatewaySessionStore {
         .bind(session.updated_at_ms)
         .bind(&next.stored)
         .bind(&held.stored)
-        .bind(&moved.stored)
-        .fetch_optional(&mut *tx)
-        .await?;
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
-        let Some(mark) = mark else {
-            return Ok(false);
-        };
-        *row = Row::Held(if mark == next.stored { next } else { moved });
-        Ok(true)
+        if advanced == 1 {
+            *row = Row::Held(next);
+        }
+        Ok(advanced == 1)
     }
 
     /// Hold off erasures, to write rows that do not wait for the save of the position.
@@ -844,10 +833,9 @@ impl GatewaySessionStore {
                 sequence
             }
         };
-        let here = Held::saved(held.place, &held.session_id, sequence, held.trust);
-        if held.stored != here.stored {
-            held.trust = held.trust.if_moved();
-        }
+        // An earlier version moves the position without the mark.
+        let stored = held.stored.clone();
+        held.trust = Held::read(held.place, &held.session_id, sequence, stored, Trust::Gap).trust;
         if held.place != self.shard_id {
             // Only the newest bot saves joins and leaves. If it has ended, this one has
             // to start again and take over its session, and gets what that one missed.
