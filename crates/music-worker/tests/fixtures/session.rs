@@ -1525,6 +1525,95 @@ async fn card_caches_permanent_track_failures() {
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
+fn card_fixture() -> (Arc<CardConfig>, Arc<Client>) {
+    let config = CardConfig::from_env(&|key| {
+        (key == "MUSIC_CARD_MARKER").then(|| "abcdefghij0123456789".into())
+    })
+    .unwrap();
+    let client = Client::new("https://api.nntune.com", "ntk_fixture")
+        .unwrap()
+        .with_fixture(|_| {
+            Ok(reqwest::Response::from(axum::http::Response::new(
+                json!({"title": "Current"}).to_string(),
+            )))
+        });
+    (config, Arc::new(client))
+}
+
+#[tokio::test(start_paused = true)]
+async fn card_recheck_yields_to_stop_and_preserves_restore() {
+    let shared = Arc::new(shared(queued_session(), String::new()));
+    let router = app(shared.clone());
+    let (config, client) = card_fixture();
+    let started = tokio::time::Instant::now();
+    let ended = std::cell::RefCell::new(None);
+    let publisher = now_playing::publish(
+        config,
+        client,
+        || Some(shared.lock().unwrap().card_view()),
+        |update, revision, play| {
+            let shared = &shared;
+            let ended = &ended;
+            async move {
+                if revision == 1 && update["create"] == false {
+                    sleep(Duration::from_secs(12)).await;
+                }
+                if update["restore"].is_array() {
+                    // The Worker can hold the cancelled edit until the next retry.
+                    if started.elapsed() < Duration::from_secs(32) {
+                        return Delivery::Backoff(Duration::from_secs(1));
+                    }
+                    *ended.borrow_mut() = Some(update);
+                }
+                shared.lock().unwrap().published_card = Some((revision, play));
+                Delivery::Delivered
+            }
+        },
+    );
+    tokio::pin!(publisher);
+    assert!(timeout(Duration::from_secs(31), &mut publisher)
+        .await
+        .is_err());
+    let stop = r#"{"action":"card","button":"stop","revision":"1"}"#;
+    assert_eq!(post(&router, KEY, stop).await.unwrap().status(), 204);
+    assert!(timeout(Duration::from_secs(6), publisher).await.is_ok());
+    let update = ended.borrow();
+    let update = update.as_ref().unwrap();
+    assert_eq!(update["restore"], json!([[RECORDING, 1000]]));
+    let body = update["body"].to_string();
+    assert!(body.contains(":2:restore") && !body.contains("<@"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_button_on_an_unchanged_card_still_works_after_its_member_check_backs_off() {
+    let shared = Arc::new(shared(queued_session(), String::new()));
+    let router = app(shared.clone());
+    let (config, client) = card_fixture();
+    let started = tokio::time::Instant::now();
+    let attempts = std::cell::Cell::new(0);
+    now_playing::publish(
+        config,
+        client,
+        || {
+            let live = started.elapsed() < Duration::from_secs(40);
+            live.then(|| shared.lock().unwrap().card_view())
+        },
+        |_, revision, play| {
+            attempts.set(attempts.get() + 1);
+            std::future::ready(if attempts.get() == 2 {
+                Delivery::Backoff(Duration::from_secs(2))
+            } else {
+                shared.lock().unwrap().published_card = Some((revision, play));
+                Delivery::Delivered
+            })
+        },
+    )
+    .await;
+    assert_eq!(attempts.get(), 3);
+    let press = r#"{"action":"card","button":"pause","revision":"1"}"#;
+    assert_eq!(post(&router, KEY, press).await.unwrap().status(), 204);
+}
+
 #[tokio::test]
 async fn card_seek_buttons_move_inside_the_track_and_skip_past_its_end() {
     let shared = Arc::new(shared(Session::new(), String::new()));

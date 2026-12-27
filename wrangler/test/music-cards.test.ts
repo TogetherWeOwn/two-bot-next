@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { emojiInventory } from "../src/music/card.ts";
+import { cardUpdate, emojiInventory } from "../src/music/card.ts";
 import emojis from "../src/music/emojis.json" with { type: "json" };
 import { ENDED, ENDED_CARD_MS, GuildMusic, NOT_IN_VOICE, SETTLED_MS, STAFF_ONLY, type MusicEnv } from "../src/music/guild.ts";
 
@@ -233,6 +233,59 @@ test("an in-flight create blocks another writer and suppresses fallback after re
   assert.equal((await first).status, 409);
   assert.equal(calls.length, 1);
   assert.equal(cards()[0]?.state, "unresolved");
+});
+
+test("resending a card clears a tag an in-flight edit put back, survives repeated erasure and stops with the lease", async (t) => {
+  const erased = new Set<string>();
+  const checks: boolean[] = [];
+  let shown = "", hold: Promise<void> | undefined;
+  const { music, calls, time } = setup(t, async ({ method, body }) => {
+    await hold;
+    shown = JSON.stringify(body);
+    return method === "POST" ? Response.json(card(ID, BOT, MARKER)) : new Response(null, { status: 204 });
+  }, undefined, {
+    MUSIC_CONTROL_HMAC: "01".repeat(32),
+    TWO_BOT: { fetch: async (req: Request) => {
+      const { user_ids, refresh } = await req.json() as { user_ids: string[]; refresh?: boolean };
+      checks.push(refresh === true);
+      return Response.json(user_ids.filter((id) => !erased.has(id)));
+    } } as never,
+  });
+  const send = async (refresh = true) => {
+    const components = card(ID, BOT, MARKER).components;
+    components[0]!.components.push({ type: 10, content: `-# \`01\`・<@${ID}>\n-# \`02\`・<@${OTHER_BOT}>` } as never);
+    const body = JSON.stringify({ marker: MARKER, create: !refresh, refresh, opened_ms: time.now, body: { components }, fallback: null });
+    const update = await cardUpdate(new Request("https://music.internal/card", { method: "POST", body }));
+    assert.ok(update);
+    return (await music.publishCard(1, 1, update)).status;
+  };
+  await music.lease(GUILD, CHANNEL);
+  assert.equal(await send(false), 204);
+  assert.ok(shown.includes(`<@${ID}>`));
+
+  let land = () => {};
+  hold = new Promise((resolve) => { land = resolve; });
+  const stale = send();
+  while (calls.length < 2) await new Promise(setImmediate);
+  erased.add(ID);
+  assert.equal(await send(), 429, "a resend never overtakes the edit in flight");
+  land();
+  hold = undefined;
+  assert.equal(await stale, 204);
+  assert.ok(shown.includes(`<@${ID}>`), "the edit was checked before the erasure");
+
+  for (const gone of [ID, ID, OTHER_BOT]) {
+    erased.add(gone);
+    assert.equal(await send(), 204);
+    assert.ok(!shown.includes(`<@${ID}>`));
+    assert.equal(shown.includes(`<@${OTHER_BOT}>`), !erased.has(OTHER_BOT));
+  }
+
+  assert.deepEqual(checks, [false, true, true, true, true]);
+  const before = calls.length;
+  await music.release(1, 1);
+  assert.equal(await send(), 409);
+  assert.equal(calls.length, before, "a late resend never reaches Discord");
 });
 
 test("a card is recorded before its create, deleted by its verified ID when the lease ends, and a duplicate found by marker", async (t) => {
