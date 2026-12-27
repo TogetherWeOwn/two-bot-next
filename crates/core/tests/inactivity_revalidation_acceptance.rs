@@ -19,7 +19,7 @@
 //!
 //! Determinism without any production test seam: a fixture transaction
 //! holds `LOCK TABLE events IN SHARE MODE`. The sweep's initial `SELECT`
-//! reads only `members`, so selection completes; its per-member `LOCK
+//! only reads, so selection completes; its per-member `LOCK
 //! TABLE ... IN ROW EXCLUSIVE MODE` then blocks on `events`. The test
 //! waits until `pg_locks` shows that ungranted lock — proof the sweep has
 //! selected and is paused before its first write — then mutates the member
@@ -276,6 +276,71 @@ async fn member_flagged_after_selection_is_not_flagged_again() {
         Some(AFTER_CUTOFF),
         "the interim flag stamp is left untouched, not restamped to sweep time"
     );
+}
+
+/// A flag older than the cutoff still belongs to the current quiet spell when
+/// the member has not been seen since.
+#[tokio::test]
+async fn member_flagged_earlier_in_the_same_spell_is_not_flagged_again() {
+    let Some((pool, schema)) = test_pool("inact_reval_spell")
+        .await
+        .expect("test database setup")
+    else {
+        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_quiet_member(&pool, STALE).await;
+    let outcome_ids = run_paused_sweep(
+        &pool,
+        Some(&format!(
+            "UPDATE members SET inactive_flagged_at = '2026-08-01T00:00:00.000Z'::timestamptz
+              WHERE guild_id = '{GUILD}' AND member_id = '{STALE}'"
+        )),
+    )
+    .await;
+    let observed = observe(&pool, outcome_ids).await;
+    drop_schema(&pool, &schema).await;
+
+    assert!(observed.outcome_ids.is_empty());
+    assert_eq!(observed.events_total, 0, "no second event for one spell");
+}
+
+/// A return saved after the first flag starts a new spell. Another sweep flags
+/// that spell while this one is paused, and its flag is already older than this
+/// sweep's cutoff.
+#[tokio::test]
+async fn late_saved_return_flagged_after_selection_is_not_flagged_again() {
+    let Some((pool, schema)) = test_pool("inact_reval_return")
+        .await
+        .expect("test database setup")
+    else {
+        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
+        return;
+    };
+    let flag = |at: &str| {
+        format!(
+            "WITH event AS (
+                 INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, metadata, idempotency_key)
+                 VALUES ('member_inactive', '{STALE}', '{GUILD}', '{at}', 'job:inactivity',
+                         '{{\"thresholdDays\":14}}', '{GUILD}:{STALE}:member_inactive:{at}')
+             )
+             UPDATE members SET inactive_flagged_at = '{at}', last_active_at = '2026-07-31T23:59:00.000Z'
+              WHERE guild_id = '{GUILD}' AND member_id = '{STALE}'"
+        )
+    };
+    let other_sweep = "2026-08-20T00:00:00.000Z";
+    seed_quiet_member(&pool, STALE).await;
+    sqlx::query(sqlx::AssertSqlSafe(flag("2026-08-01T00:00:00.000Z")))
+        .execute(&pool)
+        .await
+        .expect("first flag, then the late return");
+    let outcome_ids = run_paused_sweep(&pool, Some(&flag(other_sweep))).await;
+    let observed = observe(&pool, outcome_ids).await;
+    drop_schema(&pool, &schema).await;
+
+    assert!(observed.outcome_ids.is_empty());
+    assert_eq!(observed.events_total, 2, "one event for each spell");
+    assert_eq!(observed.stale_flagged_at.as_deref(), Some(other_sweep));
 }
 
 #[tokio::test]
