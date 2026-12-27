@@ -9,7 +9,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use futures_util::future::{BoxFuture, OptionFuture, Shared};
 use futures_util::stream::FuturesUnordered;
@@ -56,9 +55,6 @@ impl Drop for RsvpPermit {
     }
 }
 
-/// Until this long before Discord forgets an old press, its acknowledgement gives way.
-const OLD_ACK_MARGIN: Duration = Duration::from_secs(2);
-
 /// When a press may be acknowledged.
 pub(crate) enum Turn {
     /// At once.
@@ -68,23 +64,25 @@ pub(crate) enum Turn {
     Old(OldTurn),
 }
 
-/// Each acknowledgement that waits for the send lane polls it, and all of them hold up
-/// the one that has it. So old ones go one at a time, and new RSVPs go first.
+/// The bot's calls share one send lane, and a new RSVP that is already acknowledged needs
+/// it to finish. So old acknowledgements go one at a time, and only while no new RSVP is
+/// unfinished. One can be on its way when a new RSVP arrives, and none follows it.
 pub(crate) struct OldTurn {
     urgent: Arc<watch::Sender<Urgent>>,
     way: GiveWay,
     queue: Arc<tokio::sync::Mutex<()>>,
-    until: Instant,
+    expires: Instant,
 }
 
 impl OldTurn {
-    /// Lasts until the guards are dropped.
+    /// Lasts until the guards are dropped. Without a turn it ends when Discord forgets the
+    /// press. The acknowledgement then fails unsent, and the member sees that.
     pub(crate) async fn take(self) -> (tokio::sync::OwnedMutexGuard<()>, Urgency) {
         let waits = Urgency::acknowledgement(&self.urgent);
         loop {
-            let _ = tokio::time::timeout_at(self.until, self.way.clear()).await;
+            let _ = tokio::time::timeout_at(self.expires, self.way.clear()).await;
             let turn = Arc::clone(&self.queue).lock_owned().await;
-            if self.way.is_clear() || Instant::now() >= self.until {
+            if self.way.is_clear() || Instant::now() >= self.expires {
                 return (turn, waits);
             }
         }
@@ -268,14 +266,14 @@ impl RsvpLines {
                     urgent: Arc::clone(&self.urgent),
                     way: GiveWay::new(self.urgent.subscribe(), member).acknowledging(),
                     queue: Arc::clone(&self.old_acks),
-                    until: expires - OLD_ACK_MARGIN,
+                    expires,
                 });
                 let acknowledgement = self.track(tokio::spawn(acknowledge(turn)));
                 let _ = self.old.send(accepted(acknowledgement, after, None));
             }
             (false, None) => {
-                let acknowledgement = self.track(tokio::spawn(acknowledge(Turn::Now)));
                 let urgent = Urgency::work(&self.urgent);
+                let acknowledgement = self.track(tokio::spawn(acknowledge(Turn::Now)));
                 let _ = self
                     .ordinary
                     .send(accepted(acknowledgement, None, Some(urgent)));

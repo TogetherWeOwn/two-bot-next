@@ -269,6 +269,7 @@ pub async fn complete_rsvp_interaction(
             Err(refusal) => (Err(refusal), None),
         };
     let embed = rsvp_reply_embed(result);
+    give_way(executor).await;
     executor
         .edit_interaction_response_embed_and_components_with_blocked_retry(
             interaction.application_id.get(),
