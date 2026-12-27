@@ -60,7 +60,8 @@ Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped w
 deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
 
 Capture also covers `room_created`, `room_renamed`, `room_deleted` and `room_peak`.
-Peaks count up to 256 eligible occupants. Opt-out removes rows attributed to the
+Peaks count up to 256 occupants. A larger room stores no peak row, and `/readyz` stops reporting
+`statbot_capture_active` until the next restart. Opt-out removes rows attributed to the
 creator or joiner. Other members' past counts remain anonymous. Room names and
 occupant lists stay out of storage, and rollbacks must preserve the 30-day sweep.
 The gated `two-bot analytics-rollup <hour|day> <RFC3339 instant>` reads one UTC
@@ -139,7 +140,9 @@ One dispatch can reach several captures:
   the lifecycle capture, or from channel activity while the lifecycle flag is off.
 - If the `TWO_EVENT_STORE_CAPTURE` writer and a raw family above ever claim the
   same dispatch, only the writer's row is stored. No dispatch does this today.
-- Poll votes that wait for a checkpoint are stored in every case.
+- Poll votes that wait for a checkpoint are stored in every case. The store
+  accepts votes only through the activity batch. A commit that offers one as a
+  direct capture fails and leaves the cursor unchanged.
 
 ### Reading `action_type`
 
