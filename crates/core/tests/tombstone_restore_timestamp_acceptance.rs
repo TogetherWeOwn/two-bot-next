@@ -5,6 +5,7 @@
 use serde_json::{json, Value};
 use two_bot_core::backup::dump_file::{
     finish_gzip, inspect_bytes, new_encoder, write_line, DUMP_TABLES, DUMP_VERSION,
+    ROWLESS_ALLOCATORS,
 };
 
 const TABLE: &str = "scheduled_events_tombstone";
@@ -39,6 +40,9 @@ fn archive(table: &str, rows: &[Value], columns: &[&str]) -> Vec<u8> {
             "kind": "manifest", "version": DUMP_VERSION,
             "createdAt": CANONICAL, "tables": tables,
             "eventsSequence": 1, "schemaMigrations": [],
+            "sequenceMarks": ROWLESS_ALLOCATORS.iter().map(|(table, column)| json!({
+                "table": table, "column": column, "lastValue": 1, "isCalled": false, "increment": 1
+            })).collect::<Vec<_>>(),
         }),
     )
     .unwrap();
