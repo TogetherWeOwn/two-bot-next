@@ -237,6 +237,11 @@ async fn run_import(args: Args) -> i32 {
                     table.table, table.inserted, table.skipped, table.left_out, table.divergent
                 );
             }
+            if rows.is_empty() {
+                eprintln!(
+                    "rollback-delta import: the file is empty, so no rows were imported. That is right only for the step after a native restore. In a rollback, export again"
+                );
+            }
             if outcome.left_out > 0 {
                 eprintln!(
                     "rollback-delta import: left out {} rows of members who were erased or opted out here after the export, or took their opt-out back. Do not add them",

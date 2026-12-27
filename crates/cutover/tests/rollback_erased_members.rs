@@ -1253,7 +1253,13 @@ async fn a_file_that_does_not_show_the_opt_in_ends_no_opt_out() {
         let named = said
             .lines()
             .any(|line| line.contains("still opted out here") && line.contains(&named));
-        if output.status.code() != Some(3) || !named {
+        // An empty file names nobody. The program says that it is empty.
+        let empty = files.iter().all(String::is_empty);
+        let wanted = if empty { Some(0) } else { Some(3) };
+        if output.status.code() != wanted
+            || named == empty
+            || said.contains("the file is empty") != empty
+        {
             problems.push(format!("{case}: {:?}, {said}", output.status.code()));
         }
         // Whoever is opted out in the file too needs no mention.
@@ -1464,6 +1470,7 @@ async fn an_empty_file_names_nobody() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{said}");
     assert!(!said.contains(ANN), "{said}");
+    assert!(said.contains("the file is empty"), "{said}");
     let trusted: i64 =
         sqlx::query_scalar("SELECT count(verified_checkpoint) FROM gateway_sessions")
             .fetch_one(run.target.pool())
