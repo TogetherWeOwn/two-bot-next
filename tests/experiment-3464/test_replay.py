@@ -35,7 +35,9 @@ class CheckpointTests(unittest.TestCase):
 
     def test_replacement_owns_checkpoint_even_in_first_slot(self):
         state = self.run_state
-        state.connections[0][0].poll.return_value = 1
+        stopped = state.connections[0][0]
+        stopped.returncode = 1
+        stopped.poll.return_value = stopped.returncode
         replacement = SimpleNamespace(session="replacement", seq=2)
         state.bots = []
         state.work = Path(".")
