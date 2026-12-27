@@ -616,8 +616,16 @@ mod tests {
         controls: Vec<Interaction>,
         delay: Duration,
     ) -> (std::collections::BTreeMap<u64, PressRecord>, Vec<Method>) {
+        press_on_lane(controls, delay, PressLane::new()).await
+    }
+
+    async fn press_on_lane(
+        controls: Vec<Interaction>,
+        delay: Duration,
+        lane: impl SendAdmission + 'static,
+    ) -> (std::collections::BTreeMap<u64, PressRecord>, Vec<Method>) {
         let (origin, mut requests, server) = discord_slow(delay).await;
-        let service = press_lobby(origin, PressLane::new());
+        let service = press_lobby(origin, lane);
         crate::voice_rooms::tests::tracing_capture::global();
         let lines = Lines::default();
         let writer = lines.clone();
@@ -811,6 +819,30 @@ mod tests {
             };
             assert_eq!(press.callbacks.len(), callbacks, "press {id}");
             assert_eq!(press.finished, finished, "press {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn both_presses_are_answered_when_the_postgres_pool_is_full() {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
+        // Two concurrent claims must share the only connection.
+        let db = two_bot_testsupport::TestDatabase::create_with_max_connections(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+            1,
+        )
+        .await
+        .expect("disposable test database");
+        let lane = two_bot_core::send_admission::PgSendAdmission::new(db.pool().clone(), "fixture")
+            .expect("shared send lane");
+        let note = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
+        let (presses, _) = press_on_lane(vec![note; 2], Duration::ZERO, lane).await;
+        db.close().await.expect("clean up fixture");
+
+        for (id, press) in &presses {
+            assert_eq!(press.callbacks.len(), 1, "press {id}: {press:?}");
+            assert_eq!(press.callbacks[0]["type"], 9, "press {id}");
+            assert_eq!(press.finished, ok(), "press {id}");
         }
     }
 
