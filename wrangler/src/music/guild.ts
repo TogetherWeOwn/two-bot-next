@@ -360,9 +360,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   #ended(identity: number, epoch: number) {
     const now = Date.now();
     this.sql.exec("UPDATE slots SET channel = NULL, expires = NULL, stopping = 0 WHERE identity = ? AND epoch = ?", identity, epoch);
+    // An older player (`holds IS NULL`) takes only the fullest save while another waits, so keep its checkpoint across a quick rollout replacement.
     this.sql.exec(`UPDATE resume SET ended = ?, due = ? WHERE identity = ? AND epoch = ? AND due IS NULL AND state IS NOT NULL AND interrupted = 1
-      AND saved > ? AND coalesce(restored, 0) <= ? AND identity <= ?`,
-      now, now + RESUME_SETTLE_MS, identity, epoch, now - RESUME_STALE_MS, now - RESUME_AGAIN_MS, poolSize(this.env));
+      AND saved > ? AND (coalesce(restored, 0) <= ? OR (holds IS NULL AND EXISTS (
+        SELECT 1 FROM resume AS other WHERE other.channel = resume.channel AND other.due IS NOT NULL AND other.ended > ?))) AND identity <= ?`,
+      now, now + RESUME_SETTLE_MS, identity, epoch, now - RESUME_STALE_MS, now - RESUME_AGAIN_MS, now - RESUME_STALE_MS, poolSize(this.env));
     // The save that counts now, also an empty one, names the older saves it holds, whose answers may have got lost.
     // One from an older player only took over the start of the one it holds.
     this.sql.exec(`DELETE FROM resume WHERE due IS NOT NULL AND NOT (identity = ? AND epoch = ?) AND json_extract(state, '$.opened_ms') IN (

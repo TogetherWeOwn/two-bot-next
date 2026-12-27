@@ -209,6 +209,8 @@ struct Session {
     opened_ms: u128,
     /// The saved queues that came back, each known by its `opened_ms`.
     restored: Vec<u64>,
+    /// The saved queues this player permanently refused, each known by its `opened_ms`.
+    refused: Vec<u64>,
     /// The saved queues still to come back, as the last request told: `opened_ms` and songs of
     /// each, and until when they can. Their songs keep their places.
     awaited: Option<(Vec<(u64, u16)>, Instant)>,
@@ -360,7 +362,9 @@ impl Session {
         let awaited: usize = waiting
             .into_iter()
             .flat_map(|(saves, _)| saves)
-            .filter(|(opened_ms, _)| !self.restored.contains(opened_ms))
+            .filter(|(opened_ms, _)| {
+                !self.restored.contains(opened_ms) && !self.refused.contains(opened_ms)
+            })
             .map(|(_, songs)| usize::from(*songs))
             .sum();
         self.queue.song_count() + awaited <= MAX_UPCOMING
@@ -385,6 +389,7 @@ impl Session {
             attribution: None,
             opened_ms: UNIX_EPOCH.elapsed().unwrap_or_default().as_millis(),
             restored: Vec::new(),
+            refused: Vec::new(),
             awaited: None,
             replaced: false,
             resumed_play: None,
@@ -430,6 +435,12 @@ impl Session {
         })
     }
 
+    fn refuse(&mut self, opened_ms: u64) {
+        if !self.refused.contains(&opened_ms) {
+            self.refused.push(opened_ms);
+        }
+    }
+
     fn restore(&mut self, resume: Resume) -> Result<(), StatusCode> {
         if self.restored.contains(&resume.opened_ms) {
             return Ok(());
@@ -442,6 +453,7 @@ impl Session {
             music_nntune::recording_id(&track).is_ok()
         };
         if !resume.queue.recordings().all(valid) {
+            self.refuse(resume.opened_ms);
             return Err(StatusCode::BAD_REQUEST);
         }
         let takes_over = self.queue.restore(resume.queue, MAX_UPCOMING);
@@ -1284,6 +1296,12 @@ fn header<T: DeserializeOwned>(request: &Request, name: &str) -> Result<Option<T
     read.transpose().map_err(|_| StatusCode::BAD_REQUEST)
 }
 
+/// The `opened_ms` of a damaged save so a refusal can still clear its reservation.
+#[derive(Deserialize)]
+struct Opened {
+    opened_ms: u64,
+}
+
 /// The saved session of the player this one replaces, as that player wrote it.
 async fn restore(
     State(shared): State<Arc<Shared>>,
@@ -1297,7 +1315,7 @@ async fn restore(
     .await
     .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
     .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    let resume = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let resume: Result<Resume, _> = serde_json::from_slice(&body);
     let mut session = shared.lock()?;
     if session.replaced {
         // After a 410 the Worker would delete the save.
@@ -1306,6 +1324,15 @@ async fn restore(
     if session.stopped {
         return Err(StatusCode::GONE);
     }
+    let resume = match resume {
+        Ok(resume) => resume,
+        Err(_) => {
+            if let Ok(opened) = serde_json::from_slice::<Opened>(&body) {
+                session.refuse(opened.opened_ms);
+            }
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    };
     session.restore(resume)?;
     if session.queue.current().is_some() {
         shared.ready.notify_one();

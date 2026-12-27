@@ -1024,3 +1024,38 @@ test("a refused queue held a song its member asked for again: one log line, and 
   await retry(1);
   assert.deepEqual([epoch(), await queue(), warned()], [3, [5, 200, 5], []]);
 });
+
+for (const [kind, corrupt] of [
+  ["bad recording", damaged],
+  ["malformed json", (body: string) => JSON.stringify({ ...JSON.parse(body), paused: "broken" })],
+] as const) {
+  test(`Previous works right after a full saved queue is permanently refused (${kind})`, async (t) => {
+    const warned = warnings(t);
+    const { faults, play, press, wait, queue, waiting, end } = room();
+    for (let n = 0; n < FULL - 1; n++) assert.equal(await play(n), 204);
+    await end(corrupt);
+    faults.push("player unreachable", "player unreachable");
+    assert.equal(await play(200), 204);
+    assert.equal(await press("skip"), 204);
+    assert.equal(await play(201), 204);
+    await wait();
+    assert.deepEqual([waiting(), await queue(), warned()], [0, [201], [RESTORE_REFUSED]]);
+    assert.equal(await press("previous"), 204);
+    assert.deepEqual(await queue(), [200, 201]);
+  });
+}
+
+test("an older player takes the fullest of two saved queues and is replaced right away: the upgrade brings all nine songs back", async () => {
+  const { faults, replace, wait, retry, queue, play, waiting, epoch, end, upgrade } = room(true);
+  const saved = await replace(8);
+  faults.push("player unreachable");
+  assert.equal(await play(200), 204);
+  await end();
+  await wait(RESUME_SETTLE_MS);
+  assert.deepEqual([epoch(), waiting(), await queue()], [3, 1, saved]);
+  await end();
+  upgrade();
+  await retry(2);
+  const back = await queue();
+  assert.deepEqual([epoch(), waiting(), back.toSorted((a, b) => a - b)], [4, 0, [...saved, 200]]);
+});
