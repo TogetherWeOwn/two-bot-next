@@ -294,7 +294,7 @@ async fn an_erased_member_stays_erased_in_any_order_of_files() {
                 ));
             }
             // A file that would bring somebody back is reported, and not only once.
-            if known && *step == "stale" && outcome.divergent == 0 {
+            if known && *step == "stale" && outcome.left_out == 0 {
                 problems.push(format!("{case}: nothing was reported"));
             }
         }
@@ -446,7 +446,43 @@ async fn an_erasure_after_the_rollback_stays() {
     let outcome = run.import(&file).await;
     assert_eq!(about(&run.target, ANN).await, BTreeMap::new());
     assert_eq!(about(&run.target, DAN).await, about(&run.live, DAN).await);
-    assert_eq!(outcome.divergent, 4, "{:?}", outcome.divergent_keys);
+    let keys = outcome.divergent_keys;
+    assert_eq!((outcome.left_out, outcome.divergent), (4, 0), "{keys:?}");
+    run.close().await;
+}
+
+/// Ann opts out on the restored database and in again. The file is from before that.
+#[tokio::test]
+async fn the_program_counts_left_out_rows_without_naming_the_member() {
+    let mut run = Rollback::new().await;
+    run.back_up().await;
+    for member in [ANN, DAN] {
+        run.messages(member, -40).await;
+        award(&run.live, member, 0).await;
+    }
+    let file = run.export().await;
+    opt_out(&run.target, GUILD, ANN).await;
+    opt_in(&run.target, ANN).await;
+    for (events, all) in [
+        (
+            "inserted 3 already present 0",
+            "applied 6 of 12 rows (0 already present",
+        ),
+        (
+            "inserted 0 already present 3",
+            "applied 0 of 12 rows (6 already present",
+        ),
+    ] {
+        let output = run.program_import(&file).await;
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{said}");
+        let events = format!("table events: {events} left out 3 divergent 0\n");
+        let all = format!("{all}, 6 left out, 0 divergent)\n");
+        assert!(said.contains(&events) && said.contains(&all), "{said}");
+        let plan = String::from_utf8(output.stdout).unwrap();
+        assert!(!said.contains(ANN) && !plan.contains(ANN), "{said}{plan}");
+    }
+    assert_eq!(about(&run.target, DAN).await, about(&run.live, DAN).await);
     run.close().await;
 }
 
@@ -867,7 +903,7 @@ async fn an_import_after_the_bot_ran_is_refused_as_a_whole() {
             // Give up what this member has on both sides, and keep the others.
             erase(&run.target, ANN).await;
             let outcome = run.import(&file).await;
-            assert!(outcome.divergent > 0, "{case}");
+            assert!(outcome.left_out > 0, "{case}");
             for table in ["events", "xp_awards", "members"] {
                 assert!(!about(&run.target, ANN).await.contains_key(table), "{case}");
             }
@@ -971,7 +1007,8 @@ async fn an_opt_out_that_was_taken_back_after_the_rollback_stays_so() {
             store(&run.target, DAN, "member_join", 0).await;
             let before = everything(&run.target).await;
             let outcome = run.import(&file).await;
-            assert_eq!(outcome.divergent, 1, "{:?}", outcome.divergent_keys);
+            let keys = outcome.divergent_keys;
+            assert_eq!((outcome.left_out, outcome.divergent), (1, 0), "{keys:?}");
             assert!(everything(&run.target).await == before, "{before_backup}");
             run.restore().await;
         }
@@ -1546,38 +1583,41 @@ async fn an_opt_out_that_was_asked_for_again_is_never_undone() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// She asks for it at the moment when the import ends her opt-out.
+/// She asks for it right before the import takes the table of the opt-outs, or right
+/// after. Then the import ends the old one first, and hers is a new one with a receipt.
 #[tokio::test]
 async fn an_opt_out_that_is_asked_for_during_the_import_lasts() {
-    let (run, _) = opted_out_during_the_backup(false).await;
-    let rows = parse_import(&run.export().await).unwrap();
-    // The import has ended the opt-out, and waits for this row before it goes on.
-    let mut other = run.target.pool().begin().await.unwrap();
-    sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
-        .bind(GUILD)
-        .bind(ANN)
-        .execute(&mut *other)
-        .await
-        .unwrap();
-    let wait = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
-    let target = CutoverDb::from_pool(run.target.pool().clone());
-    let ask = async {
-        wait(500).await;
-        opt_out_member(&target, GUILD, ANN, "test").await.unwrap()
-    };
-    let go_on = async {
-        wait(1500).await;
-        other.rollback().await.unwrap();
-    };
-    let (import, _, ()) = tokio::join!(apply_import(run.target.pool(), &rows), ask, go_on);
-    assert_eq!(import.unwrap().opted_in, 1);
-    capture(&run.target, ANN).await;
-    assert!(is_opted_out(&target, GUILD, ANN).await.unwrap());
-    let ann = about(&run.target, ANN).await;
-    // One receipt from the live database, the new one, and one for the other server.
-    let expected = [("privacy_opt_out_audit", 3), ("privacy_opt_outs", 2)];
-    assert_eq!(counts(&ann), expected.into());
-    run.close().await;
+    for (taken, ended) in [("members", 0), ("gateway_sessions", 1)] {
+        let (run, _) = opted_out_during_the_backup(false).await;
+        let rows = parse_import(&run.export().await).unwrap();
+        // The import has every table before this one, and waits.
+        let mut other = run.target.pool().begin().await.unwrap();
+        let lock = format!("LOCK TABLE {taken} IN ROW EXCLUSIVE MODE");
+        sqlx::query(sqlx::AssertSqlSafe(lock))
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let wait = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+        let target = CutoverDb::from_pool(run.target.pool().clone());
+        let ask = async {
+            wait(500).await;
+            opt_out_member(&target, GUILD, ANN, "test").await.unwrap()
+        };
+        let go_on = async {
+            wait(1500).await;
+            other.rollback().await.unwrap();
+        };
+        let (import, _, ()) = tokio::join!(apply_import(run.target.pool(), &rows), ask, go_on);
+        assert_eq!(import.unwrap().opted_in, ended, "{taken}");
+        capture(&run.target, ANN).await;
+        assert!(is_opted_out(&target, GUILD, ANN).await.unwrap(), "{taken}");
+        let ann = about(&run.target, ANN).await;
+        // A receipt from the live database, one for the other server, and the new one.
+        let receipts = 2 + ended as usize;
+        let expected = [("privacy_opt_out_audit", receipts), ("privacy_opt_outs", 2)];
+        assert_eq!(counts(&ann), expected.into(), "{taken}");
+        run.close().await;
+    }
 }
 
 /// The same request on the live database, before the opt-in there. That one is newer.

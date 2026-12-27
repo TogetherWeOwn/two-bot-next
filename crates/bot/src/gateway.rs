@@ -21,6 +21,7 @@ use crate::community_classifier::classifier_config_from_live;
 use crate::gateway_replay::{LimitedReplay, Unrecorded, UnrecordedLedger};
 use crate::membership::{is_foreign_return, written_return, Membership};
 use crate::onboarding::OnboardingJob;
+use crate::roster_watch::RosterWatch;
 
 use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
@@ -341,7 +342,7 @@ impl LiveCache {
     }
 }
 
-type LiveInteractions = Arc<std::sync::Mutex<LiveCache>>;
+type LiveInteractions = Arc<tokio::sync::Mutex<LiveCache>>;
 
 async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, expected: u64) {
     loop {
@@ -1208,6 +1209,9 @@ struct PendingGatewayCommit {
     write: FunnelDispatch,
     deadline: std::time::Duration,
     timer: crate::gateway_metrics::DispatchTimer,
+    /// The award store already wrote for this dispatch. Commit its checkpoint before
+    /// the next one is applied, so that a replay repeats one such write at most.
+    award_saved: bool,
 }
 
 /// Covers stream termination, receive/checkpoint failures and task
@@ -1536,6 +1540,7 @@ fn apply_dispatch<I: InviteSource>(
     let mut event_capture = None;
     let mut music_departure = None;
     let mut lifecycle = Vec::new();
+    let mut award_saved = false;
     if let Some((guild, mut row)) = lifecycle_message {
         crate::gateway_lifecycle_capture::attribute_message(&mut row, pipeline.cache(), guild);
         lifecycle.push(row);
@@ -1649,9 +1654,13 @@ fn apply_dispatch<I: InviteSource>(
                 deadline,
                 async {
                     match pipeline.drain(requests).await {
-                        Ok(_) => Ok(()),
+                        Ok(awards) => {
+                            award_saved = !awards.is_empty();
+                            Ok(())
+                        }
                         Err(error) => {
                             let committed_awards = error.committed_awards().len();
+                            award_saved = committed_awards > 0;
                             let cause = crate::db_log::leveling_class(&error);
                             let error = leveling_dispatch_failure(error);
                             let code = crate::db_log::error_code(&error);
@@ -1773,6 +1782,14 @@ fn apply_dispatch<I: InviteSource>(
             None
         }
     };
+    // A worker can claim the job as soon as it commits. Hold the cache until the reply
+    // token is in it, so that the worker cannot miss it.
+    let registration = match onboarding_job {
+        Some(OnboardingJob::Interaction(interaction)) => {
+            Some((handle.block_on(writer_live.lock()), interaction))
+        }
+        _ => None,
+    };
     let (checkpoint_result, checkpoint_stage) = if let Some(error) = dispatch_error {
         (Err(error), "pre_commit")
     } else if acknowledgement_held {
@@ -1810,6 +1827,7 @@ fn apply_dispatch<I: InviteSource>(
                 },
                 deadline,
                 timer,
+                award_saved,
             });
             return Ok(());
         }
@@ -1839,20 +1857,17 @@ fn apply_dispatch<I: InviteSource>(
             }
             let mut ticket_error: Option<sqlx::Error> = None;
             if let Some(id) = job_id {
-                if let Some(OnboardingJob::Interaction(interaction)) = onboarding_job {
+                if let Some((mut live, interaction)) = registration {
                     match acknowledgement {
                         Some(ticket) => {
-                            writer_live
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(
-                                    id,
-                                    LiveInteraction {
-                                        interaction,
-                                        ticket,
-                                        generation: observed_generation,
-                                    },
-                                );
+                            live.insert(
+                                id,
+                                LiveInteraction {
+                                    interaction,
+                                    ticket,
+                                    generation: observed_generation,
+                                },
+                            );
                         }
                         None => {
                             ticket_error = Some(missing_ingress_ticket_failure());
@@ -1976,6 +1991,7 @@ pub struct ShardState {
     pub(crate) guild_dispatch_capture: DispatchCapture,
     pub(crate) membership: Option<Arc<Membership>>,
     pub(crate) fact_capture: Arc<crate::community_jobs::CaptureSpan>,
+    pub(crate) roster_watch: &'static RosterWatch,
 }
 
 impl ShardState {
@@ -2012,6 +2028,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             guild_dispatch_capture: DispatchCapture::default(),
             membership: None,
             fact_capture: Arc::default(),
+            roster_watch: RosterWatch::global(),
         }
     }
 }
@@ -2058,6 +2075,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         guild_dispatch_capture,
         membership,
         fact_capture,
+        roster_watch,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
@@ -2287,6 +2305,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 disconnect_live(live.as_deref()).await;
                                 transport_disconnected(&state, &generation, &generation_wake).await;
                                 voice_disconnected(voice.as_ref());
+                                roster_watch.disconnected();
                                 // Twilight already backed off the failed connect.
                                 // Decorrelate shards without stacking a growing wait.
                                 let delay = two_bot::gateway_backoff::wait_reconnect_spread(
@@ -2311,6 +2330,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             crate::logging::shard_closed(&message);
                             transport_disconnected(&state, &generation, &generation_wake).await;
                             voice_disconnected(voice.as_ref());
+                            roster_watch.disconnected();
                             let rejected = matches!(message, Message::Close(Some(ref frame)) if matches!(frame.code, 4007 | 4009));
                             let clear = rejected || shard.session().is_none();
                             if rejected { shard = Shard::with_config(shard.id(), shard.config().clone()); }
@@ -2319,6 +2339,12 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let observed_at = two_bot_core::now_iso();
                         let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
+                        // Twilight can drop a connection without a Close message, and a cold
+                        // resume replaces it. So a reconnect request and the next Hello
+                        // count as a disconnect too.
+                        if matches!(header.op, 7 | 9 | 10) {
+                            roster_watch.disconnected();
+                        }
                         if matches!(header.op, 7 | 9) {
                             restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
@@ -2416,7 +2442,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             shard.state() == twilight_gateway::ShardState::Active, missed,
                         );
                         if missed > 0 || !same_session {
-                            crate::roster_watch::RosterWatch::global().mark_dirty();
+                            roster_watch.mark_dirty();
                             disconnect_live(live.as_deref()).await;
                         }
                         // Not at RESUMED. Discord may send the one of an earlier start
@@ -2427,7 +2453,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         if let Some(replay) = limited_replay.as_mut().filter(|replay| !replay.takes(&text)) {
                             // Without this event, a real second one after it looks like a copy.
                             liveness.fact_capture.gaps().add();
-                            crate::roster_watch::RosterWatch::global().mark_dirty();
+                            roster_watch.mark_dirty();
                             let unrecorded = replay.pass_over(text, &observed_at, automod_enabled)?;
                             received = Some(checkpoint.clone());
                             let unverified = liveness.covered();
@@ -2500,6 +2526,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         received = Some(checkpoint.clone());
                         let parsed = parsed.map(Event::from);
+                        if let Some(event) = &parsed {
+                            roster_watch.observe(event, refresh_store.guild_id());
+                        }
                         if let (Some(membership), Some(event)) = (&membership, &parsed) {
                             membership.observe(event);
                             if matches!(event, Event::Ready(_) | Event::GuildCreate(_) | Event::GuildDelete(_)) {
@@ -2531,9 +2560,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 _ => return true,
                             };
                             if guild.get().to_string() == refresh_store.guild_id() {
-                                if member {
-                                    crate::roster_watch::RosterWatch::global().mark_dirty();
-                                }
                                 return true;
                             }
                             // Discord delivers every guild on the shard, and the
@@ -2776,8 +2802,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             store.commit_activity(&cursor, activity).await
                         },
                     ));
-                    if committed.is_ok() {
-                        writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
+                    match &committed {
+                        Ok(()) => {
+                            writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
+                        }
+                        Err(_) => {
+                            two_bot_core::metrics::global().checkpoint_failure("commit");
+                        }
                     }
                     committed
                 }
@@ -2925,18 +2956,26 @@ pub async fn run_shard<I: InviteSource + 'static>(
 
             let operation = (|| {
                 let queued = worker.queued_len().min(FunnelDispatch::MAX_GROUP_SIZE - 1);
-                if queued == 0 || worker_voice.is_some() || pipeline.has_dispatch_side_effects() {
-                    return apply(work, None);
-                }
                 let group_messages = automod.is_none();
-                let group_voice = crate::audit_runtime::handle().is_none();
-                let Some((first, work_generation)) =
-                    work.groupable_checkpoint(group_messages, group_voice)
+                // A voice update hands work to the voice actor and can save XP
+                // and audit rows, so it keeps a checkpoint of its own.
+                let group_voice = worker_voice.is_none()
+                    && !pipeline.has_dispatch_side_effects()
+                    && crate::audit_runtime::handle().is_none();
+                let Some((first, work_generation)) = work
+                    .groupable_checkpoint(group_messages, group_voice)
+                    .filter(|_| queued > 0)
+                    .map(|(first, generation)| (first.clone(), generation))
                 else {
                     return apply(work, None);
                 };
-                let mut followups = Vec::new();
+
+                let mut pending: Vec<PendingGatewayCommit> = Vec::new();
+                let mut prepared = apply(work, Some(&mut pending));
                 for offset in (1_u64..).take(queued) {
+                    if prepared.is_err() || pending.last().is_some_and(|last| last.award_saved) {
+                        break;
+                    }
                     let expected_sequence = first.sequence.checked_add(offset);
                     let Some(next) = worker.next_if(|next| {
                         next.groupable_checkpoint(group_messages, group_voice)
@@ -2948,27 +2987,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     }) else {
                         break;
                     };
-                    followups.push(next);
-                }
-                if followups.is_empty() {
-                    return apply(work, None);
-                }
-
-                let mut pending = Vec::with_capacity(followups.len() + 1);
-                let mut prepared = Ok(());
-                for dispatch in std::iter::once(work).chain(followups) {
                     if !worker.renew_deadline() {
                         return Ok(());
                     }
-                    prepared = apply(dispatch, Some(&mut pending));
-                    if prepared.is_err() {
-                        break;
-                    }
+                    prepared = apply(next, Some(&mut pending));
                 }
                 let Some(last) = pending.last() else {
                     return prepared;
                 };
-                if !worker.renew_deadline() {
+                if !worker.renew_deadline() && !last.award_saved {
                     return prepared;
                 }
                 let session_id = last.write.session.session_id.clone();
@@ -3246,10 +3273,7 @@ async fn onboarding_queue(
             })
             .await?
             {
-                let live = live_interactions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&saved.id);
+                let live = live_interactions.lock().await.remove(&saved.id);
                 let job = if let Some(live) = &live {
                     Some(OnboardingJob::Interaction(live.interaction.clone()))
                 } else {
@@ -3274,11 +3298,14 @@ async fn onboarding_queue(
                                         _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
                                         result = async {
                                             if live.ticket.await.unwrap_or(false) {
-                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await
+                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await.map(|()| true)
                                             } else {
                                                 runtime.unconfirmed_interaction(&live.interaction).await
                                             }
-                                        } => result?,
+                                        } => if !result? {
+                                            warn!(job_id = saved.id, "onboarding interaction expired before its acknowledgement; member must reselect");
+                                            return Ok(true);
+                                        },
                                     }
                                 } else {
                                     runtime.deliver(job, &saved, drain_began).await?;
@@ -3540,6 +3567,13 @@ pub(crate) struct VoiceBoot<'a> {
     pool: sqlx::PgPool,
 }
 
+#[cfg(test)]
+impl VoiceBoot<'_> {
+    pub(crate) fn pool(&self) -> &sqlx::PgPool {
+        &self.pool
+    }
+}
+
 /// Open the voice pool before constructing any voice services.
 pub(crate) async fn connect_voice_runtime(
     config: &Config,
@@ -3617,6 +3651,7 @@ pub(crate) async fn build_voice_runtime(
                 }
                 None => runtime,
             };
+            two_bot_core::database_pool::release_idle(&pool, 1);
             info!("voice rooms enabled; gateway sink attached");
             let flush = tokio::spawn(two_bot::voice_rooms::game_activity::flush_loop(
                 pool,
@@ -3627,6 +3662,7 @@ pub(crate) async fn build_voice_runtime(
         }
         Err(err) => {
             warn!(error = %err, "voice HTTP setup failed; voice rooms disabled");
+            pool.close().await;
             None
         }
     }
@@ -3651,6 +3687,10 @@ mod deferred_poison_acceptance;
 #[cfg(test)]
 #[path = "gateway_fact_loss_tests.rs"]
 mod fact_loss_tests;
+
+#[cfg(test)]
+#[path = "gateway_early_claim_tests.rs"]
+mod early_claim_tests;
 
 #[cfg(test)]
 mod tests {

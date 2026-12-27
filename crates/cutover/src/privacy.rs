@@ -41,7 +41,7 @@
 pub mod restored;
 pub mod steam_import;
 
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{Acquire, PgConnection, Postgres, Transaction};
 use two_bot_core::privacy::lock_member_change;
 
 use crate::db::CutoverDb;
@@ -73,6 +73,9 @@ const PURGE_TABLES: [&str; 19] = [
     "xp_awards",
     "xp_cooldowns",
 ];
+
+/// Who is opted out, and the receipts.
+pub(crate) const CHOICE_TABLES: [&str; 2] = ["privacy_opt_out_audit", "privacy_opt_outs"];
 
 fn valid_identity(guild: &str, member: &str) -> bool {
     crate::is_snowflake(guild)
@@ -217,10 +220,14 @@ async fn opt_out(
         return Err(sqlx::Error::InvalidArgument("invalid opt-out actor".into()));
     }
     let mut tx = begin_member_change(db, guild, member).await?;
-    if confirm(&mut tx, guild, member).await? {
+    let mut asked_again = tx.begin().await?;
+    if confirm(&mut asked_again, guild, member).await? {
+        asked_again.commit().await?;
         tx.commit().await?;
         return Ok(OptOutOutcome::AlreadyOptedOut);
     }
+    // Also lets go of `privacy_opt_outs`, which `purge` must not have before its other tables.
+    asked_again.rollback().await?;
     if let Some(minutes) = cooldown_minutes {
         let recent: bool = sqlx::query_scalar(RECENT_OPT_OUT_SQL)
             .bind(guild)
@@ -268,6 +275,31 @@ fn purge_predicates() -> Result<Vec<(&'static str, String)>, sqlx::Error> {
     Ok(predicates)
 }
 
+/// Keep new rows out of these tables until the transaction ends, `last` after the others.
+///
+/// Whatever deletes a member's rows takes its tables in the order of their names, and a bot
+/// saves its position in `gateway_sessions` after the rows that go with it. While everybody
+/// keeps to that order, no two can wait for each other. So hold no other table before this.
+pub(crate) async fn lock_tables<'a>(
+    conn: &mut PgConnection,
+    tables: impl IntoIterator<Item = &'a str>,
+    last: &[&'a str],
+) -> Result<(), sqlx::Error> {
+    let mut tables: Vec<&str> = tables
+        .into_iter()
+        .filter(|table| !last.contains(table))
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables.extend(last);
+    let lock = format!(
+        "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
+        tables.join(", ")
+    );
+    sqlx::query(sqlx::AssertSqlSafe(lock)).execute(conn).await?;
+    Ok(())
+}
+
 /// Delete what an opt-out deletes, under the locks that keep new rows out.
 async fn purge(
     tx: &mut Transaction<'_, Postgres>,
@@ -275,18 +307,7 @@ async fn purge(
     member: &str,
     predicates: &[(&str, String)],
 ) -> Result<Vec<TableCount>, sqlx::Error> {
-    let mut locked: Vec<&str> = Vec::with_capacity(PURGE_TABLES.len() + 2);
-    locked.extend(PURGE_TABLES.iter().copied());
-    locked.push("privacy_opt_outs");
-    locked.push("privacy_opt_out_audit");
-    locked.sort_unstable();
-    let lock = format!(
-        "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
-        locked.join(", ")
-    );
-    sqlx::query(sqlx::AssertSqlSafe(lock))
-        .execute(&mut **tx)
-        .await?;
+    lock_tables(tx, PURGE_TABLES.into_iter().chain(CHOICE_TABLES), &[]).await?;
     let mut counts = Vec::with_capacity(predicates.len());
     for (table, predicate) in predicates {
         let sql = format!("SELECT count(*) FROM {table} WHERE {predicate}");

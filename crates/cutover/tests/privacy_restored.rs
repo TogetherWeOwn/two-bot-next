@@ -560,6 +560,32 @@ async fn an_opt_in_after_the_repeat_counts() {
     }
 }
 
+/// The import writes a receipt for an opt-out that lacks one. The check that comes
+/// after it must not take that for a later choice in the older database.
+#[tokio::test]
+async fn an_imported_opt_out_without_a_receipt_passes_the_check_after_it() {
+    let (older, newer) = (Database::new().await, Database::new().await);
+    let member = OPTED_OUT.member;
+    older.joins(GUILD, member).await;
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD)
+        .bind(member)
+        .execute(newer.pool())
+        .await
+        .unwrap();
+    let archive = Archive::of(&older).await;
+    let lines = newer.export("2026-01-01T00:00:00Z", &archive).await;
+    apply_import(older.pool(), &parse_import(&lines).unwrap())
+        .await
+        .unwrap();
+    assert!(older.joined(GUILD, member).await.is_empty());
+
+    let then = repeat_after_restore(&older.db, &newer.db, ErasureMode::DryRun).await;
+    assert_eq!(then.unwrap(), Repeated::default());
+    older.close().await;
+    newer.close().await;
+}
+
 #[tokio::test]
 async fn the_wrong_databases_are_refused_and_change_nothing() {
     let (restored, previous) = restored_and_previous().await;
@@ -585,6 +611,47 @@ async fn the_wrong_databases_are_refused_and_change_nothing() {
         "{result:?}"
     );
     assert_eq!(restored.joined(GUILD, OPTED_OUT.member).await.len(), 1);
+    restored.close().await;
+    previous.close().await;
+}
+
+/// The restore brings back what staff wrote about a temporary ban. Its rows stay after
+/// a deletion, so they alone do not show that the deletion must be repeated.
+#[tokio::test]
+async fn a_repeated_deletion_clears_the_staffs_words_about_a_temporary_ban() {
+    const BANNED: &str = "123456789012345620";
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    sqlx::query(
+        "INSERT INTO moderation_scheduled_unbans
+           (request_id, guild_id, user_id, execute_at, reason, state, created_at)
+         VALUES ('r', $1, $2, now() + interval '300 days', 'Temporary ban expired: staff text',
+                 'pending', now())",
+    )
+    .bind(GUILD)
+    .bind(BANNED)
+    .execute(previous.pool())
+    .await
+    .unwrap();
+    previous.before_the_backup().await;
+    let archive = Archive::of(&previous).await;
+    previous.after_the_backup().await;
+    for step in [AsksForDeletion, IsDeleted] {
+        previous.does(BANNED, step).await;
+    }
+    restored.bring_back(&archive).await;
+
+    for deletions in [4, 0] {
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert_eq!(repeated.unwrap().deletions, deletions);
+    }
+    let saved: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws(' ', user_id, state, reason) FROM moderation_scheduled_unbans",
+    )
+    .fetch_all(restored.pool())
+    .await
+    .unwrap();
+    let kept = two_bot_core::member_moderation::ERASED_UNBAN_REASON;
+    assert_eq!(saved, [format!("{BANNED} quarantined {kept}")]);
     restored.close().await;
     previous.close().await;
 }

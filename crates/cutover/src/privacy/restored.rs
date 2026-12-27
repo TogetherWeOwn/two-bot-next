@@ -20,6 +20,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Executor, PgConnection};
+use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 
 use super::{begin_member_change, confirm, purge, purge_predicates, write_receipt};
 use crate::db::CutoverDb;
@@ -228,7 +229,17 @@ impl Work {
             .collect();
         for pair in missing {
             let rows = erase_member(restored.pool(), &pair.0, &pair.1, ErasureMode::DryRun).await?;
-            if rows.iter().any(|table| table.rows > 0) {
+            // The rows of a temporary ban stay, but not the staff's words in them.
+            let staff_words: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM moderation_scheduled_unbans
+                  WHERE guild_id = $1 AND user_id = $2 AND reason <> $3)",
+            )
+            .bind(&pair.0)
+            .bind(&pair.1)
+            .bind(ERASED_UNBAN_REASON)
+            .fetch_one(restored.pool())
+            .await?;
+            if staff_words || rows.iter().any(|table| table.rows > 0) {
                 work.deletions.push(pair.clone());
             }
         }

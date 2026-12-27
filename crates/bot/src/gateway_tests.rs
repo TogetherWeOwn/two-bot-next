@@ -29,6 +29,7 @@ use crate::gateway::{
 };
 
 mod activity_capture;
+mod automod_recovery;
 mod backpressure_acceptance;
 mod checkpoint_refresh_safety;
 mod checkpoint_touch;
@@ -40,10 +41,12 @@ mod duplicate_refusal;
 mod force_identify;
 mod guild_dispatch_capture;
 mod member_journey;
+mod message_groups;
 mod onboarding;
 mod persistent;
 mod recovery;
 mod redelivery;
+mod roster_watch;
 mod rsvp;
 mod supervised_reconnect;
 mod transport;
