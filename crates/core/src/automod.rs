@@ -489,8 +489,19 @@ impl RepeatTracker {
         normalized: &str,
         policy: &AutomodPolicy,
     ) -> bool {
+        policy.is_repeat(&self.copy_ages(message, normalized, policy, false))
+            && !normalized.is_empty()
+    }
+
+    pub(crate) fn copy_ages(
+        &self,
+        message: &AutomodMessage,
+        normalized: &str,
+        policy: &AutomodPolicy,
+        recorded_only: bool,
+    ) -> Vec<u64> {
         if normalized.is_empty() {
-            return false;
+            return Vec::new();
         }
         let window_ms = policy.repeated_message_window_seconds.saturating_mul(1000);
         let cutoff = message.observed_timestamp_ms.saturating_sub(window_ms);
@@ -505,7 +516,7 @@ impl RepeatTracker {
             keep,
         );
         let rows = self.rows.get(&key).map_or(&[][..], Vec::as_slice);
-        policy.is_repeat(&probe.earlier_copies_ms(rows, |_| true))
+        probe.earlier_copies_ms(rows, |row| !recorded_only || row.on_record)
     }
 }
 
@@ -532,7 +543,11 @@ impl RepeatProbe {
         }
     }
 
-    fn earlier_copies_ms(&self, rows: &[RepeatRow], wanted: fn(&RepeatRow) -> bool) -> Vec<u64> {
+    fn earlier_copies_ms(
+        &self,
+        rows: &[RepeatRow],
+        wanted: impl Fn(&RepeatRow) -> bool,
+    ) -> Vec<u64> {
         rows.iter()
             .rev()
             .filter(|row| {

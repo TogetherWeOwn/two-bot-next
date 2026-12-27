@@ -346,8 +346,8 @@ impl AutomodRuntime {
             return false;
         }
         let normalized = normalize_content(&message.content);
-        self.repeats
-            .preview_would_match(&message, &normalized, policy)
+        !normalized.is_empty()
+            && policy.is_repeat(&self.repeats.copy_ages(&message, &normalized, policy, true))
             && !has_bad_word(&normalized, &policy.bad_words)
     }
 
@@ -407,13 +407,30 @@ impl AutomodRuntime {
         self.inspect_as(delivery, RepeatObservation::UnrecordedCreate, false)
     }
 
-    /// Reuse a repeat decision if a worker died before it preserved the match.
-    pub fn inspect_with_history(
+    /// Capture the live history before inserting this delivery can evict an older copy.
+    /// Only the inspection may go to the ledger. The second result stays with the worker.
+    pub fn inspect_for_lane(
         &mut self,
         delivery: &MessageDelivery,
+        on_record: bool,
         repeated: bool,
-    ) -> Inspection {
-        self.inspect_as(delivery, RepeatObservation::Create, repeated)
+    ) -> (Inspection, Vec<u64>) {
+        let ages = delivery
+            .inspection_message()
+            .map_or_else(Vec::new, |message| {
+                self.repeats.copy_ages(
+                    &message,
+                    &normalize_content(&message.content),
+                    &self.config.policy,
+                    false,
+                )
+            });
+        let observation = if on_record {
+            RepeatObservation::Create
+        } else {
+            RepeatObservation::UnrecordedCreate
+        };
+        (self.inspect_as(delivery, observation, repeated), ages)
     }
 
     fn inspect_as(

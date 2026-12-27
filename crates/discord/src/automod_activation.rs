@@ -561,11 +561,9 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
             LedgerClaim::Preserved(claim, matched)
             | LedgerClaim::Recovered(claim, Some(matched), _) => (claim, matched, false),
             LedgerClaim::Acquired(claim) | LedgerClaim::Recovered(claim, None, _) => {
-                let inspection = if T::ON_RECORD {
-                    self.runtime().inspect_with_history(&delivery, repeated)
-                } else {
-                    self.runtime().inspect_unrecorded(&delivery)
-                };
+                let (inspection, live_ages) =
+                    self.runtime()
+                        .inspect_for_lane(&delivery, T::ON_RECORD, repeated);
                 match inspection {
                     Inspection::Accepted(funnel) => {
                         let receipt = receipt(false, false, CompletionKind::Accepted);
@@ -574,9 +572,14 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
                     Inspection::Matched(matched) if dry_run => {
                         return self.dry_run(ledger, &claim, &matched).await;
                     }
-                    Inspection::Matched(matched) => {
+                    Inspection::Matched(mut matched) => {
                         match ledger.ledger_preserve(&claim, &matched).await {
-                            Ok(true) => (claim, matched, true),
+                            Ok(true) => {
+                                if matched.filter == AutomodFilter::RepeatedMessage && !repeated {
+                                    matched.earlier_copies_ms = live_ages;
+                                }
+                                (claim, matched, true)
+                            }
                             // Fail closed: never release an undecided match.
                             _ => return retain(&matched, RetainReason::PreserveRefused),
                         }
