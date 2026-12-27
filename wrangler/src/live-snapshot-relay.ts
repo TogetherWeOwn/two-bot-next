@@ -1,7 +1,7 @@
 import {
   ACTIONS_PATH, IDEMPOTENCY_HEADER, LIVE_SNAPSHOT_DISPATCH_HEADER, LIVE_SNAPSHOT_TIMEOUT_MS,
   MAX_IN_FLIGHT, RECEIVER_PORT, allowlistedHeaders,
-  boundRead, envelope, isActionsRequest, isJsonObject, readBody, readReceiverBytes, releaseUpstream,
+  boundRead, callerDeadline, envelope, isActionsRequest, isJsonObject, readBody, readReceiverBytes, releaseUpstream, remainingTime,
 } from "./internal-actions.ts";
 import { type OwnershipFence } from "./ownership.ts";
 import { TokenBuckets } from "./redirect.ts";
@@ -17,7 +17,7 @@ let inFlight = 0;
 export type SnapshotScope = { keyId: string; guildId: string };
 
 interface OwnedReceiver {
-  whileOwned<T>(operation: () => Promise<T>): Promise<T>;
+  whileOwned<T>(operation: () => Promise<T>, lapsed: () => boolean): Promise<T>;
   fence: Pick<OwnershipFence, "require">;
   deploymentId: string;
   stampedDeploymentId: string;
@@ -57,22 +57,29 @@ export async function handleLiveSnapshotRelay(
   if (headers.get("x-two-key-id") !== scope.keyId) return failure(401, "unauthorized");
   if (headers.has(IDEMPOTENCY_HEADER[0])) return failure(400, "malformed");
 
+  const deadline = callerDeadline(request, LIVE_SNAPSHOT_TIMEOUT_MS);
+  const lapsed = () => Date.now() >= deadline;
+  const timedOut = () => failure(504, "upstream_timeout", true);
+  if (lapsed()) return timedOut();
+  const intake = AbortSignal.any([request.signal, remainingTime(deadline)]);
+  let signal = intake;
+  const unavailable = () => intake.aborted || signal.aborted || lapsed() ? timedOut() : failure(503, "unavailable", true);
+
   inFlight++;
   let pending: Promise<Response> | undefined;
   try {
-    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(LIVE_SNAPSHOT_TIMEOUT_MS)]);
-    const body = await readBody(request, requestId, undefined, signal);
+    const body = await readBody(request, requestId, undefined, intake);
     if ("refusal" in body) return body.refusal;
     const submitted = decode(body.bytes);
     if (!isJsonObject(submitted) || Object.keys(submitted).length !== 2 ||
       submitted.action !== "live.snapshot") return failure(400, "malformed");
     if (submitted.guild_id !== scope.guildId) return failure(403, "action_not_allowed");
-    signal.throwIfAborted();
+    intake.throwIfAborted();
 
-    const unavailable = () => failure(503, "unavailable", true);
     pending = receiver.whileOwned(async () => {
+      signal = AbortSignal.any([request.signal, remainingTime(deadline)]);
       await receiver.fence.require(receiver.deploymentId, receiver.stampedDeploymentId);
-      if (signal.aborted || !receiver.running()) return unavailable();
+      if (signal.aborted || lapsed() || !receiver.running()) return unavailable();
       headers.set(LIVE_SNAPSHOT_DISPATCH_HEADER, "1");
       const forward = new Request(`http://c${ACTIONS_PATH}`, {
         method: "POST", headers, body: body.bytes, signal, redirect: "manual",
@@ -99,12 +106,12 @@ export async function handleLiveSnapshotRelay(
       return new Response(encoded, {
         headers: withSecurityHeaders({ "content-type": "application/json", "cache-control": "no-store" }),
       });
-    });
+    }, lapsed);
     void pending.then(() => { inFlight--; }, () => { inFlight--; });
-    const result = await boundRead(pending, signal);
-    return signal.aborted ? unavailable() : result;
+    const result = await boundRead(pending, intake);
+    return intake.aborted ? unavailable() : result;
   } catch {
-    return failure(503, "unavailable", true);
+    return unavailable();
   } finally {
     if (pending === undefined) inFlight--;
   }

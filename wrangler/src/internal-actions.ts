@@ -19,6 +19,10 @@ export const CONTAINER_MARKER_VALUE = "1";
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const BODY_TIMEOUT_MS = 5_000;
 export const REQUEST_TIMEOUT_MS = 20_000;
+/** Worker to object only: when the caller gets its timeout, in epoch milliseconds. */
+export const FORWARDING_DEADLINE_HEADER = "x-two-forwarding-deadline";
+/** Object to Worker only: this 503 is the shared deadline, which the Worker answers as a timeout. */
+export const FORWARDING_TIMEOUT_HEADER = "x-two-forwarding-timeout";
 export const LIVE_SNAPSHOT_TIMEOUT_MS = 2_250;
 export const LIVE_SNAPSHOT_DISPATCH_HEADER = "x-two-live-snapshot";
 export const MAX_IN_FLIGHT = 8;
@@ -280,6 +284,7 @@ export async function handleActionsIngress(
       body.bytes,
       signal,
     );
+    sanitized.headers.set(FORWARDING_DEADLINE_HEADER, String(Date.now() + remaining));
     if (snapshot) sanitized.headers.set(LIVE_SNAPSHOT_DISPATCH_HEADER, "1");
     try {
       forwardPromise = forward(sanitized);
@@ -300,7 +305,9 @@ export async function handleActionsIngress(
     });
     try {
       const upstream = await Promise.race([forwardPromise, deadline]);
-      if (upstream === "timeout") {
+      // The snapshot relay shares this deadline and can answer it first, also while it reads the body.
+      if (upstream === "timeout" || upstream.headers.has(FORWARDING_TIMEOUT_HEADER) ||
+        (snapshot && (upstream.status === 504 || upstream.status === 408))) {
         abortOrphan();
         return refuse(504, "upstream_timeout", true, undefined, requestId, release);
       }
@@ -318,6 +325,19 @@ export async function handleActionsIngress(
 }
 
 const RELAYED_RESPONSE_HEADERS = ["content-type", "idempotent-replay", "retry-after"];
+
+/** The request may have waited for the object since the Worker set its deadline. */
+export function callerDeadline(request: Request, budget: number): number {
+  return Math.min(Number(request.headers.get(FORWARDING_DEADLINE_HEADER)) || Infinity, Date.now() + budget);
+}
+
+/**
+ * Aborts at `deadline`. Call it inside the ownership gate: a timer made before
+ * the gate opens cannot fire until the gate closes.
+ */
+export function remainingTime(deadline: number): AbortSignal {
+  return AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+}
 
 export function boundRead<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;

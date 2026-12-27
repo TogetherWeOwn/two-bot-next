@@ -1823,6 +1823,149 @@ mod tests {
     }
 
     #[test]
+    fn attendance_counts_proven_check_ins_once_per_member_and_event() {
+        use crate::rsvp;
+        let check_in = |id, event: &str, member: &str, class: &str, proof: Option<&str>| {
+            let metadata = match proof {
+                Some(proof) => serde_json::json!({"eventOccurrenceId": event, "proof": proof}),
+                None => serde_json::json!({"eventOccurrenceId": event}),
+            };
+            FactRow {
+                source_event_id: format!("{}#{id}", rsvp::checkin_source_event_id(event, member)),
+                source: rsvp::checkin_source(event),
+                ..fact(
+                    id,
+                    rsvp::ATTENDANCE_EVENT_TYPE,
+                    Some(member),
+                    "2026-09-02T20:00:00.000Z",
+                    class,
+                    Some(&metadata.to_string()),
+                )
+            }
+        };
+        let human = "eligible_human";
+        let scorecard = build(vec![
+            // The regular comes to both events and is checked in twice at the first.
+            check_in(1, "first", "regular", human, Some("host_checkin")),
+            check_in(2, "first", "regular", human, Some("voice_600s")),
+            check_in(3, "second", "regular", human, Some("durable_checkin")),
+            check_in(4, "first", "newcomer", human, Some("host_checkin")),
+            // An answer, an opened link and an unexplained row do not show that anyone came.
+            check_in(5, "second", "answered", human, Some("rsvp")),
+            check_in(6, "second", "opened-link", human, Some("link_visit")),
+            check_in(7, "second", "unexplained", human, None),
+            check_in(8, "second", "bot", "bot", Some("host_checkin")),
+        ]);
+        let attendance = scorecard.event_attendance.expect("complete coverage");
+        assert_eq!(attendance.participations, 3);
+        assert_eq!(attendance.distinct_humans, 2);
+    }
+
+    #[test]
+    fn a_visit_is_activity_only_after_a_message_or_ten_minutes_of_voice() {
+        let human = "eligible_human";
+        let event =
+            |id, kind, actor, at, metadata| fact(id, kind, Some(actor), at, human, metadata);
+        let text = Some(r#"{"channelClass":"human"}"#);
+        let voice = |id, actor, start: &str, end, seconds: u32| {
+            let metadata = format!(r#"{{"startedAt":"{start}","durationSeconds":{seconds}}}"#);
+            fact(
+                id,
+                "voice_session_ended",
+                Some(actor),
+                end,
+                human,
+                Some(&metadata),
+            )
+        };
+        let scorecard = build(vec![
+            // Followed an invite link, and nothing after it. The second one joined too late to judge.
+            event(
+                1,
+                "member_joined",
+                "silent",
+                "2026-09-01T12:00:00.000Z",
+                None,
+            ),
+            event(
+                2,
+                "rules_accepted",
+                "silent",
+                "2026-09-01T12:01:00.000Z",
+                None,
+            ),
+            event(
+                3,
+                "member_joined",
+                "just-joined",
+                "2026-09-06T20:00:00.000Z",
+                None,
+            ),
+            // Looked into a voice room, for a moment or without a recorded end.
+            voice(
+                4,
+                "peeked",
+                "2026-09-02T18:00:00.000Z",
+                "2026-09-02T18:09:59.000Z",
+                599,
+            ),
+            event(
+                5,
+                "voice_session_started",
+                "no-end",
+                "2026-09-02T18:00:00.000Z",
+                None,
+            ),
+            // Came back to voice on another day, and the two stays reach ten minutes together.
+            voice(
+                6,
+                "returned",
+                "2026-09-02T18:00:00.000Z",
+                "2026-09-02T18:05:00.000Z",
+                300,
+            ),
+            voice(
+                7,
+                "returned",
+                "2026-09-04T18:00:00.000Z",
+                "2026-09-04T18:05:00.000Z",
+                300,
+            ),
+            // Took part in text and voice, twice in text. Still one person.
+            event(
+                8,
+                "message_created",
+                "regular",
+                "2026-09-02T18:00:00.000Z",
+                text,
+            ),
+            event(
+                9,
+                "message_created",
+                "regular",
+                "2026-09-05T18:00:00.000Z",
+                text,
+            ),
+            voice(
+                10,
+                "regular",
+                "2026-09-05T18:00:00.000Z",
+                "2026-09-05T19:00:00.000Z",
+                3600,
+            ),
+        ]);
+        assert_eq!(scorecard.coverage_state, "complete");
+        assert_eq!(scorecard.weekly_active_humans, Some(2));
+        assert_eq!(scorecard.eligible_joins, Some(2));
+        let reply = scorecard.first_human_reply.expect("complete coverage");
+        assert_eq!((reply.resolved_count, reply.median_seconds), (0, None));
+        assert_eq!(
+            (reply.no_reply_within_24h_count, reply.pending_count),
+            (1, 1)
+        );
+    }
+
+    #[test]
     fn invalid_voice_duration_still_fails_coverage_closed() {
         for duration in [r#""invalid""#, "-1"] {
             let metadata = format!(

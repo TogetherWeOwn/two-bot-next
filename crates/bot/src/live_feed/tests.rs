@@ -70,10 +70,10 @@ fn voice(id: u64, room: &str) -> Value {
 }
 
 /// Discord's answer to the member list request.
-fn everyone() -> Event {
+fn everyone(guild: &str) -> Event {
     Event::MemberChunk(
         serde_json::from_value(json!({
-            "guild_id": GUILD.to_string(), "chunk_index": 0, "chunk_count": 1, "not_found": [],
+            "guild_id": guild, "chunk_index": 0, "chunk_count": 1, "not_found": [],
             "members": [
                 member(1, false, &["302"]), member(2, false, &["300", "302"]),
                 member(3, false, &["301"]), member(4, false, &[]), member(999, true, &[]),
@@ -86,6 +86,7 @@ fn everyone() -> Event {
 fn feed(cache: Arc<SharedCache>, gateway: GatewayState) -> LiveFeed {
     LiveFeed {
         guild: GUILD,
+        home_rank_role_ids: None,
         cache,
         clock: VoiceOccupancyClock::new(),
         gateway: Arc::new(RwLock::new(gateway)),
@@ -142,7 +143,7 @@ async fn posts_rooms_with_their_viewers_and_counts_only_once_every_member_is_lis
         json!({ "members": null, "online": null, "ranks": null })
     );
 
-    cache.update(&everyone());
+    cache.update(&everyone("100"));
     let full = state(&feed).unwrap();
     // The owner sees every room.
     assert_eq!(room(&full, STAFF_ROOM)["viewer_ids"], json!(["1", "2"]));
@@ -156,6 +157,45 @@ async fn posts_rooms_with_their_viewers_and_counts_only_once_every_member_is_lis
         state(&feed).unwrap()["counts"],
         json!({ "members": 4, "online": 2, "ranks": { "prospect": 1, "member": 2 } })
     );
+}
+
+/// The same server with the home server's ID, whose rank roles are set by ID.
+fn home_feed(fixture: &Value) -> (Arc<SharedCache>, LiveFeed) {
+    let home = fixture
+        .to_string()
+        .replace(&format!("\"{GUILD}\""), &format!("\"{LIVE_GUILD_ID}\""));
+    let cache = new_shared_cache();
+    cache.update(&create(serde_json::from_str(&home).unwrap()));
+    cache.update(&everyone(LIVE_GUILD_ID));
+    let mut feed = feed(Arc::clone(&cache), GatewayState::Connected);
+    feed.guild = LIVE_GUILD_ID.parse().unwrap();
+    feed.home_rank_role_ids = Some("prospect=301,member=302".into());
+    no_raids(&feed);
+    (cache, feed)
+}
+
+#[tokio::test]
+async fn home_ranks_are_unknown_while_a_configured_role_is_missing_or_managed() {
+    let unknown = json!({ "members": 4, "online": null, "ranks": null });
+    let (cache, feed) = home_feed(&guild());
+    assert_eq!(
+        state(&feed).unwrap()["counts"],
+        json!({ "members": 4, "online": null, "ranks": { "prospect": 1, "member": 2 } })
+    );
+    cache.update(&Event::RoleDelete(
+        serde_json::from_value(json!({ "guild_id": LIVE_GUILD_ID, "role_id": "302" })).unwrap(),
+    ));
+    assert_eq!(state(&feed).unwrap()["counts"], unknown);
+
+    // A new role with the same name does not stand in for the configured one.
+    let mut replaced = guild();
+    replaced["roles"][3]["id"] = json!("303");
+    let mut managed = guild();
+    managed["roles"][3]["managed"] = json!(true);
+    for unusable in [replaced, managed] {
+        let (_, feed) = home_feed(&unusable);
+        assert_eq!(state(&feed).unwrap()["counts"], unknown);
+    }
 }
 
 #[tokio::test]
@@ -172,7 +212,7 @@ async fn a_room_that_shuts_out_one_member_or_role_lists_who_can_see_it() {
     let first = state(&feed).unwrap();
     assert_eq!(room(&first, OPEN_ROOM)["viewer_ids"], json!(["999"]));
 
-    cache.update(&everyone());
+    cache.update(&everyone("100"));
     let full = state(&feed).unwrap();
     assert_eq!(
         room(&full, OPEN_ROOM)["viewer_ids"],
@@ -188,7 +228,7 @@ async fn says_nothing_after_a_missed_event_until_discord_sends_the_server_again(
     assert!(state(&feed).is_some());
 
     cache.break_voice_continuity();
-    cache.update(&everyone());
+    cache.update(&everyone("100"));
     assert!(state(&feed).is_none());
 
     let generation = cache.voice_generation();
@@ -202,7 +242,7 @@ async fn says_nothing_while_disconnected_and_drops_a_lookup_that_is_too_old() {
     let cache = new_shared_cache();
     let feed = feed(Arc::clone(&cache), GatewayState::Armed);
     cache.update(&create(guild()));
-    cache.update(&everyone());
+    cache.update(&everyone("100"));
     no_raids(&feed);
     assert!(state(&feed).is_none());
 

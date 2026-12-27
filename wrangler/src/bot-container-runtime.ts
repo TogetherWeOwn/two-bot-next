@@ -151,6 +151,9 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
             .finally(() => { this.starting = undefined; });
           await this.starting;
         }
+      } else if ((await this.getState()).status === "stopped") {
+        // A launch that its caller's deadline cut off has not done this yet.
+        await this.retainRunningContainer();
       }
       if (portTimeout !== undefined) {
         const portSignal = AbortSignal.any([AbortSignal.timeout(portTimeout), ...(signal ? [signal] : [])]);
@@ -183,12 +186,16 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
       cancellation?.portReadyTimeoutMS ?? PORT_TIMEOUT_MS, cancellation?.waitInterval ?? POLL_INTERVAL_MS);
   }
 
+  protected startForFetch(port: number, abort: AbortSignal): Promise<void> {
+    return this.startAndWaitForPorts(port, { abort });
+  }
+
   async containerFetch(input: Proxy[0], portOrInit?: Proxy[1], explicitPort?: Proxy[2]): Promise<Response> {
     const request = input instanceof Request ? input : new Request(input, typeof portOrInit === "object" ? portOrInit : undefined);
     const port = typeof portOrInit === "number" ? portOrInit : explicitPort ?? this.defaultPort;
     if (!this.runtime.running || (await this.getState()).status !== "healthy") {
       try {
-        await this.startAndWaitForPorts(port, { abort: request.signal });
+        await this.startForFetch(port, request.signal);
       } catch (error) {
         const message = providerMessage(error);
         if (message.includes(CAPACITY_LIMITED)) return new Response("Container capacity limited", { status: 429 });
