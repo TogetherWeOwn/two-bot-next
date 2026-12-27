@@ -403,12 +403,13 @@ async fn interruption_repeated_join_at_welcome_boundary() {
 
     let bench = Bench::new().await;
     let result = bounded(async {
-        let mut joins = Schedule::new([JOINED_AT, JOINED_AT + 1_000]);
+        let mut joins = Schedule::new([0, 1_000]);
         joins.repeat(1);
         let (before, after) = joins.stop_after(2);
         bench.world().post_delay = Duration::from_secs(30);
         let (ws, runner) = bench.start().await;
-        for (seq, &stamp) in (2..).zip(before) {
+        for (seq, &offset) in (2..).zip(before) {
+            let stamp = JOINED_AT + offset;
             bench.world().here.insert(MEMBER, stamp);
             ws.send(join(seq, MEMBER, stamp)).await;
             if seq == 2 {
@@ -424,11 +425,31 @@ async fn interruption_repeated_join_at_welcome_boundary() {
         ws.send(resumed(4)).await;
         assert_eq!(bench.settled(2).await, ("interrupted".into(), 1));
         assert_eq!(bench.settled(3).await, ("completed".into(), 1));
-        for (seq, &stamp) in (5..).zip(after) {
+        // Recovery can date the receipt later than either join.
+        let prompted_at: i64 = sqlx::query_scalar(
+            "SELECT (extract(epoch FROM occurred_at) * 1000)::bigint FROM events
+             WHERE event_type = $1 AND member_id = $2",
+        )
+        .bind(EVENT_ONBOARDING_PROMPTED)
+        .bind(MEMBER.to_string())
+        .fetch_one(bench.db.pool())
+        .await
+        .unwrap();
+        for (seq, &offset) in (5..).zip(after) {
+            let stamp = prompted_at + offset;
+            bench.world().here.insert(MEMBER, stamp);
             ws.send(join(seq, MEMBER, stamp)).await;
             assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
         }
         assert_eq!(bench.welcomed(), [MEMBER]);
+        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
+
+        // One millisecond later the receipt belongs to a previous stay.
+        let next_stay = bench.world().here[&MEMBER] + 1;
+        bench.world().here.insert(MEMBER, next_stay);
+        ws.send(join(6, MEMBER, next_stay)).await;
+        assert_eq!(bench.settled(6).await, ("completed".into(), 1));
+        assert_eq!(bench.welcomed(), [MEMBER, MEMBER]);
         assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
         runner.stop().await;
     })
