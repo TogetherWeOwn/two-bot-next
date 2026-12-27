@@ -148,6 +148,7 @@ async fn wrong_scope_and_expired_budget_never_fetch_and_failed_reads_never_retry
     assert_reads(&rest, &[]);
     for status in [403, 404, 429, 503] {
         let rest = MockRest::start(vec![], ScriptedResponse::status(status)).await;
+        let later = Instant::now() + Duration::from_secs(5);
         let decision = refresh(&rest, Some(Id::new(22)), 88, later).await;
         assert_eq!(decision, Err(Refusal::Unavailable));
         assert_reads(&rest, &[1]);
