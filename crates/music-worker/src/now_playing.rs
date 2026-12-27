@@ -139,8 +139,9 @@ pub struct View {
 
 impl View {
     fn shows_member(&self) -> bool {
-        self.requester.is_some()
-            || matches!(self.favorites, Some(Some(_)))
+        let shows_current =
+            self.history.is_none() && self.queue_page.is_none_or(|(page, _)| page == 1);
+        (shows_current && (self.requester.is_some() || matches!(self.favorites, Some(Some(_)))))
             || self.upcoming.iter().any(|(_, member)| member.is_some())
     }
 
@@ -475,7 +476,31 @@ pub async fn publish<F: Future<Output = Delivery>>(
                 let create = posted.is_none() && retry_create(Some(*first.get_or_insert(now)), now);
                 let mut update = payload(&config, &current, &metadata, look, revision, refused);
                 update["create"] = json!(create && (!current.terminal || refused));
-                let delivery = send(update, revision, current.play).await;
+                if current.terminal && member_check {
+                    // The Worker may still hold the previous edit. Retry the same ended
+                    // card until the writer is free or the session's shutdown deadline.
+                    while let Delivery::Backoff(wait) =
+                        send(update.clone(), revision, current.play).await
+                    {
+                        sleep(wait).await;
+                    }
+                    return;
+                }
+                if !changed {
+                    update["refresh"] = json!(true);
+                }
+                // A background check must yield the writer to Stop within the shutdown window.
+                let delivery = tokio::select! {
+                    result = send(update, revision, current.play) => result,
+                    () = async {
+                        loop {
+                            sleep(VIEW_POLL_INTERVAL).await;
+                            if view().is_none_or(|latest| latest.terminal) {
+                                break;
+                            }
+                        }
+                    }, if !changed => continue,
+                };
                 if current.terminal {
                     return;
                 }
@@ -920,8 +945,9 @@ mod edit_budget_tests {
         let sent = sent.into_inner();
         let times: Vec<_> = sent.iter().map(|(at, ..)| *at).collect();
         assert_eq!(times, expected);
-        for (_, revision, body) in &sent {
+        for (at, revision, body) in &sent {
             assert_eq!(*revision, 1, "buttons already on screen keep working");
+            assert_eq!(body["refresh"] == true, *at != 0);
             assert_eq!(body["body"], sent[0].2["body"]);
         }
     }
@@ -944,6 +970,36 @@ mod edit_budget_tests {
         assert_sent_at(radio, &[0, 30, 60]).await;
         assert_sent_at(queued, &[0, 30, 60]).await;
         assert_sent_at(|| queue_view(Some(2)), &[0]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn card_rechecks_only_members_visible_on_the_open_page() {
+        let history = || View {
+            history: Some(0),
+            requester: Some(7),
+            ..queue_view(None)
+        };
+        assert_sent_at(history, &[0]).await;
+        assert_sent_at(
+            || View {
+                queue_page: Some((2, 2)),
+                queued: 6,
+                favorites: Some(Some(7)),
+                ..playing(Some(2))
+            },
+            &[0],
+        )
+        .await;
+        assert_sent_at(
+            || View {
+                history: Some(1),
+                requester: None,
+                upcoming: vec![(track(2), Some(8))],
+                ..history()
+            },
+            &[0, 30, 60],
+        )
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
