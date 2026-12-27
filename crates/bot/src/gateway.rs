@@ -342,7 +342,7 @@ impl LiveCache {
     }
 }
 
-type LiveInteractions = Arc<std::sync::Mutex<LiveCache>>;
+type LiveInteractions = Arc<tokio::sync::Mutex<LiveCache>>;
 
 async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, expected: u64) {
     loop {
@@ -1782,6 +1782,14 @@ fn apply_dispatch<I: InviteSource>(
             None
         }
     };
+    // A worker can claim the job as soon as it commits. Hold the cache until the reply
+    // token is in it, so that the worker cannot miss it.
+    let registration = match onboarding_job {
+        Some(OnboardingJob::Interaction(interaction)) => {
+            Some((handle.block_on(writer_live.lock()), interaction))
+        }
+        _ => None,
+    };
     let (checkpoint_result, checkpoint_stage) = if let Some(error) = dispatch_error {
         (Err(error), "pre_commit")
     } else if acknowledgement_held {
@@ -1849,20 +1857,17 @@ fn apply_dispatch<I: InviteSource>(
             }
             let mut ticket_error: Option<sqlx::Error> = None;
             if let Some(id) = job_id {
-                if let Some(OnboardingJob::Interaction(interaction)) = onboarding_job {
+                if let Some((mut live, interaction)) = registration {
                     match acknowledgement {
                         Some(ticket) => {
-                            writer_live
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(
-                                    id,
-                                    LiveInteraction {
-                                        interaction,
-                                        ticket,
-                                        generation: observed_generation,
-                                    },
-                                );
+                            live.insert(
+                                id,
+                                LiveInteraction {
+                                    interaction,
+                                    ticket,
+                                    generation: observed_generation,
+                                },
+                            );
                         }
                         None => {
                             ticket_error = Some(missing_ingress_ticket_failure());
@@ -3266,10 +3271,7 @@ async fn onboarding_queue(
             })
             .await?
             {
-                let live = live_interactions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&saved.id);
+                let live = live_interactions.lock().await.remove(&saved.id);
                 let job = if let Some(live) = &live {
                     Some(OnboardingJob::Interaction(live.interaction.clone()))
                 } else {
@@ -3294,11 +3296,14 @@ async fn onboarding_queue(
                                         _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
                                         result = async {
                                             if live.ticket.await.unwrap_or(false) {
-                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await
+                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await.map(|()| true)
                                             } else {
                                                 runtime.unconfirmed_interaction(&live.interaction).await
                                             }
-                                        } => result?,
+                                        } => if !result? {
+                                            warn!(job_id = saved.id, "onboarding interaction expired before its acknowledgement; member must reselect");
+                                            return Ok(true);
+                                        },
                                     }
                                 } else {
                                     runtime.deliver(job, &saved, drain_began).await?;
@@ -3560,6 +3565,13 @@ pub(crate) struct VoiceBoot<'a> {
     pool: sqlx::PgPool,
 }
 
+#[cfg(test)]
+impl VoiceBoot<'_> {
+    pub(crate) fn pool(&self) -> &sqlx::PgPool {
+        &self.pool
+    }
+}
+
 /// Open the voice pool before constructing any voice services.
 pub(crate) async fn connect_voice_runtime(
     config: &Config,
@@ -3637,6 +3649,7 @@ pub(crate) async fn build_voice_runtime(
                 }
                 None => runtime,
             };
+            two_bot_core::database_pool::release_idle(&pool, 1);
             info!("voice rooms enabled; gateway sink attached");
             let flush = tokio::spawn(two_bot::voice_rooms::game_activity::flush_loop(
                 pool,
@@ -3647,6 +3660,7 @@ pub(crate) async fn build_voice_runtime(
         }
         Err(err) => {
             warn!(error = %err, "voice HTTP setup failed; voice rooms disabled");
+            pool.close().await;
             None
         }
     }
@@ -3671,6 +3685,10 @@ mod deferred_poison_acceptance;
 #[cfg(test)]
 #[path = "gateway_fact_loss_tests.rs"]
 mod fact_loss_tests;
+
+#[cfg(test)]
+#[path = "gateway_early_claim_tests.rs"]
+mod early_claim_tests;
 
 #[cfg(test)]
 mod tests {

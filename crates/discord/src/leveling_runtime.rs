@@ -5,9 +5,13 @@
 //! tasks or std mutex held over an await. The single-shard runner thus preserves
 //! member order (including READY/RESUMED barriers) with bounded backpressure.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use sqlx::PgPool;
+use tokio::time::{sleep, timeout_at, Instant};
 use twilight_model::{
     application::interaction::{
         application_command::CommandOptionValue, Interaction, InteractionData,
@@ -126,6 +130,17 @@ pub enum RoleApplicationError {
         applied: Vec<String>,
         skipped: Vec<String>,
     },
+}
+
+impl RoleApplicationError {
+    /// Another call had the send lane, so this one never reached Discord.
+    fn lane_was_busy(&self) -> bool {
+        match self {
+            Self::Discord(error) => error.is_admission_blocked(),
+            Self::Refused { reason, .. } => reason == "admission_blocked",
+            Self::Store(_) | Self::Plan(_) => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -754,6 +769,13 @@ impl FactsSink for DeferredCommunityFacts {
     }
 }
 
+/// All tries of [`LevelingRuntime::apply_replayed_level_roles`] together. The
+/// gateway stops the bot when one event takes 5 seconds.
+const REPLAYED_ROLES_MAX: Duration = Duration::from_secs(4);
+/// How long it tries again while another call has the send lane.
+const REPLAYED_LANE_WAIT: Duration = Duration::from_secs(2);
+const REPLAYED_LANE_RETRY: Duration = Duration::from_millis(100);
+
 /// Sanitized completion for an acknowledged `/rank` store failure: bounded,
 /// actionable, leaking no store detail. Mirrors the repo's "; try again."
 /// recovery convention; the store error still propagates for the caller's log.
@@ -867,14 +889,56 @@ impl LevelingRuntime {
             && !self.onboarding.dry_run
             && two_bot_core::onboarding::level_role_writes_allowed(self.onboarding.mode)
         {
-            self.apply_level_roles(&request, &guild, result.level)
-                .await
-                .map_err(|cause| LevelingRuntimeError::RoleApplication {
-                    cause,
-                    awards: vec![result],
-                })?;
+            // No new XP: the message came back after its level-up was saved.
+            let applied = if result.awarded == 0 {
+                self.apply_replayed_level_roles(&request, &guild, result.level)
+                    .await
+            } else {
+                self.apply_level_roles(&request, &guild, result.level, None)
+                    .await
+            };
+            applied.map_err(|cause| LevelingRuntimeError::RoleApplication {
+                cause,
+                awards: vec![result],
+            })?;
         }
         Ok(Some(result))
+    }
+
+    /// The roles of a level-up that was saved before the bot stopped. Its
+    /// message came back, and an error here stops the bot and brings it back
+    /// once more. So only a failure that ends by itself is an error: the
+    /// database, or a send lane that another call keeps busy. Anything else,
+    /// such as a role that Discord refuses, is logged and waits for the next
+    /// level.
+    async fn apply_replayed_level_roles(
+        &self,
+        request: &AwardRequest,
+        guild: &str,
+        level: u64,
+    ) -> Result<(), RoleApplicationError> {
+        let started = Instant::now();
+        let deadline = started + REPLAYED_ROLES_MAX;
+        while let Err(cause) = self
+            .apply_level_roles(request, guild, level, Some(deadline))
+            .await
+        {
+            let busy = cause.lane_was_busy();
+            if busy && started.elapsed() < REPLAYED_LANE_WAIT {
+                sleep(REPLAYED_LANE_RETRY).await;
+                continue;
+            }
+            if busy || matches!(cause, RoleApplicationError::Store(_)) {
+                return Err(cause);
+            }
+            tracing::warn!(
+                error = %cause,
+                level,
+                "level role not given after a restart; it waits for the next level"
+            );
+            break;
+        }
+        Ok(())
     }
 
     /// Plan and apply the level-up roles after the award committed.
@@ -883,19 +947,40 @@ impl LevelingRuntime {
         request: &AwardRequest,
         guild: &str,
         level: u64,
+        replay_deadline: Option<Instant>,
     ) -> Result<(), RoleApplicationError> {
-        let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
-        if rewards.is_empty() {
+        let read = async {
+            let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
+            if rewards.is_empty() {
+                return Ok::<_, RoleApplicationError>(None);
+            }
+            let held = self
+                .executor
+                .member_role_ids(request.guild_id, request.member_id)
+                .await?;
+            Ok(Some(plan_reward_roles(
+                level, &rewards, &held, true, false,
+            )?))
+        };
+        // A PUT must time out inside the transport so it can settle its permit.
+        let plan = match replay_deadline {
+            Some(at) => timeout_at(at, read)
+                .await
+                .map_err(|_| DiscordError::Timeout)??,
+            None => read.await?,
+        };
+        let Some(plan) = plan else {
             return Ok(());
-        }
-        let held = self
-            .executor
-            .member_role_ids(request.guild_id, request.member_id)
-            .await?;
-        let plan = plan_reward_roles(level, &rewards, &held, true, false)?;
+        };
         let (applied, failed, skipped) = self
             .executor
-            .execute_reward_roles(request.guild_id, request.member_id, &plan, None)
+            .execute_reward_roles_until(
+                request.guild_id,
+                request.member_id,
+                &plan,
+                None,
+                replay_deadline,
+            )
             .await?;
         match failed {
             None => Ok(()),

@@ -560,7 +560,7 @@ async fn changed_predicate(
     spec: &TableSpec,
     base: Baseline<'_>,
 ) -> Result<String, DeltaError> {
-    let recent = recency_predicate(spec)?;
+    let recent = write_predicate(tx, spec).await?;
     if !["events", "members", "backfill_cursors"].contains(&spec.table)
         || !table_exists(tx, "events").await?
     {
@@ -634,6 +634,31 @@ async fn table_exists(tx: &mut Transaction<'_, Postgres>, table: &str) -> Result
         .bind(table)
         .fetch_one(&mut **tx)
         .await?)
+}
+
+async fn write_predicate(
+    tx: &mut Transaction<'_, Postgres>,
+    spec: &TableSpec,
+) -> Result<String, DeltaError> {
+    let mut predicate = recency_predicate(spec)?;
+    if spec.table == "rank_snapshots" {
+        // snapshot_at dates the scan. Use the publication time from the same
+        // transaction (xmin), never a later counter tick or another guild.
+        // Member rows survive counter ticks, counters cover an empty roster.
+        for (table, column) in [
+            ("member_ranks", "updated_at"),
+            ("member_exclusions", "updated_at"),
+            ("counter_snapshots", "human_member_count_at"),
+        ] {
+            if table_exists(tx, table).await? {
+                predicate.push_str(&format!(
+                    " OR EXISTS (SELECT FROM {table} w WHERE w.guild_id = rank_snapshots.guild_id
+                        AND w.xmin = rank_snapshots.xmin AND w.{column}::timestamptz > $1::timestamptz)"
+                ));
+            }
+        }
+    }
+    Ok(predicate)
 }
 
 fn missing_table(table: &str) -> TableDelta {

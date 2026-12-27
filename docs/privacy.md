@@ -39,6 +39,14 @@ are outside this implementation's scope.
   and requesters' Discord IDs. A playing player overwrites it every 5 seconds.
   It is deleted when the session ends or the queue has been restored, and no
   later than about 3 minutes after the player stops saving.
+- A live music card can tag requesters and the member whose favorites are playing.
+  Every edit hides tags for members with a pending deletion request or an
+  erasure or departure fence since the session opened. The player resends an
+  unchanged page with tags about every 30 seconds. These automatic checks
+  also hide opted-out members because their departures leave no fence.
+  An ordinary edit can still show their tags until the next check.
+  A rate limit, outage or failed edit can delay removal. If the check is
+  unavailable, the edit hides all tags until a later check succeeds.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`). A late message whose
   milestone could not be corrected waits in `backfill_cursors`: its time, its channel
@@ -60,6 +68,11 @@ are outside this implementation's scope.
 - Tickets: `tickets` and `ticket_transcripts` (opener or claimer).
   Each transcript is kept after close for the period in the ticket's opening
   notice, which is 90 days unless `tickets.transcript_notice` is `2 years`.
+- Giveaways: `giveaways` (host), `giveaway_entries` (entrant) and `giveaway_draws`
+  (winners and replaced winners of each round). Erasure deletes the member's entries
+  and every giveaway they hosted. A draw of somebody else's giveaway stays for its
+  other winners, with zeros in place of the member's ID. A winners post that the bot
+  starts to send after the erasure does not name the member.
 - Temporary voice rooms: each tracked room stores its current owner and original
   creator IDs (`voice_rooms`), erased by either. Each accepted room create also
   leaves a reservation row with the requesting member's ID and a timestamp
@@ -132,6 +145,20 @@ are outside this implementation's scope.
   (result recorded) are erased with the member; an unsettled claim (in flight,
   started, counted or released without a result) is a replay guard and makes
   erasure refuse until it settles, so a gateway retry cannot sanction twice.
+- Temporary bans (`moderation_scheduled_unbans`, `moderation_member_bans`). Only these
+  two rows lift the ban, so erasure keeps them until the ban has ended. A ban can last up
+  to 365 days. It keeps the member ID, the request ID, the times and the state, and it
+  clears the staff's reason. The first retention run after the unban is done, cancelled
+  or replaced by a `/ban` deletes both rows and what the bot recorded about that unban.
+  If staff lift the ban in Discord, before or after the deletion, the bot asks Discord
+  whether the ban is gone and then cancels the saved unban. If the bot misses the lift or
+  gets no answer, the rows stay until the ban was to end. In a server that the bot left,
+  the purge of the server deletes them. If another ban of the
+  member is just being sent, erasure waits for its answer. If the bot stopped while it
+  sent a ban or an unban, staff settle it with `reconcile-member`. After a database
+  restore the bot no longer lifts these bans itself. Then staff do it in Discord, and the
+  rows go at the latest when the ban was to end. `erase-member` prints how many rows it
+  kept.
 - Self-role audit and panel claims store member IDs, role effects, lease/recovery
   state and outcomes. Settled member records are covered; unresolved role effects
   or active leases refuse erasure rather than discard reconciliation evidence.
@@ -571,7 +598,10 @@ The manifest explicitly retains these control-plane records:
 | `event_social_deliveries` | Public website event key, retry timestamp and pending public promotion copy. No member fields or Discord IDs. The bot clears the copy on delivery and retains the key for deduplication. |
 | `moderation_idempotency` rows with `done` / `operator_released` | Indefinite replay fence for an uncertain Discord mutation. It retains the guild-scoped caller key, which may itself be a member snowflake and therefore remains as identity-bearing data, plus action, fixed `claim_token` and `request_hash` markers, generic result and timestamps. The obsolete ownership token and actor-derived request hash are replaced, and the original hash is redacted from inspection/audit snapshots. |
 
-These exceptions currently have **no enforced expiry**. This CLI is not a claim
+A temporary ban that has not ended is one more exception, and it does end: see
+[What is stored](#what-is-stored).
+
+These exceptions in the table currently have **no enforced expiry**. This CLI is not a claim
 that all personal data is gone. A request involving retained policy/audit data
 needs a separate security/privacy disposition, not a silent exception or bypass.
 Guild-local erasure also does not delete NULL-guild internal records, global
