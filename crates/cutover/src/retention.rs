@@ -58,7 +58,10 @@
 mod moderation;
 mod windows;
 
-pub use moderation::{sweep as run_moderation_retention, ModerationSweep};
+pub use moderation::{
+    schema_violations as moderation_retention_schema_violations, sweep as run_moderation_retention,
+    sweep_at as run_moderation_retention_at, ModerationSweep,
+};
 pub use windows::V12Cutover;
 use windows::{AUDIT, DETAIL, RAW};
 
@@ -1835,7 +1838,6 @@ async fn complete_request(
             crate::member_erasure::REPLAY_GUARD_REFUSAL.into(),
         ));
     }
-    crate::member_erasure::restart_giveaway_draws(tx, guild_id, user_id).await?;
     let erasure = crate::member_erasure::plan();
     for entry in &erasure.tables {
         if entry.table == "retention_deletion_requests" {

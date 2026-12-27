@@ -125,6 +125,10 @@ library code with no Discord dependency and can start immediately.
   - When an outsider joins that channel, the owner gets **Approve / Deny / Block**
     buttons. Approve grants access and moves them in; Block stops further requests
     from that member.
+  - Members already in the room stay connected, but starting music needs
+    Connect. Without a grant of their own (the owner has one, and Approve gives
+    one), they can no longer play, resume or go back to a song. They can still
+    pause, skip and stop.
 - `/public`: restores access and deletes the Join channel.
 - Per-user bitrate preference: must be above 8 kbps and at most the guild's tier
   maximum; can be reset. A room uses the average of its members' preferences,

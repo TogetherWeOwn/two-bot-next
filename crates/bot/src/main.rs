@@ -1034,6 +1034,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                         membership: Some(gateway_membership),
                         fact_capture: community_jobs::CaptureSpan::global(),
+                        roster_watch: roster_watch::RosterWatch::global(),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {
