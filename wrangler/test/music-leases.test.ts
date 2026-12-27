@@ -454,6 +454,22 @@ test("a save may name the older saves it holds, and only by their starts", async
   assert.deepEqual(commands, [["http://music/restore", SAVE]], "the last stored save stays usable");
 });
 
+test("an older image after a rollback refuses the save once, and its player stays", async (t) => {
+  for (const status of [400, 404]) {
+    await t.test(String(status), async (t) => {
+      const { music, commands, send, later, reply } = await playing(t);
+      reply.status = status;
+      await send(SAVE);
+      await send("replaced");
+      await later();
+      assert.equal(commands.length, 1);
+      await later(10_000);
+      assert.equal(commands.length, 1, "a refused save is forgotten, never retried");
+      assert.deepEqual(await music.lease(GUILD, A), { identity: 1, epoch: 2 }, "the player a member may have queued on stays");
+    });
+  }
+});
+
 test("a refused restore is deleted, logged and never retried, and the songs queued since survive", async (t) => {
   for (const [status, reason] of [[400, "malformed"], [404, "unsupported"]] as const) {
     await t.test(reason, async (t) => {
