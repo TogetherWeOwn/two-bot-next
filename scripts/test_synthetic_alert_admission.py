@@ -110,6 +110,48 @@ class AdmissionBoundaryTests(unittest.TestCase):
                     with self.assertRaises(history.HistoryError):
                         history._run_outcome("owner/repo", row, "staging", "fixture")
 
+    def test_a_finished_job_left_in_progress_keeps_the_history_known(self):
+        # GitHub shows run 52078201849 as completed for good, with one of its two
+        # jobs at status "in_progress" and conclusion "success".
+        healthy = [("success", "skipped")] * 3
+        outage = [("failure", "skipped"), ("failure", "success"), ("failure", "skipped")]
+
+        def decide(environment, stuck, newest_first, stuck_conclusion):
+            def job(name, probe, delivery, newest):
+                ended = {"status": "completed", "conclusion": probe}
+                if newest and name == stuck:
+                    ended = {"status": "in_progress",
+                             "conclusion": probe if stuck_conclusion else None}
+                return {"name": history.JOB_NAMES[name], **ended, "steps": [
+                    {"name": history.PROBE_STEPS[name], "conclusion": probe},
+                    {"name": history.DECIDE_STEPS[name], "conclusion": "success"},
+                    {"name": history.ALERT_STEPS[name], "conclusion": delivery}]}
+
+            def get(path, _token):
+                if "/jobs?" not in path:
+                    return {"total_count": len(newest_first), "workflow_runs": [
+                        {"id": number, "run_number": number, "event": "schedule",
+                         "status": "completed", "conclusion": "success"}
+                        for number in range(len(newest_first), 0, -1)]}
+                number = int(path.split("/runs/")[1].split("/")[0])
+                index = len(newest_first) - number
+                return {"jobs": [job(name, *newest_first[index], index == 0)
+                                 for name in history.JOB_NAMES]}
+
+            with mock.patch.object(history, "_get", side_effect=get), \
+                    mock.patch.object(alert, "open_issue_without_incident", return_value=False), \
+                    redirect_stderr(io.StringIO()):
+                return alert._decide(
+                    {"PROBE_OUTCOME": "success", "GITHUB_TOKEN": "fixture",
+                     "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "999"}, environment)
+
+        for environment in history.JOB_NAMES:
+            for stuck in history.JOB_NAMES:
+                with self.subTest(environment=environment, stuck=stuck):
+                    self.assertEqual(decide(environment, stuck, healthy, True), (None, True))
+                    self.assertEqual(decide(environment, stuck, outage, True), ("recovery", True))
+                    self.assertEqual(decide(environment, stuck, healthy, False), (None, False))
+
     def test_json_has_one_stdout_record_even_without_github_output(self):
         for run_id in ("123", "REMOTE_SENTINEL" * 500, "\n123", "１２３"):
             out, err = io.StringIO(), io.StringIO()

@@ -140,6 +140,8 @@ oldest retained failure counts, so an outage that outlives any fixed window
 keeps its once-per-incident contract: one delivered opening alert, no
 duplicate while it stays down, and exactly one recovery on the first healthy
 sample (or the late ALERT above when the opening alert never delivered).
+GitHub can leave a finished job at `in_progress` for good. A job with a
+conclusion counts as finished; one without makes the history unknown.
 When reconstruction cannot be completed — the history read fails, or no
 checkpoint is found within the bound — the incident state is unknown rather
 than guessed: the documented fail-open policy applies (alert on a real probe
