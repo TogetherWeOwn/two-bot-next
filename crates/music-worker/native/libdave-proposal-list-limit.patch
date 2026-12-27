@@ -1,0 +1,48 @@
+--- a/cpp/src/mls/session.cpp
++++ b/cpp/src/mls/session.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <iterator>
++#include <stdexcept>
+ #include <thread>
+ #include <vector>
+ 
+@@ -188,8 +189,9 @@
+     std::unique_ptr<::mlspp::State> nextState;
+ 
+     if (isRevoke) {
++        // every ref must match a queued proposal, so a longer list is refused unread
+         std::vector<::mlspp::bytes_ns::bytes> refs;
+-        inStream >> refs;
++        inStream.read_vector_limited(refs, nextQueue.size());
+ 
+         nextState = std::make_unique<::mlspp::State>(baseState);
+ 
+@@ -214,13 +216,23 @@
+         }
+     }
+     else {
+-        std::vector<::mlspp::MLSMessage> messages;
+-        inStream >> messages;
++        ::mlspp::bytes_ns::bytes messageList;
++        inStream >> messageList;
++        ::mlspp::tls::istream messages(messageList.as_vec());
+ 
+         nextState =
+           std::make_unique<::mlspp::State>(stateWithProposals_ ? *stateWithProposals_ : baseState);
+ 
+-        for (const auto& proposalMessage : messages) {
++        // validate each message before decoding the next: the list can hold dozens of
++        // commits that take 1.7 MB each, and only the first one may be decoded
++        while (!messages.empty()) {
++            // a commit references the whole queue, and this build decodes no longer commit
++            if (nextQueue.size() >= ::mlspp::MAX_COMMIT_PROPOSALS) {
++                throw std::length_error("Too many queued proposals");
++            }
++
++            ::mlspp::MLSMessage proposalMessage;
++            messages >> proposalMessage;
+             auto validatedMessage = nextState->unwrap(proposalMessage);
+             auto ref = suite.ref(validatedMessage.authenticated_content());
+ 

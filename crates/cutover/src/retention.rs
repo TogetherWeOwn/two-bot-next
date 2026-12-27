@@ -58,7 +58,10 @@
 mod moderation;
 mod windows;
 
-pub use moderation::{sweep as run_moderation_retention, ModerationSweep};
+pub use moderation::{
+    schema_violations as moderation_retention_schema_violations, sweep as run_moderation_retention,
+    sweep_at as run_moderation_retention_at, ModerationSweep,
+};
 pub use windows::V12Cutover;
 use windows::{AUDIT, DETAIL, RAW};
 
