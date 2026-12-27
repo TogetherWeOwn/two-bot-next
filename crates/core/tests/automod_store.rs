@@ -224,6 +224,7 @@ async fn waiting_matches_are_recent_unowned_and_untouched() {
     let (first, second) = (claims.0.unwrap(), claims.1.unwrap());
     assert!(won(&first) != won(&second), "{first:?} {second:?}");
 
+    drop((first, second, owned, counted));
     age("unknown", limit + 30).await;
     sqlx::query(
         "INSERT INTO automod_delivery_claims
@@ -265,6 +266,7 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
             ClaimResult::InFlight => in_flight += 1,
             ClaimResult::Replayed(_) => panic!("not completed yet"),
             ClaimResult::Preserved(_, _) => panic!("no decision preserved yet"),
+            ClaimResult::Recovered(_, _) => panic!("the owner is alive"),
         }
     }
     assert_eq!(claims.len(), 1);
@@ -497,5 +499,6 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     .await
     .unwrap();
     assert_eq!(text_columns, 0);
+    drop((claim3, delayed));
     drop_fixture(fixture).await;
 }

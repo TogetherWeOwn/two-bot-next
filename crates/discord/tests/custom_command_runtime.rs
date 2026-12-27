@@ -601,6 +601,245 @@ async fn a_repeat_of_a_queued_command_shares_the_cooldown_with_other_processes()
     db.close().await.expect("drop only the owned test database");
 }
 
+/// After a restart Discord repeats a member's messages: one that may already have been
+/// answered, one that still waits, and one that the cooldown refused.
+#[tokio::test]
+async fn a_repeat_of_a_started_command_leaves_the_waiting_one_its_turn() {
+    use TextCommandOutcome::{AlreadyAttempted, CoolingDown, Delivered};
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    // Seconds since the waiting command took the stored window: it ended, or it still
+    // refuses the member's other messages.
+    for (started, age, refusal) in [(8000, 60, AlreadyAttempted), (8010, 1, CoolingDown)] {
+        let (waiting, refused) = (started + 1, started + 2);
+        left_queued(pool, started, age + 6).await;
+        assert!(store::start_text_attempt(pool, started).await.unwrap());
+        left_queued(pool, waiting, age).await;
+        let bot_pool = db.independent_pool().await.expect("restarted bot pool");
+        let bot = runtime(bot_pool.clone(), &mock, true);
+        let sent = mock.requests().len();
+
+        // The first repeat is still being looked up when the others arrive.
+        let mut slow = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE automation_audit_log IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *slow)
+            .await
+            .unwrap();
+        let (first, (second, third, ())) =
+            tokio::join!(say(&bot, message(started, "!faq")), async {
+                until_a_lookup_waits(&mut slow).await;
+                tokio::join!(
+                    say(&bot, message(waiting, "!faq")),
+                    say(&bot, message(refused, "!faq")),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        slow.commit().await.unwrap();
+                    },
+                )
+            });
+        assert_eq!(
+            [first, second, third],
+            [Ok(refusal), Ok(Delivered), Ok(CoolingDown)],
+            "the started, the waiting and the refused command, {age} s"
+        );
+        let answers = bodies(&mock);
+        assert_eq!(answers.len(), sent + 1);
+        assert_eq!(answers[sent]["nonce"], waiting);
+
+        // The answer takes the member's window in every process, and this one refuses
+        // without its database.
+        let other = runtime(pool.clone(), &mock, true);
+        assert_eq!(
+            say(&other, message(started + 3, "!faq")).await,
+            Ok(CoolingDown)
+        );
+        bot_pool.close().await;
+        for id in [started, refused, started + 4] {
+            assert_eq!(say(&bot, message(id, "!faq")).await, Ok(CoolingDown));
+        }
+        assert_eq!(mock.requests().len(), sent + 1);
+        age_stored_attempts(pool).await;
+    }
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// Messages that wait for a lookup of their member are refused with it, without lookups of
+/// their own.
+#[tokio::test]
+async fn a_refused_lookup_answers_for_the_messages_that_waited_for_it() {
+    use TextCommandOutcome::CoolingDown;
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    left_queued(pool, 8100, 1).await;
+    let bot = runtime(pool.clone(), &mock, true);
+
+    let mut slow = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE automation_audit_log IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *slow)
+        .await
+        .unwrap();
+    let (first, (second, third, ())) = tokio::join!(say(&bot, message(8101, "!faq")), async {
+        until_a_lookup_waits(&mut slow).await;
+        // A lookup of its own would find no command and ignore the message.
+        sqlx::query("UPDATE automation_commands SET enabled = FALSE")
+            .execute(&mut *slow)
+            .await
+            .unwrap();
+        tokio::join!(
+            say(&bot, message(8102, "!faq")),
+            say(&bot, message(8103, "!faq")),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                slow.commit().await.unwrap();
+            },
+        )
+    });
+    assert_eq!([first, second, third], [const { Ok(CoolingDown) }; 3]);
+    assert!(mock.requests().is_empty());
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// The lookup of one message is stuck for longer than the cooldown. What is sent
+/// meanwhile counts from when it was sent.
+#[tokio::test]
+async fn messages_behind_a_stuck_lookup_count_from_when_they_were_sent() {
+    use TextCommandOutcome::{CoolingDown, Delivered};
+    let db = lane_database().await;
+    let pool = db.pool();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    let (refused, answered) = tokio::join!(
+        // An attempt from a second ago refuses the stuck lookup. Its window ends 4 s
+        // from now, so it covers the message after 2 s and not the one after 6.5 s.
+        async {
+            left_queued(pool, 8200, 1).await;
+            behind_a_stuck_lookup(&db, &mock, 3333, 8201).await
+        },
+        // Nothing refuses the stuck lookup. Its own window ends after 5 s.
+        behind_a_stuck_lookup(&db, &mock, 4444, 8301),
+    );
+    assert_eq!(
+        (refused, answered),
+        (
+            [Ok(CoolingDown), Ok(CoolingDown), Ok(Delivered)],
+            [Ok(Delivered), Ok(CoolingDown), Ok(Delivered)],
+        ),
+        "behind a refused lookup, and behind an answered one"
+    );
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// An unknown `!word` takes the member's window in memory only. The message that waits
+/// behind its slow lookup was sent inside that window, also if another member's message
+/// comes after the window ended and before the wait does.
+#[tokio::test]
+async fn another_member_does_not_end_the_window_of_a_waiting_message() {
+    use TextCommandOutcome::{CoolingDown, Delivered, Ignored};
+    let db = lane_database().await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    left_queued(db.pool(), 8400, 60).await;
+    let bot_pool = patient_pool(&db).await;
+    let bot = runtime(bot_pool.clone(), &mock, true);
+    let mut slow = db.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE automation_commands IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *slow)
+        .await
+        .unwrap();
+    let send = |id: u64, member: u64, content: &str, after: u64| {
+        let (bot, mut input) = (bot.clone(), message(id, content));
+        input.author.id = Id::new(member);
+        async move {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            say(&bot, input).await
+        }
+    };
+    let (unknown, waiting, other, ()) = tokio::join!(
+        send(8401, 3333, "!nothing", 0),
+        send(8402, 3333, "!faq", 500),
+        send(8403, 4444, "!faq", 5_100),
+        async {
+            tokio::time::sleep(Duration::from_millis(5_300)).await;
+            slow.commit().await.unwrap();
+        },
+    );
+    assert_eq!(
+        (unknown, waiting, other),
+        (Ok(Ignored), Ok(CoolingDown), Ok(Delivered))
+    );
+    bot_pool.close().await;
+    mock.shutdown().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
+/// A pool whose statements may take as long as the bot's own.
+async fn patient_pool(db: &two_bot_testsupport::TestDatabase) -> sqlx::PgPool {
+    let options = db.pool().connect_options().as_ref().clone();
+    PgPoolOptions::new()
+        .connect_with(options.options([("statement_timeout", "15000ms")]))
+        .await
+        .unwrap()
+}
+
+/// Messages of one member at once, after 2 s and after 6.5 s. The first lookup is stuck
+/// for 6.8 s.
+async fn behind_a_stuck_lookup(
+    db: &two_bot_testsupport::TestDatabase,
+    mock: &MockRest,
+    member: u64,
+    first: u64,
+) -> [Result<TextCommandOutcome, String>; 3] {
+    let bot_pool = patient_pool(db).await;
+    let bot = runtime(bot_pool.clone(), mock, true);
+    let mut stuck = db.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("custom:text:attempt:2222:{member}"))
+        .execute(&mut *stuck)
+        .await
+        .unwrap();
+    let send = |id: u64, after: u64| {
+        let (bot, mut input) = (bot.clone(), message(id, "!faq"));
+        input.author.id = Id::new(member);
+        async move {
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            say(&bot, input).await
+        }
+    };
+    let (a, b, c, ()) = tokio::join!(
+        send(first, 0),
+        send(first + 1, 2_000),
+        send(first + 2, 6_500),
+        async {
+            tokio::time::sleep(Duration::from_millis(6_800)).await;
+            stuck.commit().await.unwrap();
+        },
+    );
+    bot_pool.close().await;
+    [a, b, c]
+}
+
+/// Returns once another connection waits for the attempts that `holder` has locked.
+async fn until_a_lookup_waits(holder: &mut sqlx::PgConnection) {
+    let waits = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks
+             WHERE relation = 'automation_audit_log'::regclass AND NOT granted)",
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), waits)
+        .await
+        .expect("a lookup waits");
+}
+
 /// The window moves only to a later repeat, and only until the send may start.
 #[tokio::test]
 async fn repeats_stop_moving_the_window_once_the_send_may_start() {

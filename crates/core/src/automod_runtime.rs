@@ -5,15 +5,17 @@
 //! REST executor. Rejected creates go to raw capture only; edits never award XP
 //! or advance the funnel. A failed/uncertain inspection must not be accepted.
 
+use std::borrow::Cow;
 use std::future::Future;
 
 use time::OffsetDateTime;
 
 use crate::automod::{
-    match_automod_with_clock, sanction_for, AutomodConfig, AutomodFilter, AutomodMessage,
-    AutomodSanction, RepeatObservation, RepeatTracker, SanctionAction,
+    has_bad_word, match_automod_with_clock, normalize_content, sanction_for, AutomodConfig,
+    AutomodFilter, AutomodMessage, AutomodSanction, RepeatObservation, RepeatTracker,
+    SanctionAction,
 };
-use crate::automod_preview::{preview_automod, PreviewVerdict};
+use crate::automod_preview::{preview_automod, PreviewResult, PreviewVerdict};
 use crate::backup::guild_config::STAGING_BOT_APPLICATION_ID;
 use crate::commands::PERM_MODERATE_MEMBERS;
 use crate::moderation::{
@@ -58,6 +60,19 @@ pub struct MessageDelivery {
     /// Discord's stable edit timestamp, not the gateway receipt timestamp.
     pub edited_timestamp_ms: Option<u64>,
     pub observed_timestamp_ms: u64,
+}
+
+impl MessageDelivery {
+    /// Probe and inspect the same repeat window, including on delayed edits.
+    fn inspection_message(&self) -> Option<Cow<'_, AutomodMessage>> {
+        let mut message = Cow::Borrowed(self.snapshot.as_ref()?);
+        if self.kind == MessageDeliveryKind::Update {
+            message.to_mut().observed_timestamp_ms = self
+                .edited_timestamp_ms
+                .unwrap_or(self.observed_timestamp_ms);
+        }
+        Some(message)
+    }
 }
 
 /// Receipt timestamps are deliberately excluded: gateway retries must retain
@@ -319,6 +334,51 @@ impl AutomodRuntime {
         preview_automod(message, mention_count, &self.config, &self.repeats)
     }
 
+    /// Only the repeat rule depends on history that dies with this worker.
+    /// Probe it without advancing the tracker before we own the delivery.
+    #[must_use]
+    pub fn would_repeat(&self, delivery: &MessageDelivery) -> bool {
+        let Some(message) = delivery.inspection_message() else {
+            return false;
+        };
+        let policy = &self.config.policy;
+        if policy.is_exempt(&message) {
+            return false;
+        }
+        let normalized = normalize_content(&message.content);
+        self.repeats
+            .preview_would_match(&message, &normalized, policy)
+            && !has_bad_word(&normalized, &policy.bad_words)
+    }
+
+    /// Whether a match that another process decided still holds. `delivery` is
+    /// the claimed one and `now` the same message as Discord shows it now.
+    /// Read-only, like [`Self::preview`]. Any rule keeps the match. A repeat
+    /// needs no second proof while the message is unedited, because a restart
+    /// loses the history that proved it.
+    #[must_use]
+    pub fn still_matches(
+        &self,
+        matched: &AutomodMatch,
+        delivery: &MessageDelivery,
+        now: &MessageDelivery,
+    ) -> bool {
+        let Some(message) = &now.snapshot else {
+            return false;
+        };
+        match self
+            .preview(message, message.mentioned_user_ids.len())
+            .result
+        {
+            PreviewResult::Matched => true,
+            PreviewResult::NoMatch => {
+                matched.filter == AutomodFilter::RepeatedMessage
+                    && now.edited_timestamp_ms == delivery.edited_timestamp_ms
+            }
+            PreviewResult::Exempt | PreviewResult::Partial => false,
+        }
+    }
+
     /// The shared maintenance tick can expire idle authors without receiving
     /// another message. This does not inspect content or create any effects.
     pub fn expire_repeat_history(&mut self, now_ms: u64) {
@@ -338,16 +398,30 @@ impl AutomodRuntime {
     /// Call only after winning the durable delivery claim. Retries must replay
     /// the stored outcome, not observe the repeat tracker or award the funnel.
     pub fn inspect(&mut self, delivery: &MessageDelivery) -> Inspection {
-        self.inspect_as(delivery, RepeatObservation::Create)
+        self.inspect_as(delivery, RepeatObservation::Create, false)
     }
 
     /// [`Self::inspect`] for a delivery of which nothing may be stored. Its content counts
     /// for later repeats, but no later match says when it came.
     pub fn inspect_unrecorded(&mut self, delivery: &MessageDelivery) -> Inspection {
-        self.inspect_as(delivery, RepeatObservation::UnrecordedCreate)
+        self.inspect_as(delivery, RepeatObservation::UnrecordedCreate, false)
     }
 
-    fn inspect_as(&mut self, delivery: &MessageDelivery, create: RepeatObservation) -> Inspection {
+    /// Reuse a repeat decision if a worker died before it preserved the match.
+    pub fn inspect_with_history(
+        &mut self,
+        delivery: &MessageDelivery,
+        repeated: bool,
+    ) -> Inspection {
+        self.inspect_as(delivery, RepeatObservation::Create, repeated)
+    }
+
+    fn inspect_as(
+        &mut self,
+        delivery: &MessageDelivery,
+        create: RepeatObservation,
+        repeated: bool,
+    ) -> Inspection {
         let Some(guild_id) = delivery.guild_id.as_deref() else {
             return Inspection::Ignore;
         };
@@ -357,27 +431,21 @@ impl AutomodRuntime {
         if !self.config.enabled {
             return Inspection::Accepted(delivery.kind.funnel(false));
         }
-        let Some(snapshot) = delivery.snapshot.as_ref() else {
+        let Some(message) = delivery.inspection_message() else {
             return Inspection::FetchMessage {
                 guild_id: guild_id.to_owned(),
                 channel_id: delivery.channel_id.clone(),
                 message_id: delivery.message_id.clone(),
             };
         };
-        if snapshot.guild_id != guild_id
-            || snapshot.channel_id != delivery.channel_id
-            || snapshot.message_id != delivery.message_id
+        if message.guild_id != guild_id
+            || message.channel_id != delivery.channel_id
+            || message.message_id != delivery.message_id
         {
             return Inspection::Unavailable;
         }
-        if self.config.policy.is_exempt(snapshot) {
+        if self.config.policy.is_exempt(&message) {
             return Inspection::Accepted(delivery.kind.funnel(false));
-        }
-        let mut message = snapshot.clone();
-        if delivery.kind == MessageDeliveryKind::Update {
-            message.observed_timestamp_ms = delivery
-                .edited_timestamp_ms
-                .unwrap_or(delivery.observed_timestamp_ms);
         }
         let observation = match delivery.kind {
             MessageDeliveryKind::Create => {
@@ -403,9 +471,11 @@ impl AutomodRuntime {
             &self.config.policy,
             &mut self.repeats,
             observation,
-        ) else {
+        )
+        .or_else(|| repeated.then(|| (AutomodFilter::RepeatedMessage, Vec::new()))) else {
             return Inspection::Accepted(delivery.kind.funnel(false));
         };
+        let message = message.into_owned();
         Inspection::Matched(AutomodMatch {
             subject: MessageSubject {
                 guild_id: message.guild_id,
@@ -452,6 +522,17 @@ impl AutomodRuntime {
     #[must_use]
     pub fn without_repeat_history(&self) -> Self {
         Self::new(self.config.clone(), self.scope.clone())
+    }
+
+    /// Recovery reads membership again during target resolution. A bypass
+    /// granted since the message lookup still exempts this author.
+    #[must_use]
+    pub fn bypasses_automod(&self, facts: &TargetFacts) -> bool {
+        facts
+            .target
+            .role_ids
+            .iter()
+            .any(|id| self.config.policy.bypass_role_ids.contains(id))
     }
 
     /// Resolve protection BEFORE recording a violation or executing any effect.
@@ -635,6 +716,10 @@ pub enum LedgerClaim<C> {
     /// Released pre-count claim with its preserved decision: replay these
     /// IDs/reason code without re-running the mutable repeat tracker.
     Preserved(C, AutomodMatch),
+    /// Claim of an owner that died before it sent anything, with the match it
+    /// had decided, if any, and whether the original repeat probe matched.
+    /// Time has passed: check the message again first.
+    Recovered(C, Option<AutomodMatch>, bool),
 }
 
 /// A stored match that no process owns: nothing is counted and nothing was sent.
@@ -650,7 +735,8 @@ pub struct WaitingMatch {
 /// durable store operation it needs. Implementations must honour the store
 /// contract: claims fence stale completions, counting is insert-first
 /// idempotent per message, only an active unmutated enforce claim can carry a
-/// preserved decision, and nothing releases a started or counted claim.
+/// preserved decision, nothing releases a started or counted claim, and
+/// nothing takes over a claim that has a live owner or a started mutation.
 pub trait AutomodClaimLedger: Send + Sync + 'static {
     type Claim: Send + Sync;
     /// It goes to the log, so its text must hold no credential.
@@ -662,6 +748,14 @@ pub trait AutomodClaimLedger: Send + Sync + 'static {
         &self,
         key: &DeliveryKey,
     ) -> impl Future<Output = Result<LedgerClaim<Self::Claim>, Self::Error>> + Send;
+    /// Durable ledgers save the read-only repeat verdict with the initial claim.
+    fn ledger_claim_with_repeat(
+        &self,
+        key: &DeliveryKey,
+        _repeated: bool,
+    ) -> impl Future<Output = Result<LedgerClaim<Self::Claim>, Self::Error>> + Send {
+        self.ledger_claim(key)
+    }
     fn ledger_preserve(
         &self,
         claim: &Self::Claim,

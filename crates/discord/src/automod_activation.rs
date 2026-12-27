@@ -96,13 +96,16 @@ pub trait AutomodFacts: Send + Sync + 'static {
 type LiveConfig = Box<dyn Fn() -> Option<two_bot_core::AutomodConfig> + Send + Sync>;
 
 /// Why a claim was kept unsettled. Each case needs recorded reconciliation;
-/// nothing here is retried, leased or resent automatically.
+/// nothing here is resent automatically. Before the fence commits, another
+/// delivery of the same message may still finish the claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetainReason {
     /// The claim store failed after this delivery may have been counted.
     Ledger,
     /// An enforcing match could not be preserved before target resolution.
     PreserveRefused,
+    /// The message of a recovered claim could not be read again.
+    RecheckUnavailable,
     /// The counted delivery planned no executable outcome.
     PlanUnavailable,
     /// `mark_mutation_started` did not commit: nothing was sent.
@@ -535,13 +538,16 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
                 (delivery, key)
             }
         };
-        let claim = match ledger.ledger_claim(&key).await {
+        let repeated = self.runtime().would_repeat(&delivery);
+        let claim = match ledger.ledger_claim_with_repeat(&key, repeated).await {
             Ok(claim) => claim,
             Err(error) => {
                 tracing::warn!(%error, "automod claim unavailable");
                 return unavailable;
             }
         };
+        let recovered = matches!(claim, LedgerClaim::Recovered(..));
+        let repeated = matches!(claim, LedgerClaim::Recovered(_, None, true));
         let (claim, matched, is_new) = match claim {
             LedgerClaim::InFlight => {
                 return activation(FunnelDisposition::None, ActivationOutcome::Duplicate(None));
@@ -552,10 +558,11 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
                     ActivationOutcome::Duplicate(Some(stored)),
                 );
             }
-            LedgerClaim::Preserved(claim, matched) => (claim, matched, false),
-            LedgerClaim::Acquired(claim) => {
+            LedgerClaim::Preserved(claim, matched)
+            | LedgerClaim::Recovered(claim, Some(matched), _) => (claim, matched, false),
+            LedgerClaim::Acquired(claim) | LedgerClaim::Recovered(claim, None, _) => {
                 let inspection = if T::ON_RECORD {
-                    self.runtime().inspect(&delivery)
+                    self.runtime().inspect_with_history(&delivery, repeated)
                 } else {
                     self.runtime().inspect_unrecorded(&delivery)
                 };
@@ -588,11 +595,11 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
             matched: matched.clone(),
             is_new,
         });
-        let claim = if lane.has_waited() {
+        let claim = if lane.has_waited() && !recovered {
             self.release(ledger, &claim).await;
             None
         } else {
-            Some(claim)
+            Some((claim, recovered))
         };
         self.enforce(ledger, &key, claim, matched, at_iso, &lane.hands_off())
             .await
@@ -659,11 +666,12 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
         &self,
         ledger: &T,
         key: &DeliveryKey,
-        claim: Option<T::Claim>,
+        claim: Option<(T::Claim, bool)>,
         mut matched: AutomodMatch,
         at_iso: &str,
         lane: &LaneUse<'_>,
     ) -> Activation {
+        let recovered = matches!(claim, Some((_, true)));
         let mut facts = self.facts.target_facts(&matched.subject, lane).await;
         let mut gate = self.runtime().target_gate(&matched, facts.as_ref());
         let (delete, _own_call) = if gate == TargetGate::Allowed {
@@ -695,7 +703,8 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
         let now = match &facts {
             Some(facts) if decided && !lane.was_refused() => {
                 let lane = lane.on(delete.as_ref().and_then(|ready| ready.as_ref().ok()));
-                self.filter_now(&matched, key, facts, &lane).await
+                self.filter_now(&matched, key, facts, &lane, recovered)
+                    .await
             }
             _ => None,
         };
@@ -706,13 +715,16 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
         let unavailable = activation(matched.funnel, ActivationOutcome::Unavailable);
         let unchanged = settings.target_gate(&matched, facts.as_ref()) == gate;
         let Some(filter) = now.filter(|_| unchanged && !lane.was_refused()) else {
-            if let Some(claim) = &claim {
+            if recovered {
+                return retain(&matched, RetainReason::RecheckUnavailable);
+            }
+            if let Some((claim, _)) = &claim {
                 self.release(ledger, claim).await;
             }
             return unavailable;
         };
         let claim = match claim {
-            Some(claim) => claim,
+            Some((claim, _)) => claim,
             None => match ledger.ledger_claim(key).await {
                 Ok(LedgerClaim::Preserved(claim, _)) => claim,
                 Ok(LedgerClaim::Replayed(stored)) => {
@@ -723,7 +735,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
                     self.release(ledger, &claim).await;
                     return unavailable;
                 }
-                Ok(LedgerClaim::InFlight) => return unavailable,
+                Ok(LedgerClaim::InFlight | LedgerClaim::Recovered(..)) => return unavailable,
                 Err(error) => {
                     tracing::warn!(%error, "automod claim unavailable");
                     return unavailable;
@@ -733,7 +745,15 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
         let claim = &claim;
         let Some(filter) = filter else {
             drop(delete);
-            let receipt = receipt(true, false, CompletionKind::Accepted);
+            let receipt = receipt(
+                true,
+                false,
+                if recovered {
+                    CompletionKind::AlreadyProcessed
+                } else {
+                    CompletionKind::Accepted
+                },
+            );
             return self.settle(ledger, claim, matched.funnel, receipt).await;
         };
         matched.filter = filter;
@@ -757,7 +777,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
                 tracing::warn!(%error, "automod violation ledger failed");
                 // Release refuses a counted claim, so an ambiguous commit
                 // stays as reconciliation evidence.
-                if self.release(ledger, claim).await {
+                if !recovered && self.release(ledger, claim).await {
                     return unavailable;
                 }
                 return retain(matched, RetainReason::Ledger);
@@ -845,6 +865,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
         key: &DeliveryKey,
         facts: &TargetFacts,
         lane: &LaneUse<'_>,
+        recovered: bool,
     ) -> Option<Option<AutomodFilter>> {
         let subject = &matched.subject;
         let message = self.facts.current_message(subject, lane).await.ok()?;
@@ -861,7 +882,17 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
             lane.note_failed_read();
             return None;
         }
-        Some(self.runtime().filter_now(matched, snapshot, edited))
+        let mut runtime = self.runtime();
+        let filter = runtime.filter_now(matched, snapshot, edited);
+        if recovered
+            && !edited
+            && matched.filter == AutomodFilter::RepeatedMessage
+            && matched.earlier_copies_ms.is_empty()
+            && !runtime.effective_config().policy.is_exempt(snapshot)
+        {
+            return Some(Some(matched.filter));
+        }
+        Some(filter)
     }
 
     async fn settle<T: AutomodClaimLedger>(

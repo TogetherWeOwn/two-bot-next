@@ -19,7 +19,9 @@ use std::io::Write as _;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::Value;
-use two_bot_core::backup::dump_file::{inspect_bytes, DUMP_TABLES, DUMP_VERSION};
+use two_bot_core::backup::dump_file::{
+    inspect_bytes, DUMP_TABLES, DUMP_VERSION, ROWLESS_ALLOCATORS,
+};
 
 /// A cell value that only exists inside the test archive. A refusal that
 /// contains it echoed row content into operator output.
@@ -61,6 +63,9 @@ fn manifest(tables: Vec<Value>) -> Value {
         "tables": tables,
         "eventsSequence": 1,
         "schemaMigrations": ["001"],
+        "sequenceMarks": ROWLESS_ALLOCATORS.iter().map(|(table, column)| serde_json::json!({
+                "table": table, "column": column, "lastValue": 1, "isCalled": false, "increment": 1
+            })).collect::<Vec<_>>(),
     })
 }
 
