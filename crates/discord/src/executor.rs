@@ -1551,22 +1551,33 @@ impl ActionExecutor {
         Self::build(token, proxy_url, Some(admission))
     }
 
-    /// Whether the shared send lane takes a request now. For a caller that may try only
-    /// once: it can ask before it gives up its only attempt. This takes the lane and gives
-    /// it back unused, so a lane left by a dead holder is reclaimed here as a send would.
-    /// A caller that is cancelled in between must not leave the lane taken, so a task of
-    /// its own does both.
+    /// Check the shared lane before spending a single delivery attempt.
     pub async fn send_lane_is_free(&self) -> bool {
-        let Some(admission) = self.inner.transport.admission.clone() else {
-            return true;
-        };
-        let owner = tokio::spawn(async move {
-            match admission.admit().await {
-                Ok(permit) => permit.complete(None).await.is_ok(),
-                Err(_) => false,
-            }
+        self.check_send_lane().await.is_ok()
+    }
+
+    /// Wait behind server lookups as a POST would. Only a blocked lane warrants
+    /// another check, and the wait ends even if a lookup is still running.
+    pub async fn wait_for_send_lane(&self, wait: Duration) -> bool {
+        let end = Instant::now() + wait;
+        let pause = Duration::from_millis(BOOT_BLOCKED_RETRY_SLEEP_MS);
+        let ready = self.retry_admission_blocked_before(end, pause, |_| async {
+            let _turn = self.turn().await.ok_or(DiscordError::Timeout)?;
+            self.check_send_lane().await
         });
-        owner.await.unwrap_or(false)
+        matches!(tokio::time::timeout_at(end, ready).await, Ok(Ok(())))
+    }
+
+    /// Take and release the permit in one task so cancellation cannot strand it.
+    async fn check_send_lane(&self) -> Result<(), DiscordError> {
+        let Some(admission) = self.inner.transport.admission.clone() else {
+            return Ok(());
+        };
+        let owner = tokio::spawn(async move { admission.admit().await?.complete(None).await });
+        owner
+            .await
+            .map_err(|_| DiscordError::Timeout)?
+            .map_err(|error| DiscordError::Unavailable(error.to_string()))
     }
 
     /// Explicit shared guard injection for isolated mock tests or embedding.

@@ -332,7 +332,15 @@ async fn remind_event_attendees(
         None => Vec::new(),
     };
     for event in due {
-        if !rest.send_lane_is_free().await {
+        let start = parse_iso_ms(&event.starts_at);
+        let left = start.unwrap_or_default().saturating_sub(clock());
+        // A busy lane can reopen before the event but after its last tick.
+        let ready = if (1..=SCHEDULER_TICK_MS).contains(&left) {
+            rest.wait_for_send_lane(Duration::from_millis(left)).await
+        } else {
+            rest.send_lane_is_free().await
+        };
+        if !ready {
             tracing::warn!("event reminder waits for the send lane");
             break;
         }
@@ -343,7 +351,7 @@ async fn remind_event_attendees(
             continue;
         }
         let now = clock();
-        let (outcome, reason) = if parse_iso_ms(&event.starts_at).is_none_or(|start| start <= now) {
+        let (outcome, reason) = if start.is_none_or(|start| start <= now) {
             ("failed", Some("reminder_window_closed"))
         } else if let Some(content) = event_reminder_content(guild, &event) {
             match rest

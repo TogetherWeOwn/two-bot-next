@@ -344,6 +344,56 @@ async fn an_event_about_to_start_is_reminded_before_the_list_is_read() {
     server.close().await;
 }
 
+#[tokio::test]
+async fn the_last_tick_waits_for_a_server_lookup() {
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    server.discord_now_lists(event(GUILD, now_ms() + 8_000, 1));
+    server.poll_runs().await;
+    server.discord_now_answers(
+        ScriptedResponse::json(200, json!([])).delayed(Duration::from_millis(500)),
+    );
+
+    let (lookup, ()) = tokio::join!(server.context.rest.servers(), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.requests().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("server lookup reached Discord");
+        server.scheduler_runs().await;
+    });
+    lookup.expect("server lookup");
+    assert_eq!(server.reminders(), 1);
+    assert_eq!(server.attempts().await, posted());
+    server.close().await;
+}
+
+/// A 60-second cooldown set just after the first tick still holds the lane
+/// at second 60. Recreate the remaining pause with five seconds to start.
+#[tokio::test]
+async fn the_last_tick_waits_for_a_cooldown_that_ends_before_the_event() {
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    server.discord_now_lists(event(GUILD, now_ms() + 5_000, 1));
+    server.poll_runs().await;
+    server
+        .lane
+        .extend(SendCooldown::FiniteMs(500))
+        .await
+        .expect("cooldown");
+
+    server.scheduler_runs().await;
+    assert_eq!(server.reminders(), 1);
+    assert_eq!(server.attempts().await, posted());
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), [LIST, REMINDER]);
+    server.close().await;
+}
+
 /// Another event that is due in the same run has time for the read, so it still follows
 /// Discord's current list.
 #[tokio::test]
