@@ -1835,6 +1835,7 @@ async fn complete_request(
             crate::member_erasure::REPLAY_GUARD_REFUSAL.into(),
         ));
     }
+    crate::member_erasure::restart_giveaway_draws(tx, guild_id, user_id).await?;
     let erasure = crate::member_erasure::plan();
     for entry in &erasure.tables {
         if entry.table == "retention_deletion_requests" {
