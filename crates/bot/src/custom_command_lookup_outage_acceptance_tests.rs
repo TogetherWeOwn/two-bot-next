@@ -154,6 +154,9 @@ async fn in_flow(
 /// flow completes `failed`. A silent (gated) outage replies nothing and is ok.
 #[tokio::test]
 async fn gateway_lookup_outage_in_a_flow_shows_its_reference_and_fails_the_flow() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let pool = closed_pool().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let commands = commands(pool.clone(), &mock, true);

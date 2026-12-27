@@ -12,6 +12,8 @@ mod funnel_native_pins;
 mod funnel_voice_lifecycle_acceptance;
 mod giveaway_timed_draw_acceptance;
 mod handled_claimed_registered_acceptance;
+#[cfg(feature = "db")]
+mod leveling_role_replay;
 mod lfg_edit_acceptance;
 mod lfg_list_acceptance;
 mod lfg_seat_edit_acceptance;

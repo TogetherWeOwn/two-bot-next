@@ -937,6 +937,8 @@ impl HyperTransport {
             (Some(admission), _) => {
                 let take = if strict {
                     admission.admit_strict()
+                } else if is_interaction_token_request(request) {
+                    admission.admit_reply()
                 } else {
                     admission.admit()
                 };
@@ -1468,6 +1470,8 @@ pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
     pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
     start_by: Option<Instant>,
+    /// See [`ActionExecutor::giving_way`].
+    way: Option<crate::rsvp::GiveWay>,
     /// See [`ActionExecutor::self_roles_waiting_until`].
     self_roles_wait_until: Option<Instant>,
 }
@@ -1499,6 +1503,8 @@ struct ExecutorInner {
     /// End of the boot window; see [`BOOT_WINDOW_MS`].
     boot_until: tokio::time::Instant,
     pace_last_at: tokio::sync::Mutex<tokio::time::Instant>,
+    /// The same for calls that give way.
+    yielding_last_at: tokio::sync::Mutex<tokio::time::Instant>,
     kick_last_at: tokio::sync::Mutex<tokio::time::Instant>,
     #[cfg(test)]
     pacing_probe: Option<tokio::sync::mpsc::UnboundedSender<PacingAdmission>>,
@@ -1608,6 +1614,7 @@ impl ActionExecutor {
         Ok(Self {
             rsvp_webhook: None,
             start_by: None,
+            way: None,
             self_roles_wait_until: None,
             inner: Arc::new(ExecutorInner {
                 transport,
@@ -1618,6 +1625,9 @@ impl ActionExecutor {
                 moderation_timeout,
                 boot_until: tokio::time::Instant::now() + Duration::from_millis(BOOT_WINDOW_MS),
                 pace_last_at: tokio::sync::Mutex::new(
+                    tokio::time::Instant::now() - Duration::from_secs(60),
+                ),
+                yielding_last_at: tokio::sync::Mutex::new(
                     tokio::time::Instant::now() - Duration::from_secs(60),
                 ),
                 kick_last_at: tokio::sync::Mutex::new(
@@ -1658,6 +1668,21 @@ impl ActionExecutor {
             self_roles_wait_until: Some(end),
             ..self.clone()
         }
+    }
+
+    /// For calls that must not hold up others. They have the pace of [`PACE_INTERVAL_MS`]
+    /// to themselves, so the next ordinary call does not wait for the gap after one of
+    /// them. The caller asks [`Self::way`] before each call.
+    #[must_use]
+    pub(crate) fn giving_way(&self, way: crate::rsvp::GiveWay) -> Self {
+        Self {
+            way: Some(way),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn way(&self) -> Option<&crate::rsvp::GiveWay> {
+        self.way.as_ref()
     }
 
     /// Identity snapshots shared with interaction admission and voice handlers.
@@ -1746,6 +1771,8 @@ impl ActionExecutor {
         let route_key = bucket_route_key(request);
         let (lock, interval) = if kick_lane {
             (&self.inner.kick_last_at, self.inner.kick_interval)
+        } else if self.way.is_some() {
+            (&self.inner.yielding_last_at, self.inner.pace_interval)
         } else {
             (&self.inner.pace_last_at, self.inner.pace_interval)
         };
@@ -1889,6 +1916,7 @@ impl ActionExecutor {
     }
 
     /// One attempt. If a lookup about the bot's servers has the lane, it waits for its turn.
+    /// A reply to an interaction does not wait for the lookup.
     async fn send_with_timeout(
         &self,
         request: &Request,
@@ -1902,13 +1930,16 @@ impl ActionExecutor {
             ),
             None => (self.turn_wait(), CallbackAdmission::RecoverReady),
         };
+        let attempt = || {
+            let deadline = Instant::now() + self.inner.moderation_timeout;
+            self.send_with_deadline(request, lane, deadline, admission)
+        };
         let turns = &self.inner.transport.turns;
-        turns
-            .call(wait, || {
-                let deadline = Instant::now() + self.inner.moderation_timeout;
-                self.send_with_deadline(request, lane, deadline, admission)
-            })
-            .await
+        if is_interaction_token_request(request) {
+            turns.reply(wait, attempt).await
+        } else {
+            turns.call(wait, attempt).await
+        }
     }
 
     async fn send_with_timeout_for(
@@ -2264,6 +2295,28 @@ impl ActionExecutor {
         let reason = audit_reason(reason)?;
         let req = Self::request_of(self.inner.factory.delete_ban(guild, user).reason(&reason))?;
         self.call_once(req, &[200, 204, 404]).await.map(|_| ())
+    }
+
+    /// Whether Discord lists this ban now: `GET /guilds/{g}/bans/{u}`. Only its own
+    /// "Unknown Ban" answer is a no. A 404 can also mean that the bot left the server.
+    pub async fn is_banned(&self, guild_id: &str, user_id: &str) -> Result<bool, DiscordError> {
+        let guild = snowflake(guild_id)?;
+        let user = snowflake(user_id)?;
+        let request = Self::request_of(self.inner.factory.ban(guild, user))?;
+        let (response, _) = self
+            .retry_admission_blocked(|timeout| {
+                self.send_with_timeout_for(&request, Some(false), timeout)
+            })
+            .await?;
+        match response.status {
+            200 => Ok(true),
+            404 if serde_json::from_slice::<serde_json::Value>(&response.body)
+                .is_ok_and(|body| body["code"].as_u64() == Some(10026)) =>
+            {
+                Ok(false)
+            }
+            _ => Err(throw_for_status(&response)),
+        }
     }
 
     /// Member kick (moderation lane): `DELETE /guilds/{g}/members/{u}` with
@@ -4330,7 +4383,7 @@ impl ActionExecutor {
         };
         let turns = &self.inner.transport.turns;
         let (mut res, _) = turns
-            .call(
+            .reply(
                 budget.min(start_by.saturating_duration_since(Instant::now())),
                 || self.send_with_deadline(&req, None, deadline, callback_admission),
             )
@@ -4669,6 +4722,25 @@ impl ActionExecutor {
         content: &str,
         neutralize_mentions: bool,
     ) -> Result<(), DiscordError> {
+        let req = self.response_edit(
+            application_id,
+            interaction_token,
+            content,
+            neutralize_mentions,
+        )?;
+        let mut res = self.call_once_raw(req, &[200]).await?;
+        mutation_receipt_id(&res.body)?;
+        res.complete().await;
+        Ok(())
+    }
+
+    fn response_edit(
+        &self,
+        application_id: u64,
+        interaction_token: &str,
+        content: &str,
+        neutralize_mentions: bool,
+    ) -> Result<Request, DiscordError> {
         let application = Id::<ApplicationMarker>::new_checked(application_id)
             .ok_or_else(|| DiscordError::Rejected("bad application id".to_owned()))?;
         let content = if neutralize_mentions {
@@ -4686,11 +4758,7 @@ impl ActionExecutor {
                 .content(Some(&content))
                 .allowed_mentions(Some(&mentions)),
         )?;
-        let req = Self::explicit_mentions(req, &mentions)?;
-        let mut res = self.call_once_raw(req, &[200]).await?;
-        mutation_receipt_id(&res.body)?;
-        res.complete().await;
-        Ok(())
+        Self::explicit_mentions(req, &mentions)
     }
 
     /// Complete an acknowledged interaction by editing its original response,
@@ -4763,6 +4831,28 @@ impl ActionExecutor {
                 .await
         })
         .await
+    }
+
+    /// [`Self::edit_interaction_response_with_blocked_retry`] for an interaction whose
+    /// acknowledgement was not confirmed. `false` if Discord never took it: then there
+    /// is no response to edit, and the member cannot be told.
+    pub async fn edit_unconfirmed_interaction_response_with_blocked_retry(
+        &self,
+        application_id: u64,
+        interaction_token: &str,
+        content: &str,
+    ) -> Result<bool, DiscordError> {
+        let req = self.response_edit(application_id, interaction_token, content, true)?;
+        let (res, _) = self
+            .retry_admission_blocked(|_| self.send_with_timeout(&req, None))
+            .await?;
+        if is_not_found_with(&res, DISCORD_CODE_UNKNOWN_WEBHOOK) {
+            return Ok(false);
+        }
+        let mut res = accept(res, &[200])?;
+        mutation_receipt_id(&res.body)?;
+        res.complete().await;
+        Ok(true)
     }
 
     /// Complete a deferred interaction with one sanitized embed. Only admission
@@ -5041,15 +5131,23 @@ pub fn is_definitive_rejection(status: u16) -> bool {
 /// bare 404 — proves the message is gone and settles a close-repair retry.
 const DISCORD_CODE_UNKNOWN_MESSAGE: i64 = 10008;
 
+/// Discord JSON error code for an unknown webhook, such as the token of an interaction
+/// that was not acknowledged in time.
+const DISCORD_CODE_UNKNOWN_WEBHOOK: i64 = 10015;
+
 /// True only for a 404 whose JSON body carries [`DISCORD_CODE_UNKNOWN_MESSAGE`].
 /// Any other code, a non-numeric code or an unreadable body is not proof of
 /// absence, so the repair stays retryable. Never copies the remote body.
 fn is_unknown_message_response(res: &RawResponse) -> bool {
+    is_not_found_with(res, DISCORD_CODE_UNKNOWN_MESSAGE)
+}
+
+fn is_not_found_with(res: &RawResponse, code: i64) -> bool {
     res.status == 404
         && serde_json::from_slice::<serde_json::Value>(&res.body)
             .ok()
             .and_then(|body| body.get("code").and_then(serde_json::Value::as_i64))
-            == Some(DISCORD_CODE_UNKNOWN_MESSAGE)
+            == Some(code)
 }
 
 fn accept(res: RawResponse, accepted: &[u16]) -> Result<RawResponse, DiscordError> {

@@ -148,7 +148,8 @@ impl Membership {
         }
     }
 
-    /// The queue knows of one more return of this server.
+    /// The queue knows of one more return of this server, or never will: its dispatch
+    /// was skipped, and [`Self::lost_dispatches`] was told.
     pub(crate) fn return_written(&self, guild: u64) {
         let unwritten = &mut self.seen().unwritten;
         if let Some(count) = unwritten.get_mut(&guild) {

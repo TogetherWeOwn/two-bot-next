@@ -5,6 +5,7 @@ import { MUSIC_HOST } from "../src/music-bridge.ts";
 import { MusicBot } from "../src/music/bot.ts";
 import { sendCard, type CardUpdate } from "../src/music/card.ts";
 import emojis from "../src/music/emojis.json" with { type: "json" };
+import { discordAnswer } from "./fixtures/music-discord.ts";
 
 const GUILD = "100000000000000001";
 const A = "200000000000000001";
@@ -121,9 +122,8 @@ test("concurrent enqueues share a launch and require the member to still be in v
     return outcome.clone();
   } }) });
   t.mock.method(globalThis, "fetch", async (url: string) => {
-    assert.equal(url, `https://discord.com/api/v10/guilds/${GUILD}/voice-states/${member}`);
     if (replacement) values.set("session", { ...SESSION, epoch: 4 });
-    return Response.json({ user_id: member, channel_id: channel });
+    return discordAnswer(url, { guild: GUILD, voice: { [member]: channel } });
   });
   const recording = "10000000-0000-4000-8000-000000000001";
   const enqueue = (next = false) => instance.enqueue(room, member, recording, 1000, Date.now() + 40_000, next);

@@ -383,6 +383,79 @@ async fn child_rows_stay_bound_to_their_giveaway() -> Result<(), sqlx::Error> {
 }
 
 #[tokio::test]
+async fn resumed_giveaway_takes_entries_until_its_new_end() -> Result<(), sqlx::Error> {
+    let Some(fixture) = connect("resumed_giveaway_takes_entries_until_its_new_end").await else {
+        return Ok(());
+    };
+    let pool = fixture.pool().clone();
+    let staff = fixture.independent_pool().await.expect("second client");
+    let resumptions = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM automation_audit_log WHERE action = 'giveaway.resume'",
+        )
+        .fetch_one(&pool)
+    };
+
+    store::create_giveaway(&pool, &new_giveaway("gw_ending", at(3_600))).await?;
+    assert!(store::pause_giveaway(&pool, GUILD, "gw_ending", at(100)).await?);
+    let claimed =
+        store::claim_specific(&pool, GUILD, "gw_ending", at(200), at(0), "stopped").await?;
+    assert!(claimed.is_some());
+    for now in [300, 800] {
+        let refused = store::resume_giveaway(&staff, GUILD, "gw_ending", at(now)).await?;
+        assert_eq!(refused, None, "a claim refuses the resume at {now}");
+        assert_eq!(
+            store::get_giveaway(&pool, GUILD, "gw_ending").await?,
+            claimed
+        );
+        assert_eq!(resumptions().await?, 0, "a refusal is not audited as done");
+    }
+    assert!(
+        store::claim_specific(&pool, GUILD, "gw_ending", at(800), at(200), "next")
+            .await?
+            .is_some(),
+        "staff can end it again"
+    );
+    let draw = new_draw("gw_ending", 0, None, SEED_0);
+    assert!(
+        store::commit_draw_from(&pool, &draw, "next", at(800), "paused")
+            .await?
+            .is_some()
+    );
+    let again = store::claim_specific(&pool, GUILD, "gw_ending", at(1_400), at(800), "again");
+    assert_eq!(again.await?, None, "a drawn giveaway does not end twice");
+    assert_eq!(store::get_draws(&pool, GUILD, "gw_ending").await?.len(), 1);
+
+    store::create_giveaway(&pool, &new_giveaway("gw_resumed", at(3_600))).await?;
+    assert!(store::pause_giveaway(&pool, GUILD, "gw_resumed", at(100)).await?);
+    assert!(
+        store::claim_specific(&pool, GUILD, "gw_resumed", at(200), at(0), "failed")
+            .await?
+            .is_some()
+    );
+    assert!(store::release_claim(&pool, GUILD, "gw_resumed", "failed", at(201)).await?);
+    let resumed = store::resume_giveaway(&staff, GUILD, "gw_resumed", at(300)).await?;
+    assert_eq!(resumed, Some(at(3_800)));
+    assert_eq!(resumptions().await?, 1);
+    let standing = MemberStanding {
+        role_ids: Vec::new(),
+        account_age_days: 0,
+        guild_age_days: 0,
+    };
+    assert_eq!(
+        store::admit_entry(&pool, GUILD, "gw_resumed", MOD, &standing, at(3_799)).await?,
+        store::EntryAdmission::Entered
+    );
+    let early = store::claim_due_giveaway(&pool, GUILD, at(3_799), at(3_199), "early").await?;
+    assert_eq!(early, None);
+    let due = store::claim_due_giveaway(&pool, GUILD, at(3_800), at(3_200), "due").await?;
+    assert_eq!(due.map(|row| row.id).as_deref(), Some("gw_resumed"));
+    staff.close().await;
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+#[tokio::test]
 async fn pause_resume_extend_move_the_lifecycle() -> Result<(), sqlx::Error> {
     let Some(fixture) = connect("pause_resume_extend_move_the_lifecycle").await else {
         return Ok(());

@@ -1,6 +1,9 @@
 //! RSVP and scorecard check-in execution over the shared router and REST executor.
 
+use std::{collections::HashMap, time::Duration};
+
 use sqlx::{Pool, Postgres};
+use tokio::sync::watch;
 use twilight_model::{
     application::interaction::{
         application_command::CommandOptionValue, Interaction, InteractionData,
@@ -15,11 +18,12 @@ use two_bot_core::{
     attendance_totals_text, checkin_idempotency_key, checkin_not_recorded_text,
     checkin_recorded_text, classify, compensate_checkin_write, compensate_rsvp_write, list_rsvps,
     live_gate_announcements_slash, normalize_event_link, now_iso, parse_attendance_occurrence,
-    partition_rsvps, put_rsvp_with_audit, record_checkin_with_audit, require_manage_events,
-    rsvp_event_full_text, rsvp_rate_limited_text, rsvp_saved_text_for_transition,
-    rsvp_saved_text_for_transition_with_event, validate_event_id, validate_occurrence_id,
-    AttendanceProof, CheckinWrite, ClassifierConfig, ClassifyInput, HandlerId, InteractionRouter,
-    RsvpAudit, RsvpRecord, RsvpStatus, RsvpStoreError, SlashOutcome,
+    partition_rsvps, put_rsvp_with_audit_waiting, record_checkin_with_audit_waiting,
+    require_manage_events, rsvp_event_full_text, rsvp_rate_limited_text,
+    rsvp_saved_text_for_transition, rsvp_saved_text_for_transition_with_event, validate_event_id,
+    validate_occurrence_id, AttendanceProof, CheckinWrite, ClassifierConfig, ClassifyInput,
+    HandlerId, InteractionRouter, LockWait, RsvpAudit, RsvpRecord, RsvpStatus, RsvpStoreError,
+    SlashOutcome,
 };
 
 use crate::{
@@ -28,6 +32,94 @@ use crate::{
     executor::{ActionExecutor, DiscordError},
     interactions::{response_for_slash, route_interaction, RoutedInteraction},
 };
+
+/// RSVP work that others give way to.
+#[derive(Debug, Default)]
+pub struct Urgent {
+    pub work: usize,
+    /// Presses that wait for their acknowledgement and give way only to `work`. Discord
+    /// forgets them soon, so everything else gives way to them too.
+    pub acknowledgements: usize,
+    /// How much urgent work waits for what these members pressed before.
+    pub members: HashMap<u64, usize>,
+}
+
+/// Work that starts no step while there is urgent work, unless that waits for it.
+#[derive(Clone, Debug)]
+pub struct GiveWay {
+    urgent: watch::Receiver<Urgent>,
+    member: Option<u64>,
+    acknowledges: bool,
+}
+
+/// Steady or stuck urgent work slows the rest down to one step in this time. Discord
+/// takes the final reply for fifteen minutes.
+const GIVE_WAY_MAX: Duration = Duration::from_secs(5);
+/// Until a write that found a lock taken tries again.
+const LOCKED_RETRY: Duration = Duration::from_millis(250);
+
+impl GiveWay {
+    #[must_use]
+    pub fn new(urgent: watch::Receiver<Urgent>, member: Option<u64>) -> Self {
+        Self {
+            urgent,
+            member,
+            acknowledges: false,
+        }
+    }
+
+    /// For an acknowledgement, which does not wait for others.
+    #[must_use]
+    pub fn acknowledging(self) -> Self {
+        Self {
+            acknowledges: true,
+            ..self
+        }
+    }
+
+    fn may_go(&self, urgent: &Urgent) -> bool {
+        let member = self.member.as_ref();
+        let first = self.acknowledges || urgent.acknowledgements == 0;
+        (urgent.work == 0 && first)
+            || member.is_some_and(|member| urgent.members.contains_key(member))
+    }
+
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.may_go(&self.urgent.borrow())
+    }
+
+    pub async fn clear(&self) {
+        let mut urgent = self.urgent.clone();
+        let _ = urgent.wait_for(|urgent| self.may_go(urgent)).await;
+    }
+}
+
+async fn give_way(executor: &ActionExecutor) {
+    if let Some(way) = executor.way() {
+        let _ = tokio::time::timeout(GIVE_WAY_MAX, way.clear()).await;
+    }
+}
+
+/// Repeat a write that had to give up a lock. It wrote nothing.
+async fn write_giving_way<T, F>(
+    executor: &ActionExecutor,
+    write: impl Fn(LockWait) -> F,
+) -> Result<T, RsvpStoreError>
+where
+    F: std::future::Future<Output = Result<T, RsvpStoreError>>,
+{
+    if executor.way().is_none() {
+        return write(LockWait::Unlimited).await;
+    }
+    loop {
+        give_way(executor).await;
+        match write(LockWait::Brief).await {
+            Err(error) if error.is_locked() => tokio::time::sleep(LOCKED_RETRY).await,
+            result => return result,
+        }
+    }
+}
 
 /// Resolves attendance classification immediately before the fact write, not
 /// when an interaction is acknowledged. Static callers can pass their config.
@@ -88,6 +180,7 @@ pub async fn prepare_rsvp_interaction(
     executor: &ActionExecutor,
     interaction: Interaction,
     announcements_live: bool,
+    start_by: tokio::time::Instant,
 ) -> Result<PreparedRsvp, DiscordError> {
     let RoutedInteraction::Slash { name, outcome } = route_interaction(router, &interaction, None)
     else {
@@ -99,10 +192,11 @@ pub async fn prepare_rsvp_interaction(
     let outcome = live_gate_announcements_slash(outcome, announcements_live);
     if let Some(response) = response_for_slash(&outcome) {
         executor
-            .answer_interaction_with_blocked_retry(
+            .answer_interaction_with_blocked_retry_before(
                 interaction.id.get(),
                 &interaction.token,
                 &response,
+                start_by,
             )
             .await?;
         return Ok(PreparedRsvp {
@@ -120,7 +214,7 @@ pub async fn prepare_rsvp_interaction(
         return Ok(PreparedRsvp::ignored());
     }
     executor
-        .answer_interaction_with_blocked_retry(
+        .answer_interaction_with_blocked_retry_before(
             interaction.id.get(),
             &interaction.token,
             &InteractionResponse {
@@ -130,6 +224,7 @@ pub async fn prepare_rsvp_interaction(
                     ..Default::default()
                 }),
             },
+            start_by,
         )
         .await?;
     Ok(PreparedRsvp {
@@ -174,6 +269,7 @@ pub async fn complete_rsvp_interaction(
             Err(refusal) => (Err(refusal), None),
         };
     let embed = rsvp_reply_embed(result);
+    give_way(executor).await;
     executor
         .edit_interaction_response_embed_and_components_with_blocked_retry(
             interaction.application_id.get(),
@@ -199,7 +295,10 @@ pub async fn handle_rsvp_interaction(
     classifier: &dyn ClassifierProvider,
     interaction: &Interaction,
 ) -> Result<bool, DiscordError> {
-    let prepared = prepare_rsvp_interaction(router, executor, interaction.clone(), true).await?;
+    let start_by = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(crate::executor::RECEIPT_ADMISSION_BUDGET_MS);
+    let prepared =
+        prepare_rsvp_interaction(router, executor, interaction.clone(), true, start_by).await?;
     complete_rsvp_interaction(prepared, pool, executor, classifier).await
 }
 
@@ -215,6 +314,7 @@ enum Membership {
 }
 
 async fn guild_membership(executor: &ActionExecutor, guild_id: &str, user_id: &str) -> Membership {
+    give_way(executor).await;
     match executor
         .get_json_strict_with_blocked_retry(&format!("/guilds/{guild_id}/members/{user_id}"))
         .await
@@ -249,6 +349,7 @@ async fn check_live_event(
     guild_id: &str,
     event_id: &str,
 ) -> Result<(), String> {
+    give_way(executor).await;
     let event = executor
         .get_scheduled_event(guild_id, event_id)
         .await?
@@ -423,18 +524,20 @@ async fn execute(
                 responded_at: now_iso(),
             };
             let audit_id = format!("rsvp:{}", interaction.id);
-            let transition =
-                put_rsvp_with_audit(pool, &record, &RsvpAudit::for_rsvp(&audit_id, &record))
-                    .await
-                    .map_err(|err| match err {
-                        RsvpStoreError::EventAtCapacity => rsvp_event_full_text(),
-                        RsvpStoreError::RsvpRateLimited => rsvp_rate_limited_text(),
-                        RsvpStoreError::AuditDb(_) => "Unable to audit RSVP.".to_owned(),
-                        RsvpStoreError::OccurrenceAtCapacity
-                        | RsvpStoreError::CutoffTooRecent
-                        | RsvpStoreError::Db(_)
-                        | RsvpStoreError::UnknownStatus(_) => "Unable to save RSVP.".to_owned(),
-                    })?;
+            let audit = RsvpAudit::for_rsvp(&audit_id, &record);
+            let transition = write_giving_way(executor, |lock_wait| {
+                put_rsvp_with_audit_waiting(pool, &record, &audit, lock_wait)
+            })
+            .await
+            .map_err(|err| match err {
+                RsvpStoreError::EventAtCapacity => rsvp_event_full_text(),
+                RsvpStoreError::RsvpRateLimited => rsvp_rate_limited_text(),
+                RsvpStoreError::AuditDb(_) => "Unable to audit RSVP.".to_owned(),
+                RsvpStoreError::OccurrenceAtCapacity
+                | RsvpStoreError::CutoffTooRecent
+                | RsvpStoreError::Db(_)
+                | RsvpStoreError::UnknownStatus(_) => "Unable to save RSVP.".to_owned(),
+            })?;
             if let Err(refusal) = revalidate_rsvp(
                 executor,
                 &record.guild_id,
@@ -502,6 +605,7 @@ async fn execute(
             if !user_known {
                 return Err("Unable to resolve attendance member.".to_owned());
             }
+            give_way(executor).await;
             let event = executor
                 .get_scheduled_event(&guild_id, &resolved.anchor_event_id)
                 .await?
@@ -535,6 +639,7 @@ async fn execute(
                 }
             }
             let member_id_str = member_id.to_string();
+            give_way(executor).await;
             let live_member = executor
                 .get_json_strict(&format!("/guilds/{guild_id}/members/{member_id_str}"))
                 .await
@@ -575,27 +680,27 @@ async fn execute(
             // idempotency pattern.
             let occurred_at = now_iso();
             let audit_id = format!("checkin:{}", interaction.id);
-            let (inserted, audit_inserted) = record_checkin_with_audit(
-                pool,
-                &CheckinWrite {
-                    guild_id: guild_id.clone(),
-                    event_occurrence_id: resolved.canonical_id.clone(),
-                    member_id: member_id_str.clone(),
-                    occurred_at: occurred_at.clone(),
-                    proof: AttendanceProof::HostCheckin,
-                    classifier_version: verdict.classifier_version,
-                    classification: verdict.classification,
-                    matched_rule: verdict.matched_rule,
-                },
-                &RsvpAudit::for_checkin(
-                    &audit_id,
-                    &guild_id,
-                    &actor_id,
-                    &resolved.canonical_id,
-                    &member_id_str,
-                    &occurred_at,
-                ),
-            )
+            let checkin = CheckinWrite {
+                guild_id: guild_id.clone(),
+                event_occurrence_id: resolved.canonical_id.clone(),
+                member_id: member_id_str.clone(),
+                occurred_at: occurred_at.clone(),
+                proof: AttendanceProof::HostCheckin,
+                classifier_version: verdict.classifier_version,
+                classification: verdict.classification,
+                matched_rule: verdict.matched_rule,
+            };
+            let audit = RsvpAudit::for_checkin(
+                &audit_id,
+                &guild_id,
+                &actor_id,
+                &resolved.canonical_id,
+                &member_id_str,
+                &occurred_at,
+            );
+            let (inserted, audit_inserted) = write_giving_way(executor, |lock_wait| {
+                record_checkin_with_audit_waiting(pool, &checkin, &audit, lock_wait)
+            })
             .await
             .map_err(|err| {
                 let error_class = match &err {
