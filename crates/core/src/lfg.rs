@@ -449,31 +449,27 @@ fn truncate_utf16(value: &str, limit: usize) -> String {
     crate::message_safety::truncate(value, limit)
 }
 
-/// Post body (legacy `renderLfg` content): title, state, Discord timestamp,
-/// and one `**label** n/slots[ — mentions]` line per role, capped at 2000
-/// UTF-16 code units. Real posts use [`lfg_content`], which appends the
-/// persisted-post identity footer; private previews use this body without
-/// that footer, so a preview can never look like a persisted post.
-#[must_use]
-pub fn lfg_content_body(post: &LfgPost, roles: &[LfgRole], signups: &[LfgSignup]) -> String {
-    truncate_utf16(
-        &lfg_body_text(post, roles, signups),
-        crate::message_safety::CONTENT_LIMIT,
-    )
-}
-
-/// Full post content: [`lfg_content_body`] plus the persisted-post identity
-/// footer (`LFG id: ... — close with /lfg-close`).
+/// Full post content (legacy `renderLfg` content): title, state, Discord
+/// timestamp, and one `**label** n/slots[ — mentions]` line per role, plus the
+/// persisted-post identity footer (`LFG id: ... — close with /lfg-close`).
+/// Private previews leave out that footer, so a preview can never look like a
+/// persisted post.
 #[must_use]
 pub fn lfg_content(post: &LfgPost, roles: &[LfgRole], signups: &[LfgSignup]) -> String {
     let footer = crate::message_safety::content(&format!(
         "\nLFG id: `{}` — close with `/lfg-close`",
         truncate_utf16(&post.id, crate::commands::MAX_RESOURCE_ID_CHARS)
     ));
-    let content = lfg_body_text(post, roles, signups);
     let budget = crate::message_safety::CONTENT_LIMIT
         .saturating_sub(crate::message_safety::text_len(&footer));
-    format!("{}{footer}", truncate_utf16(&content, budget))
+    let body = lfg_body_text(
+        post,
+        roles,
+        signups,
+        budget,
+        crate::message_safety::neutralize_mentions,
+    );
+    format!("{body}{footer}")
 }
 
 /// Disclosure header starting every private `/lfg preview:true` reply.
@@ -512,11 +508,13 @@ pub fn preview_lfg_content(
         created_at: String::new(),
         closed_at: None,
     };
-    let body = break_mention_pills(&lfg_content_body(&post, &spec_roles("", &specs), &[]));
     let header = format!("{LFG_PREVIEW_HEADER}\n");
     let budget = crate::message_safety::CONTENT_LIMIT
         .saturating_sub(crate::message_safety::text_len(&header));
-    Ok(format!("{header}{}", truncate_utf16(&body, budget)))
+    let body = lfg_body_text(&post, &spec_roles("", &specs), &[], budget, |text| {
+        break_mention_pills(&crate::message_safety::neutralize_mentions(text))
+    });
+    Ok(format!("{header}{body}"))
 }
 
 /// Break mention-pill syntax (`<@user>`, `<@&role>`, `<#channel>`,
@@ -543,9 +541,19 @@ fn break_mention_pills(text: &str) -> String {
     broken
 }
 
-/// Neutralized body lines before truncation and footer budgeting: the single
-/// source shared by [`lfg_content`] and [`lfg_content_body`].
-fn lfg_body_text(post: &LfgPost, roles: &[LfgRole], signups: &[LfgSignup]) -> String {
+/// Body lines within `budget` UTF-16 code units, after `make_safe` breaks
+/// unwanted mentions: the single source shared by [`lfg_content`] and
+/// [`preview_lfg_content`]. Every role keeps its line and seat count. A body
+/// over budget loses the latest member names first, then part of each long
+/// label. A role that names only some of its members ends in `+N more`; one
+/// that names none shows only its seat count.
+fn lfg_body_text(
+    post: &LfgPost,
+    roles: &[LfgRole],
+    signups: &[LfgSignup],
+    budget: usize,
+    make_safe: fn(&str) -> String,
+) -> String {
     use time::format_description::well_known::Rfc3339;
     let unix_secs = time::OffsetDateTime::parse(&post.starts_at, &Rfc3339)
         .map(|dt| dt.unix_timestamp())
@@ -555,23 +563,113 @@ fn lfg_body_text(post: &LfgPost, roles: &[LfgRole], signups: &[LfgSignup]) -> St
     } else {
         post.status.display()
     };
-    let mut lines = Vec::with_capacity(roles.len() + 2);
-    lines.push(format!("**{}** — {state}", post.title));
-    lines.push(format!("Starts <t:{unix_secs}:F>"));
-    for role in roles {
-        let members: Vec<String> = signups
-            .iter()
-            .filter(|s| s.role_key == role.role_key)
-            .map(|s| format!("<@{}>", s.user_id))
-            .collect();
-        let fill = members.len();
-        let mut line = format!("**{}** {fill}/{}", role.label, role.slots);
-        if !members.is_empty() {
-            line.push_str(&format!(" — {}", members.join(", ")));
+    let members: Vec<Vec<String>> = roles
+        .iter()
+        .map(|role| {
+            signups
+                .iter()
+                .filter(|s| s.role_key == role.role_key)
+                .map(|s| format!("<@{}>", s.user_id))
+                .collect()
+        })
+        .collect();
+    let render = |shown: &[usize], labels: &[String]| {
+        let mut lines = Vec::with_capacity(roles.len() + 2);
+        lines.push(format!("**{}** — {state}", post.title));
+        lines.push(format!("Starts <t:{unix_secs}:F>"));
+        for (((role, names), &shown), label) in roles.iter().zip(&members).zip(shown).zip(labels) {
+            let mut line = format!("**{label}** {}/{}", names.len(), role.slots);
+            if shown > 0 {
+                line.push_str(&format!(
+                    " — {}",
+                    names.get(..shown).unwrap_or_default().join(", ")
+                ));
+                if shown < names.len() {
+                    line.push_str(&format!(" +{} more", names.len() - shown));
+                }
+            }
+            lines.push(line);
         }
-        lines.push(line);
+        make_safe(&lines.join("\n"))
+    };
+    let fits = |text: &str| crate::message_safety::text_len(text) <= budget;
+
+    let mut shown: Vec<usize> = members.iter().map(Vec::len).collect();
+    let most = shown.iter().copied().max().unwrap_or(0);
+    let full = render(&shown, &shorten_labels(roles, usize::MAX));
+    if fits(&full) {
+        return full;
     }
-    crate::message_safety::neutralize_mentions(&lines.join("\n"))
+    shown.fill(0);
+    let labels = std::iter::once(usize::MAX)
+        .chain((1..MAX_ROLE_LABEL_CHARS).rev())
+        .map(|limit| shorten_labels(roles, limit))
+        .find(|labels| fits(&render(&shown, labels)))
+        .unwrap_or_else(|| shorten_labels(roles, 1));
+    // One name per role each round, so a big role cannot crowd out the others.
+    for round in 0..most {
+        for (role, names) in members.iter().enumerate() {
+            let mut next = shown.clone();
+            match next.get_mut(role) {
+                Some(count) if *count == round && round < names.len() => *count += 1,
+                _ => continue,
+            }
+            if fits(&render(&next, &labels)) {
+                shown = next;
+            }
+        }
+    }
+    truncate_utf16(&render(&shown, &labels), budget)
+}
+
+/// Every role's label, with `…` in place of what a label over `limit` UTF-16
+/// code units loses. The cut is at the end unless what is left also fits
+/// another role; then it is in the middle. When neither tells the roles
+/// apart, every label starts with its place in the list.
+fn shorten_labels(roles: &[LfgRole], limit: usize) -> Vec<String> {
+    let too_long = |label: &str| crate::message_safety::text_len(label) > limit;
+    let room = limit.saturating_sub(1);
+    let shorten = |role: &LfgRole| {
+        let label = &role.label;
+        if !too_long(label) {
+            return Some(label.clone());
+        }
+        [0, room / 2].into_iter().find_map(|end| {
+            let end = keep_end(label, end);
+            let start = truncate_utf16(label, room - crate::message_safety::text_len(end));
+            let cut = format!("{start}…{end}");
+            let fits_another = roles.iter().any(|other| {
+                other.label != *label
+                    && if too_long(&other.label) {
+                        other.label.starts_with(&start) && other.label.ends_with(end)
+                    } else {
+                        other.label == cut
+                    }
+            });
+            (!fits_another).then_some(cut)
+        })
+    };
+    roles
+        .iter()
+        .map(shorten)
+        .collect::<Option<_>>()
+        .unwrap_or_else(|| {
+            (1..)
+                .zip(roles)
+                .map(|(place, role)| match truncate_utf16(&role.label, room) {
+                    start if too_long(&role.label) => format!("{place}. {start}…"),
+                    _ => format!("{place}. {}", role.label),
+                })
+                .collect()
+        })
+}
+
+/// The last `limit` UTF-16 code units, without splitting a Unicode scalar.
+fn keep_end(text: &str, limit: usize) -> &str {
+    text.char_indices()
+        .filter_map(|(start, _)| text.get(start..))
+        .find(|end| crate::message_safety::text_len(end) <= limit)
+        .unwrap_or("")
 }
 
 /// One signup-select option (plain data; the adapter maps this to the
@@ -1025,6 +1123,209 @@ mod tests {
         let closed = sample_post(LfgStatus::Closed);
         assert!(lfg_content(&closed, &roles, &seeking_one).starts_with("**Friday raid** — Closed"));
         assert!(lfg_select_options(closed.status, &roles, &seeking_one).is_empty());
+    }
+
+    #[test]
+    fn small_group_card_lists_every_member() {
+        let roles = spec_roles(
+            "lfg-proof",
+            &parse_role_spec("tank:Tank:2,heal:治療:1,dps:DPS:3").expect("parses"),
+        );
+        let mut signups = crowd(&roles[..1], 1);
+        signups.extend(crowd(&roles[2..], 2));
+        assert_eq!(
+            lfg_content(&sample_post(LfgStatus::Open), &roles, &signups),
+            "**Friday raid** — Open\n\
+             Starts <t:1789156800:F>\n\
+             **Tank** 1/2 — <@400000000000000000>\n\
+             **治療** 0/1\n\
+             **DPS** 2/3 — <@400000000000000000>, <@400000000000000001>\n\
+             LFG id: `lfg-proof` — close with `/lfg-close`"
+        );
+    }
+
+    #[test]
+    fn crowded_group_card_counts_the_members_it_leaves_out() {
+        let roles = twenty_roles("Role");
+        let card = lfg_content(&raid_post(), &roles, &crowd(&roles, 70));
+        for line in [
+            "**00 Role** 4/99 — <@400000000000000000>, <@400000000000000020>, \
+             <@400000000000000040>, <@400000000000000060>",
+            "**09 Role** 4/99 — <@400000000000000009>, <@400000000000000029>, \
+             <@400000000000000049> +1 more",
+            "**19 Role** 3/99 — <@400000000000000019>, <@400000000000000039>, \
+             <@400000000000000059>",
+        ] {
+            assert!(card.lines().any(|found| found == line), "{line} in {card}");
+        }
+    }
+
+    #[test]
+    fn group_card_shows_every_role() {
+        let longest = LfgPost {
+            id: "i".repeat(128),
+            title: "😀".repeat(50),
+            ..sample_post(LfgStatus::Open)
+        };
+        for (post, name, people) in [
+            (raid_post(), "Role".to_owned(), 70),
+            (longest.clone(), "坦".repeat(77), 70),
+            (longest.clone(), "😀".repeat(38), 1_980),
+            (longest, "@here".repeat(15), 70),
+        ] {
+            let roles = twenty_roles(&name);
+            let signups = crowd(&roles, people);
+            let card = lfg_content(&post, &roles, &signups);
+            assert!(card.encode_utf16().count() <= MAX_MESSAGE_CHARS, "{card}");
+            assert!(!crate::message_safety::contains_mass_mention(&card));
+            assert!(card.ends_with(&format!(
+                "\nLFG id: `{}` — close with `/lfg-close`",
+                post.id
+            )));
+            for (n, role) in roles.iter().enumerate() {
+                let seats = format!("** {}/99", role_fill(&signups, &role.role_key));
+                assert!(
+                    card.lines().any(
+                        |line| line.starts_with(&format!("**{n:02} ")) && line.contains(&seats)
+                    ),
+                    "{people} signups: role {n:02} or its seat count is missing from {card}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preview_shows_every_role_when_names_hold_mentions() {
+        for name in ["@here", "@everyone", "<@", "<@&5555>", "坦", "😀"] {
+            let room = MAX_ROLE_LABEL_CHARS - "00 ".len();
+            let name = name.repeat(room / crate::message_safety::text_len(name));
+            let spec: Vec<String> = (0..MAX_LFG_ROLES)
+                .map(|n| format!("r{n}:{n:02} {name}:{}", n + 1))
+                .collect();
+            let preview = preview_lfg_content(
+                &"<@".repeat(MAX_TITLE_CHARS / 2),
+                "2099-09-11T20:00:00Z",
+                &spec.join(","),
+                0,
+            )
+            .expect("previews");
+            assert!(preview.encode_utf16().count() <= MAX_MESSAGE_CHARS);
+            assert!(!crate::message_safety::contains_mass_mention(&preview));
+            assert!(!preview.contains("<@"), "{preview}");
+            let lines: Vec<&str> = preview.lines().skip(3).collect();
+            assert_eq!(lines.len(), MAX_LFG_ROLES, "{preview}");
+            for (n, line) in lines.iter().enumerate() {
+                assert!(
+                    line.starts_with(&format!("**{n:02} "))
+                        && line.ends_with(&format!("** 0/{}", n + 1)),
+                    "role {n:02} or its seat count is missing from {preview}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shortened_role_names_still_tell_roles_apart() {
+        let long_post = LfgPost {
+            id: "i".repeat(128),
+            title: "😀".repeat(50),
+            ..sample_post(LfgStatus::Open)
+        };
+        for fill in [
+            "@here",
+            "<@",
+            "Raid night at nine with the old guard",
+            "坦",
+            "😀",
+        ] {
+            for (before, after) in [("", " "), (" ", ""), (" ", " ")] {
+                // The number sits at the start, at the end, or in the middle.
+                let parts = usize::from(!before.is_empty()) + usize::from(!after.is_empty());
+                let side = fill.repeat(74 / parts / crate::message_safety::text_len(fill));
+                let head = if before.is_empty() { "" } else { &side };
+                let tail = if after.is_empty() { "" } else { &side };
+                let spec: Vec<String> = (0..MAX_LFG_ROLES)
+                    .map(|n| format!("r{n}:{head}{before}{n:02}{after}{tail}:{}", 99 - n))
+                    .collect();
+                let spec = spec.join(",");
+                let roles = spec_roles("lfg-proof", &parse_role_spec(&spec).expect("parses"));
+                let preview =
+                    preview_lfg_content(&long_post.title, "2099-09-11T20:00:00Z", &spec, 0)
+                        .expect("previews");
+                for (people, text) in [
+                    (0, preview),
+                    (0, lfg_content(&long_post, &roles, &[])),
+                    (70, lfg_content(&long_post, &roles, &crowd(&roles, 70))),
+                ] {
+                    assert!(text.encode_utf16().count() <= MAX_MESSAGE_CHARS, "{text}");
+                    assert!(!crate::message_safety::contains_mass_mention(&text));
+                    for n in 0..MAX_LFG_ROLES {
+                        let seats = format!("** {}/{}", (people + 19 - n) / 20, 99 - n);
+                        let named: Vec<&str> = text
+                            .lines()
+                            .filter(|line| line.contains(&format!("{before}{n:02}{after}")))
+                            .filter(|line| line.starts_with("**") && line.contains("/"))
+                            .collect();
+                        assert_eq!(named.len(), 1, "role {n:02} in {text}");
+                        assert!(named[0].contains(&seats), "role {n:02} in {text}");
+                        if !after.is_empty() && named[0].contains('…') {
+                            assert!(named[0].contains("…** "), "cut at the end: {text}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn role_names_that_differ_only_in_length_are_numbered_when_shortened() {
+        let spec: Vec<String> = (0..MAX_LFG_ROLES)
+            .map(|n| format!("r{n}:{}:{}", "<@".repeat(21 + n), n + 1))
+            .collect();
+        let preview =
+            preview_lfg_content("Friday raid", "2099-09-11T20:00:00Z", &spec.join(","), 0)
+                .expect("previews");
+        assert!(preview.encode_utf16().count() <= MAX_MESSAGE_CHARS);
+        assert!(!preview.contains("<@"), "{preview}");
+        let lines: Vec<&str> = preview.lines().skip(3).collect();
+        assert_eq!(lines.len(), MAX_LFG_ROLES, "{preview}");
+        for (n, line) in lines.iter().enumerate() {
+            assert!(
+                line.starts_with(&format!("**{}. ", n + 1))
+                    && line.ends_with(&format!("** 0/{}", n + 1)),
+                "{line} in {preview}"
+            );
+        }
+    }
+
+    /// A post with an id as long as the bot's own.
+    fn raid_post() -> LfgPost {
+        LfgPost {
+            id: "lfg-1420000000000000000".to_owned(),
+            ..sample_post(LfgStatus::Open)
+        }
+    }
+
+    fn twenty_roles(name: &str) -> Vec<LfgRole> {
+        let spec: Vec<String> = (0..MAX_LFG_ROLES)
+            .map(|n| format!("r{n}:{n:02} {name}:99"))
+            .collect();
+        spec_roles(
+            "lfg-proof",
+            &parse_role_spec(&spec.join(",")).expect("parses"),
+        )
+    }
+
+    /// `people` signups dealt over `roles` in turn, with ids as long as Discord's.
+    fn crowd(roles: &[LfgRole], people: usize) -> Vec<LfgSignup> {
+        (0..people)
+            .map(|person| LfgSignup {
+                lfg_id: "lfg-proof".to_owned(),
+                user_id: (400_000_000_000_000_000 + person).to_string(),
+                role_key: roles[person % roles.len()].role_key.clone(),
+                joined_at: "2026-09-10T10:00:00.000Z".to_owned(),
+            })
+            .collect()
     }
 
     fn sample_post(status: LfgStatus) -> LfgPost {

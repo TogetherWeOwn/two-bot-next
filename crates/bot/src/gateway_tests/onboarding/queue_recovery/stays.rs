@@ -1,7 +1,7 @@
 //! Stored jobs of members who left or came back since, or who have no proof of
 //! their stay.
 
-use super::restart::{joins, leaves};
+use super::restart::{joins, leaves, saved};
 use super::*;
 
 /// Later than the rejoin: a job that Discord held back until then.
@@ -391,6 +391,69 @@ async fn onboarding_queue_old_welcome_respects_an_opt_out() {
             bench.recorded(EVENT_ONBOARDING_PROMPTED).await,
             [MEMBER + 1]
         );
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_cut_welcome_does_not_suppress_a_rejoin_after_a_missed_leave() {
+    recover_cut_welcome(REJOINED_AT, false, &[MEMBER, MEMBER], "channel:12").await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_cut_welcome_covers_a_repeated_join() {
+    recover_cut_welcome(JOINED_AT + 400, false, &[MEMBER], "channel:unconfirmed").await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_cut_welcome_survives_truncated_json() {
+    recover_cut_welcome(JOINED_AT, true, &[MEMBER], "channel:unconfirmed").await;
+}
+
+async fn recover_cut_welcome(second_join: i64, truncate: bool, expected: &[u64], source: &str) {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        bench.world().here.insert(MEMBER, JOINED_AT);
+        bench.world().post_delay = Duration::from_secs(30);
+        let (ws, runner) = bench.start().await;
+        ws.send(join(2, MEMBER, JOINED_AT)).await;
+        wait_request(&bench.mock, "POST", WELCOMES).await;
+
+        bench.world().here.insert(MEMBER, second_join);
+        ws.send(join(3, MEMBER, second_join)).await;
+        saved(&bench, 3).await;
+        runner.stop().await;
+        drop(ws);
+
+        if truncate {
+            let changed = sqlx::query(
+                "UPDATE gateway_onboarding_jobs SET payload = left(payload, -2) WHERE seq = 2",
+            )
+            .execute(bench.db.pool())
+            .await
+            .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+        }
+        bench.world().post_delay = Duration::ZERO;
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(4)).await;
+        assert_eq!(bench.settled(2).await, ("interrupted".into(), 1));
+        assert_eq!(bench.settled(3).await, ("completed".into(), 1));
+        ws.send(join(5, MEMBER, second_join)).await;
+        assert_eq!(bench.settled(5).await, ("completed".into(), 1));
+
+        assert_eq!(bench.welcomed(), expected);
+        let receipts: Vec<(String, String)> =
+            sqlx::query_as("SELECT member_id, source FROM events WHERE event_type = $1")
+                .bind(EVENT_ONBOARDING_PROMPTED)
+                .fetch_all(bench.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(receipts, [(MEMBER.to_string(), source.to_owned())]);
+        assert_eq!(bench.open_jobs().await, 0);
+        assert!(!runner.task.is_finished());
         runner.stop().await;
     })
     .await;

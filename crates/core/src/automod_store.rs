@@ -4,10 +4,23 @@
 //! counts each matched message once, even across different edit revisions.
 //! Claim tokens fence stale completions. No lease automatically retries a
 //! mutation whose Discord outcome is uncertain. Never log SQL binds here.
+//!
+//! An owner also holds a Postgres advisory lock until its row is released,
+//! started or settled. Postgres frees the lock when the owner's connection
+//! closes, so a free lock on such a row means that its owner is gone and the
+//! next delivery may take the claim over. No clock is involved: a slow owner
+//! keeps its claim, and a restarted bot does not wait for a lease to end.
 
+use std::fmt;
 use std::future::Future;
 
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::{
+    PgAdvisoryLock, PgAdvisoryLockGuard, PgAdvisoryLockKey, PgArguments, Postgres,
+};
+use sqlx::query::Query;
+use sqlx::{Connection, PgPool, Transaction};
+use tokio::sync::Mutex;
 
 use crate::automod::AutomodFilter;
 use crate::automod_runtime::{
@@ -20,11 +33,29 @@ pub struct AutomodStore {
     pool: PgPool,
 }
 
-/// Opaque claim capability: only the winning insert can create it.
-#[derive(Debug)]
+/// Opaque claim capability: only the winning insert or takeover can create it.
 pub struct DeliveryClaim {
     key: DeliveryKey,
     token: crate::Secret<String>,
+    /// The connection whose advisory lock shows that this owner is alive.
+    hold: Mutex<Option<Hold>>,
+}
+
+type Hold = PgAdvisoryLockGuard<PoolConnection<Postgres>>;
+
+impl fmt::Debug for DeliveryClaim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeliveryClaim")
+            .field("key", &self.key)
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The advisory lock key that a claim token names. Tokens from before owners
+/// held a lock name none, and their claims are never taken over.
+fn lock_key(token: &str) -> Option<i64> {
+    token.split_once('.')?.0.parse().ok()
 }
 
 #[derive(Debug)]
@@ -37,6 +68,9 @@ pub enum ClaimResult {
     /// re-running the mutable repeat tracker. The caller still reconciles
     /// through target resolution, counting and planning.
     Preserved(DeliveryClaim, AutomodMatch),
+    /// The previous owner died before it sent anything. Carries its match
+    /// decision when it had reached one.
+    Recovered(DeliveryClaim, Option<AutomodMatch>),
 }
 
 impl From<ClaimResult> for LedgerClaim<DeliveryClaim> {
@@ -46,6 +80,7 @@ impl From<ClaimResult> for LedgerClaim<DeliveryClaim> {
             ClaimResult::InFlight => Self::InFlight,
             ClaimResult::Replayed(outcome) => Self::Replayed(outcome),
             ClaimResult::Preserved(claim, matched) => Self::Preserved(claim, matched),
+            ClaimResult::Recovered(claim, matched) => Self::Recovered(claim, matched),
         }
     }
 }
@@ -105,7 +140,7 @@ impl AutomodClaimLedger for AutomodStore {
 }
 
 /// One conflicting delivery-claim row: settled receipt plus the preserved
-/// pre-count decision (IDs only, no message content).
+/// pre-count decision (IDs only, no message content) and its owner's token.
 type ClaimRow = (
     Option<sqlx::types::Json<StoredOutcome>>,
     Option<String>,
@@ -114,6 +149,7 @@ type ClaimRow = (
     Option<String>,
     Option<String>,
     bool,
+    String,
 );
 
 impl AutomodStore {
@@ -123,28 +159,38 @@ impl AutomodStore {
     }
 
     pub async fn claim(&self, key: &DeliveryKey) -> Result<ClaimResult, sqlx::Error> {
-        let inserted: Option<(String,)> = sqlx::query_as(
+        // Lock first: a row must never be visible before its owner's lock.
+        let lock = rand::random::<i64>();
+        let token = format!("{lock}.{:032x}", rand::random::<u128>());
+        let mut hold = PgAdvisoryLock::with_key(PgAdvisoryLockKey::BigInt(lock))
+            .acquire(self.pool.acquire().await?)
+            .await?;
+        let inserted = sqlx::query(
             "INSERT INTO automod_delivery_claims
-               (guild_id, message_id, delivery_kind, dry_run, request_hash)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT DO NOTHING RETURNING claim_token",
+               (guild_id, message_id, delivery_kind, dry_run, request_hash, claim_token)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT DO NOTHING",
         )
         .bind(&key.guild_id)
         .bind(&key.message_id)
         .bind(key.kind_name())
         .bind(key.dry_run)
         .bind(&key.request_hash)
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some((token,)) = inserted {
+        .bind(&token)
+        .execute(&mut *hold)
+        .await?
+        .rows_affected()
+            == 1;
+        if inserted {
             return Ok(ClaimResult::Acquired(DeliveryClaim {
                 key: key.clone(),
                 token: token.into(),
+                hold: Mutex::new(Some(hold)),
             }));
         }
         let row: Option<ClaimRow> = sqlx::query_as(
             "SELECT result_json, matched_filter, matched_guild_id, matched_channel_id,
-                    matched_message_id, matched_author_id, released
+                    matched_message_id, matched_author_id, released, claim_token
              FROM automod_delivery_claims
              WHERE guild_id = $1 AND message_id = $2 AND delivery_kind = $3
                AND dry_run = $4 AND request_hash = $5",
@@ -154,26 +200,39 @@ impl AutomodStore {
         .bind(key.kind_name())
         .bind(key.dry_run)
         .bind(&key.request_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *hold)
         .await?;
-        match row {
-            Some((Some(result), _, _, _, _, _, _)) => Ok(ClaimResult::Replayed(result.0)),
-            Some((
-                None,
+        let Some((
+            result,
+            filter_name,
+            guild_id,
+            channel_id,
+            message_id,
+            author_id,
+            released,
+            previous,
+        )) = row
+        else {
+            return Ok(ClaimResult::InFlight);
+        };
+        if let Some(result) = result {
+            return Ok(ClaimResult::Replayed(result.0));
+        }
+        let matched = match (filter_name, guild_id, channel_id, message_id, author_id) {
+            (
                 Some(filter_name),
                 Some(guild_id),
                 Some(channel_id),
                 Some(message_id),
                 Some(author_id),
-                true,
-            )) => {
+            ) => {
                 let Some(filter) = AutomodFilter::from_persisted_name(&filter_name) else {
                     // An unrecognised stored name is replayable state
                     // corruption, never an invented match: block the retry
                     // for explicit reconciliation instead of accepting fresh.
                     return Ok(ClaimResult::InFlight);
                 };
-                let matched = AutomodMatch {
+                Some(AutomodMatch {
                     subject: MessageSubject {
                         guild_id,
                         channel_id,
@@ -182,40 +241,67 @@ impl AutomodStore {
                     },
                     filter,
                     funnel: key.kind.funnel(true),
-                };
-                // Rotate ownership to the retry so it can reconcile through
-                // target resolution, counting and planning. Only one retry
-                // wins; losers stay InFlight.
-                let rotated: Option<(String,)> = sqlx::query_as(
-                    "UPDATE automod_delivery_claims
-                     SET claim_token = gen_random_uuid()::text, released = FALSE
-                     WHERE guild_id = $1 AND message_id = $2 AND delivery_kind = $3
-                       AND dry_run = $4 AND request_hash = $5
-                       AND released = TRUE AND result_json IS NULL
-                       AND matched_filter IS NOT NULL AND mutation_started = FALSE
-                       AND counted = FALSE
-                     RETURNING claim_token",
-                )
-                .bind(&key.guild_id)
-                .bind(&key.message_id)
-                .bind(key.kind_name())
-                .bind(key.dry_run)
-                .bind(&key.request_hash)
-                .fetch_optional(&self.pool)
-                .await?;
-                match rotated {
-                    Some((token,)) => Ok(ClaimResult::Preserved(
-                        DeliveryClaim {
-                            key: key.clone(),
-                            token: token.into(),
-                        },
-                        matched,
-                    )),
-                    None => Ok(ClaimResult::InFlight),
-                }
+                })
             }
-            _ => Ok(ClaimResult::InFlight),
+            _ => None,
+        };
+        // Rotate ownership of a claim that its owner released, or whose owner
+        // is gone. Only one retry wins; losers stay InFlight. Once a mutation
+        // has started its outcome is unknown, so nobody takes the claim over.
+        let rotated = sqlx::query(
+            "UPDATE automod_delivery_claims
+             SET claim_token = $6, released = FALSE
+             WHERE guild_id = $1 AND message_id = $2 AND delivery_kind = $3
+               AND dry_run = $4 AND request_hash = $5
+               AND claim_token = $7 AND result_json IS NULL AND mutation_started = FALSE
+               AND (released OR pg_try_advisory_xact_lock($8))",
+        )
+        .bind(&key.guild_id)
+        .bind(&key.message_id)
+        .bind(key.kind_name())
+        .bind(key.dry_run)
+        .bind(&key.request_hash)
+        .bind(&token)
+        .bind(&previous)
+        .bind(lock_key(&previous))
+        .execute(&mut *hold)
+        .await?
+        .rows_affected()
+            == 1;
+        if !rotated {
+            return Ok(ClaimResult::InFlight);
         }
+        let claim = DeliveryClaim {
+            key: key.clone(),
+            token: token.into(),
+            hold: Mutex::new(Some(hold)),
+        };
+        Ok(match matched {
+            Some(matched) if released => ClaimResult::Preserved(claim, matched),
+            matched => ClaimResult::Recovered(claim, matched),
+        })
+    }
+
+    /// Run one write of a claim on the connection that holds it. True when it
+    /// changed the row. `ends_hold` marks a write after which the row itself
+    /// refuses every takeover: the connection goes back, and later writes
+    /// (each fenced by the token) use the pool.
+    async fn write(
+        &self,
+        claim: &DeliveryClaim,
+        query: Query<'_, Postgres, PgArguments>,
+        ends_hold: bool,
+    ) -> Result<bool, sqlx::Error> {
+        let mut hold = claim.hold.lock().await;
+        let result = match hold.as_deref_mut() {
+            Some(owner) => query.execute(owner).await?,
+            None => query.execute(&self.pool).await?,
+        };
+        let written = result.rows_affected() == 1;
+        if written && ends_hold {
+            *hold = None;
+        }
+        Ok(written)
     }
 
     /// Preserve a pre-count match decision on the winning claim. The gateway
@@ -238,7 +324,7 @@ impl AutomodStore {
                 "preserved match requires a matching enforce claim".into(),
             ));
         }
-        let affected = sqlx::query(
+        let query = sqlx::query(
             "UPDATE automod_delivery_claims
              SET matched_filter = $1, matched_guild_id = $2, matched_channel_id = $3,
                  matched_message_id = $4, matched_author_id = $5
@@ -253,17 +339,14 @@ impl AutomodStore {
         .bind(&matched.subject.author_id)
         .bind(claim.token.expose())
         .bind(&claim.key.guild_id)
-        .bind(&claim.key.message_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(affected == 1)
+        .bind(&claim.key.message_id);
+        self.write(claim, query, false).await
     }
 
     /// Commit this fence BEFORE sending the first Discord mutation. On failure
     /// the caller sends nothing; after success only `complete` can settle it.
     pub async fn mark_mutation_started(&self, claim: &DeliveryClaim) -> Result<bool, sqlx::Error> {
-        let affected = sqlx::query(
+        let query = sqlx::query(
             "UPDATE automod_delivery_claims SET mutation_started = TRUE
              WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3
                AND result_json IS NULL AND mutation_started = FALSE AND dry_run = FALSE
@@ -271,11 +354,8 @@ impl AutomodStore {
         )
         .bind(claim.token.expose())
         .bind(&claim.key.guild_id)
-        .bind(&claim.key.message_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(affected == 1)
+        .bind(&claim.key.message_id);
+        self.write(claim, query, true).await
     }
 
     pub async fn complete(
@@ -294,7 +374,7 @@ impl AutomodStore {
                 "dry-run claim cannot complete a mutation".into(),
             ));
         }
-        let affected = sqlx::query(
+        let query = sqlx::query(
             "UPDATE automod_delivery_claims SET result_json = $1, completed_at = CURRENT_TIMESTAMP
              WHERE claim_token = $2 AND guild_id = $3 AND message_id = $4 AND result_json IS NULL
                AND released = FALSE",
@@ -302,11 +382,8 @@ impl AutomodStore {
         .bind(sqlx::types::Json(outcome))
         .bind(claim.token.expose())
         .bind(&claim.key.guild_id)
-        .bind(&claim.key.message_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(affected == 1)
+        .bind(&claim.key.message_id);
+        self.write(claim, query, true).await
     }
 
     /// Resolver/DB failures before mutation can be retried — but only before
@@ -323,22 +400,19 @@ impl AutomodStore {
     /// the meantime. Claims with no decision delete as before. Returns
     /// `false` when the claim is gone, settled, started, or counted.
     pub async fn release_unmutated(&self, claim: &DeliveryClaim) -> Result<bool, sqlx::Error> {
-        let marked: Option<(bool,)> = sqlx::query_as(
+        let query = sqlx::query(
             "UPDATE automod_delivery_claims SET released = TRUE
              WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3
                AND mutation_started = FALSE AND counted = FALSE AND result_json IS NULL
-               AND matched_filter IS NOT NULL AND released = FALSE
-             RETURNING TRUE",
+               AND matched_filter IS NOT NULL AND released = FALSE",
         )
         .bind(claim.token.expose())
         .bind(&claim.key.guild_id)
-        .bind(&claim.key.message_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        if marked.is_some() {
+        .bind(&claim.key.message_id);
+        if self.write(claim, query, true).await? {
             return Ok(true);
         }
-        let affected = sqlx::query(
+        let query = sqlx::query(
             "DELETE FROM automod_delivery_claims
              WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3
                AND mutation_started = FALSE AND counted = FALSE AND result_json IS NULL
@@ -346,16 +420,17 @@ impl AutomodStore {
         )
         .bind(claim.token.expose())
         .bind(&claim.key.guild_id)
-        .bind(&claim.key.message_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        Ok(affected == 1)
+        .bind(&claim.key.message_id);
+        self.write(claim, query, true).await
     }
 
     /// Run only for a resolved enforcing match (including protected targets).
     /// Inserting the processed ID FIRST arbitrates concurrent retries before
     /// the counter is touched, unlike a SELECT-then-increment race.
+    ///
+    /// Only the claim that inserted the ID becomes `counted`. When its owner
+    /// dies there, the next owner gets the same count and `inserted` back, so
+    /// it finishes the enforcement without counting the message again.
     pub async fn record_violation(
         &self,
         claim: &DeliveryClaim,
@@ -371,7 +446,11 @@ impl AutomodStore {
                 "violation requires a matching enforce claim".into(),
             ));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut hold = claim.hold.lock().await;
+        let mut tx = match hold.as_deref_mut() {
+            Some(owner) => owner.begin().await?,
+            None => self.pool.begin().await?,
+        };
         let active: Option<(bool, bool, bool, bool)> = sqlx::query_as(
             "SELECT mutation_started, counted, result_json IS NOT NULL, released
              FROM automod_delivery_claims
@@ -382,19 +461,26 @@ impl AutomodStore {
         .bind(&subject.message_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if active != Some((false, false, false, false)) {
+        let Some((false, counted, false, false)) = active else {
             return Err(sqlx::Error::InvalidArgument(
                 "violation requires an active unmutated claim".into(),
             ));
+        };
+        if counted {
+            return Ok(ViolationRecord {
+                count: existing_count(&mut tx, subject).await? as u64,
+                inserted: true,
+            });
         }
         let violation = count_violation(&mut tx, subject, filter, at_iso).await?;
         sqlx::query(
-            "UPDATE automod_delivery_claims SET counted = TRUE
+            "UPDATE automod_delivery_claims SET counted = $4
              WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3",
         )
         .bind(claim.token.expose())
         .bind(&subject.guild_id)
         .bind(&subject.message_id)
+        .bind(violation.inserted)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -502,6 +588,7 @@ mod tests {
         let claim = DeliveryClaim {
             key,
             token: fixture_token.to_owned().into(),
+            hold: Mutex::new(None),
         };
         assert_eq!(claim.token.expose(), fixture_token);
         for output in [format!("{claim:?}"), format!("{claim:#?}")] {

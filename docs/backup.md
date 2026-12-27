@@ -191,7 +191,7 @@ upload command; argv and child output never echoed):
 ## The format
 
 Gzipped NDJSON, one object per line: `manifest` / `row` / `end`. New dumps
-write **v21** (including guild event templates and reminder rules, Steam and music erasure cutoffs, durable voice-create reservations, the retention
+write **v22** (including guild event templates and reminder rules, Steam and music erasure cutoffs, durable voice-create reservations, the retention
 queues, the seasonal XP projection, the event store: voice capture plus
 presence capture plus member-capture deltas plus message/reaction capture
 plus thread lifecycle plus stage/interaction-observe/audit-log capture plus
@@ -204,7 +204,7 @@ pre-stream-ledger **v7**, pre-guild-counters **v8**, pre-epoch-claim **v9**,
 pre-tombstone **v10**, pre-registry **v11**, pre-event-voice **v12** and
 pre-starboard **v13**, pre-giveaways **v14**, pre-instance-windows **v15** and
 pre-attendance **v16**, pre-Voice Seeding **v17**, pre-Steam-cutoff **v18** and
-pre-music-cutoff **v19** and pre-event-tools **v20**.
+pre-music-cutoff **v19**, pre-event-tools **v20** and pre-music-positions **v21**.
 
 **0480 rollback:** A pre-0480 binary refuses v17 archives and cannot run member
 erasure or drain guild purges on the migrated schema, even with empty attendance
@@ -213,14 +213,22 @@ a fallback. Before applying 0480, qualify a compatible recovery build and
 archive on a migrated test database (restore, erasure and guild purge). Use
 that build for forward recovery if no compatible rollback image exists.
 
+**v22 rollback:** A binary that writes v21 refuses v22 archives. Before you
+roll back past v22, keep a v21 archive or a build that reads v22. A v21 archive
+does not protect favorite and playlist ids on a fresh target (see below).
+
 The manifest carries per-table `{name, columns, column_types, count}` taken
 inside one `REPEATABLE READ` transaction, the `events` high-water mark, the
 source's applied migrations and `sequenceMarks`: for every serial, identity and
 standalone settings allocator, `{table, column, lastValue, isCalled, increment}`
-read from the sequence itself. Rows cannot show values that were handed out
-and then deleted; the marks can. Sequences are not MVCC, so a mark is the
-position when the dump read it, at or beyond every value in the snapshot. The
-dump role needs `SELECT` on those sequences. It also needs `SELECT` on the
+read from the sequence itself. From v22 it also carries the marks of
+`music_favorites.id` and `music_playlists.id`, and an archive without both is
+refused. Those are two positions only: the rows of both tables stay excluded.
+Rows cannot show values that were handed out and then deleted; the marks can.
+Sequences are not MVCC, so a mark is the position when the dump read it, at or
+beyond every value in the snapshot. The dump role needs `SELECT` on all of
+those sequences, including the two music ones, or the dump fails. It needs no right
+on the two music tables. It also needs `SELECT` on the
 cutover migration ledger (`_sqlx_migrations`) when that table exists: the
 manifest records the applied cutover migrations as restore's evidence for the
 0469/0470 replay gates, and an existing ledger the dump role cannot read refuses the
@@ -317,6 +325,7 @@ versioned additions introduced later:
 | v19 | Full inventory. Restore clears derived Steam links and games and keeps the latest erasure cutoff from the archive or destination. |
 | v20 | Adds music erasure cutoffs. Restore keeps the latest cutoff for each guild and member digest. Favorites and naming preferences are excluded from logical archives and cleared on restore. |
 | v21 | Adds guild event templates and reminder rules. Restoring a v20 or earlier archive clears these guild settings and returns reminders to their default timing. |
+| v22 | Full inventory. Adds the id positions of music favorites and playlists, without their rows. |
 
 These are narrow waivers, not permission to omit arbitrary tables. An
 incomplete new archive refuses at inspection. The frozen 85-table v4 fixture
@@ -503,14 +512,23 @@ to the dump: take a cutover or recovery dump with writers stopped.
 standalone sequences against those marks. It fails when a live position is past
 its mark or has none, which a new dump fixes.
 
-Sequences of excluded tables have no mark, and restore never moves them. An
-in-place restore keeps their positions. A fresh target counts from the start
-again. `scripts/rollback_readiness_probe.py` accepts that for
-`gateway_onboarding_jobs.id`, because the id is not used outside the bot. It
-accepts `music_favorites.id` and `music_playlists.id` only while the live
-sequence has never been used. The music Worker holds tokens made from favorite
-ids, and members type playlist ids into `/music playlist`, so a reused id could
-validate an old token or select a different playlist.
+The rows of `music_favorites` and `music_playlists` are never archived, but
+their ids outlive them. The music Worker holds tokens made from favorite ids, and
+members type playlist ids into `/music playlist`, so a reused id could validate
+an old token or select a different playlist. A v22 archive carries both positions,
+and restore moves both sequences like any other allocator. A v21 or older archive
+cannot. An in-place restore from one keeps the target's positions, but a fresh
+target counts from 1 again. Restore and `--dry-run` then print a warning, and
+`scripts/rollback_readiness_probe.py` fails if either sequence was ever used. To
+fix that, take a new backup.
+
+Restore never moves the sequences of other excluded tables. The probe accepts
+that for `gateway_onboarding_jobs.id`, because the id is not used outside the bot.
+
+`pg_sequences` shows a restarted sequence as never used until its next
+allocation. For the two music sequences, restore therefore also records the last
+value before the restart, so the probe can compare a database that was just
+restored with an older archive.
 
 PostgreSQL behavior references:
 - [Serial/identity ownership discovery](https://www.postgresql.org/docs/16/functions-info.html)
