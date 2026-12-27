@@ -8,6 +8,7 @@ mod event_voice_store;
 mod ghost_cleanup_lane;
 mod guild_dispatch_capture;
 mod history_scan;
+mod inactivity_spells;
 mod invite_store;
 mod invite_uses_commit_saturation;
 mod legacy_copy_cli;
