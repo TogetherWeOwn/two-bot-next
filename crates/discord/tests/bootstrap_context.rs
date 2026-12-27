@@ -559,6 +559,35 @@ async fn a_lookup_costs_no_other_call_its_answer() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// The lane of these tests does not let a reply take it from a lookup. The reply then goes
+/// right after the lookup, before the calls that came later.
+#[tokio::test]
+async fn a_reply_keeps_its_place_among_the_calls_that_wait_for_a_lookup() {
+    let mock = slow_about_servers(Duration::from_secs(1)).await;
+    let (membership, rest, _) = two_clients(&mock);
+    let [(_, answer_button), ..] = OTHER_CALLS;
+    let calls = async {
+        wait_for(&mock, LIST).await;
+        tokio::join!(
+            answer_button(&rest),
+            rest.fetch_ticket_channel("4444"),
+            rest.fetch_ticket_channel("4444"),
+        )
+    };
+    let (_, (answered, first, second)) = tokio::join!(membership.servers(), calls);
+    assert_eq!(
+        (answered, first.is_ok(), second.is_ok()),
+        (true, true, true)
+    );
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    let (button, channel) = (
+        "/api/v10/interactions/1/token/callback",
+        "/api/v10/channels/4444",
+    );
+    assert_eq!(paths, [LIST, button, channel, channel]);
+    mock.shutdown().await;
+}
+
 /// Discord takes the answer to a button for three seconds, and a checked read has five. A
 /// lookup that takes longer costs them that call, and it is not sent later.
 #[tokio::test]
