@@ -174,6 +174,13 @@ fn open_to_members(guild: u64, bot: Option<&BotAccess>, channel: &Channel) -> bo
         .is_some_and(|p| p.contains(access))
 }
 
+fn lone_guest(room: &ObservedRoom, card: &Beacon) -> Option<u64> {
+    match room.occupants[..] {
+        [guest] if !room.unknown && guest != card.starter => Some(guest),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub struct BeaconState {
     pub locations: HashMap<u64, u64>,
@@ -234,7 +241,21 @@ impl BeaconState {
             if !room.unknown || !room.occupants.is_empty() {
                 open.card.observe(&room.occupants, game, now);
             }
+            if lone_guest(room, &open.card).is_some_and(|guest| self.quiet.contains_key(&guest)) {
+                open.card.close(now);
+            }
         }
+    }
+
+    /// Members left alone under an open card that somebody else started.
+    pub fn lone_guests(&self) -> Vec<u64> {
+        let open = self
+            .cards
+            .iter()
+            .filter(|(_, open)| open.card.closed.is_none());
+        open.filter_map(|(channel, open)| lone_guest(self.rooms.get(channel)?, &open.card))
+            .filter(|guest| !self.quiet.contains_key(guest))
+            .collect()
     }
 
     pub fn candidate(&self, now: Duration, timing: Timing) -> Option<(u64, u64, Dwell)> {

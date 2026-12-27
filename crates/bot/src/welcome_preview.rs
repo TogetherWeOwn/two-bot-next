@@ -62,7 +62,7 @@ impl OnboardingRuntime {
         }
     }
 
-    fn preview_banner(&self) -> String {
+    pub(super) fn preview_banner(&self) -> String {
         let mode = match self
             .deployment
             .get("TWO_ONBOARDING_MODE")

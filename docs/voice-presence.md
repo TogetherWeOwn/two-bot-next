@@ -32,4 +32,6 @@ shares them.
 The starter can add or clear the card's note with `/lobby-note`. The `/quiet`
 command dismisses the active card and suppresses automatic cards for the current
 stay. Use `/quiet always` to save the preference and `/quiet off` to clear it.
+A card that someone else started also closes when only a quiet member is left in
+the room.
 Members can use **Get / Drop @Voice Open** on an active card to manage role pings.
