@@ -386,15 +386,15 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
 #[tokio::test]
 async fn voice_startup_uses_dml_role_without_migration_ledger_access() {
     let db = TestDb::new().await;
-    let role = format!("{}_runtime", db.schema);
+    let role = format!("{}_runtime", db.name());
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE ROLE {role} NOLOGIN; GRANT USAGE ON SCHEMA {schema} TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.voice_creators, {schema}.voice_rooms TO {role}", schema = db.schema
+        "CREATE ROLE {role} NOLOGIN; GRANT USAGE ON SCHEMA public TO {role}; GRANT SELECT, INSERT, UPDATE, DELETE ON voice_creators, voice_rooms TO {role}"
     ))).execute(&db.admin).await.unwrap();
-    let mut url = database_guard::test_options().to_url_lossy();
-    url.query_pairs_mut().append_pair(
-        "options",
-        &format!("-c search_path={} -c role={role}", db.schema),
-    );
+    let mut url = database_guard::test_options()
+        .database(db.name())
+        .to_url_lossy();
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-c role={role}"));
     let restricted = PgPoolOptions::new()
         .max_connections(1)
         .connect(url.as_str())

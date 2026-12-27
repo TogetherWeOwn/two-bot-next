@@ -153,11 +153,11 @@ async fn snapshot_case(db: &TestDb) {
             .await
             .unwrap();
     assert!(active, "activity-only dispatch must create its member row");
-    let view = sqlx::AssertSqlSafe(format!(
-        "SELECT COALESCE(sum(leaves), 0)::bigint FROM {}_web_v1.funnel_daily",
-        db.schema
-    ));
-    let visible: i64 = sqlx::query_scalar(view).fetch_one(&db.pool).await.unwrap();
+    let visible: i64 =
+        sqlx::query_scalar("SELECT COALESCE(sum(leaves), 0)::bigint FROM web_v1.funnel_daily")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     assert_eq!(visible, 0, "bot departure excluded from the human contract");
     assert_eq!(
         db.store

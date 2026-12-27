@@ -40,7 +40,7 @@ async fn wait_unready(runner: &Runner) {
 
 #[tokio::test]
 async fn onboarding_gateway_ingress_overflow_fails_closed_and_cancels_pending_checkpoint() {
-    let db = TestDb::exclusive().await;
+    let db = TestDb::new().await;
     let mock = discord(Arc::new(AtomicBool::new(false)), PauseAt::PermissionRead).await;
     let result = bounded(async {
         let mut ws = gateway(false).await;
@@ -75,7 +75,7 @@ async fn onboarding_gateway_ingress_overflow_fails_closed_and_cancels_pending_ch
 
 #[tokio::test]
 async fn onboarding_gateway_cooperative_shutdown_drains_accepted_selection() {
-    let db = TestDb::exclusive_with_pool_max(crate::gateway::FEATURE_POOL_MAX).await;
+    let db = TestDb::with_pool_max(crate::gateway::FEATURE_POOL_MAX).await;
     let gateway_pool = db.independent_pool(crate::gateway::GATEWAY_POOL_MAX).await;
     let store = GatewaySessionStore::new(gateway_pool.clone(), GUILD.into(), 0)
         .with_resume_policy(db.store.resume_policy());

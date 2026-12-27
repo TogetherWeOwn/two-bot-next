@@ -5,7 +5,7 @@
 mod database_guard;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, LazyLock,
+    Arc,
 };
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
 use tokio_websockets::{Message, ServerBuilder};
 use tracing::{instrument::WithSubscriber as _, Instrument as _};
@@ -23,6 +23,7 @@ use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
 use two_bot_core::gateway_session::{DispatchAction, GatewaySession, SESSION_MAX_AGE_MS};
 use two_bot_core::{EventType, FunnelEvent, FunnelStore};
 use two_bot_cutover::gateway_session::GatewaySessionStore;
+use two_bot_testsupport::TestDatabase;
 
 use crate::gateway::{
     build_pipeline, ensure_crypto_provider, load_boot_session, run_shard, GatewayState,
@@ -54,34 +55,13 @@ const GUILD: &str = "2222";
 const RESUME_URL: &str = "wss://gateway.discord.gg";
 const TOKEN: &str = "mock-token";
 
-/// `GatewaySessionStore` serializes every checkpoint on
-/// `pg_advisory_xact_lock(hashtextextended('gateway:{guild}:{shard}', 0))`.
-/// An advisory lock belongs to the database, not to a schema, so all the
-/// schema-isolated `TestDb`s of one process (same guild, same shard) contend
-/// on a single key. A test that holds that key on purpose to block a
-/// checkpoint therefore also stalls every sibling test's checkpoint past
-/// `CHECKPOINT_IO_MAX`; the sibling's worker then panics "gateway checkpoint
-/// failed" and the test hangs until its own deadline.
-///
-/// Ordinary tests hold this fence shared for the life of their `TestDb`; a test
-/// that holds the checkpoint key (`TestDb::exclusive*`) holds it exclusively,
-/// so it runs alone while the rest queue in `TestDb::new`. The serial CI step
-/// (`--test-threads=1`) is unaffected.
-static CHECKPOINT_KEY_FENCE: LazyLock<Arc<RwLock<()>>> = LazyLock::new(Arc::default);
-
-/// Held only for its `Drop`.
-#[allow(dead_code)]
-enum CheckpointKeyFence {
-    Shared(OwnedRwLockReadGuard<()>),
-    Exclusive(OwnedRwLockWriteGuard<()>),
-}
-
+/// Every test has a database of its own. `GatewaySessionStore` and the migrator take their
+/// advisory locks per database, so tests that share one wait for each other.
 struct TestDb {
     pool: PgPool,
     admin: PgPool,
-    schema: String,
     store: GatewaySessionStore,
-    _fence: CheckpointKeyFence,
+    fixture: TestDatabase,
 }
 
 impl TestDb {
@@ -90,86 +70,37 @@ impl TestDb {
     }
 
     async fn with_pool_max(pool_max: u32) -> Self {
-        let fence = CheckpointKeyFence::Shared(CHECKPOINT_KEY_FENCE.clone().read_owned().await);
-        Self::create(pool_max, fence).await
-    }
-
-    /// For a test that takes `gateway:{GUILD}:0` itself; see [`CHECKPOINT_KEY_FENCE`].
-    async fn exclusive() -> Self {
-        Self::exclusive_with_pool_max(3).await
-    }
-
-    async fn exclusive_with_pool_max(pool_max: u32) -> Self {
-        let fence = CheckpointKeyFence::Exclusive(CHECKPOINT_KEY_FENCE.clone().write_owned().await);
-        Self::create(pool_max, fence).await
-    }
-
-    async fn create(pool_max: u32, fence: CheckpointKeyFence) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let options = database_guard::test_options();
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
+        let url = std::env::var("TWO_TEST_DATABASE_URL")
+            .expect("set the dedicated test URL; runtime DATABASE_URL is never used");
+        let migrations = sqlx::migrate!("../cutover/migrations");
+        let fixture = TestDatabase::create_with_max_connections(&url, &migrations, 1)
             .await
-            .expect("agent test database");
-        let schema = format!(
-            "gateway_test_{}_{}_{}",
-            std::process::id(),
-            two_bot_core::funnel::now_millis_for_test(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        assert!(schema
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&admin)
-            .await
-            .expect("create isolated schema");
-        let pool = PgPoolOptions::new()
-            .max_connections(pool_max)
-            .connect_with(options.options([("search_path", schema.clone())]))
-            .await
-            .expect("scoped test pool");
-        sqlx::migrate!("../cutover/migrations")
-            .run(&pool)
-            .await
-            .expect("migrations");
+            .expect("own migrated database");
+        let pool = own_pool(&fixture, pool_max).await;
+        let admin = own_pool(&fixture, 1).await;
         let store = GatewaySessionStore::new(pool.clone(), GUILD.to_owned(), 0).with_resume_policy(
             two_bot_core::gateway_session::ResumePolicy::for_bootstrap(Some("ws://127.0.0.1:1")),
         );
         Self {
             pool,
             admin,
-            schema,
             store,
-            _fence: fence,
+            fixture,
         }
     }
 
     async fn independent_pool(&self, pool_max: u32) -> PgPool {
-        PgPoolOptions::new()
-            .max_connections(pool_max)
-            .connect_with(
-                database_guard::test_options().options([("search_path", self.schema.clone())]),
-            )
-            .await
-            .expect("independent scoped test pool")
+        own_pool(&self.fixture, pool_max).await
+    }
+
+    fn name(&self) -> &str {
+        self.fixture.name()
     }
 
     async fn close(self) {
         self.pool.close().await;
-        assert!(self
-            .schema
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA IF EXISTS {}_web_v1 CASCADE; DROP SCHEMA {} CASCADE",
-            self.schema, self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .expect("drop own test schema");
         self.admin.close().await;
+        self.fixture.close().await.expect("drop own database");
     }
 
     async fn count(&self) -> i64 {
@@ -178,6 +109,16 @@ impl TestDb {
             .await
             .expect("row count")
     }
+}
+
+/// Some tests hold a statement up for longer than a fixture's own pool allows.
+async fn own_pool(fixture: &TestDatabase, pool_max: u32) -> PgPool {
+    let options = fixture.pool().connect_options().as_ref().clone();
+    PgPoolOptions::new()
+        .max_connections(pool_max)
+        .connect_with(options.options([("statement_timeout", "0")]))
+        .await
+        .expect("pool on the test's own database")
 }
 
 fn checkpoint(id: &str, seq: u64, url: &str) -> GatewaySession {
