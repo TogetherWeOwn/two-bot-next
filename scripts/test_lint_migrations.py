@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPT_DIR.parent
@@ -63,6 +64,31 @@ def sha256(data):
 
 
 class PlantedRulesTests(unittest.TestCase):
+    def test_comment_text_is_not_concurrent_ddl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rel = "crates/cutover/migrations/0001_note.sql"
+            file = root / rel
+            file.parent.mkdir(parents=True)
+            note = "COMMENT ON TABLE events IS 'Use CREATE INDEX CONCURRENTLY';"
+            file.write_text(note)
+            self.assertEqual(linter.check_large_table_indexes([rel], root), [])
+            file.write_text(note + " CREATE INDEX CONCURRENTLY i ON events (id);")
+            self.assertTrue(linter.check_large_table_indexes([rel], root))
+
+    def test_unverified_local_squawk_is_never_executed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RUNNER_TEMP=tmp, SQUAWK_BIN=""):
+            binary = Path(tmp) / "local"
+            binary.write_text("wrong checksum")
+            with patch.object(shutil, "which", return_value=str(binary)), patch.object(subprocess, "run") as run:
+                run.return_value.returncode = 1
+                with self.assertRaises(linter.LintError):
+                    linter.resolve_squawk()
+                self.assertEqual([call.args[0][0] for call in run.call_args_list], ["curl"])
+                os.environ["SQUAWK_BIN"] = str(binary)
+                with self.assertRaises(linter.LintError):
+                    linter.resolve_squawk()
+
     def test_every_kept_squawk_rule_refuses_its_planted_case_under_five_seconds(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -406,6 +432,13 @@ class UnappliedDefinitionTests(unittest.TestCase):
         for sql in accepted:
             with self.subTest(accepted=sql):
                 self.assertEqual(self.gaps(before, after, sql), [])
+
+    def test_view_comments_follow_removal_and_retirement(self):
+        view = "CREATE VIEW web_v1.upcoming AS SELECT 1 AS id;"
+        before = view + "COMMENT ON VIEW web_v1.upcoming IS 'Current';"
+        self.check(before, view, refused=["SELECT 1;", "COMMENT ON VIEW web_v1.upcoming IS 'NULL';"],
+                   accepted=["COMMENT ON VIEW web_v1.upcoming IS NULL;"])
+        self.check(before, "", refused=["DROP VIEW web_v1.other;"], accepted=["DROP VIEW web_v1.upcoming;"])
 
     def test_a_replacement_that_may_not_run_is_refused(self):
         self.check(
