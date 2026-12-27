@@ -322,7 +322,7 @@ impl Rollback {
         assert_eq!(rows(self.live.pool()).await, rows(self.target.pool()).await);
     }
 
-    async fn back_up_what_is_stored(&mut self) {
+    async fn dump_live(&mut self) {
         self.cut = sqlx::query_scalar(
             "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
         )
@@ -331,6 +331,10 @@ impl Rollback {
         .unwrap();
         let _ = std::fs::remove_file(&self.backup);
         dump(self.live.pool(), &self.backup).await.unwrap();
+    }
+
+    async fn back_up_what_is_stored(&mut self) {
+        self.dump_live().await;
         restore(self.target.pool(), &self.backup).await.unwrap();
     }
 
@@ -366,11 +370,13 @@ impl Rollback {
             {
                 tokio::task::yield_now().await;
             }
-            self.back_up_what_is_stored().await;
+            // The dump fixes the snapshot. Restoring it does not need to block the writer.
+            self.dump_live().await;
             hold.rollback().await.unwrap();
         };
         let (written, ()) = tokio::join!(write, backup);
         written.unwrap();
+        restore(self.target.pool(), &self.backup).await.unwrap();
     }
 
     /// The export for a rollback to the backup, as `docs/rollback-delta.md` says.
@@ -1307,15 +1313,21 @@ async fn a_restore_keeps_only_the_messages_that_wait_for_the_same_row() {
 async fn waiting_messages_keep_the_export_limit() {
     let (run, _, note) = waits_before_the_backup([1, 2, 4], 3, Path::Funnel).await;
     let live = run.live.pool();
-    sqlx::query(
-        "INSERT INTO backfill_cursors
-         SELECT $1 || n, 'channel:3', $2::timestamptz - interval '1 minute' FROM generate_series(1, 50000) AS n",
-    )
-    .bind(note["family"].as_str().unwrap())
-    .bind(&run.cut)
-    .execute(live)
-    .await
-    .unwrap();
+    // Keep fixture setup below the per-statement deadline even on a busy runner.
+    for first in (1..=50_000_i32).step_by(5_000) {
+        sqlx::query(
+            "INSERT INTO backfill_cursors
+             SELECT $1 || n, 'channel:3', $2::timestamptz - interval '1 minute'
+             FROM generate_series($3::int, $4::int) AS n",
+        )
+        .bind(note["family"].as_str().unwrap())
+        .bind(&run.cut)
+        .bind(first)
+        .bind(first + 4_999)
+        .execute(live)
+        .await
+        .unwrap();
+    }
     let since = ["--since", &run.cut].map(str::to_owned);
     let count = |output: &std::process::Output| {
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
