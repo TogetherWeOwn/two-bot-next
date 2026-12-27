@@ -12,7 +12,6 @@
 //! keeps its claim, and a restarted bot does not wait for a lease to end.
 
 use std::fmt;
-use std::future::Future;
 
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{

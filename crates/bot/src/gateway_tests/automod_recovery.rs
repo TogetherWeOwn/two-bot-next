@@ -83,6 +83,13 @@ fn answer(world: &mut World, request: &RestRequest) -> ScriptedResponse {
         .any(|id| call == format!("DELETE /channels/{CHANNEL}/messages/{id}"))
     {
         ScriptedResponse::status(204)
+    } else if let Some(id) = OTHER_MESSAGES
+        .iter()
+        .find(|id| call == format!("GET /channels/{CHANNEL}/messages/{id}"))
+    {
+        let mut other = world.message.clone().expect("message before the replay");
+        other["id"] = json!(id);
+        ScriptedResponse::json(200, other)
     } else if call == format!("PATCH /guilds/{STAGING_GUILD_ID}/members/{AUTHOR}") {
         ScriptedResponse::json(200, json!({"user": {"id": AUTHOR}}))
     } else if call == format!("GET {path}") {
