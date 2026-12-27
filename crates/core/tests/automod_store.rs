@@ -355,6 +355,14 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     let second = store.claim(&matched_key);
     let second = tokio::time::timeout(std::time::Duration::from_secs(1), second).await;
     assert!(matches!(second.unwrap().unwrap(), ClaimResult::InFlight));
+    // Its owner died, so there is nothing to wait for either.
+    drop(matching);
+    let taken = tokio::time::timeout(std::time::Duration::from_secs(1), store.claim(&matched_key));
+    let ClaimResult::Recovered(recovered, Some(decision)) = taken.await.unwrap().unwrap() else {
+        panic!("the next bot takes over the claim and its match")
+    };
+    assert_eq!(decision.subject, subject("matched"));
+    drop(recovered);
 
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM automod_processed_messages")
         .fetch_one(&pool)

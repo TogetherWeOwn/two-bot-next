@@ -169,7 +169,7 @@ async fn rank_writes_after_a_mid_scan_cutoff_appear_in_rollback_delta() {
         cutoff
     };
     let (_, cutoff) = tokio::join!(tick(Kind::Rank, &db, &client, &lane), during_scan);
-    let delta = report(db.pool(), &cutoff).await.unwrap();
+    let delta = report(db.pool(), cutoff.as_str()).await.unwrap();
     let counts = [
         "rank_snapshots",
         "member_ranks",
@@ -193,7 +193,7 @@ async fn rank_writes_after_a_mid_scan_cutoff_appear_in_rollback_delta() {
     tick(Kind::Counter, &db, &client, &lane).await;
     for (since, expected) in [(cutoff, 2), (after, 0)] {
         let mut ranks = 0;
-        export_delta(db.pool(), &since, &mut |line| {
+        export_delta(db.pool(), since.as_str(), &mut |line| {
             if serde_json::from_str::<Value>(&line).unwrap()["table"] == "rank_snapshots" {
                 ranks += 1;
             }
