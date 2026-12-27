@@ -42,7 +42,7 @@ export interface MusicEnv extends LyricsEnv {
 
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
 type Lease = { identity: number; epoch: number } | { busy: string[] };
-type Start = { user: string; until: number; checkedIdentity: number | undefined };
+type Start = Pick<Press, "user" | "until">;
 type AutoplayTurn = { identity: number; epoch: number; attempt: string; expires: number };
 type Resume = { identity: number; epoch: number; channel: string; state: string; ended: number };
 export const RESUME_SETTLE_MS = 3_000;
@@ -290,6 +290,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     ];
   }
 
+  /** After a pool reduction the room's expired slot still needs stopping, but cannot serve the room. */
+  #firstPlayer(channel: string): number {
+    const pool = poolSize(this.env);
+    return this.#candidates(channel).find((slot) => slot.identity <= pool)?.identity ?? 1;
+  }
+
   lease(guild: string, channel: string, start: Start): Promise<Lease | { refused: 403 | 408 | 503 }>;
   lease(guild: string, channel: string): Promise<Lease>;
   async lease(guild: string, channel: string, start?: Start) {
@@ -300,8 +306,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     for (const slot of this.#candidates(channel)) {
       const same = slot.channel === channel;
       if (same && slot.expires! > now && slot.stopping === 0) return { identity: slot.identity, epoch: slot.epoch };
-      // A lookup or a failed stop can change which player is free. Check that player before claiming its slot.
-      if (start && start.checkedIdentity !== slot.identity) {
+      // The member can move or lose access during lookup even if the same player is still free.
+      const inPool = slot.identity <= pool;
+      if (start && inPool) {
         const refused = await this.#startRefusal(slot.identity, channel, { guild, ...start });
         if (refused) return { refused };
         if (start.until <= Date.now()) return { refused: 408 as const };
@@ -312,7 +319,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
       const held = this.#held(channel, pool);
       if (held) return held;
-      if (slot.identity > pool) continue;
+      if (!inPool) continue;
       const [taken] = this.#rows<Slot>(
         "UPDATE slots SET epoch = epoch + 1, channel = ?, expires = ? WHERE identity = ? AND epoch = ? AND expires IS NULL AND stopping = 0 RETURNING *",
         channel, Date.now() + LEASE_MS, slot.identity, slot.epoch,
@@ -644,8 +651,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (channel === undefined) return UNAVAILABLE;
     if (channel === null) return NOT_IN_VOICE;
     // The card owner found the member's room. Only its serving player can confirm access there.
-    const checkedIdentity = this.#candidates(channel)[0]?.identity ?? 1;
-    const refused = await this.#startRefusal(checkedIdentity, channel, press, press.identity);
+    const refused = await this.#startRefusal(this.#firstPlayer(channel), channel, press, press.identity);
     if (refused) return refused === 403 ? notPermitted(channel) : UNAVAILABLE;
     if (action === "autoplay" && !(BigInt(press.permissions) & (ADMINISTRATOR | MANAGE_GUILD))) return STAFF_ONLY;
     const recovering = action === "restore" && this.#waiting(channel);
@@ -660,7 +666,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     let settleStart: ((started: boolean) => Promise<void>) | undefined;
     try {
       await this.#restoreFirst(channel, Math.min(press.until, Date.now() + RESTORE_WAIT_MS));
-      const grant = await this.lease(press.guild, channel, { user: press.user, until: press.until, checkedIdentity });
+      const grant = await this.lease(press.guild, channel, { user: press.user, until: press.until });
       if ("refused" in grant) refusal = grant.refused === 403 ? notPermitted(channel) : UNAVAILABLE;
       else if ("busy" in grant) refusal = BUSY;
       else {
@@ -795,10 +801,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     try {
       // Refuse before a player, a saved queue or a live request is spent. MusicBot asks again once the player is up.
       const playing = this.#rows("SELECT identity FROM slots WHERE channel = ?", channel).length > 0;
-      const checkedIdentity = live || !playing ? this.#candidates(channel)[0]?.identity ?? 1 : undefined;
-      const start = { user: member, until: expires, checkedIdentity };
-      if (checkedIdentity) {
-        const refused = await this.#startRefusal(checkedIdentity, channel, { guild, ...start });
+      const start = { user: member, until: expires };
+      if (live || !playing) {
+        const refused = await this.#startRefusal(this.#firstPlayer(channel), channel, { guild, ...start });
         if (refused) return startRefusal(refused);
       }
       let duration: number | undefined;

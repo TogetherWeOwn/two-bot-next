@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { allow, deny, type Discord } from "./fixtures/music-discord.ts";
 import { musicRooms } from "./fixtures/music-rooms.ts";
-import { notListening, notPermitted, UNAVAILABLE } from "../src/music/guild.ts";
+import { LEASE_MS, type MusicEnv, notListening, notPermitted, UNAVAILABLE } from "../src/music/guild.ts";
 
 const GUILD = "100000000000000001";
 const [LOUNGE, TEMPORARY, RESTRICTED, OUTSIDE] = ["200000000000000001", "200000000000000002", "200000000000000003", "900000000000000001"];
@@ -146,6 +146,31 @@ test("ended cards use the free player's access and leave it free on refusal", as
       }
     });
   }
+});
+
+test("after a pool reduction a room can play immediately when its retired player's lease expires", async (t) => {
+  const sim = musicRooms(t, server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY }), SAMPLES);
+  assert.equal(await sim.play(MEMBER, LOUNGE, ONE), 204);
+  assert.equal(await sim.play(OTHER, TEMPORARY, TWO), 204);
+  await sim.bots.get(1)!.exit(0);
+  const { env } = sim.music as unknown as { env: MusicEnv };
+  env.MUSIC_POOL_SIZE = "1";
+  delete env.MUSIC_BOT_TOKEN_2;
+  sim.time.now += LEASE_MS;
+
+  assert.equal(await sim.play(OTHER, TEMPORARY, THREE), 204);
+  assert.equal(sim.rooms()[TEMPORARY]?.identity, 1);
+  assert.deepEqual(sim.hears(OTHER), [THREE]);
+});
+
+test("losing Connect during lookup leaves the only player free for another room", async (t) => {
+  const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY });
+  const sim = musicRooms(t, discord, SAMPLES, 1);
+  sim.hooks.reading = async () => { discord.overwrites![LOUNGE] = [deny(MEMBER, 1, 1n << 20n)]; };
+  assert.equal(await sim.play(MEMBER, LOUNGE, ONE), 403);
+  assert.equal(await sim.play(OTHER, TEMPORARY, TWO), 204);
+  assert.deepEqual(sim.launches, [TEMPORARY]);
+  assert.deepEqual(sim.hears(OTHER), [TWO]);
 });
 
 test("a player selected during lookup must be able to check the room before taking a slot", async (t) => {
