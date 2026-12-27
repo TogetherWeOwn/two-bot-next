@@ -1,24 +1,7 @@
 name: Deploy production
 
-# Every merge to main that changes more than tests deploys production. This is the whole path: no staging
-# soak, no reviewer, no SHA input. It follows t3code's deploy-relay.yml.
-# A workflow_dispatch from main redeploys main; to undo a change, merge a revert.
+# A maintainer starts this for the head of main; a merge does not. To undo a change, merge a revert and start it again.
 on:
-  push:
-    branches:
-      - main
-    # A push that changes only these files deploys nothing: the bot image does not contain them. The rerun check below
-    # reads this list too.
-    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
-    # deploy or a manual run.
-    paths-ignore:
-      - crates/*/tests/**
-      - .github/workflows/deploy-production.yml
-      - docs/production-deploy.md
-      - scripts/ci/test_workflows.py
-      - scripts/test-deploy-production.py
-      - wrangler/scripts/music-deploy.py
-      - wrangler/scripts/test-music-deploy.py
   workflow_dispatch:
 
 permissions:
@@ -36,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      checks: read
       contents: read
       deployments: read
     outputs:
@@ -46,6 +30,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-gate.sh
 
       - name: Compare migrations with the live revision
         id: detect
@@ -193,6 +182,7 @@ jobs:
     outputs:
       snapshot: ${{ steps.snapshot_artifact.outputs.name }}
     permissions:
+      checks: read
       contents: read
       deployments: write
       statuses: write
@@ -211,21 +201,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Refuse a rerun that main has moved past
+      # `changes` checked the commit before the migrations, and a merge since then must not stop this job. A rerun can come
+      # much later, so it checks again.
+      - name: Check the release commit
         if: github.run_attempt != '1'
         working-directory: .
-        run: |
-          set -euo pipefail
-          git fetch --quiet --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" refs/heads/main
-          # The newest workflow decides which pushes start a run, so its list counts.
-          ignored=$(git show FETCH_HEAD:.github/workflows/deploy-production.yml |
-            sed -n '/^    paths-ignore:$/,/^  [^ ]/s/^      - \(.*\)$/:(exclude,glob)\1/p')
-          [ -n "$ignored" ] || { echo "::error::no paths-ignore on main"; exit 1; }
-          mapfile -t ignored <<< "$ignored"
-          if ! git diff --quiet --no-renames "$SHA" FETCH_HEAD -- . "${ignored[@]}"; then
-            echo "::error::main ($(git rev-parse FETCH_HEAD)) has changes to deploy after $SHA; merge or dispatch the newer commit instead"
-            exit 1
-          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-gate.sh
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

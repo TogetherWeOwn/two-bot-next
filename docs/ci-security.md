@@ -75,9 +75,10 @@ that plan, since staging deploys now come from `deploy-preview.yml` and
 
 ## Production route
 
-`deploy-production.yml` is the one live deployment workflow, and every merge
-to `main` runs it (`push` on `main`, plus `workflow_dispatch` to redeploy
-`main`) — there is no staging-run gate, no reviewer and no SHA input. Its
+`deploy-production.yml` is the one live deployment workflow. It starts only by
+`workflow_dispatch`, and `.github/scripts/release-gate.sh` stops it unless its
+commit is the head of `main` with a green `Check`. There is no staging-run gate
+and no SHA input. Its
 `deploy` job runs in GitHub environment `production`, needs `changes` and
 `migrate_apply` (or its skip), and is scoped to this repository on
 `refs/heads/main`. `migrate_plan`/`migrate_apply` run in the

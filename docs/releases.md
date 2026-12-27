@@ -27,6 +27,6 @@ PR titles) since the previous release.
 
 ## Deploys
 
-Every merge to `main` deploys production automatically through
-`deploy-production.yml`; staging is a PR preview (label a PR `preview`). See
+A merge to `main` changes nothing in production. A maintainer starts
+`deploy-production.yml` for the head of `main`; staging is a PR preview (label a PR `preview`). See
 [production-deploy.md](production-deploy.md).

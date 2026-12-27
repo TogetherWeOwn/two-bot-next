@@ -3181,7 +3181,7 @@ A server's return cancels its cleanup only once the bot has handled it. A build 
 
 #### If the rollback is not allowed
 
-Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions normally go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list.
+Stay on a build with `0514` and go forward. Fix the fault on `main` and deploy it. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions normally go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list.
 
 If the bot does not start or does not connect, do not wait for the rules below. Follow [this section](#if-the-bot-does-not-start-or-does-not-connect) at once.
 
@@ -3363,7 +3363,7 @@ this client rejects production origins. Never roll back to an unfenced wrapper.
 - Record current deployment and known-good **Worker version + Git SHA + image**.
   Versions are not Git SHAs. Check whether migrations or resource changes make
   the old code incompatible; rollback does not rewind Postgres or DO storage.
-- Production deploys automatically on every merge to `main`
+- A maintainer starts each production deploy; a merge to `main` does not
   ([production-deploy.md](production-deploy.md)); there is no separate staging
   qualification step gating it. Rollout verification requires `/readyz` to
   return `200` for the exact build.
@@ -3540,17 +3540,16 @@ after the split.
 
 Production migrations and the production deploy are no longer separate manual
 workflows. `deploy-production.yml` runs `migrate_plan`/`migrate_apply` itself
-before `deploy`, on every merge to `main` that touches
+before `deploy`, when `main` differs from the live build in
 `crates/cutover/migrations`, `crates/store/migrations` or `migrations.lock`;
 there is no reviewed claim/apply step and no separate dispatch. See
 [production-deploy.md](production-deploy.md) for the job breakdown, the
 `/health`/`/readyz` build-identity gate and the environments/secrets table.
 
 There is no SHA or rollback dispatch input and no manual "redeploy the
-approved revision" workflow for production: merge a revert PR to undo a bad
-change (it deploys automatically like any other merge), or re-run
-`workflow_dispatch` on `deploy-production.yml` from `main` to redeploy the
-current head. A failed post-deploy readiness check rolls back the Worker
+approved revision" workflow for production: to undo a bad change, merge a
+revert PR and dispatch `deploy-production.yml` from `main`. The same dispatch
+redeploys the current head. A failed post-deploy readiness check rolls back the Worker
 version and container image automatically in the `rollback` job
 ([production-deploy.md#recovery](production-deploy.md#recovery)); no dispatch,
 input or reviewer is needed for that.

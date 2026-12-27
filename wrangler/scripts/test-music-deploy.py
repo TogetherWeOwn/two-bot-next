@@ -9,9 +9,6 @@ import importlib.util
 import io
 import json
 import os
-import re
-import subprocess
-import tempfile
 import tomllib
 import unittest
 import urllib.error
@@ -930,65 +927,19 @@ class MusicDeployTest(unittest.TestCase):
         for key in ("durable_objects", "migrations"):
             self.assertEqual(production[key], staging[key])
 
-    def test_release_needed_ships_changed_inputs_and_never_regresses(self):
+    def test_a_release_never_goes_backwards_or_ends_a_drain(self):
         old, newer = "b" * 40, "c" * 40
         cases = [
-            ("first release", None, lambda a, b: False, lambda a, b: True, True),
-            ("changed inputs", ("production", old), lambda a, b: False, lambda a, b: True, True),
-            ("unrelated merge", ("production", old), lambda a, b: False, lambda a, b: False, False),
-            ("already live", ("production", SHA), lambda a, b: True, lambda a, b: True, False),
-            ("production is newer", ("production", newer), lambda a, b: True, lambda a, b: True, False),
-            ("operator drained", ("drain", old), lambda a, b: False, lambda a, b: True, False),
+            ("first release", None, False, None),
+            ("a newer commit", ("production", old), False, None),
+            ("the live commit again", ("production", SHA), True, None),
+            ("production is newer", ("production", newer), True, "which is newer"),
+            ("operator drained", ("drain", old), False, "dispatch a production run to resume"),
         ]
-        for name, base, ancestor, changed, expected in cases:
+        for name, base, ancestor, refusal in cases:
             with self.subTest(name):
-                self.assertEqual(music.release_needed(base, SHA, ancestor, changed)[0], expected)
-
-    def test_music_changed_ignores_tests_that_do_not_reach_the_image(self):
-        with tempfile.TemporaryDirectory() as repo:
-            def git(*args):
-                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args],
-                                      cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
-
-            def commit(files):
-                for name, text in files.items():
-                    path = Path(repo, name)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(text)
-                git("add", "-A")
-                git("commit", "-qm", "merge")
-                return git("rev-parse", "HEAD")
-
-            git("init", "-qb", "main")
-            old = commit({"crates/core/src/lib.rs": "a", "crates/core/tests/it.rs": "a"})
-            self.addCleanup(os.chdir, os.getcwd())
-            os.chdir(repo)
-            for name, files, expected in (
-                ("tests", {"crates/core/tests/it.rs": "b", "crates/music-worker/tests/data/new.json": "b"}, False),
-                ("the embedded test tone", {"crates/music-audio/tests/fixtures/tone-44100.flac": "b"}, True),
-                ("a unit test file", {"crates/core/src/lib_tests.rs": "b"}, True),
-                ("tests and source", {"crates/core/tests/it.rs": "b", "crates/core/src/lib.rs": "b"}, True),
-            ):
-                with self.subTest(name):
-                    git("reset", "-q", "--hard", old)
-                    self.assertIs(music.music_changed(old, commit(files)), expected)
-            git("reset", "-q", "--hard", old)
-            git("mv", "crates/core/src/lib.rs", "crates/core/tests/lib.rs")
-            git("commit", "-qm", "merge")
-            self.assertIs(music.music_changed(old, git("rev-parse", "HEAD")), True, "source moved into tests")
-            self.assertIs(music.music_changed("0" * 40, old), True, "an unreadable comparison releases")
-
-    def test_tests_that_the_music_image_embeds_stay_release_inputs(self):
-        root = HERE.parents[1]
-        crates = [root / item for item in music.RELEASE_INPUTS if item.startswith("crates/")]
-        for source in (path for crate in crates for path in (crate / "src").rglob("*.rs")):
-            text = source.read_text().split("#[cfg(test)]")[0]
-            if "tests" in source.stem or "tests" in source.parts:
-                continue
-            for target in re.findall(r'(?:include\w*!\(|#\[path = )"([^"]*tests/[^"]*)"', text):
-                relative = Path(os.path.normpath(source.parent / target)).relative_to(root).as_posix()
-                excluded = [item for item in music.RELEASE_TESTS if relative.startswith(item.removeprefix(":(exclude)"))]
-                self.assertEqual(excluded, [], f"{source} embeds {relative}")
+                reason = music.backwards(base, SHA, lambda a, b: ancestor)
+                self.assertIn(refusal, reason) if refusal else self.assertIsNone(reason)
 
     def test_a_release_run_proves_its_own_staging_upload_and_later_ones(self):
         release = run(display_title=f"music release {SHA}", status="in_progress", conclusion=None)
@@ -1015,36 +966,6 @@ class MusicDeployTest(unittest.TestCase):
             self.assertEqual(music.last_release(REPO), ("drain", "2" * 40))
         with mock.patch.object(music.subprocess, "run", return_value=runs((f"music staging {SHA}", "2026-12-08T05:00:00Z", 1))):
             self.assertIsNone(music.last_release(REPO))
-
-    def test_release_inputs_cover_what_the_worker_and_image_build_from(self):
-        root = HERE.parents[1]
-
-        def covered(path):
-            relative = path.relative_to(root).as_posix()
-            return any(relative == item or (item.endswith("/") and relative.startswith(item)) for item in music.RELEASE_INPUTS)
-
-        pending = [*(root / "wrangler/src/music").glob("*.ts"), root / "wrangler/src/music/index.ts"]
-        seen = set()
-        while pending:
-            source = pending.pop()
-            if source in seen:
-                continue
-            seen.add(source)
-            self.assertTrue(covered(source), f"{source} is imported by the Music Worker but is not a release input")
-            for target in re.findall(r'from "(\.[^"]+)"', source.read_text()):
-                pending.append((source.parent / target).resolve())
-        pending, crates = [root / "crates/music-worker"], set()
-        while pending:
-            crate = pending.pop()
-            if crate in crates:
-                continue
-            crates.add(crate)
-            self.assertTrue(covered(crate / "Cargo.toml"), f"{crate} builds into the Music image but is not a release input")
-            manifest = tomllib.loads((crate / "Cargo.toml").read_text())
-            for table in ("dependencies", "build-dependencies"):
-                for dependency in manifest.get(table, {}).values():
-                    if isinstance(dependency, dict) and "path" in dependency:
-                        pending.append((crate / dependency["path"]).resolve())
 
 
 if __name__ == "__main__":
