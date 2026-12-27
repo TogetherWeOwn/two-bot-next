@@ -159,38 +159,51 @@ impl Poll {
                 Ok::<_, ErrorClass>(db.pool().clone())
             })
             .await?;
-        self.guild
-            .lock()
-            .await
-            .tick(&SettingsStore::new(pool), Instant::now())
-            .await
+        self.guild.lock().await.tick(pool, Instant::now()).await
     }
 }
 
 impl GuildPoll {
-    async fn tick(&mut self, store: &SettingsStore<'_>, now: Instant) -> Result<(), ErrorClass> {
+    async fn tick(&mut self, pool: &PgPool, now: Instant) -> Result<(), ErrorClass> {
+        // Take the reads' normal table locks together. Yield the feature connection
+        // well before the 2s readiness and 2.5s admission deadlines if DDL blocks
+        // either table. The supervisor still bounds the whole poll to TIMEOUT.
+        let mut tx = loop {
+            match pool
+                .begin_with(
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+                     SET LOCAL lock_timeout = '500ms';
+                     LOCK TABLE guild_settings_revision, guild_settings IN ACCESS SHARE MODE",
+                )
+                .await
+            {
+                Ok(tx) => break tx,
+                Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("55P03") => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(_) => return Err(ErrorClass::Database),
+            }
+        };
         if let Some((checked, at)) = self
             .last_count
             .take()
             .filter(|(_, at)| now.duration_since(*at) < COUNT_INTERVAL)
         {
-            let current = store
-                .poll_revision()
+            let current = SettingsStore::poll_revision_on(&mut *tx)
                 .await
                 .map_err(|_| ErrorClass::Database)?;
             if current == checked {
+                tx.commit().await.map_err(|_| ErrorClass::Database)?;
                 self.last_count = Some((checked, at));
                 return Ok(());
             }
         }
         tracing::info!("settings_count_poll");
-        let (checked, rows) = store
-            .poll_counted_revision()
+        let (checked, rows) = SettingsStore::poll_counted_revision_on(&mut *tx)
             .await
             .map_err(|_| ErrorClass::Database)?;
         if self.writer.needs_refresh(checked.revision, rows) {
-            let snapshot = store
-                .load_snapshot()
+            let snapshot = SettingsStore::load_snapshot_in(tx)
                 .await
                 .map_err(|_| ErrorClass::Database)?;
             if let Err(reason) = validate_snapshot(&snapshot) {
@@ -198,9 +211,8 @@ impl GuildPoll {
                 return Err(ErrorClass::Configuration);
             }
             log_applied(&self.writer.publish(&snapshot));
-            if snapshot.revision != checked.revision {
-                return Ok(());
-            }
+        } else {
+            tx.commit().await.map_err(|_| ErrorClass::Database)?;
         }
         self.last_count = Some((checked, now));
         Ok(())
