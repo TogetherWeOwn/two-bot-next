@@ -1462,6 +1462,18 @@ struct RewardRole {
     permissions: String,
 }
 
+/// A partial page can show a return, but cannot confirm an absence.
+pub struct ServerPage {
+    pub ids: std::collections::HashSet<u64>,
+    pub complete: bool,
+}
+
+impl ServerPage {
+    pub fn into_complete(self) -> Option<std::collections::HashSet<u64>> {
+        self.complete.then_some(self.ids)
+    }
+}
+
 /// The S4 REST executor: paced lane + moderation lane over one transport.
 #[derive(Debug, Clone)]
 pub struct ActionExecutor {
@@ -4149,6 +4161,14 @@ impl ActionExecutor {
     /// read or is in an outage.
     /// <https://docs.discord.com/developers/resources/user#get-current-user-guilds>
     pub async fn servers(&self) -> Result<std::collections::HashSet<u64>, DiscordError> {
+        self.server_page()
+            .await?
+            .into_complete()
+            .ok_or_else(|| DiscordError::Rejected("incomplete server list".to_owned()))
+    }
+
+    /// The servers Discord listed, even when the page cannot establish the full list.
+    pub async fn server_page(&self) -> Result<ServerPage, DiscordError> {
         #[derive(serde::Deserialize)]
         struct Listed {
             id: Id<GuildMarker>,
@@ -4167,11 +4187,12 @@ impl ActionExecutor {
             .await?;
         let page = serde_json::from_slice::<Vec<Listed>>(&res.body);
         res.complete().await;
-        page.ok()
-            .filter(|page| page.len() < usize::from(PAGE))
-            .filter(|page| page.iter().all(|server| !server.unavailable))
-            .map(|page| page.iter().map(|server| server.id.get()).collect())
-            .ok_or_else(|| DiscordError::Rejected("incomplete server list".to_owned()))
+        let page = page.map_err(|_| DiscordError::Rejected("incomplete server list".to_owned()))?;
+        Ok(ServerPage {
+            complete: page.len() < usize::from(PAGE)
+                && page.iter().all(|server| !server.unavailable),
+            ids: page.iter().map(|server| server.id.get()).collect(),
+        })
     }
 
     /// One paced, bounded bootstrap read with its status: an unreadable body

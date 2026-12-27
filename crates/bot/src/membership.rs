@@ -19,7 +19,7 @@ use twilight_gateway::Event;
 use twilight_model::gateway::payload::incoming::GuildCreate;
 use two_bot_cutover::retention::Whereabouts;
 use two_bot_cutover::retention_unqueued::Unqueued;
-use two_bot_discord::ActionExecutor;
+use two_bot_discord::{executor::ServerPage, ActionExecutor};
 
 /// The bot has to be gone for this long before an answer that it is out counts. An older
 /// answer could be from before a return.
@@ -34,16 +34,16 @@ pub(crate) const LOOKUPS: Duration = ANSWER.saturating_add(QUESTIONS);
 
 /// What the bot asks Discord's API. `None` is no clear answer.
 pub(crate) trait Lookup: Send + Sync {
-    /// Every server the bot is in.
-    fn servers(&self) -> BoxFuture<'_, Option<HashSet<u64>>>;
+    /// The servers on the page Discord returned.
+    fn servers(&self) -> BoxFuture<'_, Option<ServerPage>>;
     /// Whether Discord says that the bot cannot see this server. Alone that is no proof
     /// that the bot is out of it.
     fn hidden(&self, guild: u64) -> BoxFuture<'_, Option<bool>>;
 }
 
 impl Lookup for ActionExecutor {
-    fn servers(&self) -> BoxFuture<'_, Option<HashSet<u64>>> {
-        Box::pin(async { ActionExecutor::servers(self).await.ok() })
+    fn servers(&self) -> BoxFuture<'_, Option<ServerPage>> {
+        Box::pin(async { self.server_page().await.ok() })
     }
 
     fn hidden(&self, guild: u64) -> BoxFuture<'_, Option<bool>> {
@@ -233,12 +233,16 @@ impl Membership {
             return;
         };
         let began = Instant::now();
-        let listed = timeout(ANSWER, api.servers()).await.ok().flatten();
-        {
-            let seen = &mut *self.seen();
+        let page = timeout(ANSWER, api.servers()).await.ok().flatten();
+        let listed = {
+            let mut seen = self.seen();
+            let listed = page.and_then(|page| {
+                seen.suspected.retain(|guild| !page.ids.contains(guild));
+                page.into_complete()
+            });
             seen.listed = listed.clone().unwrap_or_default();
-            seen.suspected.retain(|guild| !seen.listed.contains(guild));
-        }
+            listed
+        };
         let complete = listed
             .as_ref()
             .is_some_and(|listed| self.may_be_complete(listed, began));
@@ -355,10 +359,11 @@ impl Membership {
         let mut absent = HashSet::new();
         let mut unclear = !unqueued.complete;
         for id in &unqueued.servers {
-            let Ok(guild) = id.parse() else {
+            if !two_bot_cutover::is_snowflake(id) {
                 unclear = true;
                 continue;
-            };
+            }
+            let guild = id.parse().expect("a canonical snowflake fits in u64");
             match seen.bot_is_in(guild) {
                 Some(true) => {}
                 Some(false) => {
@@ -489,8 +494,14 @@ mod tests {
     }
 
     impl Lookup for Api {
-        fn servers(&self) -> BoxFuture<'_, Option<HashSet<u64>>> {
-            Box::pin(async { self.0.servers.lock().unwrap().clone() })
+        fn servers(&self) -> BoxFuture<'_, Option<ServerPage>> {
+            Box::pin(async {
+                let ids = self.0.servers.lock().unwrap().clone()?;
+                Some(ServerPage {
+                    ids,
+                    complete: true,
+                })
+            })
         }
 
         fn hidden(&self, guild: u64) -> BoxFuture<'_, Option<bool>> {
@@ -784,6 +795,19 @@ mod tests {
     }
 
     #[test]
+    fn invalid_stored_ids_neither_count_nor_clear_an_alert() {
+        let membership = Membership::default();
+        membership.observe(&ready(&[HERE]));
+        for id in ["0", "123", "0111111111111111111", "+111111111111111111"] {
+            for _ in 0..2 {
+                assert_eq!(missed(&membership, &[id]), None, "{id}");
+            }
+        }
+        assert_eq!(missed(&membership, &["123", OTHER]), None);
+        assert_eq!(missed(&membership, &["123", OTHER]), Some(1));
+    }
+
+    #[test]
     fn a_return_ends_a_missed_removal() {
         let membership = Membership::default();
         let back = |unavailable| {
@@ -910,6 +934,31 @@ mod tests {
                 membership.confirm_removals(true).await;
                 assert_eq!(missed(&membership, &[HERE, OTHER]), Some(2), "no return");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_list_restarts_only_the_listed_servers_count() {
+        use crate::discord_test_common::{MockRest, ScriptedResponse};
+
+        let mut full = vec![json!({"id": HERE})];
+        full.extend((1..200).map(|id| json!({"id": id.to_string()})));
+        let outage = json!([{"id": HERE}, {"id": THIRD, "unavailable": true}]);
+        for list in [outage, json!(full)] {
+            let reply = ScriptedResponse::json(200, list);
+            let rest = MockRest::start(vec![reply], ScriptedResponse::status(500)).await;
+            let membership = Membership::default();
+            membership
+                .ask(ActionExecutor::with_proxy("test".to_owned(), Some(rest.origin())).unwrap());
+            membership.observe(&ready(&[]));
+            assert_eq!(missed(&membership, &[HERE, OTHER]), None);
+            membership.disconnected();
+            membership.confirm_removals(true).await;
+            assert_eq!(inside(&membership), [false, false], "purges still wait");
+            membership.observe(&ready(&[]));
+            assert_eq!(missed(&membership, &[HERE, OTHER]), Some(1), "only OTHER");
+            assert_eq!(missed(&membership, &[HERE, OTHER]), Some(2));
+            rest.shutdown().await;
         }
     }
 
