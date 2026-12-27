@@ -46,14 +46,13 @@ pub struct FailedPost {
 }
 
 impl FailedPost {
-    /// Other calls of the bot had the send lane, or a rate limit was on. Discord did not take
-    /// the post, and it can be made later: the lane stays closed until Discord allows it.
+    /// Other calls of the bot had the send lane, or their rate limit was still on. The
+    /// post never left, and it can be made once they are done.
     #[must_use]
     pub fn had_no_turn(&self) -> bool {
         let paused = matches!(
             self.error,
-            DiscordError::RateLimited
-                | DiscordError::Guard(GuardError::AdmissionTimeout | GuardError::GlobalPaused)
+            DiscordError::Guard(GuardError::AdmissionTimeout | GuardError::GlobalPaused)
         );
         paused || self.error.is_admission_blocked()
     }

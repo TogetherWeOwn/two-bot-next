@@ -1923,6 +1923,36 @@ async fn sleep_until_ms(at: i64) {
     tokio::time::sleep(Duration::from_millis(left.max(0) as u64)).await;
 }
 
+async fn wait_for_limit(pool: &PgPool) -> Option<i64> {
+    tokio::time::timeout(POST_WAIT, async {
+        loop {
+            let limit = limit_ends_at(pool).await;
+            if limit > now_millis_for_test() {
+                return limit;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .ok()
+}
+
+#[tokio::test]
+async fn a_missing_429_hold_is_reported_promptly() {
+    fixture(|db| {
+        Box::pin(async move {
+            let discord = Discord::start(FirstPost::Rejected, Cleanup::Deleted).await;
+            let runtime = discord.production_lane_runtime(db.pool());
+            assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Held);
+            let limit = tokio::time::timeout(2 * POST_WAIT, wait_for_limit(db.pool()))
+                .await
+                .expect("still polling after a refusal");
+            assert_eq!(limit, None);
+        })
+    })
+    .await;
+}
+
 async fn a_message_during_a_limit(before_its_end: Duration, expected: ActivityOutcome) {
     fixture(move |db| {
         Box::pin(async move {
@@ -1933,11 +1963,9 @@ async fn a_message_during_a_limit(before_its_end: Duration, expected: ActivityOu
             let idle = Arc::strong_count(&runtime);
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Reposted);
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Held);
-            let mut limit = 0;
-            while limit <= now_millis_for_test() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                limit = limit_ends_at(db.pool()).await;
-            }
+            let limit = wait_for_limit(db.pool())
+                .await
+                .expect("expected a 429 hold");
             assert_own_nonces(&discord, 2);
 
             sleep_until_ms(limit - before_its_end.as_millis() as i64).await;
