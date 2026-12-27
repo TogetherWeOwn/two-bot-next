@@ -478,16 +478,16 @@ impl ContainmentPolicy {
         if let Some(burst) = assign(&reservations) {
             return Some(burst);
         }
-        if reservations.len() < 3 || reservations.len() != replaced.len() + 1 {
+        if reservations.len() != replaced.len() + 1 {
             return None;
         }
 
-        // A later window can reserve an entry the preceding pair needs to
-        // establish its full span. Work backwards to find a qualifying suffix.
+        // A spare at the start of a window can hide a later qualifying end.
+        // Work backwards so each window can release entries to its predecessor.
         let mut limit = events.len();
-        for index in (2..reservations.len()).rev() {
+        for index in (1..reservations.len()).rev() {
             let previous = reservations[index - 1].start;
-            let range = &mut reservations[index];
+            let range = &reservations[index];
             let mut weight = 0;
             let mut end = limit;
             for start in (range.start + 1..limit).rev() {
@@ -500,13 +500,16 @@ impl ContainmentPolicy {
                     && start < range.end
                     && self.fits_one_window(events[previous].0, events[start - 1].0)
                 {
-                    *range = start..end;
+                    reservations[index] = start..end;
+                    if let Some(burst) = assign(&reservations) {
+                        return Some(burst);
+                    }
                     break;
                 }
             }
-            limit = range.start;
+            limit = reservations[index].start;
         }
-        assign(&reservations)
+        None
     }
 
     fn assign_groups(
@@ -1933,6 +1936,35 @@ mod tests {
                     assert_eq!(starts, expected, "times={times:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn spare_bans_cannot_hide_a_late_fifth_ban_in_a_distinct_window() {
+        let policy = ContainmentPolicy::default();
+        // The window ending at 59 ties or outweighs the one ending at 66.
+        // Only the latter extends beyond the first burst's 60 seconds.
+        for spares in [1, 2] {
+            let mut memory = UnrecordedContainment::default();
+            let mut starts = Vec::new();
+            for second in (0..5 + spares).chain([56, 57, 58, 66, 59]) {
+                let now = if second == 59 { 128_000 } else { 67_000 };
+                let ban = event(
+                    &second.to_string(),
+                    DestructiveAction::MemberBan,
+                    second * 1_000,
+                );
+                let UnrecordedObservation::Observed(trigger) = memory.observe(&policy, ban, now)
+                else {
+                    panic!("expected fresh ban at {second}");
+                };
+                let burst = memory.burst(&policy, &trigger, &[], now);
+                if burst.heat >= policy.heat_threshold() {
+                    starts.push((second, burst.heat));
+                    memory.mark_handled(burst);
+                }
+            }
+            assert_eq!(starts, [(4, 5), (59, 5)], "spares={spares}");
         }
     }
 
