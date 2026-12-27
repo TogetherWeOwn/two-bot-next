@@ -544,6 +544,10 @@ it, and `pg_sequences` shows such a sequence as never used. The probe therefore
 reads each sequence itself and counts every id before the next one as issued. The
 login that runs its query needs `SELECT` on every sequence. `USAGE` is not enough.
 
+After upgrading, run the SQL from `--print-sequences-query` again and replace
+the JSON file you pass to `--sequences`. The probe rejects older results because
+they cannot distinguish an unused sequence from a restarted one.
+
 PostgreSQL behavior references:
 - [Serial/identity ownership discovery](https://www.postgresql.org/docs/16/functions-info.html)
 - [Transactional RESTART semantics](https://www.postgresql.org/docs/16/sql-altersequence.html)

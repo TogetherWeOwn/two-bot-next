@@ -65,13 +65,14 @@ EXCLUDED_ID_USED_OUTSIDE_DATABASE = {
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
 # allocators that exist, mirroring STANDALONE_SEQUENCES of the restore
 # (crates/core/src/backup/dump.rs). `last_value` is the last id that counts as
-# issued, or NULL while the sequence still stands at its start. It is read from the
-# sequence itself: pg_sequences also shows NULL after a rollback import or a restore,
-# which set the next id with is_called = false. information_schema would leave out
-# every table the login may not read.
+# issued, or NULL while the sequence still stands at its start. Tag direct reads
+# because older pg_sequences results also show NULL after a rollback import or a
+# restore, which set the next id with is_called = false. information_schema would
+# leave out every table the login may not read.
 SEQUENCES_QUERY = """\
 SELECT coalesce(json_agg(json_build_object(
          'table', t.table_name, 'column', t.column_name, 'sequence', t.seq,
+         'position_kind', 'last_issued',
          'last_value', CASE WHEN p.is_called THEN p.last_value
                             WHEN p.last_value <> s.start_value THEN p.last_value - s.increment_by END,
          'readable', has_sequence_privilege(t.seq, 'SELECT'))
@@ -304,6 +305,9 @@ def load_live_sequences(path):
                 or "last_value" not in row
                 or not (row["last_value"] is None or is_int(row["last_value"], low=-I64_MAX - 1))):
             raise ProbeError(f"{path} row {row!r:.80} does not match the SEQUENCES_QUERY shape")
+        if row.get("position_kind") != "last_issued":
+            raise ProbeError(f"{path} uses an incompatible sequence format. "
+                             "Run the SQL from --print-sequences-query again and replace the --sequences file.")
     if not rows:
         raise ProbeError("live query returned no sequences: wrong database, schema or role")
     return rows
