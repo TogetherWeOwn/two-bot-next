@@ -497,7 +497,8 @@ fn record_lock(guild: &str) -> String {
     format!("member_erasure:{guild}")
 }
 
-/// Let no erasure run in this server until the transaction ends. Waits for one that does.
+/// Let no [`erase_member`] run in this server until the transaction ends. Waits for one that
+/// does.
 pub(crate) async fn hold_off(tx: &mut PgConnection, guild: &str) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
         .bind(record_lock(guild))
