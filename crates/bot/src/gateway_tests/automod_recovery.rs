@@ -21,6 +21,7 @@ use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 
 const CHANNEL: &str = "222222222222222222";
 const MESSAGE: &str = "666666666666666666";
+const OTHER_MESSAGES: [&str; 2] = ["666666666666666664", "666666666666666665"];
 const AUTHOR: &str = "444444444444444444";
 const BOT: &str = "999999999999999999";
 const BOT_ROLE: &str = "777777777777777777";
@@ -40,6 +41,8 @@ struct World {
     message: Option<Value>,
     author_roles: Vec<&'static str>,
     readable: bool,
+    guild_readable: bool,
+    grant_on_guild_read: Option<&'static str>,
     /// Take this request, but answer it only after the delay.
     held: Option<(String, Duration)>,
 }
@@ -75,6 +78,13 @@ fn answer(world: &mut World, request: &RestRequest) -> ScriptedResponse {
             Some(_) => ScriptedResponse::status(204),
             None => missing(10008),
         }
+    } else if OTHER_MESSAGES
+        .iter()
+        .any(|id| call == format!("DELETE /channels/{CHANNEL}/messages/{id}"))
+    {
+        ScriptedResponse::status(204)
+    } else if call == format!("PATCH /guilds/{STAGING_GUILD_ID}/members/{AUTHOR}") {
+        ScriptedResponse::json(200, json!({"user": {"id": AUTHOR}}))
     } else if call == format!("GET {path}") {
         match &world.message {
             _ if !world.readable => {
@@ -84,6 +94,15 @@ fn answer(world: &mut World, request: &RestRequest) -> ScriptedResponse {
             None => missing(10008),
         }
     } else if call == guild {
+        if !world.guild_readable {
+            return ScriptedResponse::json(
+                403,
+                json!({"code": 50001, "message": "Missing Access"}),
+            );
+        }
+        if let Some(role) = world.grant_on_guild_read.take() {
+            world.author_roles.push(role);
+        }
         let role = |id, position, permissions: &str| json!({"id": id, "position": position, "permissions": permissions});
         ScriptedResponse::json(
             200,
@@ -132,6 +151,8 @@ impl Bench {
             message: Some(message(content)),
             author_roles: vec![],
             readable: true,
+            guild_readable: true,
+            grant_on_guild_read: None,
             held: None,
         }));
         let state = Arc::clone(&world);
@@ -253,6 +274,15 @@ fn created(content: &str) -> MessageDelivery {
         .unwrap()
         .unwrap();
     two_bot_discord::automod::event_to_automod(&event.into(), 1_790_726_400_000).unwrap()
+}
+
+async fn two_more(worker: &ProductionAutomod, content: &str) {
+    for id in OTHER_MESSAGES {
+        let mut delivery = created(content);
+        delivery.message_id = id.into();
+        delivery.snapshot.as_mut().unwrap().message_id = id.into();
+        worker.process(delivery, AT).await;
+    }
 }
 
 fn edited() -> MessageDelivery {
@@ -668,6 +698,113 @@ async fn recovery_acts_on_what_discord_says_now() {
         }
     }
     assert!(wrong.is_empty(), "wrong after a change: {wrong:#?}");
+}
+
+#[tokio::test]
+async fn recovery_rechecks_after_a_failed_target_read() {
+    for clean in [true, false] {
+        let bench = Bench::new("blocked").await;
+        bench.abandon(created("blocked"), DECIDES).await;
+        bench.change(|world| world.guild_readable = false);
+        bench.worker().await.process(created("blocked"), AT).await;
+        assert_eq!(
+            (
+                bench.deletes(),
+                bench.violations().await,
+                bench.settled().await
+            ),
+            (0, 0, None)
+        );
+        bench.change(|world| {
+            world.guild_readable = true;
+            if clean {
+                edit(world, "fine");
+            } else {
+                world.author_roles.push(BYPASS_ROLE);
+            }
+        });
+        bench.worker().await.process(created("blocked"), AT).await;
+        assert_eq!(
+            (
+                bench.deletes(),
+                bench.violations().await,
+                bench.settled().await
+            ),
+            (0, 0, Some(CompletionKind::AlreadyProcessed))
+        );
+        bench.close().await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_honors_bypass_granted_during_target_resolution() {
+    let bench = Bench::new("blocked").await;
+    bench.abandon(created("blocked"), DECIDES).await;
+    bench.change(|world| world.grant_on_guild_read = Some(BYPASS_ROLE));
+    bench.worker().await.process(created("blocked"), AT).await;
+    assert_eq!(
+        (
+            bench.deletes(),
+            bench.violations().await,
+            bench.settled().await
+        ),
+        (0, 0, Some(CompletionKind::AlreadyProcessed))
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn recovery_keeps_the_first_sanction_after_two_later_violations() {
+    let bench = Bench::new("blocked").await;
+    bench.abandon(created("blocked"), STARTS).await;
+    let worker = bench.worker().await;
+    two_more(&worker, "blocked").await;
+    let first = worker.process(created("blocked"), AT).await;
+    let timeouts = bench
+        .rest
+        .requests()
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .count();
+    assert_eq!(
+        (bench.deletes(), bench.violations().await, timeouts),
+        (3, 3, 1)
+    );
+    assert!(
+        matches!(first.outcome, ActivationOutcome::Completed(receipt) if receipt.outcome == CompletionKind::Deleted)
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn recovery_remembers_a_repeat_interrupted_before_preservation() {
+    use two_bot_core::automod_runtime::FunnelDisposition;
+    let bench = Bench::new("echo").await;
+    let worker = bench.worker().await;
+    two_more(&worker, "echo").await;
+    bench
+        .crash_point(DECIDES, "pg_terminate_backend(pg_backend_pid())")
+        .await;
+    let lost = worker.process(created("echo"), AT).await;
+    assert!(matches!(lost.outcome, ActivationOutcome::Retained(_)));
+    bench.clear_crash_point().await;
+    drop(worker);
+    let replay = bench.worker().await.process(created("echo"), AT).await;
+    assert_eq!(
+        (
+            replay.disposition,
+            bench.deletes(),
+            bench.violations().await,
+            bench.settled().await
+        ),
+        (
+            FunnelDisposition::CaptureOnly,
+            1,
+            1,
+            Some(CompletionKind::Deleted)
+        )
+    );
+    bench.close().await;
 }
 
 /// The first match of a message is the one that acts. An edit that matches

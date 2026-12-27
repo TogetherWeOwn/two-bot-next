@@ -52,6 +52,16 @@ impl fmt::Debug for DeliveryClaim {
     }
 }
 
+// The token is <lock>.<nonce>[:repeat][/count]. The owner holds everything
+// before '/'. Counting appends the original sanction step in the same commit.
+// Neither piece of recovery evidence contains content or a content digest.
+const REPEAT: &str = ":repeat";
+
+fn owner_token(lock: i64, repeated: bool) -> String {
+    let tag = if repeated { REPEAT } else { "" };
+    format!("{lock}.{:032x}{tag}", rand::random::<u128>())
+}
+
 /// The advisory lock key that a claim token names. Tokens from before owners
 /// held a lock name none, and their claims are never taken over.
 fn lock_key(token: &str) -> Option<i64> {
@@ -80,7 +90,10 @@ impl From<ClaimResult> for LedgerClaim<DeliveryClaim> {
             ClaimResult::InFlight => Self::InFlight,
             ClaimResult::Replayed(outcome) => Self::Replayed(outcome),
             ClaimResult::Preserved(claim, matched) => Self::Preserved(claim, matched),
-            ClaimResult::Recovered(claim, matched) => Self::Recovered(claim, matched),
+            ClaimResult::Recovered(claim, matched) => {
+                let repeated = claim.token.expose().ends_with(REPEAT);
+                Self::Recovered(claim, matched, repeated)
+            }
         }
     }
 }
@@ -96,6 +109,16 @@ impl AutomodClaimLedger for AutomodStore {
         key: &DeliveryKey,
     ) -> Result<LedgerClaim<DeliveryClaim>, sqlx::Error> {
         self.claim(key).await.map(LedgerClaim::from)
+    }
+
+    async fn ledger_claim_with_repeat(
+        &self,
+        key: &DeliveryKey,
+        repeated: bool,
+    ) -> Result<LedgerClaim<DeliveryClaim>, sqlx::Error> {
+        self.claim_with_repeat(key, repeated)
+            .await
+            .map(LedgerClaim::from)
     }
 
     fn ledger_preserve(
@@ -159,9 +182,17 @@ impl AutomodStore {
     }
 
     pub async fn claim(&self, key: &DeliveryKey) -> Result<ClaimResult, sqlx::Error> {
+        self.claim_with_repeat(key, false).await
+    }
+
+    async fn claim_with_repeat(
+        &self,
+        key: &DeliveryKey,
+        repeated: bool,
+    ) -> Result<ClaimResult, sqlx::Error> {
         // Lock first: a row must never be visible before its owner's lock.
         let lock = rand::random::<i64>();
-        let token = format!("{lock}.{:032x}", rand::random::<u128>());
+        let token = owner_token(lock, repeated);
         let mut hold = PgAdvisoryLock::with_key(PgAdvisoryLockKey::BigInt(lock))
             .acquire(self.pool.acquire().await?)
             .await?;
@@ -248,6 +279,8 @@ impl AutomodStore {
         // Rotate ownership of a claim that its owner released, or whose owner
         // is gone. Only one retry wins; losers stay InFlight. Once a mutation
         // has started its outcome is unknown, so nobody takes the claim over.
+        let (owner, count) = previous.split_at(previous.find('/').unwrap_or(previous.len()));
+        let token = owner_token(lock, owner.ends_with(REPEAT));
         let rotated = sqlx::query(
             "UPDATE automod_delivery_claims
              SET claim_token = $6, released = FALSE
@@ -261,7 +294,7 @@ impl AutomodStore {
         .bind(key.kind_name())
         .bind(key.dry_run)
         .bind(&key.request_hash)
-        .bind(&token)
+        .bind(format!("{token}{count}"))
         .bind(&previous)
         .bind(lock_key(&previous))
         .execute(&mut *hold)
@@ -348,7 +381,7 @@ impl AutomodStore {
     pub async fn mark_mutation_started(&self, claim: &DeliveryClaim) -> Result<bool, sqlx::Error> {
         let query = sqlx::query(
             "UPDATE automod_delivery_claims SET mutation_started = TRUE
-             WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3
+             WHERE split_part(claim_token, '/', 1) = $1 AND guild_id = $2 AND message_id = $3
                AND result_json IS NULL AND mutation_started = FALSE AND dry_run = FALSE
                AND released = FALSE",
         )
@@ -376,7 +409,7 @@ impl AutomodStore {
         }
         let query = sqlx::query(
             "UPDATE automod_delivery_claims SET result_json = $1, completed_at = CURRENT_TIMESTAMP
-             WHERE claim_token = $2 AND guild_id = $3 AND message_id = $4 AND result_json IS NULL
+             WHERE split_part(claim_token, '/', 1) = $2 AND guild_id = $3 AND message_id = $4 AND result_json IS NULL
                AND released = FALSE",
         )
         .bind(sqlx::types::Json(outcome))
@@ -451,36 +484,44 @@ impl AutomodStore {
             Some(owner) => owner.begin().await?,
             None => self.pool.begin().await?,
         };
-        let active: Option<(bool, bool, bool, bool)> = sqlx::query_as(
-            "SELECT mutation_started, counted, result_json IS NOT NULL, released
+        let active: Option<Option<i32>> = sqlx::query_scalar(
+            "SELECT CASE WHEN counted THEN split_part(claim_token, '/', 2)::int END
              FROM automod_delivery_claims
-             WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3 FOR UPDATE",
+             WHERE split_part(claim_token, '/', 1) = $1 AND guild_id = $2 AND message_id = $3
+               AND NOT mutation_started AND result_json IS NULL AND NOT released
+               AND (NOT counted OR EXISTS (
+                   SELECT 1 FROM automod_processed_messages
+                   WHERE guild_id = $2 AND message_id = $3 AND user_id = $4
+               )) FOR UPDATE",
         )
         .bind(claim.token.expose())
         .bind(&subject.guild_id)
         .bind(&subject.message_id)
+        .bind(&subject.author_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((false, counted, false, false)) = active else {
+        let Some(counted) = active else {
             return Err(sqlx::Error::InvalidArgument(
                 "violation requires an active unmutated claim".into(),
             ));
         };
-        if counted {
+        if let Some(count) = counted {
             return Ok(ViolationRecord {
-                count: existing_count(&mut tx, subject).await? as u64,
+                count: count as u64,
                 inserted: true,
             });
         }
         let violation = count_violation(&mut tx, subject, filter, at_iso).await?;
         sqlx::query(
-            "UPDATE automod_delivery_claims SET counted = $4
+            "UPDATE automod_delivery_claims SET counted = $4,
+                claim_token = CASE WHEN $4 THEN claim_token || '/' || $5::int ELSE claim_token END
              WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3",
         )
         .bind(claim.token.expose())
         .bind(&subject.guild_id)
         .bind(&subject.message_id)
         .bind(violation.inserted)
+        .bind(violation.count as i32)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
