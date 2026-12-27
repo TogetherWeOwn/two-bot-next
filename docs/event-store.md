@@ -214,9 +214,10 @@ ever opted out or asked for deletion.
 
 ### Poll votes waiting when the bot stops
 
-Votes wait in memory for the next ordinary checkpoint, for five seconds after the
-first one, or until 128 wait. A presence update does not save them. Rows and resume
-cursor commit together, so the saved cursor never passes a vote that still waits.
+Votes wait in memory until the next ordinary checkpoint, the 128th vote or
+five seconds after the first vote, whichever comes first. A presence update
+normally leaves votes waiting. Rows and the resume cursor commit together, so
+the saved cursor never passes a vote that still waits.
 
 Stopping does not save the votes that still wait. A clean stop only finishes the
 saves already queued, for up to 30 seconds. The next start decides what happens
@@ -224,22 +225,24 @@ to the rest:
 
 | Next start | Votes that were not saved |
 | --- | --- |
-| Discord accepts the RESUME | Discord sends them again and each is stored once. `event_time` is then the time of the replay. |
+| Discord accepts the RESUME | The bot stores each eligible vote once if Discord replays it before the first `RESUMED`. `event_time` is when the bot receives the replayed vote. |
 | Fresh IDENTIFY | **Lost.** The new session does not replay the old one, and `two_bot_gateway_missed_events_total` does not count them. |
 
 The bot starts with a fresh IDENTIFY when it has no usable checkpoint, when the
 checkpoint was last refreshed more than 15 minutes ago, or when the one-shot
 directive is armed. It also does so when Discord refuses the RESUME.
 
-Two cases lose votes even after an accepted RESUME, and the counter misses these too:
+The counter also misses two kinds of loss after an accepted RESUME.
 
-- **Every restart.** A new process does not know which servers the bot is in, and only a
-  new session lists them. So once the replay is saved, the bot drops the resumed
-  connection and sends IDENTIFY. Votes cast between the end of the replay and the new
-  session are lost.
+- **Every restart.** A new process needs a new session to learn which servers the
+  bot is in. Once the bot commits the first `RESUMED`, it drops the connection and
+  sends IDENTIFY. If Discord replays a `RESUMED` from an earlier start, the bot
+  loses the remaining votes in the replay. Votes cast between the first
+  `RESUMED` and the new session are also lost.
 - **A changed record.** If an erasure, a restore or an import changed the record, the bot
   passes over replayed events that name anyone without a `members` row, and the cursor
-  moves past them.
+  moves past them. When the bot skips a presence update this way, it immediately
+  queues a save of the waiting votes and that update's cursor.
 
 When the next start does not resume, three groups of votes are lost:
 
