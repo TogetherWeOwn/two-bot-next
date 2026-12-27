@@ -236,9 +236,9 @@ struct StickyWait {
     running_reposts: usize,
 }
 
-enum StickyRetry {
-    Busy,
-    RateLimited,
+struct StickyRetry {
+    attempt: u64,
+    rate_limited: bool,
 }
 
 impl StickyWait {
@@ -249,7 +249,7 @@ impl StickyWait {
     }
 
     fn cancel_rate_limit(&mut self) {
-        if matches!(self.retry, Some(StickyRetry::RateLimited)) {
+        if self.retry.as_ref().is_some_and(|retry| retry.rate_limited) {
             self.cancel_wait();
             self.retry = None;
         }
@@ -2416,10 +2416,20 @@ impl CommandRuntime {
     }
 
     fn repost_sticky_later(&self, channel: u64, message: u64, wait: Duration) {
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        self.repost_sticky_later_locked(&mut tasks, channel, message, wait);
+    }
+
+    fn repost_sticky_later_locked(
+        &self,
+        tasks: &mut DispatchTasks,
+        channel: u64,
+        message: u64,
+        wait: Duration,
+    ) {
         let Some(runtime) = self.weak_self.upgrade() else {
             return;
         };
-        let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped {
             return;
         }
@@ -2548,11 +2558,15 @@ impl CommandRuntime {
             state.is_some_and(|state| {
                 let was_retrying = state.retry.is_some();
                 // A new Discord answer supersedes the last 429. A busy lane got no answer.
-                if rate_limited {
-                    state.cancel_wait();
-                    state.retry = Some(StickyRetry::RateLimited);
-                } else if retry {
-                    state.retry.get_or_insert(StickyRetry::Busy);
+                if retry {
+                    if rate_limited {
+                        state.cancel_wait();
+                    }
+                    let prior_limit = state.retry.as_ref().is_some_and(|retry| retry.rate_limited);
+                    state.retry = Some(StickyRetry {
+                        attempt,
+                        rate_limited: rate_limited || prior_limit,
+                    });
                 } else {
                     state.cancel_rate_limit();
                     state.retry = None;
@@ -2560,9 +2574,6 @@ impl CommandRuntime {
                 was_retrying && retry
             })
         };
-        if retry {
-            self.repost_sticky_later(channel, message, POST_TIMEOUT);
-        }
         let outcome = match posted {
             Ok(message_id)
                 if message_id.parse::<u64>().is_ok_and(|id| id != 0)
@@ -2694,13 +2705,20 @@ impl CommandRuntime {
                 ActivityOutcome::Held
             }
         };
-        let newest = {
-            let tasks = self.tasks.lock().expect("command task scope");
+        {
+            let mut tasks = self.tasks.lock().expect("command task scope");
             let state = tasks.sticky_waits.get(&channel);
-            state.map(|state| state.newest_message)
-        };
-        if let Some(newest) = newest.filter(|newest| !retry && *newest > message) {
-            self.repost_sticky_later(channel, newest, next_look);
+            // The claim is released before the audit completes. A later answer or
+            // removal can replace or cancel this retry while the write is in flight.
+            let book_retry = state
+                .and_then(|state| state.retry.as_ref())
+                .is_some_and(|pending| pending.attempt == attempt);
+            let newest = state.map(|state| state.newest_message);
+            if book_retry {
+                self.repost_sticky_later_locked(&mut tasks, channel, message, POST_TIMEOUT);
+            } else if let Some(newest) = newest.filter(|newest| !retry && *newest > message) {
+                self.repost_sticky_later_locked(&mut tasks, channel, newest, next_look);
+            }
         }
         if let StickyLook::AfterRefusal(next_try) = look {
             let pause = if retry {
