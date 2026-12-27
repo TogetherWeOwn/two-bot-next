@@ -127,6 +127,7 @@ mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
+mod reaction_queue;
 mod repeat_privacy_cli;
 mod restore_drill;
 mod retention_alerts;
@@ -135,6 +136,7 @@ mod retention_error_chain_acceptance_tests;
 mod retention_jobs;
 #[cfg(test)]
 mod retention_runtime_tests;
+mod retention_unqueued;
 mod roster_watch;
 mod schedule_runtime;
 mod scheduled_jobs;
