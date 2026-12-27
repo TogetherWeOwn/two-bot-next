@@ -31,6 +31,7 @@
 //! Winners are news for 72 hours. After that, neither an undrawn giveaway nor
 //! an unsent winners post goes out until staff say so.
 
+use crate::temporal::Moment;
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Pool, Postgres};
 
@@ -1166,12 +1167,6 @@ pub async fn cancel_audited(
     Ok(row)
 }
 
-/// Millisecond epoch for the domain deadline math, clamped into `i64` so far
-/// out-of-range stamps saturate instead of wrapping the cast.
-fn epoch_ms(at: OffsetDateTime) -> i64 {
-    (at.unix_timestamp_nanos() / 1_000_000).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-}
-
 /// Pause an open giveaway, stamping `paused_at` for the resume math. Only an
 /// unclaimed `open` row pauses: a draw in flight completes first, and a
 /// paused, drawn or cancelled row (or an unknown id) returns `false` instead
@@ -1212,9 +1207,8 @@ pub async fn pause_audited(
     Ok(row.is_some())
 }
 
-/// Resume a paused giveaway: the deadline moves forward by the paused span
-/// (see [`crate::giveaway::resume_deadline_ms`]), the pause marker clears,
-/// and entries reopen. Returns the new deadline, or `None` when the giveaway
+/// Resume a paused giveaway. Move the deadline forward by the paused span,
+/// clear the pause marker and reopen entries. Returns the new deadline, or `None` when the giveaway
 /// is unknown, not paused, claimed for a draw, or the recomputed deadline is
 /// unrepresentable. The row lock serializes racing resumes and draw claims; a
 /// second resume finds `open` and reports `None`.
@@ -1250,10 +1244,11 @@ pub async fn resume_audited(
         tx.rollback().await?;
         return Ok(None);
     }
-    let paused_ms = row.paused_at.map_or(epoch_ms(now), epoch_ms);
-    let ends_ms =
-        crate::giveaway::resume_deadline_ms(epoch_ms(row.ends_at), paused_ms, epoch_ms(now));
-    let Ok(ends_at) = OffsetDateTime::from_unix_timestamp_nanos(ends_ms as i128 * 1_000_000) else {
+    let paused = Moment::from(now).elapsed_since(row.paused_at.unwrap_or(now).into());
+    let Some(ends_at) = Moment::from(row.ends_at)
+        .checked_add(paused)
+        .and_then(Moment::ceil_postgres)
+    else {
         tx.rollback().await?;
         return Ok(None);
     };
@@ -1272,8 +1267,7 @@ pub async fn resume_audited(
     Ok(Some(ends_at))
 }
 
-/// Extend an open or paused giveaway's deadline by `extra_seconds` (validated
-/// by the caller with [`crate::giveaway::extend_deadline_ms`]). Returns the
+/// Extend an open or paused giveaway's deadline by `extra_seconds`. Returns the
 /// new deadline, or `None` when the giveaway is unknown, drawn, cancelled or
 /// claimed for a draw, or the new deadline is unrepresentable.
 /// The row lock serializes racing extends against each other, draw claims and
@@ -1312,12 +1306,14 @@ pub async fn extend_audited(
         tx.rollback().await?;
         return Ok(None);
     }
-    let Ok(ends_ms) = crate::giveaway::extend_deadline_ms(epoch_ms(row.ends_at), extra_seconds)
-    else {
+    let Ok(extra) = crate::giveaway::extension(extra_seconds) else {
         tx.rollback().await?;
         return Ok(None);
     };
-    let Ok(ends_at) = OffsetDateTime::from_unix_timestamp_nanos(ends_ms as i128 * 1_000_000) else {
+    let Some(ends_at) = Moment::from(row.ends_at)
+        .checked_add(extra)
+        .and_then(Moment::ceil_postgres)
+    else {
         tx.rollback().await?;
         return Ok(None);
     };
@@ -1478,3 +1474,6 @@ mod tests {
         assert!(rendered.contains("unit-prize"), "{rendered}");
     }
 }
+
+#[cfg(test)]
+mod bug_a185280d;
