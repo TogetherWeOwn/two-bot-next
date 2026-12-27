@@ -126,18 +126,18 @@ use crate::interaction_admission::{
 
 /// Audit-log reason for retiring the previous sticky (legacy audits carry a
 /// free-text reason; kept short — `audit_reason` caps at 512 chars).
-const RETIRE_REASON: &str = "sticky re-post";
+pub(crate) const RETIRE_REASON: &str = "sticky re-post";
 /// Reason for deleting a replacement post whose claim moved on.
-const ORPHAN_REASON: &str = "sticky re-post rolled back";
+pub(crate) const ORPHAN_REASON: &str = "sticky re-post rolled back";
 /// Bounded diagnostic code logged when a re-post attempt leaves delivery
 /// uncertainty behind (the store fence stays armed — no retry until an
 /// administrator reconfigures). Fixed vocabulary; the log line carries ids
 /// and cause tokens only, never the sticky body, tokens or member content.
-const UNCERTAIN_DELIVERY_CODE: &str = "sticky_delivery_uncertain";
+pub(crate) const UNCERTAIN_DELIVERY_CODE: &str = "sticky_delivery_uncertain";
 /// Recovery next action for [`UNCERTAIN_DELIVERY_CODE`]: inspect the channel
 /// and resolve any possible orphan before explicitly resetting the sticky.
 /// Never wait out the lease or blindly resend — the fence outlives both.
-const UNCERTAIN_DELIVERY_NEXT_ACTION: &str = "inspect_channel_before_sticky_reset";
+pub(crate) const UNCERTAIN_DELIVERY_NEXT_ACTION: &str = "inspect_channel_before_sticky_reset";
 /// Reason for the `/sticky-remove` Discord cleanup delete.
 const REMOVE_REASON: &str = "sticky-remove";
 /// Safe reply when the store fails — never leak sqlx internals to Discord.

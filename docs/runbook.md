@@ -4354,6 +4354,13 @@ spool. Sticky lookup/claim DB failures skip reposting; sticky/feed command
 failures produce failure replies. Command tasks are detached **before** the
 checkpoint commits, so not every Discord effect belongs to that transaction.
 
+A scheduled message moves the channel's sticky below it without a member's message.
+The `scheduled_messages` ticker does this in the first tick that can post after the
+cooldown ends. A tick starts every 15 seconds, and a slow one delays the next.
+If Discord refuses the sticky, `automation_audit_log` gets `sticky.run` / `post_failed`
+with the reason `scheduled_repost_refused`. The ticker then waits for the next
+scheduled message. An uncertain sticky stays locked until an administrator resets it.
+
 Periodic `counter`, `rank`, `scheduled_events` and conditionally registered
 `presence_probe`, `community_scorecard`, `inactivity` jobs can fail `database`
 while the gateway component remains ready. Ordinary job failure is recorded and
@@ -4623,7 +4630,9 @@ membership reads, runs the pure draw, commits one draw row and flips to drawn, t
 the giveaway message, post the winners with seed and revealed nonce, mark
 announced). Drawn-but-unannounced rows continue from the stored row and never
 re-draw, unless they are held (see below); a stale claim with a stored draw
-skips to announce. Pause
+skips to announce. If a restart stops `/giveaway end` before the deadline or
+during a pause, the tick finishes that draw once its claim is 10 minutes old.
+Until then entries stay closed and staff read `mid-draw`. Pause
 excludes a giveaway from the due scan; resume extends the deadline by the
 paused span. Rerolls append a new draw round and leave history intact. No
 winner DMs: deferred until a DM send path exists. Staging smoke: create,
@@ -4761,7 +4770,7 @@ store-only system calls use NULL. Actions are `giveaway.pause`,
 stays NULL. No prize/body, entrant roster, seed/nonce, claim capability or raw
 database error belongs in these facts or command logs.
 
-Pause still requires an unclaimed open row. Resume locks the paused row and
+Pause still requires an unclaimed open row. Resume locks an unclaimed paused row and
 adds the nonnegative paused span before reopening entries. Extend locks an
 unclaimed open or paused row, adds the validated duration and preserves its status.
 Unknown/foreign targets, wrong states and invalid deadlines create neither a
