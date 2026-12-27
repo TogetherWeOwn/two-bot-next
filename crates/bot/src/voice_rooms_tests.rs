@@ -3707,6 +3707,23 @@ fn fixture_policy(words: &[&str]) -> AutomodPolicy {
     }
 }
 
+/// A responder with lobby controls on, whose voice replies go to `port`.
+pub(super) fn responder_with_lobby(
+    port: u16,
+    lobby: Arc<lobby_beacon::LobbyBeacons>,
+) -> VoiceResponder<impl RoomPersistence, impl RoomWrites, RoomHttp> {
+    let runtime = Arc::new(test_runtime(Trace::default()));
+    let mut guild = command_snapshot();
+    for channel in &mut guild.channels {
+        channel.guild_id = Some(Id::new(lobby.guild()));
+    }
+    assert!(runtime.publish_snapshot(lobby.guild(), guild));
+    let http = RoomHttp::for_loopback_test(port).expect("loopback transport");
+    let mut responder = VoiceResponder::new(runtime, Arc::new(http));
+    responder.lobby_beacon = Some(lobby);
+    responder
+}
+
 fn test_runtime(trace: Trace) -> VoiceRuntime<Store, Http> {
     VoiceRuntime::new(
         move || (Store::new(trace.clone()), Http::new(trace.clone())),

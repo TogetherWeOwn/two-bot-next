@@ -229,8 +229,9 @@ async fn run_schedule_phase(
 }
 
 /// Event reminders share this supervised, activation-fenced ticker, but are
-/// optional one-attempt effects. Never recycle their pre-wire audit fence,
-/// including after a definitive refusal, rendering failure or lost receipt.
+/// optional effects with one attempt per event start. Never recycle their
+/// pre-wire audit fence for a start that can still come due, including after a
+/// definitive refusal, rendering failure or lost receipt.
 async fn remind_event_attendees(
     pool: &PgPool,
     rest: &ActionExecutor,
@@ -238,7 +239,8 @@ async fn remind_event_attendees(
     clock: &impl Fn() -> u64,
 ) -> Result<(), ErrorClass> {
     use two_bot_core::event_reminder_store::{
-        begin_event_reminder_delivery_with_clock, due_event_reminders,
+        begin_event_reminder_delivery_with_clock, delete_passed_reminder_starts,
+        due_event_reminders,
     };
 
     for event in due_event_reminders(pool, guild, clock())
@@ -284,7 +286,9 @@ async fn remind_event_attendees(
             .await
             .map_err(reminder_database)?;
     }
-    Ok(())
+    delete_passed_reminder_starts(pool, guild, clock())
+        .await
+        .map_err(reminder_database)
 }
 
 fn event_reminder_content(

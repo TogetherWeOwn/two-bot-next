@@ -140,5 +140,33 @@ async fn real_erasure_cli_dry_execute_and_second_execute_counts() {
     assert!(second_lines.iter().all(|line| line.ends_with("\t0")));
     let after = cli(&dry_args, Some(&url), None).await;
     assert_eq!(table_lines(&after, "DRY RUN: no changes"), second_lines);
+
+    // A temporary ban that has not ended keeps two rows, and the operator can see it.
+    sqlx::query(
+        "WITH ban AS (INSERT INTO moderation_member_bans
+                        (request_id, guild_id, user_id, state, created_at)
+                      VALUES ('kept', $1, $2, 'accepted', now()))
+         INSERT INTO moderation_scheduled_unbans
+           (request_id, guild_id, user_id, execute_at, reason, state, created_at)
+         VALUES ('kept', $1, $2, now() + interval '365 days', 'fixture', 'pending', now())",
+    )
+    .bind(GUILD)
+    .bind(USER)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    for (args, end) in [
+        (&execute_args[..], "ERASURE COMMITTED"),
+        (&dry_args[..], "DRY RUN: no changes"),
+    ] {
+        let output = cli(args, Some(&url), Some("fixture-privacy-operator")).await;
+        let mut lines = table_lines(&output, end);
+        let kept = lines.pop();
+        assert_eq!(
+            kept.as_deref(),
+            Some("kept until the temporary ban has ended\t2")
+        );
+        assert_eq!(lines, second_lines);
+    }
     db.close().await.unwrap();
 }

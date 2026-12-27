@@ -56,6 +56,8 @@ pub mod custom_command_service;
 pub mod custom_command_store;
 pub mod custom_commands;
 #[cfg(feature = "db")]
+pub mod database_pool;
+#[cfg(feature = "db")]
 pub mod database_roles;
 pub mod database_tls;
 pub mod database_url;
@@ -452,8 +454,8 @@ pub use rsvp::{
 #[cfg(feature = "db")]
 pub use rsvp_store::{
     compensate_checkin_write, compensate_rsvp_write, list_rsvps, prune_rsvp_history, put_rsvp,
-    put_rsvp_with_audit, record_checkin, record_checkin_with_audit, write_audit, CheckinWrite,
-    RsvpStoreError,
+    put_rsvp_with_audit, put_rsvp_with_audit_waiting, record_checkin, record_checkin_with_audit,
+    record_checkin_with_audit_waiting, write_audit, CheckinWrite, LockWait, RsvpStoreError,
 };
 pub use scheduled::{
     advance_next_run_iso, advance_next_run_ms, clamp_retry_delay_ms, format_iso_ms, lease_until_ms,

@@ -21,10 +21,12 @@ use two_bot_testsupport::TestDatabase;
 
 use super::*;
 
+mod automod_log;
 mod deletion;
 mod departures;
 mod erasure;
 mod gaps;
+mod late_choice;
 mod lost_session;
 mod restart;
 mod round_trips;
