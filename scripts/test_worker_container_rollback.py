@@ -133,7 +133,8 @@ def make_rollback(routes, variant="staging", control=None, now=None, sleep=None,
         client, control, "https://two-bot-next-staging.workers.dev", variant,
         WORKER, APPLICATION, APP_ID, expected_sha, "700",
         now=now or clock.now, sleep=sleep or clock.sleep,
-        log=lambda msg: log.write(msg + "\n"), staging_use=lambda action: None)
+        log=lambda msg: log.write(msg + "\n"), staging_use=lambda action: None,
+        actor="rollback-700")
     return rb, client, log
 
 
@@ -763,6 +764,90 @@ class RollbackRunTests(unittest.TestCase):
         self.assertEqual([(action, epoch) for action, epoch, _ in calls],
                          [("status", None), ("fence", 9), ("status", None), ("takeover", 9)])
         self.assertEqual(calls[-1][2], GOOD_VERSION)
+
+    ACTIVE = {"owner": {"phase": "active", "epoch": 9, "actor": "deploy",
+                        "deploymentId": BAD_VERSION}, "running": True}
+    FENCED = {"owner": {"phase": "fenced", "epoch": 10, "actor": "rollback-700",
+                        "deploymentId": None}, "running": False}
+    TAKEN = {"owner": {"phase": "active", "epoch": 11, "actor": "rollback-700",
+                       "deploymentId": GOOD_VERSION}, "running": False}
+
+    def fence_rollback(self, *after_fence, variant="production",
+                       error="Ownership control request timeout attempts=1 elapsed=15s"):
+        routes, state = self.routes()
+        clock = Clock()
+        control = rollback.control_client(variant, "t" * 32, "https://w.example",
+                                          "https://s.example", "rollback-700")
+        replies = iter((self.ACTIVE, error, *after_fence))
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(command[2:])
+            if command[2] == "observe":
+                self.assertLessEqual(kwargs["timeout"], 30 - clock.t)
+            reply = next(replies)
+            if isinstance(reply, str):
+                return rollback.subprocess.CompletedProcess(command, 1, "", reply)
+            body = json.dumps({"deploymentId": state.history[0], **reply})
+            return rollback.subprocess.CompletedProcess(command, 0, body, "")
+
+        self.enterContext(mock.patch.object(rollback.subprocess, "run", side_effect=run))
+        rb, client, _ = make_rollback(routes, control=control, variant=variant, clock=clock)
+        return rb, client, clock, calls
+
+    def test_production_restores_after_timed_out_fence_completed(self):
+        rb, _, _, calls = self.fence_rollback(self.FENCED, self.FENCED, self.TAKEN)
+        evidence = rb.run(GOOD_VERSION, good_image())
+        self.assertEqual(evidence["restored_version"], GOOD_VERSION)
+        self.assertEqual(calls, [["status"], ["fence", "9"], ["observe"], ["status"], ["takeover", "10"]])
+
+    def test_production_takeover_waits_for_timed_out_fence_to_stop(self):
+        for pending in (self.ACTIVE, dict(self.FENCED, running=True)):
+            with self.subTest(pending=pending):
+                rb, _, clock, calls = self.fence_rollback(pending, self.FENCED, self.TAKEN)
+                rb.take_over(GOOD_VERSION)
+                self.assertGreater(clock.t, 0)
+                self.assertEqual(calls, [["status"], ["fence", "9"], ["observe"],
+                                         ["observe"], ["takeover", "10"]])
+
+    def test_timed_out_fence_rejects_conflicts_and_unreadable_status(self):
+        for reply in (
+            dict(self.FENCED, owner=dict(self.FENCED["owner"], actor="someone-else")),
+            dict(self.FENCED, owner=dict(self.FENCED["owner"], epoch=11)),
+            dict(self.FENCED, owner=dict(self.FENCED["owner"], deploymentId=GOOD_VERSION)),
+            dict(self.ACTIVE, owner=dict(self.ACTIVE["owner"], epoch=10), running=False),
+            dict(self.FENCED, running=None),
+            "Ownership control failed (HTTP 403)",
+            "Ownership control invalid response",
+        ):
+            with self.subTest(reply=reply):
+                rb, client, _, calls = self.fence_rollback(reply)
+                with self.assertRaises(base.GateError):
+                    rb.run(GOOD_VERSION, good_image())
+                self.assertEqual(calls, [["status"], ["fence", "9"], ["observe"]])
+                self.assertFalse(any(call[0] == "POST" for call in client.calls))
+
+    def test_timed_out_fence_refuses_at_deadline_without_another_fence(self):
+        for pending in (self.ACTIVE, dict(self.FENCED, running=True)):
+            with self.subTest(pending=pending):
+                rb, client, clock, calls = self.fence_rollback(*([pending] * 30))
+                with self.assertRaises(base.GateError):
+                    rb.run(GOOD_VERSION, good_image())
+                self.assertEqual(clock.t, 30)
+                self.assertTrue(all(call == ["observe"] for call in calls[2:]))
+                self.assertFalse(any(call[0] == "POST" for call in client.calls))
+
+    def test_only_production_fence_timeouts_trigger_observation(self):
+        for variant, error in (("production", "Ownership control failed (HTTP 504)"),
+                               ("production", "Ownership control failed (HTTP 401)"),
+                               ("production", "Ownership control request failed"),
+                               ("staging", "Ownership control request timeout")):
+            with self.subTest(variant=variant, error=error):
+                rb, client, _, calls = self.fence_rollback(variant=variant, error=error)
+                with self.assertRaises(base.GateError):
+                    rb.run(GOOD_VERSION, good_image())
+                self.assertEqual(calls, [["status"], ["fence", "9"]])
+                self.assertFalse(any(call[0] == "POST" for call in client.calls))
 
     def test_fenced_owner_that_is_still_running_blocks_the_restore(self):
         for variant in ("production", "staging"):
