@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-subtract-bot-core-a-r1-a1-21c4b88653ad",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-subtract-bot-core-a-r1",
+  "repo": "TogetherWeOwn/two-bot-next",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "92007e818adda0508500e545bdd619d6eb112ab6",
+  "setup": "full",
+  "start_by": 1798376728,
+  "task": "job-subtract-bot-core-a-r1",
+  "timeout_seconds": 5400
+}
