@@ -43,11 +43,16 @@ async fn move_milestones(
 ) -> Result<Result<(), sqlx::Error>, sqlx::Error> {
     let mut attempt = tx.begin().await?;
     let moved = async {
+        // The caller can have a limit for the rest of its transaction.
+        let before: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+            .fetch_one(&mut *attempt)
+            .await?;
         sqlx::query(SHORT_WAIT).execute(&mut *attempt).await?;
         for (id, write) in moves {
             move_milestone_earlier(&mut attempt, *id, write).await?;
         }
-        sqlx::query("SET LOCAL lock_timeout TO DEFAULT")
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(before)
             .execute(&mut *attempt)
             .await
     }

@@ -1716,7 +1716,8 @@ fn apply_dispatch<I: InviteSource>(
         count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
         match drained {
             Ok(Ok(_)) => {
-                if let Some(liveness) = presence_outcome {
+                // Without the record, the facts still wait.
+                if let Some(liveness) = presence_outcome.filter(|_| record.is_ok()) {
                     liveness.fact_capture.stored(checkpoint.updated_at_ms);
                 }
             }
@@ -3153,7 +3154,11 @@ async fn late_messages(store: GatewaySessionStore) {
             .mind_older_bots(two_bot_core::funnel::now_millis_for_test())
             .await
         {
-            tracing::warn!(msg = "older_bots_failed", error = %error, "an older bot may stop saving");
+            tracing::warn!(
+                msg = "older_bots_failed",
+                reason = crate::db_log::db_class(&error),
+                "an older bot may stop saving"
+            );
         }
         round += 1;
         if round % 6 != 1 {
@@ -3167,7 +3172,11 @@ async fn late_messages(store: GatewaySessionStore) {
                 "late messages wait for their milestones"
             ),
             Err(error) => {
-                tracing::warn!(msg = "late_messages_failed", error = %error, "late messages were not retried")
+                tracing::warn!(
+                    msg = "late_messages_failed",
+                    reason = crate::db_log::db_class(&error),
+                    "late messages were not retried"
+                );
             }
         }
     }

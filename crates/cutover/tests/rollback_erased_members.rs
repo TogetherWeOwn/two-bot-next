@@ -1253,7 +1253,13 @@ async fn a_file_that_does_not_show_the_opt_in_ends_no_opt_out() {
         let named = said
             .lines()
             .any(|line| line.contains("still opted out here") && line.contains(&named));
-        if output.status.code() != Some(3) || !named {
+        // An empty file names nobody. The program says that it is empty.
+        let empty = files.iter().all(String::is_empty);
+        let wanted = if empty { Some(0) } else { Some(3) };
+        if output.status.code() != wanted
+            || named == empty
+            || said.contains("the file is empty") != empty
+        {
             problems.push(format!("{case}: {:?}, {said}", output.status.code()));
         }
         // Whoever is opted out in the file too needs no mention.
@@ -1384,6 +1390,95 @@ async fn a_backup_without_a_saved_position_is_no_sign_of_a_bot() {
     let later = parse_import(&run.export().await).unwrap();
     let ran = apply_import(run.target.pool(), &later).await;
     assert_eq!(ran.expect_err("the bot ran here").to_string(), refused);
+    run.close().await;
+}
+
+/// Ben and Eve have no row of their own in the backup. Only the texts of other members'
+/// rows name Ben, and Eve once started a vote about Dan.
+#[tokio::test]
+async fn a_removed_member_goes_from_the_rows_of_others_too() {
+    let mut problems = Vec::new();
+    for removal in REMOVALS {
+        let mut run = Rollback::new().await;
+        for member in [ANN, CAT, DAN] {
+            run.store(member, "member_join", -3000).await;
+        }
+        for (member, text) in [
+            (ANN, "metadata = '{\"inviterId\":\"' || $2 || '\"}'"),
+            (CAT, "idempotency_key = idempotency_key || ':' || $2"),
+        ] {
+            let sql = format!("UPDATE events SET {text} WHERE member_id = $1");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(member)
+                .bind(BEN)
+                .execute(run.live.pool())
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO voice_vote_kick_audit (guild_id, vote_id, event, room_id, initiator_id,
+                 target_id, outcome, occurred_at)
+             VALUES ($1, '1', 'vote_started', '1', $2, $3, 'started', clock_timestamp())",
+        )
+        .bind(GUILD)
+        .bind(EVE)
+        .bind(DAN)
+        .execute(run.live.pool())
+        .await
+        .unwrap();
+        run.back_up().await;
+        for member in [BEN, EVE] {
+            remove(&run.live, member, removal).await;
+        }
+        let last = run.export().await;
+        // An opt-out leaves the vote.
+        let covered = if let Removal::OptOut = removal { 2 } else { 3 };
+        for (n, wanted) in [(1, covered), (2, 0)] {
+            let outcome = run.import(&last).await;
+            if outcome.erased != wanted {
+                problems.push(format!(
+                    "{removal:?}, import {n}: {} erased",
+                    outcome.erased
+                ));
+            }
+            for (name, member) in EVERYBODY.into_iter().chain([("Eve", EVE)]) {
+                let (there, live) =
+                    tokio::join!(about(&run.target, member), about(&run.live, member));
+                let case = format!("{removal:?}, import {n}: {name}");
+                problems.extend(difference(&case, &there, &live));
+            }
+        }
+        run.close().await;
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// After a native restore, an operator imports an empty file to end the trust in the saved
+/// position. It says nothing about who is opted out.
+#[tokio::test]
+async fn an_empty_file_names_nobody() {
+    let mut run = Rollback::new().await;
+    run.store(ANN, "member_join", -3000).await;
+    opt_out(&run.live, GUILD, ANN).await;
+    checkpoint(&run.live).await;
+    run.back_up().await;
+    sqlx::query("UPDATE gateway_sessions SET verified_checkpoint = 'trusted'")
+        .execute(run.target.pool())
+        .await
+        .unwrap();
+    let output = run.program_import("").await;
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    assert!(!said.contains(ANN), "{said}");
+    assert!(said.contains("the file is empty"), "{said}");
+    let trusted: i64 =
+        sqlx::query_scalar("SELECT count(verified_checkpoint) FROM gateway_sessions")
+            .fetch_one(run.target.pool())
+            .await
+            .unwrap();
+    assert_eq!(trusted, 0);
+    let target = CutoverDb::from_pool(run.target.pool().clone());
+    assert!(is_opted_out(&target, GUILD, ANN).await.unwrap());
     run.close().await;
 }
 

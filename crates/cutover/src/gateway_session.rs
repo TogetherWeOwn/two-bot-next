@@ -730,10 +730,11 @@ impl GatewaySessionStore {
         Ok(advanced == 1)
     }
 
-    /// Hold off erasures, to write rows that do not wait for the save of the position.
+    /// Hold off `erase_member`, to write rows that do not wait for the save of the position.
     /// An error if the record changed from outside since the last save: such rows may be
     /// about somebody who was erased since. Write them in this transaction, or commit them
-    /// before it ends.
+    /// before it ends. A deletion that a member asked for does not wait for this and does
+    /// not show here (#3880).
     pub async fn hold_record(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
         let pool = self.refresh_pool.as_ref().unwrap_or(&self.pool);
         // No save of this process may change the mark between the two reads.

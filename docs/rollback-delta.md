@@ -120,7 +120,11 @@ It also goes when the import removes its row.
 A second import of the same file changes nothing, and the order of the lines does not
 matter. After a part of a file, import the whole one, see
 [Files that are cut off](#files-that-are-cut-off). Rows of members who were erased or
-opted out can also go, see below. The exit code says what happened:
+opted out can also go, see below.
+
+Without `--apply` nothing is imported. The program only checks the file and prints how
+many rows it has for each table. Exit 0 then means that the file is valid. With `--apply`
+the exit code says what happened:
 
 | Exit | Meaning |
 |---|---|
@@ -334,6 +338,9 @@ if the part had never been imported. Never start a bot after a part of a file: a
 whose receipt was cut off is unknown there. If a bot did start, or a newer export comes
 after the part, the import can be refused, see above.
 
+If nothing is left of the file, the import takes no rows, says that the file is empty and
+ends with exit 0. Then export again.
+
 ## What the backup file adds
 
 The database stores when a transaction began, not when it ended. A transaction
@@ -365,9 +372,16 @@ a recovery dump.
    [Requests during a rollback](#requests-during-a-rollback).
 3. Export from the live database, with `--backup` and that same file. As `T_f`, use
    the time right before the backup began. The other tables count by it.
-4. Import the export. This also repeats every erasure, opt-out and opt-in since the backup. If
-   an older export was imported too, import the last one after it. An older one alone
-   shows no later removal, and the member is back until then.
+4. Import the export, with `TWO_DATABASE_URL` set to the restored database:
+
+   ```sh
+   <admitted-slot>/target/debug/rollback-delta import \
+     --file <run-scratch>/rollback-rows.ndjson --apply --allow-live-target
+   ```
+
+   This also repeats every erasure, opt-out and opt-in since the backup. If an older export
+   was imported too, import the last one after it. An older one alone shows no later
+   removal, and the member is back until then.
 5. Read the exit code and the output, see
    [What an import changes](#what-an-import-changes). Exit 1 and exit 2 mean that
    nothing was imported, so do not go on.
