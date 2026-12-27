@@ -956,6 +956,17 @@ impl GatewaySessionStore {
         lifecycle: &[LifecycleCapture],
         music_departure: Option<MusicDeparture>,
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        // Only the batch writes a vote's answer. A direct row would lose it and
+        // could keep the batched row out by taking its delivery key.
+        let is_vote = crate::guild_dispatch_capture::is_activity;
+        if capture.as_ref().is_some_and(|row| {
+            is_vote(row.event_type) || row.extra.as_ref().is_some_and(|extra| extra.is_activity())
+        }) || lifecycle.iter().any(|row| is_vote(row.event_type))
+        {
+            return Err(sqlx::Error::InvalidArgument(
+                "gateway poll vote must use the activity batch; checkpoint unchanged".into(),
+            ));
+        }
         if job.is_none()
             && capture.is_none()
             && lifecycle.is_empty()

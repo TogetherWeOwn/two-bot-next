@@ -137,13 +137,18 @@ impl GiveawayRuntime {
 
     /// Called only after the shared router authorized and deferred the command.
     pub async fn command(&self, interaction: &Interaction) {
+        let asked_at = OffsetDateTime::now_utc();
         let _effects = EFFECTS.lock().await;
-        let result = self.command_inner(interaction).await;
+        let result = self.command_inner(interaction, asked_at).await;
         self.finish(interaction, result.unwrap_or_else(|_| FAILURE.to_owned()))
             .await;
     }
 
-    async fn command_inner(&self, interaction: &Interaction) -> Result<String, sqlx::Error> {
+    async fn command_inner(
+        &self,
+        interaction: &Interaction,
+        asked_at: OffsetDateTime,
+    ) -> Result<String, sqlx::Error> {
         let Some(guild) = interaction.guild_id else {
             return Ok(INVALID.into());
         };
@@ -204,7 +209,7 @@ impl GiveawayRuntime {
                 .await?
                 .is_none()
                 {
-                    return Ok("Giveaway is unknown or not paused.".into());
+                    return Ok("Giveaway is unknown, not paused, or mid-draw.".into());
                 }
                 if let Ok(Some(row)) = store::get_giveaway(&self.pool, &guild, &id).await {
                     if self.update(&row).await.is_err() {
@@ -235,7 +240,7 @@ impl GiveawayRuntime {
                 Ok("Giveaway extended.".into())
             }
             Management::Reroll { id, target } => {
-                self.reroll(&guild, &id, target, &actor_id(interaction))
+                self.reroll(&guild, &id, target, &actor_id(interaction), asked_at)
                     .await
             }
         }
@@ -371,12 +376,18 @@ impl GiveawayRuntime {
     /// the same transaction, so a failed or interrupted audit or announcement
     /// leaves the row in the unannounced sweep and the tick heals both from
     /// the stored row.
+    ///
+    /// Winners that were announced or drawn after `asked_at`, or whose winners
+    /// post is still unconfirmed, are not the ones that staff wanted to
+    /// replace, so a full redraw leaves them alone. A pending full redraw
+    /// must also finish before a named replacement can supersede it.
     async fn reroll(
         &self,
         guild: &str,
         id: &str,
         target: Option<String>,
         actor: &str,
+        asked_at: OffsetDateTime,
     ) -> Result<String, sqlx::Error> {
         let row = match store::get_giveaway(&self.pool, guild, id).await? {
             Some(row) => row,
@@ -394,6 +405,15 @@ impl GiveawayRuntime {
             }
         }
         let now = OffsetDateTime::now_utc();
+        let full_redraw = target.is_none();
+        if full_redraw && row.announced_at.is_some_and(|at| at > asked_at) {
+            return Ok("Giveaway not rerolled: new winners were announced while this command waited. Check them, and reroll again if you still want to.".into());
+        }
+        if (full_redraw && latest.drawn_at > asked_at)
+            || announcement_blocks_reroll(&row, latest, full_redraw, now)
+        {
+            return Ok("Giveaway not rerolled: a newer draw is already saved and its announcement is still finishing. Check the channel once it settles, and reroll again if you still want to.".into());
+        }
         let requirements = match store_requirements(&row) {
             Ok(requirements) => requirements,
             Err(()) => {
@@ -456,13 +476,13 @@ impl GiveawayRuntime {
                 giveaway_id = id,
                 "giveaway reroll audit failed; details withheld"
             );
-            return Err(error);
+            if !full_redraw {
+                return Err(error);
+            }
+        } else if self.announce(&row, &draw).await {
+            return Ok("Giveaway rerolled.".into());
         }
-        if self.announce(&row, &draw).await {
-            Ok("Giveaway rerolled.".into())
-        } else {
-            Ok("Giveaway rerolled; its announcement will retry shortly.".into())
-        }
+        Ok("Giveaway rerolled; its announcement will retry shortly.".into())
     }
 
     /// Called only after guild/gate routing and a successful ephemeral defer.
@@ -519,7 +539,9 @@ impl GiveawayRuntime {
             account_age_days: ((now_ms - created_ms) / 86_400_000) as u32,
             guild_age_days,
         };
-        let admission = store::admit_entry(&self.pool, &guild, id, actor, &standing, now).await?;
+        let clicked = clicked_at(interaction, now);
+        let admission =
+            store::admit_entry_at(&self.pool, &guild, id, actor, &standing, clicked, now).await?;
         Ok(match admission {
             EntryAdmission::Entered => {
                 let row = store::get_giveaway(&self.pool, &guild, id).await?;
@@ -1090,10 +1112,50 @@ async fn heal_draw_audit(
     healed.map(|_| ())
 }
 
+/// The tick can only recover the latest round. A full reroll owes its first
+/// post even when the audit failed before any post was attempted. For other
+/// rounds only a full redraw waits for posts that may already be in Discord.
+fn announcement_blocks_reroll(
+    row: &GiveawayRow,
+    latest: &GiveawayDrawRow,
+    full_redraw: bool,
+    now: OffsetDateTime,
+) -> bool {
+    let latest_full = latest.reroll_kind.as_deref() == Some(giveaway::REROLL_KIND_FULL);
+    if row.announced_at.is_some() || (!full_redraw && !latest_full) {
+        return false;
+    }
+    let prefix = format!("announce:{}:", latest.draw_no);
+    let Some(post) = row
+        .claim_token
+        .as_deref()
+        .and_then(|token| token.strip_prefix(&prefix))
+        .and_then(|index| index.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    match row.claimed_at {
+        Some(sent_at) => now - sent_at < time::Duration::minutes(2),
+        None => (latest_full || post > 0) && now - row.updated_at < time::Duration::hours(72),
+    }
+}
+
 /// True for a PostgreSQL unique violation (23505): the lost side of a raced
 /// draw insert, never a bug to propagate.
 fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+/// When the member clicked. The bot may get to a click much later, because
+/// other clicks, commands and draws go first, and the deadline is about the
+/// click. Discord writes the time into the id and takes answers for 15 minutes,
+/// so an id that is older or in the future says nothing.
+fn clicked_at(interaction: &Interaction, now: OffsetDateTime) -> OffsetDateTime {
+    let clicked_ms = (interaction.id.get() >> 22) + 1_420_070_400_000;
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(clicked_ms) * 1_000_000)
+        .ok()
+        .filter(|clicked| *clicked <= now && now - *clicked < time::Duration::minutes(15))
+        .unwrap_or(now)
 }
 
 fn actor_id(interaction: &Interaction) -> String {

@@ -86,38 +86,63 @@ fn guild_delete_event() -> Event {
     )
 }
 
-/// Core acceptance: one transient load failure, then the store works
-/// again. Without any further snapshot the actor must come up and a
-/// later creator join must reach the guarded create/move path.
 #[tokio::test(start_paused = true)]
 async fn actor_init_recovers_after_one_transient_load_failure_without_a_new_snapshot() {
-    let (store, http, trace) = fixture();
-    queue_rooms_errors(&store, 1, StoreError::Unavailable);
-    let runtime = runtime(store.clone(), http);
-    let pipeline = MemPipeline::for_replay();
-    bootstrap(&runtime, &pipeline, &[]);
+    for (transient_prefix, last_error, expected_ready, expected_moves) in [
+        (0, StoreError::Unavailable, true, vec!["move:300:500"]),
+        (11, StoreError::Unavailable, true, vec!["move:300:500"]),
+        (11, StoreError::CredentialRefused, false, vec![]),
+    ] {
+        let (store, http, trace) = fixture();
+        queue_rooms_errors(&store, transient_prefix, StoreError::Unavailable);
+        queue_rooms_errors(&store, 1, last_error);
+        let runtime = runtime(store.clone(), http);
+        let pipeline = MemPipeline::for_replay();
+        bootstrap(&runtime, &pipeline, &[]);
 
-    assert!(
-        drive_until(60, || queued_rooms_errors(&store) == 0).await,
-        "the first load attempt must consume the scripted transient failure"
-    );
+        assert!(
+            drive_until(60, || queued_rooms_errors(&store) <= transient_prefix).await,
+            "the first load attempt must consume the first scripted failure"
+        );
+        for remaining in (1..=transient_prefix).rev() {
+            assert!(
+                drive_until(62, || queued_rooms_errors(&store) < remaining).await,
+                "prefix {transient_prefix}, last {last_error:?}: retry missed its deadline with {remaining} failures left"
+            );
+        }
 
-    assert!(
-        drive_until_actor_answers(&runtime, 3_600).await,
-        "actor must recover after a transient load failure without another snapshot"
-    );
-    assert_eq!(
-        runtime.actors.lock().unwrap().len(),
-        1,
-        "recovery must not spawn a second live actor for the guild"
-    );
+        assert_eq!(
+            drive_until_actor_answers(&runtime, 62).await,
+            expected_ready,
+            "prefix {transient_prefix}, last {last_error:?}: status availability without another snapshot"
+        );
+        assert_eq!(
+            runtime.actors.lock().unwrap().len(),
+            1,
+            "recovery must not spawn a second live actor for the guild"
+        );
 
-    feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
-    assert!(
-        drive_until(600, || trace_has_move(&trace)).await,
-        "a creator join after recovery must create and move, trace: {:?}",
-        trace.lock().unwrap()
-    );
+        feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
+        if expected_ready {
+            assert!(
+                drive_until(600, || trace_has_move(&trace)).await,
+                "a creator join after recovery must create and move, trace: {:?}",
+                trace.lock().unwrap()
+            );
+        }
+        drive_secs(120).await;
+        let moves: Vec<_> = trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.starts_with("move:"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            moves, expected_moves,
+            "prefix {transient_prefix}, last {last_error:?}: creator join outcome"
+        );
+    }
 }
 
 /// A load attempt that hangs must be abandoned at a finite deadline

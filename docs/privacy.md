@@ -39,6 +39,14 @@ are outside this implementation's scope.
   and requesters' Discord IDs. A playing player overwrites it every 5 seconds.
   It is deleted when the session ends or the queue has been restored, and no
   later than about 3 minutes after the player stops saving.
+- A live music card can tag requesters and the member whose favorites are playing.
+  Every edit hides tags for members with a pending deletion request or an
+  erasure or departure fence since the session opened. The player resends an
+  unchanged page with tags about every 30 seconds. These automatic checks
+  also hide opted-out members because their departures leave no fence.
+  An ordinary edit can still show their tags until the next check.
+  A rate limit, outage or failed edit can delay removal. If the check is
+  unavailable, the edit hides all tags until a later check succeeds.
 - Discord guild/member IDs, join/leave/activity milestones, invitation attribution
   and event metadata (`members`, `events`, `invite_snapshots`).
 - XP totals, awards and cooldowns, seasonal projections, rank projections and raid exclusions
@@ -367,6 +375,11 @@ confirmed Discord event ID to prevent duplicate events. The next scheduling
 attempt drops records older than 366 days. Guild purge removes the settings and
 scheduling records.
 
+Each event reminder records the start time it was for, so a moved event gets one
+reminder for each start. The record names the server and event but no member. The
+reminder check runs every 15 seconds and deletes the record 130 minutes after it
+was made. A nightly backup can hold a copy until that backup is removed.
+
 The retention module (`two-bot-cutover::retention`, migration `0438`)
 applies rolling retention windows. The legacy settings use 30 days for raw
 presence and voice, and 45 days for the audit-log cache, which includes both
@@ -628,7 +641,8 @@ restored data offline, or exclude it and start clean. The steps are in
 [Restored databases](onboarding-operator-guide.md#restored-databases). Backup
 destruction/rotation or a new retention policy is not authorized by this CLI.
 
-Logical bot archives exclude favorites, naming preferences, play history and private playlists. A logical
+Logical bot archives exclude favorites, naming preferences, play history and private playlists. From v22 they
+store the last id issued for a favorite and for a playlist, which names no member or song. A logical
 restore clears those tables and merges the music fences, keeping the latest
 cutoff for each guild/member digest. Before reopening a restored database to
 music, verify its cutoffs include erasures after the recovery point and retire

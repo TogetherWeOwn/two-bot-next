@@ -539,6 +539,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         this.sql.exec("UPDATE cards SET message = ? WHERE marker = ? AND identity = ? AND epoch = ? AND ended IS NULL",
           created.id, marker, identity, epoch);
       }
+      // A failed press may have put the songs back while the POST was in flight.
+      if (lease()?.message) await this.#retireEndedCard(channel);
       return { status: 204 };
     } catch {
       return { status: 502 };
@@ -629,11 +631,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   async #endedPress(press: Press, marker: string, action: "restore" | "autoplay" | "join"): Promise<PressResult> {
-    const kept = () => this.#rows<{ restore: string }>(
-      `SELECT restore FROM cards WHERE marker = ? AND identity = ? AND channel = ? AND message = ?
+    const kept = () => this.#rows<{ restore: string; ended: number }>(
+      `SELECT restore, ended FROM cards WHERE marker = ? AND identity = ? AND channel = ? AND message = ?
         AND ended IS NOT NULL AND restore IS NOT NULL`, marker, press.identity, press.channel, press.message)[0];
+    const original = kept();
+    const expired = () => !original || Date.now() >= original.ended + ENDED_CARD_MS;
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
-    if (!kept()) return ENDED;
+    if (expired()) return ENDED;
     if (!token || !poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return UNAVAILABLE;
     const now = Date.now();
     const channel = await this.#voiceChannel(token, press, now);
@@ -644,11 +648,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const refused = await this.#startRefusal(checkedIdentity, channel, press, press.identity);
     if (refused) return refused === 403 ? notPermitted(channel) : UNAVAILABLE;
     if (action === "autoplay" && !(BigInt(press.permissions) & (ADMINISTRATOR | MANAGE_GUILD))) return STAFF_ONLY;
-    if (action === "restore" && this.#waiting(channel)) {
-      await this.#restoreFirst(channel, Math.min(press.until, now + RESTORE_WAIT_MS));
-      if (this.#waiting(channel) || !kept()) return { message: `Bringing the queue back in <#${channel}>.` };
-    }
+    const recovering = action === "restore" && this.#waiting(channel);
+    if (recovering) await this.#restoreFirst(channel, Math.min(press.until, now + RESTORE_WAIT_MS));
+    if (expired()) return ENDED;
     const card = kept();
+    if (recovering && (!card || this.#waiting(channel))) return { message: `Bringing the queue back in <#${channel}>.` };
     if (!card) return ENDED;
     this.sql.exec("UPDATE cards SET restore = NULL WHERE marker = ?", marker);
     let done: string | undefined;
@@ -680,8 +684,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
     } catch { }
     await settleStart?.(!!done).catch(() => {});
-    if (done) this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
-    else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
+    // A create attempt alone doesn't mean Discord delivered a replacement.
+    if (done || this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL AND message IS NOT NULL", press.channel).length) {
+      this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
+    } else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
     await this.#arm();
     return done ? { message: done } : refusal;
   }
