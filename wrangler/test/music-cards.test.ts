@@ -1024,7 +1024,8 @@ for (const count of [0, 230]) {
 }
 
 /** An ended card with a queue to restore, in a channel whose deletes Discord answers with `deletion`. */
-async function endedCard(t: TestContext, deletion: number, enqueue: (run: { music: GuildMusic }) => Promise<number>) {
+async function endedCard(t: TestContext, deletion: number, enqueue: (run: { music: GuildMusic }) => Promise<number>,
+  extra: Record<string, unknown> = {}) {
   const USER = "500000000000000001", SONG = "10000000-0000-4000-8000-000000000001";
   const start = String((1n << 10n) | (1n << 16n) | (1n << 20n) | (1n << 31n));
   const started: string[] = [];
@@ -1036,6 +1037,7 @@ async function endedCard(t: TestContext, deletion: number, enqueue: (run: { musi
     }
     if (path === `/guilds/${GUILD}`) return Response.json({ owner_id: OTHER_BOT, roles: [{ id: GUILD, permissions: start }] });
     if (path === `/guilds/${GUILD}/members/${USER}`) return Response.json({ roles: [] });
+    if (method === "POST" && path === `/channels/${CHANNEL}/messages`) return Response.json({ code: 50013 }, { status: 403 });
     if (path === `/channels/${CHANNEL}/messages/${ID}`) {
       return method === "DELETE" ? new Response(null, { status: deletion }) : Response.json(card(ID, BOT, MARKER));
     }
@@ -1045,6 +1047,7 @@ async function endedCard(t: TestContext, deletion: number, enqueue: (run: { musi
     MUSIC_BOT: { getByName: () => ({
       enqueue: async () => (started.push("restore"), enqueue(run)), join: async () => (started.push("join"), 204),
     }) },
+    ...extra,
   });
   const { music, time } = run;
   await music.lease(GUILD, CHANNEL);
@@ -1081,10 +1084,43 @@ test("an ended card whose ten minutes run out during the voice lookup starts not
   assert.deepEqual(started, []);
 });
 
+test("Restore reports expiry when recovery finds an empty channel at ten minutes", async (t) => {
+  const { music, time, press, started } = await endedCard(t, 500, async () => 204, {
+    MUSIC_CONTROL_HMAC: "11".repeat(32),
+    TWO_BOT: { fetch: async () => {
+      time.now += 1000;
+      return Response.json({ presence: "empty" });
+    } },
+  });
+  time.now += ENDED_CARD_MS - 1000;
+  await music.lease(GUILD, CHANNEL);
+  await music.saveResume(1, 2, JSON.stringify({ queue: { current: { recording_mbid: "interrupted" } } }));
+  await music.interruptResume(1, 2);
+  await music.release(1, 2);
+  assert.equal(await press("restore"), ENDED);
+  assert.deepEqual(started, []);
+});
+
+test("Restore can retry when Discord refuses the replacement card", async (t) => {
+  let status: number | undefined;
+  const { press, fire, calls } = await endedCard(t, 204, async ({ music }) => {
+    if (status !== undefined) return 204;
+    status = (await music.publishCard(1, 2, { marker: NEWER, create: true, body: card(sf(1), BOT, NEWER), fallback: null })).status;
+    return 503;
+  });
+  assert.match(String(await press("restore")), /Try again/);
+  assert.equal(status, 403);
+  await fire();
+  assert.deepEqual(deletes(calls), []);
+  assert.deepEqual(await press("restore"), { message: `Restored 1 song in <#${CHANNEL}>.` });
+  assert.equal(await press("restore"), ENDED);
+});
+
 for (const [deletion, outcome] of [[204, "is deleted"], [500, "stays refused while Discord keeps it"]] as const) {
-  test(`an ended card whose press fails after a new card began ${outcome}`, async (t) => {
+  test(`an ended card whose press fails after a new card was delivered ${outcome}`, async (t) => {
     const { fire, press, started, calls, cards } = await endedCard(t, deletion, async ({ music }) => {
       assert.equal(await music.cardBegin(1, 2, NEWER), true);
+      await music.cardSettled(1, 2, NEWER, sf(1));
       return 503;
     });
     assert.match(String(await press("restore")), /Try again/);
