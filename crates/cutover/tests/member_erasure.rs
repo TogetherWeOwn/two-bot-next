@@ -3,11 +3,17 @@
 use sqlx::PgPool;
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::GatewaySession;
+use two_bot_core::member_moderation::{AuditRow, MemberModerationStore};
 use two_bot_core::member_moderation_store::{PgMemberModerationStore, WarningHistoryEntry};
 use two_bot_core::{ChannelAuditRow, ChannelClaim, ChannelModerationStore, EventType, FunnelEvent};
 use two_bot_cutover::gateway_session::{FunnelDispatch, GatewayJob, GatewaySessionStore};
-use two_bot_cutover::member_erasure::{erase_member, plan, schema_gaps, ErasureMode};
-use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
+use two_bot_cutover::member_erasure::{
+    erase_member, kept_for_unban, plan, schema_gaps, ErasureMode,
+};
+use two_bot_cutover::retention::{
+    cancel_guild_purge, handle_guild_delete, request_user_deletion, run_retention,
+    run_retention_with_cutover, RetentionMode, RetentionReport, V12Cutover,
+};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
@@ -733,6 +739,403 @@ async fn unresolved_side_effect_guards_refuse_without_deleting_any_rows() {
         );
         assert_eq!(audit_count(db.pool()).await, 0);
     }
+    db.close().await.unwrap();
+}
+
+const BANNED: &str = "2026-12-25T00:00:00Z";
+const A_YEAR_LATER: &str = "2027-12-25T00:00:00Z";
+const DUE: &str = "2027-12-25T00:00:01Z";
+const AFTER_THE_DELETION: &str = "2099-01-01T00:00:00Z";
+
+/// USER, banned for a year the way `/tempban` does it.
+async fn temporary_ban(pool: &PgPool) -> PgMemberModerationStore {
+    let store = PgMemberModerationStore::new(pool.clone(), GUILD);
+    let reason = "Temporary ban expired: staff text";
+    let attempt = store
+        .stage_unban(GUILD, USER, A_YEAR_LATER, reason, "tempban", BANNED)
+        .await
+        .unwrap();
+    store
+        .confirm_ban_attempt(GUILD, USER, "tempban", attempt, BANNED)
+        .await
+        .unwrap();
+    store
+        .activate_staged_unban(GUILD, USER, "tempban", BANNED)
+        .await
+        .unwrap();
+    store
+}
+
+/// `/privacy delete` and the next retention run: how many it completed and held.
+async fn delete_on_request(pool: &PgPool) -> (u64, u64) {
+    request_user_deletion(pool, GUILD, USER).await.unwrap();
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    (report.deletions_completed, report.deletions_deferred)
+}
+
+/// What the ban tables say about USER.
+async fn ban_rows(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws(' ', 'unban', request_id, state, reason)
+           FROM moderation_scheduled_unbans WHERE user_id = $1 AND guild_id = $2
+         UNION ALL SELECT concat_ws(' ', 'ban', request_id, state)
+           FROM moderation_member_bans WHERE user_id = $1 AND guild_id = $2
+         ORDER BY 1",
+    )
+    .bind(USER)
+    .bind(GUILD)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Only the saved unban lifts the ban, so it stays, and nothing else does.
+#[tokio::test]
+async fn a_year_long_temporary_ban_delays_no_deletion_and_still_ends() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    sqlx::query("DELETE FROM retention_deletion_requests")
+        .execute(pool)
+        .await
+        .unwrap();
+    let store = temporary_ban(pool).await;
+    let others = |rows: Vec<String>| -> Vec<String> {
+        let own = |row: &String| row.contains(USER) && row.contains(GUILD);
+        rows.into_iter().filter(|row| !own(row)).collect()
+    };
+    let tables = ["moderation_scheduled_unbans", "moderation_member_bans"];
+    let mut history = Vec::new();
+    for table in tables {
+        history.push(others(snapshot(pool, table).await));
+        assert_eq!(history.last().unwrap().len(), 3);
+    }
+
+    // The second request comes from somebody who asks again during the ban.
+    for _ in 0..2 {
+        assert_eq!(delete_on_request(pool).await, (1, 0));
+        assert_eq!(
+            ban_rows(pool).await,
+            [
+                "ban tempban accepted",
+                "unban tempban pending The temporary ban has ended"
+            ]
+        );
+        for row in erase_member(pool, GUILD, USER, ErasureMode::DryRun)
+            .await
+            .unwrap()
+        {
+            assert!(
+                row.rows == 0 || row.table == "retention_deletion_requests",
+                "{} still has data",
+                row.table
+            );
+        }
+    }
+
+    let due = store.claim_due_unbans(GUILD, DUE, 25).await.unwrap();
+    assert_eq!(due.len(), 1, "the ban must still end");
+    assert_eq!((&*due[0].user_id, &*due[0].request_id), (USER, "tempban"));
+    let recorded = AuditRow {
+        request_id: "tempban:unban".to_owned(),
+        guild_id: GUILD.to_owned(),
+        actor_id: "123456789012345681".to_owned(),
+        action: "moderation.unban_scheduled",
+        target_id: Some(USER.to_owned()),
+        reason: due[0].reason.clone(),
+        outcome: "unbanned",
+        idempotency_key: "tempban".to_owned(),
+        metadata_json: "{}".to_owned(),
+    };
+    store.record_audit(&recorded).await.unwrap();
+    store
+        .complete_unban("tempban", &due[0].claim_token)
+        .await
+        .unwrap();
+
+    // The bot can stop here. Whichever run comes next finds the settled unban.
+    assert_eq!(ban_rows(pool).await.len(), 2);
+    run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(ban_rows(pool).await, [""; 0]);
+    let audit = others(snapshot(pool, "moderation_audit").await);
+    assert_eq!(snapshot(pool, "moderation_audit").await, audit);
+    for (table, before) in tables.into_iter().zip(history) {
+        assert_eq!(snapshot(pool, table).await, before, "{table}");
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_later_ban_releases_what_the_deletion_kept() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let store = temporary_ban(pool).await;
+    assert_eq!(delete_on_request(pool).await, (1, 0));
+    assert_eq!(ban_rows(pool).await.len(), 2);
+
+    let attempt = store
+        .stage_ban(GUILD, USER, "permanent", AFTER_THE_DELETION)
+        .await
+        .unwrap();
+    store
+        .confirm_ban_attempt(GUILD, USER, "permanent", attempt, AFTER_THE_DELETION)
+        .await
+        .unwrap();
+    run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(ban_rows(pool).await, ["ban permanent accepted"]);
+    let due = store.claim_due_unbans(GUILD, DUE, 25).await.unwrap();
+    assert!(due.is_empty(), "nothing may lift the later ban");
+    db.close().await.unwrap();
+}
+
+/// Without its row, nothing would stop the kept unban from lifting the new ban.
+#[tokio::test]
+async fn a_ban_that_is_being_sent_holds_the_deletion_until_its_answer() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let store = temporary_ban(pool).await;
+    let attempt = store
+        .stage_ban(GUILD, USER, "permanent", BANNED)
+        .await
+        .unwrap();
+    assert_eq!(delete_on_request(pool).await, (0, 1));
+    let operator = ErasureMode::Execute { actor: ACTOR };
+    assert!(erase_member(pool, GUILD, USER, operator).await.is_err());
+
+    store
+        .confirm_ban_attempt(GUILD, USER, "permanent", attempt, BANNED)
+        .await
+        .unwrap();
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(report.deletions_completed, 1);
+    assert_eq!(ban_rows(pool).await, [""; 0]);
+    db.close().await.unwrap();
+}
+
+/// `erase-member` counts what it deletes. An unban that is being sent keeps its claim,
+/// so the bot can still finish it.
+#[tokio::test]
+async fn the_operators_erasure_keeps_a_running_unban_and_counts_the_truth() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let store = temporary_ban(pool).await;
+    sqlx::query(
+        "INSERT INTO moderation_warnings (id, guild_id, user_id, actor_id, reason, request_id, created_at)
+         VALUES ('w', $1, $2, $3, 'staff text', 'w', now())",
+    )
+    .bind(GUILD)
+    .bind(USER)
+    .bind(OTHER)
+    .execute(pool)
+    .await
+    .unwrap();
+    let due = store.claim_due_unbans(GUILD, DUE, 25).await.unwrap();
+    let dry = erase_member(pool, GUILD, USER, ErasureMode::DryRun)
+        .await
+        .unwrap();
+    let deleted: Vec<_> = dry.iter().filter(|row| row.rows > 0).collect();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(
+        (&*deleted[0].table, deleted[0].rows),
+        ("moderation_warnings", 1)
+    );
+    assert_eq!(kept_for_unban(pool, GUILD, USER).await.unwrap(), 2);
+
+    let operator = ErasureMode::Execute { actor: ACTOR };
+    assert_eq!(
+        erase_member(pool, GUILD, USER, operator).await.unwrap(),
+        dry
+    );
+    assert_eq!(audit_count(pool).await, 1);
+    assert_eq!(kept_for_unban(pool, GUILD, USER).await.unwrap(), 2);
+    assert_eq!(
+        ban_rows(pool).await,
+        [
+            "ban tempban accepted",
+            "unban tempban running The temporary ban has ended"
+        ]
+    );
+
+    store
+        .complete_unban("tempban", &due[0].claim_token)
+        .await
+        .unwrap();
+    run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(ban_rows(pool).await, [""; 0]);
+    db.close().await.unwrap();
+}
+
+/// `/privacy delete` and a retention run in a server that the bot was removed from.
+async fn delete_after_removal(
+    pool: &PgPool,
+    confirmed: &'static [&'static str],
+) -> RetentionReport {
+    request_user_deletion(pool, GUILD, USER).await.unwrap();
+    handle_guild_delete(pool, GUILD, Some(false)).await.unwrap();
+    let cutover = V12Cutover::from_env();
+    run_retention_with_cutover(pool, RetentionMode::Execute, cutover, move |_| {
+        confirmed.iter().map(|guild| (*guild).to_owned()).collect()
+    })
+    .await
+    .unwrap()
+}
+
+/// Discord can report a removal that is not true, and the bot can come back before the
+/// purge ran. Until then the ban must be able to end.
+#[tokio::test]
+async fn a_server_purge_that_waits_leaves_the_kept_ban_for_a_return() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let store = temporary_ban(pool).await;
+    let kept = [
+        "ban tempban accepted",
+        "unban tempban pending The temporary ban has ended",
+    ];
+
+    let unconfirmed = delete_after_removal(pool, &[]).await;
+    assert_eq!(unconfirmed.deletions_completed, 1);
+    assert_eq!(unconfirmed.guild_purges_unconfirmed, 1);
+    assert_eq!(ban_rows(pool).await, kept);
+
+    sqlx::query(
+        "INSERT INTO moderation_idempotency
+           (guild_id, idempotency_key, action, request_hash, state, claimed_at)
+         VALUES ($1, 'other member', 'kick', 'hash', 'in_flight', now())",
+    )
+    .bind(GUILD)
+    .execute(pool)
+    .await
+    .unwrap();
+    let deferred = delete_after_removal(pool, &[GUILD]).await;
+    assert_eq!(deferred.deletions_completed, 1);
+    assert_eq!(deferred.guild_purges_deferred, 1);
+    assert_eq!(ban_rows(pool).await, kept);
+
+    assert!(cancel_guild_purge(pool, GUILD, None).await.unwrap());
+    let due = store.claim_due_unbans(GUILD, DUE, 25).await.unwrap();
+    assert_eq!(due.len(), 1, "the ban must still end");
+    db.close().await.unwrap();
+}
+
+/// A deletion never waits in a server that the bot left, because the purge would wait
+/// for the deletion. The purge then takes everything. If the bot returns first, a ban
+/// without its answer goes with the rest once staff settled it.
+#[tokio::test]
+async fn a_ban_without_its_answer_delays_nothing_in_a_server_the_bot_left() {
+    for returns in [false, true] {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        let store = temporary_ban(pool).await;
+        let attempt = store
+            .stage_ban(GUILD, USER, "permanent", "2026-12-25T00:00:01Z")
+            .await
+            .unwrap();
+        let confirmed: &[&str] = if returns { &[] } else { &[GUILD] };
+        let report = delete_after_removal(pool, confirmed).await;
+        assert_eq!(report.deletions_completed, 1);
+        if returns {
+            assert_eq!(ban_rows(pool).await.len(), 3);
+            cancel_guild_purge(pool, GUILD, None).await.unwrap();
+            let due = store.claim_due_unbans(GUILD, DUE, 25).await.unwrap();
+            assert!(due.is_empty(), "nothing may lift the ban that was sent");
+            store
+                .confirm_ban_attempt(GUILD, USER, "permanent", attempt, BANNED)
+                .await
+                .unwrap();
+            run_retention(pool, RetentionMode::Execute).await.unwrap();
+        } else {
+            assert_eq!(report.guild_purges_unconfirmed, 0);
+        }
+        assert_eq!(ban_rows(pool).await, [""; 0]);
+        db.close().await.unwrap();
+    }
+}
+
+/// A restore leaves an unban that the bot never sends. Its rows stay through further
+/// deletions while the ban lasts, and no longer. A later ban replaces it, also if an
+/// import brought it without its ban.
+#[tokio::test]
+async fn a_quarantined_unban_is_kept_until_the_ban_was_to_end_or_is_replaced() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let store = temporary_ban(pool).await;
+    let quarantine = |ends: &'static str, uncertain: bool| {
+        sqlx::query(
+            "UPDATE moderation_scheduled_unbans SET state = 'quarantined', claim_token = NULL,
+               execute_at = now() + $1::text::interval, dispatch_uncertain = $2",
+        )
+        .bind(ends)
+        .bind(uncertain)
+        .execute(pool)
+    };
+    quarantine("300 days", false).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(delete_on_request(pool).await, (1, 0));
+        let operator = ErasureMode::Execute { actor: ACTOR };
+        erase_member(pool, GUILD, USER, operator).await.unwrap();
+        assert_eq!(
+            ban_rows(pool).await,
+            [
+                "ban tempban accepted",
+                "unban tempban quarantined The temporary ban has ended"
+            ]
+        );
+    }
+    // The bot stopped while it sent this one, so it cannot be claimed or replaced.
+    quarantine("-1 second", true).await.unwrap();
+    run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(ban_rows(pool).await, [""; 0]);
+
+    for imported in [false, true] {
+        let store = temporary_ban(pool).await;
+        quarantine("300 days", false).await.unwrap();
+        if imported {
+            sqlx::query("DELETE FROM moderation_member_bans WHERE request_id = 'tempban'")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(delete_on_request(pool).await, (1, 0));
+        let later = ["first", "second"][usize::from(imported)];
+        let attempt = store
+            .stage_ban(GUILD, USER, later, AFTER_THE_DELETION)
+            .await
+            .unwrap();
+        store
+            .confirm_ban_attempt(GUILD, USER, later, attempt, AFTER_THE_DELETION)
+            .await
+            .unwrap();
+        run_retention(pool, RetentionMode::Execute).await.unwrap();
+        assert_eq!(ban_rows(pool).await, [format!("ban {later} accepted")]);
+    }
+
+    // Without a deletion, the record of a restored temporary ban stays for staff.
+    let reason = "Temporary ban expired: staff text";
+    let attempt = store
+        .stage_unban(GUILD, OTHER, A_YEAR_LATER, reason, "restored", BANNED)
+        .await
+        .unwrap();
+    store
+        .confirm_ban_attempt(GUILD, OTHER, "restored", attempt, BANNED)
+        .await
+        .unwrap();
+    quarantine("300 days", false).await.unwrap();
+    let attempt = store
+        .stage_ban(GUILD, OTHER, "third", BANNED)
+        .await
+        .unwrap();
+    store
+        .confirm_ban_attempt(GUILD, OTHER, "third", attempt, BANNED)
+        .await
+        .unwrap();
+    run_retention(pool, RetentionMode::Execute).await.unwrap();
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM moderation_scheduled_unbans WHERE request_id = 'restored'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "quarantined");
     db.close().await.unwrap();
 }
 

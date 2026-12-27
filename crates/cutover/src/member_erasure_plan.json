@@ -173,12 +173,12 @@
     {
       "table": "moderation_scheduled_unbans",
       "columns": ["user_id"],
-      "predicate": "guild_id = $1 AND user_id = $2"
+      "predicate": "guild_id = $1 AND user_id = $2 AND NOT (state IN ('staged', 'pending', 'running') OR (state = 'quarantined' AND execute_at > now()))"
     },
     {
       "table": "moderation_member_bans",
       "columns": ["user_id"],
-      "predicate": "guild_id = $1 AND user_id = $2"
+      "predicate": "guild_id = $1 AND user_id = $2 AND NOT EXISTS (SELECT 1 FROM moderation_scheduled_unbans AS job WHERE job.guild_id = $1 AND job.user_id = $2 AND (job.request_id = moderation_member_bans.request_id OR moderation_member_bans.state = 'prepared') AND (job.state IN ('staged', 'pending', 'running') OR (job.state = 'quarantined' AND job.execute_at > now())))"
     },
     {
       "table": "automod_violations",

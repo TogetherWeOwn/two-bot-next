@@ -2276,6 +2276,28 @@ impl ActionExecutor {
         self.call_once(req, &[200, 204, 404]).await.map(|_| ())
     }
 
+    /// Whether Discord lists this ban now: `GET /guilds/{g}/bans/{u}`. Only its own
+    /// "Unknown Ban" answer is a no. A 404 can also mean that the bot left the server.
+    pub async fn is_banned(&self, guild_id: &str, user_id: &str) -> Result<bool, DiscordError> {
+        let guild = snowflake(guild_id)?;
+        let user = snowflake(user_id)?;
+        let request = Self::request_of(self.inner.factory.ban(guild, user))?;
+        let (response, _) = self
+            .retry_admission_blocked(|timeout| {
+                self.send_with_timeout_for(&request, Some(false), timeout)
+            })
+            .await?;
+        match response.status {
+            200 => Ok(true),
+            404 if serde_json::from_slice::<serde_json::Value>(&response.body)
+                .is_ok_and(|body| body["code"].as_u64() == Some(10026)) =>
+            {
+                Ok(false)
+            }
+            _ => Err(throw_for_status(&response)),
+        }
+    }
+
     /// Member kick (moderation lane): `DELETE /guilds/{g}/members/{u}` with
     /// 404 accepted (legacy `ModerationDiscord::kick`).
     pub async fn kick_member(
