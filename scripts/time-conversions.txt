@@ -1,0 +1,603 @@
+crates/bot/src/audit_gateway.rs:translate_with:.div_euclid(1000)
+crates/bot/src/audit_gateway.rs:translate_with:stamp.as_micros
+crates/bot/src/automod_gateway.rs:now_ms:unwrap_or_default().as_millis
+crates/bot/src/automod_gateway.rs:receipt_ms:parse_iso_millis
+crates/bot/src/backup_cli.rs:cmd_backup_upload:d.as_secs
+crates/bot/src/channel_activity.rs:exercise:now.unix_timestamp
+crates/bot/src/channel_activity.rs:insert:/ 1000000
+crates/bot/src/channel_activity.rs:row:as_micros
+crates/bot/src/command_analytics.rs:completed:duration.as_millis
+crates/bot/src/command_runtime.rs:record_drop:as_secs
+crates/bot/src/command_runtime_tests.rs:completion_db_failure_audits_post_failed_and_preserves_newer_claim:unwrap().as_millis
+crates/bot/src/command_runtime_tests.rs:seed:/ 1000
+crates/bot/src/command_runtime_tests.rs:seed:/ 1000
+crates/bot/src/command_runtime_tests.rs:seed:/ 1000
+crates/bot/src/community_jobs.rs:inactivity_tick:elapsed().as_millis
+crates/bot/src/community_jobs.rs:now_ms:unwrap_or_default().as_millis
+crates/bot/src/community_jobs.rs:presence_tick_inner:parse_iso_millis
+crates/bot/src/community_jobs.rs:save_coverage:parse_iso_millis
+crates/bot/src/community_jobs_tests.rs:at:parse_iso_millis
+crates/bot/src/community_jobs_tests.rs:fresh_state:parse_iso_millis
+crates/bot/src/community_jobs_tests.rs:overlapping_probe_trigger_skips_and_inflight_cycle_records:parse_iso_millis
+crates/bot/src/community_jobs_tests.rs:stale_probe_lease_is_taken_over:parse_iso_millis
+crates/bot/src/community_jobs_tests.rs:truncated_presence_scan_persists_and_waits_24_hours_across_restart:parse_iso_millis
+crates/bot/src/community_live_tick_tests.rs:persisted_scorecard_tick:parse_iso_millis
+crates/bot/src/community_live_tick_tests.rs:presence_tick_obeys_published_disable_and_delete:parse_iso_millis
+crates/bot/src/community_live_tick_tests.rs:scorecard_tick_obeys_published_disable_and_delete:parse_iso_millis
+crates/bot/src/community_live_tick_tests.rs:scorecard_tick_uses_published_corrections_and_boot_fallback:parse_iso_millis
+crates/bot/src/community_live_tick_tests.rs:state:parse_iso_millis
+crates/bot/src/containment_runtime.rs:processing_now_ms:age.as_millis
+crates/bot/src/containment_runtime.rs:seconds_to_ms:* 1000.0
+crates/bot/src/containment_runtime_evidence_tests.rs:now_ms:as_millis
+crates/bot/src/containment_runtime_tests.rs:now_ms:as_millis
+crates/bot/src/dispatch.rs:freed:waited.as_millis
+crates/bot/src/event_attendance.rs:project_attendance:.div_euclid(1_000)
+crates/bot/src/event_attendance.rs:project_attendance:.div_euclid(1_000)
+crates/bot/src/event_attendance.rs:project_members:.div_euclid(1_000)
+crates/bot/src/event_attendance/read.rs:micros:.div_euclid(1_000)
+crates/bot/src/event_capture.rs:insert:/ 1000
+crates/bot/src/event_capture.rs:insert:/ 1000
+crates/bot/src/event_capture.rs:insert:/ 1000
+crates/bot/src/event_capture.rs:rollup:extract(epoch FROM w.bucket)::bigint
+crates/bot/src/event_capture.rs:room:/ 1_000_000
+crates/bot/src/event_permission_readback.rs:authenticate:/ 1000
+crates/bot/src/event_permission_readback.rs:authenticate:now.as_millis
+crates/bot/src/event_permission_readback.rs:serve_read:now_utc().unix_timestamp
+crates/bot/src/event_permission_readback/tests.rs:request:now_utc().unix_timestamp
+crates/bot/src/event_social.rs:central_local:utc.unix_timestamp
+crates/bot/src/event_social.rs:central_time:.div_euclid(1_000)
+crates/bot/src/event_social.rs:central_time:offset().whole_hours
+crates/bot/src/event_social.rs:delivery:parse_iso_millis
+crates/bot/src/event_social.rs:facebook_post:.div_euclid(1_000)
+crates/bot/src/event_social.rs:now_ms:/ 1_000_000
+crates/bot/src/event_social_tests.rs:page_delivery_survives_failure_without_reposting_an_edit:parse_iso_millis
+crates/bot/src/event_social_tests.rs:publication_projects_only_public_metadata:parse_iso_millis
+crates/bot/src/event_store_metrics.rs:exposition:sample.timestamp as f64
+crates/bot/src/event_store_metrics.rs:record:DAY.as_secs_f64
+crates/bot/src/event_store_metrics.rs:record:as_secs_f64
+crates/bot/src/event_store_metrics.rs:rollup:/ 1000
+crates/bot/src/event_store_metrics.rs:run:now_utc().unix_timestamp
+crates/bot/src/eventsub_http.rs:fresh_armed_request_id:as_millis
+crates/bot/src/eventsub_http.rs:fresh_timestamp:unwrap().as_millis
+crates/bot/src/eventsub_http.rs:now_ms_u64:elapsed.as_millis
+crates/bot/src/eventsub_http.rs:refresh_timestamp_now:as_secs
+crates/bot/src/eventsub_reconcile.rs:join:drain.as_millis
+crates/bot/src/feed_jobs.rs:scheduled_job:elapsed().as_millis
+crates/bot/src/feed_jobs.rs:scheduled_job_dynamic:elapsed().as_millis
+crates/bot/src/game_price.rs:selected:OffsetDateTime::parse
+crates/bot/src/game_price.rs:selected:at.unix_timestamp
+crates/bot/src/gateway.rs:elapsed_ms:elapsed().as_millis
+crates/bot/src/gateway.rs:retention_lifecycle:at.as_micros
+crates/bot/src/gateway.rs:run_shard:delay.as_millis
+crates/bot/src/gateway_capture.rs:translate:.div_euclid(1_000)
+crates/bot/src/gateway_capture.rs:translate:created_at.as_micros
+crates/bot/src/gateway_fact_loss_tests.rs:at:parse_iso_millis
+crates/bot/src/gateway_lifecycle_capture.rs:message:.div_euclid(1_000)
+crates/bot/src/gateway_lifecycle_capture.rs:message:ts.as_micros
+crates/bot/src/gateway_metrics.rs:committed:unwrap_or_default().as_secs
+crates/bot/src/gateway_replay.rs:pass_over:.div_euclid(1000)
+crates/bot/src/gateway_replay.rs:pass_over:at.as_micros
+crates/bot/src/gateway_replay.rs:pass_over:parse_iso_millis
+crates/bot/src/gateway_tests/onboarding/queue_recovery/lost_session.rs:leave_after:/ 1000
+crates/bot/src/gateway_tests/onboarding/queue_recovery/lost_session.rs:leave_after:at.as_micros
+crates/bot/src/gateway_tests/onboarding/queue_recovery/stays.rs:old_welcome_stays_out_of_the_next_stay:/ 1000
+crates/bot/src/giveaway_admission_edge_acceptance_tests.rs:as_member:as_secs
+crates/bot/src/giveaway_admission_edge_acceptance_tests.rs:member_id:as_millis
+crates/bot/src/giveaway_create_entry_acceptance_tests.rs:days_ago_timestamp:as_secs
+crates/bot/src/giveaway_create_entry_acceptance_tests.rs:entrant:as_millis
+crates/bot/src/help_ingress.rs:dispatch_help:unwrap_or_default().as_secs
+crates/bot/src/internal_action_http.rs:now_ms:elapsed.as_millis
+crates/bot/src/internal_action_http/live_snapshot/tests.rs:request:/ 1000
+crates/bot/src/internal_action_http/tests.rs:signed_read_with_nonce:/ 1000
+crates/bot/src/internal_action_http/tests.rs:signed_with_nonce:/ 1000
+crates/bot/src/internal_action_http/tests.rs:web_jobs_receiver_authenticates_and_only_mutates_events_in_its_guild:/ 1000
+crates/bot/src/jobs.rs:record_completion:/ 1_000
+crates/bot/src/jobs.rs:startup_jitter:as_millis
+crates/bot/src/jobs.rs:timestamp:unwrap_or_default().as_millis
+crates/bot/src/jobs_tests.rs:every_registered_job_reports_success_in_seconds:/ 1_000
+crates/bot/src/jobs_tests.rs:failed_attempts_preserve_last_success_and_next_success_resets_metrics:/ 1_000
+crates/bot/src/jobs_tests.rs:shutdown_preserves_completed_success_error_timeout_and_panics:/ 1_000
+crates/bot/src/live_feed/tests.rs:retries_with_the_newest_state_then_posts_changes_and_heartbeats:elapsed().as_millis
+crates/bot/src/live_feed/tests.rs:slow_posts_still_start_every_ten_seconds:elapsed().as_secs
+crates/bot/src/live_gateway/tests.rs:signed_worker_requires_a_covering_snapshot_after_a_gap:/ 1000
+crates/bot/src/live_gateway/tests.rs:signed_worker_requires_a_covering_snapshot_after_a_gap:/ 1_000_000
+crates/bot/src/live_transport.rs:attempt:now_utc().unix_timestamp
+crates/bot/src/live_transport/tests.rs:delta:OffsetDateTime::parse
+crates/bot/src/logging.rs:incoming_request_id:elapsed.as_millis
+crates/bot/src/logging.rs:startup_phase:elapsed().as_millis
+crates/bot/src/main.rs:analytics_rollup:OffsetDateTime::parse
+crates/bot/src/main.rs:join_worker_supervisors:budget.as_millis
+crates/bot/src/main.rs:supervise_gateway_bounded:shutdown_max.as_millis
+crates/bot/src/member_cli.rs:now_iso:unwrap_or_default().as_millis
+crates/bot/src/member_count.rs:count:/ 1_000_000
+crates/bot/src/member_runtime.rs:now_millis_i64:unwrap_or_default().as_millis
+crates/bot/src/music_callback.rs:card_recheck_keeps_an_opted_out_departure_hidden:unwrap().as_millis
+crates/bot/src/music_callback.rs:history:/ 1000
+crates/bot/src/music_callback.rs:history_callback_requires_the_signed_guild:unwrap().as_micros
+crates/bot/src/music_callback.rs:roster_requires_live_complete_cache_and_excludes_bots:unwrap().as_secs
+crates/bot/src/music_callback.rs:serve:time.as_millis
+crates/bot/src/music_callback.rs:signed_requester_display_checks_pending_and_fulfilled_erasure:unwrap().as_millis
+crates/bot/src/music_commands.rs:-:PLAY_TIMEOUT.as_secs
+crates/bot/src/music_commands.rs:-:REQUEST_TIMEOUT.as_secs
+crates/bot/src/music_commands.rs:-:SESSION_TIMEOUT.as_secs
+crates/bot/src/music_commands.rs:control:epoch.as_millis
+crates/bot/src/music_commands.rs:expires_at_ms:MAX_SEARCH_TTL.as_millis
+crates/bot/src/music_commands.rs:expires_at_ms:TIMEOUT.as_millis
+crates/bot/src/music_commands.rs:expires_at_ms:expires.as_millis
+crates/bot/src/music_commands.rs:send:now_utc().unix_timestamp
+crates/bot/src/music_commands_tests.rs:a_failed_defer_stops_and_a_stalled_catalogue_still_answers:as_millis
+crates/bot/src/music_commands_tests.rs:a_failed_defer_stops_and_a_stalled_catalogue_still_answers:as_millis
+crates/bot/src/music_commands_tests.rs:fresh_id:now.as_millis
+crates/bot/src/music_commands_tests.rs:wall_ms:now.as_millis
+crates/bot/src/n8n_webhook.rs:deliver:now_utc().unix_timestamp
+crates/bot/src/next_event_command.rs:live_candidate:OffsetDateTime::parse
+crates/bot/src/onboarding.rs:capture:/ 1000
+crates/bot/src/onboarding.rs:capture:at.as_micros
+crates/bot/src/onboarding.rs:joined_at:/ 1000
+crates/bot/src/onboarding.rs:joined_at:at.as_micros
+crates/bot/src/onboarding.rs:run:/ 1000
+crates/bot/src/ops_backfill.rs:authenticate:/ 1000
+crates/bot/src/ops_backfill.rs:fetch_snapshot:extract(epoch FROM updated_at)::bigint
+crates/bot/src/ops_backfill.rs:fresh_timestamp:as_secs
+crates/bot/src/ops_backfill.rs:headers_for:/ 1000
+crates/bot/src/ops_backfill.rs:malformed_and_stale_signatures_refuse:as_secs
+crates/bot/src/ops_backfill.rs:now_ms:elapsed.as_millis
+crates/bot/src/privacy_opt_out_question_tests.rs:new:now_utc().unix_timestamp
+crates/bot/src/raid_runtime.rs:join_on_shutdown:budget.as_millis
+crates/bot/src/retention_alerts.rs:deliver:at.unix_timestamp
+crates/bot/src/retention_alerts_tests.rs:receive:now_utc().unix_timestamp
+crates/bot/src/schedule_absolute_acceptance_tests.rs:due_reply:/ 1000
+crates/bot/src/schedule_absolute_acceptance_tests.rs:due_reply:/ 1000
+crates/bot/src/schedule_absolute_acceptance_tests.rs:relative_and_interval_controls_retain_their_existing_first_run_semantics:/ 1_000_000
+crates/bot/src/schedule_absolute_acceptance_tests.rs:relative_and_interval_controls_retain_their_existing_first_run_semantics:OffsetDateTime::parse
+crates/bot/src/schedule_runtime.rs:localized_timestamp:OffsetDateTime::parse
+crates/bot/src/schedule_runtime.rs:localized_timestamp:due.unix_timestamp
+crates/bot/src/schedule_runtime.rs:render_schedule_preview:/ 1000
+crates/bot/src/scheduled_jobs.rs:now_ms:unwrap_or_default().as_millis
+crates/bot/src/scheduled_sticky.rs:now_ms:elapsed().as_millis
+crates/bot/src/scheduled_sticky_tests.rs:sticky_was_posted:/ 1000
+crates/bot/src/server.rs:router_with_guard:latency.as_millis
+crates/bot/src/server.rs:router_with_guard:latency.as_millis
+crates/bot/src/sticky_lane_tests.rs:a_sticky_waits_for_a_busy_lane_and_moves_once_per_cooldown:BUSY.as_secs_f64
+crates/bot/src/sticky_under_message_tests.rs:a_message_during_a_limit:before_its_end.as_millis
+crates/bot/src/ticket_claim_close_truth_acceptance_tests.rs:close_case:parse_iso_millis
+crates/bot/src/ticket_claim_close_truth_acceptance_tests.rs:close_case:parse_iso_millis
+crates/bot/src/ticket_history.rs:domain:parse_iso_millis
+crates/bot/src/ticket_history.rs:push:.div_euclid(1_000_000)
+crates/bot/src/ticket_history.rs:push:OffsetDateTime::parse
+crates/bot/src/ticket_notice_tests.rs:assert_closes_with:parse_iso_millis
+crates/bot/src/ticket_runtime.rs:open:.div_euclid(1000)
+crates/bot/src/ticket_runtime.rs:open_retry_backoff:OPEN_RETRY_BASE_BACKOFF.as_secs
+crates/bot/src/ticket_runtime.rs:open_retry_backoff:OPEN_RETRY_MAX_BACKOFF.as_secs
+crates/bot/src/ticket_runtime.rs:record_component_saturation:as_secs
+crates/bot/src/voice_cold_authority_tests.rs:ready_owner_and_timeout_protections_unchanged:/ 1_000
+crates/bot/src/voice_kick_tests.rs:a_passed_vote_audits_start_result_and_enforcement_with_every_id:parse_iso_millis
+crates/bot/src/voice_name_panel.rs:minutes_since:parse_iso_millis
+crates/bot/src/voice_name_panel.rs:name_facts:/ 1000
+crates/bot/src/voice_name_panel.rs:name_facts:/ 1000
+crates/bot/src/voice_receipts.rs:observe:parse_iso_millis
+crates/bot/src/voice_rooms.rs:creator_map_age_secs:/ 1000
+crates/bot/src/voice_rooms.rs:finish:claim.as_secs_f64
+crates/bot/src/voice_rooms.rs:finish:elapsed.as_secs_f64
+crates/bot/src/voice_rooms.rs:finish:move_member.as_secs_f64
+crates/bot/src/voice_rooms.rs:finish:persist.as_secs_f64
+crates/bot/src/voice_rooms.rs:finish:post.as_secs_f64
+crates/bot/src/voice_rooms.rs:finish:queue_dwell.as_secs_f64
+crates/bot/src/voice_rooms.rs:finish:reorder.as_secs_f64
+crates/bot/src/voice_rooms.rs:finish:wait_before_dispatch.as_secs_f64
+crates/bot/src/voice_rooms.rs:guild_authority:/ 1_000
+crates/bot/src/voice_rooms.rs:guild_authority_at:until.as_micros
+crates/bot/src/voice_rooms.rs:guild_permissions:/ 1_000
+crates/bot/src/voice_rooms.rs:joinable_creator_lobby:until.as_micros
+crates/bot/src/voice_rooms.rs:observe_voice_actor_load_failure_kind:elapsed.as_secs
+crates/bot/src/voice_rooms.rs:publish_voice_gauges:age.as_secs
+crates/bot/src/voice_rooms.rs:record_drop:elapsed.as_secs
+crates/bot/src/voice_rooms.rs:run_actor_inner:elapsed().as_millis
+crates/bot/src/voice_rooms.rs:run_actor_inner:elapsed().as_millis
+crates/bot/src/voice_rooms.rs:run_actor_inner:elapsed().as_millis
+crates/bot/src/voice_rooms.rs:run_actor_inner:elapsed().as_millis
+crates/bot/src/voice_rooms.rs:run_actor_inner:elapsed().as_millis
+crates/bot/src/voice_rooms.rs:run_actor_inner:elapsed().as_secs
+crates/bot/src/voice_rooms.rs:snapshot_creator_map_age_secs:elapsed().as_millis
+crates/bot/src/voice_rooms.rs:snapshot_not_ready_age_secs:as_secs
+crates/bot/src/voice_rooms.rs:snapshot_queue_age_secs:as_secs
+crates/bot/src/voice_rooms.rs:unix_now_ms:elapsed.as_millis
+crates/bot/src/voice_rooms.rs:unix_now_secs:elapsed.as_secs
+crates/bot/src/voice_rooms.rs:voice_actor_load_backoff_jittered:as_millis
+crates/bot/src/voice_rooms.rs:wall_ms:elapsed.as_millis
+crates/bot/src/voice_rooms/game_activity.rs:now_ms:unwrap_or_default().as_millis
+crates/bot/src/voice_rooms/seeding.rs:observe:as_millis
+crates/bot/src/voice_rooms_tests.rs:a_room_tier_change_renames_the_room_once:parse_iso_millis
+crates/bot/src/voice_rooms_tests.rs:admission_claims_before_discord_and_binds_the_created_room:unwrap().as_secs
+crates/bot/src/voice_rooms_tests.rs:guild_timeout_active_removes_role_derived_administrative_authority:unwrap().as_micros
+crates/bot/src/voice_rooms_tests.rs:guild_timeout_admin_commands_are_refused_before_effects:/ 1_000
+crates/bot/src/voice_rooms_tests.rs:guild_timeout_does_not_supply_missing_authority_facts:unwrap().as_micros
+crates/bot/src/voice_rooms_tests.rs:guild_timeout_preserves_discord_owner_and_administrator_exemptions:unwrap().as_micros
+crates/bot/src/voice_rooms_tests.rs:republish_rest_age:elapsed().as_secs
+crates/bot/src/voice_rooms_tests.rs:time_tokens_follow_the_guild_time_zone:parse_iso_millis
+crates/bot/src/voice_snapshot.rs:format_whole_second_zulu:.div_euclid(1000)
+crates/bot/src/warning_history_authorizer.rs:is_timed_out:OffsetDateTime::parse
+crates/bot/src/website_cadence_sim_tests.rs:simulate:cadence.as_millis
+crates/bot/src/website_cadence_sim_tests.rs:simulate:offset.as_millis
+crates/bot/src/website_idle_scan_tests.rs:a_change_during_a_scan_makes_the_next_tick_scan_again:ROSTER_RECONCILE_INTERVAL.as_secs
+crates/bot/src/website_jobs.rs:snapshot_events_once:OffsetDateTime::parse
+crates/bot/src/welcome_preview.rs:welcome_preview:/ 1000
+crates/bot/src/welcome_preview_acceptance_tests.rs:now_secs:/ 1000
+crates/bot/src/worker_supervision_acceptance_tests.rs:now_ms:as_millis
+crates/core/src/backup/dump_file.rs:is_canonical_tombstone_timestamp:/ 1_000_000
+crates/core/src/backup/dump_file.rs:is_canonical_tombstone_timestamp:OffsetDateTime::parse
+crates/core/src/backup/guild_config.rs:unix_now_iso:d.as_secs
+crates/core/src/backup/guild_config_api.rs:request_json:from_secs_f64
+crates/core/src/channel_moderation_store.rs:get_lockdown_details:OffsetDateTime::parse
+crates/core/src/classify.rs:format_iso_millis:utc.millisecond
+crates/core/src/classify.rs:normalize_iso:OffsetDateTime::parse
+crates/core/src/community.rs:build_scorecard:/ 1000
+crates/core/src/community.rs:build_scorecard:/ 1000
+crates/core/src/community.rs:build_scorecard:/ 1000
+crates/core/src/community.rs:build_scorecard:parse_iso_millis
+crates/core/src/community.rs:build_scorecard:parse_iso_millis
+crates/core/src/community.rs:build_scorecard:parse_iso_millis
+crates/core/src/community.rs:build_scorecard:parse_iso_millis
+crates/core/src/community.rs:build_scorecard:parse_iso_millis
+crates/core/src/community.rs:build_scorecard:parse_iso_millis
+crates/core/src/community.rs:build_scorecard:parse_iso_millis
+crates/core/src/community.rs:detect_burst:parse_iso_millis
+crates/core/src/community.rs:detect_copy_paste:parse_iso_millis
+crates/core/src/community.rs:is_scorecard_run_time:/ 1000
+crates/core/src/community.rs:ms:parse_iso_millis
+crates/core/src/containment_store.rs:canonical_millis:parse_iso_millis
+crates/core/src/custom_command_store.rs:text_attempt_holding_cooldown:cooldown.as_secs_f64
+crates/core/src/custom_command_store.rs:text_attempt_holding_cooldown:try_from_secs_f64
+crates/core/src/event_reminder_store.rs:begin_host_event_write:/ 1000
+crates/core/src/eventsub_refresh.rs:clock_rollback_after_nonce_sweep_cannot_rearm_an_old_secret:/ 1000
+crates/core/src/eventsub_refresh.rs:now_secs:/ 1000
+crates/core/src/eventsub_refresh.rs:refresh_before_verify:/ 1000
+crates/core/src/evidence.rs:canonical_utc_timestamp:OffsetDateTime::parse
+crates/core/src/evidence.rs:reconcile:parse_iso_millis
+crates/core/src/evidence.rs:reconcile:parse_iso_millis
+crates/core/src/feeds.rs:attempt_phrase:/ 1000
+crates/core/src/feeds.rs:interval_seconds:/ 1000
+crates/core/src/feeds_connector.rs:fetch_feed_with:deadline.as_millis
+crates/core/src/feeds_connector.rs:new:deadline.as_millis
+crates/core/src/feeds_store.rs:add_feed:/ 1000
+crates/core/src/feeds_store.rs:add_feed:/ 1000
+crates/core/src/feeds_store.rs:add_feed:/ 1000
+crates/core/src/feeds_store.rs:claim_delivery:/ 1000
+crates/core/src/feeds_store.rs:claim_delivery:/ 1000
+crates/core/src/feeds_store.rs:claim_fresh_delivery:/ 1000
+crates/core/src/feeds_store.rs:claim_fresh_delivery:/ 1000
+crates/core/src/feeds_store.rs:mark_checked:/ 1000
+crates/core/src/feeds_store.rs:mark_delivered:/ 1000
+crates/core/src/feeds_store.rs:pause_feed_with_evidence:/ 1000
+crates/core/src/feeds_store.rs:pending_deliveries:/ 1000
+crates/core/src/feeds_store.rs:resume_feed:/ 1000
+crates/core/src/feeds_store.rs:write_audit:/ 1000
+crates/core/src/funnel.rs:absurd_years_are_unparseable_not_an_overflow:parse_iso_millis
+crates/core/src/funnel.rs:absurd_years_are_unparseable_not_an_overflow:parse_iso_millis
+crates/core/src/funnel.rs:format_iso_millis:.div_euclid(1000)
+crates/core/src/funnel.rs:multibyte_zone_is_unparseable_not_a_panic:parse_iso_millis
+crates/core/src/funnel.rs:multibyte_zone_is_unparseable_not_a_panic:parse_iso_millis
+crates/core/src/funnel.rs:multibyte_zone_is_unparseable_not_a_panic:parse_iso_millis
+crates/core/src/funnel.rs:multibyte_zone_is_unparseable_not_a_panic:parse_iso_millis
+crates/core/src/funnel.rs:non_ascii_anywhere_in_a_timestamp_never_panics:parse_iso_millis
+crates/core/src/funnel.rs:non_ascii_anywhere_in_a_timestamp_never_panics:parse_iso_millis
+crates/core/src/funnel.rs:now_millis:d.as_millis
+crates/core/src/game_activity.rs:format_duration_ms:.div_euclid(1_000)
+crates/core/src/handlers.rs:malformed_leave_with_open_session_writes_one_unknown_start_end_and_no_xp:parse_iso_millis
+crates/core/src/handlers.rs:malformed_leave_with_open_session_writes_one_unknown_start_end_and_no_xp:parse_iso_millis
+crates/core/src/handlers.rs:malformed_leave_with_open_session_writes_one_unknown_start_end_and_no_xp:parse_iso_millis
+crates/core/src/inactivity.rs:ms:parse_iso_millis
+crates/core/src/inactivity.rs:parse_reengagement_csv:parse_iso_millis
+crates/core/src/inactivity_store.rs:epoch_millis:dt.millisecond
+crates/core/src/inactivity_store.rs:epoch_millis:dt.unix_timestamp
+crates/core/src/inactivity_store.rs:new:parse_iso_millis
+crates/core/src/inactivity_store.rs:quiet_member_is_flagged_once_per_quiet_spell:parse_iso_millis
+crates/core/src/interaction_scope.rs:drop:duration.as_millis
+crates/core/src/internal_action_store.rs:burn_nonce:/ 1000
+crates/core/src/internal_actions.rs:pipeline_clock_forward_jump_behaves_as_before:/ 1000
+crates/core/src/internal_actions.rs:pipeline_clock_rollback_after_nonce_expiry_refuses_capture:/ 1000
+crates/core/src/internal_actions.rs:require_timestamp:timestamp_millis
+crates/core/src/internal_actions.rs:take:/ 1000
+crates/core/src/internal_actions.rs:take:/ 1000
+crates/core/src/internal_actions.rs:timestamp_millis:.div_euclid(1_000_000)
+crates/core/src/internal_actions.rs:timestamp_millis:OffsetDateTime::parse
+crates/core/src/internal_actions.rs:validate_event_input:timestamp_millis
+crates/core/src/internal_actions.rs:validate_event_input:timestamp_millis
+crates/core/src/internal_actions.rs:verify:/ 1000
+crates/core/src/internal_actions/live_snapshot/tests.rs:observed:OffsetDateTime::parse
+crates/core/src/internal_actions/live_snapshot/tests.rs:request:0.unix_timestamp
+crates/core/src/invites.rs:count_downtime_unknown_joins:parse_iso_millis
+crates/core/src/invites.rs:count_downtime_unknown_joins:parse_iso_millis
+crates/core/src/invites.rs:count_downtime_unknown_joins:parse_iso_millis
+crates/core/src/invites.rs:wall_millis:d.as_millis
+crates/core/src/leveling_store.rs:seconds_since_last_award:/ 1000
+crates/core/src/leveling_store.rs:validate_at:parse_iso_millis
+crates/core/src/lfg.rs:iso_millis_utc:utc.millisecond
+crates/core/src/lfg.rs:lfg_body_text:OffsetDateTime::parse
+crates/core/src/lfg.rs:lfg_body_text:dt.unix_timestamp
+crates/core/src/lfg.rs:normalize_starts_at:OffsetDateTime::parse
+crates/core/src/lfg.rs:normalize_starts_at:parsed.millisecond
+crates/core/src/lfg.rs:normalize_starts_at:parsed.unix_timestamp
+crates/core/src/lobby_beacon_store.rs:reserve:ping.as_secs_f64
+crates/core/src/lobby_beacon_store.rs:restores_receipts_and_settles_guild_scoped_cards_and_preferences:dwell.as_secs
+crates/core/src/lobby_beacon_store.rs:restores_receipts_and_settles_guild_scoped_cards_and_preferences:ping.as_secs
+crates/core/src/member_evidence.rs:at:parse_iso_millis
+crates/core/src/member_evidence.rs:by_chicago_date:.div_euclid(1000)
+crates/core/src/member_evidence.rs:by_chicago_date:.div_euclid(1000)
+crates/core/src/member_leave_gap.rs:classify_leave_gaps:parse_iso_millis
+crates/core/src/member_leave_gap.rs:classify_leave_gaps:parse_iso_millis
+crates/core/src/member_leave_gap.rs:classify_leave_gaps:parse_iso_millis
+crates/core/src/member_leave_gap.rs:classify_leave_gaps:parse_iso_millis
+crates/core/src/member_leave_gap.rs:in_raid_window:parse_iso_millis
+crates/core/src/member_leave_gap.rs:in_raid_window:parse_iso_millis
+crates/core/src/member_leave_gap.rs:in_raid_window:parse_iso_millis
+crates/core/src/member_leave_gap.rs:usable_time:parse_iso_millis
+crates/core/src/membership.rs:normalize_timestamp:OffsetDateTime::parse
+crates/core/src/membership.rs:normalize_timestamp:utc.microsecond
+crates/core/src/metrics.rs:gateway_latency:latency.as_micros
+crates/core/src/metrics.rs:render_series:/ 1_000_000
+crates/core/src/metrics.rs:render_with_rest_guard:/ 1_000_000
+crates/core/src/metrics.rs:render_with_rest_guard:global_pause_remaining.as_secs_f64
+crates/core/src/metrics.rs:unix_now:elapsed.as_secs
+crates/core/src/onboarding_store.rs:drop_earlier_prompt:/ 1000
+crates/core/src/onboarding_store.rs:has_prompt:/ 1000
+crates/core/src/presence.rs:ms:parse_iso_millis
+crates/core/src/presence_store.rs:legacy_or_malformed_floor_marker_is_returned_without_writing:parse_iso_millis
+crates/core/src/presence_store.rs:probe_cycle_round_trips_through_postgres:parse_iso_millis
+crates/core/src/presence_store.rs:read_series_since:parse_iso_millis
+crates/core/src/presence_store.rs:stored_series_feeds_the_reopen_trigger:parse_iso_millis
+crates/core/src/presence_store.rs:truncated_scan_round_trips_and_delays_the_next_attempt:parse_iso_millis
+crates/core/src/presence_store.rs:truncated_scan_round_trips_and_delays_the_next_attempt:parse_iso_millis
+crates/core/src/presence_store.rs:windowed_series_read_returns_only_rows_inside_the_bound:parse_iso_millis
+crates/core/src/privacy.rs:analytics_refused_in:/ 1000
+crates/core/src/realtime_wire.rs:unix_millis:.div_euclid(1_000_000)
+crates/core/src/realtime_wire/tests.rs:now:OffsetDateTime::parse
+crates/core/src/rsvp_store.rs:iso_millis:dt.millisecond
+crates/core/src/scheduled.rs:format_iso_ms:/ 1_000
+crates/core/src/scheduled.rs:validate_schedule_at:/ 1_000_000
+crates/core/src/scheduled.rs:validate_schedule_at:OffsetDateTime::parse
+crates/core/src/send_admission.rs:millis:* 1000.0
+crates/core/src/sticky.rs:audit_sticky:/ 1000
+crates/core/src/sticky.rs:claim_buried_sticky:/ 1000
+crates/core/src/sticky.rs:claim_buried_sticky:/ 1000
+crates/core/src/sticky.rs:claim_buried_sticky:/ 1000
+crates/core/src/sticky.rs:claim_buried_sticky:/ 1000
+crates/core/src/sticky.rs:claim_sticky_post:/ 1000
+crates/core/src/sticky.rs:claim_sticky_post:/ 1000
+crates/core/src/sticky.rs:claim_sticky_post:/ 1000
+crates/core/src/sticky.rs:put_sticky:/ 1000
+crates/core/src/sticky.rs:put_sticky:/ 1000
+crates/core/src/sticky.rs:record_sticky_post:/ 1000
+crates/core/src/tickets.rs:two_years_after:.div_euclid(1_000_000)
+crates/core/src/tickets.rs:two_years_are_calendar_years_that_never_end_early:parse_iso_millis
+crates/core/src/twitch_eventsub.rs:stale_future_and_garbage_timestamps_fail_after_signature:parse_iso_millis
+crates/core/src/twitch_eventsub.rs:verify_delivery:parse_iso_millis
+crates/core/src/twitch_helix.rs:system_millis:elapsed.as_millis
+crates/core/src/voice.rs:count_unknown_starts_per_window:parse_iso_millis
+crates/core/src/voice.rs:count_unknown_starts_per_window:parse_iso_millis
+crates/core/src/voice.rs:find_blind_windows:parse_iso_millis
+crates/core/src/voice.rs:resolve_voice_end:.div_euclid(1000)
+crates/core/src/voice.rs:resolve_voice_end:parse_iso_millis
+crates/core/src/voice.rs:resolve_voice_end:parse_iso_millis
+crates/core/src/voice_heat.rs:record:hour.unix_timestamp
+crates/core/src/voice_heat.rs:record:sample_at.unix_timestamp
+crates/core/src/voice_heat.rs:truncate_to_hour:sample_at.unix_timestamp
+crates/core/src/voice_reconcile.rs:duration_secs:/ 1000
+crates/core/src/voice_reconcile.rs:reconcile_voice_halves:parse_iso_millis
+crates/core/src/voice_reconcile.rs:reconcile_voice_halves:parse_iso_millis
+crates/core/src/voice_reconcile.rs:reconcile_voice_halves:parse_iso_millis
+crates/core/src/voice_rooms.rs:parse_retry_after_ms:* 1000.0
+crates/core/src/voice_seeding_store.rs:record_spark:/ 1000
+crates/core/src/voice_utilities.rs:ping_render:/ 1_000
+crates/core/src/website_store.rs:tombstone_purge_cutoff:parse_iso_millis
+crates/cutover/src/backfill_history.rs:past_window:/ 1_000_000
+crates/cutover/src/backfill_metadata.rs:lock_history_writes:/ 1000
+crates/cutover/src/backfill_metadata.rs:record_snapshot_page:/ 1000
+crates/cutover/src/backfill_plan.rs:parse_ms:/ 1_000_000
+crates/cutover/src/backfill_plan.rs:parse_ms:OffsetDateTime::parse
+crates/cutover/src/backfill_snapshot/scoped.rs:timestamp:OffsetDateTime::parse
+crates/cutover/src/bin/audit_switch.rs:report:engaged_at.unix_timestamp
+crates/cutover/src/bin/backfill-metadata.rs:apply_requires_a_durable_receipt_and_reports_the_committed_page:/ 1_000_000
+crates/cutover/src/bin/backfill-metadata.rs:cursor_report_names_unset_in_progress_and_done:/ 1_000_000
+crates/cutover/src/bin/backfill-metadata.rs:history_bounds:/ 1_000_000
+crates/cutover/src/bin/backfill-metadata.rs:parse_receipt:OffsetDateTime::parse
+crates/cutover/src/bin/backfill-metadata.rs:snowflake_at:/ 1_000_000
+crates/cutover/src/bin/backfill.rs:main:elapsed().as_secs_f64
+crates/cutover/src/bin/backfill_messages.rs:main:elapsed().as_secs_f64
+crates/cutover/src/bin/reengagement_list.rs:run:parse_iso_millis
+crates/cutover/src/bin/report.rs:leave_gap:parse_iso_millis
+crates/cutover/src/bin/report.rs:voice_reconcile:parse_iso_millis
+crates/cutover/src/bin/report.rs:window_days:parse_iso_millis
+crates/cutover/src/cli.rs:now_iso:now.as_secs
+crates/cutover/src/cli.rs:now_iso:now.subsec_millis
+crates/cutover/src/dedupe.rs:parse_ms:/ 1_000_000
+crates/cutover/src/dedupe.rs:parse_ms:OffsetDateTime::parse
+crates/cutover/src/deletion_intake.rs:now_unix:elapsed.as_secs
+crates/cutover/src/gateway_funnel_commit.rs:commit_funnel_group:/ 1000
+crates/cutover/src/gateway_session.rs:advance:/ 1000
+crates/cutover/src/gateway_session.rs:commit_dispatch_with_music_departure:/ 1000
+crates/cutover/src/gateway_session.rs:commit_dispatch_with_music_departure:/ 1000
+crates/cutover/src/gateway_session.rs:insert:/ 1000
+crates/cutover/src/gateway_session.rs:insert:/ 1000
+crates/cutover/src/gateway_session.rs:insert_lifecycle:/ 1000
+crates/cutover/src/gateway_session.rs:insert_lifecycle:/ 1000
+crates/cutover/src/gateway_session.rs:insert_lifecycle:/ 1000
+crates/cutover/src/gateway_session.rs:milestones:/ 1_000_000
+crates/cutover/src/gateway_session.rs:touch_row:/ 1000
+crates/cutover/src/gateway_session.rs:touch_row:/ 1000
+crates/cutover/src/guild_dispatch_capture.rs:insert:/ 1000
+crates/cutover/src/guild_dispatch_capture.rs:insert_activity:/ 1000
+crates/cutover/src/leave_gap.rs:classify_leave_gaps:parse_iso_millis
+crates/cutover/src/leave_gap.rs:classify_leave_gaps:parse_iso_millis
+crates/cutover/src/leave_gap.rs:classify_leave_gaps:parse_iso_millis
+crates/cutover/src/leave_gap.rs:classify_leave_gaps:parse_iso_millis
+crates/cutover/src/leave_gap.rs:day_start_ms:parse_iso_millis
+crates/cutover/src/leave_gap.rs:fetch_leave_gap_feeds:/ 1_000_000
+crates/cutover/src/member_evidence.rs:millis:/ 1_000_000
+crates/cutover/src/member_evidence.rs:read:parse_iso_millis
+crates/cutover/src/music_history.rs:record:/ 1000
+crates/cutover/src/music_history.rs:record:/ 1000000
+crates/cutover/src/music_member.rs:begin_write:/ 1000
+crates/cutover/src/music_member.rs:requester_tags:/ 1000
+crates/cutover/src/raid_tools.rs:cohort_csv:OffsetDateTime::parse
+crates/cutover/src/raid_tools.rs:parse_targets:OffsetDateTime::parse
+crates/cutover/src/raid_tools.rs:validate:OffsetDateTime::parse
+crates/cutover/src/raid_tools.rs:window:OffsetDateTime::parse
+crates/cutover/src/reengagement.rs:epoch_millis:dt.millisecond
+crates/cutover/src/reengagement.rs:epoch_millis:dt.unix_timestamp
+crates/cutover/src/reengagement.rs:list_reengagement:parse_iso_millis
+crates/cutover/src/rest.rs:configuration_snapshots_store_masks_and_respect_member_opt_out:now_utc().unix_timestamp
+crates/cutover/src/rest.rs:configuration_snapshots_store_masks_and_respect_member_opt_out:observed.as_secs
+crates/cutover/src/rest.rs:iso_to_millis:/ 1_000_000
+crates/cutover/src/rest.rs:iso_to_millis:OffsetDateTime::parse
+crates/cutover/src/rest.rs:timestamp_ms:/ 1000
+crates/cutover/src/rest.rs:timestamp_ms:ts.as_micros
+crates/cutover/src/retention.rs:missed:elapsed().as_secs_f64
+crates/cutover/src/retention.rs:missed_except:elapsed().as_secs_f64
+crates/cutover/src/retention.rs:raw_expiry_batch:elapsed().as_millis
+crates/cutover/src/retention.rs:run_retention_core:elapsed().as_millis
+crates/cutover/src/retention.rs:run_retention_core:elapsed().as_millis
+crates/cutover/src/retention.rs:run_retention_inner:elapsed().as_millis
+crates/cutover/src/retention.rs:run_retention_inner:elapsed().as_millis
+crates/cutover/src/retention/windows.rs:from_setting:OffsetDateTime::parse
+crates/cutover/src/retention/windows.rs:instant:OffsetDateTime::parse
+crates/cutover/src/rollback_delta.rs:parse_since:OffsetDateTime::parse
+crates/cutover/src/rollback_delta.rs:parse_since:d.as_secs
+crates/cutover/src/self_role_store.rs:expire_stale_exchanges:older_than.as_seconds_f64
+crates/cutover/src/tickets.rs:timestamp:parse_iso_millis
+crates/cutover/src/voice_reconcile.rs:fetch_voice_halves:/ 1_000_000
+crates/cutover/src/voice_reconcile.rs:reconcile_voice_halves:/ 1000
+crates/cutover/src/voice_reconcile.rs:reconcile_voice_halves:/ 1000
+crates/cutover/src/voice_reconcile.rs:reconcile_voice_halves:/ 1000
+crates/cutover/src/voice_reconcile.rs:reconcile_voice_halves:/ 1000
+crates/cutover/src/voice_reconcile.rs:reconcile_voice_halves:/ 1000
+crates/cutover/src/voice_reconcile.rs:reconcile_voice_halves:parse_iso_millis
+crates/cutover/src/voice_reconcile.rs:reconcile_voice_halves:parse_iso_millis
+crates/cutover/src/voice_reconcile.rs:reconcile_voice_halves:parse_iso_millis
+crates/cutover/src/voice_reconcile.rs:reconcile_voice_halves:parse_iso_millis
+crates/cutover/src/voice_reconcile.rs:seeded_halves_cover_every_path:parse_iso_millis
+crates/cutover/src/voice_rooms.rs:add_companion:parse_iso_millis
+crates/cutover/src/voice_rooms.rs:add_kick_audit:parse_iso_millis
+crates/cutover/src/voice_rooms.rs:decode_companion:/ 1_000_000
+crates/cutover/src/voice_rooms.rs:decode_room:/ 1_000_000
+crates/cutover/src/voice_rooms.rs:insert_room:parse_iso_millis
+crates/cutover/src/voice_rooms.rs:persist_create:parse_iso_millis
+crates/discord/src/automod.rs:millis:/ 1_000
+crates/discord/src/automod.rs:millis:timestamp.as_micros
+crates/discord/src/channel_moderation.rs:component_collapse:now_utc().unix_timestamp
+crates/discord/src/channel_moderation.rs:execute_preview:now_utc().unix_timestamp
+crates/discord/src/channel_moderation.rs:execute_preview_cancel:now_utc().unix_timestamp
+crates/discord/src/channel_moderation.rs:execute_preview_confirm:at.unix_timestamp
+crates/discord/src/channel_moderation_reads.rs:inspect:OffsetDateTime::parse
+crates/discord/src/channel_moderation_reads.rs:preview:/ 1000
+crates/discord/src/channel_moderation_reads.rs:preview:/ 1000
+crates/discord/src/channel_moderation_reads.rs:preview:/ 1_000_000
+crates/discord/src/event_permission_readback.rs:read_permissions:now_utc().unix_timestamp
+crates/discord/src/event_permission_readback.rs:read_permissions:until.as_secs
+crates/discord/src/event_permission_readback/tests.rs:permission_projection_refuses_partial_or_unrelated_cache:now_utc().unix_timestamp
+crates/discord/src/executor.rs:only_a_start_waits_longer_than_one_read_for_its_turn:elapsed().as_millis
+crates/discord/src/executor.rs:retry_blocked_at_boot:elapsed().as_millis
+crates/discord/src/executor.rs:timeout_until_iso:unwrap_or_default().as_secs
+crates/discord/src/executor.rs:unix_millis_now:elapsed.as_millis
+crates/discord/src/giveaway.rs:eligible_entrants:/ 1_000_000
+crates/discord/src/giveaway.rs:enter_inner:/ 1_000_000
+crates/discord/src/giveaway.rs:enter_inner:at.as_secs
+crates/discord/src/giveaway.rs:enter_inner:at.as_secs
+crates/discord/src/giveaway.rs:enter_inner:now.unix_timestamp
+crates/discord/src/giveaway.rs:enter_inner:now.unix_timestamp
+crates/discord/src/giveaway.rs:member_evidence:OffsetDateTime::parse
+crates/discord/src/giveaway.rs:member_evidence:joined.unix_timestamp
+crates/discord/src/giveaway.rs:member_evidence:joined.unix_timestamp
+crates/discord/src/giveaway.rs:member_evidence:now.unix_timestamp
+crates/discord/src/giveaway.rs:member_evidence:now.unix_timestamp
+crates/discord/src/giveaway.rs:refresh:whole_seconds
+crates/discord/src/giveaway.rs:render:ends_at.unix_timestamp
+crates/discord/src/giveaway.rs:render:ends_at.unix_timestamp
+crates/discord/src/giveaway.rs:render:now_utc().unix_timestamp
+crates/discord/src/giveaway.rs:render_detail:ends_at.unix_timestamp
+crates/discord/src/giveaway.rs:render_detail:receipt.unix_timestamp
+crates/discord/src/giveaway.rs:take_budget:as_secs
+crates/discord/src/giveaway_list.rs:render_active_list:ends_at.unix_timestamp
+crates/discord/src/help_navigation.rs:record_accepted:elapsed.as_micros
+crates/discord/src/internal_actions.rs:delay_ms:* 1000.0
+crates/discord/src/internal_exec/voice_move_reads.rs:voice_move_evidence_until:as_micros
+crates/discord/src/internal_exec/voice_move_reads.rs:voice_move_evidence_until:until.as_micros
+crates/discord/src/leveling_runtime.rs:award:parse_iso_millis
+crates/discord/src/leveling_runtime.rs:handle_interaction_at:parse_iso_millis
+crates/discord/src/lfg_interactions.rs:execute_scoped:/ 1_000_000
+crates/discord/src/lfg_interactions.rs:execute_scoped:/ 1_000_000
+crates/discord/src/lfg_interactions.rs:execute_scoped:/ 1_000_000
+crates/discord/src/lfg_interactions.rs:execute_scoped:OffsetDateTime::parse
+crates/discord/src/lfg_interactions.rs:sweep_lifecycle_row:OffsetDateTime::parse
+crates/discord/src/lfg_list.rs:list:now.unix_timestamp
+crates/discord/src/onboarding_permissions.rs:from_json:OffsetDateTime::parse
+crates/discord/src/pipeline.rs:handle_inner:.div_euclid(1000)
+crates/discord/src/pipeline.rs:handle_inner:at.as_micros
+crates/discord/src/pipeline.rs:handle_inner:parse_iso_millis
+crates/discord/src/pipeline.rs:handle_inner:parse_iso_millis
+crates/discord/src/pipeline.rs:handle_inner:parse_iso_millis
+crates/discord/src/pipeline.rs:handle_inner:parse_iso_millis
+crates/discord/src/pipeline.rs:legacy_stamp:.div_euclid(1000)
+crates/discord/src/pipeline.rs:legacy_stamp:ts.as_micros
+crates/discord/src/pipeline.rs:snapshot_invites:parse_iso_millis
+crates/discord/src/pipeline.rs:stamp_ms:parse_iso_millis
+crates/discord/src/ratelimit_guard.rs:absolute_reset_epoch_installs_a_bucket_deadline:unwrap().as_secs_f64
+crates/discord/src/ratelimit_guard.rs:begin_global_locked:as_millis
+crates/discord/src/ratelimit_guard.rs:global_until:try_from_secs_f64
+crates/discord/src/ratelimit_guard.rs:observe_bare_retry_after_locked:try_from_secs_f64
+crates/discord/src/ratelimit_guard.rs:observe_bucket_headers:EPOCH_SKEW_FLOOR.as_millis
+crates/discord/src/ratelimit_guard.rs:observe_bucket_headers:skew.as_millis
+crates/discord/src/ratelimit_guard.rs:observe_bucket_headers:try_from_secs_f64
+crates/discord/src/ratelimit_guard.rs:observe_bucket_headers:try_from_secs_f64
+crates/discord/src/ratelimit_guard.rs:parse_retry_after_header:delta.as_secs_f64
+crates/discord/src/realtime_roster.rs:wire_time:OffsetDateTime::parse
+crates/discord/src/realtime_roster/baseline.rs:validate_baseline_row:.div_euclid(1_000_000)
+crates/discord/src/rsvp.rs:execute:OffsetDateTime::parse
+crates/discord/src/rsvp.rs:execute:saved_at.unix_timestamp
+crates/discord/src/staging_slash_smoke.rs:run_offline:elapsed().as_millis
+crates/discord/src/voice_rooms.rs:far_future_global_backoff_returns_bounded_ratelimited:GLOBAL_BACKOFF_MAX.as_secs
+crates/discord/src/voice_rooms.rs:oldest_age_secs:elapsed().as_secs
+crates/discord/src/voice_rooms.rs:send_request:wait.as_millis
+crates/discord/src/voice_rooms.rs:send_request:wait.as_secs
+crates/discord/src/voice_rooms.rs:send_request:wait.as_secs
+crates/discord/src/warning_history.rs:valid_timestamp:OffsetDateTime::parse
+crates/music-core/src/card.rs:format_duration:duration.as_secs
+crates/music-core/src/queue.rs:millis:duration.as_millis
+crates/music-nntune/src/lib.rs:now:now_utc().unix_timestamp
+crates/music-nntune/src/tests.rs:repeated_transport_failures_stop_after_three_retries:elapsed().as_millis
+crates/music-nntune/src/tests.rs:retry_after_must_fit_the_remaining_range_and_play_budgets:elapsed().as_millis
+crates/music-nntune/src/tests.rs:transient_failures_retry_the_same_range_and_honor_retry_after:elapsed().as_millis
+crates/music-worker/src/cadence.rs:micros:duration.as_micros
+crates/music-worker/src/cadence.rs:sent:FRAME.as_micros
+crates/music-worker/src/cadence.rs:sent:as_micros
+crates/music-worker/src/lib.rs:play_to_audio_ms:unwrap_or_default().as_millis
+crates/music-worker/src/lib.rs:start_to_audio_ms:as_millis
+crates/music-worker/src/now_playing.rs:a_backed_off_member_check_keeps_the_revision_until_the_card_changes:elapsed().as_secs
+crates/music-worker/src/now_playing.rs:a_backed_off_member_check_keeps_the_revision_until_the_card_changes:elapsed().as_secs
+crates/music-worker/src/now_playing.rs:assert_sent_at:elapsed().as_secs
+crates/music-worker/src/now_playing.rs:delivery:from_secs_f64
+crates/music-worker/src/now_playing.rs:playback_controls_and_attribution_removal_bypass_the_queue_window:elapsed().as_millis
+crates/music-worker/src/now_playing.rs:playback_controls_and_attribution_removal_bypass_the_queue_window:time.as_millis
+crates/music-worker/src/now_playing.rs:queue_bursts_publish_the_latest_view_once_per_window:elapsed().as_millis
+crates/music-worker/src/now_playing.rs:rate_limit_retry_uses_the_latest_view_when_the_bucket_opens:elapsed().as_millis
+crates/music-worker/src/now_playing.rs:the_player_card_ignores_changes_to_the_queue_count:elapsed().as_millis
+crates/music-worker/src/playback.rs:encode_with_quality:/ 1_000_000_000
+crates/music-worker/src/session.rs:card_command:target.as_secs
+crates/music-worker/src/session.rs:card_view:duration.as_millis
+crates/music-worker/src/session.rs:card_view:idle_at.as_secs
+crates/music-worker/src/session.rs:card_view:unwrap_or_default().as_secs
+crates/music-worker/src/session.rs:control:duration.as_millis
+crates/music-worker/src/session.rs:control:now.as_millis
+crates/music-worker/src/session.rs:control:position.as_millis
+crates/music-worker/src/session.rs:new:unwrap_or_default().as_millis
+crates/music-worker/src/session.rs:observe:now.as_micros
+crates/music-worker/src/session.rs:observe:now.as_secs
+crates/music-worker/src/session.rs:reconcile_room:elapsed().as_millis
+crates/music-worker/src/session_autoplay.rs:pick:duration.as_millis
+crates/music-worker/src/voice.rs:session:/ 1000
+crates/music-worker/src/voice.rs:session:from_secs_f64
+crates/voice-probe/src/runner.rs:now_micros:elapsed.as_micros
+crates/voice-probe/src/runner.rs:record_rtt:/ 1000
+crates/voice-probe/src/runner.rs:run_rtt:* 1000.0
+crates/voice-probe/src/runner.rs:run_rtt:/ 1000
+crates/voice-probe/src/runner.rs:run_rtt:elapsed().as_secs_f64

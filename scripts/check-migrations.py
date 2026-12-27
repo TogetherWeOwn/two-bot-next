@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_time
 from script_intake import decode_legacy_json, unique_object
 sys.path.pop(0)
 
@@ -159,6 +160,14 @@ def main(argv=None):
         lock = read_lock(lock_path.read_bytes())
         previous, previous_lock = baseline(args.root, args.base_ref) if args.base_ref else (None, None)
         validate(migrations, lock, previous, previous_lock)
+        # Both CI and the staged-tree hook already compare reviewed files here.
+        if args.root == ROOT:
+            ref = args.base_ref or "HEAD"
+            previous_sites = None
+            if git(ROOT, "ls-tree", "--full-tree", ref, "--", check_time.INVENTORY):
+                previous_sites = git(ROOT, "show", f"{ref}:{check_time.INVENTORY}").decode()
+            if check_time.check(ROOT, previous_sites):
+                return 1
     except (MigrationError, OSError) as error:
         print(f"Migration check failed: {error}", file=sys.stderr)
         return 1

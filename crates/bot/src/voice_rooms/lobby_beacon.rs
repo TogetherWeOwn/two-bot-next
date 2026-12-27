@@ -12,6 +12,7 @@ use sqlx::PgPool;
 use two_bot_core::{
     lobby_beacon::{Beacon, Dwell, BEACON_TTL},
     lobby_beacon_store::{self as store, BeaconSettings, Scope},
+    temporal::Moment,
     voice_alias::AliasTable,
     voice_seeding::{activation_enabled, P0_KEY},
 };
@@ -105,16 +106,16 @@ impl LobbyBeacons {
     pub async fn restore(&self) -> Result<(), sqlx::Error> {
         let rows = store::load_open(&self.pool, self.guild).await?;
         let now = self.now();
+        let wall = Moment::from(OffsetDateTime::now_utc());
         let mut state = self.state();
         for row in rows {
-            let age =
-                Duration::from_secs((wall_ms() / 1000).saturating_sub(row.created_unix_seconds));
+            let age = wall.elapsed_since(row.created_at).duration();
             let mut card = Beacon::new(
                 row.channel,
                 row.starter,
                 String::new(),
                 now.saturating_sub(age),
-                row.created_unix_seconds,
+                row.created_at.floor_discord_seconds(),
             );
             card.peak = row.peak;
             card.sparked = row.sparked;
@@ -373,7 +374,13 @@ impl LobbyBeacons {
                 .get(&starter)
                 .cloned()
                 .unwrap_or_else(|| "member".to_owned());
-            let mut card = Beacon::new(channel, starter, name, self.now(), wall_ms() / 1000);
+            let mut card = Beacon::new(
+                channel,
+                starter,
+                name,
+                self.now(),
+                Moment::from(OffsetDateTime::now_utc()).floor_discord_seconds(),
+            );
             card.observe(&[starter], state.game(starter, &self.aliases), self.now());
             (dwell, card)
         };
@@ -613,3 +620,6 @@ mod tests {
         assert!(activation_enabled(Some("1"), Some("execute")));
     }
 }
+
+#[cfg(test)]
+mod bug_1a8a0a11;
