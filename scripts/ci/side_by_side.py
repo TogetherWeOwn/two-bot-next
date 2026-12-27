@@ -3,6 +3,7 @@
 
 `side_by_side.py start <program> <arguments>` waits for a free slot, starts the program in
 the background and returns. As cargo's target runner it does that for every test program.
+With SIDE_BY_SIDE_WAITS set, the program starts at once and takes no slot.
 `side_by_side.py finish` waits for all of them, prints their output and fails if any failed.
 Each start is also recorded in runs.jsonl, for check_skipped_tests.py.
 """
@@ -73,8 +74,8 @@ def start(command):
     running = lock(folder / "running", fcntl.LOCK_SH)
     name = Path(command[0]).name.rpartition("-")[0]
     exclusive = EXCLUSIVE.get((os.environ.get("CARGO_PKG_NAME"), name))
-    # A program that waits for its turn must not keep a slot from the others.
-    slot = None if exclusive else free_slot(folder)
+    # A program that waits for its turn, or hardly uses the processor, must not keep a slot from the others.
+    slot = None if exclusive or "SIDE_BY_SIDE_WAITS" in os.environ else free_slot(folder)
     number = len(list(folder.glob("*.log")))
     log = folder / f"{number:04}-{Path(command[0]).name}.log"
     log.touch()

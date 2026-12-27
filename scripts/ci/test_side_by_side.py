@@ -65,6 +65,12 @@ class SideBySideTests(unittest.TestCase):
         self.start("third", "touch third.done", **slots)
         self.assertIn("3 programs passed, 0 failed", self.runner("finish").stdout)
 
+    def test_a_program_that_mostly_waits_takes_no_slot(self):
+        one_slot = {"SIDE_BY_SIDE_SLOTS": "1"}
+        self.start("waiting", MEET, "waiting", "working", SIDE_BY_SIDE_WAITS="1", **one_slot)
+        self.start("working", MEET, "working", "waiting", **one_slot)
+        self.assertIn("2 programs passed, 0 failed", self.runner("finish").stdout)
+
     def test_one_failure_fails_the_step_and_shows_its_output(self):
         self.start("broken", "echo 'assertion failed: made up' >&2; exit 101")
         self.start("healthy", "true")
