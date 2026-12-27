@@ -202,3 +202,28 @@ async fn control_in_flight_dispatch_not_dropped_for_fairness() {
         .expect("actor must exit after inbox close")
         .unwrap();
 }
+
+/// Every command of a burst after the 32nd used to wait for a timer tick.
+#[tokio::test(start_paused = true)]
+async fn a_burst_with_nothing_else_to_do_needs_no_timer_tick() {
+    let (live, store, http, _) = fixture();
+    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    send_churn(&tx, CHURN_BASE, 250);
+    let (status_tx, status_rx) = oneshot::channel();
+    tx.send(ActorCommand::Status(status_tx)).unwrap();
+    let tick = Duration::from_secs(5);
+    let started = tokio::time::Instant::now();
+    let backpressure = ActorInboxBackpressure::default();
+    tokio::select! {
+        () = run_actor_with_limits(&mut worker, rx, tick, ActorLimits::default(), &backpressure) => {
+            panic!("the actor stopped");
+        }
+        status = status_rx => drop(status.expect("status reply")),
+    }
+    assert!(
+        started.elapsed() < tick,
+        "250 queued commands took {:?}",
+        started.elapsed()
+    );
+}

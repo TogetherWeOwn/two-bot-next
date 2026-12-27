@@ -330,6 +330,7 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_TUNING_LOG_TEST_CHILD: TEST,
   TWO_TEST_VOICE_OVERFLOW_METRICS_CHILD: TEST,
   TWO_QUERY_OBSERVER_CALLSITE_CHILD: TEST,
+  TWO_AUTOMOD_CRASH_WORKER: TEST,
   TWO_GUILD_INVITE_CODE: "store-only guild setting; read from the live settings snapshot, never from the process environment",
   TWO_OPS_CONFIG_URL: "ops-record fetch URL; reaches the Container only through an explicit containerEnvVars line when the Operator sets it, never this flag allowlist",
   TWO_OPS_CONFIG_TOKEN: SECRET,

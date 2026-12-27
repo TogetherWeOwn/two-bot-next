@@ -1204,9 +1204,9 @@ pub async fn pause_audited(
 /// Resume a paused giveaway: the deadline moves forward by the paused span
 /// (see [`crate::giveaway::resume_deadline_ms`]), the pause marker clears,
 /// and entries reopen. Returns the new deadline, or `None` when the giveaway
-/// is unknown, not paused, or the recomputed deadline is unrepresentable.
-/// The row lock serializes racing resumes; the second finds `open` and
-/// reports `None`.
+/// is unknown, not paused, claimed for a draw, or the recomputed deadline is
+/// unrepresentable. The row lock serializes racing resumes and draw claims; a
+/// second resume finds `open` and reports `None`.
 pub async fn resume_giveaway(
     pool: &Pool<Postgres>,
     guild_id: &str,

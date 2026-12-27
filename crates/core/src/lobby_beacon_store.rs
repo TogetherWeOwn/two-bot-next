@@ -231,6 +231,23 @@ pub async fn set_permanent_quiet(
     Ok(())
 }
 
+/// Which of `members` saved `/quiet always`.
+pub async fn permanently_quiet(
+    pool: &PgPool,
+    guild: u64,
+    members: &[u64],
+) -> Result<Vec<u64>, sqlx::Error> {
+    let members: Vec<String> = members.iter().map(u64::to_string).collect();
+    let quiet: Vec<String> = sqlx::query_scalar(
+        "SELECT member_id FROM member_beacon_opt_outs WHERE guild_id=$1 AND member_id=ANY($2)",
+    )
+    .bind(guild.to_string())
+    .bind(members)
+    .fetch_all(pool)
+    .await?;
+    Ok(quiet.iter().filter_map(|id| snowflake(id)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
