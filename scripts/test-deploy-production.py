@@ -85,7 +85,7 @@ class DeployProduction(unittest.TestCase):
     def test_a_rerun_checks_its_commit_before_anything_runs(self):
         checkout, check = self.deploy["steps"][:2]
         self.assertIn("actions/checkout@", checkout["uses"])
-        self.assertEqual(check.get("if"), "github.run_attempt != '1'")
+        self.assertEqual(check.get("if"), "needs.changes.outputs.attempt != github.run_attempt")
         self.assertEqual(check["run"], "bash .github/scripts/release-gate.sh")
 
     def test_deploys_never_restore_caches_from_pull_request_checks(self):

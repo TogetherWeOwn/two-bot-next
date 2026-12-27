@@ -24,6 +24,8 @@ jobs:
       deployments: read
     outputs:
       migrations: ${{ steps.detect.outputs.migrations }}
+      # The run attempt that checked the commit. A rerun of only the later jobs keeps it.
+      attempt: ${{ steps.detect.outputs.attempt }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,6 +57,7 @@ jobs:
           fi
           echo "live=${live:-unknown} migrations=$changed"
           echo "migrations=$changed" >> "$GITHUB_OUTPUT"
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   migrate_plan:
     name: Plan production migrations
@@ -201,10 +204,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # `changes` checked the commit before the migrations, and a merge since then must not stop this job. A rerun can come
-      # much later, so it checks again.
+      # `changes` checked the commit before the migrations, and a merge since then must not stop this job. When `changes` ran
+      # in an earlier attempt, this rerun can come much later, so it checks again.
       - name: Check the release commit
-        if: github.run_attempt != '1'
+        if: needs.changes.outputs.attempt != github.run_attempt
         working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
