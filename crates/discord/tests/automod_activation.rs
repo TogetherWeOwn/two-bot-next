@@ -4845,6 +4845,39 @@ async fn a_stored_repeat_does_not_say_when_an_unrecorded_copy_came() {
     mock.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_waiting_repeat_survives_an_unrelated_message_without_storing_private_timing() {
+    let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
+    let mock = discord_with([], |request| {
+        let third = request.method == "GET" && request.path.ends_with("8663");
+        third.then(|| {
+            let mut message = message_json("8663", "same words");
+            message["timestamp"] = json!("2026-10-02T00:00:10.000000+00:00");
+            ScriptedResponse::json(200, message)
+        })
+    })
+    .await;
+    let bot = governed(&mock, []);
+    *bot.live.lock().unwrap() = Some(repeat_rule(3, 30));
+    bot.process(says("8661", "same words", 0)).await;
+    let memory = MemoryOnly::default();
+    let unrecorded = says("8662", "same words", 4);
+    bot.activation.process_with(&memory, unrecorded, AT).await;
+    bot.process(says("8664", "different words", 6)).await;
+    let holder = bot.lane.admit().await.unwrap();
+    let third = bot.process(says("8663", "same words", 10)).await;
+    assert_eq!(third, ActivationOutcome::Waiting, "both copies count");
+    let stored = bot.ledger.after_a_crash();
+    let stored = stored.ledger_waiting(STAGING_GUILD_ID).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].matched.earlier_copies_ms, [10_000]);
+    holder.complete(None).await.unwrap();
+    bot.activation.finish(GRACE).await;
+    assert_eq!(deletes(&mock), [delete_path("8663")]);
+    assert_eq!(bot.ledger.violations(), 1);
+    mock.shutdown().await;
+}
+
 /// Slice 3d (spec §5.0): the preview handle reads the shared runtime under
 /// its lock and releases it synchronously — no executor, ledger, or facts
 /// call, and a second read sees the same live state. Runs on a Tokio runtime

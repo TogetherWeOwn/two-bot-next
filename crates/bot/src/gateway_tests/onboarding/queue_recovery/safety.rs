@@ -522,6 +522,37 @@ async fn onboarding_queue_automod_does_not_store_when_an_unrecorded_copy_came() 
     .await;
 }
 
+#[tokio::test]
+async fn onboarding_queue_automod_keeps_a_repeat_across_a_gap() {
+    in_every_pause(&[Pause::Erasure], async |_, bench, first| {
+        bench.world().here.insert(STAYS, JOINED_AT);
+        let mut missed =
+            [first, first + 1, first + 2, first + 3].map(|seq| says(seq, STAYS, "same words"));
+        missed[2] = says(first + 2, STAYS, "unrelated");
+        missed[0]["d"]["mentions"] = json!([user(NEWCOMER)]);
+        let protection = protects_after(bench, &missed).await;
+        let ids = missed.each_ref().map(event_id);
+        let stored: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT message_id, cardinality(matched_earlier_copies_ms)
+             FROM automod_delivery_claims WHERE matched_filter IS NOT NULL",
+        )
+        .fetch_all(bench.db.pool())
+        .await
+        .unwrap();
+        let mut expected = Protection::default();
+        if is_staging() {
+            assert_eq!(violations(bench).await, [(STAYS.to_string(), 1)]);
+            expected.deleted = ids[3..].to_vec();
+            assert_eq!(stored, [(ids[3].clone(), 1)]);
+        } else {
+            assert!(stored.is_empty(), "{stored:?}");
+        }
+        assert_eq!(protection, expected);
+        nothing_about(bench, [NEWCOMER.to_string(), ids[0].clone()]).await;
+    })
+    .await;
+}
+
 fn bans(seq: u64, by: u64, target: u64) -> Value {
     let id: u64 = date_to_snowflake(now_millis_for_test() as u64)
         .parse()
