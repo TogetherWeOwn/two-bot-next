@@ -421,10 +421,12 @@ the bot does not resume its session, and what Discord held for it is lost.
   received since. `/readyz` reports the failure for 75 seconds, then the program exits
   with code 1. The next start does the same as after a pause. Rows that do not wait
   for the saved position are not written either: levels, activity, and what
-  `event_store` has about messages, threads, voice and presence. Still stop the bot
-  first. One that has never saved a position does not notice the erasure. A version from
-  before #3507 can go on writing such rows until the program exits. If it ran during an
-  erasure, run `erase-member` again before the next start.
+  `event_store` has about messages, threads, voice and presence. But automod violations,
+  Voice Seeding and what a command stores do not look at the saved position, so the bot
+  can still write those until the program exits (#3880). One that has never saved a
+  position does not notice the erasure, and a version from before #3507 writes all of
+  these. So stop the bot first. If one ran during an erasure, run `erase-member` again
+  before the next start.
 - If the pause was longer than 15 minutes, or Discord refuses to resume, the bot does
   not learn who left in it. They stay on record as here and their music data stays,
   until they join and leave again. The bot does not take a member's absence from a
@@ -556,9 +558,10 @@ For a rollback to a database from before a cutover, follow the
 [order of a rollback](rollback-delta.md#order-of-a-rollback). The
 last export has every receipt, and `rollback-delta import` itself repeats the opt-outs,
 the requested deletions and the operator erasures that came after the backup. So steps 2
-to 5 are not needed. Steps 3 and 4 before the import change nothing about the result. Do
-not do step 5, neither before nor after the import. It would also delete what a member who
-came back has stored since. After the import, step 3 shows if all of it is repeated: no
+to 5 are not needed, so skip them. Step 4 before the import can even keep a member out who
+is in again: one who had repeated their opt-out right before the backup, and opted in, out
+and in again after it. Step 5, before or after the import, would also delete what a member
+who came back has stored since. After the import, step 3 shows if all of it is repeated: no
 opt-outs, no requested deletions and no operator erasures.
 
 A restored session is resumed only if the backup is at most 15 minutes old. From an
