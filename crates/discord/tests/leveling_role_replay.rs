@@ -14,7 +14,7 @@ use sqlx::PgPool;
 use tokio::time::Instant;
 use twilight_model::gateway::event::Event;
 use two_bot_core::{
-    leveling::{LevelRoleReward, XpAward},
+    leveling::{LevelRoleReward, XpAward, XpSource},
     leveling_store as store,
     send_admission::{PgSendAdmission, SendAdmission},
     MemStore, OnboardingGates, OnboardingMode,
@@ -40,11 +40,11 @@ fn at(seconds: i64) -> String {
 }
 
 /// A message this many seconds into the test. The same second is the same message.
-fn message(seconds: i64) -> Event {
+fn message(member: u64, seconds: i64) -> Event {
     let body = json!({
         "id": (4_000_000_000_000_000_000_u64 + seconds as u64).to_string(),
         "guild_id": GUILD.to_string(), "channel_id": CHANNEL.to_string(),
-        "author": {"id": MEMBER.to_string(), "username": "member", "discriminator": "0", "bot": false},
+        "author": {"id": member.to_string(), "username": "member", "discriminator": "0", "bot": false},
         "content": "hello there", "timestamp": at(seconds).replace('Z', "+00:00"),
         "edited_timestamp": null, "tts": false, "mention_everyone": false, "mentions": [],
         "mention_roles": [], "attachments": [], "embeds": [], "pinned": false, "type": 0,
@@ -109,6 +109,15 @@ impl World {
         discord: &MockRest,
         seconds: i64,
     ) -> Result<Vec<XpAward>, LevelingRuntimeError> {
+        self.receive_for(discord, MEMBER, seconds).await
+    }
+
+    async fn receive_for(
+        &self,
+        discord: &MockRest,
+        member: u64,
+        seconds: i64,
+    ) -> Result<Vec<XpAward>, LevelingRuntimeError> {
         let lane = Arc::new(self.lane());
         let rest = ActionExecutor::with_admission(TOKEN.into(), Some(discord.origin()), lane);
         let runtime = LevelingRuntime::new(
@@ -122,7 +131,7 @@ impl World {
         );
         OrderedLevelingPipeline::new(MemStore::new(), Some(runtime))
             .handle_at(
-                &message(seconds),
+                &message(member, seconds),
                 &at(seconds),
                 MessageEligibility::default(),
             )
@@ -224,6 +233,37 @@ async fn the_role_is_given_when_later_messages_were_saved_too() {
     world.close().await;
 }
 
+#[tokio::test]
+async fn replay_does_not_credit_a_later_message_or_voice_level() {
+    for source in [XpSource::Message, XpSource::Voice] {
+        let world = World::new(80).await;
+        let first = world.saved_without_role(0).await;
+        assert!(!first.leveled_up);
+        let later = match source {
+            XpSource::Message => world.saved_without_role(60).await,
+            XpSource::Voice => store::award_voice(
+                &world.pool,
+                &GUILD.to_string(),
+                &MEMBER.to_string(),
+                60,
+                &at(2),
+                None,
+            )
+            .await
+            .unwrap(),
+        };
+        assert!(later.leveled_up);
+        let discord = discord(|_| None).await;
+        let replay = world.receive(&discord, 0).await.unwrap()[0];
+        assert!(!replay.leveled_up);
+        assert_eq!((replay.previous_level, replay.level), (0, 0));
+        assert_eq!((replay.awarded, replay.total_xp), (0, later.total_xp));
+        assert!(discord.requests().is_empty());
+        discord.shutdown().await;
+        world.close().await;
+    }
+}
+
 /// A failed role call stops the bot before its checkpoint, so the message
 /// comes back after that as well.
 #[tokio::test]
@@ -272,6 +312,47 @@ async fn a_role_that_discord_does_not_accept_does_not_stop_the_bot_again() {
         let asked = discord.requests();
         let asked = asked.iter().filter(|request| request.method == method);
         assert_eq!(asked.count(), 1, "{case}: asked once");
+        discord.shutdown().await;
+        world.close().await;
+    }
+}
+
+#[tokio::test]
+async fn replay_put_failure_allows_the_next_members_level_role() {
+    for failure in [
+        ScriptedResponse::status(500),
+        ScriptedResponse::status(204).delayed(Duration::from_millis(4500)),
+    ] {
+        let world = World::new(90).await;
+        world.saved_without_role(0).await;
+        let next = MEMBER + 1;
+        store::award(
+            &world.pool,
+            &GUILD.to_string(),
+            &next.to_string(),
+            XpSource::Voice,
+            90,
+            &at(-600),
+            None,
+        )
+        .await
+        .unwrap();
+        let discord = discord(move |r| {
+            (r.method == "PUT" && r.path.contains(&format!("/members/{MEMBER}/")))
+                .then(|| failure.clone())
+        })
+        .await;
+
+        world.receive(&discord, 0).await.unwrap();
+        let awards = world.receive_for(&discord, next, 1).await.unwrap();
+        assert_eq!(awards[0].total_xp, 105);
+        assert_eq!(given(&discord), [ROLE, ROLE]);
+        let requests = discord.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].path.ends_with(&format!("/members/{next}")));
+        assert!(requests[3]
+            .path
+            .ends_with(&format!("/members/{next}/roles/{ROLE}")));
         discord.shutdown().await;
         world.close().await;
     }

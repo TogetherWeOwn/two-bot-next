@@ -515,13 +515,16 @@ async fn replayed_award(
     channel_id: Option<&str>,
     total_xp: u64,
 ) -> Result<Option<XpAward>, LevelingStoreError> {
-    let earned_since: Option<i64> = sqlx::query_scalar(
-        "SELECT SUM(xp)::bigint FROM xp_awards
-         WHERE guild_id = $1 AND member_id = $2 AND source <> 'decay'
-           AND occurred_at >= $3::text::timestamptz
-         HAVING BOOL_OR(source = 'message' AND xp > 0
-                        AND occurred_at = $3::text::timestamptz
-                        AND channel_id IS NOT DISTINCT FROM $4)",
+    // Awards are inserted under the member lock. Their ids preserve that
+    // order even when a voice award and a message share a timestamp.
+    let saved: Option<(i32, i64)> = sqlx::query_as(
+        "SELECT m.xp, (SELECT COALESCE(SUM(xp), 0) FROM xp_awards
+                       WHERE guild_id = m.guild_id AND member_id = m.member_id
+                         AND id > m.id AND source <> 'decay')
+         FROM xp_awards m
+         WHERE m.guild_id = $1 AND m.member_id = $2 AND m.source = 'message'
+           AND m.xp > 0 AND m.occurred_at = $3::text::timestamptz
+           AND m.channel_id IS NOT DISTINCT FROM $4",
     )
     .bind(guild_id)
     .bind(member_id)
@@ -529,9 +532,10 @@ async fn replayed_award(
     .bind(channel_id)
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(earned_since.map(|earned| {
-        let previous_level = level_for_xp(total_xp.saturating_sub(earned as u64));
-        let level = level_for_xp(total_xp);
+    Ok(saved.map(|(amount, later)| {
+        let reached = total_xp.saturating_sub(later as u64);
+        let previous_level = level_for_xp(reached.saturating_sub(amount as u64));
+        let level = level_for_xp(reached);
         XpAward {
             awarded: 0,
             total_xp,

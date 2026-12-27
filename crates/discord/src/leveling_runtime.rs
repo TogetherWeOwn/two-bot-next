@@ -861,7 +861,8 @@ impl LevelingRuntime {
                 self.apply_replayed_level_roles(&request, &guild, result.level)
                     .await
             } else {
-                self.apply_level_roles(&request, &guild, result.level).await
+                self.apply_level_roles(&request, &guild, result.level, None)
+                    .await
             };
             applied.map_err(|cause| LevelingRuntimeError::RoleApplication {
                 cause,
@@ -884,13 +885,11 @@ impl LevelingRuntime {
         level: u64,
     ) -> Result<(), RoleApplicationError> {
         let started = Instant::now();
-        loop {
-            let attempt = self.apply_level_roles(request, guild, level);
-            let cause = match timeout_at(started + REPLAYED_ROLES_MAX, attempt).await {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(cause)) => cause,
-                Err(_) => DiscordError::Timeout.into(),
-            };
+        let deadline = started + REPLAYED_ROLES_MAX;
+        while let Err(cause) = self
+            .apply_level_roles(request, guild, level, Some(deadline))
+            .await
+        {
             let busy = cause.lane_was_busy();
             if busy && started.elapsed() < REPLAYED_LANE_WAIT {
                 sleep(REPLAYED_LANE_RETRY).await;
@@ -904,8 +903,9 @@ impl LevelingRuntime {
                 level,
                 "level role not given after a restart; it waits for the next level"
             );
-            return Ok(());
+            break;
         }
+        Ok(())
     }
 
     /// Plan and apply the level-up roles after the award committed.
@@ -914,19 +914,40 @@ impl LevelingRuntime {
         request: &AwardRequest,
         guild: &str,
         level: u64,
+        replay_deadline: Option<Instant>,
     ) -> Result<(), RoleApplicationError> {
-        let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
-        if rewards.is_empty() {
+        let read = async {
+            let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
+            if rewards.is_empty() {
+                return Ok::<_, RoleApplicationError>(None);
+            }
+            let held = self
+                .executor
+                .member_role_ids(request.guild_id, request.member_id)
+                .await?;
+            Ok(Some(plan_reward_roles(
+                level, &rewards, &held, true, false,
+            )?))
+        };
+        // A PUT must time out inside the transport so it can settle its permit.
+        let plan = match replay_deadline {
+            Some(at) => timeout_at(at, read)
+                .await
+                .map_err(|_| DiscordError::Timeout)??,
+            None => read.await?,
+        };
+        let Some(plan) = plan else {
             return Ok(());
-        }
-        let held = self
-            .executor
-            .member_role_ids(request.guild_id, request.member_id)
-            .await?;
-        let plan = plan_reward_roles(level, &rewards, &held, true, false)?;
+        };
         let (applied, failed, skipped) = self
             .executor
-            .execute_reward_roles(request.guild_id, request.member_id, &plan, None)
+            .execute_reward_roles_until(
+                request.guild_id,
+                request.member_id,
+                &plan,
+                None,
+                replay_deadline,
+            )
             .await?;
         match failed {
             None => Ok(()),
