@@ -379,8 +379,8 @@ impl GiveawayRuntime {
     ///
     /// Winners that were announced or drawn after `asked_at`, or whose winners
     /// post is still unconfirmed, are not the ones that staff wanted to
-    /// replace, so a full redraw leaves them alone. A named winner is always
-    /// checked against the latest round.
+    /// replace, so a full redraw leaves them alone. A pending full redraw
+    /// must also finish before a named replacement can supersede it.
     async fn reroll(
         &self,
         guild: &str,
@@ -397,21 +397,22 @@ impl GiveawayRuntime {
         let Some(latest) = draws.last() else {
             return Ok("Giveaway has not been drawn yet.".into());
         };
-        let now = OffsetDateTime::now_utc();
-        if target.is_none() {
-            if row.announced_at.is_some_and(|at| at > asked_at) {
-                return Ok("Giveaway not rerolled: new winners were announced while this command waited. Check them, and reroll again if you still want to.".into());
-            }
-            if latest.drawn_at > asked_at || has_unconfirmed_winners_post(&row, latest, now) {
-                return Ok("Giveaway not rerolled: a newer draw is already saved and its announcement is still finishing. Check the channel once it settles, and reroll again if you still want to.".into());
-            }
-        }
         let latest_winners: Vec<String> = serde_json::from_value(latest.winner_ids.clone())
             .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?;
         if let Some(target) = &target {
             if !latest_winners.contains(target) {
                 return Ok("That member is not a winner of this giveaway.".into());
             }
+        }
+        let now = OffsetDateTime::now_utc();
+        let full_redraw = target.is_none();
+        if full_redraw && row.announced_at.is_some_and(|at| at > asked_at) {
+            return Ok("Giveaway not rerolled: new winners were announced while this command waited. Check them, and reroll again if you still want to.".into());
+        }
+        if (full_redraw && latest.drawn_at > asked_at)
+            || announcement_blocks_reroll(&row, latest, full_redraw, now)
+        {
+            return Ok("Giveaway not rerolled: a newer draw is already saved and its announcement is still finishing. Check the channel once it settles, and reroll again if you still want to.".into());
         }
         let requirements = match store_requirements(&row) {
             Ok(requirements) => requirements,
@@ -467,24 +468,21 @@ impl GiveawayRuntime {
             }
             Err(error) => return Err(error),
         };
-        if store::audit_reroll(&self.pool, guild, id, draw_no, Some(actor), now)
-            .await
-            .is_err()
+        if let Err(error) =
+            store::audit_reroll(&self.pool, guild, id, draw_no, Some(actor), now).await
         {
             tracing::warn!(
                 guild_id = guild,
                 giveaway_id = id,
                 "giveaway reroll audit failed; details withheld"
             );
-            // The round is saved, so a retry would draw another winner. The
-            // tick writes the missing audit row and announces this round.
-            return Ok("Giveaway rerolled; its announcement will retry shortly.".into());
+            if !full_redraw {
+                return Err(error);
+            }
+        } else if self.announce(&row, &draw).await {
+            return Ok("Giveaway rerolled.".into());
         }
-        if self.announce(&row, &draw).await {
-            Ok("Giveaway rerolled.".into())
-        } else {
-            Ok("Giveaway rerolled; its announcement will retry shortly.".into())
-        }
+        Ok("Giveaway rerolled; its announcement will retry shortly.".into())
     }
 
     /// Called only after guild/gate routing and a successful ephemeral defer.
@@ -1114,16 +1112,17 @@ async fn heal_draw_audit(
     healed.map(|_| ())
 }
 
-/// True when the latest draw still has an unconfirmed winners post that may
-/// already be in Discord and is not held for staff: either a post was claimed
-/// less than two minutes ago (inside Discord's nonce window), or an earlier
-/// post already succeeded and the remaining posts are still owed.
-fn has_unconfirmed_winners_post(
+/// The tick can only recover the latest round. A full reroll owes its first
+/// post even when the audit failed before any post was attempted. For other
+/// rounds only a full redraw waits for posts that may already be in Discord.
+fn announcement_blocks_reroll(
     row: &GiveawayRow,
     latest: &GiveawayDrawRow,
+    full_redraw: bool,
     now: OffsetDateTime,
 ) -> bool {
-    if row.announced_at.is_some() {
+    let latest_full = latest.reroll_kind.as_deref() == Some(giveaway::REROLL_KIND_FULL);
+    if row.announced_at.is_some() || (!full_redraw && !latest_full) {
         return false;
     }
     let prefix = format!("announce:{}:", latest.draw_no);
@@ -1137,7 +1136,7 @@ fn has_unconfirmed_winners_post(
     };
     match row.claimed_at {
         Some(sent_at) => now - sent_at < time::Duration::minutes(2),
-        None => post > 0 && now - row.updated_at < time::Duration::hours(72),
+        None => (latest_full || post > 0) && now - row.updated_at < time::Duration::hours(72),
     }
 }
 

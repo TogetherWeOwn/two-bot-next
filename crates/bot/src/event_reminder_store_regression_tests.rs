@@ -311,6 +311,47 @@ async fn attempt_without_its_start_on_record_blocks_every_start_for_two_hours() 
 }
 
 #[tokio::test]
+async fn moved_events_do_not_displace_a_first_reminder_on_the_last_tick() {
+    let db = required_fixture().await;
+    let pool = db.pool();
+    let mock = success_mock().await;
+    let rest = executor(&mock);
+    let mut events = [
+        event(E1, "Heat A"),
+        event(E2, "Heat B"),
+        event(E3, "Finals"),
+    ];
+    let finals = START + 600_000;
+    events[2].starts_at = format_iso_ms(finals);
+    seed_events(pool, GUILD, &events).await;
+    for id in [E1, E2, E3] {
+        rsvp(pool, GUILD, id, U1, RsvpStatus::Going).await;
+    }
+    successful_tick(pool, &rest, GUILD, T0).await;
+    assert_eq!(posts(&mock).len(), 2, "both heats were reminded");
+
+    for heat in &mut events[..2] {
+        heat.starts_at = format_iso_ms(finals);
+    }
+    assert!(replace_events(pool, GUILD, &format_iso_ms(T0 + 1), &events)
+        .await
+        .unwrap()
+        .is_none());
+    successful_tick(pool, &rest, GUILD, finals - 10_000).await;
+    let sent = posts(&mock);
+    let reminders = sent[2..]
+        .iter()
+        .filter(|post| post["content"].as_str().unwrap().contains("Finals"))
+        .count();
+    assert_eq!(
+        reminders, 1,
+        "Finals gets its first reminder before it starts"
+    );
+    mock.shutdown().await;
+    db.close().await.expect("verified teardown");
+}
+
+#[tokio::test]
 async fn moved_event_uses_no_second_slot_and_its_starts_are_deleted() {
     let db = required_fixture().await;
     let pool = db.pool();
