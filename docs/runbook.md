@@ -1380,9 +1380,10 @@ keepalive sample windows after a baseline. `dispatch_drops:<lane>` is a
 **ticket, not a page**, for each of the fixed `messages`, `interactions`,
 `registry`, `privileged`, `busy` and `reactions` lanes. A large single burst
 stays silent. Dispatch admission refused local work; this is **not proof of
-gateway packet loss** or a sequence gap. The `reactions` counter also includes
-per-member fairness refusals while lane slots remain free, so it can point at
-a hot member rather than an undersized lane.
+gateway packet loss** or a sequence gap. Role-menu reactions wait for a free
+slot, so the `reactions` counter counts only refusals at the limits of that
+queue (20 waiting for one member, 256 in total). It can point at a hot member
+rather than an undersized lane.
 
 First response: triage within the watch shift. Read the affected lane's counter
 through the existing authorized `/ops/metrics` path, correlate the window with
@@ -4213,6 +4214,8 @@ callback/edit use single five-second attempts without that pacing path; a sticky
 POST that provably left nothing in the channel releases its claim so later message
 activity can try again. A lane refusal is such a proof. The sticky first waits up to
 2.5 seconds for the lane, and then tries again every five seconds without new activity.
+So does a sticky POST that got a 429, once Discord's delay is over. A 403 or another
+refusal waits for the next message.
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 

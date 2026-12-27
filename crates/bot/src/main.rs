@@ -127,6 +127,7 @@ mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
+mod reaction_queue;
 mod repeat_privacy_cli;
 mod restore_drill;
 mod retention_alerts;
