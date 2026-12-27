@@ -83,9 +83,10 @@ test("snapshot refuses invalid, oversize and unavailable peers without logging p
 });
 
 test("snapshot deadline bounds a stalled reply and ordinary actions still require their envelope", { timeout: 1_000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const timeout = AbortSignal.timeout;
   t.mock.method(AbortSignal, "timeout", (ms: number) => {
-    assert.ok(ms > LIVE_SNAPSHOT_TIMEOUT_MS - 1_000 && ms <= LIVE_SNAPSHOT_TIMEOUT_MS, String(ms));
+    assert.equal(ms, 2_250);
     return timeout(25);
   });
   // Retain a referenced timer so Node waits for the unref'ed AbortSignal timer.

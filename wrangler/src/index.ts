@@ -2016,7 +2016,11 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   }
 
   protected override async startForFetch(port: number, abort: AbortSignal): Promise<void> {
-    return this.admitted(() => super.startAndWaitForPorts(this.portsToCheck(port), { abort }));
+    return this.admitted(async () => {
+      // The request can time out before onStart. The next tick can finish checking the ports.
+      await this.armKeepalive();
+      return super.startAndWaitForPorts(this.portsToCheck(port), { abort });
+    });
   }
 
   /** The caller must hold the gate, so a takeover still waits for this call. */

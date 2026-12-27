@@ -169,6 +169,23 @@ test("workerd: a container that stalls while it starts still gets a 504, then fi
   assert.equal(after.built, 1);
 });
 
+test("workerd: a cold start that outlasts /health gets readiness and metrics probes without another request", async (t) => {
+  const h = await harness(t, "1");
+  await h.takeover(0);
+  h.stalls.set("/", "fetch"); // The startup probe goes to http://containerstarthealthcheck/.
+  assert.equal((await h.call("/health")).status, 500);
+  assert.ok(h.seen.includes("/"));
+  h.stalls.clear();
+
+  const until = Date.now() + SETTLE_MS;
+  while ((!h.seen.includes("/readyz") || !h.seen.includes("/metrics")) && Date.now() < until) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(h.seen.includes("/readyz"), "no scheduled readiness probe after startup");
+  assert.ok(h.seen.includes("/metrics"), "no scheduled metrics scrape after startup");
+  assert.equal((await h.state()).built, 1);
+});
+
 test("workerd: ownership control waits for a stalled read to end", async (t) => {
   const h = await harness(t);
   await h.takeover(0);

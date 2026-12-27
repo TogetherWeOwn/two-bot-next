@@ -166,19 +166,15 @@ async function harness(t: TestContext) {
   return { bot, runtime, logs };
 }
 
-/** The signal gets what is left of the budget once the gate opens, a few milliseconds less than all of it. */
-function isBudget(ms: number, timeoutMs: number): boolean {
-  return ms > timeoutMs - 1_000 && ms <= timeoutMs;
-}
-
 function shrinkDeadline(t: TestContext, timeoutMs: number) {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const realTimeout = AbortSignal.timeout;
-  return t.mock.method(AbortSignal, "timeout", (ms: number) => realTimeout(isBudget(ms, timeoutMs) ? 30 : ms));
+  return t.mock.method(AbortSignal, "timeout", (ms: number) => realTimeout(ms === timeoutMs ? 30 : ms));
 }
 
 function assertExistingBudget(timeout: ReturnType<typeof shrinkDeadline>, route: Route): void {
   const asked = timeout.mock.calls.map((call) => call.arguments[0] as number);
-  assert.ok(asked.some((ms) => isBudget(ms, route.timeoutMs)),
+  assert.ok(asked.includes(route.timeoutMs),
     `${route.label} must request the existing ${route.timeoutMs}ms receiver deadline (asked: ${asked.join(",")})`);
   assert.ok(asked.every((ms) => ms <= route.timeoutMs),
     `${route.label} must not create a larger budget (asked: ${asked.join(",")})`);
@@ -364,7 +360,8 @@ for (const route of ROUTES) {
 
   test(`${route.label}: the caller's deadline bounds the budget and an expired one is never sent`, async (t) => {
     const h = await harness(t);
-    const asked = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const asked = t.mock.method(AbortSignal, "timeout", (_ms: number) => new AbortController().signal);
     const calls = stubFetch(t, h.bot, async () => route.validUpstream());
     const send = (left: number) => {
       const request = route.request();
@@ -377,9 +374,7 @@ for (const route of ROUTES) {
     assert.equal(calls.length, 0);
     assert.equal((await send(6_000)).status, 200);
     assert.equal((await send(route.timeoutMs * 2)).status, 200);
-    const [partial, capped] = asked.mock.calls.map((call) => (call.arguments as unknown[])[0] as number);
-    assert.ok(isBudget(partial!, 6_000), `six seconds were left, not ${partial}`);
-    assert.ok(isBudget(capped!, route.timeoutMs), `never more than the budget: ${capped}`);
+    assert.deepEqual(asked.mock.calls.map((call) => call.arguments[0]), [6_000, 20_000]);
   });
 
   test(`${route.label}: a receiver that fails before the deadline is not reported as a timeout`, async (t) => {

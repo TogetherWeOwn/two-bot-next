@@ -459,14 +459,32 @@ for (const route of ["DO", "edge"] as const) {
   });
 }
 
+test("EventSub accepts a receiver acknowledgement at 19,999 ms", async (t) => {
+  const h = await routeHarness(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  // Node's native AbortSignal.timeout does not use the test clock.
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  });
+  t.mock.method(h.bot, "containerFetch", async () => {
+    t.mock.timers.tick(19_999);
+    return json(ACK);
+  });
+  const response = await h.edge();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), ACK);
+});
+
 test("DO uses the one existing 20000ms deadline through body admission, then accepts the next delivery", async (t) => {
   const h = await routeHarness(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const deadline = new AbortController();
-  let deadlineCalls = 0;
+  const deadlines: number[] = [];
   t.mock.method(AbortSignal, "timeout", (ms: number) => {
-    assert.ok(ms > 19000 && ms <= 20000, "do not enlarge or replace the receiver deadline");
-    deadlineCalls++;
-    return deadlineCalls === 1 ? deadline.signal : new AbortController().signal;
+    deadlines.push(ms);
+    return deadlines.length === 1 ? deadline.signal : new AbortController().signal;
   });
   let calls = 0;
   let cancelled = 0;
@@ -487,11 +505,12 @@ test("DO uses the one existing 20000ms deadline through body admission, then acc
   });
   await assertUnavailable(await within(h.bot.fetch(h.request())), h.logs);
   assert.equal(calls, 1, "deadline never retries a delivery");
-  assert.equal(deadlineCalls, 1, "body admission must not renew the deadline");
+  assert.deepEqual(deadlines, [20_000], "body admission must keep the original deadline");
   assert.equal(forwarded?.signal.aborted, true, "the forwarded fetch and relay share the expired signal");
   assert.equal(cancelled, 1, "best-effort cleanup does not wait on its promise");
   const next = await within(h.bot.fetch(h.request()));
   assert.equal(next.status, 200);
+  assert.deepEqual(deadlines, [20_000, 20_000]);
   assert.deepEqual(JSON.parse(await observed(next, h.logs)), ACK);
   assert.equal(calls, 2, "a completed timeout must not wedge the next receiver request");
 });
