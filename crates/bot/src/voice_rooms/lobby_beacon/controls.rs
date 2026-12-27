@@ -362,6 +362,10 @@ mod tests {
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicBool, Ordering};
     use twilight_model::gateway::payload::incoming::InteractionCreate;
+    use two_bot_core::send_admission::{
+        AdmissionError, AdmissionFuture, AdmissionPermit, ClaimFuture, SendAdmission,
+        SendCompletion, SendCooldown, TokenKey,
+    };
 
     const GUILD: u64 = 100_000_000_000_000_100;
     const CHANNEL: u64 = 100_000_000_000_000_002;
@@ -395,6 +399,7 @@ mod tests {
     struct Held {
         permits: u32,
         busy: u32,
+        /// Another process has the send lane and never gives it back.
         lane: bool,
         /// How long to wait after this many presses, once.
         pause: Option<(u64, Duration)>,
@@ -405,28 +410,6 @@ mod tests {
     /// For presses that need no busy reply.
     fn unused_replies() -> Arc<RoomHttp> {
         Arc::new(RoomHttp::for_loopback_test(1).expect("loopback transport"))
-    }
-
-    /// A send lane that another process never gives back.
-    #[derive(Debug)]
-    struct TakenLane(two_bot_core::send_admission::PgSendAdmission);
-
-    impl two_bot_core::send_admission::SendAdmission for TakenLane {
-        fn token_key(&self) -> &two_bot_core::send_admission::TokenKey {
-            self.0.token_key()
-        }
-
-        fn admit(
-            &self,
-        ) -> two_bot_core::send_admission::AdmissionFuture<
-            '_,
-            Result<
-                two_bot_core::send_admission::AdmissionPermit,
-                two_bot_core::send_admission::AdmissionError,
-            >,
-        > {
-            Box::pin(async { Err(two_bot_core::send_admission::AdmissionError::Blocked) })
-        }
     }
 
     fn control(action: &str, kind: u8, member: u64, source: u64, data: Value) -> Interaction {
@@ -620,7 +603,67 @@ mod tests {
         finished: Vec<(String, String)>,
     }
 
-    /// Presses `controls` at once on the real responder and send lane, each
+    /// One send at a time, released only on completion. Keeping this lane in
+    /// memory lets Tokio advance the callback delays and deadlines together.
+    #[derive(Debug)]
+    struct PressLane {
+        key: TokenKey,
+        busy: Arc<AtomicBool>,
+    }
+
+    impl PressLane {
+        fn new() -> Self {
+            Self {
+                key: TokenKey::for_bot_token("fixture").unwrap(),
+                busy: Arc::default(),
+            }
+        }
+    }
+
+    impl SendAdmission for PressLane {
+        fn token_key(&self) -> &TokenKey {
+            &self.key
+        }
+
+        fn admit(&self) -> ClaimFuture<'_> {
+            Box::pin(async {
+                if self.busy.swap(true, Ordering::Relaxed) {
+                    return Err(AdmissionError::Blocked);
+                }
+                let release = Release(Arc::clone(&self.busy));
+                Ok(AdmissionPermit::new(Box::new(release)))
+            })
+        }
+    }
+
+    struct Release(Arc<AtomicBool>);
+
+    impl SendCompletion for Release {
+        fn complete(
+            self: Box<Self>,
+            cooldown: Option<SendCooldown>,
+        ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
+            Box::pin(async move {
+                assert_eq!(cooldown, None);
+                self.0.store(false, Ordering::Relaxed);
+                Ok(())
+            })
+        }
+    }
+
+    fn press_lobby(origin: String, lane: impl SendAdmission + 'static) -> Arc<LobbyBeacons> {
+        // Modal, session quiet and role presses never access the store.
+        let pool = PgPool::connect_lazy("postgres://fixture@127.0.0.1:1/fixture").unwrap();
+        let executor = two_bot_discord::ActionExecutor::with_admission(
+            "fixture".to_owned(),
+            Some(origin),
+            Arc::new(lane),
+        )
+        .expect("loopback executor");
+        lobby(pool, executor)
+    }
+
+    /// Presses `controls` at once through the shared send lane, each
     /// with its own ID, counted from 1. Discord takes `delay` per callback.
     /// Returns what happened to each press and the role writes.
     async fn press_at_once(
@@ -636,29 +679,20 @@ mod tests {
         delay: Duration,
         held: Held,
     ) -> (std::collections::BTreeMap<u64, PressRecord>, Vec<Method>) {
-        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
-        let db = two_bot_testsupport::TestDatabase::create(
-            &url,
-            &sqlx::migrate!("../cutover/migrations"),
-        )
-        .await
-        .expect("disposable test database");
+        let lane = PressLane::new();
+        lane.busy.store(held.lane, Ordering::Relaxed);
+        press_on_lane(controls, delay, held, lane).await
+    }
+
+    async fn press_on_lane(
+        controls: Vec<Interaction>,
+        delay: Duration,
+        held: Held,
+        lane: impl SendAdmission + 'static,
+    ) -> (std::collections::BTreeMap<u64, PressRecord>, Vec<Method>) {
         let (origin, mut requests, server) = discord_slow(delay).await;
         let port = origin.rsplit(':').next().expect("loopback port").to_owned();
-        let lane = two_bot_core::send_admission::PgSendAdmission::new(db.pool().clone(), "fixture")
-            .expect("shared send lane");
-        let lane: Arc<dyn two_bot_core::send_admission::SendAdmission> = if held.lane {
-            Arc::new(TakenLane(lane))
-        } else {
-            Arc::new(lane)
-        };
-        let executor = two_bot_discord::ActionExecutor::with_admission(
-            "fixture".to_owned(),
-            Some(origin),
-            lane,
-        )
-        .expect("loopback executor");
-        let service = lobby(db.pool().clone(), executor);
+        let service = press_lobby(origin, lane);
         crate::voice_rooms::tests::tracing_capture::global();
         let lines = Lines::default();
         let writer = lines.clone();
@@ -685,8 +719,10 @@ mod tests {
                 tokio::time::sleep(pause).await;
             }
         }
-        // The test runtime has one thread, so no spawned task runs meanwhile.
-        std::thread::sleep(held.stall);
+        // The clock moves before any spawned task runs.
+        if !held.stall.is_zero() {
+            tokio::time::advance(held.stall).await;
+        }
         settled_except(&sink.admission, held).await;
         drop((guard, in_use));
 
@@ -725,8 +761,6 @@ mod tests {
             }
         }
         server.abort();
-        drop((sink, service));
-        db.close().await.expect("clean up fixture");
         (presses, role_writes)
     }
 
@@ -752,7 +786,7 @@ mod tests {
         vec![("ok".to_owned(), String::new())]
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn every_press_in_a_burst_is_answered_once_and_logged_once() {
         let note = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
         let quiet = control(
@@ -778,7 +812,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_burst_of_role_presses_by_one_member_changes_the_role_once() {
         let role = control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
         let (presses, role_writes) = press_at_once(vec![role; 8], Duration::from_millis(100)).await;
@@ -805,46 +839,29 @@ mod tests {
     /// that moment staff may also give the role more permissions.
     #[derive(Debug)]
     struct TakenForRoleChange {
-        lane: two_bot_core::send_admission::PgSendAdmission,
+        lane: PressLane,
         asked: std::sync::atomic::AtomicUsize,
         staff_edit: bool,
         role_is_admin: Arc<AtomicBool>,
     }
 
-    impl two_bot_core::send_admission::SendAdmission for TakenForRoleChange {
-        fn token_key(&self) -> &two_bot_core::send_admission::TokenKey {
+    impl SendAdmission for TakenForRoleChange {
+        fn token_key(&self) -> &TokenKey {
             self.lane.token_key()
         }
 
-        fn admit(
-            &self,
-        ) -> two_bot_core::send_admission::AdmissionFuture<
-            '_,
-            Result<
-                two_bot_core::send_admission::AdmissionPermit,
-                two_bot_core::send_admission::AdmissionError,
-            >,
-        > {
+        fn admit(&self) -> ClaimFuture<'_> {
             // The acknowledgement and four reads come first.
             if self.asked.fetch_add(1, Ordering::Relaxed) == 5 {
                 self.role_is_admin.store(self.staff_edit, Ordering::Relaxed);
-                return Box::pin(async {
-                    Err(two_bot_core::send_admission::AdmissionError::Blocked)
-                });
+                return Box::pin(async { Err(AdmissionError::Blocked) });
             }
             self.lane.admit()
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_refused_role_change_reads_the_role_policy_again() {
-        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
-        let db = two_bot_testsupport::TestDatabase::create(
-            &url,
-            &sqlx::migrate!("../cutover/migrations"),
-        )
-        .await
-        .expect("disposable test database");
         for (staff_edit, writes, reply) in [
             (false, 1, "You’ll receive Voice Open pings."),
             (true, 0, UNAVAILABLE),
@@ -858,22 +875,12 @@ mod tests {
             )
             .await;
             let lane = TakenForRoleChange {
-                lane: two_bot_core::send_admission::PgSendAdmission::new(
-                    db.pool().clone(),
-                    "fixture",
-                )
-                .expect("shared send lane"),
+                lane: PressLane::new(),
                 asked: Default::default(),
                 staff_edit,
                 role_is_admin,
             };
-            let executor = two_bot_discord::ActionExecutor::with_admission(
-                "fixture".to_owned(),
-                Some(origin),
-                Arc::new(lane),
-            )
-            .expect("loopback executor");
-            let service = lobby(db.pool().clone(), executor);
+            let service = press_lobby(origin, lane);
             let admission = Arc::new(ResponderAdmission::new());
             assert!(service.dispatch(
                 &control("two:beacon:role:4", 3, MEMBER, 70, Value::Null),
@@ -895,10 +902,9 @@ mod tests {
             assert_eq!(replies, [reply], "staff edit: {staff_edit}");
             server.abort();
         }
-        db.close().await.expect("clean up fixture");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn presses_above_the_lobby_share_get_a_busy_reply_until_that_lane_is_full_too() {
         let note = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
         let runs = LOBBY_MAX_IN_FLIGHT as u64;
@@ -919,7 +925,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn eight_presses_while_every_permit_is_held_get_a_busy_reply_and_change_nothing() {
         let role = control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
         let held = Held {
@@ -934,7 +940,7 @@ mod tests {
         assert_eq!(role_writes, [] as [Method; 0]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn refused_voice_presses_get_a_busy_reply_after_a_refused_lobby_burst() {
         let note = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
         let voice = control("two:voice:name-restore:500", 3, MEMBER, 71, Value::Null);
@@ -962,7 +968,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_press_first_run_after_the_start_limit_sends_nothing_and_is_recorded_unsent() {
         let role = control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
         // Refused at once, then admitted.
@@ -982,7 +988,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_admitted_press_first_run_after_its_lane_wait_still_gets_a_busy_reply() {
         let role = control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
         let held = Held {
@@ -994,7 +1000,7 @@ mod tests {
         assert_eq!(role_writes, [] as [Method; 0]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn every_waiting_press_gets_a_busy_reply_when_the_lane_stays_closed() {
         let note = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
         let held = Held {
@@ -1008,7 +1014,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_admitted_press_that_never_gets_the_lane_does_not_run() {
         let role = control("two:beacon:role:4", 3, MEMBER, 70, Value::Null);
         for busy in [0, VOICE_BUSY_MAX_IN_FLIGHT as u32] {
@@ -1029,7 +1035,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn voice_presses_run_after_a_lobby_burst_and_every_press_is_answered_once() {
         let note = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
         let voice = control("two:voice:name-restore:500", 3, MEMBER, 71, Value::Null);
@@ -1054,6 +1060,31 @@ mod tests {
                     assert_eq!(press.finished, ok(), "press {id}");
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn both_presses_are_answered_when_the_postgres_pool_is_full() {
+        let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
+        // Two concurrent claims must share the only connection.
+        let db = two_bot_testsupport::TestDatabase::create_with_max_connections(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+            1,
+        )
+        .await
+        .expect("disposable test database");
+        let lane = two_bot_core::send_admission::PgSendAdmission::new(db.pool().clone(), "fixture")
+            .expect("shared send lane");
+        let note = control("two:beacon:note:4", 3, STARTER, 70, Value::Null);
+        let (presses, _) =
+            press_on_lane(vec![note; 2], Duration::ZERO, Held::default(), lane).await;
+        db.close().await.expect("clean up fixture");
+
+        for (id, press) in &presses {
+            assert_eq!(press.callbacks.len(), 1, "press {id}: {press:?}");
+            assert_eq!(press.callbacks[0]["type"], 9, "press {id}");
+            assert_eq!(press.finished, ok(), "press {id}");
         }
     }
 

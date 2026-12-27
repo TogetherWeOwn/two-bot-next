@@ -25,42 +25,83 @@ fn see_everything() -> impl Fn(&str) -> bool {
 #[test]
 fn unknown_only_submission_preserves_held_roles_and_records_nothing() {
     for mode in [OnboardingMode::Legacy, OnboardingMode::Anchor] {
-        let out = adjudicate_game_select(
+        for (keys, expected_unknown) in [
+            (vec!["retired-game-key"], vec!["retired-game-key"]),
+            (
+                vec!["retired-game-key", "removed-game-key", "retired-game-key"],
+                vec!["retired-game-key", "removed-game-key"],
+            ),
+        ] {
+            let out = adjudicate_game_select(
+                mode,
+                &keys,
+                &[role("shooters"), role("horror"), "unrelated-role"],
+                &see_everything(),
+                1,
+                false,
+            )
+            .expect("picker modes still answer an unknown-only submission");
+            assert!(
+                out.add_role_ids.is_empty(),
+                "{mode:?}: unknown-only input must add no roles, got {:?}",
+                out.add_role_ids
+            );
+            assert!(
+                out.remove_role_ids.is_empty(),
+                "{mode:?}: unknown-only input must remove no roles, got {:?}",
+                out.remove_role_ids
+            );
+            assert!(
+                !out.record_selected,
+                "{mode:?}: no successful selection may be recorded"
+            );
+            assert!(
+                !out.record_routed,
+                "{mode:?}: no routing fact may be recorded"
+            );
+            assert!(out.ephemeral, "{mode:?}: only the clicker sees the reply");
+            assert_eq!(out.reply, PICKER_STALE_REPLY, "{mode:?}: {keys:?}");
+            assert!(out.routed.channel_ids.is_empty());
+            assert_eq!(out.routed.degraded_count, 0);
+            assert!(out.routed.role_ids.is_empty(), "{mode:?}: no routed roles");
+            assert!(
+                out.routed.destinations.is_empty(),
+                "{mode:?}: no routed destinations"
+            );
+            assert_eq!(
+                out.routed.unknown_keys, expected_unknown,
+                "{mode:?}: the stale key is reported, not silently dropped"
+            );
+        }
+
+        let mixed = adjudicate_game_select(
             mode,
-            &["retired-game-key"],
+            &[
+                "retired-game-key",
+                "removed-game-key",
+                "retired-game-key",
+                "horror",
+            ],
             &[role("shooters"), role("horror"), "unrelated-role"],
-            &see_everything(),
+            &|_| false,
             1,
             false,
         )
-        .expect("picker modes still answer an unknown-only submission");
-        assert!(
-            out.add_role_ids.is_empty(),
-            "{mode:?}: unknown-only input must add no roles, got {:?}",
-            out.add_role_ids
-        );
-        assert!(
-            out.remove_role_ids.is_empty(),
-            "{mode:?}: unknown-only input must remove no roles, got {:?}",
-            out.remove_role_ids
-        );
-        assert!(
-            !out.record_selected,
-            "{mode:?}: no successful selection may be recorded"
-        );
-        assert!(
-            !out.record_routed,
-            "{mode:?}: no routing fact may be recorded"
-        );
-        assert!(out.routed.role_ids.is_empty(), "{mode:?}: no routed roles");
-        assert!(
-            out.routed.destinations.is_empty(),
-            "{mode:?}: no routed destinations"
-        );
+        .expect("a known pick still saves roles without a visible destination");
+        assert_eq!(mixed.add_role_ids, vec![role("horror")]);
+        assert_eq!(mixed.remove_role_ids, vec![role("shooters")]);
+        assert!(mixed.record_selected);
+        assert!(!mixed.record_routed);
+        assert!(mixed.ephemeral);
+        assert_eq!(mixed.routed.role_ids, vec![role("horror")]);
         assert_eq!(
-            out.routed.unknown_keys,
-            vec!["retired-game-key".to_owned()],
-            "{mode:?}: the stale key is reported, not silently dropped"
+            mixed.routed.unknown_keys,
+            vec!["retired-game-key", "removed-game-key"]
+        );
+        assert!(mixed.routed.channel_ids.is_empty());
+        assert_eq!(
+            mixed.reply,
+            "Game roles saved.\n\n👻 **Horror** → No channel is available to you right now."
         );
     }
 }

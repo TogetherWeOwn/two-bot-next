@@ -1,6 +1,7 @@
 # Production Worker deploy
 
-Every merge to `main` deploys production automatically. There is no staging
+Every merge to `main` that changes more than the `paths-ignore` files in the
+deploy workflow, mainly tests, deploys production automatically. There is no staging
 soak, no required reviewer, and no SHA input: `.github/workflows/deploy-production.yml`
 runs on `push` to `main` and on `workflow_dispatch` (which redeploys `main`
 from whichever branch it is run on — only run it from `main`). It follows
@@ -112,7 +113,7 @@ dispatches (needed to go back or to resume after a drain) can be split by
 another run, and `production` then refuses. A hand rollback to an older commit
 lasts only until the next merge, which releases `main` again: to stay back,
 merge a revert, or disable `deploy-music-auto.yml` first. Both have
-[limits](#go-back-without-losing-queues). The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
+[limits](#go-back-without-losing-queues). The inputs are `RELEASE_INPUTS` without `RELEASE_TESTS` in `wrangler/scripts/music-deploy.py`.
 A commit is skipped when production already serves it or a newer one, when no
 input changed since production's last release, and after an operator `drain`
 (a hand `production` dispatch resumes). Music has no `/readyz`: a release is

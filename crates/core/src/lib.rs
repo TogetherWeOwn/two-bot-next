@@ -56,6 +56,8 @@ pub mod custom_command_service;
 pub mod custom_command_store;
 pub mod custom_commands;
 #[cfg(feature = "db")]
+pub mod database_pool;
+#[cfg(feature = "db")]
 pub mod database_roles;
 pub mod database_tls;
 pub mod database_url;
