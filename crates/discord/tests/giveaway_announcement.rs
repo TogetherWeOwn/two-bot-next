@@ -267,11 +267,30 @@ impl World {
     }
 
     async fn erase_during_lookup(&self, draw: impl std::future::Future<Output = ()>) {
+        let previous = self.draws("race").await.len();
         tokio::pin!(draw);
         self.stop_at_lookup(&mut draw).await;
         self.erase_first_member().await;
-        assert!(self.draws("race").await.is_empty());
+        assert_eq!(self.draws("race").await.len(), previous);
+        assert!(!self
+            .saved()
+            .await
+            .to_string()
+            .contains(&FIRST_MEMBER.to_string()));
         draw.await;
+    }
+
+    /// Staff started ending the giveaway before its deadline. The bot stopped
+    /// during the lookup, and the deadline passed before the deletion receipt.
+    async fn interrupted_end_across_deadline(&self) -> OffsetDateTime {
+        self.two_entrants("trial").await;
+        self.stop_at_lookup(self.runtime().command(&staff_command("end", "trial")))
+            .await;
+        let clicked_at = OffsetDateTime::now_utc();
+        self.run("UPDATE giveaways SET ends_at = clock_timestamp()".into())
+            .await;
+        self.erase_first_member().await;
+        clicked_at
     }
 
     /// The row that the runbook shows staff for `id`, if it is held.
@@ -820,6 +839,42 @@ async fn erasure_does_not_reopen_an_interrupted_end() {
 }
 
 #[tokio::test]
+async fn queued_clicks_cannot_enter_after_an_interrupted_end() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let clicked_at = world.interrupted_end_across_deadline().await;
+    for member in [0, 2] {
+        let button = click_at("trial", member, clicked_at, member);
+        world.runtime().enter(&button, "gw:trial").await;
+    }
+    assert_eq!(
+        store::entry_count(world.pool(), GUILD, "trial")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(world.tick().await);
+    assert_eq!(world.named(3), [0, 1, 0]);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn pause_cannot_prevent_recovery_of_an_interrupted_end() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.interrupted_end_across_deadline().await;
+    world
+        .runtime()
+        .command(&staff_command("pause", "trial"))
+        .await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(2), [0, 1]);
+    world.close().await;
+}
+
+#[tokio::test]
 async fn erasure_during_a_reroll_keeps_the_member_out_of_the_new_round() {
     for reroll in [false, true] {
         let Some(world) = World::start().await else {
@@ -844,19 +899,61 @@ async fn erasure_during_a_reroll_keeps_the_member_out_of_the_new_round() {
             .await;
         assert!(world.tick().await);
         let draws = world.draws("race").await;
-        assert_eq!(draws.len(), 1);
+        assert_eq!(draws.len(), usize::from(reroll) + 1);
         assert_eq!(world.posts(), old_posts + 1);
+        let latest = draws.last().unwrap();
         let erased = FIRST_MEMBER.to_string();
         let post = &world.contents()[old_posts];
         let leaked = (
-            draws[0].winner_ids.to_string().contains(&erased),
+            latest.winner_ids.to_string().contains(&erased),
             post.contains(&erased),
         );
         assert_eq!(leaked, (false, false), "reroll={reroll} saved and posted");
-        assert_eq!(draws[0].winner_ids, json!([(FIRST_MEMBER + 1).to_string()]));
+        assert_eq!(latest.winner_ids, json!([(FIRST_MEMBER + 1).to_string()]));
         assert!(post.contains(&format!("<@{}>", FIRST_MEMBER + 1)));
         world.close().await;
     }
+}
+
+fn single_reroll(member: u64, interaction_id: u64) -> Interaction {
+    let mut command =
+        serde_json::to_value(staff_command_with_id("reroll", "race", interaction_id)).unwrap();
+    command["data"]["options"][0]["options"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "user", "type": 6, "value": (FIRST_MEMBER + member).to_string()}));
+    serde_json::from_value(command).unwrap()
+}
+
+#[tokio::test]
+async fn single_reroll_can_retry_after_another_winner_is_erased() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.two_entrants("race").await;
+    let runtime = world.runtime();
+    runtime.enter(&click("race", 2), "gw:race").await;
+    world.pass(3_601).await;
+    assert!(world.tick().await);
+    let named = world.named(3);
+    let mut winners = (0..3).filter(|&i| named[i] == 1);
+    let erased = winners.next().unwrap() as u64;
+    let target = winners.next().unwrap() as u64;
+    let command = single_reroll(target, 1550102030405060870);
+    let mut reroll = Box::pin(runtime.command(&command));
+    world.stop_at_lookup(&mut reroll).await;
+    world.erase(OnRequest, erased).await;
+    reroll.await;
+    assert_eq!(world.draws("race").await.len(), 1);
+    assert_eq!(world.posts(), 1);
+
+    runtime
+        .command(&single_reroll(target, 1550102030405060871))
+        .await;
+    assert_eq!(world.draws("race").await.len(), 2);
+    assert_eq!(world.posts(), 2);
+    assert_eq!(world.named(3), [1, 1, 1]);
+    world.close().await;
 }
 
 #[tokio::test]
@@ -867,21 +964,21 @@ async fn erasure_during_a_single_reroll_does_not_restore_the_replaced_member() {
     world.giveaway("race").await;
     assert!(world.tick().await);
     assert_eq!(world.named(1), [1]);
-    let mut command = serde_json::to_value(staff_command("reroll", "race")).unwrap();
-    command["data"]["options"][0]["options"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"name": "user", "type": 6, "value": FIRST_MEMBER.to_string()}));
-    let command = serde_json::from_value(command).unwrap();
+    let command = single_reroll(0, 1550102030405060870);
     world
         .erase_during_lookup(world.runtime().command(&command))
         .await;
     let draws = world.draws("race").await;
     assert_eq!(
         draws.len(),
-        0,
+        1,
         "a reroll would save the erased id in reroll_kind"
     );
+    assert_eq!(
+        draws[0].winner_ids,
+        json!(["0".repeat(FIRST_MEMBER.to_string().len())])
+    );
+    assert_eq!(draws[0].reroll_kind, None);
     let requests = world.rest.requests();
     let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
     assert!(reply.contains("try again"), "{reply}");

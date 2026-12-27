@@ -272,9 +272,9 @@ async fn prove_empty_history(
 }
 
 /// A draw reads the entries first and saves the winners up to five minutes later.
-/// Without its claim it can no longer save them, so the member cannot come back as
-/// a winner. An early or paused end needs an expired claim to stay closed and
-/// due. Past the deadline the deadline itself makes an open giveaway due.
+/// Replace its claim so it cannot save those winners. Keep an expired claim
+/// even past the deadline to block queued clicks and staff changes until the
+/// next tick draws from the remaining entries.
 /// Call this before the member's entries are deleted.
 pub(crate) async fn restart_giveaway_draws(
     conn: &mut PgConnection,
@@ -283,10 +283,7 @@ pub(crate) async fn restart_giveaway_draws(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE giveaways
-            SET (claim_token, claimed_at) = (
-                SELECT 'restart', LEAST(claimed_at, now() - interval '10 minutes')
-                 WHERE status = 'paused' OR ends_at > now()
-            )
+            SET claim_token = 'restart', claimed_at = LEAST(claimed_at, now() - interval '10 minutes')
           WHERE guild_id = $1 AND status IN ('open', 'paused') AND claim_token IS NOT NULL
             AND id IN (SELECT giveaway_id FROM giveaway_entries
                         WHERE guild_id = $1 AND user_id = $2)",

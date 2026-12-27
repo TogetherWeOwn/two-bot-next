@@ -689,7 +689,8 @@ pub async fn insert_reroll_draw(
         .await?;
     let draw = sqlx::query_as::<_, GiveawayDrawRow>(
         "WITH named(user_id) AS (
-             SELECT jsonb_array_elements_text($8)
+             SELECT user_id FROM jsonb_array_elements_text($8) AS winners(user_id)
+              WHERE user_id !~ '^0+$' -- Erased slots preserve post boundaries but name nobody.
              UNION SELECT split_part($9, ':', 2) WHERE $9 LIKE 'single:%'
          ), present AS (
              SELECT e.user_id FROM giveaway_entries e JOIN named USING (user_id)

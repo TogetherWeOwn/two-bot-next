@@ -1327,7 +1327,7 @@ async fn erasure_restarts_only_the_running_draws_that_the_member_entered() {
         .unwrap();
     let running: Vec<String> = sqlx::query_scalar(
         "SELECT concat_ws(' ', guild_id, id) FROM giveaways
-          WHERE claim_token IS NOT NULL AND claimed_at IS NOT NULL ORDER BY 1",
+          WHERE claim_token = 'running' AND claimed_at IS NOT NULL ORDER BY 1",
     )
     .fetch_all(pool)
     .await
