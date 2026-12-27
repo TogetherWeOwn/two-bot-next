@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "wrangler/wrangler.toml"
 ARCHIVE_PREFIX = "two-funnel-"
 ARCHIVE_SUFFIX = ".ndjson.gz"
-DUMP_VERSIONS = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22)
+DUMP_VERSIONS = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23)
 COMPRESSED_CAP = 1 << 30
 DECOMPRESSED_CAP = 1 << 30
 LINE_CAP = 8 << 20
@@ -53,14 +53,14 @@ READYZ_STATES = ("ready", "starting", "down")
 READYZ_REQUIRED = ("process", "gateway", "database", "token_invalid")
 READYZ_ALLOWED = frozenset({"process", "gateway", "database", "token_invalid"})
 READYZ_PARKED = {"gateway": ("down", "starting")}
-# Sequences of tables that backups exclude. A fresh restore target restarts them,
-# unless the archive carries their position: from ROWLESS_MARKS_VERSION it must for
-# each id used outside the database (ROWLESS_ALLOCATORS in backup/dump_file.rs).
-ROWLESS_MARKS_VERSION = 22
+ROWLESS_MARK_REQUIRED_SINCE = {
+    ("music_favorites", "id"): 22,
+    ("music_playlists", "id"): 22,
+    ("rollback_journal", "id"): 23,
+}
 EXCLUDED_ID_USED_OUTSIDE_DATABASE = {
     ("gateway_onboarding_jobs", "id"): False,
-    ("music_favorites", "id"): True,
-    ("music_playlists", "id"): True,
+    **dict.fromkeys(ROWLESS_MARK_REQUIRED_SINCE, True),
 }
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
 # allocators that exist, mirroring STANDALONE_SEQUENCES of the restore
@@ -218,9 +218,9 @@ def validate_manifest(obj):
         if not is_int(table.get("count"), high=(1 << 64) - 1):
             raise ProbeError(f"manifest table {name} has an invalid row count")
     marks = sequence_positions(obj["sequenceMarks"], names) if "sequenceMarks" in obj else {}
-    missing = [".".join(key) for key, used_outside in EXCLUDED_ID_USED_OUTSIDE_DATABASE.items()
-               if used_outside and key not in marks]
-    if obj["version"] >= ROWLESS_MARKS_VERSION and missing:
+    missing = [".".join(key) for key, since in ROWLESS_MARK_REQUIRED_SINCE.items()
+               if obj["version"] >= since and key not in marks]
+    if missing:
         raise ProbeError(f"manifest has no sequence mark for {', '.join(missing)}")
     return obj
 

@@ -46,11 +46,16 @@ async fn database_with_migrations(migrations: &Migrator) -> Option<TestDatabase>
         }
         Err(error) => panic!("invalid test bootstrap configuration: {error}"),
     };
-    Some(
-        TestDatabase::create(&url, migrations)
-            .await
-            .expect("create and migrate isolated test database"),
-    )
+    let db = TestDatabase::create(&url, migrations)
+        .await
+        .expect("create and migrate isolated test database");
+    sqlx::raw_sql(include_str!(
+        "../../store/migrations/0406_rollback_journal.sql"
+    ))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    Some(db)
 }
 
 struct ArchiveDirectory(PathBuf);
@@ -968,10 +973,64 @@ fn write_v21(path: &Path, directory: &ArchiveDirectory) -> PathBuf {
     old.manifest.version = 21;
     old.manifest
         .sequence_marks
-        .retain(|mark| !mark.table.starts_with("music_"));
+        .retain(|mark| !EXCLUDED_TABLES.contains(&mark.table.as_str()));
     let path = directory.path("two-funnel-v21.ndjson.gz");
     write_archive(&path, &old);
     path
+}
+
+#[tokio::test]
+async fn journal_ids_survive_backup_without_journal_rows() {
+    let (Some(source), Some(fresh)) = (database().await, database().await) else {
+        return;
+    };
+    let pool = source.pool();
+    sqlx::raw_sql(
+        "INSERT INTO rollback_journal (table_name, row_identity, op, pre_image)
+         VALUES ('events', '1', 'delete', 'private pre-image');
+         INSERT INTO rollback_watermarks (table_name, last_journal_id) VALUES ('events', 1);
+         SELECT nextval('rollback_journal_id_seq');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let directory = ArchiveDirectory::new();
+    let path = directory.path("two-funnel-journal.ndjson.gz");
+    dump(pool, &path).await.unwrap();
+    assert!(restore(fresh.pool(), &path).await.unwrap().ok);
+    let allocate = "SELECT nextval('rollback_journal_id_seq')";
+    let next: i64 = sqlx::query_scalar(allocate)
+        .fetch_one(fresh.pool())
+        .await
+        .unwrap();
+    assert_eq!(next, 3);
+    let archive = inspect(&path).unwrap();
+    for table in ["rollback_journal", "rollback_watermarks"] {
+        assert!(!archive.buffers.contains_key(table));
+        assert!(archive
+            .manifest
+            .tables
+            .iter()
+            .all(|info| info.name != table));
+    }
+    let verdict = sequences_verdict(pool, &directory).await;
+    assert!(verdict.starts_with("PASS "), "{verdict}");
+    let issued: i64 = sqlx::query_scalar(allocate).fetch_one(pool).await.unwrap();
+    assert_eq!(issued, 3);
+    let verdict = sequences_verdict(pool, &directory).await;
+    assert!(
+        verdict.contains("rollback_journal.id (live 3 > manifest 2"),
+        "{verdict}"
+    );
+    assert!(restore(pool, &path).await.unwrap().ok);
+    let next: i64 = sqlx::query_scalar(allocate).fetch_one(pool).await.unwrap();
+    assert_eq!(next, 4);
+    let retained: (String, i64) = sqlx::query_as(
+        "SELECT pre_image, last_journal_id FROM rollback_journal JOIN rollback_watermarks USING (table_name)",
+    ).fetch_one(pool).await.unwrap();
+    assert_eq!(retained, ("private pre-image".into(), 1));
+    source.close().await.unwrap();
+    fresh.close().await.unwrap();
 }
 
 /// Next ids are listed as [onboarding job, favorite, playlist].
@@ -1032,11 +1091,11 @@ async fn excluded_allocators_agree_across_dump_restore_and_readiness() {
     let used = ArchiveDirectory::new();
     let used_path = used.path("two-funnel-used.ndjson.gz");
     let manifest = dump(pool, &used_path).await.unwrap();
-    for ((table, column), last) in ROWLESS_ALLOCATORS.iter().zip([4, 5]) {
-        let mark = manifest.sequence_mark(table, column).unwrap();
+    for (table, last) in [("music_favorites", 4), ("music_playlists", 5)] {
+        let mark = manifest.sequence_mark(table, "id").unwrap();
         assert_eq!((mark.last_value, mark.is_called), (last, true), "{table}");
-        assert!(manifest.tables.iter().all(|info| info.name != *table));
-        assert!(!inspect(&used_path).unwrap().buffers.contains_key(*table));
+        assert!(manifest.tables.iter().all(|info| info.name != table));
+        assert!(!inspect(&used_path).unwrap().buffers.contains_key(table));
     }
     let songs: Vec<String> = sqlx::query_scalar("SELECT recording_mbid::text FROM music_favorites")
         .fetch_all(pool)
@@ -1049,7 +1108,6 @@ async fn excluded_allocators_agree_across_dump_restore_and_readiness() {
     let used_v21 = ArchiveDirectory::new();
     let used_v21_path = write_v21(&used_path, &used_v21);
 
-    // Fresh target: v22 resumes past the source, v21 cannot.
     forget_moderation_history(fresh.pool()).await;
     assert!(restore(fresh.pool(), &used_path).await.unwrap().ok);
     assert_eq!(excluded_next(fresh.pool()).await, [1, 5, 6]);
@@ -1118,9 +1176,8 @@ async fn excluded_allocators_agree_across_dump_restore_and_readiness() {
     }
 }
 
-/// The backup login may read the two music sequences, but not the tables.
 #[tokio::test]
-async fn the_documented_backup_grants_are_enough_for_both_music_positions() {
+async fn backup_login_needs_select_on_rowless_sequences_only() {
     let Some(source) = database().await else {
         return;
     };
@@ -1139,25 +1196,35 @@ async fn the_documented_backup_grants_are_enough_for_both_music_positions() {
         .await
         .unwrap();
     use_music_ids(pool, 4, 5).await;
+    sqlx::query("SELECT setval('rollback_journal_id_seq', 6)")
+        .execute(pool)
+        .await
+        .unwrap();
 
     let directory = ArchiveDirectory::new();
     let dumped = dump(&login, &directory.path("two-funnel-login.ndjson.gz")).await;
     let covered = sequences_verdict(&login, &directory).await;
     use_music_ids(pool, 1, 1).await;
     let stale = sequences_verdict(&login, &directory).await;
-    run(format!(
-        "REVOKE SELECT ON music_playlists_id_seq FROM {role}"
-    ))
-    .await;
-    let refused_path = directory.path("refused.ndjson.gz");
-    let refused = dump(&login, &refused_path).await;
+    for sequence in ["music_playlists_id_seq", "rollback_journal_id_seq"] {
+        run(format!("REVOKE SELECT ON {sequence} FROM {role}")).await;
+        let refused_path = directory.path("refused.ndjson.gz");
+        let refused = dump(&login, &refused_path).await.unwrap_err();
+        assert!(refused.to_string().contains(sequence), "{refused}");
+        assert!(!refused_path.exists());
+        run(format!("GRANT SELECT ON {sequence} TO {role}")).await;
+    }
     login.close().await;
     run(format!("DROP OWNED BY {role}; DROP ROLE {role}")).await;
 
     let manifest = dumped.unwrap();
-    for ((table, column), last) in ROWLESS_ALLOCATORS.iter().zip([4, 5]) {
+    for (table, last) in [
+        ("music_favorites", 4),
+        ("music_playlists", 5),
+        ("rollback_journal", 6),
+    ] {
         assert_eq!(
-            manifest.sequence_mark(table, column).unwrap().last_value,
+            manifest.sequence_mark(table, "id").unwrap().last_value,
             last
         );
     }
@@ -1166,20 +1233,18 @@ async fn the_documented_backup_grants_are_enough_for_both_music_positions() {
         stale.contains("music_favorites.id (live 5 > manifest 4"),
         "{stale}"
     );
-    assert!(refused
-        .unwrap_err()
-        .to_string()
-        .contains("music_playlists_id_seq"));
-    assert!(!refused_path.exists());
     source.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn readiness_probe_reports_a_backup_older_than_the_settings_cas_allocator() {
+async fn readiness_probe_covers_both_migration_chains_and_detects_stale_settings_cas() {
     let Some(db) = database().await else {
         return;
     };
     let pool = db.pool();
+    let mut store = sqlx::migrate!("../store/migrations");
+    store.dangerous_set_table_name("_two_bot_migrations");
+    store.run(pool).await.unwrap();
     seed(pool).await;
     let saved = ArchiveDirectory::new();
     let path = saved.path("two-funnel-saved.ndjson.gz");
@@ -1187,11 +1252,21 @@ async fn readiness_probe_reports_a_backup_older_than_the_settings_cas_allocator(
     let contents = inspect(&path).unwrap();
     let cas = ("guild_settings".to_owned(), "cas_version".to_owned());
 
-    // The query lists each allocator restore moves once, and otherwise only the gateway queue's.
-    let live = live_sequences(&mut pool.acquire().await.unwrap()).await;
+    let mut live = live_sequences(&mut pool.acquire().await.unwrap()).await;
+    let needs_mark = |table: &str, column: &str| {
+        !EXCLUDED_TABLES.contains(&table) || ROWLESS_ALLOCATORS.contains(&(table, column))
+    };
+    for row in live.as_array_mut().unwrap() {
+        if !needs_mark(
+            row["table"].as_str().unwrap(),
+            row["column"].as_str().unwrap(),
+        ) {
+            row["last_value"] = json!(1);
+        }
+    }
     let mut listed = allocators(&live);
     assert_eq!(listed.iter().filter(|key| **key == cas).count(), 1);
-    listed.retain(|(table, _)| table != "gateway_onboarding_jobs");
+    listed.retain(|(table, column)| needs_mark(table, column));
     let marks = serde_json::to_value(&contents.manifest.sequence_marks).unwrap();
     assert_eq!(listed, allocators(&marks));
     let verdict = verdict_for(&live, &saved);

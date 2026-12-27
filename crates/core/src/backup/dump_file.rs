@@ -325,15 +325,13 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "_two_bot_migrations",
 ];
 
-/// Allocators of excluded tables whose ids outlive their rows: the music Worker
-/// holds tokens made from favorite ids, and members type playlist ids. From v22
-/// an archive carries their positions, but never the rows. An older archive
-/// cannot, so a fresh target restored from one can issue the same ids again.
-pub const ROWLESS_ALLOCATORS: &[(&str, &str)] =
-    &[("music_favorites", "id"), ("music_playlists", "id")];
-
-/// First version that carries [`ROWLESS_ALLOCATORS`].
-const ROWLESS_ALLOCATORS_VERSION: u32 = 22;
+/// Music tokens, playlist commands and rollback deltas refer to these ids
+/// outside the database. Back up the positions without the rows.
+pub const ROWLESS_ALLOCATORS: &[(&str, &str)] = &[
+    ("music_favorites", "id"),
+    ("music_playlists", "id"),
+    ("rollback_journal", "id"),
+];
 
 /// Columns whose value only holds in the destination: never archived, never restored.
 pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
@@ -362,8 +360,8 @@ pub fn is_destination_owned(table: &str, column: &str) -> bool {
         .any(|(owned_table, owned_column)| *owned_table == table && *owned_column == column)
 }
 
-/// Write complete v22 coverage and read historical v3–v21 archives.
-pub const DUMP_VERSION: u32 = 22;
+/// Latest format. The reader also accepts v3 through v22.
+pub const DUMP_VERSION: u32 = 23;
 
 /// A table name in the dump, validated against [`DUMP_TABLES`].
 pub type DumpTable = String;
@@ -465,12 +463,20 @@ impl DumpManifest {
             .find(|mark| mark.table == table && mark.column == column)
     }
 
-    /// The [`ROWLESS_ALLOCATORS`] this archive has no position for: all of them
-    /// before v22, none since.
+    /// Positions a fresh target cannot recover from this archive.
     #[must_use]
     pub fn missing_rowless_allocators(&self) -> Vec<String> {
+        self.missing_positions_for(DUMP_VERSION)
+    }
+
+    fn missing_positions_for(&self, version: u32) -> Vec<String> {
         ROWLESS_ALLOCATORS
             .iter()
+            .filter(|&&key| match version {
+                ..=21 => false,
+                22 => matches!(key, ("music_favorites" | "music_playlists", "id")),
+                _ => true,
+            })
             .filter(|(table, column)| self.sequence_mark(table, column).is_none())
             .map(|(table, column)| format!("{table}.{column}"))
             .collect()
@@ -1208,8 +1214,8 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
     }
     let manifest: DumpManifest = serde_json::from_value(obj.clone())
         .map_err(|e| refuse(format!("manifest is malformed: {e}")))?;
-    let unmarked = manifest.missing_rowless_allocators();
-    if manifest.version >= ROWLESS_ALLOCATORS_VERSION && !unmarked.is_empty() {
+    let unmarked = manifest.missing_positions_for(manifest.version);
+    if !unmarked.is_empty() {
         return Err(refuse(format!(
             "manifest has no sequence mark for {}",
             unmarked.join(", ")
@@ -1638,6 +1644,7 @@ mod tests {
             {"table": "xp_awards", "column": "id", "lastValue": i64::MAX, "isCalled": true, "increment": 1},
             {"table": "music_favorites", "column": "id", "lastValue": 6, "isCalled": true, "increment": 1},
             {"table": "music_playlists", "column": "id", "lastValue": 1, "isCalled": false, "increment": 1},
+            {"table": "rollback_journal", "column": "id", "lastValue": 8, "isCalled": true, "increment": 1},
         ]);
         let marks = inspect_bytes(&gzip_lines(&objs))
             .unwrap()
@@ -1646,7 +1653,15 @@ mod tests {
         let next: Vec<_> = marks.iter().map(SequenceMark::next).collect();
         assert_eq!(
             next,
-            vec![Some(42), Some(17), Some(-10), None, Some(7), Some(1)]
+            vec![
+                Some(42),
+                Some(17),
+                Some(-10),
+                None,
+                Some(7),
+                Some(1),
+                Some(9)
+            ]
         );
         let mut unmarked = empty_dump();
         unmarked[0]["version"] = serde_json::json!(21);
@@ -1663,22 +1678,43 @@ mod tests {
     }
 
     #[test]
+    fn journal_position_is_required_from_v23_and_reported_missing_in_v22() {
+        let mut objs = empty_dump();
+        objs[0]["sequenceMarks"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|mark| mark["table"] != "rollback_journal");
+        let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "manifest has no sequence mark for rollback_journal.id"
+        );
+        objs[0]["version"] = serde_json::json!(22);
+        let old = inspect_bytes(&gzip_lines(&objs)).unwrap().manifest;
+        assert_eq!(old.missing_rowless_allocators(), ["rollback_journal.id"]);
+    }
+
+    #[test]
     fn music_positions_are_required_from_v22_and_optional_before() {
-        let both = rowless_marks();
-        let marks = both.as_array().unwrap();
+        let all = rowless_marks();
+        let marks = all.as_array().unwrap();
         for (kept, missing) in [
             (vec![], "music_favorites.id, music_playlists.id"),
             (vec![marks[0].clone()], "music_playlists.id"),
             (vec![marks[1].clone()], "music_favorites.id"),
         ] {
             let mut objs = empty_dump();
+            objs[0]["version"] = serde_json::json!(22);
             objs[0]["sequenceMarks"] = kept.into();
             let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
             let expected = format!("manifest has no sequence mark for {missing}");
             assert_eq!(err.to_string(), expected);
             objs[0]["version"] = serde_json::json!(21);
             let old = inspect_bytes(&gzip_lines(&objs)).unwrap().manifest;
-            assert_eq!(old.missing_rowless_allocators().join(", "), missing);
+            assert_eq!(
+                old.missing_rowless_allocators().join(", "),
+                format!("{missing}, rollback_journal.id")
+            );
         }
         let mut row = empty_dump();
         row.insert(
