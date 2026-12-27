@@ -44,6 +44,7 @@ test = [
     { name = "rollback_delta_import_acceptance", path = "tests/rollback_delta_import_acceptance.rs" },
     { name = "rollback_delta_members", path = "tests/rollback_delta_members.rs" },
     { name = "rollback_erased_members", path = "tests/rollback_erased_members.rs" },
+    { name = "rollback_import_locks", path = "tests/rollback_import_locks.rs" },
     { name = "safety_flags_cli", path = "tests/safety_flags_cli.rs" },
     { name = "secret_connection", path = "tests/secret_connection.rs" },
     { name = "self_role_store", path = "tests/self_role_store.rs" },

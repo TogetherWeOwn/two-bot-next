@@ -124,7 +124,7 @@ opted out can also go, see below. The exit code says what happened:
 
 | Exit | Meaning |
 |---|---|
-| 0 | Everything in the file is now in the target. |
+| 0 | Everything in the file is now in the target, except the rows that are counted as left out. |
 | 1 | Nothing was changed. The database is not reachable, refused a row, or the bot already ran on it and it is not clear what is newer (see [If the import is refused](#if-the-import-is-refused)). |
 | 2 | Nothing was changed. The arguments or the file are wrong. |
 | 3 | The import is done and stays. Some rows of the file were not taken, and the output names up to 50 of them. |
@@ -135,14 +135,25 @@ the backup already had, so at least the bot's saved position (`gateway_sessions`
 
 - `<table>:<key>` is a row that the target has with other values. Decide for each
   table if the value of the live database matters, and set it by hand if it does.
-- `<table>:<number> rows removed here since` are rows of members who were erased or
-  opted out in the target after the file was made, or an opt-out that was taken back
-  there. They were left out on purpose. Do not put them back.
 - `privacy_opt_outs:<number> members are still opted out here, but not in this file`
   names up to 50 members. The bot stores no activity of them. See
   [Members who opted in again](#members-who-opted-in-again) for what to do.
 
 `--acknowledge-divergent` only turns exit 3 into exit 0. It changes no row.
+
+**Rows that are left out** have a number of their own, in total and for each table. They
+belong to members who were erased or opted out in the target after the file was made, or
+they are an opt-out that was taken back there. This does not change the exit code, and the
+output does not say whose rows they are. Do not put them back.
+
+### While an import runs
+
+An import takes all of its tables before it reads anything, in the same order as an
+opt-out, an erasure and the retention run, and `gateway_sessions` last. So nothing comes
+between: what someone else stores is there before the import looks, or it waits until
+the import is done. An opt-out or an erasure waits for at most 5 seconds. If the import
+takes longer, it fails and stores nothing, and the member or the operator can repeat it.
+A bot that saves its position waits too, so import before the bot starts.
 
 ### Members who were erased or opted out
 
@@ -170,8 +181,16 @@ receipt of the newest removal in the file:
   import changes nothing, names the members and ends with exit 1. See
   [If the import is refused](#if-the-import-is-refused).
 - **The target has a newer removal than the file:** the file is too old for this
-  member. The import leaves the member's rows out, reports them as divergent and ends
-  with exit 3. It can also refuse the whole file, if a row belongs to a removed one.
+  member. The import leaves the member's rows out and counts them apart. It can also
+  refuse the whole file, if a row belongs to a removed one.
+
+An import of an earlier version could store an opt-out without its receipt. If the live
+database has such a one, the import takes the time of the opt-out for the receipt and
+stores one with the actor `restore:rollback-delta`.
+
+An open lobby card is not among the rows that an opt-out deletes, because the bot needs
+its row to close the card in Discord. So the import adds an open card, also if the member
+has opted out in the target. The bot then closes it and deletes the row.
 
 A member who came back keeps the rows since then, also a message that was sent before
 the removal and stored after it.
@@ -287,11 +306,11 @@ export was imported. Stop that bot. Then restore again, or keep the refused data
    those before the import, see [Requests during a rollback](#requests-during-a-rollback).
 2. To keep the refused database when the message says `erased or opted out`, run
    `erase-member` there for each of the named members, and import again. The import then
-   ends with exit 3, because the newer removal leaves out the rows of the file. These
+   leaves out their rows of the file, because the removal in the target is newer. These
    members lose what both databases have of them, also what they did since they came
    back. Other members can lose rows too: if the bot has already used the id of a row
-   here, the row of the file is left out. The output names these rows, so check it before
-   you go on.
+   here, the row of the file is not taken. The output names these rows as divergent, so
+   check it before you go on.
 3. To keep the refused database when the message says `opted in again`, start the bot
    there again and ask each of the named members to use `/privacy opt-in`, or
    `/privacy opt-out` once more to stay out. Then stop the bot and import again. For the

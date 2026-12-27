@@ -33,6 +33,7 @@ use two_bot_core::backup::dump::WAITING_FOR_ROW;
 use two_bot_core::backup::DUMP_TABLES;
 
 use crate::member_erasure::{is_identity_column, plan, TablePlan};
+use crate::privacy::restored::ACTOR_PREFIX;
 use crate::rollback_delta::{recency_predicate, BackupRows, TableMeasure, TableSpec, TABLE_SPECS};
 use crate::rollback_import::{ImportApplyError, ImportRow};
 
@@ -102,11 +103,13 @@ pub(crate) const NOTES: [&str; 7] = [
 /// on the target can have the `id` of another one in the file.
 pub(crate) const OPT_OUT_RECEIPT_KEY: [&str; 3] = ["guild_id", "member_id", "opted_out_at"];
 
-/// Insert a receipt ($1) that the target lacks. If the `id` is taken, it gets a new one.
+/// Insert a receipt ($1) that the target lacks. If the `id` is taken or missing, it gets a
+/// new one.
 pub(crate) const INSERT_OPT_OUT_RECEIPT: &str = "INSERT INTO privacy_opt_out_audit
      SELECT receipt.* FROM jsonb_populate_record(NULL::privacy_opt_out_audit, $1::jsonb || (
-         SELECT jsonb_build_object('id', CASE WHEN bool_or(id = ($1::jsonb ->> 'id')::bigint)
-             THEN max(id) + 1 ELSE ($1::jsonb ->> 'id')::bigint END) FROM privacy_opt_out_audit
+         SELECT jsonb_build_object('id', CASE
+             WHEN bool_or(id = ($1::jsonb ->> 'id')::bigint) OR $1::jsonb ->> 'id' IS NULL
+             THEN COALESCE(max(id), 0) + 1 ELSE ($1::jsonb ->> 'id')::bigint END) FROM privacy_opt_out_audit
      )) AS receipt
      WHERE NOT EXISTS (SELECT FROM privacy_opt_out_audit AS held
          WHERE held.guild_id = receipt.guild_id AND held.member_id = receipt.member_id
@@ -192,7 +195,9 @@ pub(crate) async fn note_backup(
     Ok(())
 }
 
-/// The rows that only the notes in the file have, because the file is incomplete.
+/// The rows that only the notes in the file have, because the file is incomplete, and a
+/// receipt for each opt-out that has none. An import of an earlier version left such
+/// opt-outs, and without a receipt nothing would show that the member's rows have to go.
 pub(crate) fn rows_of_notes(rows: &[ImportRow]) -> Vec<ImportRow> {
     let key = |table: &str, row: &serde_json::Value| -> Option<Vec<serde_json::Value>> {
         let columns: &[&str] = match table {
@@ -204,9 +209,20 @@ pub(crate) fn rows_of_notes(rows: &[ImportRow]) -> Vec<ImportRow> {
     };
     let known = rows.iter().filter_map(|row| key(&row.table, &row.row));
     let mut known: HashSet<_> = known.collect();
+    let member = |row: &serde_json::Value| [row["guild_id"].clone(), row["member_id"].clone()];
+    let receipts = rows
+        .iter()
+        .filter(|row| row.table == "privacy_opt_out_audit");
+    let with_receipt: HashSet<_> = receipts.map(|row| member(&row.row)).collect();
     let mut missing = Vec::new();
-    for ImportRow { row, .. } in rows.iter().filter(|row| receipt_row(&row.table).is_some()) {
+    for ImportRow { table, row } in rows.iter().filter(|row| receipt_row(&row.table).is_some()) {
         let mut noted = Vec::new();
+        let opt_out = table == "privacy_opt_outs";
+        if opt_out && row["newest"].is_null() && !with_receipt.contains(&member(row)) {
+            let mut receipt = row.clone();
+            receipt["actor"] = format!("{ACTOR_PREFIX}rollback-delta").into();
+            noted.push(("privacy_opt_out_audit", receipt));
+        }
         if row["fence"].is_object() {
             noted.push(("steam_member_erasure_fences", row["fence"].clone()));
         }
@@ -245,13 +261,7 @@ pub(crate) struct Erasures {
     back_in: Vec<Member>,
     /// These asked for their opt-out again in the target.
     asked_again: Vec<Member>,
-}
-
-/// What the import left out, see [`Erasures::take_back`].
-pub(crate) struct LeftOut {
-    /// By table.
-    pub(crate) rows: BTreeMap<String, u64>,
-    /// Still opted out in the target, but not in the file.
+    /// Still opted out in the target, but not in the file, see [`Erasures::take_back`].
     pub(crate) kept_out: Vec<Member>,
 }
 
@@ -364,7 +374,8 @@ struct Removed {
 }
 
 impl Erasures {
-    /// Compare the file with the target, before the import changes anything.
+    /// Compare the file with the target, before the import changes anything. The import
+    /// already holds every table, so nothing that somebody stores meanwhile is missed.
     pub(crate) async fn compare(
         tx: &mut Transaction<'_, Postgres>,
         rows: &[ImportRow],
@@ -392,6 +403,7 @@ impl Erasures {
                 && has("gateway_sessions"),
             back_in: Vec::new(),
             asked_again: Vec::new(),
+            kept_out: Vec::new(),
         };
         let mixed = erasures.mixed(tx, rows).await?;
         if !mixed.is_empty() {
@@ -411,13 +423,6 @@ impl Erasures {
         conn: &mut PgConnection,
         rows: &[ImportRow],
     ) -> Result<(), ImportApplyError> {
-        // Whatever a bot stores from here on waits for the import.
-        sqlx::query(
-            "LOCK TABLE gateway_sessions, privacy_opt_out_audit, privacy_opt_outs
-             IN SHARE ROW EXCLUSIVE MODE",
-        )
-        .execute(&mut *conn)
-        .await?;
         let receipts = of_table(rows, "privacy_opt_out_audit");
         self.asked_again = sqlx::query_as(ASKED_AGAIN)
             .bind(&receipts)
@@ -471,18 +476,7 @@ impl Erasures {
             return Ok(Vec::new());
         }
         // The file has the last saved position of the live bot, unless that was idle
-        // since the backup. Whatever a bot stores from here on waits for the import.
-        let covered = removals.iter().flat_map(|removed| &removed.plan);
-        let mut locked: BTreeSet<&str> = covered.map(|entry| entry.table.as_str()).collect();
-        locked.insert("gateway_sessions");
-        let locked: Vec<&str> = locked.into_iter().collect();
-        let lock = format!(
-            "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
-            locked.join(", ")
-        );
-        sqlx::query(sqlx::AssertSqlSafe(lock))
-            .execute(&mut *conn)
-            .await?;
+        // since the backup.
         let sessions = of_table(rows, "gateway_sessions");
         let mut mixed = BTreeSet::new();
         for removed in removals {
@@ -525,13 +519,12 @@ impl Erasures {
     /// Going by the finished rows covers those that belong to a member only through
     /// another row. Children go before parents.
     pub(crate) async fn take_back(
-        &self,
+        &mut self,
         conn: &mut PgConnection,
         file: &[ImportRow],
-    ) -> Result<LeftOut, sqlx::Error> {
+    ) -> Result<BTreeMap<String, u64>, sqlx::Error> {
         let added = "xmin = pg_current_xact_id()::xid";
         let mut rows = BTreeMap::new();
-        let mut kept_out: Vec<Member> = Vec::new();
         if self.opt_outs {
             let receipts = of_table(file, "privacy_opt_out_audit");
             let [taken_back, only_a_receipt] = [TAKEN_BACK, ONLY_A_RECEIPT]
@@ -546,7 +539,7 @@ impl Erasures {
                 let still = sqlx::query(STILL_ASKED_AGAIN).bind(guild).bind(member);
                 still.execute(&mut *conn).await?;
             }
-            kept_out = sqlx::query_as(KEPT_OUT)
+            self.kept_out = sqlx::query_as(KEPT_OUT)
                 .bind(of_table(file, "privacy_opt_outs"))
                 .fetch_all(&mut *conn)
                 .await?;
@@ -557,13 +550,9 @@ impl Erasures {
             .filter(|row| !row.table.starts_with("privacy_opt_out"));
         let named = snowflakes(others);
         for removed in &self.removed {
-            let mut members: BTreeSet<&Member> = removed.target_newer.iter().collect();
-            if removed.table == "privacy_opt_out_audit" {
-                members.extend(kept_out.iter().filter(|(_, member)| named.contains(member)));
-            }
-            for member in members {
+            for member in self.not_taken(removed, &named) {
                 for entry in &removed.plan {
-                    let deleted = delete(conn, entry, added, member).await?;
+                    let deleted = delete(conn, entry, added, &member).await?;
                     *rows.entry(entry.table.clone()).or_default() += deleted;
                 }
                 let waiting = delete_waiting(conn, added).await?;
@@ -571,7 +560,50 @@ impl Erasures {
             }
         }
         rows.retain(|_, deleted| *deleted > 0);
-        Ok(LeftOut { rows, kept_out })
+        Ok(rows)
+    }
+
+    /// Which of the `named` members have lost here what this removal covers since the file.
+    fn not_taken(&self, removed: &Removed, named: &BTreeSet<String>) -> BTreeSet<Member> {
+        let opt_outs = removed.table == "privacy_opt_out_audit";
+        let kept_out = self.kept_out.iter().filter(|_| opt_outs);
+        let members = removed.target_newer.iter().chain(kept_out);
+        members
+            .filter(|(_, member)| named.contains(member))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether [`Self::take_back`] would delete this row of the file, had it been added. It
+    /// was not, if the target has another row in its place, or a trigger dropped it.
+    pub(crate) async fn is_left_out(
+        &self,
+        conn: &mut PgConnection,
+        row: &ImportRow,
+    ) -> Result<bool, sqlx::Error> {
+        let named = snowflakes(std::iter::once(row));
+        for removed in &self.removed {
+            let Some(entry) = removed.plan.iter().find(|entry| entry.table == row.table) else {
+                continue;
+            };
+            let (table, predicate) = (&entry.table, &entry.predicate);
+            let sql = format!(
+                "SELECT EXISTS (SELECT FROM jsonb_populate_record(NULL::{table}, $3) AS {table}
+                 WHERE {predicate})"
+            );
+            for (guild, member) in self.not_taken(removed, &named) {
+                let covered: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.clone()))
+                    .bind(guild)
+                    .bind(member)
+                    .bind(&row.row)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                if covered {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -641,7 +673,7 @@ pub(crate) async fn rows_of_removed_members(
         .collect())
 }
 
-async fn tables(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+pub(crate) async fn tables(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT relname::text FROM pg_catalog.pg_class
          WHERE relkind IN ('r', 'p') AND pg_catalog.pg_table_is_visible(oid)",
