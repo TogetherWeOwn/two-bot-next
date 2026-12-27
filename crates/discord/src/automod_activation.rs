@@ -593,16 +593,33 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> Shared<L, F> {
                 }
             }
         };
+        if recovered {
+            // A recovered claim can already be counted. It cannot be released for
+            // the queue to reclaim, so finish the recheck before the checkpoint.
+            let trouble = Trouble::default();
+            let recovery =
+                LaneUse::new(&self.lane, WhenBusy::WorkerWaits, Instant::now(), &trouble);
+            return self
+                .enforce(
+                    ledger,
+                    &key,
+                    Some((claim, true)),
+                    matched,
+                    at_iso,
+                    &recovery,
+                )
+                .await;
+        }
         *stored = Some(Stored {
             key: key.clone(),
             matched: matched.clone(),
             is_new,
         });
-        let claim = if lane.has_waited() && !recovered {
+        let claim = if lane.has_waited() {
             self.release(ledger, &claim).await;
             None
         } else {
-            Some((claim, recovered))
+            Some((claim, false))
         };
         self.enforce(ledger, &key, claim, matched, at_iso, &lane.hands_off())
             .await
