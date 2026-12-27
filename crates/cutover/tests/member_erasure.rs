@@ -1318,7 +1318,7 @@ async fn erasure_restarts_only_the_running_draws_that_the_member_entered() {
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE giveaways SET claim_token = 'running', claimed_at = now()")
+    sqlx::query("UPDATE giveaways SET claim_token = 'running', claimed_at = ends_at")
         .execute(pool)
         .await
         .unwrap();

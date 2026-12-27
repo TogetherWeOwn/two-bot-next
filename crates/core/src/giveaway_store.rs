@@ -164,8 +164,7 @@ impl std::fmt::Debug for NewGiveaway {
 /// A new draw row. The caller derives `seed` with
 /// [`crate::giveaway::draw_seed`], commits the list with
 /// [`crate::giveaway::eligible_hash`], selects winners with
-/// [`crate::giveaway::draw`], and passes `draw_no + 1` past
-/// [`latest_draw_no`] for rerolls.
+/// [`crate::giveaway::draw`], and uses [`next_reroll_no`] for rerolls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewDraw {
     pub guild_id: String,
@@ -686,37 +685,64 @@ pub async fn insert_reroll_draw(
     Ok(draw)
 }
 
-/// [`insert_reroll_draw`], but only while what `input` was drawn from is still
-/// stored: the round `latest` and the entries of the winners it did not have. A
-/// member's deletion removes these, and it can finish while the reroll checks its
-/// entrants. `None` means that nothing was saved.
+/// A finished announcement keeps the round's drawn_at as its receipt. If the
+/// corresponding round was erased, its audit still records the number. Reusing
+/// that number would repeat both the draw seed and the winners post nonce.
+pub async fn next_reroll_no(
+    pool: &Pool<Postgres>,
+    row: &GiveawayRow,
+    latest: Option<&GiveawayDrawRow>,
+) -> Result<i32, sqlx::Error> {
+    if let Some(draw) = latest {
+        if row.announced_at.is_some() && row.claimed_at == Some(draw.drawn_at) {
+            return Ok(draw.draw_no + 1);
+        }
+    }
+    sqlx::query_scalar(
+        "SELECT GREATEST($3, max(substring(id from ':([0-9]+)$')::int)) + 1
+           FROM automation_audit_log
+          WHERE guild_id = $1 AND target_key = $2 AND action = 'giveaway.reroll'",
+    )
+    .bind(&row.guild_id)
+    .bind(&row.id)
+    .bind(latest.map_or(0, |draw| draw.draw_no))
+    .fetch_one(pool)
+    .await
+}
+
+/// Save only if the latest round and the entries of new winners still match.
+/// If erasure left no rounds when the reroll started, history must still be
+/// empty and every winner must have an entry. Return `None` on a stale reroll.
 ///
 /// The check comes after the insert, because the insert locks the table that a
 /// deletion locks too. So a deletion is either visible here or comes after this
 /// round is saved and removes it.
 pub async fn insert_reroll_draw_after(
     pool: &Pool<Postgres>,
-    latest: &GiveawayDrawRow,
+    latest: Option<&GiveawayDrawRow>,
     input: &NewDraw,
 ) -> Result<Option<GiveawayDrawRow>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let draw = write_reroll_draw(&mut tx, input).await?;
     let still_stored: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM giveaway_draws
-                         WHERE guild_id = $1 AND giveaway_id = $2 AND draw_no = $3
-                           AND winner_ids = $4)
+        "SELECT COALESCE((
+                SELECT draw_no IS NOT DISTINCT FROM $3 AND winner_ids = $4
+                  FROM giveaway_draws
+                 WHERE guild_id = $1 AND giveaway_id = $2 AND draw_no <> $6
+                 ORDER BY draw_no DESC LIMIT 1), $3 IS NULL)
             AND NOT EXISTS (
                 SELECT 1 FROM jsonb_array_elements_text($5) AS winner(user_id)
-                 WHERE NOT $4 ? winner.user_id
+                 WHERE NOT COALESCE($4, '[]'::jsonb) ? winner.user_id
                    AND NOT EXISTS (SELECT 1 FROM giveaway_entries AS entry
                                     WHERE entry.guild_id = $1 AND entry.giveaway_id = $2
                                       AND entry.user_id = winner.user_id))",
     )
     .bind(&input.guild_id)
     .bind(&input.giveaway_id)
-    .bind(latest.draw_no)
-    .bind(&latest.winner_ids)
+    .bind(latest.map(|draw| draw.draw_no))
+    .bind(latest.map(|draw| &draw.winner_ids))
     .bind(&input.winner_ids)
+    .bind(input.draw_no)
     .fetch_one(&mut *tx)
     .await?;
     if !still_stored {
@@ -783,8 +809,7 @@ pub async fn get_draws(
     .await
 }
 
-/// The latest stored round number, or `None` before the first draw. A reroll
-/// inserts the successor of this number.
+/// The latest stored round number, or `None` if no rounds remain.
 pub async fn latest_draw_no(
     pool: &Pool<Postgres>,
     guild_id: &str,

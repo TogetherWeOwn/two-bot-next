@@ -272,16 +272,19 @@ async fn prove_empty_history(
 }
 
 /// A draw reads the entries first and saves the winners up to five minutes later.
-/// Without its claim it can no longer save them, so the member cannot come back as
-/// a winner. The next draw starts again from the entries that are left. Call this
-/// before the member's entries are deleted.
+/// Invalidate its token before deleting the entries. A deadline draw can restart
+/// immediately. For an early or paused end, keep the lease with a fresh token so
+/// entries stay closed and the worker finishes the end when the lease expires.
 pub(crate) async fn restart_giveaway_draws(
     conn: &mut PgConnection,
     guild: &str,
     member: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE giveaways SET claim_token = NULL, claimed_at = NULL
+        "UPDATE giveaways
+            SET (claim_token, claimed_at) = (
+                SELECT gen_random_uuid()::text, claimed_at
+                 WHERE status = 'paused' OR claimed_at < ends_at)
           WHERE guild_id = $1 AND status IN ('open', 'paused') AND claim_token IS NOT NULL
             AND id IN (SELECT giveaway_id FROM giveaway_entries
                         WHERE guild_id = $1 AND user_id = $2)",

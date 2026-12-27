@@ -377,9 +377,9 @@ impl GiveawayRuntime {
     }
 
     /// Append one reroll round: a full redraw, or the replacement of one named
-    /// winner. History is immutable: the new row carries `draw_no + 1` and the
-    /// old rows are never touched. The insert reopens the announce marker in
-    /// the same transaction, so a failed or interrupted audit or announcement
+    /// winner. Rerolls skip previously announced round numbers and leave earlier
+    /// rounds unchanged. The insert reopens the announce marker in the same
+    /// transaction, so a failed or interrupted audit or announcement
     /// leaves the row in the unannounced sweep and the tick heals both from
     /// the stored row.
     ///
@@ -399,21 +399,28 @@ impl GiveawayRuntime {
             Some(row) => row,
             None => return Ok("Giveaway is unknown or already closed.".into()),
         };
-        let draws = store::get_draws(&self.pool, guild, id).await?;
-        let Some(latest) = draws.last() else {
+        if row.status != "drawn" {
             return Ok("Giveaway has not been drawn yet.".into());
-        };
+        }
+        // Erasure can remove every round. A full reroll still has the entries.
+        let draws = store::get_draws(&self.pool, guild, id).await?;
+        let latest = draws.last();
         let now = OffsetDateTime::now_utc();
         if target.is_none() {
             if row.announced_at.is_some_and(|at| at > asked_at) {
                 return Ok("Giveaway not rerolled: new winners were announced while this command waited. Check them, and reroll again if you still want to.".into());
             }
-            if latest.drawn_at > asked_at || has_unconfirmed_winners_post(&row, latest, now) {
+            if latest.is_some_and(|draw| {
+                draw.drawn_at > asked_at || has_unconfirmed_winners_post(&row, draw, now)
+            }) {
                 return Ok("Giveaway not rerolled: a newer draw is already saved and its announcement is still finishing. Check the channel once it settles, and reroll again if you still want to.".into());
             }
         }
-        let latest_winners: Vec<String> = serde_json::from_value(latest.winner_ids.clone())
-            .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?;
+        let latest_winners: Vec<String> = latest
+            .map(|draw| serde_json::from_value(draw.winner_ids.clone()))
+            .transpose()
+            .map_err(|_| sqlx::Error::Protocol("invalid giveaway winners".into()))?
+            .unwrap_or_default();
         if let Some(target) = &target {
             if !latest_winners.contains(target) {
                 return Ok("That member is not a winner of this giveaway.".into());
@@ -435,7 +442,7 @@ impl GiveawayRuntime {
                 return Ok("Giveaway reroll could not verify members; try again shortly.".into());
             }
         };
-        let draw_no = latest.draw_no + 1;
+        let draw_no = store::next_reroll_no(&self.pool, &row, latest).await?;
         let Ok(seed) = giveaway::draw_seed(&row.draw_nonce, i64::from(draw_no)) else {
             return Ok("Giveaway draw data is damaged; an operator must inspect it.".into());
         };

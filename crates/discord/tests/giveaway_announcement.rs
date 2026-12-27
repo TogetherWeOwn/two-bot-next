@@ -331,6 +331,69 @@ impl World {
             .unwrap();
     }
 
+    async fn announced_draw(&self, id: &str, winners: u64, entrants: i32) {
+        self.drawn(id, winners).await;
+        sqlx::query(
+            "INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, entered_at)
+             SELECT $1, $2, ($3 + n)::text, now() FROM generate_series(1, $4 - 1) AS n",
+        )
+        .bind(GUILD)
+        .bind(id)
+        .bind(FIRST_MEMBER as i64)
+        .bind(entrants)
+        .execute(self.pool())
+        .await
+        .unwrap();
+        assert!(self.tick().await);
+    }
+
+    async fn wait_for_check(&self, before: usize) {
+        for _ in 0..1_000 {
+            if self.rest.requests()[before..]
+                .iter()
+                .any(|r| r.path.contains("/members/"))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no membership check");
+    }
+
+    async fn erase(&self, member: &str) {
+        request_user_deletion(self.pool(), GUILD, member)
+            .await
+            .unwrap();
+        let report = run_retention(self.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+        assert_eq!(report.deletions_completed, 1);
+    }
+
+    async fn erase_during_reroll(&self, id: &str, replaced: Option<String>, leaver: &str) {
+        let (posts, before) = (self.posts(), self.rest.requests().len());
+
+        self.discord.lock().unwrap().member_delay = Duration::from_secs(1);
+        let mut options = vec![json!({"name": "id", "type": 3, "value": id})];
+        options.extend(replaced.map(|user| json!({"name": "user", "type": 6, "value": user})));
+        let command = staff_command_with("reroll", json!(options));
+        let runtime = self.runtime();
+        let deletion = async {
+            self.wait_for_check(before).await;
+            self.erase(leaver).await;
+        };
+        tokio::join!(runtime.command(&command), deletion);
+        self.discord.lock().unwrap().member_delay = Duration::ZERO;
+        assert!(!self.saved().await.to_string().contains(leaver), "{id}");
+        assert_eq!(self.posts(), posts, "{id}");
+        let requests = self.rest.requests();
+        let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+        assert!(
+            reply.contains("Giveaway was not rerolled; try again."),
+            "{reply}"
+        );
+    }
+
     /// Leave `id` as the version before this one does when it stops before it
     /// records anything. It drew 30 seconds ago, and the first `posted`
     /// winners posts are in the channel without a nonce.
@@ -684,18 +747,10 @@ async fn an_entrant_whose_data_is_deleted_during_the_draw_does_not_win() {
             }
         };
         let deletion = async {
-            while world.rest.requests().len() == before {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            request_user_deletion(world.pool(), GUILD, &leaver)
-                .await
-                .unwrap();
-            run_retention(world.pool(), RetentionMode::Execute)
-                .await
-                .unwrap()
+            world.wait_for_check(before).await;
+            world.erase(&leaver).await;
         };
-        let ((), report) = tokio::join!(draw, deletion);
-        assert_eq!(report.deletions_completed, 1);
+        tokio::join!(draw, deletion);
         if by_staff {
             let requests = world.rest.requests();
             let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
@@ -726,54 +781,103 @@ async fn an_entrant_whose_data_is_deleted_during_a_reroll_does_not_win() {
         ("kept", 2, 3, Some(member(0)), member(1)),
         ("new", 1, 2, Some(member(0)), member(1)),
     ] {
-        world.drawn(id, winners).await;
-        sqlx::query(
-            "INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, entered_at)
-             SELECT $1, $2, ($3 + n)::text, now() FROM generate_series(1, $4 - 1) AS n",
-        )
-        .bind(GUILD)
-        .bind(id)
-        .bind(FIRST_MEMBER as i64)
-        .bind(entrants)
-        .execute(world.pool())
-        .await
-        .unwrap();
-        world.discord.lock().unwrap().member_delay = Duration::ZERO;
-        assert!(world.tick().await);
-        let (posts, before) = (world.posts(), world.rest.requests().len());
-
-        world.discord.lock().unwrap().member_delay = Duration::from_secs(1);
-        let mut options = vec![json!({"name": "id", "type": 3, "value": id})];
-        options.extend(replaced.map(|user| json!({"name": "user", "type": 6, "value": user})));
-        let command = staff_command_with("reroll", json!(options));
-        let runtime = world.runtime();
-        let deletion = async {
-            let checks = || {
-                let requests = world.rest.requests();
-                let mut new = requests[before..].iter();
-                new.any(|request| request.path.contains("/members/"))
-            };
-            while !checks() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            request_user_deletion(world.pool(), GUILD, &leaver)
-                .await
-                .unwrap();
-            run_retention(world.pool(), RetentionMode::Execute)
-                .await
-                .unwrap()
-        };
-        let (_, report) = tokio::join!(runtime.command(&command), deletion);
-        assert_eq!(report.deletions_completed, 1);
-        assert!(!world.saved().await.to_string().contains(&leaver), "{id}");
-        assert_eq!(world.posts(), posts, "{id}");
-        let requests = world.rest.requests();
-        let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
-        assert!(
-            reply.contains("Giveaway was not rerolled; try again."),
-            "{reply}"
-        );
+        world.announced_draw(id, winners, entrants).await;
+        world.erase_during_reroll(id, replaced, &leaver).await;
     }
+    world.close().await;
+}
+
+#[tokio::test]
+async fn erasure_during_an_interrupted_end_keeps_entries_closed_until_recovery() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let runtime = world.runtime();
+    for id in ["open", "paused"] {
+        world.giveaway(id).await;
+        world
+            .run(format!(
+                "UPDATE giveaways SET ends_at = now() + interval '3 days' WHERE id = '{id}'"
+            ))
+            .await;
+        runtime.enter(&click(id, 1), &format!("gw:{id}")).await;
+        if id == "paused" {
+            runtime.command(&staff_command("pause", id)).await;
+        }
+        let before = world.rest.requests().len();
+        world.discord.lock().unwrap().member_delay = Duration::from_secs(1);
+        let end = staff_command("end", id);
+        tokio::select! {
+            _ = runtime.command(&end) => panic!("end finished before interruption"),
+            _ = world.wait_for_check(before) => {}
+        }
+        world.discord.lock().unwrap().member_delay = Duration::ZERO;
+    }
+    world.erase(&FIRST_MEMBER.to_string()).await;
+    runtime.enter(&click("open", 2), "gw:open").await;
+    assert_eq!(
+        store::list_entries(world.pool(), GUILD, "open")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    runtime.command(&staff_command("resume", "paused")).await;
+    let requests = world.rest.requests();
+    let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(reply.contains("mid-draw"), "{reply}");
+
+    world.pass(601).await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(3), [0, 2, 0]);
+    assert!(world.announced("open").await && world.announced("paused").await);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn erasure_of_the_only_round_allows_a_full_reroll_on_retry() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let id = "only";
+    world.announced_draw(id, 1, 2).await;
+    world
+        .erase_during_reroll(id, None, &FIRST_MEMBER.to_string())
+        .await;
+    assert!(world.draws(id).await.is_empty());
+
+    world.runtime().command(&staff_command("reroll", id)).await;
+    assert_eq!(world.draws(id).await.len(), 1);
+    assert_eq!(world.named(2), [1, 1]);
+    assert!(world.announced(id).await);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn erasure_of_the_latest_round_allows_an_immediate_retry_to_post() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let id = "latest";
+    world.announced_draw(id, 1, 2).await;
+    let replace = staff_command_with(
+        "reroll",
+        json!([
+            {"name": "id", "type": 3, "value": id},
+            {"name": "user", "type": 6, "value": FIRST_MEMBER.to_string()}
+        ]),
+    );
+    world.runtime().command(&replace).await;
+    assert_eq!(world.named(2), [1, 1]);
+    world
+        .erase_during_reroll(id, None, &(FIRST_MEMBER + 1).to_string())
+        .await;
+
+    world.runtime().command(&staff_command("reroll", id)).await;
+    assert_eq!(world.named(2), [2, 1]);
+    assert!(world.announced(id).await);
+    assert!(world.tick().await);
+    assert_eq!(world.posts(), 3);
     world.close().await;
 }
 
