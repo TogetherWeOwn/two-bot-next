@@ -43,6 +43,7 @@ mod member_journey;
 mod onboarding;
 mod persistent;
 mod recovery;
+mod roster_watch;
 mod rsvp;
 mod supervised_reconnect;
 mod transport;
