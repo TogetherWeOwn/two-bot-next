@@ -947,7 +947,7 @@ mod tests {
         let lobby_presses = VOICE_BUSY_MAX_IN_FLIGHT as u64;
         // Queued just behind the burst, then while lobby busy replies are on their way.
         for (voice_presses, pause) in [
-            (VOICE_BUSY_MAX_IN_FLIGHT, LOBBY_BUSY_YIELD / 5),
+            (VOICE_BUSY_MAX_IN_FLIGHT, Duration::from_millis(30)),
             (
                 VOICE_BUSY_MAX_IN_FLIGHT - LOBBY_BUSY_LEAVES,
                 LOBBY_BUSY_YIELD + Duration::from_millis(100),
