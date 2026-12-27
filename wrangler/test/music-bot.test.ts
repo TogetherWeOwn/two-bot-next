@@ -144,6 +144,28 @@ test("concurrent enqueues share a launch and require the member to still be in v
   assert.equal(queued.length, 4, "neither a different channel nor a replaced lease reaches the queue");
 });
 
+test("a replacement during the final Discord reads blocks dispatch even if destroy leaves the player running", async (t) => {
+  const { instance, runtime, values } = bot(SESSION);
+  const member = "500000000000000001";
+  const pending: Promise<unknown>[] = [];
+  Object.assign(instance.ctx, { waitUntil: (work: Promise<unknown>) => pending.push(work) });
+  instance.destroy = async () => {};
+  const send = t.mock.fn(async () => new Response(null, { status: 410 }));
+  Object.assign(runtime, { getTcpPort: () => ({ fetch: send }) });
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (String(url).endsWith(`/channels/${A}`) && ++reads === 2) {
+      const save = new Request("https://music.internal/save", { method: "POST", body: JSON.stringify("replaced") });
+      assert.equal((await instance.checkpoint(3, KEY, save)).status, 204);
+      await Promise.all(pending);
+    }
+    return discordAnswer(url, { guild: GUILD, voice: { [member]: A } });
+  });
+  assert.equal(await instance.join(SESSION, member, Date.now() + 10_000), 409);
+  assert.equal((values.get("session") as typeof SESSION).phase, "retiring");
+  assert.equal(send.mock.callCount(), 0);
+});
+
 test("player controls never start the container or cross a replacement epoch during voice readback", async (t) => {
   const member = "500000000000000001";
   const room = { guild: GUILD, channel: A, identity: 1, epoch: 3 };

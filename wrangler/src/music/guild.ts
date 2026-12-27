@@ -315,9 +315,18 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         if (refused) return { refused };
         if (start.until <= Date.now()) return { refused: 408 as const };
       }
-      if (slot.expires !== null && !await this.#reap(slot)) {
-        if (same) break;
-        continue;
+      if (slot.expires !== null) {
+        if (!await this.#reap(slot)) {
+          if (same) break;
+          continue;
+        }
+        // Stop confirmation can outlast the request or the member's access.
+        if (start && inPool) {
+          if (start.until <= Date.now()) return { refused: 408 as const };
+          const refused = await this.#startRefusal(slot.identity, channel, { guild, ...start });
+          if (start.until <= Date.now()) return { refused: 408 as const };
+          if (refused) return { refused };
+        }
       }
       const held = this.#held(channel, pool);
       if (held) return held;

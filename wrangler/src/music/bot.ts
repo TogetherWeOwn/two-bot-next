@@ -386,6 +386,8 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   static async #retire(bot: MusicBot, session: Session) {
+    // In-flight commands may still hold a running snapshot while destroy waits or fails.
+    bot.stopped = Math.max(bot.stopped, session.epoch);
     await bot.destroy().catch(() => {});
     if (!bot.ctx.container?.running) return MusicBot.#end(bot, session);
     const current = await MusicBot.#session(bot);

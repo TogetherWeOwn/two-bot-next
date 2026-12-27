@@ -172,6 +172,26 @@ test("after a pool reduction a room can play immediately when its retired player
   assert.deepEqual(sim.hears(OTHER), [THREE]);
 });
 
+test("a start that expires or loses access while the old player stops takes no lease", async (t) => {
+  for (const reason of ["deadline", "permission"]) await t.test(reason, async (t) => {
+    const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY });
+    const sim = musicRooms(t, discord, SAMPLES, 1);
+    assert.equal(await sim.play(OTHER, TEMPORARY, ONE), 204);
+    sim.time.now += LEASE_MS;
+    const { bot } = sim.bots.get(1)!;
+    const stop = bot.stopAndConfirm.bind(bot);
+    bot.stopAndConfirm = async (epoch) => {
+      const confirmed = await stop(epoch);
+      if (reason === "deadline") sim.time.now += 46_000;
+      else denied(discord);
+      return confirmed;
+    };
+    assert.equal(await sim.play(MEMBER, LOUNGE, TWO), reason === "deadline" ? 408 : 403);
+    assert.deepEqual(sim.leases(), []);
+    assert.deepEqual(sim.launches, [TEMPORARY]);
+  });
+});
+
 test("losing Connect during lookup leaves the only player free for another room", async (t) => {
   const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY });
   const sim = musicRooms(t, discord, SAMPLES, 1);

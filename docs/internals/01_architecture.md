@@ -21,6 +21,15 @@ and the [README](../../README.md#architecture) has the crate map.
   image from the Dockerfile at that commit ([production deploy reference](../production-deploy.md)).
   A labeled PR preview is the only staging deploy.
 
+## Music starts
+
+For a new lease, GuildMusic checks the member's voice channel and room permissions
+with the selected player's token. It repeats the check after waiting for an expired
+player to stop. MusicBot checks presence and View Channel, Connect and Use Application
+Commands again before dispatch. If Discord cannot verify access, playback does not
+start. A member can still move or lose access between Discord's last reply and
+dispatch. Pause, Skip and Stop remain available to members in the room.
+
 ## Trust boundaries
 
 The [threat model](../threat-model.md) and [command wiring security](../command-wiring-security.md)
