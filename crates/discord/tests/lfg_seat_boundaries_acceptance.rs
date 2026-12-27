@@ -61,6 +61,10 @@ async fn seed(pool: &sqlx::PgPool) {
             lfg::SignupOutcome::Joined
         );
     }
+    // The seeded message already shows this roster.
+    store::clear_lfg_close_refresh(pool, GUILD, POST)
+        .await
+        .expect("seed shown roster");
 }
 
 async fn snapshot(pool: &sqlx::PgPool) -> Value {

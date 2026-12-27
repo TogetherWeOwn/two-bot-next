@@ -77,24 +77,45 @@ fn oldest_age(metrics: &Metrics) -> u64 {
 
 #[test]
 fn voice_stall_agg_halt_is_any_actor_independent_of_publication_order() {
-    let stalled_first = Metrics::default();
-    stalled_first.set_voice_actor_halted(ACTOR_A, GEN1, true);
-    stalled_first.set_voice_actor_halted(ACTOR_B, GEN1, false);
-    assert_eq!(
-        halted(&stalled_first),
-        1,
-        "healthy actor B overwrote halted actor A"
-    );
+    // (A halted, B halted, aggregate, aggregate after A recovers).
+    // These literal expectations cover the Boolean OR truth table.
+    let cases = [
+        (false, false, 0, 0),
+        (false, true, 1, 1),
+        (true, false, 1, 0),
+        (true, true, 1, 1),
+    ];
+    for (a_halted, b_halted, expected, after_a_recovers) in cases {
+        for reverse in [false, true] {
+            let metrics = Metrics::default();
+            let mut reports = [(ACTOR_A, a_halted), (ACTOR_B, b_halted)];
+            if reverse {
+                reports.reverse();
+            }
+            for (actor, is_halted) in reports {
+                metrics.set_voice_actor_halted(actor, GEN1, is_halted);
+            }
+            assert_eq!(
+                halted(&metrics),
+                expected,
+                "initial A={a_halted}, B={b_halted}, reverse={reverse}"
+            );
 
-    let healthy_first = Metrics::default();
-    healthy_first.set_voice_actor_halted(ACTOR_B, GEN1, false);
-    healthy_first.set_voice_actor_halted(ACTOR_A, GEN1, true);
-    assert_eq!(halted(&healthy_first), 1);
-
-    let healthy = Metrics::default();
-    healthy.set_voice_actor_halted(ACTOR_A, GEN1, false);
-    healthy.set_voice_actor_halted(ACTOR_B, GEN1, false);
-    assert_eq!(halted(&healthy), 0);
+            // Recovery clears only this actor, without requiring a new generation.
+            metrics.set_voice_actor_halted(ACTOR_A, GEN1, false);
+            assert_eq!(
+                halted(&metrics),
+                after_a_recovers,
+                "A recovered; initial A={a_halted}, B={b_halted}, reverse={reverse}"
+            );
+            metrics.set_voice_actor_halted(ACTOR_B, GEN1, false);
+            assert_eq!(
+                halted(&metrics),
+                0,
+                "both recovered; initial A={a_halted}, B={b_halted}, reverse={reverse}"
+            );
+        }
+    }
 }
 
 #[test]

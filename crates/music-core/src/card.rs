@@ -99,7 +99,8 @@ pub enum View {
 }
 
 pub struct Row<'a> {
-    /// Its place in this session's song count, as the player card numbers the playing song.
+    /// Its place in the list, from one: the position `/music queue`, `remove` and `move` use,
+    /// or in the history view its place from the newest song.
     pub position: u64,
     pub title: &'a str,
     pub artists: &'a str,
@@ -109,8 +110,8 @@ pub struct Row<'a> {
     pub note: &'a str,
 }
 
-/// The queue view's page count and the waiting songs `page` lists. Positions fall into groups of
-/// [`QUEUE_PAGE`] from the first song; page one is the rest of the playing `song`'s group.
+/// The queue view's page count and the waiting songs `page` lists. The session's songs fall into
+/// groups of [`QUEUE_PAGE`] from its first song; page one is the rest of the playing `song`'s group.
 pub fn queue_page(song: usize, waiting: usize, page: usize) -> (usize, Range<usize>) {
     let song = song.max(1);
     let first = song.div_ceil(QUEUE_PAGE);
@@ -399,6 +400,7 @@ fn cover_accent(raw: &str) -> Option<u32> {
 }
 
 /// The title block (title, artists, time), and the `01・@member` line shown under or above it.
+/// The queue view numbers waiting songs, so there the playing song has no number.
 fn player_text(card: &Card, track: &Track) -> (String, String) {
     let total = format_duration(track.duration);
     let time = match card.status {
@@ -412,9 +414,14 @@ fn player_text(card: &Card, track: &Track) -> (String, String) {
         LoopMode::Track => emoji_tag(card, "LoopSongEnabled"),
         _ => String::new(),
     };
-    let source = |source: &str| format!("`{:02}`・{source}", card.song);
+    let label = match card.view {
+        View::Player => format!("`{:02}`", card.song),
+        _ => "Now playing".to_owned(),
+    };
+    // The Worker hides a member's tag by its `・`.
+    let source = |source: &str| format!("{label}・{source}");
     let tag = match track.source {
-        Source::Request(member) => requester_tag(card.song, Some(member)),
+        Source::Request(member) => source(&format!("<@{member}>")),
         Source::Autoplay => source("Autoplay"),
         Source::Favorites => source(RADIO),
         Source::NamedFavorites(member) => {

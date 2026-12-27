@@ -9430,10 +9430,10 @@ async fn load_actor_worker<S: RoomPersistence, H: RoomWrites>(
 /// consecutive inbox turns before a ready dispatch, timer or maintenance
 /// branch runs. The inbox branch is parked once the count is reached, so
 /// sustained benign churn cannot starve already-ready dispatch or due
-/// maintenance; the count resets on any timer or maintenance turn, or on
-/// a dispatch turn that neither progresses nor leaves maintenance due,
-/// while a progressing dispatch keeps the inbox parked so a create runs
-/// with its priority move. Exposed as the
+/// maintenance; the count resets on any timer or maintenance turn, when no
+/// other branch is ready, or on a dispatch turn that neither progresses nor
+/// leaves maintenance due, while a progressing dispatch keeps the inbox
+/// parked so a create runs with its priority move. Exposed as the
 /// `two_bot_voice_actor_inbox_turn_bound` gauge; the inbox/dispatch turn
 /// counters beside it tell inbox activity apart from dispatch progress.
 const VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS: u8 = 32;
@@ -10054,6 +10054,11 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     timer.reset_at(repair_due.min(now + limits.resting_tick));
                     resting.send_replace(true);
                 }
+            }
+            _ = std::future::ready(()), if !dispatch_ready
+                && consecutive_inbox_turns >= VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS =>
+            {
+                consecutive_inbox_turns = 0;
             }
             _ = tokio::task::yield_now(), if dispatch_ready => {
                 dispatch_budget = 8;

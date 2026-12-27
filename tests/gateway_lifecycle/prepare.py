@@ -92,7 +92,7 @@ def prepare():
     """
 
     cache = gateway[gateway.index("struct LiveInteraction {"):]
-    cache = cache[:cache.index("async fn generation_changed(")]
+    cache = cache[:cache.index("async fn connection_lost(")]
     constants = "\n".join(re.findall(
         r"(?:pub(?:\(crate\))?\s+)?const LIVE_INTERACTION\w*\s*:[^;]+;", gateway
     ))

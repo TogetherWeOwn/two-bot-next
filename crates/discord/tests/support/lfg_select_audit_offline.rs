@@ -23,6 +23,9 @@ impl DiscordError {
     pub fn is_safe_pre_mutation(&self) -> bool {
         false
     }
+    pub fn is_admission_blocked(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

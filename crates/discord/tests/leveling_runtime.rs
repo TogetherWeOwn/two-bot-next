@@ -237,6 +237,8 @@ async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
         vec![
             ScriptedResponse::json(200, json!({"roles":[]})),
             ScriptedResponse::status(204),
+            // The message comes back, and its role is already there.
+            ScriptedResponse::json(200, json!({"roles":[ROLE]})),
         ],
         ScriptedResponse::status(500),
     )
@@ -295,10 +297,11 @@ async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
         .unwrap();
     assert_eq!(awards, 2);
     let requests = mock.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[1].method, "PUT");
     assert!(requests[1].path.ends_with(&format!("/roles/{ROLE}")));
+    assert_eq!(requests[2].method, "GET");
     let ladder = store::role_rewards(&db.pool, &GUILD.to_string())
         .await
         .unwrap();
