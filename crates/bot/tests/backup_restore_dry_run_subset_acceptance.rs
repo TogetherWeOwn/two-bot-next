@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
-use two_bot_core::backup::dump_file::{self, DUMP_TABLES, DUMP_VERSION};
+use two_bot_core::backup::dump_file::{self, DUMP_TABLES, DUMP_VERSION, ROWLESS_ALLOCATORS};
 
 /// A cell value that only exists inside the test archive. CLI output that
 /// contains it echoed row content to the operator.
@@ -66,6 +66,9 @@ fn subset_dump_bytes() -> Vec<u8> {
             "tables": tables,
             "eventsSequence": 1,
             "schemaMigrations": ["001"],
+            "sequenceMarks": ROWLESS_ALLOCATORS.iter().map(|(table, column)| serde_json::json!({
+                "table": table, "column": column, "lastValue": 1, "isCalled": false, "increment": 1
+            })).collect::<Vec<_>>(),
         }),
         serde_json::json!({"kind":"row","table":"events","data":{"id": ECHO_SENTINEL}}),
         serde_json::json!({"kind":"end","rows":1}),

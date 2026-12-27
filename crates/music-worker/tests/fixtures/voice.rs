@@ -87,6 +87,8 @@ pub struct Seen {
     pub resume_ack: Option<i64>,
     /// The voice token of each identify (op 0).
     pub tokens: Vec<String>,
+    /// The path and query of each WebSocket request.
+    pub paths: Vec<String>,
 }
 
 impl Seen {
@@ -129,7 +131,9 @@ impl VoiceServer {
             match step {
                 Step::Accept => {
                     let (stream, _) = self.listener.accept().await.unwrap();
-                    ws = Some(ServerBuilder::new().accept(stream).await.unwrap().1);
+                    let (request, socket) = ServerBuilder::new().accept(stream).await.unwrap();
+                    seen.paths.push(request.uri().to_string());
+                    ws = Some(socket);
                 }
                 Step::Send(op, d) => {
                     let text = json!({"op": op, "d": d}).to_string();
@@ -344,9 +348,14 @@ pub struct Played {
 
 /// Play one frame against `script`. With `confirm`, the gateway confirms a leave at once.
 pub async fn play(script: impl FnOnce(Value) -> Vec<Step>, confirm: bool) -> Played {
+    play_at("", script, confirm).await
+}
+
+/// Like `play`, with `path` after the port of the endpoint.
+pub async fn play_at(path: &str, script: impl FnOnce(Value) -> Vec<Step>, confirm: bool) -> Played {
     music_worker_dave::use_fixture().unwrap();
     let server = VoiceServer::bind().await;
-    let join = join_at(&server.endpoint);
+    let join = join_at(&format!("{}{path}", server.endpoint));
     let script = script(server.ready());
     let server = tokio::spawn(server.run(script));
     let (left, departure) = tokio::sync::watch::channel(false);
