@@ -595,7 +595,6 @@ fn lfg_body_text(
     let fits = |text: &str| crate::message_safety::text_len(text) <= budget;
 
     let mut shown: Vec<usize> = members.iter().map(Vec::len).collect();
-    let most = shown.iter().copied().max().unwrap_or(0);
     let full = render(&shown, &shorten_labels(roles, usize::MAX));
     if fits(&full) {
         return full;
@@ -606,20 +605,24 @@ fn lfg_body_text(
         .map(|limit| shorten_labels(roles, limit))
         .find(|labels| fits(&render(&shown, labels)))
         .unwrap_or_else(|| shorten_labels(roles, 1));
-    // One name per role each round, so a big role cannot crowd out the others.
-    for round in 0..most {
-        for (role, names) in members.iter().enumerate() {
-            let mut next = shown.clone();
-            match next.get_mut(role) {
-                Some(count) if *count == round && round < names.len() => *count += 1,
-                _ => continue,
-            }
-            if fits(&render(&next, &labels)) {
-                shown = next;
-            }
+    // The store returns signups in join order, across all roles.
+    let mut body = render(&shown, &labels);
+    for signup in signups {
+        let Some((_, count)) = roles
+            .iter()
+            .zip(&mut shown)
+            .find(|(role, _)| role.role_key == signup.role_key)
+        else {
+            continue;
+        };
+        *count += 1;
+        let next = render(&shown, &labels);
+        if !fits(&next) {
+            break;
         }
+        body = next;
     }
-    truncate_utf16(&render(&shown, &labels), budget)
+    truncate_utf16(&body, budget)
 }
 
 /// Every role's label, with `…` in place of what a label over `limit` UTF-16
@@ -629,6 +632,7 @@ fn lfg_body_text(
 fn shorten_labels(roles: &[LfgRole], limit: usize) -> Vec<String> {
     let too_long = |label: &str| crate::message_safety::text_len(label) > limit;
     let room = limit.saturating_sub(1);
+    let mut cuts = std::collections::HashSet::new();
     let shorten = |role: &LfgRole| {
         let label = &role.label;
         if !too_long(label) {
@@ -646,7 +650,8 @@ fn shorten_labels(roles: &[LfgRole], limit: usize) -> Vec<String> {
                         other.label == cut
                     }
             });
-            (!fits_another).then_some(cut)
+            // A literal ellipsis can make a middle cut match an earlier end cut.
+            (!fits_another && cuts.insert(cut.clone())).then_some(cut)
         })
     };
     roles
@@ -1161,6 +1166,33 @@ mod tests {
     }
 
     #[test]
+    fn crowded_card_keeps_the_earliest_signups_across_roles() {
+        let post = LfgPost {
+            title: "Friday raid @everyone".to_owned(),
+            ..raid_post()
+        };
+        let roles = spec_roles(
+            &post.id,
+            &parse_role_spec("a:Team A:99,b:Team B:99").expect("parses"),
+        );
+        let mut signups = crowd(&roles, 81);
+        for (i, signup) in signups.iter_mut().enumerate() {
+            signup.role_key = if i < 42 { "a" } else { "b" }.to_owned();
+        }
+        let card = lfg_content(&post, &roles, &signups);
+        let missing: Vec<_> = signups
+            .iter()
+            .enumerate()
+            .filter(|(_, signup)| !card.contains(&format!("<@{}>", signup.user_id)))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(missing, [79, 80]);
+        assert!(card.contains("**Team A** 42/99"));
+        assert!(card.contains("**Team B** 39/99"));
+        assert!(card.contains("<@400000000000000078> +2 more"));
+    }
+
+    #[test]
     fn group_card_shows_every_role() {
         let longest = LfgPost {
             id: "i".repeat(128),
@@ -1275,6 +1307,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn crowded_preview_keeps_labels_with_literal_ellipses_distinct() {
+        let head = "Friday veteran dungeon training group |";
+        let tail = " reserved for members using voice chat";
+        let mut spec = format!("r0:{head}…{tail} A:99,r1:{head}EU{tail}…:99,r2:{head}EU{tail}!:99");
+        let mentions = "<@&400000000000000001>".repeat(3);
+        for n in 3..20 {
+            spec.push_str(&format!(",r{n}:Raid squad {n:02} {mentions}:99"));
+        }
+        let preview = preview_lfg_content(&"t".repeat(100), "2099-09-11T20:00:00Z", &spec, 0)
+            .expect("previews");
+        let labels: std::collections::HashSet<_> = preview
+            .lines()
+            .filter_map(|line| line.strip_suffix("** 0/99"))
+            .collect();
+        assert_eq!(labels.len(), 20, "{preview}");
     }
 
     #[test]
