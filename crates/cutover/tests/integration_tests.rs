@@ -20,6 +20,7 @@ mod privacy_restored;
 mod privacy_seams;
 mod raid_audit_read_cap_acceptance;
 mod raid_removal;
+mod restore_guide;
 mod retention_alerts;
 mod retention_commit;
 mod retention_deadline;
