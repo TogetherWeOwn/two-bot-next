@@ -995,6 +995,61 @@ async fn an_import_after_the_bot_ran_is_fine_without_rows_of_removed_members() {
     run.close().await;
 }
 
+/// The same if the restored database has something of the removed member in another server
+/// only: a row of their own, or their ID in the text of somebody else's. A win here still
+/// stops the import after an erasure, which takes it out of the draw.
+#[tokio::test]
+async fn an_import_after_the_bot_ran_is_fine_with_rows_in_another_server() {
+    const OTHER: &str = "100000000000000002";
+    let mut problems = Vec::new();
+    for removal in REMOVALS {
+        for (named, member, metadata) in [
+            ("own row", ANN, None),
+            ("text", BEN, Some(format!("{{\"inviterId\":\"{ANN}\"}}"))),
+        ] {
+            for won_here in [false, true] {
+                let case = format!("{removal:?}, {named}, won here: {won_here}");
+                let mut run = Rollback::new().await;
+                run.store(BEN, "member_join", -3000).await;
+                let elsewhere = FunnelWrite {
+                    member_id: Some(member.into()),
+                    guild_id: OTHER.into(),
+                    event_type: "member_join".into(),
+                    occurred_at: "2026-10-13T00:00:01.000Z".into(),
+                    source: "test".into(),
+                    metadata: metadata.clone(),
+                };
+                let live = CutoverDb::from_pool(run.live.pool().clone());
+                assert!(record_event(&live, &elsewhere).await.unwrap().0);
+                if won_here {
+                    draw(&run.live, "draw", DAN, &[ANN], None).await;
+                }
+                run.back_up().await;
+                run.messages(ANN, -40).await;
+                remove(&run.live, ANN, removal).await;
+                run.messages(ANN, -5).await;
+                let file = run.export().await;
+                bot_runs(&run.target, BEN, "901").await;
+                let rows = parse_import(&file).unwrap();
+                let imported = apply_import(run.target.pool(), &rows).await;
+                let refused = won_here && !matches!(removal, Removal::OptOut);
+                match imported {
+                    Err(error) if !refused => problems.push(format!("{case}: {error}")),
+                    Ok(_) if refused => problems.push(format!("{case}: not refused")),
+                    Ok(_) => {
+                        let (there, live) =
+                            tokio::join!(about(&run.target, ANN), about(&run.live, ANN));
+                        problems.extend(difference(&case, &there, &live));
+                    }
+                    Err(_) => {}
+                }
+                run.close().await;
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
 /// The bot is storing something of a removed member at the moment of the import. The
 /// file also has a removal from after that.
 #[tokio::test]
@@ -2149,6 +2204,28 @@ async fn an_opt_out_that_was_asked_for_again_outlasts_repeat_privacy() {
         run.close().await;
     }
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// A new opt-out in the restored database has a receipt that the previous one lacks. The
+/// import keeps it, and `repeat-privacy` cannot check anything after that.
+#[tokio::test]
+async fn a_new_opt_out_in_the_restored_database_ends_the_check_after_the_import() {
+    let mut run = Rollback::new().await;
+    for member in [ANN, BEN] {
+        run.store(member, "member_join", -3000).await;
+    }
+    run.back_up().await;
+    opt_out(&run.live, GUILD, BEN).await;
+    opt_out(&run.target, GUILD, ANN).await;
+    run.import(&run.export().await).await;
+    let [target, live] = [&run.target, &run.live].map(|db| CutoverDb::from_pool(db.pool().clone()));
+    let refused = repeat_after_restore(&target, &live, ErasureMode::DryRun).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("knows of later changes"), "{refused}");
+    for member in [ANN, BEN] {
+        assert!(is_opted_out(&target, GUILD, member).await.unwrap());
+    }
+    run.close().await;
 }
 
 /// She asks for it right before the import takes the table of the opt-outs, or right

@@ -748,6 +748,60 @@ async fn a_backfill_that_waits_does_not_hold_up_the_bot() {
     close(db, second).await;
 }
 
+/// Both bots get a member's message, and one has stored it. The backfill now gives that
+/// milestone to an earlier message, and has not committed when the other bot saves.
+#[tokio::test]
+async fn a_message_that_comes_again_outlasts_a_backfill() {
+    let Some((db, second)) = database().await else {
+        return;
+    };
+    for path in PATHS {
+        for backfilled in [true, false] {
+            let case = format!("{path:?}, the backfill commits: {backfilled}");
+            let member = 9_500 + 10 * path as u64 + u64::from(backfilled);
+            let mut old = Process::start(db.pool(), "bot").await;
+            let mut new = Process::start(&second, "bot").await;
+            old.message(member, 2, path).await;
+            let mut backfill = second.begin().await.unwrap();
+            let moved = sqlx::query(
+                "UPDATE events SET occurred_at = '2026-10-13T00:00:01Z', source = 'channel:1'
+                 WHERE member_id = $1 AND event_type = 'first_message'",
+            )
+            .bind(member.to_string())
+            .execute(&mut *backfill)
+            .await
+            .unwrap();
+            assert_eq!(moved.rows_affected(), 1);
+            new.sequence = old.sequence;
+            let write = new.receive(member, 2);
+            let short = std::time::Duration::from_secs(5);
+            tokio::time::timeout(short, new.commit(write, path))
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the bot stops after five seconds"));
+            let store = new.any_checkpoint();
+            assert_eq!(store.settle_late_messages().await.unwrap(), 1, "{case}");
+            let wanted: &[i32] = if backfilled {
+                backfill.commit().await.unwrap();
+                &[1, 2]
+            } else {
+                backfill.rollback().await.unwrap();
+                &[2]
+            };
+            assert_eq!(store.settle_late_messages().await.unwrap(), 0, "{case}");
+            assert_eq!(
+                milestones(db.pool(), member).await,
+                ladder(wanted),
+                "{case}"
+            );
+            sqlx::query("DELETE FROM gateway_sessions")
+                .execute(db.pool())
+                .await
+                .unwrap();
+        }
+    }
+    close(db, second).await;
+}
+
 #[tokio::test]
 async fn a_late_message_respects_an_opt_out_and_a_disabled_guild() {
     let Some((db, second)) = database().await else {
