@@ -491,7 +491,10 @@ data is back until you erase it again.
 What members asked for since the backup is on record only in the database that was in
 use until the restore. So restore into another database. A restore in place replaces
 that evidence. Use the previous database only to read from, and only as long as you may
-keep it anyway. Do not copy or export it. If you no longer have it, or cannot read it,
+keep it anyway. Copy it only as a whole, to replace it. If the bot can still run on it,
+do that instead of the steps below. See
+[Before the bot starts on a restored database](rollback-delta.md#before-the-bot-starts-on-a-restored-database).
+If you no longer have the previous database, or cannot read it,
 you cannot know who was erased or opted out since. Keep the restored database offline
 then, or leave the members' data out and start with an empty database.
 
@@ -532,6 +535,16 @@ Before the gateway starts on the restored database:
    database offline.
 6. Check that the queue has no open rows if you also go back to an older version. See
    [Rollback](#rollback).
+7. Compare the two databases, with the same variables as in step 3:
+
+   ```sh
+   rollback-delta compare > differences.txt
+   ```
+
+   Go on only with exit code 0. On any other code keep the bot off, repair nothing by
+   hand, and do what
+   [Before the bot starts on a restored database](rollback-delta.md#before-the-bot-starts-on-a-restored-database)
+   says.
 
 Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
 the choices in the previous database for the latest. It refuses and changes nothing once
@@ -571,10 +584,11 @@ That loses what was stored since the start, also later choices.
 - It also refuses if a member opted in on the restored database after an opt-out that
   both databases have on record, whatever the gateway state says.
 
-If a member asks for an opt-out before the bot is back, run steps 3 and 4 first. Then
-store the request with [`privacy-opt-out --execute`](runbook.md#opt-out-requests) of this
-version, also if the member is opted out already. After a new opt-out the command refuses
-to run again, because the restored database then knows more than the previous one.
+If a member asks for an opt-out before the bot is back, store it on the previous database
+with [`privacy-opt-out --execute`](runbook.md#opt-out-requests) of this version, also if
+the member is opted out already, and make the copy after that. If you already have the
+copy, or can only read the previous database, store it right after the bot has started on
+the restored one. Step 7 allows no change before that.
 
 For a rollback to a database from before a cutover, follow the
 [order of a rollback](rollback-delta.md#order-of-a-rollback). The
@@ -584,12 +598,10 @@ to 5 are not needed. Skip them. Step 4 before the import can even keep a member 
 is in again: one who had repeated their opt-out right before the backup, and opted in, out
 and in again after it. Step 5, before or after the import, would also delete what a member
 who came back has stored since. After the import, step 3 shows if all of it is repeated: no
-opt-outs, no requested deletions and no operator erasures. If a member got a new opt-out on
-the restored database before this check, step 3 refuses with `the restored database knows
-of later changes than the previous one`, because the previous one does not have that
-request. The opt-out stays. Go by the import then: exit code 0 or 3 means that it repeated
-everything, see [What an import changes](rollback-delta.md#what-an-import-changes). Without
-such a request, check whether the URLs are swapped.
+opt-outs, no requested deletions and no operator erasures. If it refuses with `the restored
+database knows of later changes than the previous one`, somebody stored an opt-out on the
+restored database, or the URLs are swapped. Steps 6 and 7 stay. If the previous database was
+in use since the backup, expect that such a database does not pass step 7.
 
 A restored session is resumed only if the backup is at most 15 minutes old. From an
 older one, or if Discord refuses to resume, the bot does not learn who left since, as

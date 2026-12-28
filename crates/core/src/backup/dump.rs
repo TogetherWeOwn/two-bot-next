@@ -105,7 +105,7 @@ fn batch_size_for(column_count: usize) -> usize {
 /// Audit, in one place so every interpolation site shares it: each
 /// interpolated identifier is either an [`is_dump_table`] allowlist member
 /// (re-checked for file-supplied names), a fixed restore-only name from
-/// `CLEARED_EXCLUDED_TABLES`, or came from the target database itself
+/// `CLEARED_EXCLUDED_TABLES` or `ROWLESS_ALLOCATORS`, or came from the target database itself
 /// (`information_schema` / `pg_attribute`) and is double-quote-escaped;
 /// limits/offsets are integers; row values travel only as bound parameters.
 /// File-supplied *values* never reach this function.
@@ -397,9 +397,14 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
         }
     }
 
+    let has_journal: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.rollback_journal', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     let manifest = DumpManifest {
         kind: "manifest".to_owned(),
-        version: DUMP_VERSION,
+        version: if has_journal { DUMP_VERSION } else { 22 },
         created_at: unix_now_iso(),
         tables,
         events_sequence: seq.0,
@@ -669,23 +674,27 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     if manifest.sequence_marks.is_empty() {
         tracing::warn!(version = manifest.version, "archive carries no sequence marks; allocators resume past the restored rows and the target's own position only");
     }
+    let unmarked = manifest.missing_rowless_allocators();
+    if !unmarked.is_empty() {
+        tracing::warn!(
+            version = manifest.version,
+            "archive has no position for {}. A fresh target may reuse these ids",
+            unmarked.join(", ")
+        );
+    }
     for (table, column) in ROWLESS_ALLOCATORS {
         let mark = manifest.sequence_mark(table, column);
         let sequences = table_sequences(&mut tx, table).await?;
         match sequences.iter().find(|(name, _)| name == column) {
             Some((_, sequence)) => {
-                restart_sequence(&mut tx, &[(table, column)], sequence, mark).await?;
-                // pg_sequences shows a restarted sequence as never used, which
-                // would hide the issued ids from the readiness probe. RESTART gave
-                // it new storage in this transaction, so this setval rolls back.
-                let state = sequence_state(&mut tx, sequence).await?;
-                if state.last_value != state.start {
-                    sqlx::query("SELECT setval($1::regclass, $2)")
-                        .bind(sequence)
-                        .bind(state.last_value - state.increment)
+                if !cleared_tables.contains(table) {
+                    // The journal survives restore. Block inserts while reading
+                    // its current position and restarting the sequence.
+                    sqlx::query(audited(format!("LOCK TABLE {table} IN SHARE MODE")))
                         .execute(&mut *tx)
                         .await?;
                 }
+                restart_sequence(&mut tx, &[(table, column)], sequence, mark).await?;
             }
             None if mark.is_none() => {}
             None => {

@@ -17,6 +17,7 @@ from rollback_proof import REPO
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
+TAG = "production-20261228-180000"
 WORKFLOW = yaml.safe_load((ROOT / status.WORKFLOW).read_text())
 # YAML 1.1 reads the key `on` as true.
 REPORT_INPUT = WORKFLOW[True]["workflow_dispatch"]["inputs"]["report"]
@@ -48,14 +49,18 @@ def census(eligible=7, **changes):
 class Remote:
     """GitHub, with the workflow's own seal step run over a stub plan runner."""
 
-    def __init__(self, body, runner_exit=0):
-        self.body, self.runner_exit = body, runner_exit
+    def __init__(self, body, runner_exit=0, tags=(TAG,)):
+        self.body, self.runner_exit, self.tags = body, runner_exit, tags
+        self.ref = None
         self.public = b""
         self.sealed = None
 
     def gh(self, path, *, body=None):
+        if path == "graphql":
+            assert 'query: "production-"' in body["query"], body
+            return {"data": {"repository": {"refs": {"nodes": [{"name": name} for name in self.tags]}}}}
         assert path == f"repos/{REPO}/actions/workflows/deletion-status.yml/dispatches", path
-        assert body["ref"] == "main"
+        self.ref = body["ref"]
         self.inputs = body["inputs"]
         with tempfile.TemporaryDirectory() as directory:
             runner = Path(directory, "target/debug/staging-migrate")
@@ -84,16 +89,16 @@ class Remote:
         if path.endswith("/artifacts"):
             return {"artifacts": [{"id": 9, "name": "deletion-status"}]}
         return {"id": 7, "run_attempt": 1, "status": "completed", "conclusion": self.conclusion,
-                "path": status.WORKFLOW, "event": "workflow_dispatch", "head_branch": "main", "head_sha": SHA,
+                "path": status.WORKFLOW, "event": "workflow_dispatch", "head_branch": self.ref, "head_sha": SHA,
                 "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}}
 
 
-def run(remote, *args):
+def run(remote, *args, target="production"):
     out = io.StringIO()
     with patch.object(status, "gh", remote.gh), patch.object(status, "read", remote.read), \
             patch.object(status.time, "sleep"), patch.object(status, "POLL", 0), \
             redirect_stdout(out), redirect_stderr(io.StringIO()):
-        code = status.main(["production", *args])
+        code = status.main([target, *args])
     return code, json.loads(out.getvalue())
 
 
@@ -119,6 +124,18 @@ class DeletionStatusTest(unittest.TestCase):
             self.assertIn("--community-facts --source-sha", remote.args)
             sizes.add(len(remote.sealed))
         self.assertLessEqual(max(sizes) - min(sizes), 4, "the public size must not follow the counts")
+
+    def test_production_is_read_from_the_newest_production_tag_and_staging_from_main(self):
+        for target, ref in (("production", TAG), ("staging", "main")):
+            with self.subTest(target):
+                remote = Remote(report(target=target))
+                self.assertEqual(run(remote, target=target)[0], 0)
+                self.assertEqual(remote.ref, ref)
+        for tags in ((), ("preproduction-1",)):
+            with self.subTest(tags=tags):
+                remote = Remote(report(), tags=tags)
+                self.assertEqual(run(remote)[1]["reason"], "no_production_tag")
+                self.assertIsNone(remote.ref, "a run started without a tag")
 
     def test_the_workflow_offers_only_the_two_fixed_reports(self):
         self.assertEqual((REPORT_INPUT["type"], REPORT_INPUT["options"], REPORT_INPUT["default"]),

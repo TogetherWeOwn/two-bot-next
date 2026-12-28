@@ -235,7 +235,7 @@ async fn journal_write_failure_keeps_primary_batch_write_with_diagnostic() {
         .execute(db.pool())
         .await
         .unwrap();
-    let log_start = capture.text().len();
+    let mark = capture.mark();
 
     let batch = FunnelBatch {
         events: vec![join(MEMBER, T1), join(MEMBER, T2)],
@@ -264,7 +264,7 @@ async fn journal_write_failure_keeps_primary_batch_write_with_diagnostic() {
             .unwrap();
     assert_eq!(checkpoint, 1, "the checkpoint is part of the primary write");
 
-    let logged = capture.text()[log_start..].to_owned();
+    let logged = mark.text();
     assert!(
         logged.lines().any(is_journal_warning),
         "faulted batch must emit the gateway rollback-journal WARN diagnostic, got: {logged}"
@@ -281,7 +281,7 @@ async fn journal_write_failure_keeps_primary_batch_write_with_diagnostic() {
         events: vec![join(MEMBER, T3)],
         ..Default::default()
     };
-    let healed_log_start = capture.text().len();
+    let healed_mark = capture.mark();
     assert_eq!(
         dispatcher.commit(healed).await,
         DispatchAction::Apply,
@@ -293,7 +293,7 @@ async fn journal_write_failure_keeps_primary_batch_write_with_diagnostic() {
         "writer recovers after the fault"
     );
     assert_eq!(event_count(&db).await, 3);
-    let healed_logged = capture.text()[healed_log_start..].to_owned();
+    let healed_logged = healed_mark.text();
     assert!(
         !healed_logged.lines().any(is_journal_warning),
         "healed batch must not emit the journal failure WARN diagnostic, got: {healed_logged}"

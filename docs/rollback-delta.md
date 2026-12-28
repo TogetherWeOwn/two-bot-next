@@ -1,12 +1,15 @@
 # Next-window delta report for rollback decisions
 
-`rollback-delta` measures the full captured Next delta from the `T_f`
-baseline, read-only. It answers the cutover rollback question: how many rows were inserted or updated after `T_f`, per
-bot-owned table. The report and the export never write to the database. The
-separate `rollback-delta import` command puts an export into a restored
-database, see [What an import changes](#what-an-import-changes). Code:
-`crates/cutover/src/rollback_delta.rs` and `rollback_import.rs`, CLI:
-`crates/cutover/src/bin/rollback_delta.rs`.
+`rollback-delta` reports how many rows Next inserted or updated after
+`T_f` in each measurable bot-owned table. The report and `--export` are
+read-only. `rollback-delta import` checks the file offline by default.
+With `--apply --allow-live-target`, it puts the export into a restored database,
+see [What an import changes](#what-an-import-changes).
+`rollback-delta compare` checks a restored database against the previous one,
+row by row. Only its result says that the bot may start.
+
+See `crates/cutover/src/rollback_delta.rs`, `crates/cutover/src/rollback_import.rs`,
+`crates/cutover/src/rollback_compare.rs`, and `crates/cutover/src/bin/rollback_delta.rs`.
 
 ## Invocation
 
@@ -31,12 +34,113 @@ python3 scripts/cargo_cache.py run -- build -p two-bot-cutover --bin rollback-de
 taken. The file also shows who was opted out in it and since when. See
 [What the backup file adds](#what-the-backup-file-adds).
 
-`--since` is required, RFC3339, and must not be in the future; a missing,
-malformed, or future value exits 2 with no database connection attempt.
-`TWO_DATABASE_URL` is required; no migrations are applied. Exit **0** means a
-complete summary was written; **2** means refused arguments, a refused backup
-file or an export over a cap; **1** means the database could not be opened. Database errors and
-URLs are not printed.
+Reports and exports require `TWO_DATABASE_URL` and an RFC3339 timestamp
+for `--since`. A missing, malformed, or future timestamp causes exit **2**
+before the tool connects. Other invalid arguments, a refused backup file and
+exports over a limit also cause exit **2**. Exit **0** means success. A failed
+connection gives exit **1**. The tool runs no migrations and hides database errors and URLs.
+
+## Before the bot starts on a restored database
+
+A backup holds every row as it was then. If the bot starts on it, it can send a
+message, publish a post or lift a ban for the second time. While you can read the
+previous database, called the source here, it is the only one with the latest state
+of every row. So use the source, or a copy of all of it.
+
+1. Stop the bot, and let nobody write to the source.
+2. If the bot can still run on the source, start it there again. Nothing is lost,
+   and you need none of the following steps. Do this only while the bot has not
+   started on the restored database. After that, each of the two has changes that the
+   other one lacks.
+3. If you can only read the source, copy all of it into a new, empty database. Make a
+   native PostgreSQL copy after the bot has stopped, for example with `pg_dump` and
+   `pg_restore`, or with a tool of your provider. Do not use `two-bot backup` for
+   this. Its archives leave out some tables. If the new server lacks the
+   [roles](database-roles.md) of the source, create them there first. Delete the dump
+   file afterwards.
+4. Follow [Restored databases](onboarding-operator-guide.md#restored-databases) for
+   the copy. The last step there is this comparison. `TWO_PREVIOUS_DATABASE_URL`
+   names the source, and `TWO_DATABASE_URL` the copy:
+
+   ```sh
+   rollback-delta compare > differences.txt
+   ```
+
+   Start the bot only after exit **0**, and change nothing in either database in
+   between. After that start, use only the copy.
+
+On any other exit, keep the bot off. **Do not repair the named rows by hand**, and do
+not copy or delete single rows. Rows depend on each other, and no command fits every
+table. Go back to step 2 or step 3.
+
+A restored backup, with or without an import, has to pass the same comparison. After
+the source has been in use, expect that it does not. An archive leaves out tables such
+as `rollback_journal`, and an import keeps nearly every value that the backup has.
+
+If the source itself holds wrong data, correct it there while the bot is off. A backup
+would also take back everything else that happened since. If you cannot read the source
+any more, no comparison is possible. Keep the bot off, as
+[Restored databases](onboarding-operator-guide.md#restored-databases) says.
+
+## Importing an export
+
+`rollback-delta import` adds the rows of an export to a restored database, and repeats
+the opt-outs, opt-ins and erasures since the backup. It is for an authorized cutover
+rollback only. A row that the backup already has keeps its values, with a few
+[exceptions](#what-an-import-changes). So the bot still starts only after
+[the comparison](#before-the-bot-starts-on-a-restored-database).
+
+- Follow the [order of a rollback](#order-of-a-rollback). Skip steps 2 to 5 of
+  [Restored databases](onboarding-operator-guide.md#restored-databases).
+- Import before the bot starts on that database, and never after. The bot would give
+  new rows the IDs of exported ones, and the import then skips those.
+- Take one fresh export from the stopped source, after all privacy actions. An older one
+  does not show a later opt-out or erasure, so it can bring those rows back. If you
+  imported an older one, import the last one after it.
+- Do not repeat an opt-out or erasure by hand on the restored database, neither before
+  nor after the import. It can delete new rows of a member who came back.
+- Keep the export only for that window, under the retention rules of the source.
+
+Check the file offline first. This writes nothing and needs no database:
+
+```sh
+rollback-delta import --file rollback-rows.ndjson
+```
+
+Both this check and `--apply` refuse a file over 64 MiB or a line over 1 MiB with exit
+**2**. The export writes no larger file. Do not split it, because each part shows only
+some of the opt-outs and erasures. Then import it:
+
+```sh
+rollback-delta import --file rollback-rows.ndjson --apply --allow-live-target
+```
+
+[What an import changes](#what-an-import-changes) explains the exit code.
+`--acknowledge-divergent` only turns exit **3** into exit **0**.
+
+## What the comparison proves
+
+`rollback-delta compare` reads `TWO_PREVIOUS_DATABASE_URL` (the source) and
+`TWO_DATABASE_URL` (the restored database), each in one read-only snapshot. It writes
+to neither.
+
+- It takes the tables and sequences of the `public` schema from both databases.
+  There is no list to maintain, so it also compares a table that no other part
+  of this guide names.
+- It compares every column of every row by SHA-256. A sequence may be ahead of
+  the source, but not behind.
+- stdout names rows by key only, or by all columns in a table without a key. IDs,
+  numbers and dates are shown. Other values appear as the first 16 digits of their
+  SHA-256. Member IDs are personal data, so delete `differences.txt` afterwards.
+- One difference is required. The proofs that the empty import ends have to be gone,
+  and `gateway_starts` has to be empty, because no gateway has run yet. Everything
+  else has to be equal, also what a restore changes on purpose.
+- Exit **0**: equal. Exit **3**: at least one difference. Exit **1**: a database could
+  not be read, or both URLs name the same one. Exit **2**: wrong arguments or a
+  missing URL.
+
+It cannot know what happened in Discord after the source stopped, or whether
+someone still writes to the source. Step 1 covers that.
 
 ## What the report proves
 
@@ -140,8 +244,8 @@ the exit code says what happened:
 the backup already had, so at least the bot's saved position (`gateway_sessions`) and
 `last_active_at` in `members` differ. Read the lines that start with `divergent`:
 
-- `<table>:<key>` is a row that the target has with other values. Decide for each
-  table if the value of the live database matters, and set it by hand if it does.
+- `<table>:<key>` is a row that the target has with other values, and it keeps them. Do
+  not set them by hand. The [comparison](#what-the-comparison-proves) names this row too.
 - `privacy_opt_outs:<number> members are still opted out here, but not in this file`
   names up to 50 members. The bot stores no activity of them. See
   [Members who opted in again](#members-who-opted-in-again) for what to do.
@@ -218,21 +322,21 @@ What the import cannot see:
 
 - **Only an old export.** If neither the file nor the target shows a removal, nobody
   can tell that there was one, and the member's old rows stay. That is so when the
-  backup is restored again and only an export from before the removal is imported, or
-  when the live database is lost. Import the last export after it, or repeat the
-  [authorized erasures](privacy.md) on the target before the bot starts. In the same way
+  backup is restored again and only an export from before the removal is imported. Import
+  the last export after it. If the live database is lost, keep the bot off. In the same way
   an old export can show an opt-in, although the member opted out again after it. So the
   import asks for the last export whenever it ends an opt-out.
 - **A target that was restored again.** An opt-out that somebody asked for in the target
-  is only there. If the backup is restored once more, repeat that opt-out before the
-  import, see [Requests during a rollback](#requests-during-a-rollback).
+  is only there. If the backup is restored once more, that opt-out is gone. So store
+  [requests during a rollback](#requests-during-a-rollback) on the live database.
 - **An opt-out that was repeated with an older version.** An older bot and an older
   `privacy-opt-out` answer that the member is opted out already, and store nothing. If
   that bot has saved its position on the target, or has deleted the one from the backup
   for a new session, the import can be refused. If it was stopped before that, or if it was
   the older command, nothing shows the request. If the member had opted in again on the
   live database, **the import then ends the opt-out and does not refuse**. It only prints
-  how many opt-outs ended. Repeat such a request with this version before the import.
+  how many opt-outs ended. Repeat such a request with this version on the live database,
+  before the last export.
 - **Two versions.** Use the same version for the export and the import. An older export
   lacks receipts, or does not say who opted in again. An older import adds the receipt
   without deleting the rows, and a later import then takes them for new ones. An older
@@ -283,59 +387,43 @@ opt-out in the target if all of this is so:
 It prints how many opt-outs ended. This holds for each server on its own. Everybody else
 who is opted out in the target stays so, and the import leaves their rows out. If the
 file does not show the opt-out, the import names the member and ends with exit 3. Either
-somebody asked for the opt-out in the target, and then there is nothing to do. Or the
+somebody asked for the opt-out in the target, and then it has to stay. Or the
 file is old, incomplete, from an older version or made without `--backup`. Then import the
 last export of this version, or the member uses `/privacy opt-in` after the rollback.
 Never delete the row by hand.
 
 ### Requests during a rollback
 
-Stop the live bot first and keep it stopped. Then nobody can ask for anything on the live
-database after the last export. An opt-out that is [approved](runbook.md#opt-out-requests)
-before the bot is back goes to the restored database, with the `privacy-opt-out` of this
-version and `TWO_DATABASE_URL` set to that database:
+Stop the live bot first and keep it stopped. Then nobody can ask in Discord for anything
+after the last export. If an opt-out is [approved](runbook.md#opt-out-requests) while no bot
+runs, store it on the live database. Use the `privacy-opt-out` of this version, with
+`TWO_DATABASE_URL` set to that database:
 
 ```sh
 privacy-opt-out --guild "$GUILD" --member "$MEMBER" \
   --actor operator:owner-approved --execute --allow-live-guild
 ```
 
-Run it also if the member is `opted out` there already. Only that stores that the opt-out
-was asked for again. Run it once more for each such request, right before the import, if
-one of these is so:
+Run it also if the member is `opted out` there already. Then take the last export after it.
+If you had already imported one, import the new one too. If you can only read the live
+database, store the request right after a bot has started again.
 
-- The backup was restored again.
-- An older bot ran on the restored database, or an older `privacy-opt-out` was used there.
-- The database was moved in another way than with `two-bot backup` and `restore`, or with
-  `pg_dump` and a restore of its output. These two keep the times.
-
-One run too many changes nothing for a member who wants to stay out. If a member has
-changed their mind and wants to be in, do not run it. If they are still opted out after the
-import, they use `/privacy opt-in` when the bot is back.
+Do not store the request on the restored database. The comparison would name it, and it is
+gone if the backup is restored again. If it was stored there with this version, the import
+keeps it, see [Members who opted in again](#members-who-opted-in-again).
 
 ### If the import is refused
 
 The message starts with `nothing was imported` and names the members. It means that a
 bot already ran on the target, or that somebody stored something there, before the last
-export was imported. Stop that bot. Then restore again, or keep the refused database:
+export was imported. Stop that bot. Restore the backup into an empty database, and import
+the last export before a bot starts there. What the bot stored in the refused database is
+not in the new one, and neither is an opt-out that somebody asked for there. Store such an
+opt-out on the live database before the export, see
+[Requests during a rollback](#requests-during-a-rollback).
 
-1. Restore the backup into an empty database, and import the last export before a bot
-   starts there. This is the normal way. What the bot stored in the refused database is
-   not in the new one, and neither is an opt-out that somebody asked for there. Repeat
-   those before the import, see [Requests during a rollback](#requests-during-a-rollback).
-2. To keep the refused database when the message says `erased or opted out`, run
-   `erase-member` there for each of the named members, and import again. The import then
-   leaves out their rows of the file, because the removal in the target is newer. These
-   members lose what both databases have of them, also what they did since they came
-   back. Other members can lose rows too: if the bot has already used the id of a row
-   here, the row of the file is not taken. The output names these rows as divergent, so
-   check it before you go on.
-3. To keep the refused database when the message says `opted in again`, start the bot
-   there again and ask each of the named members to use `/privacy opt-in`, or
-   `/privacy opt-out` once more to stay out. Then stop the bot and import again. For the
-   second choice the bot has to be of this version. With an older one the import is refused
-   again. An operator can also store it with `privacy-opt-out --execute` of this version.
-   `erase-member` does not help here, because it keeps an opt-out.
+Do not go on with the refused database. The comparison names every row that the bot stored
+there.
 
 ### Files that are cut off
 
@@ -374,7 +462,11 @@ a recovery dump.
 
 ## Order of a rollback
 
-1. Stop every bot that writes to the live database, and do not start one there again.
+This is for an authorized cutover rollback to a backup. If the bot can run on the live
+database or on a copy of all of it, [do that instead](#before-the-bot-starts-on-a-restored-database).
+Then nothing is lost.
+
+1. Stop every bot that writes to the live database, and start none there before step 6.
    This comes first, because an export has nothing that the live database gets later. Late
    messages that wait for their milestone come along with the export in step 3, and the
    bot on the restored database settles them. A bot from before #3507 ignores them.
@@ -383,24 +475,22 @@ a recovery dump.
    [erasure](privacy.md) refuses if the schema `public` and the bot's tables have
    different owners. A new PostgreSQL database gives `public` to `pg_database_owner`,
    and the plan changes that. A dry run of the erasure shows now if it would refuse. If a
-   member asks for something before step 6, see
+   member asks for something before step 7, see
    [Requests during a rollback](#requests-during-a-rollback).
 3. Export from the live database, with `--backup` and that same file. As `T_f`, use
    the time right before the backup began. The other tables count by it.
-4. Import the export, with `TWO_DATABASE_URL` set to the restored database:
-
-   ```sh
-   <admitted-slot>/target/debug/rollback-delta import \
-     --file <run-scratch>/rollback-rows.ndjson --apply --allow-live-target
-   ```
-
-   This also repeats every erasure, opt-out and opt-in since the backup. If an older export
-   was imported too, import the last one after it. An older one alone shows no later
-   removal, and the member is back until then.
+4. [Check the file and import it](#importing-an-export), with `TWO_DATABASE_URL` set to
+   the restored database. This also repeats every erasure, opt-out and opt-in since the
+   backup. If an older export was imported too, import the last one after it. An older one
+   alone shows no later removal, and the member is back until then.
 5. Read the exit code and the output, see
    [What an import changes](#what-an-import-changes). Exit 1 and exit 2 mean that
    nothing was imported, so do not go on.
-6. Start the bot on the restored database, and only one bot. From here on, do not
+6. Compare the two databases with `rollback-delta compare`, see
+   [Before the bot starts on a restored database](#before-the-bot-starts-on-a-restored-database).
+   Go on only after exit 0. After any other exit, start the bot on the live database again or
+   on a copy of all of it. Expect exit 3 if the live database was in use since the backup.
+7. Start the bot on the restored database, and only one bot. From here on, do not
    import. The same file again keeps what the bot has stored since, but it brings back
    rows that the bot has deleted since, for example a sign-up that was withdrawn. A file
    that was not imported before can be refused.
@@ -408,8 +498,7 @@ a recovery dump.
 Do not run `erase-member` on the restored database for the members of step 4, neither
 before nor after the import. It stores the current time, like an erasure that somebody
 asks for after the rollback. It deletes what a member who came back has stored, and the
-import then leaves that out. If it happened, start again with an empty database. The one
-exception is a [refused import](#if-the-import-is-refused).
+import then leaves that out. If it happened, start again with an empty database.
 
 ## Dispositions for unmeasurable tables
 
@@ -470,23 +559,20 @@ database available. A draw can change long after its original announcement.
 The export omits **all** draws, including new rounds. Import rejects older
 files that contain draws. Regenerate the export with the current tool.
 
-1. Follow the [order of a rollback](#order-of-a-rollback) up to step 5. The import
-   repeats every erasure since the backup, also in the draws that the backup has. Do
-   not repeat them by hand before it.
-2. After import, compare every round by guild, giveaway and draw number with
-   the frozen source. Include rounds before `--since`. Check the parent,
-   entries, pending announcements and rerolls. Account for removed giveaways
-   and missing rounds. Never redraw or reset announcement progress to fill a gap.
-3. Reconcile only verified, privacy-cleared state. Preserve `drawn_at`, winner
-   order, zero-filled slots and `single:0`. A draw can name a member whose
-   entry is gone if it committed after erasure. Check both winner IDs and
-   replaced winners against authorized requests, even when replay reports zero.
-   Repeat `erase-member` on the target for any remaining erased member who has not
-   come back since. It would delete what a member who came back has stored, so set
-   only the slot to zeros for them.
-4. Verify the result before reopening access. Record only counts and the
-   decision. Keep the database offline if evidence is missing, a round cannot
-   be reconciled or an erased ID remains.
+1. A draw can name a member whose entry is gone if it committed after erasure. Look
+   for that in the source, before you copy or export it. Check both winner IDs and
+   replaced winners against authorized requests. Run `erase-member` on the source for
+   any remaining erased member.
+2. For a copy of the source, follow
+   [Restored databases](onboarding-operator-guide.md#restored-databases). For a backup
+   with an import, follow the [order of a rollback](#order-of-a-rollback). That import
+   repeats every erasure since the backup, also in the draws that the backup has.
+3. The comparison at the end covers every round, its parent, entries, pending
+   announcements and rerolls, also from before `--since`. If it names one, do not
+   reconcile it by hand. Never redraw or reset announcement progress to fill a gap.
+   Use [the source or a copy of it](#before-the-bot-starts-on-a-restored-database).
+4. Record only counts and the decision. Keep the database offline if evidence is
+   missing or an erased ID remains.
 
 ## Reviewed disposition: unmeasurable voice tables (voice window)
 
