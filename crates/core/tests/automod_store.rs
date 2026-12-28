@@ -72,14 +72,16 @@ async fn lock_holder(pool: &PgPool, lock: i64) -> Option<i32> {
     .unwrap()
 }
 
-/// Nothing says when PostgreSQL frees the lock of an owner that is gone. Dropping a claim
-/// only asks for it, on a task of its own. So queue for the lock.
-async fn wait_until_free(pool: &PgPool, lock: i64) {
-    let free = sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(lock);
-    tokio::time::timeout(std::time::Duration::from_secs(30), free.execute(pool))
-        .await
-        .expect("the lock of an owner that is gone")
-        .unwrap();
+/// The name of a result. It says nothing about the message or the claim.
+fn variant(result: &ClaimResult) -> &'static str {
+    match result {
+        ClaimResult::Acquired(_) => "Acquired",
+        ClaimResult::InFlight => "InFlight",
+        ClaimResult::Replayed(_) => "Replayed",
+        ClaimResult::Preserved(..) => "Preserved",
+        ClaimResult::Recovered(_, None) => "Recovered without a match",
+        ClaimResult::Recovered(_, Some(_)) => "Recovered with a match",
+    }
 }
 
 #[tokio::test]
@@ -392,13 +394,14 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
 
         // Once a message has matched, there is nothing to wait for while its owner lives.
         let second = tokio::time::timeout(within, store.claim(&matched_key)).await;
-        assert!(
-            matches!(second.unwrap().unwrap(), ClaimResult::InFlight),
-            "{end}: the owner is alive"
-        );
+        let second = second.expect("no wait for an owner that lives").unwrap();
+        assert_eq!(variant(&second), "InFlight", "{end}: the owner is alive");
         let owner = lock_holder(&pool, lock).await;
         let owner = owner.expect("a refused claim leaves the owner its lock");
 
+        // Its owner goes. PostgreSQL frees the lock a moment later: dropping a claim only
+        // queues that, on a task of its own. So queue for the lock, and then claim.
+        let deadline = tokio::time::Instant::now() + within;
         let matching = if end == "the claim is dropped" {
             drop(matching);
             None
@@ -410,14 +413,20 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
                 .unwrap();
             Some(matching)
         };
-        wait_until_free(&pool, lock).await;
-
-        // Its owner is gone, so the next claim takes the message over, and at once.
-        let taken = tokio::time::timeout(within, store.claim(&matched_key)).await;
-        let ClaimResult::Recovered(recovered, Some(decision)) = taken.unwrap().unwrap() else {
-            panic!("{end}: the next bot takes over the claim and its match")
+        let free = sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(lock);
+        tokio::time::timeout_at(deadline, free.execute(&pool))
+            .await
+            .unwrap_or_else(|_| panic!("{end}: the lock is still held"))
+            .unwrap();
+        let taken = tokio::time::timeout_at(deadline, store.claim(&matched_key))
+            .await
+            .unwrap_or_else(|_| panic!("{end}: the lock is free, but the claim takes too long"))
+            .unwrap();
+        let result = variant(&taken);
+        let ClaimResult::Recovered(recovered, Some(decision)) = taken else {
+            panic!("{end}: the next bot takes over the claim and its match, not {result}")
         };
-        assert_eq!(decision.subject, subject(end));
+        assert_eq!(decision, matched, "{end}");
         if let Some(matching) = matching {
             let sent = store.mark_mutation_started(&matching).await;
             assert!(!sent.unwrap_or(false), "the old owner must not act anymore");
