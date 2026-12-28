@@ -327,6 +327,9 @@ async fn playlist_play_and_saves_send_only_recording_ids() {
     let busy = Fake(Vec::new(), Some(Reply::PoolBusy), Mutex::default());
     let busy = queue_playlist(&busy, &at, vec![MBID.into()]).await;
     assert!(busy.starts_with("All music slots are busy"));
+    let full = Fake(Vec::new(), Some(Reply::QueueFull), Mutex::default());
+    let full = queue_playlist(&full, &at, vec![MBID.into()]).await;
+    assert_eq!(full, QUEUE_FULL);
     let partial = Script(Mutex::new(vec![Reply::Done; 3].into()));
     let five = vec![MBID.to_owned(); 5];
     let partial = queue_playlist(&partial, &at, five.clone()).await;
@@ -1357,9 +1360,22 @@ async fn play_signs_the_resolved_recording_and_voice_context_and_requires_enqueu
 }
 
 #[tokio::test]
-async fn full_pool_replies_privately_to_play_and_play_next() {
-    for (name, next) in [("play", false), ("play-next", true)] {
-        let (music, served) = serve("200 OK", r#"{"kind":"pool_busy"}"#.to_owned()).await;
+async fn a_full_pool_or_queue_replies_privately_to_play_and_play_next() {
+    let pool = (
+        r#"{"kind":"pool_busy"}"#,
+        "All music slots are busy. Try again in a moment.",
+    );
+    let queue = (
+        r#"{"kind":"queue_full"}"#,
+        "The queue is full, so nothing was added. Try again when a song ends.",
+    );
+    for (name, next, (kind, expected)) in [
+        ("play", false, pool),
+        ("play-next", true, pool),
+        ("play", false, queue),
+        ("play-next", true, queue),
+    ] {
+        let (music, served) = serve("200 OK", kind.to_owned()).await;
         let commands = commands(Arc::new(music));
         let sub = json!({"name": name, "type": 1,
             "options": [{"name": "song", "type": 3, "value": MBID}]});
@@ -1390,10 +1406,7 @@ async fn full_pool_replies_privately_to_play_and_play_next() {
         assert_eq!(defer["data"]["flags"], 64);
         assert!(edit.starts_with("PATCH /api/v10/webhooks/2/token/messages/@original "));
         let edit: Json = serde_json::from_str(edit.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(
-            edit["content"],
-            "All music slots are busy. Try again in a moment."
-        );
+        assert_eq!(edit["content"], expected);
         assert_eq!(edit["allowed_mentions"]["parse"], json!([]));
     }
 }
@@ -1416,6 +1429,7 @@ async fn play_conflicts_and_upstream_failures_keep_their_existing_messages() {
         for (status, body) in [
             ("409 Conflict", ""),
             ("409 Conflict", r#"{"kind":"pool_busy"}"#),
+            ("409 Conflict", r#"{"kind":"queue_full"}"#),
             ("503 Service Unavailable", ""),
             ("422 Unprocessable Content", ""),
             ("200 OK", r#"{"kind":"unknown__"}"#),
@@ -1809,6 +1823,9 @@ impl MusicControl for SlowThenFast {
 
 #[tokio::test]
 async fn a_newer_autocomplete_replaces_the_search_still_running() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let logs = crate::tuning_test_support::Capture::default();
     let _guard = tracing::subscriber::set_default(logs.subscriber());
     let music = Arc::new(SlowThenFast(Notify::new(), Mutex::default()));
@@ -1863,7 +1880,7 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
     let records = logs.records();
     let [replaced, reply, released] = records.as_slice() else {
         panic!(
-            "expected exactly three autocomplete records, got {}",
+            "expected exactly three autocomplete records, got {}: {records:?}",
             records.len()
         );
     };
@@ -1884,6 +1901,9 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
 
 #[tokio::test(start_paused = true)]
 async fn play_autocomplete_reports_a_reply_timeout_without_logging_other_suggestions() {
+    if crate::tuning_test_support::isolated_log_test() {
+        return;
+    }
     let logs = crate::tuning_test_support::Capture::default();
     let _guard = tracing::subscriber::set_default(logs.subscriber());
     for name in ["play", "play-next", "remove-favorite"] {
@@ -2192,6 +2212,9 @@ async fn a_missing_song_plays_live_when_one_candidate_is_clearly_meant() {
         "Live plays are used up for now. Try again later."
     );
     assert_eq!(calls[0].1, Control::LivePlay(OTHER.into(), false));
+    let fake = Fake(rows(), Some(Reply::QueueFull), Mutex::default());
+    let sub = json!({"name": "play", "type": 1, "options": [{"name": "song", "type": 3, "value": "lack artist"}]});
+    assert_eq!(text(&reply(fake, Some(20), 2, sub).await.0), QUEUE_FULL);
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@ import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
 import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
 import { control, NEEDS_HISTORY, type Press, type PressResult } from "./interactions.ts";
-import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
+import { boundedBody, playerCommand, readBody, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled, readPosition } from "./lyrics.ts";
 import { autoplayCandidates, eligibleVoice, humansPresent, musicCommandId, privateJson, readback } from "./autoplay.ts";
 import { type LiveHint, nntuneContainerEnv, nntunePlaybackSession } from "./nntune.ts";
@@ -21,6 +21,8 @@ const soakSeconds = (env: MusicEnv) => {
   return Number.isInteger(seconds) && seconds > 0 && seconds <= 900 ? seconds : 0;
 };
 const RESUME_BYTES = 256 * 1024;
+/** The songs that can wait in a player. */
+const MAX_UPCOMING = 100;
 const START_RETRY_RESERVE_MS = 3_000;
 const START_RETRY_MIN_MS = 10_000;
 
@@ -32,6 +34,11 @@ const cardLook = (guild: { settings(): Promise<MusicSettings> }): Promise<CardLo
 type Stored = Session & { key: string; phase: "starting" | "running" | "retiring" };
 type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number; requester: string; play_next?: true; requested_at_ms?: number;
   live?: LiveHint };
+/** The saved queues still to come back, each as its `opened_ms` and its songs, and for how long they can. */
+export type Awaited = { saves: [number, number][]; ms: number };
+/** What a player tells of its queue. */
+type Told = { current: string | null; upcoming: string[]; opened_ms: number; restored?: number[] };
+export type EnqueueRefusal = "already_queued" | "queue_full";
 type RemoveMine = Extract<PlayerCommand, { action: "remove_mine" }>;
 type Join = { action: "join" };
 type ContainerCommand = Enqueue | Join | Exclude<PlayerCommand, RemoveMine> | (RemoveMine & { requester: string });
@@ -62,6 +69,8 @@ export class MusicBot extends Container<MusicEnv> {
   private admitting = false;
   private commandLaunch: { epoch: number; ready: Promise<void> } | undefined;
   private stopped = 0;
+  /** Epoch and reason of the refusal just before this write, so a run of the same one is logged once. Any accepted write clears it. */
+  private refusedSave: string | undefined;
 
   static {
     this.outboundByHost = { [MUSIC_HOST]: containerRequest };
@@ -167,19 +176,27 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   async enqueue(room: Session, member: string, recording: string, duration: number, expires: number, playNext = false,
-    requested_at_ms?: number, live?: LiveHint): Promise<number | "already_queued"> {
+    requested_at_ms?: number, live?: LiveHint, awaited?: Awaited): Promise<number | EnqueueRefusal> {
     const { guild, channel, epoch, identity } = room;
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
       || !Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isSafeInteger(expires)) return 400;
     if (!await MusicBot.#awake(this, room, expires)) return 409;
+    if (awaited) {
+      // An older player keeps no places free, so the queue that comes back would push songs out.
+      const told = await this.restored(room, expires);
+      if (!told) return 503;
+      const songs = awaited.saves.reduce((sum, [opened, count]) => sum + (opened === told.opened_ms ? 0 : count), 0);
+      if (!told.restored && told.upcoming.length + (told.current ? 1 : 0) + songs > MAX_UPCOMING) return "queue_full";
+    }
     const response = await MusicBot.#playerCommand(this, room, member,
       { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member,
         ...(requested_at_ms === undefined ? {} : { requested_at_ms }),
         ...(live && { live }),
-        ...(playNext && { play_next: true }) }, expires);
+        ...(playNext && { play_next: true }) }, expires, awaited);
     void response.body?.cancel().catch(() => {});
-    if (response.status === 200 && response.headers.get("x-music-enqueue-result") === "already_queued") return "already_queued";
+    const refusal = response.headers.get("x-music-enqueue-result");
+    if (response.status === 200 && refusal === "already_queued" || response.status === 409 && refusal === "queue_full") return refusal;
     return [204, 403, 408, 409].includes(response.status) ? response.status : 503;
   }
 
@@ -195,6 +212,16 @@ export class MusicBot extends Container<MusicEnv> {
     const response = await MusicBot.#sendCommand(this, room, state, expires);
     void response.body?.cancel().catch(() => {});
     return response.status;
+  }
+
+  /** The player's `opened_ms`, and the saved queues it took. An older player does not tell those: it takes only the first,
+   * answers 204 to every other, and has the first one's `opened_ms` from then on. */
+  async restored(room: Session, expires: number): Promise<Told | undefined> {
+    if (!await MusicBot.#awake(this, room, expires)) return;
+    const response = await MusicBot.#sendCommand(this, room, { action: "status" }, expires);
+    if (response.status !== 200) return void response.body?.cancel().catch(() => {});
+    const body = await boundedBody(response, 8_192, AbortSignal.timeout(2_000));
+    return body && JSON.parse(new TextDecoder().decode(body));
   }
 
   static async #awake(bot: MusicBot, room: Session, expires: number): Promise<boolean> {
@@ -217,22 +244,31 @@ export class MusicBot extends Container<MusicEnv> {
     const session = await MusicBot.#session(this);
     if (session?.epoch !== epoch || session.key !== key || session.phase !== "running" || session.qualification
       || this.stopped >= epoch) return reply(409);
-    const bytes = await boundedBody(request, RESUME_BYTES, AbortSignal.timeout(2_000));
-    if (!bytes) return reply(400);
-    let text: string, save: unknown;
+    const refuse = (reason: "too_large" | "unreadable" | "malformed") => {
+      const refusal = `${epoch}:${reason}`;
+      if (this.refusedSave !== refusal) console.warn(JSON.stringify({ event: "music_save_refused", reason }));
+      this.refusedSave = refusal;
+      return reply(400);
+    };
+    const bytes = await readBody(request, RESUME_BYTES, AbortSignal.timeout(2_000));
+    if (typeof bytes === "string") return refuse(bytes);
+    let text: string, save: unknown, holds: number[] | null;
     try {
       text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
       save = JSON.parse(text);
-    } catch { return reply(400); }
+      holds = JSON.parse(request.headers.get("x-music-holds") ?? "null");
+    } catch { return refuse("malformed"); }
+    if (holds !== null && !(Array.isArray(holds) && holds.every(Number.isSafeInteger))) return refuse("malformed");
     const guild = this.env.GUILD_MUSIC.getByName(session.guild);
     if (save === "ended") await guild.endResume(session.identity, epoch);
     else if (save === "replaced") {
       await guild.interruptResume(session.identity, epoch);
       this.ctx.waitUntil(MusicBot.#retire(this, session));
     }
-    else if (save === null) await guild.saveResume(session.identity, epoch, null);
-    else if (typeof save === "object" && !Array.isArray(save)) await guild.saveResume(session.identity, epoch, text);
-    else return reply(400);
+    else if (save === null) await guild.saveResume(session.identity, epoch, null, holds);
+    else if (typeof save === "object" && !Array.isArray(save)) await guild.saveResume(session.identity, epoch, text, holds);
+    else return refuse("malformed");
+    this.refusedSave = undefined;
     return reply(204);
   }
 
@@ -265,7 +301,8 @@ export class MusicBot extends Container<MusicEnv> {
     return MusicBot.#sendCommand(this, room, { action: "status" }, expires);
   }
 
-  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue | Join, expires: number): Promise<Response> {
+  static async #playerCommand(bot: MusicBot, room: Session, member: string, command: PlayerCommand | Enqueue | Join, expires: number,
+    awaited?: Awaited): Promise<Response> {
     const { guild, channel, epoch, identity } = room;
     const reject = (status: number) => new Response(null, { status });
     const token = bot.env[`MUSIC_BOT_TOKEN_${identity}`];
@@ -287,10 +324,10 @@ export class MusicBot extends Container<MusicEnv> {
     const state = JSON.parse(new TextDecoder().decode(data));
     if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
     const body = command.action === "remove_mine" ? { ...command, requester: member } : command;
-    return MusicBot.#sendCommand(bot, room, body, expires);
+    return MusicBot.#sendCommand(bot, room, body, expires, awaited);
   }
 
-  static async #sendCommand(bot: MusicBot, room: Session, command: ContainerCommand | string, expires: number): Promise<Response> {
+  static async #sendCommand(bot: MusicBot, room: Session, command: ContainerCommand | string, expires: number, awaited?: Awaited): Promise<Response> {
     const session = await MusicBot.#session(bot);
     const remaining = expires - Date.now();
     if (!Number.isSafeInteger(expires) || remaining <= 0) return new Response(null, { status: 408 });
@@ -301,7 +338,9 @@ export class MusicBot extends Container<MusicEnv> {
     const saved = typeof command === "string";
     return container.getTcpPort(bot.defaultPort).fetch(`http://music/${saved ? "restore" : "control"}`, {
       method: "POST", signal: AbortSignal.timeout(remaining),
-      headers: { "x-music-session": session.key, "x-music-command-expires": String(expires) },
+      headers: { "x-music-session": session.key, "x-music-command-expires": String(expires),
+        // A header, because an older player refuses a body field it does not know.
+        ...(awaited && { "x-music-saved": JSON.stringify(awaited) }) },
       body: saved ? command : JSON.stringify(command),
     });
   }

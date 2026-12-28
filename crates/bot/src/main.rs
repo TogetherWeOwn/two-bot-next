@@ -96,6 +96,7 @@ mod live_feed;
 mod logging;
 mod member_cli;
 mod member_count;
+mod member_list;
 mod member_runtime;
 mod membership;
 mod metrics_http;
@@ -136,9 +137,11 @@ mod retention_error_chain_acceptance_tests;
 mod retention_jobs;
 #[cfg(test)]
 mod retention_runtime_tests;
+mod retention_unqueued;
 mod roster_watch;
 mod schedule_runtime;
 mod scheduled_jobs;
+mod scheduled_sticky;
 mod server;
 mod settings_jobs;
 #[cfg(test)]
@@ -417,6 +420,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         match logging::time_startup("feature_pool", connect).await {
             Ok(Ok(store)) => {
                 metrics_http::register_pool(store.pool().clone());
+                two_bot_core::database_pool::release_idle(store.pool(), 2);
                 Some(store)
             }
             _ => {
@@ -1034,6 +1038,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                         membership: Some(gateway_membership),
                         fact_capture: community_jobs::CaptureSpan::global(),
+                        roster_watch: roster_watch::RosterWatch::global(),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {
