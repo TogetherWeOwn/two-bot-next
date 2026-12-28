@@ -64,10 +64,12 @@ rules:
 - **`DO` blocks:** the squawk and large-table rules also read the statements
   inside a `DO` block, in every branch, whether or not a guard would skip them.
   They read `EXECUTE` text built from constants with `||`, `format`, `replace`
-  and `quote_ident`; an unknown table or column name does not hide the
-  statement. A block they cannot read fails as `unreadable-do-block`: write its
-  SQL as plain statements, or put the text directly in the `EXECUTE`. SQL inside
-  a function that a migration creates and calls is not read.
+  and `quote_ident`. When the whole statement comes from a variable, or the
+  block cannot be parsed, it fails as `unreadable-do-block`: write its SQL as
+  plain statements, or put the text directly in the `EXECUTE`. Not checked:
+  - A column type, default or reference that `EXECUTE` takes from a variable.
+  - The large-table rules, when `EXECUTE` takes the table name from a variable.
+  - SQL inside a function that a migration creates and calls.
 - **Unapplied SQL file (`unapplied-sql-file`):** editing or deleting DDL, grants or
   `web_contract_meta.contract_version` updates in `sql/web_v1.sql`,
   `crates/store/sql/web_v1.sql`, or any non-exempt file under `sql/` or

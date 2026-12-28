@@ -129,10 +129,12 @@ Operator-relevant rules:
 ## Failure signals and triage
 
 Per-delivery results are `ActivationOutcome`
-(`crates/discord/src/automod_activation.rs:74`): `Bypassed`, `Duplicate`,
+(`crates/discord/src/automod_activation.rs:86`): `Bypassed`, `Duplicate`,
 `Unavailable`, `Completed` (typed receipt; `deleted` is a confirmed REST
-result, never an intention) or `Retained`. A `Retained` claim waits for
-recorded reconciliation; nothing is retried, leased or resent automatically.
+result, never an intention) or `Retained`. A `Retained` claim is not settled.
+Nothing resends a mutation that may have reached Discord.
+[Claims after a crash](#claims-after-a-crash) says which claims a later
+delivery finishes and which wait for recorded reconciliation.
 Failed strict Discord facts reads have the sampled `automod_facts_read_failed`
 warning below as their `Unavailable` signal. A 404 or incomplete snapshot stays
 silent, so not every unavailable result has a matching warning.
@@ -146,6 +148,7 @@ silent, so not every unavailable result has a matching warning.
 | `Retained(UncertainDelete)` | Delete response uncertain; no follow-up sanction sent | Recorded reconciliation case. Do not resend the sanction by hand; reconcile through the claim ledger. |
 | `Retained(UncertainTimeout)` | Delete confirmed, timeout uncertain | Same as above; the delete happened, the timeout is unknown. |
 | `Retained(Ledger)`, `Retained(CompletionRefused)` | Store write failed after possible counting | Inspect the claim ledger and DB health; duplicate suppression favors no repeated sanctions. |
+| `Retained(RecheckUnavailable)` | A recovered claim's message or author could not be read again | Nothing was sent. Another delivery of the message tries again; without one the message stays up. Check read access to the channel and the `automod_facts_read_failed` signal. |
 | `Retained(FenceRefused)`, `Retained(PreserveRefused)`, `Retained(PlanUnavailable)` | Mutation fence, pre-count preservation or planning refused | Nothing was sent. Check store role grants (migrations `0220`–`0223` matrix) and the plan outcome; fail-closed is intended. |
 | `Completed` with `SanctionRefused`, `deleted: true` | Warn/timeout refused: bot role too low or missing `MODERATE_MEMBERS` | Raise the bot's role above the target and grant moderation permission; the delete succeeded. |
 | `Completed` with `SanctionRefused`, `deleted: false` | Delete rejected before mutation (permission, guard paused/circuit open); no ladder step | Check `MANAGE_MESSAGES` in the channel and executor guard state; the message was not deleted. |
@@ -156,12 +159,31 @@ silent, so not every unavailable result has a matching warning.
 | `automod_expiry` job `failure` / `job_consecutive_failures` | Repeat-history expiry tick failing | Check gateway logs and the 60 s supervisor. Idle authors keep stale in-memory rows; verdicts are unaffected because every CREATE re-expires and the window check ignores rows outside the cutoff. |
 
 General rules: never infer REST success from a plan; an uncertain response
-is retention, not success. A crash after counting but before sending is a
+is retention, not success. A crash after `mutation_started` is a
 reconciliation case, not proof Discord acted. Do not issue SQL against
 staging/live services, switch tokens, or redeploy with an unreviewed wiring
 change from this guide; use the authorized deployment/containment procedure
 (the [runbook](runbook.md#containment-kill-switches-and-feature-flags)
 owns stop boundaries).
+
+### Claims after a crash
+
+The worker that owns a claim holds a Postgres advisory lock until the claim is
+released, started or settled. Postgres frees the lock when the worker's
+connection closes. After a restart Discord replays the messages that the bot had
+not checkpointed. Each replay then finds its claim in one of these states:
+
+| Claim in `automod_delivery_claims` | What the replay does |
+| --- | --- |
+| Another worker holds the lock | Nothing. The claim stays with its owner. |
+| Lock free, `mutation_started` false | Takes the claim over and finishes it. Before a match acts, the message, its author and the target protection are read again. A message that is gone, clean or now exempt is settled as `already_processed` with no delete. A message that was already counted is not counted again. |
+| `mutation_started` true, no result | Nothing. Discord may have accepted the delete, so nobody sends it again. If the crash came just before the delete went out, the message is still up. Look at the message in Discord and record the reconciliation. |
+| Result stored | Nothing. The stored result stands. |
+
+Recovery needs a replay. If Discord cannot resume the session, unfinished claims
+stay as they are. If the database host does not notice that a worker's machine
+is gone, its lock stays until the connection times out, and the claim waits.
+Claims from before this lock existed are never taken over.
 
 ## Guarded staging rehearsal checklist
 
