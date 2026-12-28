@@ -40,6 +40,10 @@ LITERAL = (
 )
 LITERAL_RE = re.compile(LITERAL, re.S)
 STRING_JOIN = re.compile(r"\s*(?:\|\|\s*(?:([A-Za-z_][\w$]*)\s*\|\|\s*)?|\n\s*)", re.I)
+ESCAPE_RE = re.compile(
+    r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|.)|''", re.S
+)
+ENUM_LABEL = re.compile(r"\bRENAME\s+VALUE\s*$", re.I)
 LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
@@ -119,10 +123,19 @@ def unquote_literal(literal):
     return None
 
 
+def _unescape(escape):
+    code = escape.group(1)
+    if code is None:
+        return "'"
+    if len(code) > 1 or code in "01234567":
+        number = int(code, 8) if code[0] in "01234567" else int(code[1:], 16)
+        return chr(number) if number <= sys.maxunicode else " "
+    return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}.get(code, code)
+
+
 def _string_value(text):
     if text[0] in "eE":
-        escapes = {"n": "\n", "r": "\r", "t": "\t", "'": "''"}
-        text = re.sub(r"\\(.)", lambda e: escapes.get(e.group(1), e.group(1)), text[1:], flags=re.S)
+        return ESCAPE_RE.sub(_unescape, text[2:-1])
     return unquote_literal(text)
 
 
@@ -138,7 +151,11 @@ def strip_comments(sql):
         out.append(cleaned[pos:literal.start()])
         pos = literal.end()
         if literal.group().startswith('"'):
-            out.append(literal.group())
+            # A ";" in here never ends a statement, and findings() splits on it.
+            out.append(literal.group().replace(";", " "))
+            continue
+        if ENUM_LABEL.search(cleaned, 0, literal.start()):
+            out.append("'" + _string_value(literal.group()) + "'")
             continue
 
         # Comment boundaries in EXECUTE belong to the assembled SQL string.

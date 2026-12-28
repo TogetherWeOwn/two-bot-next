@@ -80,6 +80,44 @@ class Findings(unittest.TestCase):
             with self.subTest(expression=expression):
                 self.assertEqual(self.kinds(f"DO $$ BEGIN EXECUTE {expression}; END $$;"), [])
 
+    def test_escapes_in_embedded_sql_are_decoded(self):
+        drop = "ALTER TABLE t DROP COLUMN a"
+        for body in (
+            f"{drop}\\x20CASCADE",
+            f"{drop}\\040CASCADE",
+            f"{drop}\\u0020CASCADE",
+            f"{drop}\\U00000020CASCADE",
+            f"SELECT \\x27--\\x27; {drop}",
+            f"SELECT ''--''; {drop}",
+            f"SELECT 1 AS \\xg; {drop}",
+        ):
+            with self.subTest(body=body):
+                sql = f"CREATE FUNCTION f() RETURNS void LANGUAGE SQL AS E'{body}';"
+                self.assertEqual(self.kinds(sql), [("drop", "a")])
+
+    def test_a_semicolon_in_double_quotes_does_not_end_a_statement(self):
+        for default in ("'\"/*;*/\"'", "'\"--;\"\n'"):
+            with self.subTest(default=default):
+                sql = f"ALTER TABLE t ADD COLUMN x text DEFAULT {default}, DROP COLUMN a;"
+                self.assertEqual(self.kinds(sql), [("drop", "a")])
+        self.assertEqual(
+            self.kinds("DO $$ BEGIN ALTER TABLE t DROP a; ALTER TABLE t DROP b; END $$;"),
+            [("drop", "a"), ("drop", "b")],
+        )
+
+    def test_enum_labels_are_compared_as_written(self):
+        for literal, label in (
+            ("'$$active$$'", "$$active$$"),
+            ("'a--b'", "a--b"),
+            ("'a/*x*/b'", "a/*x*/b"),
+            ("E'act\\x69ve'", "active"),
+            ("$$active$$", "active"),
+        ):
+            rename = f"ALTER TYPE k RENAME VALUE {literal} TO 'z';"
+            with self.subTest(literal=literal):
+                self.assertEqual(self.kinds(rename), [("drop", label)])
+                self.assertEqual(self.kinds(f"DO $d$ BEGIN {rename} END $d$;"), [("drop", label)])
+
     def test_real_comments_stay_ignored(self):
         drop = "ALTER TABLE t DROP COLUMN a;"
         for sql in (
