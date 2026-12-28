@@ -380,17 +380,20 @@ impl Poll {
 
 impl Server {
     /// Wait until Discord has the poll's request, and answer a member then.
-    async fn a_reply_takes_the_lane(&self) {
-        let polls = || {
-            let requests = self.discord.requests().into_iter();
-            requests.filter(|request| request.method == "GET").count()
-        };
-        let before = polls();
-        while polls() == before {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+    async fn a_reply_takes_the_lane(&self, poll: &ResponseGate) {
+        poll.wait_for_request().await;
         let reply = self.lane.admit_reply().await.expect("take the lane");
         reply.complete(None).await.expect("give the lane back");
+    }
+
+    /// Let a run go on without the poll's answer for a while. Discord gives the answer then.
+    async fn runs_until_answered(run: impl Future<Output = ()>, poll: &ResponseGate) {
+        let mut run = std::pin::pin!(run);
+        let done = tokio::time::timeout(Duration::from_millis(100), run.as_mut()).await;
+        poll.release();
+        if done.is_err() {
+            run.await;
+        }
     }
 
     /// One run of the scheduler, with the poll's answer at `step`, and one after it. Gives back
@@ -438,13 +441,12 @@ impl Server {
         lane.after.step.choose(usize::from(answer.poll_is_slow));
         lane.before.go_on();
         let mut polled = None;
-        if answer.poll_lost_the_lane {
-            let late = Duration::from_millis(100);
-            let list = self.events.lock().expect("event list").clone();
-            self.discord_now_answers(list.delayed(late));
+        let lost = answer.poll_lost_the_lane;
+        let held = lost.then(|| self.discord_holds_its_next_answer());
+        if let Some(held) = &held {
             tokio::select! {
-                result = &mut poll => panic!("the answer was not late: {result:?}"),
-                () = self.a_reply_takes_the_lane() => {}
+                result = &mut poll => panic!("the poll did not wait for its answer: {result:?}"),
+                () = self.a_reply_takes_the_lane(held) => {}
             }
         } else {
             tokio::select! {
@@ -457,7 +459,10 @@ impl Server {
         self.discord_now_answers(ScriptedResponse::status(NO_ANSWER));
         let answered = self.reminders();
         stop.go_on();
-        run.await;
+        match held {
+            Some(held) => Self::runs_until_answered(run, &held).await,
+            None => run.await,
+        }
         self.scheduler_runs().await;
         let after = self.reminders() - answered;
         if polled.is_none() {
@@ -560,11 +565,11 @@ async fn the_last_run_waits_for_the_answer_to_a_poll_that_lost_the_lane() {
         if !still_listed {
             list = json!([]);
         }
-        let late = Duration::from_millis(300);
-        server.discord_now_answers(ScriptedResponse::json(200, list).delayed(late));
+        server.discord_now_lists(list);
+        let held = server.discord_holds_its_next_answer();
         tokio::join!(server.poll_runs(), async {
-            server.a_reply_takes_the_lane().await;
-            server.scheduler_runs().await;
+            server.a_reply_takes_the_lane(&held).await;
+            Server::runs_until_answered(server.scheduler_runs(), &held).await;
         });
         assert_eq!(server.reminders(), usize::from(still_listed));
         server.close().await;
@@ -578,12 +583,15 @@ async fn an_answer_that_nobody_waits_for_anymore_still_counts() {
     let Some(server) = Server::with_due_event(GUILD).await else {
         return;
     };
-    let late = ScriptedResponse::json(200, json!([])).delayed(Duration::from_millis(600));
-    server.discord_now_answers(late);
-    let poll = tokio::time::timeout(Duration::from_millis(300), server.poll());
-    assert!(poll.await.is_err(), "the answer was not late");
+    server.discord_now_lists(json!([]));
+    let held = server.discord_holds_its_next_answer();
+    tokio::select! {
+        result = server.poll() => panic!("the poll did not wait for its answer: {result:?}"),
+        () = held.wait_for_request() => {}
+    }
     assert_eq!(server.requests(), [LIST]);
     server.discord_now_answers(ScriptedResponse::status(NO_ANSWER));
+    held.release();
     server.lane_is_free_again().await;
     server.scheduler_runs().await;
     server.scheduler_runs().await;

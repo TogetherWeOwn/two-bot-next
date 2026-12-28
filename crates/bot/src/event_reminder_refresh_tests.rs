@@ -28,7 +28,7 @@ use two_bot_testsupport::TestDatabase;
 
 use super::*;
 use crate::{
-    discord_test_common::{MockRest, RestRequest, ScriptedResponse},
+    discord_test_common::{MockRest, ResponseGate, RestRequest, ScriptedResponse},
     website_jobs::Kind,
 };
 
@@ -52,6 +52,7 @@ struct Server {
     db: TestDatabase,
     discord: MockRest,
     events: Arc<Mutex<ScriptedResponse>>,
+    held: Arc<Mutex<Option<Arc<ResponseGate>>>>,
     lane: PgSendAdmission,
     context: Context,
     shutdown: watch::Sender<bool>,
@@ -91,12 +92,14 @@ impl Server {
             .expect("create migrated disposable database");
         let listed = event(guild, now_ms() + 10 * MINUTE, 1);
         let events = Arc::new(Mutex::new(ScriptedResponse::json(200, listed)));
-        let list = events.clone();
-        let discord = MockRest::with_responder(move |request: &RestRequest| {
+        let held = Arc::<Mutex<Option<Arc<ResponseGate>>>>::default();
+        let (list, hold) = (events.clone(), held.clone());
+        let discord = MockRest::with_gated_responder(move |request: &RestRequest| {
             if request.method == "POST" {
-                return ScriptedResponse::json(200, json!({"id": "9001"}));
+                return (ScriptedResponse::json(200, json!({"id": "9001"})), None);
             }
-            list.lock().expect("event list").clone()
+            let list = list.lock().expect("event list").clone();
+            (list, hold.lock().expect("held answer").take())
         })
         .await;
         crate::gateway::ensure_crypto_provider();
@@ -113,6 +116,7 @@ impl Server {
             db,
             discord,
             events,
+            held,
             lane,
             context,
             shutdown: watch::channel(false).0,
@@ -163,6 +167,14 @@ impl Server {
 
     fn discord_now_answers(&self, answer: ScriptedResponse) {
         *self.events.lock().expect("event list") = answer;
+    }
+
+    /// Discord gets the next read, but answers it only when the test releases it. A delay
+    /// instead would leave the order to the speed of the machine.
+    fn discord_holds_its_next_answer(&self) -> Arc<ResponseGate> {
+        let gate = Arc::<ResponseGate>::default();
+        *self.held.lock().expect("held answer") = Some(gate.clone());
+        gate
     }
 
     async fn poll(&self) -> Result<(), ErrorClass> {
