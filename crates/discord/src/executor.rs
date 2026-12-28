@@ -1514,7 +1514,7 @@ pub struct ActionExecutor {
     pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
     start_by: Option<Instant>,
     /// See [`ActionExecutor::giving_way`].
-    way: Option<crate::rsvp::GiveWay>,
+    way: Option<crate::give_way::GiveWay>,
     /// See [`ActionExecutor::self_roles_waiting_until`].
     self_roles_wait_until: Option<Instant>,
 }
@@ -1716,15 +1716,17 @@ impl ActionExecutor {
     /// For calls that must not hold up others. They have the pace of [`PACE_INTERVAL_MS`]
     /// to themselves, so the next ordinary call does not wait for the gap after one of
     /// them. The caller asks [`Self::way`] before each call.
+    #[cfg(feature = "db")]
     #[must_use]
-    pub(crate) fn giving_way(&self, way: crate::rsvp::GiveWay) -> Self {
+    pub(crate) fn giving_way(&self, way: crate::give_way::GiveWay) -> Self {
         Self {
             way: Some(way),
             ..self.clone()
         }
     }
 
-    pub(crate) fn way(&self) -> Option<&crate::rsvp::GiveWay> {
+    #[cfg(feature = "db")]
+    pub(crate) fn way(&self) -> Option<&crate::give_way::GiveWay> {
         self.way.as_ref()
     }
 

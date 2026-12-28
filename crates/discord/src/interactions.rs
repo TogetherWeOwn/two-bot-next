@@ -588,7 +588,7 @@ impl InteractionRuntime {
     pub async fn complete_giving_way(
         &self,
         prepared: crate::rsvp::PreparedRsvp,
-        way: crate::rsvp::GiveWay,
+        way: crate::give_way::GiveWay,
     ) -> Result<bool, crate::DiscordError> {
         crate::rsvp::complete_rsvp_interaction(
             prepared,

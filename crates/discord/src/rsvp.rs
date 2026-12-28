@@ -1,9 +1,8 @@
 //! RSVP and scorecard check-in execution over the shared router and REST executor.
 
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use sqlx::{Pool, Postgres};
-use tokio::sync::watch;
 use twilight_model::{
     application::interaction::{
         application_command::CommandOptionValue, Interaction, InteractionData,
@@ -33,67 +32,11 @@ use crate::{
     interactions::{response_for_slash, route_interaction, RoutedInteraction},
 };
 
-/// RSVP work that others give way to.
-#[derive(Debug, Default)]
-pub struct Urgent {
-    pub work: usize,
-    /// Presses that wait for their acknowledgement and give way only to `work`. Discord
-    /// forgets them soon, so everything else gives way to them too.
-    pub acknowledgements: usize,
-    /// How much urgent work waits for what these members pressed before.
-    pub members: HashMap<u64, usize>,
-}
-
-/// Work that starts no step while there is urgent work, unless that waits for it.
-#[derive(Clone, Debug)]
-pub struct GiveWay {
-    urgent: watch::Receiver<Urgent>,
-    member: Option<u64>,
-    acknowledges: bool,
-}
-
 /// Steady or stuck urgent work slows the rest down to one step in this time. Discord
 /// takes the final reply for fifteen minutes.
 const GIVE_WAY_MAX: Duration = Duration::from_secs(5);
 /// Until a write that found a lock taken tries again.
 const LOCKED_RETRY: Duration = Duration::from_millis(250);
-
-impl GiveWay {
-    #[must_use]
-    pub fn new(urgent: watch::Receiver<Urgent>, member: Option<u64>) -> Self {
-        Self {
-            urgent,
-            member,
-            acknowledges: false,
-        }
-    }
-
-    /// For an acknowledgement, which does not wait for others.
-    #[must_use]
-    pub fn acknowledging(self) -> Self {
-        Self {
-            acknowledges: true,
-            ..self
-        }
-    }
-
-    fn may_go(&self, urgent: &Urgent) -> bool {
-        let member = self.member.as_ref();
-        let first = self.acknowledges || urgent.acknowledgements == 0;
-        (urgent.work == 0 && first)
-            || member.is_some_and(|member| urgent.members.contains_key(member))
-    }
-
-    #[must_use]
-    pub fn is_clear(&self) -> bool {
-        self.may_go(&self.urgent.borrow())
-    }
-
-    pub async fn clear(&self) {
-        let mut urgent = self.urgent.clone();
-        let _ = urgent.wait_for(|urgent| self.may_go(urgent)).await;
-    }
-}
 
 async fn give_way(executor: &ActionExecutor) {
     if let Some(way) = executor.way() {

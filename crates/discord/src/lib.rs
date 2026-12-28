@@ -27,6 +27,7 @@ mod drop_poison_test_serial;
 pub mod executor;
 mod executor_metrics;
 pub mod flow;
+pub mod give_way;
 #[cfg(feature = "db")]
 pub mod giveaway;
 

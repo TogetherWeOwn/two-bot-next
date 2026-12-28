@@ -17,8 +17,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use tracing::warn;
+use two_bot_discord::give_way::{GiveWay, Urgent};
 use two_bot_discord::interactions::InteractionRuntime;
-use two_bot_discord::rsvp::{GiveWay, PreparedRsvp, Urgent};
+use two_bot_discord::rsvp::PreparedRsvp;
 use two_bot_discord::DiscordError;
 
 /// Cap on admitted in-flight RSVP work of one line per shard runner:
