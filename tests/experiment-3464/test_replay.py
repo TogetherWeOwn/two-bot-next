@@ -71,7 +71,13 @@ class QuietTests(unittest.TestCase):
         self.state.db.psql.return_value = "1"
         with self.assertRaisesRegex(RuntimeError, "still pending"):
             self.wait()
-        self.assertGreaterEqual(self.now, 15)
+        self.assertGreaterEqual(self.now, 40)
+        self.assertLess(self.now, 41)
+
+    def test_onboarding_can_use_the_full_send_lane_wait(self):
+        self.state.db.psql.side_effect = lambda *_: "1" if self.now < 34 else "0"
+        self.wait()
+        self.assertGreaterEqual(self.now, 34)
 
     def test_onboarding_finishes_before_next_event(self):
         self.state.db.psql.side_effect = ["1", "0"]
