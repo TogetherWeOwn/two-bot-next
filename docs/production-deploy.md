@@ -237,7 +237,10 @@ Ship a contract (drop) migration only in a later release, after no code path
 still reads the dropped column. A deploy ships every merge since the live release,
 so `.github/scripts/live-release.sh` finds that release, every later commit whose deploy may have changed production and the versions that Cloudflare serves after a rollback by hand, and `changes` runs the same
 check against each before anything migrates. When it stops the deploy, revert the
-drop or rename, deploy, and merge it again.
+drop or rename. Then deploy code that no longer uses the name, and merge the
+migration again after that. This works only while no deploy can have applied the
+migration. One that a deploy can have applied stays, and the code has to work
+without the name.
 
 After a failed migration job use **Re-run all jobs**, or start a new run. **Re-run
 failed jobs** stops there, because it would skip the checks in `changes`.
