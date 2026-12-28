@@ -38,12 +38,15 @@ pub struct FetchedMessage {
 /// failed or uncertain lookup, never an empty role list or an unprotected
 /// target. A lookup that the busy send lane refuses waits as `lane` allows.
 pub trait AutomodFacts: Send + Sync {
+    /// The message as it is now, with its author's roles. They are read too,
+    /// unless the caller has just read them.
     fn fetch_message(
         &self,
         lane: &LaneWait<'_>,
         guild_id: &str,
         channel_id: &str,
         message_id: &str,
+        author_roles: Option<&[String]>,
     ) -> impl Future<Output = Option<FetchedMessage>> + Send;
 
     /// Whether Discord confirms that a message it could not return is deleted.
@@ -267,7 +270,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             }
         };
         if recovered {
-            match self.still_matches(&lane, &delivery, &matched).await {
+            match self.still_matches(&lane, &delivery, &matched, None).await {
                 Some(true) => {}
                 Some(false) => {
                     let receipt = receipt(true, false, CompletionKind::AlreadyProcessed);
@@ -302,7 +305,13 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         let guild_id = delivery.guild_id.as_deref()?;
         let fetched = self
             .facts
-            .fetch_message(lane, guild_id, &delivery.channel_id, &delivery.message_id)
+            .fetch_message(
+                lane,
+                guild_id,
+                &delivery.channel_id,
+                &delivery.message_id,
+                None,
+            )
             .await?;
         with_fetched_message(&delivery, &fetched.message, &fetched.author_role_ids)
     }
@@ -315,12 +324,19 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         lane: &LaneWait<'_>,
         delivery: &MessageDelivery,
         matched: &AutomodMatch,
+        author_roles: Option<&[String]>,
     ) -> Option<bool> {
         let subject = &matched.subject;
         let (channel_id, message_id) = (&subject.channel_id, &subject.message_id);
         let Some(current) = self
             .facts
-            .fetch_message(lane, &subject.guild_id, channel_id, message_id)
+            .fetch_message(
+                lane,
+                &subject.guild_id,
+                channel_id,
+                message_id,
+                author_roles,
+            )
             .await
         else {
             let gone = self.facts.is_gone(lane, channel_id, message_id).await;
@@ -350,7 +366,9 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             let gate = self.runtime().target_gate(matched, facts.as_ref());
             let stands = match gate {
                 TargetGate::Allowed | TargetGate::Protected(_) if lane.has_waited() => {
-                    self.still_matches(lane, case.delivery, matched).await
+                    let roles = facts.as_ref().map(|facts| &facts.target.role_ids[..]);
+                    self.still_matches(lane, case.delivery, matched, roles)
+                        .await
                 }
                 TargetGate::Allowed | TargetGate::Protected(_) => Some(true),
                 _ => None,
@@ -733,6 +751,7 @@ impl AutomodFacts for RestAutomodFacts {
         guild_id: &str,
         channel_id: &str,
         message_id: &str,
+        author_roles: Option<&[String]>,
     ) -> Option<FetchedMessage> {
         let value = self
             .get(
@@ -742,6 +761,12 @@ impl AutomodFacts for RestAutomodFacts {
             )
             .await?;
         let message: Message = serde_json::from_value(value).ok()?;
+        if let Some(roles) = author_roles {
+            return Some(FetchedMessage {
+                message,
+                author_role_ids: roles.to_vec(),
+            });
+        }
         let author_id = message.author.id.to_string();
         let member = self
             .get(

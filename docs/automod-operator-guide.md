@@ -193,7 +193,7 @@ call again (`crates/discord/src/automod_lane.rs`):
 
 - It waits up to 2.5 s before it counts a message, and up to 2.5 s again before it
   deletes it.
-- After a wait it reads the message, its author and the server's roles again. A message
+- After a wait it reads the server's roles, the author and the message again. A message
   that is gone, clean or now exempt stays as it is and settles as `already_processed`.
   One whose author is protected now stays up too. If the change came while the delete
   waited, the message is already counted. The bot needs `Read Message History` in the

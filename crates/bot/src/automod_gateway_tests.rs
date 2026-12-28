@@ -150,6 +150,7 @@ impl AutomodFacts for HangingFacts {
         _: &str,
         _: &str,
         _: &str,
+        _: Option<&[String]>,
     ) -> impl Future<Output = Option<FetchedMessage>> + Send {
         pending()
     }

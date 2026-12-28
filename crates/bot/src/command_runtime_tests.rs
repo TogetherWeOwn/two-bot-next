@@ -5799,6 +5799,7 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
             _: &str,
             _: &str,
             _: &str,
+            _: Option<&[String]>,
         ) -> Option<FetchedMessage> {
             panic!("complete create needs no REST enrichment");
         }

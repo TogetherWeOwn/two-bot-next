@@ -377,8 +377,8 @@ async fn automod_acts_on_the_message_as_it_is_after_the_wait() {
             counted,
         ),
     ];
-    // Reads 0 to 3 are about the author and the bot. After a wait, 4 and 5 read the
-    // message and its author again.
+    // Reads 0 to 3 are about the server, the bot and the author. After a wait, read 4 is
+    // the message.
     let twice = |first, second| {
         let mut before = busy_at(first, SHORT / 2);
         before.resize(second, FREE);
@@ -388,13 +388,13 @@ async fn automod_acts_on_the_message_as_it_is_after_the_wait() {
     let uncounted = [0, 1, 2, 3]
         .map(|n| (busy_at(n, SHORT), n))
         .into_iter()
-        .chain([twice(0, 2), twice(0, 4), twice(0, 5)]);
-    // Without a wait before it, the delete is call 4. After its refusal, calls 4 to 6
-    // read the server, the bot and the author, and 7 and 8 the message and its author.
-    // With a wait before it, the delete is call 6.
-    let counted = [(busy_at(4, SHORT), 4), twice(0, 6)]
+        .chain([twice(0, 2), twice(0, 4)]);
+    // Without a wait before it, the delete is call 4. After its refusal, calls 4 to 7
+    // read the server, the bot, the author and the message. With a wait before it, the
+    // delete is call 5.
+    let counted = [(busy_at(4, SHORT), 4), twice(0, 5)]
         .into_iter()
-        .chain([5, 6, 7, 8].map(|n| twice(4, n)));
+        .chain([5, 6, 7].map(|n| twice(4, n)));
     let waits = uncounted
         .map(|wait| (wait, false))
         .chain(counted.map(|wait| (wait, true)));
@@ -547,9 +547,9 @@ async fn a_delete_that_never_gets_the_lane_is_never_sent() {
 #[tokio::test(start_paused = true)]
 async fn a_message_does_not_count_when_too_little_time_is_left_to_delete_it() {
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
-    for (answers_after, in_time) in [(150, true), (200, false)] {
+    for (answers_after, in_time) in [(150, true), (250, false)] {
         let bench = Bench::new().await;
-        // A wait of 2.4 s and six reads: 3.3 s or 3.6 s of the 3.5 s that it may take.
+        // A wait of 2.4 s and five reads: 3.2 s or 3.7 s of the 3.5 s that it may take.
         bench.world.lock().unwrap().answers_after = Duration::from_millis(answers_after);
         bench.busy([Duration::from_millis(2_400)]);
         let outcome = bench.process(create(BAD, "blocked")).await;

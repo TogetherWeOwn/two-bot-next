@@ -4534,6 +4534,7 @@ mod tests {
                 _: &str,
                 _: &str,
                 _: &str,
+                _: Option<&[String]>,
             ) -> Option<FetchedMessage> {
                 None
             }
@@ -4617,6 +4618,7 @@ mod tests {
                 _: &str,
                 _: &str,
                 _: &str,
+                _: Option<&[String]>,
             ) -> Option<FetchedMessage> {
                 None
             }
