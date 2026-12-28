@@ -90,6 +90,43 @@ async function endedCard(t: TestContext, pool = 1, count = 5) {
   return { sim, discord, given, press, restore, interrupt, fault, revoke, newCard, epoch, shown: () => posted };
 }
 
+/** Let the real Join finish but interrupt GuildMusic before it receives the result. */
+async function restartDuringJoin(run: Awaited<ReturnType<typeof endedCard>>, action: "join" | "autoplay") {
+  const { sim, press } = run;
+  const { bot } = sim.bots.get(1)!;
+  const join = bot.join.bind(bot);
+  const answer = Promise.withResolvers<Awaited<ReturnType<typeof join>>>();
+  bot.join = (...args) => new Promise(() => answer.resolve(join(...args)));
+  void press(action);
+  const status = await answer.promise;
+  bot.join = join;
+  sim.restart();
+  return status;
+}
+
+for (const action of ["join", "autoplay"] as const) {
+  test(`an interrupted ${action} does not protect an untouched restore from a replacement card`, async (t) => {
+    const run = await endedCard(t, 1, 3);
+    const { sim, newCard, epoch, restore, given } = run;
+    assert.equal(await restartDuringJoin(run, action), 204);
+    assert.equal(await sim.play(OTHER, ROOM, SONGS[4]!), 204);
+    assert.equal(await newCard(), true);
+    await sim.music.cardSettled(1, epoch(), "zyxwvutsrq9876543210", "800000000000000002");
+    assert.deepEqual([await restore(), given()], [ENDED, [SONGS[4]]]);
+  });
+}
+
+for (const mode of ["off", "similar"] as const) {
+  test(`a restart before a refused Join reply keeps autoplay on ${mode}`, async (t) => {
+    const run = await endedCard(t);
+    const { sim, discord } = run;
+    await sim.music.updateSettings(GUILD, { autoplay_mode: mode });
+    sim.hooks.starting = () => { discord.overwrites[ROOM] = [deny(MEMBER, 1)]; };
+    assert.equal(await restartDuringJoin(run, "autoplay"), 403);
+    assert.equal((await sim.music.settings()).autoplay_mode, mode);
+  });
+}
+
 for (const finished of [0, 1, 2]) {
   for (const kind of ["discord", "player"] as const) {
     test(`a restore stopped by the ${kind} after two songs brings back the other three once, with ${finished} finished meanwhile`, async (t) => {
