@@ -12,7 +12,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use two_bot_core::JobGate;
+use two_bot_core::{EventStatus, JobGate, ScheduledEvent};
 
 use super::*;
 
@@ -275,30 +275,56 @@ async fn an_answer_that_was_not_saved_counts_until_there_is_a_newer_one() {
     }
 }
 
-/// The send lane, which stops when it is asked for the chosen time.
+/// The send lane. It stops before it is taken, or after it was given back, for the chosen time.
 #[derive(Debug, Clone)]
-struct StoppingLane(PgSendAdmission, Stop);
+struct StoppingLane {
+    lane: PgSendAdmission,
+    before: Stop,
+    after: Stop,
+}
+
+struct StoppingPermit(AdmissionPermit, Stop);
 
 impl StoppingLane {
-    fn client(&self, server: &Server) -> ActionExecutor {
-        ActionExecutor::with_admission(
+    fn of(server: &Server) -> (Self, ActionExecutor) {
+        let lane = Self {
+            lane: server.lane.clone(),
+            before: Stop::default(),
+            after: Stop::default(),
+        };
+        let client = ActionExecutor::with_admission(
             FIXTURE_BOT.to_owned(),
             Some(server.discord.origin()),
-            Arc::new(self.clone()),
-        )
-        .expect("governed executor")
+            Arc::new(lane.clone()),
+        );
+        (lane, client.expect("governed executor"))
     }
 }
 
 impl SendAdmission for StoppingLane {
     fn token_key(&self) -> &TokenKey {
-        self.0.token_key()
+        self.lane.token_key()
     }
 
     fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         Box::pin(async move {
-            self.1.here().await;
-            self.0.admit().await
+            self.before.here().await;
+            let permit = StoppingPermit(self.lane.admit().await?, self.after.clone());
+            Ok(AdmissionPermit::new(Box::new(permit)))
+        })
+    }
+}
+
+impl SendCompletion for StoppingPermit {
+    fn complete(
+        self: Box<Self>,
+        cooldown: Option<SendCooldown>,
+    ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
+        Box::pin(async move {
+            let Self(permit, after) = *self;
+            let given_back = permit.complete(cooldown).await;
+            after.here().await;
+            given_back
         })
     }
 }
@@ -311,6 +337,8 @@ struct Answer {
     can_be_saved: bool,
     /// The poll waited for the lane since before the run. Otherwise it starts during the run.
     poll_waited: bool,
+    /// The poll gave the lane back and does nothing more until the run is over.
+    poll_is_slow: bool,
 }
 
 impl Server {
@@ -323,8 +351,7 @@ impl Server {
         step: usize,
         answer: Answer,
     ) -> Option<[usize; 2]> {
-        let lane = StoppingLane(self.lane.clone(), Stop::default());
-        let rest = lane.client(self);
+        let (lane, rest) = StoppingLane::of(self);
         // The run can hold the lock on the events while it is stopped.
         let direct = self.db.pool().connect_options().as_ref().clone();
         let pool = PgPoolOptions::new().connect_lazy_with(direct.options([("lock_timeout", "50")]));
@@ -342,10 +369,10 @@ impl Server {
             &gate
         ));
         if answer.poll_waited {
-            lane.1.step.choose(1);
+            lane.before.step.choose(1);
             tokio::select! {
                 _ = &mut poll => panic!("the poll did not wait"),
-                () = lane.1.stopped.notified() => {}
+                () = lane.before.stopped.notified() => {}
             }
         }
 
@@ -363,12 +390,13 @@ impl Server {
         if answer.event_is_gone {
             self.discord_now_lists(json!([]));
         }
-        lane.1.go.notify_one();
-        let polled = poll.await;
-        assert!(
-            answer.can_be_saved || polled == Err(ErrorClass::Database),
-            "{polled:?}"
-        );
+        lane.after.step.choose(usize::from(answer.poll_is_slow));
+        lane.before.go.notify_one();
+        let mut polled = None;
+        tokio::select! {
+            result = &mut poll => polled = Some(result),
+            () = lane.after.stopped.notified() => {}
+        }
         self.lane_is_free_again().await;
         // The bot learns nothing from any later read.
         self.discord_now_answers(ScriptedResponse::status(NO_ANSWER));
@@ -376,8 +404,17 @@ impl Server {
         stop.go.notify_one();
         run.await;
         self.scheduler_runs().await;
+        let after = self.reminders() - answered;
+        if polled.is_none() {
+            lane.after.go.notify_one();
+            polled = Some(poll.await);
+        }
+        assert!(
+            answer.can_be_saved || polled == Some(Err(ErrorClass::Database)),
+            "{polled:?}"
+        );
         pool.close().await;
-        Some([answered - before, self.reminders() - answered])
+        Some([answered - before, after])
     }
 }
 
@@ -389,9 +426,9 @@ async fn answer_before_every_step(answer: Answer) -> Vec<String> {
         return wrong;
     };
     let database = BreakingDatabase::between(&mut server).await;
-    let lane = StoppingLane(server.lane.clone(), Stop::default());
-    server.context.rest = lane.client(&server);
-    for (steps, stop) in [("statement", &database.stops), ("lane", &lane.1)] {
+    let (lane, rest) = StoppingLane::of(&server);
+    server.context.rest = rest;
+    for (steps, stop) in [("statement", &database.stops), ("lane", &lane.before)] {
         let mut used_up = 0;
         for step in 1.. {
             server.starts_over().await;
@@ -421,12 +458,19 @@ async fn answer_before_every_step(answer: Answer) -> Vec<String> {
 }
 
 async fn answers_before_every_step(event_is_gone: bool) {
-    let cases = [(false, false), (false, true), (true, false), (true, true)];
-    let cases = cases.map(|(can_be_saved, poll_waited)| {
+    let cases = [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ];
+    let cases = cases.map(|(can_be_saved, poll_waited, poll_is_slow)| {
         tokio::spawn(answer_before_every_step(Answer {
             event_is_gone,
             can_be_saved,
             poll_waited,
+            poll_is_slow,
         }))
     });
     let mut wrong = Vec::new();
@@ -448,4 +492,72 @@ async fn no_reminder_goes_out_after_the_poll_learns_that_the_event_is_gone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_reminder_goes_out_once_when_the_poll_still_lists_the_event() {
     answers_before_every_step(false).await;
+}
+
+/// The scheduler stops waiting for a slow answer, and a shutdown or a timeout can cancel a
+/// read. The answer still comes, and it counts.
+#[tokio::test]
+async fn an_answer_that_nobody_waits_for_anymore_still_counts() {
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    let late = ScriptedResponse::json(200, json!([])).delayed(Duration::from_millis(600));
+    server.discord_now_answers(late);
+    let poll = tokio::time::timeout(Duration::from_millis(300), server.poll());
+    assert!(poll.await.is_err(), "the answer was not late");
+    assert_eq!(server.requests(), [LIST]);
+    server.discord_now_answers(ScriptedResponse::status(NO_ANSWER));
+    server.lane_is_free_again().await;
+    server.scheduler_runs().await;
+    server.scheduler_runs().await;
+    assert_eq!(server.reminders(), 0);
+    server.close().await;
+}
+
+/// The message gets the lane only after the event has started.
+#[tokio::test]
+async fn no_reminder_goes_out_after_the_start() {
+    let Some(mut server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    let (lane, rest) = StoppingLane::of(&server);
+    server.context.rest = rest;
+    server.has_events(&[(EVENT, 3_000)]).await;
+    lane.before.step.choose(2); // The first one checks whether the lane is free.
+    tokio::join!(server.scheduler_runs(), async {
+        tokio::time::timeout(Duration::from_secs(5), lane.before.stopped.notified())
+            .await
+            .expect("the message asks for the lane");
+        assert_eq!(server.attempts().await.len(), 2, "the reminder is claimed");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        lane.before.go.notify_one();
+    });
+    assert_eq!(server.reminders(), 0);
+    server.close().await;
+}
+
+/// The system clock can be set back between two reads. The list that was asked for later is
+/// still the newer one, and a list that was asked for earlier can't replace it.
+#[test]
+fn a_clock_that_is_set_back_does_not_bring_back_an_older_list() {
+    let listed = ScheduledEvent {
+        id: EVENT.to_owned(),
+        name: "Games night".to_owned(),
+        starts_at: "2026-12-28T20:00:00.000Z".to_owned(),
+        ends_at: None,
+        channel_id: Some(CHANNEL.to_owned()),
+        description: None,
+        status: EventStatus::Scheduled,
+    };
+    let start = (listed.id.clone(), listed.starts_at.clone());
+    let newest = NewestEvents::default();
+    let sent_at = tokio::time::Instant::now();
+    let stored = newest.learn_at(sent_at, 1_798_480_000_000, std::slice::from_ref(&listed));
+    assert!(newest.agrees_with(&start, &stored));
+
+    let later = newest.learn_at(sent_at + Duration::from_secs(60), 1_798_476_460_000, &[]);
+    assert!(later > stored, "{later} is not after {stored}");
+    assert!(!newest.agrees_with(&start, &stored));
+    newest.learn_at(sent_at, 1_798_480_000_000, &[listed]);
+    assert!(!newest.agrees_with(&start, &stored));
 }

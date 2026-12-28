@@ -388,6 +388,18 @@ impl std::fmt::Debug for Wanted {
     }
 }
 
+type Hear = dyn Fn(&[u8], Instant) + Send + Sync;
+
+/// See [`ActionExecutor::hearing`].
+#[derive(Clone)]
+struct Heard(Arc<Hear>);
+
+impl std::fmt::Debug for Heard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Heard")
+    }
+}
+
 enum SendBudget {
     Relative(Duration),
     Absolute(Instant, AttemptPolicy),
@@ -1153,7 +1165,7 @@ impl HyperTransport {
         request: &Request,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(RawResponse, bool), String> {
-        self.send_request_with_policy(request, deadline, AttemptPolicy::RecoverReady, None)
+        self.send_request_with_policy(request, deadline, AttemptPolicy::RecoverReady, None, None)
             .await
             .map(|(response, info)| (response, info.global))
     }
@@ -1164,6 +1176,7 @@ impl HyperTransport {
         deadline: Option<Instant>,
         policy: AttemptPolicy,
         dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
+        heard: Option<Heard>,
     ) -> Result<(RawResponse, SendInfo), String> {
         if self.admission.is_some() && request.method() == Method::Get {
             let transport = self.clone();
@@ -1175,7 +1188,13 @@ impl HyperTransport {
                 let settled_by = deadline + Duration::from_millis(READ_SETTLEMENT_GRACE_MS);
                 match tokio::time::timeout_at(
                     settled_by,
-                    transport.send_request_inner(&request, Some(deadline), policy, dispatched),
+                    transport.send_request_inner(
+                        &request,
+                        Some(deadline),
+                        policy,
+                        dispatched,
+                        heard,
+                    ),
                 )
                 .await
                 {
@@ -1190,7 +1209,7 @@ impl HyperTransport {
                 .await
                 .map_err(|_| "Discord read owner unavailable".to_owned())?;
         }
-        self.send_request_inner(request, deadline, policy, dispatched)
+        self.send_request_inner(request, deadline, policy, dispatched, heard)
             .await
     }
 
@@ -1200,9 +1219,10 @@ impl HyperTransport {
         deadline: Option<tokio::time::Instant>,
         policy: AttemptPolicy,
         dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
+        heard: Option<Heard>,
     ) -> Result<(RawResponse, SendInfo), String> {
         let mut started_at = None;
-        let (response, global) = self
+        let headers = self
             .send_request_headers_with_admission(request, deadline, false, None, policy, || {
                 started_at = Some(Instant::now());
                 if let Some(flag) = &dispatched {
@@ -1210,16 +1230,15 @@ impl HyperTransport {
                 }
             })
             .await
-            .map_err(|error| error.to_string())?
-            .collect_with(deadline)
-            .await?;
-        Ok((
-            response,
-            SendInfo {
-                global,
-                started_at: started_at.expect("received headers after dispatch"),
-            },
-        ))
+            .map_err(|error| error.to_string())?;
+        let started_at = started_at.expect("received headers after dispatch");
+        let hear = |res: &RawResponse| {
+            if let Some(Heard(heard)) = heard.filter(|_| (200..=299).contains(&res.status)) {
+                heard(&res.body, started_at);
+            }
+        };
+        let (response, global) = headers.collect_with(deadline, hear).await?;
+        Ok((response, SendInfo { global, started_at }))
     }
 }
 
@@ -1247,12 +1266,13 @@ impl PendingHeaders<'_> {
     /// Collect the bounded body and settle guard/admission accounting exactly
     /// as the pre-split `send_request` always has.
     pub async fn collect(self) -> Result<(RawResponse, bool), String> {
-        self.collect_with(None).await
+        self.collect_with(None, |_| ()).await
     }
 
     async fn collect_with(
         mut self,
         deadline: Option<Instant>,
+        hear: impl FnOnce(&RawResponse),
     ) -> Result<(RawResponse, bool), String> {
         use http_body_util::BodyExt as _;
         let response = self.response.take().expect("pending headers");
@@ -1301,6 +1321,7 @@ impl PendingHeaders<'_> {
             .take()
             .map(|mut settled| settled.finish(&res))
             .unwrap_or(false);
+        hear(&res);
         if self.complete_on_receipt {
             res.complete().await;
         }
@@ -1543,6 +1564,7 @@ pub struct ActionExecutor {
     start_by: Option<Instant>,
     wanted: Option<Wanted>,
     dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
+    heard: Option<Heard>,
     /// See [`ActionExecutor::self_roles_waiting_until`].
     self_roles_wait_until: Option<Instant>,
 }
@@ -1711,6 +1733,7 @@ impl ActionExecutor {
             start_by: None,
             wanted: None,
             dispatched: None,
+            heard: None,
             self_roles_wait_until: None,
             inner: Arc::new(ExecutorInner {
                 transport,
@@ -1754,13 +1777,25 @@ impl ActionExecutor {
 
     /// For a call that Discord's answer to another one can make unwanted. Pacing, a lookup or
     /// the database can delay an attempt, so `wanted` is asked once it has the send lane: from
-    /// then on, no other call can get an answer before it is sent. If the attempt is no longer
-    /// wanted, it gives the lane back, sends nothing and fails as if the lane was taken. This
-    /// replaces [`Self::starting_by`]. Calls that retry on their own ignore it.
+    /// then on, no other call can get an answer before it is sent. `wanted` knows the earlier
+    /// answers if they came through [`Self::hearing`]. If the attempt is no longer wanted, it
+    /// gives the lane back, sends nothing and fails as if the lane was taken. This replaces
+    /// [`Self::starting_by`]. Calls that retry on their own ignore it.
     #[must_use]
     pub fn sending_if(&self, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
             wanted: Some(Wanted(Arc::new(wanted))),
+            ..self.clone()
+        }
+    }
+
+    /// For a read whose answer decides about other calls. `heard` gets the body of each
+    /// successful answer and when its request was sent, before the read gives the send lane
+    /// back. So no later call can start without it, also when nobody waits for the read anymore.
+    #[must_use]
+    pub fn hearing(&self, heard: impl Fn(&[u8], Instant) + Send + Sync + 'static) -> Self {
+        Self {
+            heard: Some(Heard(Arc::new(heard))),
             ..self.clone()
         }
     }
@@ -1970,7 +2005,13 @@ impl ActionExecutor {
             };
             self.inner
                 .transport
-                .send_request_with_policy(request, Some(deadline), policy, self.dispatched.clone())
+                .send_request_with_policy(
+                    request,
+                    Some(deadline),
+                    policy,
+                    self.dispatched.clone(),
+                    self.heard.clone(),
+                )
                 .await
                 .map_err(|detail| {
                     if detail == BODY_TIMEOUT_MESSAGE || detail == HEADER_TIMEOUT_MESSAGE {
@@ -2793,7 +2834,7 @@ impl ActionExecutor {
         path: &str,
         backfill_wait: bool,
     ) -> Result<Option<(serde_json::Value, String, usize)>, String> {
-        let (res, observed_at, _) = self
+        let (res, observed_at) = self
             .observed_response(raw_get_route(path)?, backfill_wait, None)
             .await
             .map_err(|error| error.to_string())?;
@@ -2813,20 +2854,9 @@ impl ActionExecutor {
         path: &str,
         lane_deadline: Option<Instant>,
     ) -> Result<Option<(serde_json::Value, usize)>, DiscordError> {
-        let read = self.get_timed_job_json_by(path, lane_deadline).await?;
-        Ok(read.map(|(data, body_len, _)| (data, body_len)))
-    }
-
-    /// [`Self::get_job_json_by`] with the wire start of the answered attempt. Requests go out
-    /// one at a time, so of two answers, the one that was sent for later is the newer one.
-    pub async fn get_timed_job_json_by(
-        &self,
-        path: &str,
-        lane_deadline: Option<Instant>,
-    ) -> Result<Option<(serde_json::Value, usize, Instant)>, DiscordError> {
         let route = raw_get_route(path).map_err(DiscordError::Rejected)?;
-        let (res, _, sent_at) = self.observed_response(route, false, lane_deadline).await?;
-        Ok(job_json(&res)?.map(|data| (data, res.body.len(), sent_at)))
+        let (res, _) = self.observed_response(route, false, lane_deadline).await?;
+        Ok(job_json(&res)?.map(|data| (data, res.body.len())))
     }
 
     async fn observed_response(
@@ -2834,7 +2864,7 @@ impl ActionExecutor {
         route: Route<'static>,
         backfill_wait: bool,
         lane_deadline: Option<Instant>,
-    ) -> Result<(RawResponse, String, Instant), DiscordError> {
+    ) -> Result<(RawResponse, String), DiscordError> {
         let mut attempt: u32 = 0;
         let mut admitted_retry = false;
         loop {
@@ -2879,7 +2909,7 @@ impl ActionExecutor {
                     tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
                     attempt += 1;
                 }
-                _ => return Ok((res, observed_at, info.started_at)),
+                _ => return Ok((res, observed_at)),
             }
         }
     }

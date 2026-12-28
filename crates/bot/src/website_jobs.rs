@@ -1,7 +1,10 @@
 //! Runtime adapters for the three existing website-contract domains, plus the
 //! `guild_settings` hot-reload poll registered alongside them (TOG-10898).
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, PoisonError},
+    time::Duration,
+};
 
 use serde_json::Value;
 use sqlx::PgPool;
@@ -218,35 +221,54 @@ pub(crate) struct NewestEvents(Arc<std::sync::Mutex<EventList>>);
 
 #[derive(Default)]
 struct EventList {
-    read_at: String,
+    sent_at: Option<Instant>,
+    /// `sent_at` in milliseconds on the system clock, which the stored events use.
+    read_at: i64,
     scheduled: Vec<EventStart>,
 }
 
 impl NewestEvents {
     fn list(&self) -> std::sync::MutexGuard<'_, EventList> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn learn(&self, read_at: &str, events: &[ScheduledEvent]) {
+    /// Keep a list, unless there is one that was asked for later. A request can wait for the
+    /// send lane while a later one overtakes it, so only the time at which it was sent counts.
+    /// Gives back that time for the stored events.
+    fn learn(&self, sent_at: Instant, events: &[ScheduledEvent]) -> String {
+        let sent = time::OffsetDateTime::now_utc() - sent_at.elapsed();
+        let read_at = sent.unix_timestamp() * 1000 + i64::from(sent.millisecond());
+        self.learn_at(sent_at, read_at, events)
+    }
+
+    pub(crate) fn learn_at(
+        &self,
+        sent_at: Instant,
+        mut read_at: i64,
+        events: &[ScheduledEvent],
+    ) -> String {
         let mut list = self.list();
-        if *read_at < *list.read_at {
-            return;
+        if list.sent_at.is_none_or(|newest| sent_at >= newest) {
+            // The system clock can have been set back since.
+            read_at = read_at.max(list.read_at + 1);
+            let scheduled = events
+                .iter()
+                .filter(|event| event.status == EventStatus::Scheduled)
+                .map(|event| (event.id.clone(), event.starts_at.clone()));
+            *list = EventList {
+                sent_at: Some(sent_at),
+                read_at,
+                scheduled: scheduled.collect(),
+            };
         }
-        read_at.clone_into(&mut list.read_at);
-        list.scheduled = events
-            .iter()
-            .filter(|event| event.status == EventStatus::Scheduled)
-            .map(|event| (event.id.clone(), event.starts_at.clone()))
-            .collect();
+        format_iso_millis(read_at)
     }
 
     /// Whether an event that was read at `read_at` still counts: either this list is not newer,
     /// or it has the event at the same start.
     pub(crate) fn agrees_with(&self, event: &EventStart, read_at: &str) -> bool {
         let list = self.list();
-        *read_at >= *list.read_at || list.scheduled.contains(event)
+        *read_at >= *format_iso_millis(list.read_at) || list.scheduled.contains(event)
     }
 
     pub(crate) fn scheduled(&self) -> Vec<EventStart> {
@@ -1167,33 +1189,38 @@ pub(crate) async fn snapshot_events_once(
     save_events(pool, guild, shutdown, observed_at, &events).await
 }
 
-/// Discord's current event list and when it was read. It is also kept in `newest`. An error
-/// means that there is no usable answer.
-///
-/// The time is the one at which the request was sent. A request can wait for the send lane
-/// while a later one overtakes it, and its answer is still the newer one.
+/// The events in the body of an answer from Discord.
+fn event_list(body: &[u8], guild: &str) -> Result<Vec<ScheduledEvent>, ErrorClass> {
+    if body.len() > MAX_SCHEDULED_EVENTS_BODY_BYTES {
+        return Err(ErrorClass::Rest);
+    }
+    let list: Vec<Value> = serde_json::from_slice(body).map_err(|_| ErrorClass::Rest)?;
+    let raw = list
+        .iter()
+        .map(|value| raw_event(value, guild))
+        .collect::<Result<Vec<_>, _>>()?;
+    normalize_events(&raw).ok_or(ErrorClass::Rest)
+}
+
+/// Discord's current event list and when it was read. `newest` gets it before any other request
+/// can start, also when nobody waits for this read anymore. An error means that there is no
+/// usable answer.
 pub(crate) async fn read_events(
     rest: &ActionExecutor,
     guild: &str,
     newest: &NewestEvents,
 ) -> Result<(String, Vec<ScheduledEvent>), ErrorClass> {
+    let answer = Arc::new(std::sync::Mutex::new(Err(ErrorClass::Rest)));
+    let (heard, newest, server) = (answer.clone(), newest.clone(), guild.to_owned());
+    let rest = rest.hearing(move |body, sent_at| {
+        let events = event_list(body, &server);
+        let read = events.map(|events| (newest.learn(sent_at, &events), events));
+        *heard.lock().unwrap_or_else(PoisonError::into_inner) = read;
+    });
     let path = format!("/guilds/{guild}/scheduled-events?with_user_count=true");
-    let read = rest.get_timed_job_json_by(&path, rest.boot_lane_deadline());
-    let (response, body_len, sent_at) = Kind::Events.read(read.await)?;
-    let sent = time::OffsetDateTime::now_utc() - sent_at.elapsed();
-    let read_at = format_iso_millis(sent.unix_timestamp() * 1000 + i64::from(sent.millisecond()));
-    if body_len > MAX_SCHEDULED_EVENTS_BODY_BYTES {
-        return Err(ErrorClass::Rest);
-    }
-    let raw = response
-        .as_array()
-        .ok_or(ErrorClass::Rest)?
-        .iter()
-        .map(|value| raw_event(value, guild))
-        .collect::<Result<Vec<_>, _>>()?;
-    let events = normalize_events(&raw).ok_or(ErrorClass::Rest)?;
-    newest.learn(&read_at, &events);
-    Ok((read_at, events))
+    Kind::Events.read(rest.get_job_json_by(&path, rest.boot_lane_deadline()).await)?;
+    let mut answer = answer.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::replace(&mut *answer, Err(ErrorClass::Rest))
 }
 
 /// Replace the stored events with a list that was read at `observed_at`.

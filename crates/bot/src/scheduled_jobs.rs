@@ -347,7 +347,7 @@ async fn run_schedule_phase(
 ///
 /// The reminder can wait for the lane, the claim and its turn, and Discord can answer the poll
 /// in the meantime. So its newest list is asked again before the claim is saved, and once more
-/// when the message has the lane.
+/// when the message has the lane. No reminder goes out after the start.
 async fn remind_event_attendees(
     pool: &PgPool,
     rest: &ActionExecutor,
@@ -392,14 +392,21 @@ async fn remind_event_attendees(
         let (outcome, reason) = if start.is_none_or(|start| start <= now) {
             ("failed", Some("reminder_window_closed"))
         } else if let Some(content) = event_reminder_content(guild, &event) {
+            let left = start.unwrap_or_default().saturating_sub(now);
+            let starts = tokio::time::Instant::now() + Duration::from_millis(left);
+            let has_started = move || tokio::time::Instant::now() >= starts;
+            let is_listed = still_listed.clone();
             match rest
-                .sending_if(still_listed.clone())
+                .sending_if(move || !has_started() && is_listed())
                 .post_message_confirmed(&event.channel_id, &content, &random_nonce())
                 .await
             {
                 Ok(_) => ("posted", None),
                 Err(error) if error.is_admission_blocked() && !still_listed() => {
                     ("failed", Some("event_cancelled_or_moved"))
+                }
+                Err(error) if error.is_admission_blocked() && has_started() => {
+                    ("failed", Some("reminder_window_closed"))
                 }
                 Err(error) => (
                     if error.proves_no_effect() || error.is_admission_blocked() {
