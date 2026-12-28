@@ -343,6 +343,30 @@ test("a Start Autoplay cut off by a restart leaves radio on only if the player t
   }
 });
 
+test("a confirmed staff choice wins while Start Autoplay waits for Discord", async (t) => {
+  for (const was of ["similar", "off"] as const) {
+    for (const [path, nth] of [[`/voice-states/${MEMBER}`, 1], [`/channels/${ROOM}`, 1], [`/channels/${ROOM}`, 2]] as const) {
+      await t.test(`from ${was}, during ${path} read ${nth}`, async (t) => {
+        const { sim, press } = await endedCard(t);
+        await sim.music.updateSettings(GUILD, { autoplay_mode: was });
+        const fixture = globalThis.fetch;
+        let reads = 0;
+        let confirmed: Response | undefined;
+        t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+          if (String(input).endsWith(path) && ++reads === nth) confirmed = await sim.setAutoplay("off");
+          return fixture(input, init);
+        });
+        const reply = await press("autoplay");
+        assert.equal(confirmed?.status, 200);
+        assert.equal((await confirmed!.json()).autoplay_mode, "off");
+        assert.deepEqual(reply, { message: `Joined <#${ROOM}>. Add a song with \`/music play\`.` });
+        sim.restart();
+        assert.equal((await sim.music.settings()).autoplay_mode, "off");
+      });
+    }
+  }
+});
+
 test("Start Autoplay turns radio on for no room while its player starts, and keeps what staff choose meanwhile", async (t) => {
   for (const [was, choice] of [["off"], ["similar", "off"], ["off", "similar"], ["off", "off"], ["similar", "similar"]] as const) await t.test(`${was}, staff choose ${choice ?? "nothing"}`, async (t) => {
     const { sim, press } = await endedCard(t);

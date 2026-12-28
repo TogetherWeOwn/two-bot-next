@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { TestContext } from "node:test";
 import { MusicBot } from "../../src/music/bot.ts";
 import { PLAY_ROUTE, SESSION_ROUTE } from "../../src/music/control.ts";
-import { GuildMusic, type MusicEnv } from "../../src/music/guild.ts";
+import { GuildMusic, type MusicEnv, SETTINGS_ROUTE } from "../../src/music/guild.ts";
 import { type Discord, discordAnswer } from "./music-discord.ts";
 
 const KEY = Buffer.alloc(32, 7);
@@ -112,8 +112,8 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
   const start = () => new GuildMusic({ storage, id } as unknown as DurableObjectState, env);
   let music: GuildMusic = start();
 
-  const send = async (target: string, window: number, body: object) => {
-    const text = JSON.stringify({ guild_id: guild, expires_at_ms: time.now + window, ...body });
+  const signed = (target: string, body: object) => {
+    const text = JSON.stringify({ guild_id: guild, ...body });
     const number = (value: number) => {
       const bytes = Buffer.alloc(8);
       bytes.writeBigUInt64BE(BigInt(value));
@@ -123,8 +123,11 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
     const mac = createHmac("sha256", KEY).update("two-music-control-v1\x01");
     for (const field of ["POST", target]) mac.update(number(Buffer.byteLength(field))).update(field);
     mac.update(createHash("sha256").update(text).digest()).update(number(at)).update(nonce);
-    const response = await music.fetch(new Request(`https://two-music.internal${target}`, { method: "POST", body: text,
+    return music.fetch(new Request(`https://two-music.internal${target}`, { method: "POST", body: text,
       headers: { "x-music-timestamp": String(at), "x-music-nonce": nonce.toString("hex"), "x-music-signature": mac.digest("hex") } }));
+  };
+  const send = async (target: string, window: number, body: object) => {
+    const response = await signed(target, { expires_at_ms: time.now + window, ...body });
     return response.status === 200 ? (await response.json() as { kind: string }).kind : response.status;
   };
   let presses = 0;
@@ -133,6 +136,7 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
     get music() { return music; },
     /** The Worker restarts: only what is stored stays. */
     restart: () => { music = start(); },
+    setAutoplay: (autoplay_mode: "off" | "similar" | "radio") => signed(SETTINGS_ROUTE, { autoplay_mode }),
     /** `/music play` from `member`, signed as two-bot signs it: the answer's kind, or its status without one. */
     play: (member_id: string, channel_id: string, recording_mbid: string, extra: object = {}) =>
       send(PLAY_ROUTE, 45_000, { channel_id, member_id, recording_mbid, ...extra }),
