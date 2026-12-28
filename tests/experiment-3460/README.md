@@ -8,7 +8,7 @@ This work does not show that 95% is impossible in general, or that a deploy or r
 
 "Before" is commit `8110ad0bb`. "After" is this change.
 Compressed bytes are the sum of the image's gzip layers. Unpacked bytes are the sum of the same layers after decompression.
-`measure.py` reads both from `docker image save`.
+Both counts came from `docker image save`.
 
 | image | layer bytes | before | after | change | 95% target |
 |---|---|---|---|---|---|
@@ -58,7 +58,7 @@ The compiled bot program is larger than the target before anything else is added
 | the stripped bot program, `xz -9e` | 7,146,204 | 8.9 times |
 | only its functions whose names mention this repository's crates, `xz -9e` | 2,784,928 | 3.5 times |
 
-The first row comes from the size table. [`evidence/floor.json`](evidence/floor.json) has the other two, and step 7 under [Repeat it](#repeat-it) gave the same two again on 2026-12-23. They describe one compiled program and the compressors that were tried.
+The first row comes from the size table. [`evidence/floor.json`](evidence/floor.json) has the other two. A repeat on 2026-12-23 gave the same two values. They describe one compiled program and the compressors that were tried.
 They are not a lower limit for every design. Other compiler settings, fewer features, or a different program were not tested.
 [`evidence/rejected.md`](evidence/rejected.md) lists the other ideas that were tried.
 
@@ -114,7 +114,7 @@ No speed difference was established.
 
 ## Repeat it
 
-You need Docker with the containerd image store, Python 3, OpenSSL, and network access. Step 7 also needs binutils, gzip, and zstd.
+You need Docker, Python 3, OpenSSL, and network access.
 Start at the root of a checkout of this change.
 
 1. Build both versions with the same commands:
@@ -127,13 +127,7 @@ Start at the root of a checkout of this change.
    docker build --platform linux/amd64 --tag size-music:after --file crates/music-worker/Dockerfile .
    ```
 
-2. Measure all four images:
-
-   ```sh
-   python3 tests/experiment-3460/measure.py size-bot:before size-bot:after size-music:before size-music:after
-   ```
-
-3. Run both versions in turn, five times. Pull Postgres first, because `run.py` gives each Docker command 60 seconds:
+2. Run both versions in turn, five times. Pull Postgres first, because `run.py` gives each Docker command 60 seconds:
 
    ```sh
    docker pull postgres:18-alpine
@@ -145,35 +139,24 @@ Start at the root of a checkout of this change.
    done
    ```
 
-4. To repeat the first round, restore its harness and run step 3 again. A failure may not appear, because it depends on timing:
+3. To repeat the first round, restore its harness and run step 2 again. A failure may not appear, because it depends on timing:
 
    ```sh
    git apply tests/experiment-3460/evidence/first-round-harness.patch
    ```
 
-5. To repeat the delay experiment, add its patch and run the music check three times:
+4. To repeat the delay experiment, add its patch and run the music check three times:
 
    ```sh
    git apply tests/experiment-3460/evidence/announcement-delay.patch
    for run in 1 2 3; do python3 tests/experiment-3460/run.py music size-music:before; done
    ```
 
-6. Remove both patches:
+5. Remove both patches:
 
    ```sh
    git apply --reverse tests/experiment-3460/evidence/announcement-delay.patch
    git apply --reverse tests/experiment-3460/evidence/first-round-harness.patch
-   ```
-
-7. To repeat the program sizes, build the old bot with its symbols inside the Dockerfile's own build stage:
-
-   ```sh
-   docker build --platform linux/amd64 --target builder --tag size-bot:builder ../image-size-before
-   docker run --name size-symbols size-bot:builder \
-     cargo rustc --release --locked --package two-bot --bin two-bot -- -C link-arg=-Wl,-z,pack-relative-relocs -C strip=none
-   docker cp size-symbols:/app/target/release/two-bot two-bot.symbols
-   docker rm size-symbols
-   python3 tests/experiment-3460/floor.py two-bot.symbols
    ```
 
 ## Limits

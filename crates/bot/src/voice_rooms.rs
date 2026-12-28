@@ -55,6 +55,7 @@ use twilight_model::{
     },
     util::Timestamp,
 };
+use two_bot_core::temporal::Span;
 use two_bot_core::voice_presence::MemberPresence;
 use two_bot_core::{
     evaluate_permissions as evaluate_health,
@@ -5832,6 +5833,10 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     /// Executes at most one write, releasing the guild lane on every outcome.
     /// `now_ms` is a monotonic actor clock, not a wall-clock timestamp.
     pub async fn dispatch_one(&mut self, now_ms: u64) -> bool {
+        self.dispatch_at(now_ms, tokio::time::Instant::now()).await
+    }
+
+    async fn dispatch_at(&mut self, now_ms: u64, started: tokio::time::Instant) -> bool {
         if self.halted {
             self.finish_pending_joins();
             return false;
@@ -5878,7 +5883,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             }
             return self.dispatch_voice_status(now_ms).await;
         };
-        let started = tokio::time::Instant::now();
         match action.action.clone() {
             RoomAction::CreateRoom {
                 name,
@@ -7466,7 +7470,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
 /// a paused-time test advances it only with virtual time: a std instant leaks
 /// real wall time into the retry deadline and makes a slow runner miss it.
 fn elapsed_ms(now_ms: u64, started: tokio::time::Instant) -> u64 {
-    now_ms.saturating_add(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    now_ms.saturating_add(Span::from(started.elapsed()).ceil_millis())
 }
 
 /// Gateway-loop sink for voice events. The shard runner calls [`VoiceEventSink::handle`]
@@ -9430,10 +9434,10 @@ async fn load_actor_worker<S: RoomPersistence, H: RoomWrites>(
 /// consecutive inbox turns before a ready dispatch, timer or maintenance
 /// branch runs. The inbox branch is parked once the count is reached, so
 /// sustained benign churn cannot starve already-ready dispatch or due
-/// maintenance; the count resets on any timer or maintenance turn, or on
-/// a dispatch turn that neither progresses nor leaves maintenance due,
-/// while a progressing dispatch keeps the inbox parked so a create runs
-/// with its priority move. Exposed as the
+/// maintenance; the count resets on any timer or maintenance turn, when no
+/// other branch is ready, or on a dispatch turn that neither progresses nor
+/// leaves maintenance due, while a progressing dispatch keeps the inbox
+/// parked so a create runs with its priority move. Exposed as the
 /// `two_bot_voice_actor_inbox_turn_bound` gauge; the inbox/dispatch turn
 /// counters beside it tell inbox activity apart from dispatch progress.
 const VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS: u8 = 32;
@@ -9931,10 +9935,12 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 dispatch_ready |= accepted;
             }
             _ = std::future::ready(()), if dispatch_ready && (dispatch_budget > 0 || complete_join_pair) => {
-                let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 let pending_moves = worker.moves.len();
                 let dispatch_started = tokio::time::Instant::now();
-                let progressed = worker.dispatch_one(now_ms).await;
+                let now_ms = Span::from(dispatch_started.duration_since(start)).floor_millis();
+                // Poll the queue at the last completed tick. Include the rest of
+                // that millisecond when timing the response for Retry-After.
+                let progressed = worker.dispatch_at(now_ms, start + Duration::from_millis(now_ms)).await;
                 if dispatch_started.elapsed() >= limits.dispatch_observe_after {
                     metrics::global().voice_dispatch_timeout();
                     warn!(
@@ -10054,6 +10060,11 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     timer.reset_at(repair_due.min(now + limits.resting_tick));
                     resting.send_replace(true);
                 }
+            }
+            _ = std::future::ready(()), if !dispatch_ready
+                && consecutive_inbox_turns >= VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS =>
+            {
+                consecutive_inbox_turns = 0;
             }
             _ = tokio::task::yield_now(), if dispatch_ready => {
                 dispatch_budget = 8;

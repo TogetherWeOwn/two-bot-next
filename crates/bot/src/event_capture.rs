@@ -53,6 +53,7 @@ pub(crate) enum CaptureLoss {
     QueueClosed,
     WriteFailed,
     WriterExited,
+    RoomTooLarge,
 }
 
 impl<T> From<&TrySendError<T>> for CaptureLoss {
@@ -71,6 +72,7 @@ impl CaptureLoss {
             Self::QueueClosed => "queue_closed",
             Self::WriteFailed => "write_failed",
             Self::WriterExited => "writer_exited",
+            Self::RoomTooLarge => "room_too_large",
         }
     }
 }
@@ -309,6 +311,7 @@ impl Capture {
         };
         let occupants: Vec<_> = occupants.into_iter().take(257).collect();
         if occupants.len() > 256 {
+            self.health.invalidate(CaptureLoss::RoomTooLarge);
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -637,19 +640,30 @@ mod tests {
         });
         assert!(invalidation(&logs, MEMBER).contains(r#"reason="queue_full""#));
 
+        let room = VoiceRoom {
+            guild_id: GUILD,
+            channel_id: 7,
+            creator_channel_id: 8,
+            owner_id: 9,
+            original_creator_id: 9,
+            name_seed: 0,
+            created_at: String::new(),
+        };
+        let logs = tracing_capture::Capture::default();
+        tracing::subscriber::with_default(logs.subscriber(), || {
+            let (capture, receiver) = local(2);
+            capture.room(&room, RoomEvent::Peak, None, 0..256);
+            assert!(capture.health().healthy());
+            capture.room(&room, RoomEvent::Peak, None, 0..257);
+            assert_eq!(receiver.len(), 1);
+            assert!(!capture.health().healthy());
+        });
+        assert!(invalidation(&logs, MEMBER).contains(r#"reason="room_too_large""#));
+
         let logs = tracing_capture::Capture::default();
         tracing::subscriber::with_default(logs.subscriber(), || {
             let (capture, receiver) = local(1);
             drop(receiver);
-            let room = VoiceRoom {
-                guild_id: GUILD,
-                channel_id: 7,
-                creator_channel_id: 8,
-                owner_id: 9,
-                original_creator_id: 9,
-                name_seed: 0,
-                created_at: String::new(),
-            };
             capture.room(&room, RoomEvent::Created, None, []);
             assert!(!capture.health().healthy());
         });

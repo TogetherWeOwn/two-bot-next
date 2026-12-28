@@ -115,3 +115,21 @@ fn ignored_members_never_reach_the_claim_or_alert_fixture() {
     assert!(store.rows.is_empty());
     assert!(store.evidence.is_empty());
 }
+
+#[test]
+fn a_join_one_minute_old_needs_a_window_strictly_longer_than_a_minute() {
+    let now = 1_790_780_400_000;
+    let rows = [RecordedJoinRisk {
+        guild_id: "g".into(),
+        created_at_ms: now - 60_000,
+    }];
+    assert_eq!(count_recent_join_risks(&rows, "g", now, 60.0), 0);
+    assert_eq!(
+        count_recent_join_risks(&rows, "g", now, 60.0_f64.next_up()),
+        1
+    );
+    assert_eq!(
+        count_recent_join_risks(&rows, "g", now + 1, 60.0_f64.next_up()),
+        0
+    );
+}
