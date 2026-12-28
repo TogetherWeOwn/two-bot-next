@@ -444,7 +444,8 @@ jobs:
           export SIDE_BY_SIDE_DIR="$RUNNER_TEMP/side-by-side"
           tests() { cargo test --workspace --features two-bot-core/db --locked "$@"; }
 
-          tests --lib voice_rooms::tests::name_filter_acceptance -- --test-threads=1
+          name_filter=voice_rooms::tests::name_filter_acceptance
+          tests --lib "$name_filter" -- --test-threads=1
           tests --bin two-bot ticket_runtime::cursor_budget -- --test-threads=1
 
           # A test may skip itself and still pass when its variable is missing.
@@ -456,8 +457,11 @@ jobs:
           # mostly wait too, so more of them run at once than there are cores.
           renewals=self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals
           tests --bin two-bot "$renewals"
-          RUST_TEST_THREADS=16 tests --lib --bins -- --skip "$renewals" \
-            --skip ticket_runtime::cursor_budget --skip settings_jobs::tests::ops_overrides_acceptance_tests::
+          # Voice takeovers can push the shared program past its 900-second limit.
+          visits=gateway_tests::voice_visits::
+          tests --bin two-bot "$visits"
+          RUST_TEST_THREADS=16 tests --lib --bins -- --skip "$renewals" --skip "$visits" \
+            --skip "$name_filter" --skip ticket_runtime::cursor_budget --skip settings_jobs::tests::ops_overrides_acceptance_tests::
           tests --bin two-bot settings_jobs::tests::ops_overrides_acceptance_tests:: -- --test-threads=1
 
           export TWO_RSVP_RUNTIME_TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
