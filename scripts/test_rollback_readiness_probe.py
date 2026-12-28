@@ -61,9 +61,12 @@ def manifest(**overrides):
         "eventsSequence": 42, "schemaMigrations": ["1", "2"], "sequences": {"rsvp_events": 7},
     }
     if overrides.get("version", 4) >= 22:
+        positions = [("events", 42), ("rsvp_events", 7), ("music_favorites", 1), ("music_playlists", 1)]
+        if overrides["version"] >= 23:
+            positions.append(("rollback_journal", 3))
         obj["sequenceMarks"] = [
             {"table": table, "column": "id", "lastValue": last, "isCalled": True, "increment": 1}
-            for table, last in (("events", 42), ("rsvp_events", 7), ("music_favorites", 1), ("music_playlists", 1))]
+            for table, last in positions]
     obj.update(overrides)
     return obj
 
@@ -76,11 +79,12 @@ def archive_lines(head):
             json.dumps({"kind": "end", "rows": 3}).encode()]
 
 
-LIVE = [
-    {"table": "events", "column": "id", "sequence": "public.events_id_seq", "last_value": 42, "readable": True},
-    {"table": "rsvp_events", "column": "id", "sequence": "public.rsvp_events_id_seq",
-     "last_value": None, "readable": True},
-]
+def live(table, last_value, *, column="id", readable=True):
+    return {"table": table, "column": column, "sequence": f"public.{table}_{column}_seq",
+            "position_kind": "last_issued", "last_value": last_value, "readable": readable}
+
+
+LIVE = [live("events", 42), live("rsvp_events", None)]
 
 
 class Fixture:
@@ -373,8 +377,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         del head["sequences"]
         table = "voice_spark_events"
         head["tables"].append({"name": table, "columns": ["id"], "count": 0})
-        session = {"table": table, "column": "id", "sequence": "public.voice_spark_events_id_seq",
-                   "last_value": None, "readable": True}
+        session = live(table, None)
         marks = [dict(table=row["table"], column="id", lastValue=value, isCalled=called, increment=1)
                  for row, value, called in zip([*LIVE, session], [42, 7, 1], [True, True, False])]
         head["sequenceMarks"] = marks
@@ -386,15 +389,11 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         self.assertIn("covers all 3 live sequences", results["PASS sequences"])
         with self.assertRaisesRegex(probe.ProbeError, "voice_spark_events.other .*no manifest high-water"):
             probe.check_sequences(head, [dict(session, column="other")])
-        for live in (1, 2):
+        for issued in (1, 2):
             with self.assertRaisesRegex(probe.ProbeError, "voice_spark_events.id .*would rewind"):
-                probe.check_sequences(head, [dict(session, last_value=live)])
+                probe.check_sequences(head, [dict(session, last_value=issued)])
 
     def test_excluded_sequences_pass_only_while_a_fresh_target_cannot_reissue_a_visible_id(self):
-        def live(table, last_value, **overrides):
-            return {"table": table, "column": "id", "sequence": f"public.{table}_id_seq",
-                    "last_value": last_value, "readable": True, **overrides}
-
         jobs, favorites, playlists = "gateway_onboarding_jobs", "music_favorites", "music_playlists"
         self.fx.write_live([*LIVE, live(jobs, 9), live(favorites, None), live(playlists, None)])
         code, results, _ = self.probe()
@@ -410,7 +409,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
                                "gateway_onboarding_jobs.other (table not in the backup)"),
             "unknown unused table": (live("new_table", None), "new_table.id (table not in the backup)"),
             **{f"unreadable {table}": (live(table, None, readable=False),
-                                       f"no SELECT/USAGE on public.{table}_id_seq")
+                                       f"no SELECT on public.{table}_id_seq")
                for table in (jobs, favorites, playlists)},
         }
         for label, (row, reason) in cases.items():
@@ -426,17 +425,14 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             code, results, _ = self.probe()
             self.assert_only_failure("sequences", "gateway_onboarding_jobs.id (no manifest high-water)", code, results)
 
-    def test_music_positions_are_compared_from_v22_and_unproven_before(self):
-        favorites, playlists = "music_favorites", "music_playlists"
-
-        def live(table, last_value, readable=True):
-            return {"table": table, "column": "id", "sequence": f"public.{table}_id_seq",
-                    "last_value": last_value, "readable": readable}
+    def test_excluded_positions_are_compared_when_marked_and_unproven_before(self):
+        favorites, playlists, journal = "music_favorites", "music_playlists", "rollback_journal"
 
         def mark(table, last_value, called=True, column="id"):
             return dict(table=table, column=column, lastValue=last_value, isCalled=called, increment=1)
 
         both = [mark(favorites, 4), mark(playlists, 1, called=False)]
+        current = [*both, mark(journal, 3)]
         rewind = "would rewind, take a new backup"
         cases = {
             "covered": (22, both, [live(favorites, 4), live(playlists, None)], None),
@@ -444,10 +440,20 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             "used after the backup": (22, both, [live(favorites, 5)], f"music_favorites.id (live 5 > manifest 4, {rewind})"),
             "first use after the backup": (22, both, [live(playlists, 1)],
                                            f"music_playlists.id (live 1 = manifest 1, {rewind})"),
-            "unreadable": (22, both, [live(favorites, None, readable=False)], "no SELECT/USAGE on public.music_favorites"),
+            "unreadable": (22, both, [live(favorites, None, readable=False)], "no SELECT on public.music_favorites"),
             "v21 used": (21, [], [live(favorites, 4)], "music_favorites.id (live 4, not in the backup, "
                                                        "a fresh target would reuse ids, take a new backup)"),
             "v21 never used": (21, [], [live(favorites, None), live(playlists, None)], None),
+            "v22 journal never used": (22, both, [live(journal, None)], None),
+            "v22 journal used": (22, both, [live(journal, 3)], "rollback_journal.id (live 3, not in the backup, "
+                                                               "a fresh target would reuse ids, take a new backup)"),
+            "v23 journal covered": (23, current, [live(journal, 3)], None),
+            "v23 journal advanced": (23, current, [live(journal, 4)],
+                                     f"rollback_journal.id (live 4 > manifest 3, {rewind})"),
+            "v23 journal first used": (23, [*both, mark(journal, 1, called=False)], [live(journal, 1)],
+                                       f"rollback_journal.id (live 1 = manifest 1, {rewind})"),
+            "v23 journal unreadable": (23, current, [live(journal, None, readable=False)],
+                                       "no SELECT on public.rollback_journal_id_seq"),
         }
         owned = [mark("events", 42), mark("rsvp_events", 7)]
         for label, (version, marks, rows, reason) in cases.items():
@@ -477,19 +483,39 @@ class RollbackReadinessProbeTests(unittest.TestCase):
                 with self.assertRaisesRegex(probe.ProbeError, f"no sequence mark for {', '.join(missing)}$"):
                     probe.validate_manifest(head)
                 probe.validate_manifest(manifest(version=21, **overrides))
-        for wrong in (mark(favorites, 4, column="other"), mark("gateway_onboarding_jobs", 4)):
+        for wrong in (mark(favorites, 4, column="other"), mark(journal, 3, column="other"),
+                      mark("gateway_onboarding_jobs", 4)):
             with self.assertRaisesRegex(probe.ProbeError, "invalid sequence mark"):
                 probe.sequence_positions([wrong], {"events"})
+
+    def test_v23_requires_exact_music_and_journal_marks_even_without_live_sequences(self):
+        for table in ("music_favorites", "music_playlists", "rollback_journal"):
+            with self.subTest(table=table):
+                head = manifest(version=23)
+                head["sequenceMarks"] = [mark for mark in head["sequenceMarks"] if mark["table"] != table]
+                head["sequences"][table] = 3
+                with self.assertRaisesRegex(probe.ProbeError, f"no sequence mark for {table}.id$"):
+                    probe.validate_manifest(head)
+
+    def test_v22_rejects_journal_null_saved_by_previous_query(self):
+        self.fx.write_archive("two-funnel-20261002T041700Z.ndjson.gz", archive_lines(manifest(version=22)))
+        # After importing id 4, pg_sequences still reported null until the next allocation.
+        self.fx.write_live([*LIVE, {"table": "rollback_journal", "column": "id",
+                                   "sequence": "public.rollback_journal_id_seq",
+                                   "last_value": None, "readable": True}])
+        code, results, _ = self.probe()
+        self.assert_only_failure("sequences", "--print-sequences-query", code, results)
 
     def test_cli_refuses_a_missing_last_value_but_accepts_null_for_excluded_sequences(self):
         argv = [sys.executable, probe.__file__, "--backup-dir", str(self.fx.backups),
                 "--sequences", str(self.fx.sequences), "--config", str(self.fx.config)]
-        for table in ("gateway_onboarding_jobs", "music_favorites", "music_playlists"):
-            row = {"table": table, "column": "id", "sequence": f"public.{table}_id_seq", "readable": True}
-            for label, live, verdict, passed in (("missing", row, "FAIL", 2),
-                                                 ("null", {**row, "last_value": None}, "PASS", 3)):
+        for table in ("gateway_onboarding_jobs", "music_favorites", "music_playlists", "rollback_journal"):
+            row = live(table, None)
+            missing = row.copy()
+            del missing["last_value"]
+            for label, sample, verdict, passed in (("missing", missing, "FAIL", 2), ("null", row, "PASS", 3)):
                 with self.subTest(table=table, last_value=label):
-                    self.fx.write_live([*LIVE, live])
+                    self.fx.write_live([*LIVE, sample])
                     done = subprocess.run(argv, capture_output=True, text=True, env={}, timeout=30)
                     self.assertEqual((done.returncode, done.stderr), (1, ""))
                     lines = done.stdout.splitlines()
@@ -571,18 +597,14 @@ class RollbackReadinessProbeTests(unittest.TestCase):
                 lambda: self.fx.write_live([{**LIVE[0], "last_value": 43}, LIVE[1]]),
                 {}, "sequences", "events.id (live 43 > manifest 42, would rewind, take a new backup)"),
             "sequence with no manifest high-water": (
-                lambda: self.fx.write_live([*LIVE, {"table": "events", "column": "seq2",
-                                                    "sequence": "public.events_seq2_seq",
-                                                    "last_value": 1, "readable": True}]),
+                lambda: self.fx.write_live([*LIVE, live("events", 1, column="seq2")]),
                 {}, "sequences", "events.seq2 (no manifest high-water)"),
             "sequence on a table outside the backup": (
-                lambda: self.fx.write_live([*LIVE, {"table": "rollback_journal", "column": "id",
-                                                    "sequence": "public.rollback_journal_id_seq",
-                                                    "last_value": 3, "readable": True}]),
-                {}, "sequences", "rollback_journal.id (table not in the backup)"),
+                lambda: self.fx.write_live([*LIVE, live("new_table", 3)]),
+                {}, "sequences", "new_table.id (table not in the backup)"),
             "unreadable live sequence": (
                 lambda: self.fx.write_live([{**LIVE[0], "last_value": None, "readable": False}, LIVE[1]]),
-                {}, "sequences", "no SELECT/USAGE on public.events_id_seq"),
+                {}, "sequences", "no SELECT on public.events_id_seq"),
             "empty live result": (
                 lambda: self.fx.write_live([]), {}, "sequences", "returned no sequences"),
             "live result has the wrong shape": (
@@ -641,9 +663,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         ])
         self.fx.write_archive("two-funnel-20261002T041700Z.ndjson.gz", archive_lines(head),
                               mtime=2_000_000_000)
-        self.fx.write_live([*LIVE, {"table": "guild_settings", "column": "version",
-                                    "sequence": "public.guild_settings_version_seq",
-                                    "last_value": 500, "readable": True}])
+        self.fx.write_live([*LIVE, live("guild_settings", 500, column="version")])
         code, results, _ = self.probe()
         self.assert_only_failure("sequences", "guild_settings.version (no manifest high-water)",
                                  code, results)
@@ -652,7 +672,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         def live(last_value, readable=True):
             return {"table": "guild_settings", "column": "cas_version",
                     "sequence": "public.guild_settings_cas_seq",
-                    "last_value": last_value, "readable": readable}
+                    "position_kind": "last_issued", "last_value": last_value, "readable": readable}
 
         def mark(last_value, called=True):
             return dict(table="guild_settings", column="cas_version", lastValue=last_value,
@@ -670,7 +690,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             "first use after the backup": ([mark(-1, called=False)], live(-1),
                                            "(live -1 = manifest -1, would rewind, take a new backup)"),
             "unreadable": ([mark(-5)], live(None, readable=False),
-                           "(no SELECT/USAGE on public.guild_settings_cas_seq)"),
+                           "(no SELECT on public.guild_settings_cas_seq)"),
             "missing mark": ([], live(-5), "(no manifest high-water)"),
             "legacy table mark": (None, live(-5), "(no manifest high-water)"),
         }

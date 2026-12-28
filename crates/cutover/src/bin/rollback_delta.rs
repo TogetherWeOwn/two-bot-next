@@ -1,9 +1,12 @@
 #![allow(clippy::print_stdout)]
 
+use std::io::Write as _;
+
 use two_bot_cutover::{
     cli::{open_db, Args, DB_POOL_HELP},
     legacy_copy::options::guarded_target,
     over_cap_message, read_string_capped,
+    rollback_compare::{compare, CompareError},
     rollback_delta::{export_delta, file_writer, parse_since, report},
     rollback_import::{apply_import, import_plan, parse_import},
     IntakeReadError,
@@ -33,6 +36,15 @@ redacted. No migrations are applied. Intake caps: the file must not exceed
 8 MiB and no single line may exceed 1 MiB (both refuse with exit 2 before
 any parse).";
 
+const COMPARE_HELP: &str = "Usage: rollback-delta compare
+
+Compare every table and sequence of the restored database (TWO_DATABASE_URL)
+with the frozen source (TWO_PREVIOUS_DATABASE_URL). Reads both and writes to
+neither. stdout names each missing, extra or different row by its key, and each
+sequence that is behind. It never prints other columns. stderr has the totals.
+Exit 0: the bot may start. Exit 3: something differs, keep the bot off.
+Exit 1: a database could not be read. Exit 2: wrong arguments or a missing URL.";
+
 #[tokio::main]
 async fn main() {
     let args = Args::parse(&std::env::args().skip(1).collect::<Vec<_>>());
@@ -42,6 +54,13 @@ async fn main() {
             return;
         }
         std::process::exit(run_import(args).await);
+    }
+    if args.positionals.first().is_some_and(|p| p == "compare") {
+        if args.has("help") {
+            println!("{COMPARE_HELP}");
+            return;
+        }
+        std::process::exit(run_compare(&args).await);
     }
     if args.has("help") {
         println!(
@@ -90,6 +109,55 @@ async fn run(args: Args) -> Result<(), String> {
     }
     db.close().await;
     Ok(())
+}
+
+/// See [`COMPARE_HELP`] for the exit codes.
+async fn run_compare(args: &Args) -> i32 {
+    if args.positionals.len() != 1 || !args.flags.is_empty() || !args.values.is_empty() {
+        eprintln!("rollback-delta compare: takes no arguments");
+        return 2;
+    }
+    let mut databases = Vec::new();
+    for name in ["TWO_PREVIOUS_DATABASE_URL", "TWO_DATABASE_URL"] {
+        let url = std::env::var(name).unwrap_or_default();
+        if url.trim().is_empty() {
+            eprintln!("rollback-delta compare: {name} is required");
+            return 2;
+        }
+        let Ok(db) = two_bot_cutover::connect(&url, 1, true).await else {
+            eprintln!("rollback-delta compare: cannot open {name} (details omitted)");
+            return 1;
+        };
+        databases.push(db);
+    }
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+    let result = compare(databases[0].pool(), databases[1].pool(), &mut |line| {
+        writeln!(out, "{line}")
+    })
+    .await
+    .and_then(|comparison| {
+        out.flush()?;
+        Ok::<_, CompareError>(comparison)
+    });
+    for db in databases {
+        db.close().await;
+    }
+    match result {
+        Ok(comparison) => {
+            for line in comparison.summary() {
+                eprintln!("rollback-delta compare: {line}");
+            }
+            if comparison.differences == 0 {
+                0
+            } else {
+                3
+            }
+        }
+        Err(error) => {
+            eprintln!("rollback-delta compare: {error}. Keep the bot off");
+            1
+        }
+    }
 }
 
 /// Replay an `--export` file. Exit 2 (refusal, empty stdout) for argument,
