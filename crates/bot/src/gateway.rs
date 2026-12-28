@@ -3365,6 +3365,12 @@ async fn onboarding_queue(
                                             warn!(job_id = saved.id, "onboarding interaction not answered while the send lane is held; member must reselect");
                                             return Ok(true);
                                         }
+                                        Some(Err(_))
+                                            if generation.load(Ordering::Acquire)
+                                                != live.generation =>
+                                        {
+                                            return Ok(true);
+                                        }
                                         Some(Err(error)) => return Err(error),
                                     }
                                 } else {
