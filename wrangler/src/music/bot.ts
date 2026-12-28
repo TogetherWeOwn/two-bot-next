@@ -97,7 +97,7 @@ export class MusicBot extends Container<MusicEnv> {
   private admitting = false;
   private commandLaunch: { epoch: number; ready: Promise<void> } | undefined;
   private stopped = 0;
-  /** The session a member's start launched, until the player is sent something to do. A refused start must not leave it running. */
+  /** The session a member's start launched, until a song, Join or saved queue is dispatched. A refused start must not leave it running. */
   private unused: Session | undefined;
   /** Starts from members now waiting on this player. */
   private starts: number | undefined;
@@ -210,7 +210,7 @@ export class MusicBot extends Container<MusicEnv> {
     await bot.ctx.storage.put(SESSION, { ...launch, phase: "running" });
   }
 
-  /** Runs a member's start. If it launched the player and nothing was sent there, the last start to give up frees the player. */
+  /** Runs a member's start. If it launched the player and no start was dispatched, the last start to give up frees the player. */
   static async #start<T>(bot: MusicBot, epoch: number, run: () => Promise<T>): Promise<T | typeof FREED> {
     if (bot.freeing?.epoch === epoch) {
       await bot.freeing.done;
@@ -416,7 +416,7 @@ export class MusicBot extends Container<MusicEnv> {
       || session.epoch !== room.epoch || bot.stopped >= room.epoch || session.identity !== room.identity
       || session.guild !== room.guild || session.channel !== room.channel) return new Response(null, { status: 409 });
     const saved = typeof command === "string";
-    if (saved || command.action !== "status") bot.unused = undefined;
+    if (saved || command.action === "enqueue" || command.action === "join") bot.unused = undefined;
     return container.getTcpPort(bot.defaultPort).fetch(`http://music/${saved ? "restore" : "control"}`, {
       method: "POST", signal: AbortSignal.timeout(remaining),
       headers: { "x-music-session": session.key, "x-music-command-expires": String(expires),

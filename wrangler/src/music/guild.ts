@@ -217,8 +217,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   readonly #scrobbler: Scrobbler;
   #historyTail: Promise<unknown> = Promise.resolve();
   #switchWriters = 0;
-  /** Start Autoplays still waiting on their player, and the setting to put back if they all fail. A newer choice drops it. */
-  #autoplayStarts: { pending: number; was: number } | undefined;
+  /** A staff choice supersedes every Join still waiting in this group. */
+  #autoplayStarts: { pending: number } | undefined;
   readonly #restoring = new Map<string, Promise<void>>();
 
   constructor(ctx: DurableObjectState, env: MusicEnv) {
@@ -736,7 +736,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (recovering && (!card || this.#waiting(channel))) return { message: `Bringing the queue back in <#${channel}>.` };
     if (!card || this.#endedPresses.has(marker)) return ENDED;
     this.#endedPresses.add(marker);
-    this.sql.exec("UPDATE cards SET restoring = 1 WHERE marker = ?", marker);
+    if (action === "restore") this.sql.exec("UPDATE cards SET restoring = 1 WHERE marker = ?", marker);
     const songs = JSON.parse(card.restore) as Restore;
     let done: string | undefined;
     let refusal = UNAVAILABLE;
@@ -779,8 +779,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const used = action === "restore" ? !songs.length : !card.restoring && (done
       || this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL AND message IS NOT NULL", press.channel).length);
     if (used) this.sql.exec("UPDATE cards SET restore = NULL, due = ? WHERE marker = ?", Date.now(), marker);
-    else if (action !== "restore") this.sql.exec("UPDATE cards SET restoring = ? WHERE marker = ?", card.restoring, marker);
-    else if (done) done += ` Press Restore Queue again for the ${songs.length === 1 ? "last one" : `other ${songs.length}`}.`;
+    else if (action === "restore" && done) done += ` Press Restore Queue again for the ${songs.length === 1 ? "last one" : `other ${songs.length}`}.`;
     await this.#arm();
     return done ? { message: done } : refusal;
   }
@@ -1066,7 +1065,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (mode !== "radio" && (mode !== "similar" || this.env.MUSIC_SIMILAR_AUTOPLAY !== "1")) return null;
     if (!this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND stopping = 0 AND expires >= ? AND identity <= ?",
       identity, epoch, expires, poolSize(this.env)).length) return null;
-    return this.#rows<{ revision: number }>("SELECT revision FROM settings WHERE autoplay = ?", AUTOPLAY_SETTING[mode])[0]?.revision ?? null;
+    // Join wakes the player's autoplay loop before its reply reaches us. Keep that tentative mode in memory.
+    const { revision, autoplay } = this.sql.exec<{ revision: number; autoplay: number }>("SELECT revision, autoplay FROM settings").one();
+    const active = this.#autoplayStarts?.pending ? AUTOPLAY_SETTING.radio : autoplay;
+    return active === AUTOPLAY_SETTING[mode] ? revision : null;
   }
 
   admitAutoplay(guild: string, identity: number, epoch: number, revision: number, attempt: string, mode: ActiveAutoplay = "radio"): number | null {
@@ -1100,25 +1102,23 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (this.#autoplayTurn()) throw RangeError("another autoplay turn");
   }
 
-  #switchAutoplay(mode: number) {
-    this.sql.exec("UPDATE settings SET revision = revision + (autoplay IS NOT ?), autoplay = ?", mode, mode);
-  }
-
-  /** Turns autoplay on for a player that may still refuse. Call the result with whether it started. */
+  /** Reserve a fresh revision for the first pending start. Persist radio only after a successful Join. */
   async #startAutoplay(): Promise<(started: boolean) => Promise<void>> {
     await this.#switchFree();
-    const starts = this.#autoplayStarts ??= { pending: 0, was: this.sql.exec<{ autoplay: number }>("SELECT autoplay FROM settings").one().autoplay };
+    const starts = this.#autoplayStarts ??= { pending: 0 };
+    if (!starts.pending) this.sql.exec("UPDATE settings SET revision = revision + 1 WHERE autoplay != ?", AUTOPLAY_SETTING.radio);
     starts.pending++;
-    this.#switchAutoplay(AUTOPLAY_SETTING.radio);
     return async (started) => {
+      if (this.#autoplayStarts !== starts) return;
       starts.pending--;
-      if (!started) {
+      if (started) {
+        this.sql.exec("UPDATE settings SET autoplay = ?", AUTOPLAY_SETTING.radio);
+      } else {
         if (starts.pending) return;
         await this.#switchFree();
         if (starts.pending || this.#autoplayStarts !== starts) return;
-        this.#switchAutoplay(starts.was);
       }
-      if (this.#autoplayStarts === starts) this.#autoplayStarts = undefined;
+      this.#autoplayStarts = undefined;
     };
   }
 

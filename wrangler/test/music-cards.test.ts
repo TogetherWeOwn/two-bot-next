@@ -207,7 +207,13 @@ test("a staff Start Autoplay whose Join fails leaves the server's autoplay setti
     }
   }
   await music.updateSettings(GUILD, { autoplay_mode: "off" });
-  assert.deepEqual(await start(0, async () => 204), started(0));
+  let revision: number | null = null;
+  assert.deepEqual(await start(0, async () => {
+    revision = music.autoplayRevision(1, 2);
+    return 204;
+  }), started(0));
+  assert.notEqual(revision, null, "Join can request radio before its reply reaches the guild");
+  assert.equal(music.autoplayRevision(1, 2), revision);
   assert.equal(await mode(), "radio");
 });
 
