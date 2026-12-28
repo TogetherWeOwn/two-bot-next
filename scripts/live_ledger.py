@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import sys
 
+from script_intake import decode_json
+
 ROOT = Path(__file__).resolve().parents[1]
 CHAINS = {
     "cutover": ("ledger_before", "pending_before"),
@@ -35,7 +37,7 @@ def ledger(plan, chain, root=ROOT):
 
 
 def main(plan_path, folder):
-    plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+    plan = decode_json(Path(plan_path).read_text(encoding="utf-8"))
     if plan["mode"] != "plan" or plan["migration_target"] != "production":
         sys.exit("::error::this is not a plan for production")
     for chain in CHAINS:

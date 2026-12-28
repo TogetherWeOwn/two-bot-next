@@ -25,7 +25,8 @@ class LiveLedger(unittest.TestCase):
             root = Path(folder)
             (root / "scripts").mkdir()
             script = root / "scripts" / SCRIPT.name
-            script.write_text(SCRIPT.read_text())
+            for name in (SCRIPT.name, "script_intake.py"):
+                (root / "scripts" / name).write_text(SCRIPT.with_name(name).read_text())
             for chain, names in (("cutover", [*CUTOVER, *extra]), ("store", STORE)):
                 (root / "crates" / chain / "migrations").mkdir(parents=True)
                 for name in names:
