@@ -117,7 +117,9 @@ until the durable hold allows it.
   waits. If the lane stays busy until then, the next event still gets its own check. Once
   the reminder has the lane, it gives it back unused if the event has started or Discord's
   newest event list no longer has it at that time. A read of that list gives its answer to
-  the reminder before it gives the lane back.
+  the reminder before it gives the lane back. A reply can [take the lane from such a
+  read](#replies-and-reads). The reminder then waits until that read has its answer or has
+  failed, six seconds at most. It does not keep the lane during that time.
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An

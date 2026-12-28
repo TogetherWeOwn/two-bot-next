@@ -12,7 +12,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use two_bot_core::{EventStatus, JobGate, ScheduledEvent};
+use two_bot_core::{send_admission::ClaimFuture, EventStatus, JobGate, ScheduledEvent};
 
 use super::*;
 
@@ -37,7 +37,7 @@ impl ChosenStep {
     }
 }
 
-/// A step at which a run stops until it may go on.
+/// A step at which a run or the poll stops until it may go on.
 #[derive(Debug, Clone, Default)]
 struct Stop {
     step: ChosenStep,
@@ -48,9 +48,15 @@ struct Stop {
 impl Stop {
     async fn here(&self) {
         if self.step.is_next() {
+            let go = self.go.notified();
             self.stopped.notify_one();
-            self.go.notified().await;
+            go.await;
         }
+    }
+
+    /// Only who is stopped now goes on. A later stop needs its own call.
+    fn go_on(&self) {
+        self.go.notify_waiters();
     }
 }
 
@@ -299,6 +305,14 @@ impl StoppingLane {
         );
         (lane, client.expect("governed executor"))
     }
+
+    fn stopping<'a>(&'a self, claim: ClaimFuture<'a>) -> ClaimFuture<'a> {
+        Box::pin(async move {
+            self.before.here().await;
+            let permit = StoppingPermit(claim.await?, self.after.clone());
+            Ok(AdmissionPermit::new(Box::new(permit)))
+        })
+    }
 }
 
 impl SendAdmission for StoppingLane {
@@ -306,12 +320,12 @@ impl SendAdmission for StoppingLane {
         self.lane.token_key()
     }
 
-    fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
-        Box::pin(async move {
-            self.before.here().await;
-            let permit = StoppingPermit(self.lane.admit().await?, self.after.clone());
-            Ok(AdmissionPermit::new(Box::new(permit)))
-        })
+    fn admit(&self) -> ClaimFuture<'_> {
+        self.stopping(self.lane.admit())
+    }
+
+    fn admit_until(&self, at: tokio::time::Instant) -> ClaimFuture<'_> {
+        self.stopping(self.lane.admit_until(at))
     }
 }
 
@@ -330,7 +344,7 @@ impl SendCompletion for StoppingPermit {
 }
 
 /// How the poll gets its answer during a run.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Answer {
     event_is_gone: bool,
     /// Otherwise only the bot's memory has it.
@@ -339,6 +353,9 @@ struct Answer {
     poll_waited: bool,
     /// The poll gave the lane back and does nothing more until the run is over.
     poll_is_slow: bool,
+    /// The reply to a member takes the lane from the poll. Discord has the poll's request then,
+    /// but the bot gets the answer a moment later.
+    poll_lost_the_lane: bool,
 }
 
 /// What the poll uses. A client takes long to build, so a series of runs shares one.
@@ -362,6 +379,20 @@ impl Poll {
 }
 
 impl Server {
+    /// Wait until Discord has the poll's request, and answer a member then.
+    async fn a_reply_takes_the_lane(&self) {
+        let polls = || {
+            let requests = self.discord.requests().into_iter();
+            requests.filter(|request| request.method == "GET").count()
+        };
+        let before = polls();
+        while polls() == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let reply = self.lane.admit_reply().await.expect("take the lane");
+        reply.complete(None).await.expect("give the lane back");
+    }
+
     /// One run of the scheduler, with the poll's answer at `step`, and one after it. Gives back
     /// how many reminders went out before the answer and after it, or `None` if the run has
     /// fewer steps. The poll can't be used again after that.
@@ -405,26 +436,37 @@ impl Server {
             self.discord_now_lists(json!([]));
         }
         lane.after.step.choose(usize::from(answer.poll_is_slow));
-        lane.before.go.notify_one();
+        lane.before.go_on();
         let mut polled = None;
-        tokio::select! {
-            result = &mut poll => polled = Some(result),
-            () = lane.after.stopped.notified() => {}
+        if answer.poll_lost_the_lane {
+            let late = Duration::from_millis(100);
+            let list = self.events.lock().expect("event list").clone();
+            self.discord_now_answers(list.delayed(late));
+            tokio::select! {
+                result = &mut poll => panic!("the answer was not late: {result:?}"),
+                () = self.a_reply_takes_the_lane() => {}
+            }
+        } else {
+            tokio::select! {
+                result = &mut poll => polled = Some(result),
+                () = lane.after.stopped.notified() => {}
+            }
         }
         self.lane_is_free_again().await;
         // The bot learns nothing from any later read.
         self.discord_now_answers(ScriptedResponse::status(NO_ANSWER));
         let answered = self.reminders();
-        stop.go.notify_one();
+        stop.go_on();
         run.await;
         self.scheduler_runs().await;
         let after = self.reminders() - answered;
         if polled.is_none() {
-            lane.after.go.notify_one();
+            lane.after.go_on();
             polled = Some(poll.await);
         }
+        // A read has six seconds. A slow poll can have used them up here, after its answer.
         assert!(
-            answer.can_be_saved || polled == Some(Err(ErrorClass::Database)),
+            answer.can_be_saved || answer.poll_is_slow || polled == Some(Err(ErrorClass::Database)),
             "{polled:?}"
         );
         Some([answered - before, after])
@@ -473,21 +515,17 @@ async fn answer_before_every_step(answer: Answer) -> Vec<String> {
 }
 
 async fn answers_before_every_step(event_is_gone: bool) {
-    let cases = [
-        (false, false, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, false),
-        (false, false, true),
-    ];
-    let cases = cases.map(|(can_be_saved, poll_waited, poll_is_slow)| {
-        tokio::spawn(answer_before_every_step(Answer {
-            event_is_gone,
-            can_be_saved,
-            poll_waited,
-            poll_is_slow,
-        }))
-    });
+    let answer = Answer {
+        event_is_gone,
+        ..Answer::default()
+    };
+    let mut cases = [answer; 6];
+    cases[1].poll_waited = true;
+    cases[2].can_be_saved = true;
+    (cases[3].can_be_saved, cases[3].poll_waited) = (true, true);
+    cases[4].poll_is_slow = true;
+    cases[5].poll_lost_the_lane = true;
+    let cases = cases.map(|answer| tokio::spawn(answer_before_every_step(answer)));
     let mut wrong = Vec::new();
     for case in cases {
         wrong.extend(case.await.expect("steps of a run"));
@@ -497,8 +535,8 @@ async fn answers_before_every_step(event_is_gone: bool) {
 
 /// The poll and the reminder share only the lane, so Discord can answer the poll before any
 /// step of a run: while the reminder waits for the database or for the lane, and right before
-/// the message goes out. An event that is gone can come back, so only an answer after the claim
-/// may use up its attempt.
+/// the message goes out. If the poll lost the lane, the reminder has to wait for the answer. An
+/// event that is gone can come back, so only an answer after the claim may use up its attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_reminder_goes_out_after_the_poll_learns_that_the_event_is_gone() {
     answers_before_every_step(true).await;
@@ -507,6 +545,30 @@ async fn no_reminder_goes_out_after_the_poll_learns_that_the_event_is_gone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_reminder_goes_out_once_when_the_poll_still_lists_the_event() {
     answers_before_every_step(false).await;
+}
+
+/// A member presses a button while the poll waits for Discord. The reply takes the lane from the
+/// poll and gives it back, so the lane is free before the answer is there. There is no later run
+/// before this event starts, so the reminder waits for the answer.
+#[tokio::test]
+async fn the_last_run_waits_for_the_answer_to_a_poll_that_lost_the_lane() {
+    for still_listed in [true, false] {
+        let Some(server) = Server::with_due_event(GUILD).await else {
+            return;
+        };
+        let mut list = server.has_events(&[(EVENT, 10_000)]).await;
+        if !still_listed {
+            list = json!([]);
+        }
+        let late = Duration::from_millis(300);
+        server.discord_now_answers(ScriptedResponse::json(200, list).delayed(late));
+        tokio::join!(server.poll_runs(), async {
+            server.a_reply_takes_the_lane().await;
+            server.scheduler_runs().await;
+        });
+        assert_eq!(server.reminders(), usize::from(still_listed));
+        server.close().await;
+    }
 }
 
 /// The scheduler stops waiting for a slow answer, and a shutdown or a timeout can cancel a
@@ -545,16 +607,17 @@ async fn no_reminder_goes_out_after_the_start() {
             .expect("the message asks for the lane");
         assert_eq!(server.attempts().await.len(), 2, "the reminder is claimed");
         tokio::time::sleep(Duration::from_secs(3)).await;
-        lane.before.go.notify_one();
+        lane.before.go_on();
     });
     assert_eq!(server.reminders(), 0);
     server.close().await;
 }
 
-/// The system clock can be set back between two reads. The list that was asked for later is
-/// still the newer one, and a list that was asked for earlier can't replace it.
+/// The system clock can be set back or forward between two reads. The list that was asked for
+/// later is still the newer one. A list that was asked for earlier can't replace it, neither in
+/// memory nor in the database.
 #[test]
-fn a_clock_that_is_set_back_does_not_bring_back_an_older_list() {
+fn a_changed_clock_does_not_bring_back_an_older_list() {
     let listed = ScheduledEvent {
         id: EVENT.to_owned(),
         name: "Games night".to_owned(),
@@ -567,12 +630,17 @@ fn a_clock_that_is_set_back_does_not_bring_back_an_older_list() {
     let start = (listed.id.clone(), listed.starts_at.clone());
     let newest = NewestEvents::default();
     let sent_at = tokio::time::Instant::now();
-    let stored = newest.learn_at(sent_at, 1_798_480_000_000, std::slice::from_ref(&listed));
+    let list = std::slice::from_ref(&listed);
+    let stored = newest.learn_at(sent_at, 1_798_480_000_000, list);
+    let stored = stored.expect("the first list");
     assert!(newest.agrees_with(&start, &stored));
 
     let later = newest.learn_at(sent_at + Duration::from_secs(60), 1_798_476_460_000, &[]);
+    let later = later.expect("a newer list");
     assert!(later > stored, "{later} is not after {stored}");
     assert!(!newest.agrees_with(&start, &stored));
-    newest.learn_at(sent_at, 1_798_480_000_000, &[listed]);
-    assert!(!newest.agrees_with(&start, &stored));
+    for read_at in [1_798_480_000_000, 1_798_500_000_000] {
+        assert_eq!(newest.learn_at(sent_at, read_at, list), None, "to save");
+        assert!(!newest.agrees_with(&start, &stored));
+    }
 }

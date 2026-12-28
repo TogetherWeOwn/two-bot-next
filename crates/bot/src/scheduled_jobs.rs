@@ -14,7 +14,14 @@
 //! outcomes only, never the body), including when recording or re-queuing the
 //! occurrence fails. An audit-write failure is logged and fails the tick.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -159,17 +166,19 @@ async fn reminders_ready(
     // Set before the read, so a run that is cancelled during the read counts as failed.
     *unread = due.iter().map(|(event, _)| event.clone()).collect();
     let read = read_events(&context.rest, guild, newest);
-    let Ok(Ok((read_at, events))) = tokio::time::timeout(EVENT_REFRESH_TIMEOUT, read).await else {
+    let Ok(Ok(read)) = tokio::time::timeout(EVENT_REFRESH_TIMEOUT, read).await else {
         tracing::warn!("events not refreshed; the reminder uses the stored event");
         return Ok(open());
     };
     unread.clear();
-    let save = save_events(pool, guild, shutdown, &read_at, &events);
-    if !matches!(
-        tokio::time::timeout(EVENT_REFRESH_TIMEOUT, save).await,
-        Ok(Ok(()))
-    ) {
-        tracing::warn!("events not saved; the reminder still follows Discord's answer");
+    if let Some((read_at, events)) = read {
+        let save = save_events(pool, guild, shutdown, &read_at, &events);
+        if !matches!(
+            tokio::time::timeout(EVENT_REFRESH_TIMEOUT, save).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!("events not saved; the reminder still follows Discord's answer");
+        }
     }
     Ok(newest.scheduled())
 }
@@ -339,6 +348,52 @@ async fn run_schedule_phase(
     audit_failed.then_some(ErrorClass::Database)
 }
 
+/// What Discord's newest event list says about one event.
+#[derive(Clone)]
+struct NewestAnswer {
+    newest: NewestEvents,
+    event: EventStart,
+    /// When the stored event was read.
+    read_at: String,
+    missing: Arc<AtomicBool>,
+}
+
+impl NewestAnswer {
+    fn about(
+        event: &two_bot_core::event_reminder_store::EventReminder,
+        newest: &NewestEvents,
+    ) -> Self {
+        Self {
+            newest: newest.clone(),
+            event: (event.event_id.clone(), event.starts_at.clone()),
+            read_at: event.read_at.clone(),
+            missing: Arc::default(),
+        }
+    }
+
+    fn has_the_event(&self) -> bool {
+        self.newest.agrees_with(&self.event, &self.read_at)
+    }
+
+    /// False as long as Discord still has to answer a request for the list, because that answer
+    /// can say that the event is gone. The send lane alone does not rule that out: a reply to a
+    /// member can take it from the read.
+    fn allows_the_reminder(&self) -> bool {
+        let missing = self.newest.has_open_read();
+        self.missing.store(missing, Ordering::SeqCst);
+        !missing && self.has_the_event()
+    }
+
+    /// Whether the last refusal came only from a missing answer. If so, wait for the answer.
+    async fn was_missing(&self) -> bool {
+        let missing = self.missing.swap(false, Ordering::SeqCst);
+        if missing {
+            self.newest.every_read_is_answered().await;
+        }
+        missing
+    }
+}
+
 /// Event reminders share this supervised, activation-fenced ticker, but are
 /// optional effects with one attempt per event start. Never recycle their
 /// pre-wire audit fence for a start that can still come due, including after a
@@ -347,7 +402,8 @@ async fn run_schedule_phase(
 ///
 /// The reminder can wait for the lane, the claim and its turn, and Discord can answer the poll
 /// in the meantime. So its newest list is asked again before the claim is saved, and once more
-/// when the message has the lane. No reminder goes out after the start.
+/// when the message has the lane. If Discord still has to answer a request for the list, the
+/// reminder waits for that answer first. No reminder goes out after the start.
 async fn remind_event_attendees(
     pool: &PgPool,
     rest: &ActionExecutor,
@@ -365,27 +421,32 @@ async fn remind_event_attendees(
         .map_err(reminder_database)?;
     for event in due {
         let start = parse_iso_ms(&event.starts_at);
-        let left = start.unwrap_or_default().saturating_sub(clock());
-        // A busy lane can reopen before the event but after its last run.
-        let ready = if (1..=LAST_RUN_LEAD_MS).contains(&left) {
-            rest.wait_for_send_lane(Duration::from_millis(left)).await
-        } else {
-            rest.send_lane_is_free().await
+        let newest = NewestAnswer::about(&event, newest);
+        let claimed = loop {
+            let left = start.unwrap_or_default().saturating_sub(clock());
+            // A busy lane can reopen before the event but after its last run.
+            let ready = if (1..=LAST_RUN_LEAD_MS).contains(&left) {
+                rest.wait_for_send_lane(Duration::from_millis(left)).await
+            } else {
+                rest.send_lane_is_free().await
+            };
+            if !ready {
+                tracing::warn!("event reminder waits for the send lane");
+                break false;
+            }
+            let allows = || newest.allows_the_reminder();
+            if begin_event_reminder_delivery_if(pool, guild, &event, clock, &allows)
+                .await
+                .map_err(reminder_database)?
+            {
+                break true;
+            }
+            if !newest.was_missing().await {
+                break false;
+            }
         };
-        if !ready {
-            tracing::warn!("event reminder waits for the send lane");
+        if !claimed {
             // This event may be out of time while a later one is not.
-            continue;
-        }
-        let still_listed = {
-            let (newest, read_at) = (newest.clone(), event.read_at.clone());
-            let event = (event.event_id.clone(), event.starts_at.clone());
-            move || newest.agrees_with(&event, &read_at)
-        };
-        if !begin_event_reminder_delivery_if(pool, guild, &event, clock, &still_listed)
-            .await
-            .map_err(reminder_database)?
-        {
             continue;
         }
         let now = clock();
@@ -395,14 +456,19 @@ async fn remind_event_attendees(
             let left = start.unwrap_or_default().saturating_sub(now);
             let starts = tokio::time::Instant::now() + Duration::from_millis(left);
             let has_started = move || tokio::time::Instant::now() >= starts;
-            let is_listed = still_listed.clone();
-            match rest
-                .sending_if(move || !has_started() && is_listed())
-                .post_message_confirmed(&event.channel_id, &content, &random_nonce())
-                .await
-            {
+            let sent = loop {
+                let answer = newest.clone();
+                let sent = rest
+                    .sending_if(move || !has_started() && answer.allows_the_reminder())
+                    .post_message_confirmed(&event.channel_id, &content, &random_nonce())
+                    .await;
+                if sent.is_ok() || !newest.was_missing().await {
+                    break sent;
+                }
+            };
+            match sent {
                 Ok(_) => ("posted", None),
-                Err(error) if error.is_admission_blocked() && !still_listed() => {
+                Err(error) if error.is_admission_blocked() && !newest.has_the_event() => {
                     ("failed", Some("event_cancelled_or_moved"))
                 }
                 Err(error) if error.is_admission_blocked() && has_started() => {

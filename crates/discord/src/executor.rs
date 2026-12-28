@@ -388,15 +388,17 @@ impl std::fmt::Debug for Wanted {
     }
 }
 
-type Hear = dyn Fn(&[u8], Instant) + Send + Sync;
+/// Gets the body of an answer. See [`ActionExecutor::hearing`].
+pub type Listener = Box<dyn FnOnce(&[u8]) + Send>;
 
-/// See [`ActionExecutor::hearing`].
+type ListenerFor = dyn Fn(Instant) -> Listener + Send + Sync;
+
 #[derive(Clone)]
-struct Heard(Arc<Hear>);
+struct Listeners(Arc<ListenerFor>);
 
-impl std::fmt::Debug for Heard {
+impl std::fmt::Debug for Listeners {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Heard")
+        f.write_str("Listeners")
     }
 }
 
@@ -1176,7 +1178,7 @@ impl HyperTransport {
         deadline: Option<Instant>,
         policy: AttemptPolicy,
         dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
-        heard: Option<Heard>,
+        listeners: Option<Listeners>,
     ) -> Result<(RawResponse, SendInfo), String> {
         if self.admission.is_some() && request.method() == Method::Get {
             let transport = self.clone();
@@ -1193,7 +1195,7 @@ impl HyperTransport {
                         Some(deadline),
                         policy,
                         dispatched,
-                        heard,
+                        listeners,
                     ),
                 )
                 .await
@@ -1209,7 +1211,7 @@ impl HyperTransport {
                 .await
                 .map_err(|_| "Discord read owner unavailable".to_owned())?;
         }
-        self.send_request_inner(request, deadline, policy, dispatched, heard)
+        self.send_request_inner(request, deadline, policy, dispatched, listeners)
             .await
     }
 
@@ -1219,12 +1221,15 @@ impl HyperTransport {
         deadline: Option<tokio::time::Instant>,
         policy: AttemptPolicy,
         dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
-        heard: Option<Heard>,
+        listeners: Option<Listeners>,
     ) -> Result<(RawResponse, SendInfo), String> {
         let mut started_at = None;
+        let mut listener = None;
         let headers = self
             .send_request_headers_with_admission(request, deadline, false, None, policy, || {
-                started_at = Some(Instant::now());
+                let now = Instant::now();
+                started_at = Some(now);
+                listener = listeners.map(|Listeners(listener_for)| listener_for(now));
                 if let Some(flag) = &dispatched {
                     flag.store(true, std::sync::atomic::Ordering::Release);
                 }
@@ -1233,8 +1238,8 @@ impl HyperTransport {
             .map_err(|error| error.to_string())?;
         let started_at = started_at.expect("received headers after dispatch");
         let hear = |res: &RawResponse| {
-            if let Some(Heard(heard)) = heard.filter(|_| (200..=299).contains(&res.status)) {
-                heard(&res.body, started_at);
+            if let Some(listener) = listener.filter(|_| (200..=299).contains(&res.status)) {
+                listener(&res.body);
             }
         };
         let (response, global) = headers.collect_with(deadline, hear).await?;
@@ -1564,7 +1569,7 @@ pub struct ActionExecutor {
     start_by: Option<Instant>,
     wanted: Option<Wanted>,
     dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
-    heard: Option<Heard>,
+    listeners: Option<Listeners>,
     /// See [`ActionExecutor::self_roles_waiting_until`].
     self_roles_wait_until: Option<Instant>,
 }
@@ -1733,7 +1738,7 @@ impl ActionExecutor {
             start_by: None,
             wanted: None,
             dispatched: None,
-            heard: None,
+            listeners: None,
             self_roles_wait_until: None,
             inner: Arc::new(ExecutorInner {
                 transport,
@@ -1776,11 +1781,12 @@ impl ActionExecutor {
     }
 
     /// For a call that Discord's answer to another one can make unwanted. Pacing, a lookup or
-    /// the database can delay an attempt, so `wanted` is asked once it has the send lane: from
-    /// then on, no other call can get an answer before it is sent. `wanted` knows the earlier
-    /// answers if they came through [`Self::hearing`]. If the attempt is no longer wanted, it
-    /// gives the lane back, sends nothing and fails as if the lane was taken. This replaces
-    /// [`Self::starting_by`]. Calls that retry on their own ignore it.
+    /// the database can delay an attempt, so `wanted` is asked once it has the send lane. From
+    /// then on, no other call can start before it is sent. But a read that lost the lane to a
+    /// reply can still get its answer, so `wanted` has to know about it: see [`Self::hearing`].
+    /// If the attempt is not wanted, it gives the lane back, sends nothing and fails as if the
+    /// lane was taken. This replaces [`Self::starting_by`]. Calls that retry on their own
+    /// ignore it.
     #[must_use]
     pub fn sending_if(&self, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Self {
         Self {
@@ -1789,13 +1795,18 @@ impl ActionExecutor {
         }
     }
 
-    /// For a read whose answer decides about other calls. `heard` gets the body of each
-    /// successful answer and when its request was sent, before the read gives the send lane
-    /// back. So no later call can start without it, also when nobody waits for the read anymore.
+    /// For a read whose answer decides about other calls. `listener_for` makes a listener each
+    /// time a request is about to be sent, with that time. The listener gets the body of a
+    /// successful answer, before the read gives the send lane back and also when nobody waits
+    /// for the read anymore. Without such an answer it is dropped once the request is over. As
+    /// long as it exists, Discord can still answer, even if a reply took the lane from the read.
     #[must_use]
-    pub fn hearing(&self, heard: impl Fn(&[u8], Instant) + Send + Sync + 'static) -> Self {
+    pub fn hearing(
+        &self,
+        listener_for: impl Fn(Instant) -> Listener + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            heard: Some(Heard(Arc::new(heard))),
+            listeners: Some(Listeners(Arc::new(listener_for))),
             ..self.clone()
         }
     }
@@ -2010,7 +2021,7 @@ impl ActionExecutor {
                     Some(deadline),
                     policy,
                     self.dispatched.clone(),
-                    self.heard.clone(),
+                    self.listeners.clone(),
                 )
                 .await
                 .map_err(|detail| {
