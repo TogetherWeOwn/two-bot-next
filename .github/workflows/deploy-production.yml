@@ -18,6 +18,9 @@ jobs:
     if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # For the Cloudflare token of the live release check.
+    environment:
+      name: production
     permissions:
       actions: read
       checks: read
@@ -43,8 +46,10 @@ jobs:
       - name: Check the migrations against the live release
         env:
           GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          releases=$(bash .github/scripts/live-release.sh)
+          releases=$(bash .github/scripts/live-release.sh two-bot-next-production)
           for live in $releases; do
             python3 scripts/check_migration_rollback_safe.py --base "$live"
           done
