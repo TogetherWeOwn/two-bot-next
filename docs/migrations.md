@@ -173,9 +173,12 @@ exist yet, so a new view or function needs `IF to_regnamespace('web_v1') IS NOT 
 ## Existing migration changes
 
 Prefer an **additive new migration**, especially after a migration has shipped.
-Do not remove, rename or renumber existing files. If an exceptional edit is
-necessary before rollout, intentionally replace that file's `sha256` **and** its
-`justification` with a fresh explanation of the specific edit and why it is safe.
+Do not remove, rename or renumber existing files. An added or changed migration
+needs a justification that no entry of the baseline lock has. Several new files
+may share a fresh one. When [a deploy stops on a drop](production-deploy.md),
+postpone the drop in that file and keep the rest. If an exceptional edit is necessary before
+rollout, intentionally replace that file's `sha256` **and** its `justification`
+with a fresh explanation of the specific edit and why it is safe.
 An unchanged justification (including whitespace-only changes) fails the
 baseline comparison even when the checksum has been regenerated.
 

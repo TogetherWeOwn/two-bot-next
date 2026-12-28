@@ -108,7 +108,7 @@ fn boot_with_token(token: &str, pairs: &[(&str, &str)]) -> (Result<(), RoomHttpE
     for (key, value) in pairs {
         std::env::set_var(key, value);
     }
-    let start = capture.text().len();
+    let mark = capture.mark();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -119,7 +119,7 @@ fn boot_with_token(token: &str, pairs: &[(&str, &str)]) -> (Result<(), RoomHttpE
         .expect("a lazy pool needs no database connection");
     let result =
         build_production_runtime(token, pool, AutomodPolicy::default(), || None).map(|_| ());
-    let logged = capture.text()[start..].to_owned();
+    let logged = mark.text();
     for (key, value) in prior {
         match value {
             Some(value) => std::env::set_var(key, value),

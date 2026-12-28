@@ -37,18 +37,9 @@ class DeployProduction(unittest.TestCase):
         self.workflow = load("deploy-production.yml")
         self.deploy = self.workflow["jobs"]["deploy"]
 
-    def test_runs_on_push_to_main_and_manual_redeploy_only(self):
+    def test_starts_by_hand_only(self):
         triggers = self.workflow["on"]
-        self.assertEqual(set(triggers), {"push", "workflow_dispatch"})
-        self.assertEqual(triggers["push"], {"branches": ["main"], "paths-ignore": [
-            "crates/*/tests/**",
-            ".github/workflows/deploy-production.yml",
-            "docs/production-deploy.md",
-            "scripts/ci/test_workflows.py",
-            "scripts/test-deploy-production.py",
-            "wrangler/scripts/music-deploy.py",
-            "wrangler/scripts/test-music-deploy.py",
-        ]})
+        self.assertEqual(set(triggers), {"workflow_dispatch"})
         self.assertFalse((triggers["workflow_dispatch"] or {}).get("inputs"), "no SHA or rollback inputs")
 
     def test_serializes_without_cancelling_a_running_deploy(self):
@@ -64,7 +55,7 @@ class DeployProduction(unittest.TestCase):
     def test_posts_the_deploy_status_last(self):
         step = self.deploy["steps"][-1]
         self.assertIn("deploy / production", step["with"]["script"])
-        self.assertEqual(step["if"], "always()")
+        self.assertEqual(step["if"], "always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'")
         self.assertEqual(self.deploy["permissions"]["statuses"], "write")
 
     def test_no_manual_gate_or_input_survives(self):
@@ -87,56 +78,15 @@ class DeployProduction(unittest.TestCase):
     def test_migrations_apply_before_the_deploy_job(self):
         jobs = self.workflow["jobs"]
         self.assertIn("migrate_apply", jobs["deploy"]["needs"])
-        self.assertEqual(jobs["migrate_apply"]["needs"], "migrate_plan")
+        self.assertEqual(jobs["migrate_apply"]["needs"], ["changes", "migrate_plan", "live_check"])
         self.assertEqual(jobs["migrate_plan"]["environment"], {"name": "production-migrate-plan"})
         self.assertEqual(jobs["migrate_apply"]["environment"], {"name": "production-migrate-apply"})
 
-    def test_a_rerun_of_an_older_push_refuses_before_anything_runs(self):
+    def test_a_rerun_checks_its_commit_before_anything_runs(self):
         checkout, check = self.deploy["steps"][:2]
         self.assertIn("actions/checkout@", checkout["uses"])
-        self.assertEqual(check.get("if"), "github.run_attempt != '1'")
-        source, test, path = "crates/a/src/lib.rs", "crates/a/tests/it.rs", ".github/workflows/deploy-production.yml"
-        workflow = (ROOT / path).read_text()
-        entry = "      - crates/*/tests/**\n"
-        for case, merges, passes in (
-            ("nothing merged", [], True),
-            ("tests and this workflow", [{test: "b"}, {path: workflow + "# b\n"}], True),
-            ("a file that steers a Music release", [{"wrangler/scripts/music-deploy.py": "b"}], True),
-            ("a file that the same merge starts to ignore",
-             [{path: workflow.replace(entry, entry + "      - docs/new.md\n"), "docs/new.md": "b"}], True),
-            ("a test that the same merge stops ignoring", [{path: workflow.replace(entry, ""), test: "b"}], False),
-            ("another script", [{"wrangler/scripts/build.py": "b"}], False),
-            ("source", [{source: "b"}], False),
-            ("source, then tests", [{source: "b"}, {test: "b"}], False),
-            ("a unit test file", [{"crates/a/src/lib_tests.rs": "b"}], False),
-            ("source moved into tests", [{source: None, "crates/a/tests/lib.rs": "a"}], False),
-            ("main cannot be read", None, False),
-        ):
-            with self.subTest(case), tempfile.TemporaryDirectory() as temp:
-                origin, clone = Path(temp, "origin"), Path(temp, "clone")
-                env = {"PATH": os.environ["PATH"], "HOME": temp, "GIT_CONFIG_COUNT": "1",
-                       "GIT_CONFIG_KEY_0": f"url.file://{origin}.insteadOf",
-                       "GIT_CONFIG_VALUE_0": "https://github.com/owner/repo", "GITHUB_REPOSITORY": "owner/repo"}
-
-                def git(*args, cwd=origin):
-                    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args],
-                                          cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
-
-                origin.mkdir()
-                git("init", "-qb", "main")
-                for index, files in enumerate([{source: "a", test: "a", path: workflow}, *(merges or [])]):
-                    for name, text in files.items():
-                        (origin / name).parent.mkdir(parents=True, exist_ok=True)
-                        (origin / name).unlink() if text is None else (origin / name).write_text(text)
-                    git("add", "-A")
-                    git("commit", "-qm", "merge")
-                    if index == 0:
-                        env["SHA"] = git("rev-parse", "HEAD")
-                        git("clone", "-q", "--depth=1", f"file://{origin}", str(clone), cwd=temp)
-                if merges is None:
-                    shutil.rmtree(origin)
-                result = subprocess.run(["bash", "-c", check["run"]], cwd=clone, env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+        self.assertEqual(check.get("if"), "needs.changes.outputs.attempt != github.run_attempt")
+        self.assertEqual(check["run"], "bash .github/scripts/release-gate.sh")
 
     def test_deploys_never_restore_caches_from_pull_request_checks(self):
         for name, job in self.workflow["jobs"].items():

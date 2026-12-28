@@ -1930,7 +1930,7 @@ async fn events_behind_the_answer(crowd: u64) {
 #[tokio::test]
 async fn a_press_behind_a_late_answer_is_still_answered() {
     let down = Down::alone().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     down.log_checkpoints().await;
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
@@ -1972,7 +1972,7 @@ async fn a_press_behind_a_late_answer_is_still_answered() {
     tokio::time::resume();
     memory.recovered().await;
     assert_eq!(down.lost().await, [615, 616, 626].map(member));
-    assert!(logs.text().contains("skipped=3 unread=false"));
+    assert!(mark.text().contains("skipped=3 unread=false"));
     down.finish(bot, &memory, 0..=0, Choice::Routed, "late answer")
         .await;
 }
@@ -2308,7 +2308,7 @@ async fn a_press_that_waited_uses_the_lane_only_until_discord_forgets_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_skipped_return_does_not_hold_a_later_purge() {
     let down = Down::alone().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     let memory = Memory::cold(&down.db);
     // The last thing the bot saved of both servers is that it left them.
     for id in [HOME, OTHER] {
@@ -2360,7 +2360,7 @@ async fn a_skipped_return_does_not_hold_a_later_purge() {
         }
     );
     assert_eq!(watch.into_inner(), 0, "the bot was never out of either");
-    assert!(logs.text().contains("skipped=2 unread=false"));
+    assert!(mark.text().contains("skipped=2 unread=false"));
     assert_eq!(queued().await, [""; 0], "the new session's returns count");
     assert!(out().is_empty(), "the bot is in both");
 
@@ -2383,7 +2383,7 @@ async fn a_skipped_return_does_not_hold_a_later_purge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_connection_does_not_postpone_the_new_session() {
     let down = Down::alone().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     down.log_checkpoints().await;
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
@@ -2398,9 +2398,9 @@ async fn a_silent_connection_does_not_postpone_the_new_session() {
     memory.recovered().await;
     assert!(saved.elapsed() < Duration::from_secs(5), "{saved:?}");
     assert_eq!(down.lost().await, [member(616)]);
-    assert!(logs.text().contains("skipped=0 unread=true"));
+    assert!(mark.text().contains("skipped=0 unread=true"));
     let opened = down.discord.see(|world| *world.opened_at.last().unwrap());
-    let text = logs.text();
+    let text = mark.text();
     let unobserved = text.lines().filter_map(|line| {
         let (_, rest) = line.split_once("unobserved_ms=")?;
         rest.split(' ').next()?.parse().ok()
@@ -2420,7 +2420,7 @@ async fn a_silent_connection_does_not_postpone_the_new_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_that_do_not_fit_before_the_switch_are_counted() {
     let down = Down::alone().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     down.log_checkpoints().await;
     let memory = Memory::cold(&down.db);
     let (bot, hold) = down.start_with_saves_held(&memory).await;
@@ -2444,7 +2444,7 @@ async fn events_that_do_not_fit_before_the_switch_are_counted() {
     let rest: Vec<String> = (fit..2 * fit).map(|id| member(1_000 + id)).collect();
     assert_eq!(down.lost().await, rest);
     let counted = format!("skipped={fit} unread=false");
-    assert!(logs.text().contains(&counted), "{counted}");
+    assert!(mark.text().contains(&counted), "{counted}");
     down.finish(bot, &memory, 0..=0, Choice::Routed, "too much")
         .await;
 }
@@ -2454,7 +2454,7 @@ async fn events_that_do_not_fit_before_the_switch_are_counted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_between_the_two_sessions_never_arrive() {
     let down = Down::new().await;
-    let logs = crate::tracing_capture::global();
+    let mark = crate::tracing_capture::global().mark();
     down.log_checkpoints().await;
     down.discord.change(|world| world.between_sessions = true);
     let memory = Memory::cold(&down.db);
@@ -2468,7 +2468,7 @@ async fn events_between_the_two_sessions_never_arrive() {
     });
     assert_eq!(down.lost().await, [member(615), member(625)]);
     assert!(!answers(&down.rest).contains_key(&301));
-    assert!(logs.text().contains("gateway_refresh_finished"));
+    assert!(mark.text().contains("gateway_refresh_finished"));
     down.discord.change(|world| {
         world.offered_at.remove(&301);
     });

@@ -1,5 +1,6 @@
 name: production-ownership-status
-on: {workflow_dispatch: null}
+on:
+  workflow_dispatch:
 permissions: {}
 concurrency: {group: production-ownership-status, cancel-in-progress: false}
 jobs:
