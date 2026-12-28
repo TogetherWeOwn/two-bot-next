@@ -2,8 +2,9 @@
 //! What a member sees on an open LFG post when the bot stops between saving a
 //! join or leave and showing it. The two sweeps kill a real process at every
 //! save and every Discord change (`support/crash.rs`). The other tests start
-//! from the saved state such a kill leaves. The last three cover members
-//! who leave the server. Discord is always a fake.
+//! from the saved state such a kill leaves. The later tests cover members
+//! who leave the server and the edge cases around freeing or renewing their
+//! seats. Discord is always a fake.
 
 use std::sync::{
     atomic::{AtomicU16, Ordering},
@@ -586,4 +587,229 @@ async fn returning_member_reselecting_same_role_keeps_their_seat() {
         .unwrap()
         .is_empty());
     bot.finish().await;
+}
+
+/// While an earlier row's Discord edit waits, another group can start and
+/// receive a leave event. The sweep must recheck start time at deletion time
+/// instead of using the batch start time.
+#[tokio::test]
+async fn a_group_that_starts_mid_sweep_keeps_a_late_leavers_seat() {
+    let bot = Fixture::new(Some(CARD)).await;
+    let pool = bot.db.pool();
+    save_join(pool).await;
+    let mut earlier = store::get_lfg(pool, GUILD, POST).await.unwrap().unwrap();
+    earlier.id = "earlier".into();
+    earlier.created_at = JOINED.into();
+    earlier.message_id = Some(CLICK.to_string());
+    store::put_lfg(pool, &earlier, &[], false).await.unwrap();
+    store::close_lfg(pool, GUILD, &earlier.id, BACK)
+        .await
+        .unwrap();
+    let ok = ScriptedResponse::json(200, json!({"id": CARD}));
+    let (rest, gate) = MockRest::start_gated(vec![ok.clone()], ok).await;
+    let executor = governed(pool, rest.origin());
+    let service = LfgInteractions::new(pool.clone());
+    sqlx::query(
+        "UPDATE lfg_posts SET starts_at = now() + make_interval(secs => 0.6) WHERE id = $1",
+    )
+    .bind(POST)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (processed, ()) = tokio::join!(
+        service.sweep_lifecycle(
+            &executor,
+            GUILD,
+            BOT.parse().unwrap(),
+            OffsetDateTime::now_utc(),
+            20,
+        ),
+        async {
+            gate.wait_for_request().await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            server_event(
+                pool,
+                GUILD,
+                "member_leave",
+                MEMBER,
+                &two_bot_core::now_iso(),
+            )
+            .await;
+            gate.release();
+        }
+    );
+    assert_eq!(processed.unwrap(), 2);
+    let seats = store::list_lfg_signups(pool, POST).await.unwrap();
+    rest.shutdown().await;
+    bot.finish().await;
+    assert_eq!(seats.len(), 1);
+}
+
+/// A same-role click made before the member left must not renew the seat,
+/// whether it waited on the runtime lock or arrived with an older snowflake.
+#[tokio::test]
+async fn a_pre_leave_click_does_not_renew_a_departed_seat() {
+    // Case 1: click entered before the leave and waited on the runtime lock.
+    let bot = Fixture::new(Some(CARD)).await;
+    let pool = bot.db.pool();
+    save_join(pool).await;
+    bot.restart(NOW).await;
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("lfg-runtime:{GUILD}:{POST}"))
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let executor = governed(pool, bot.rest.origin());
+    let service = LfgInteractions::new(pool.clone());
+    let click = common::message_id_aged(std::time::Duration::ZERO, 1)
+        .parse()
+        .unwrap();
+    let (reply, ()) = tokio::join!(
+        biased;
+        service.execute(&executor, join(), GUILD, MEMBER, click, BOT.parse().unwrap()),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            server_event(pool, GUILD, "member_leave", MEMBER, &two_bot_core::now_iso()).await;
+            lock.commit().await.unwrap();
+        }
+    );
+    reply.unwrap();
+    bot.restart(NOW).await;
+    bot.restart(Duration::minutes(10)).await;
+    let seats = store::list_lfg_signups(pool, POST).await.unwrap();
+    let at = two_bot_core::now_iso();
+    let seat = |u| store::signup_lfg(pool, GUILD, POST, "tank", u, &at);
+    seat(STAFF).await.unwrap();
+    let result = seat("newcomer").await.unwrap();
+    bot.finish().await;
+    assert!(
+        seats.iter().all(|s| s.joined_at == JOINED),
+        "pre-leave click renewed a departed seat, newcomer got {result:?}"
+    );
+    assert_eq!(result, SignupOutcome::Joined);
+
+    // Case 2: real snowflake created before the leave, arriving without lock wait.
+    let bot = Fixture::new(Some(CARD)).await;
+    let pool = bot.db.pool();
+    save_join(pool).await;
+    bot.restart(NOW).await;
+    let left_at = lfg::iso_millis_utc(OffsetDateTime::now_utc() - Duration::seconds(10));
+    server_event(pool, GUILD, "member_leave", MEMBER, &left_at).await;
+    let executor = governed(pool, bot.rest.origin());
+    let service = LfgInteractions::new(pool.clone());
+    let delayed = common::message_id_aged(std::time::Duration::from_secs(20), 2)
+        .parse()
+        .unwrap();
+    let reply = service
+        .execute(
+            &executor,
+            join(),
+            GUILD,
+            MEMBER,
+            delayed,
+            BOT.parse().unwrap(),
+        )
+        .await;
+    assert_eq!(reply.unwrap(), "LFG joined.");
+    assert_eq!(
+        store::list_lfg_signups(pool, POST).await.unwrap()[0].joined_at,
+        JOINED
+    );
+    assert!(!bot.pending().await);
+    bot.restart(NOW).await;
+    assert!(store::list_lfg_signups(pool, POST)
+        .await
+        .unwrap()
+        .is_empty());
+    bot.finish().await;
+}
+
+/// Renewing joined_at reorders a crowded roster card. If the immediate edit
+/// fails, the durable refresh flag must stay armed so the next sweep repairs it.
+#[tokio::test]
+async fn a_renewed_seat_whose_edit_fails_is_repaired_on_the_next_sweep() {
+    let bot = Fixture::new(Some(CARD)).await;
+    let pool = bot.db.pool();
+    sqlx::query("UPDATE lfg_roles SET slots = 99")
+        .execute(pool)
+        .await
+        .unwrap();
+    save_join(pool).await;
+    for i in 1..91 {
+        store::signup_lfg(pool, GUILD, POST, "tank", &(CLICK + i).to_string(), LEFT)
+            .await
+            .unwrap();
+    }
+    let old = bot.restart(NOW).await;
+    assert_open_with_member(&old);
+    server_event(pool, GUILD, "member_leave", MEMBER, BACK).await;
+    bot.answer_edits_with(403);
+    let executor = governed(pool, bot.rest.origin());
+    let reply = LfgInteractions::new(pool.clone())
+        .execute(
+            &executor,
+            join(),
+            GUILD,
+            MEMBER,
+            CLICK,
+            BOT.parse().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(reply.contains("refresh failed"));
+    assert!(bot.pending().await);
+    let target = bot.edits().pop().unwrap();
+    free_send_lane(pool).await;
+    bot.answer_edits_with(200);
+    let retry = bot.restart(Duration::days(1)).await;
+    let visible = |v: &Value| v["content"].as_str().unwrap().contains(MEMBER);
+    assert_eq!(retry.len(), 1);
+    assert_eq!(visible(&retry[0]), visible(&target));
+    assert!(!bot.pending().await);
+    bot.finish().await;
+}
+
+/// Recovering an unexpired orphan post must free departed seats before editing
+/// the recovered message so the card shows the open slot immediately.
+#[tokio::test]
+async fn recovering_an_orphan_post_frees_departed_seats_before_refreshing() {
+    let bot = Fixture::new(None).await;
+    let pool = bot.db.pool();
+    sqlx::query(
+        "UPDATE lfg_posts
+         SET created_at = now() - make_interval(mins => 6),
+             starts_at = now() + make_interval(secs => 30)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let seat = |u, t| store::signup_lfg(pool, GUILD, POST, "tank", u, t);
+    let joined_at = lfg::iso_millis_utc(OffsetDateTime::now_utc() - Duration::minutes(3));
+    seat(MEMBER, &joined_at).await.unwrap();
+    seat(STAFF, &joined_at).await.unwrap();
+    server_event(
+        pool,
+        GUILD,
+        "member_leave",
+        MEMBER,
+        &two_bot_core::now_iso(),
+    )
+    .await;
+    let edits = bot.restart(NOW).await;
+    assert_eq!(
+        edits[0]["components"][0]["components"][0]["options"][0]["label"],
+        "Tank (1/2)"
+    );
+    assert!(!edits[0]["content"].as_str().unwrap().contains(MEMBER));
+    let next = seat("newcomer", &two_bot_core::now_iso()).await.unwrap();
+    bot.restart(Duration::minutes(1)).await;
+    let held = store::list_lfg_signups(pool, POST)
+        .await
+        .unwrap()
+        .iter()
+        .any(|s| s.user_id == MEMBER);
+    bot.finish().await;
+    assert_eq!(next, SignupOutcome::Joined);
+    assert!(!held);
 }

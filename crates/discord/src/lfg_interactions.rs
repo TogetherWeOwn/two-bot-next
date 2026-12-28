@@ -116,6 +116,24 @@ impl Drop for Admission<'_> {
     }
 }
 
+/// When the member clicked. A queued interaction can wait on admission or the
+/// post lock while the member leaves, so a post-lock clock would misread a
+/// pre-leave click as a return. Discord encodes the click time in the
+/// interaction id and accepts answers for 15 minutes; older or future
+/// synthetic ids fall back to when this call entered.
+fn interaction_clicked_at(
+    interaction_id: u64,
+    received_at: time::OffsetDateTime,
+) -> time::OffsetDateTime {
+    let clicked_ms = (interaction_id >> 22) + 1_420_070_400_000;
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(clicked_ms) * 1_000_000)
+        .ok()
+        .filter(|clicked| {
+            *clicked <= received_at && received_at - *clicked < time::Duration::minutes(15)
+        })
+        .unwrap_or(received_at)
+}
+
 impl LfgInteractions {
     pub fn new(pool: sqlx::PgPool) -> Self {
         Self {
@@ -216,6 +234,7 @@ impl LfgInteractions {
         bot_user_id: u64,
         pilot: Option<PilotPostScope<'_>>,
     ) -> Result<String, LfgError> {
+        let received_at = time::OffsetDateTime::now_utc();
         if let LfgRequest::Preview {
             title,
             starts_at,
@@ -584,10 +603,16 @@ impl LfgInteractions {
                         }) {
                             "started".to_owned()
                         } else {
-                            store::signup_lfg(&self.pool, guild_id, &id, &role_key, actor_id, &at)
-                                .await?
-                                .as_str()
-                                .to_owned()
+                            let clicked = lfg::iso_millis_utc(interaction_clicked_at(
+                                interaction_id,
+                                received_at,
+                            ));
+                            store::signup_lfg(
+                                &self.pool, guild_id, &id, &role_key, actor_id, &clicked,
+                            )
+                            .await?
+                            .as_str()
+                            .to_owned()
                         }
                     }
                 };
@@ -703,6 +728,7 @@ impl LfgInteractions {
         if bot_user_id == 0 {
             return Err(LfgError::Uncertain);
         }
+        let batch_started = std::time::Instant::now();
         let expired_before = now.saturating_sub(LFG_EXPIRY_GRACE);
         let orphan_before = now.saturating_sub(LFG_ORPHAN_AGE);
         let candidates: Vec<(String,)> = sqlx::query_as(
@@ -727,7 +753,7 @@ impl LfgInteractions {
         let mut processed = 0;
         for (id,) in candidates {
             match self
-                .sweep_lifecycle_row(executor, guild_id, bot_user_id, now, &id)
+                .sweep_lifecycle_row(executor, guild_id, bot_user_id, now, batch_started, &id)
                 .await
             {
                 Ok(true) => processed += 1,
@@ -748,6 +774,7 @@ impl LfgInteractions {
         guild_id: &str,
         bot_user_id: u64,
         now: time::OffsetDateTime,
+        batch_started: std::time::Instant,
         id: &str,
     ) -> Result<bool, LfgError> {
         let _admitted = self.admit().await?;
@@ -770,11 +797,17 @@ impl LfgInteractions {
             time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
                 .map_err(|_| LfgError::Invalid("Invalid saved LFG timestamp.".into()))
         };
-        let expired = parse(&post.starts_at)? <= now.saturating_sub(LFG_EXPIRY_GRACE);
+        let current_now = || {
+            let elapsed =
+                time::Duration::try_from(batch_started.elapsed()).unwrap_or(time::Duration::ZERO);
+            now.saturating_add(elapsed)
+        };
+        let row_now = current_now();
+        let expired = parse(&post.starts_at)? <= row_now.saturating_sub(LFG_EXPIRY_GRACE);
         let orphan = post.message_id.is_none()
-            && parse(&post.created_at)? <= now.saturating_sub(LFG_ORPHAN_AGE);
+            && parse(&post.created_at)? <= row_now.saturating_sub(LFG_ORPHAN_AGE);
         if !expired && !orphan {
-            let freed = store::free_departed_lfg_seats(&self.pool, guild_id, id, now).await?;
+            let freed = store::free_departed_lfg_seats(&self.pool, guild_id, id, row_now).await?;
             if freed > 0 {
                 tracing::info!(freed, post_id = %id, "lfg seats freed; members left the server");
             }
@@ -796,8 +829,23 @@ impl LfgInteractions {
                 }
             }
         }
+        let after_recovery = current_now();
+        let expired =
+            expired || parse(&post.starts_at)? <= after_recovery.saturating_sub(LFG_EXPIRY_GRACE);
         if expired || unrecovered {
-            store::close_lfg(&self.pool, guild_id, id, &lfg::iso_millis_utc(now)).await?;
+            store::close_lfg(
+                &self.pool,
+                guild_id,
+                id,
+                &lfg::iso_millis_utc(after_recovery),
+            )
+            .await?;
+        } else {
+            let freed =
+                store::free_departed_lfg_seats(&self.pool, guild_id, id, after_recovery).await?;
+            if freed > 0 {
+                tracing::info!(freed, post_id = %id, "lfg seats freed; members left the server");
+            }
         }
         self.refresh(executor, guild_id, id).await?;
         guard.commit().await?;

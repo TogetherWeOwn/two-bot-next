@@ -580,7 +580,7 @@ pub async fn signup_lfg(
         // when a recorded leave would otherwise free this seat and this click
         // is strictly after that leave, so normal repeat clicks and stale
         // replays leave joined_at, tuple state and queue order untouched.
-        sqlx::query(
+        let renewed = sqlx::query(
             "UPDATE lfg_signups s
              SET joined_at = $3::timestamptz
              FROM members m
@@ -594,7 +594,11 @@ pub async fn signup_lfg(
         .bind(joined_at)
         .bind(guild_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        if renewed > 0 {
+            arm_lfg_message_refresh(&mut tx, id).await?;
+        }
     }
     tx.commit().await?;
     Ok(outcome)
@@ -641,6 +645,10 @@ pub async fn free_departed_lfg_seats(
     now: time::OffsetDateTime,
 ) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("lfg:{guild_id}:{id}"))
+        .execute(&mut *tx)
+        .await?;
     let freed = sqlx::query(
         "DELETE FROM lfg_signups s USING lfg_posts p, members m
          WHERE p.guild_id = $1 AND p.id = $2 AND p.status = 'open' AND p.starts_at > $3
