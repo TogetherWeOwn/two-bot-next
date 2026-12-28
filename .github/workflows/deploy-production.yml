@@ -1,6 +1,7 @@
 name: Deploy production
 
-# A maintainer starts this for the head of main; a merge does not. To undo a change, merge a revert and start it again.
+# A maintainer tags the head of main `production-<UTC time>` and starts this on the tag; a merge does not start it.
+# To undo a change, merge a revert, then tag and start again.
 on:
   workflow_dispatch:
 
@@ -15,7 +16,7 @@ concurrency:
 jobs:
   changes:
     name: Check the release commit
-    if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
+    if: github.repository == 'TogetherWeOwn/two-bot-next' && startsWith(github.ref, 'refs/tags/production-')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -60,7 +61,7 @@ jobs:
       - name: Stop a rerun that skips the release check
         if: needs.changes.outputs.attempt != github.run_attempt
         run: |
-          echo "::error::Use Re-run all jobs, or start a new run from main."
+          echo "::error::Use Re-run all jobs, or tag the head of main and start again."
           exit 1
 
       - name: Checkout
@@ -117,7 +118,7 @@ jobs:
       - name: Stop a rerun that skips the release check
         if: needs.changes.outputs.attempt != github.run_attempt
         run: |
-          echo "::error::Use Re-run all jobs, or start a new run from main."
+          echo "::error::Use Re-run all jobs, or tag the head of main and start again."
           exit 1
 
       - name: Checkout
@@ -170,7 +171,7 @@ jobs:
       - name: Stop a rerun that skips the release check
         if: needs.changes.outputs.attempt != github.run_attempt
         run: |
-          echo "::error::Use Re-run all jobs, or start a new run from main."
+          echo "::error::Use Re-run all jobs, or tag the head of main and start again."
           exit 1
 
       - name: Checkout
@@ -219,7 +220,7 @@ jobs:
     name: Deploy production
     needs: [changes, live_check, migrate_apply]
     if: >-
-      github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main' &&
+      github.repository == 'TogetherWeOwn/two-bot-next' && startsWith(github.ref, 'refs/tags/production-') &&
       !cancelled() && needs.changes.result == 'success' &&
       needs.live_check.result == 'success' &&
       (needs.migrate_apply.result == 'success' || needs.migrate_apply.result == 'skipped')
@@ -432,7 +433,7 @@ jobs:
     name: Roll back production
     needs: deploy
     if: >-
-      always() && github.ref == 'refs/heads/main' &&
+      always() && startsWith(github.ref, 'refs/tags/production-') &&
       (needs.deploy.result == 'failure' || needs.deploy.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 30
