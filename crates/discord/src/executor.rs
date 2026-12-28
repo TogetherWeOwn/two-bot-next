@@ -1131,7 +1131,7 @@ impl HyperTransport {
         request: &Request,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(RawResponse, bool), String> {
-        self.send_request_with_policy(request, deadline, AttemptPolicy::RecoverReady)
+        self.send_request_with_policy(request, deadline, AttemptPolicy::RecoverReady, None)
             .await
             .map(|(response, info)| (response, info.global))
     }
@@ -1141,6 +1141,7 @@ impl HyperTransport {
         request: &Request,
         deadline: Option<Instant>,
         policy: AttemptPolicy,
+        dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<(RawResponse, SendInfo), String> {
         if self.admission.is_some() && request.method() == Method::Get {
             let transport = self.clone();
@@ -1152,7 +1153,7 @@ impl HyperTransport {
                 let settled_by = deadline + Duration::from_millis(READ_SETTLEMENT_GRACE_MS);
                 match tokio::time::timeout_at(
                     settled_by,
-                    transport.send_request_inner(&request, Some(deadline), policy),
+                    transport.send_request_inner(&request, Some(deadline), policy, dispatched),
                 )
                 .await
                 {
@@ -1167,7 +1168,8 @@ impl HyperTransport {
                 .await
                 .map_err(|_| "Discord read owner unavailable".to_owned())?;
         }
-        self.send_request_inner(request, deadline, policy).await
+        self.send_request_inner(request, deadline, policy, dispatched)
+            .await
     }
 
     async fn send_request_inner(
@@ -1175,11 +1177,15 @@ impl HyperTransport {
         request: &Request,
         deadline: Option<tokio::time::Instant>,
         policy: AttemptPolicy,
+        dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<(RawResponse, SendInfo), String> {
         let mut started_at = None;
         let (response, global) = self
             .send_request_headers_with_admission(request, deadline, false, None, policy, || {
-                started_at = Some(Instant::now())
+                started_at = Some(Instant::now());
+                if let Some(flag) = &dispatched {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
             })
             .await
             .map_err(|error| error.to_string())?
@@ -1513,6 +1519,7 @@ pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
     pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
     start_by: Option<Instant>,
+    dispatched: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// See [`ActionExecutor::self_roles_waiting_until`].
     self_roles_wait_until: Option<Instant>,
 }
@@ -1653,6 +1660,7 @@ impl ActionExecutor {
         Ok(Self {
             rsvp_webhook: None,
             start_by: None,
+            dispatched: None,
             self_roles_wait_until: None,
             inner: Arc::new(ExecutorInner {
                 transport,
@@ -1690,6 +1698,16 @@ impl ActionExecutor {
     pub fn starting_by(&self, end: Instant) -> Self {
         Self {
             start_by: Some(end),
+            ..self.clone()
+        }
+    }
+
+    /// Mark `flag` once an admitted attempt is about to leave on the wire.
+    /// Pre-wire admission refusals and [`Self::starting_by`] releases leave it `false`.
+    #[must_use]
+    pub fn recording_dispatch(&self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            dispatched: Some(flag),
             ..self.clone()
         }
     }
@@ -1889,7 +1907,7 @@ impl ActionExecutor {
             };
             self.inner
                 .transport
-                .send_request_with_policy(request, Some(deadline), policy)
+                .send_request_with_policy(request, Some(deadline), policy, self.dispatched.clone())
                 .await
                 .map_err(|detail| {
                     if detail == BODY_TIMEOUT_MESSAGE || detail == HEADER_TIMEOUT_MESSAGE {

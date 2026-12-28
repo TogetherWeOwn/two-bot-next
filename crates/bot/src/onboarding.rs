@@ -713,8 +713,13 @@ impl OnboardingRuntime {
         now_ms: i64,
     ) -> Result<(), RuntimeError> {
         let mut committed = None;
-        self.handle_acknowledged_tracked(interaction, now_ms, &mut committed)
-            .await
+        self.handle_acknowledged_tracked(
+            interaction,
+            now_ms,
+            &mut committed,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await
     }
 
     pub(crate) async fn handle_acknowledged_tracked(
@@ -722,6 +727,7 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         now_ms: i64,
         committed: &mut Option<CommittedPickerRows>,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         let Some(interaction) = self.resolve_interaction(interaction) else {
             return Ok(());
@@ -746,8 +752,14 @@ impl OnboardingRuntime {
                     .await;
             }
         };
-        self.interaction(&config, interaction, &occurred_at, committed)
-            .await
+        self.interaction(
+            &config,
+            interaction,
+            &occurred_at,
+            committed,
+            reply_dispatched,
+        )
+        .await
     }
 
     pub(crate) async fn retract_committed_picker(&self, rows: CommittedPickerRows) {
@@ -897,8 +909,14 @@ impl OnboardingRuntime {
             }
             OnboardingJob::Interaction(interaction) => {
                 let mut committed = None;
-                self.interaction(&config, &interaction, &occurred_at, &mut committed)
-                    .await
+                self.interaction(
+                    &config,
+                    &interaction,
+                    &occurred_at,
+                    &mut committed,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
+                .await
             }
         }
     }
@@ -1164,6 +1182,7 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         at: &str,
         committed: &mut Option<CommittedPickerRows>,
+        reply_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), RuntimeError> {
         if component_id(interaction) == Some(START_BUTTON_ID) {
             return self.reopen_menu(config, interaction).await;
@@ -1245,7 +1264,10 @@ impl OnboardingRuntime {
         .unwrap_or(Err(RuntimeError::Discord));
         // The answer may have to wait for the send lane, so it is not part of that limit.
         let (result, answer_failed) = match processed {
-            Ok(selection) => match self.reply(interaction, &selection.reply).await {
+            Ok(selection) => match self
+                .reply_recording(interaction, &selection.reply, reply_dispatched)
+                .await
+            {
                 Ok(()) => {
                     *committed = None;
                     (Ok(selection.finished), true)
@@ -1843,6 +1865,24 @@ impl OnboardingRuntime {
 
     async fn reply(&self, interaction: &Interaction, content: &str) -> Result<(), RuntimeError> {
         self.executor
+            .edit_interaction_response_waiting_until(
+                interaction.application_id.get(),
+                &interaction.token,
+                content,
+                Instant::now() + LANE_WAIT_MAX,
+            )
+            .await
+            .map_err(answer_error)
+    }
+
+    async fn reply_recording(
+        &self,
+        interaction: &Interaction,
+        content: &str,
+        dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), RuntimeError> {
+        self.executor
+            .recording_dispatch(dispatched)
             .edit_interaction_response_waiting_until(
                 interaction.application_id.get(),
                 &interaction.token,

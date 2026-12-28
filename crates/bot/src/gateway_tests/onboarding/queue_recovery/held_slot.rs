@@ -436,3 +436,28 @@ async fn onboarding_queue_welcome_outlasts_a_slot_taken_after_slow_reads() {
     .await;
     slot.bench.finish(result).await;
 }
+
+/// A gateway generation change while a confirmed choice's reply PATCH is already on the
+/// wire lets that single reply finish and keeps its committed routing record.
+#[tokio::test]
+async fn onboarding_queue_generation_change_during_in_flight_reply_keeps_its_routing_record() {
+    let slot = Slot::new(receipt(), receipt().delayed(Duration::from_secs(2))).await;
+    let bench = &slot.bench;
+    let result = bounded(async {
+        let (ws, mut runner) = slot.start().await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+        ws.send(choice(3, CONFIRMED, MEMBER)).await;
+        while slot.sent(CONFIRMED).1 == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ws.send(json!({"op": 9, "d": true})).await;
+        assert_eq!(slot.settled(&mut runner, 3).await, ("completed".into(), 1));
+        assert_eq!(slot.sent(CONFIRMED), (1, 1));
+        assert_eq!(bench.recorded(EVENT_CHANNEL_ROUTED).await, vec![MEMBER]);
+        assert!(!slot.held().await);
+        runner.stop().await;
+    })
+    .await;
+    slot.bench.finish(result).await;
+}
