@@ -554,27 +554,19 @@ async fn reroll_reopens_pending_announcement_and_recovers_the_stored_round() {
     fixture.close().await;
 }
 
-/// A saved reroll must never read as a failure: staff who try again would draw
-/// a second replacement for the same prize.
-#[tokio::test]
-async fn reroll_with_a_failed_audit_tells_staff_it_was_saved() {
-    let Some(fixture) = pool().await else {
-        return;
-    };
+async fn refuse_reroll_audit(fixture: &Fixture) -> (MockRest, String) {
     let mock = start_mock(HashMap::new(), live_edits()).await;
     let gid = create_giveaway(fixture.pool(), &mock, 651, "Reroll Audit Prize", 60, 1).await;
     enter(fixture.pool(), &mock, 652, ALICE, &gid).await;
     enter(fixture.pool(), &mock, 653, BOB, &gid).await;
-    let command = |id, sub| {
-        slash(
-            id,
-            MOD,
-            "giveaway",
-            PERM_MANAGE_GUILD,
-            id_options(sub, &gid),
-        )
-    };
-    handled(fixture.pool(), &mock, &command(654, "end"), "end").await;
+    let end = slash(
+        654,
+        MOD,
+        "giveaway",
+        PERM_MANAGE_GUILD,
+        id_options("end", &gid),
+    );
+    handled(fixture.pool(), &mock, &end, "end").await;
     sqlx::query(
         "ALTER TABLE automation_audit_log ADD CONSTRAINT refuse_reroll_audit \
          CHECK (action <> 'giveaway.reroll')",
@@ -582,12 +574,35 @@ async fn reroll_with_a_failed_audit_tells_staff_it_was_saved() {
     .execute(fixture.pool())
     .await
     .expect("refuse the audit row");
-    handled(fixture.pool(), &mock, &command(655, "reroll"), "reroll").await;
+    (mock, gid)
+}
+
+async fn reroll_reply(
+    fixture: &Fixture,
+    mock: &MockRest,
+    id: u64,
+    actor: &str,
+    options: Value,
+) -> String {
+    let command = slash(id, actor, "giveaway", PERM_MANAGE_GUILD, options);
+    handled(fixture.pool(), mock, &command, "reroll").await;
     let requests = mock.requests();
     let reply: Value = serde_json::from_slice(&requests.last().expect("reply").body).unwrap();
+    reply["content"].as_str().expect("reply content").to_owned()
+}
+
+/// A saved full reroll must never read as a failure: staff who try again would
+/// draw a second replacement for the same prize.
+#[tokio::test]
+async fn reroll_with_a_failed_audit_tells_staff_it_was_saved() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (mock, gid) = refuse_reroll_audit(&fixture).await;
+    let reply = reroll_reply(&fixture, &mock, 655, MOD, id_options("reroll", &gid)).await;
     assert_eq!(draw_rows(fixture.pool(), &gid).await.len(), 2);
     assert_eq!(
-        reply["content"],
+        reply,
         "Giveaway rerolled; its announcement will retry shortly."
     );
 
@@ -600,6 +615,87 @@ async fn reroll_with_a_failed_audit_tells_staff_it_was_saved() {
         .await
         .expect("the sweep announces the saved round");
     assert_eq!((summary.drawn, summary.announced), (0, 1));
+    assert_eq!(draw_rows(fixture.pool(), &gid).await.len(), 2);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn another_moderator_cannot_displace_a_full_reroll_awaiting_audit() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (mock, gid) = refuse_reroll_audit(&fixture).await;
+    let full = id_options("reroll", &gid);
+    let reply = reroll_reply(&fixture, &mock, 655, MOD, full.clone()).await;
+    assert_eq!(
+        reply,
+        "Giveaway rerolled; its announcement will retry shortly."
+    );
+    let saved = draw_rows(fixture.pool(), &gid).await;
+    let round = &saved[1];
+    let second = reroll_reply(&fixture, &mock, 656, CAROL, full.clone()).await;
+    assert!(second.starts_with("Giveaway not rerolled"), "{second}");
+
+    sqlx::query("ALTER TABLE automation_audit_log DROP CONSTRAINT refuse_reroll_audit")
+        .execute(fixture.pool())
+        .await
+        .unwrap();
+    let non_winner = single_reroll_options(&gid, CAROL);
+    assert_eq!(
+        reroll_reply(&fixture, &mock, 657, MOD, non_winner).await,
+        "That member is not a winner of this giveaway."
+    );
+    let named = single_reroll_options(&gid, &round.winners[0]);
+    let replacement = reroll_reply(&fixture, &mock, 658, CAROL, named).await;
+    assert!(
+        replacement.starts_with("Giveaway not rerolled"),
+        "{replacement}"
+    );
+    let runtime = runtime(fixture.pool(), &mock);
+    assert_eq!(runtime.tick_giveaways().await.unwrap().announced, 1);
+    assert_eq!(runtime.tick_giveaways().await.unwrap().announced, 0);
+    assert_eq!(draw_rows(fixture.pool(), &gid).await, saved);
+    let actor: Option<String> =
+        sqlx::query_scalar("SELECT actor_id FROM automation_audit_log WHERE id = $1")
+            .bind(format!("giveaway.reroll:{GUILD}:{gid}:{}", round.draw_no))
+            .fetch_one(fixture.pool())
+            .await
+            .expect("audit for the promised round");
+    assert_eq!(actor, None);
+    let requests = mock.requests();
+    let mut posts = requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == channel_path())
+        .map(|r| String::from_utf8_lossy(&r.body))
+        .filter(|body| body.contains(&round.seed));
+    assert!(posts
+        .next()
+        .expect("promised round")
+        .contains(&format!("<@{}>", round.winners[0])));
+    assert!(posts.next().is_none());
+    assert_eq!(
+        reroll_reply(&fixture, &mock, 659, CAROL, full).await,
+        "Giveaway rerolled."
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn named_reroll_with_a_failed_audit_keeps_the_original_reply() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let (mock, gid) = refuse_reroll_audit(&fixture).await;
+    let draws = draw_rows(fixture.pool(), &gid).await;
+    let named = single_reroll_options(&gid, &draws[0].winners[0]);
+    assert_eq!(
+        reroll_reply(&fixture, &mock, 655, MOD, named.clone()).await,
+        "Giveaway unavailable; try again later."
+    );
+    assert_eq!(
+        reroll_reply(&fixture, &mock, 656, MOD, named).await,
+        "That member is not a winner of this giveaway."
+    );
     assert_eq!(draw_rows(fixture.pool(), &gid).await.len(), 2);
     fixture.close().await;
 }
