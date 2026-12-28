@@ -3,13 +3,16 @@
 
 use sqlx::PgPool;
 use twilight_model::id::Id;
+use two_bot_core::backup::dump::{dump, restore};
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
 use two_bot_core::{EventType, FunnelEvent};
 use two_bot_cutover::gateway_session::{GatewaySessionStore, MusicDeparture};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::music_history::{self, HistoryEntry};
-use two_bot_cutover::music_member::{erase_departed_member, write, MusicWrite, WriteRefusal};
+use two_bot_cutover::music_member::{
+    erase_departed_member, favorites, write, MusicWrite, WriteRefusal,
+};
 use two_bot_cutover::music_member::{playlist_tracks, playlists, write_playlist, PlaylistWrite};
 use two_bot_cutover::retention::{
     fulfill_user_deletion, handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
@@ -662,4 +665,50 @@ async fn member_leave_with_music_off_skips_missing_table_and_purges_remaining_ro
     }
     assert!(departed(pool, A).await);
     assert_eq!(store.load().await.unwrap().unwrap().sequence, 1);
+}
+
+#[tokio::test]
+async fn ids_from_before_a_restore_never_select_a_record_made_after_it() {
+    let (Some(source), Some(fresh)) = (database().await, database().await) else {
+        return;
+    };
+    let pool = source.pool();
+    let member = [A.to_owned()];
+    let fingerprint = async |pool| {
+        let mut saved = favorites(pool, GUILD, &member, 2).await.unwrap();
+        assert_eq!(saved.len(), 1);
+        saved.remove(0).fingerprint
+    };
+    join(pool, A).await;
+    let at = interaction(pool).await;
+    write_music(pool, A, at).await.unwrap();
+    let old_fingerprint = fingerprint(pool).await;
+    let old_id = playlists(pool, GUILD, A, at).await.unwrap().unwrap()[0].id;
+    // Once the rows are gone, only the allocators know which ids were used.
+    let cleared = write(pool, GUILD, A, at, MusicWrite::ClearFavorites).await;
+    cleared.unwrap().unwrap();
+    let delete = async |pool, at| {
+        write_playlist(pool, GUILD, A, at, PlaylistWrite::Delete(old_id))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(delete(pool, at).await);
+
+    let path = std::env::temp_dir().join(format!("music-ids-{}.ndjson.gz", std::process::id()));
+    dump(pool, &path).await.unwrap();
+    for (label, target) in [("fresh", fresh.pool()), ("in place", pool)] {
+        assert!(restore(target, &path).await.unwrap().ok, "{label}");
+        let at = interaction(target).await;
+        write_music(target, A, at).await.unwrap();
+        assert_ne!(fingerprint(target).await, old_fingerprint, "{label}");
+        let tracks = playlist_tracks(target, GUILD, A, at, old_id).await;
+        assert_eq!(tracks.unwrap(), Ok(None), "{label}");
+        assert!(!delete(target, at).await, "{label}");
+        let kept = playlists(target, GUILD, A, at).await.unwrap().unwrap();
+        assert_eq!(kept.len(), 1, "{label}");
+    }
+    std::fs::remove_file(&path).unwrap();
+    source.close().await.unwrap();
+    fresh.close().await.unwrap();
 }
