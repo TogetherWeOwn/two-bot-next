@@ -79,7 +79,9 @@ entry that appears in neither list.
 - Some rows are in every export, whatever their time, and the report does not count
   them. They are all rows of the tables that show a removal or who is opted out:
   `steam_member_erasure_fences`, `member_erasure_audit`, `retention_deletion_requests`,
-  `privacy_opt_out_audit` and `privacy_opt_outs`. Each receipt of an opt-out also says
+  `privacy_opt_out_audit` and `privacy_opt_outs`. They count towards both limits, so with
+  more than 50,000 rows in one of these tables there is no export, whatever `--since` is.
+  Each receipt of an opt-out also says
   whether the member is still opted out (`still_opted_out`), since when
   (`opted_out_since`) and when the live bot last saved its position (`bot_ran_until`).
   With `--backup` it also has two values from that file: since when the member is opted

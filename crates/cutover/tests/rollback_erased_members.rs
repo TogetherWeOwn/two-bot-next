@@ -2206,6 +2206,44 @@ async fn an_opt_out_that_was_asked_for_again_outlasts_repeat_privacy() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// She renewed her opt-out before the backup, the live bot saved its position after that, and
+/// then she opted in. The empty import after a native restore must not make the old request
+/// look like one from the restored database. A request that is from there still counts.
+#[tokio::test]
+async fn an_empty_import_makes_no_opt_out_look_asked_for_again() {
+    let mut problems = Vec::new();
+    for asks_here in [false, true] {
+        for empty_import in [false, true] {
+            let mut run = Rollback::new().await;
+            run.store(ANN, "member_join", -3000).await;
+            for _ in 1..=2 {
+                opt_out(&run.live, GUILD, ANN).await;
+            }
+            checkpoint(&run.live).await;
+            run.back_up().await;
+            opt_in(&run.live, ANN).await;
+            if asks_here {
+                opt_out(&run.target, GUILD, ANN).await;
+            }
+            if empty_import {
+                run.import("").await;
+            }
+            let [target, live] =
+                [&run.target, &run.live].map(|db| CutoverDb::from_pool(db.pool().clone()));
+            let mode = ErasureMode::Execute { actor: "test" };
+            let repeated = repeat_after_restore(&target, &live, mode).await.unwrap();
+            let out = is_opted_out(&target, GUILD, ANN).await.unwrap();
+            if (repeated.kept_opt_outs, out) != (usize::from(asks_here), asks_here) {
+                problems.push(format!(
+                    "asks here: {asks_here}, empty import: {empty_import}: {repeated:?}, out: {out}"
+                ));
+            }
+            run.close().await;
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
 /// A new opt-out in the restored database has a receipt that the previous one lacks. The
 /// import keeps it, and `repeat-privacy` cannot check anything after that.
 #[tokio::test]
