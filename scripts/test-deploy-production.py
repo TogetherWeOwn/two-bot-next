@@ -46,8 +46,8 @@ class DeployProduction(unittest.TestCase):
         self.assertEqual(self.workflow["concurrency"],
                          {"group": "two-bot-production", "cancel-in-progress": False})
 
-    def test_deploy_job_is_main_only_with_one_branch_policy_environment(self):
-        self.assertIn("github.ref == 'refs/heads/main'", self.deploy["if"])
+    def test_deploy_job_runs_only_from_a_production_tag_in_one_environment(self):
+        self.assertIn("startsWith(github.ref, 'refs/tags/production-')", self.deploy["if"])
         self.assertEqual(self.deploy["environment"], {"name": "production"})
         self.assertEqual(self.deploy["timeout-minutes"], 15)
         self.assertEqual(self.deploy["runs-on"], "ubuntu-latest")
