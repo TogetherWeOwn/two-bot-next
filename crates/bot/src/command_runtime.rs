@@ -268,6 +268,10 @@ impl LfgDeleteQueue {
     }
 }
 
+/// Restriction replies to other guilds in flight at once. They use no lane, so
+/// another guild cannot fill one or add to this guild's drop counters.
+const OTHER_GUILD_REPLIES: usize = 2;
+
 const _: () = assert!(
     PER_USER_IN_FLIGHT < DISPATCH_LIMITS[LANE_REACTIONS],
     "per-member reaction budget must leave room for other members"
@@ -284,6 +288,7 @@ struct DispatchTasks {
     help: help_ingress::HelpTasks,
     lfg_deletes: LfgDeleteQueue,
     lanes: [Vec<tokio::task::AbortHandle>; DISPATCH_LIMITS.len()],
+    other_guild_replies: Vec<tokio::task::AbortHandle>,
     sticky_waits: HashMap<u64, StickyWait>,
     sticky_tasks: Vec<tokio::task::AbortHandle>,
     /// Per-lane drops (test-visible mirror of the global
@@ -417,6 +422,9 @@ impl Drop for CommandDispatchGuard {
             handle.abort();
         }
         tasks.sticky_waits.clear();
+        for handle in tasks.other_guild_replies.drain(..) {
+            handle.abort();
+        }
         tasks.lfg_deletes.clear();
         for lane in &mut tasks.lanes {
             for handle in lane.drain(..) {
@@ -1057,6 +1065,62 @@ impl CommandRuntime {
         self.dispatch_event(event, None, Some((received, observed_at)))
     }
 
+    /// Answer a moderation command invoked in a guild this bot does not serve
+    /// with the router's restriction reply, without a member slot, a lane, a
+    /// handler or a stored row. Every other event is ignored, and so is a
+    /// command that arrives while all reply slots are in use.
+    pub(crate) fn refuse_in_another_guild(self: &Arc<Self>, event: &Event, received: Instant) {
+        let Event::InteractionCreate(event) = event else {
+            return;
+        };
+        let interaction = &event.0;
+        let elsewhere = interaction
+            .guild_id
+            .is_some_and(|guild| guild.get() != self.guild_id);
+        let application = self.application_id.load(Ordering::Relaxed);
+        if !elsewhere || interaction.application_id.get() != application {
+            return;
+        }
+        let identities = self.executor.command_identities();
+        let Some(command) = identities.resolve_interaction(interaction) else {
+            return;
+        };
+        let RoutedInteraction::Slash { outcome, .. } =
+            route_interaction(&self.interactions.router, &command, None)
+        else {
+            return;
+        };
+        let restricted = SlashOutcome::Refuse {
+            refusal: RouterRefusal::GuildRestricted,
+        };
+        if outcome != restricted {
+            return;
+        }
+        let Some(response) = response_for_slash(&outcome) else {
+            return;
+        };
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        let replies = &mut tasks.other_guild_replies;
+        replies.retain(|reply| !reply.is_finished());
+        if replies.len() >= OTHER_GUILD_REPLIES || tasks.stopped {
+            return;
+        }
+        let executor = self.executor.clone();
+        let (id, token) = (interaction.id.get(), interaction.token.clone());
+        let reply = tokio::spawn(async move {
+            let sent = executor
+                .answer_interaction_since_receipt(id, &token, &response, received)
+                .await;
+            if let Err(error) = sent {
+                warn!(
+                    reason = discord_class(&error),
+                    "restriction reply to another guild failed"
+                );
+            }
+        });
+        tasks.other_guild_replies.push(reply.abort_handle());
+    }
+
     #[cfg(test)]
     pub(crate) fn dispatch_remaining(self: &Arc<Self>, event: &Event) {
         self.dispatch_received(event, true, Instant::now(), &two_bot_core::now_iso());
@@ -1305,6 +1369,15 @@ impl CommandRuntime {
         let mut tasks = self.tasks.lock().expect("command task scope");
         tasks.lanes[lane].retain(|handle| !handle.is_finished());
         tasks.lanes[lane].len()
+    }
+
+    /// Test-only count of unfinished commands and replies.
+    #[cfg(test)]
+    pub(crate) fn work_in_flight(&self) -> usize {
+        let tasks = self.tasks.lock().expect("command task scope");
+        let running = tasks.lanes.iter().flatten();
+        let running = running.chain(&tasks.other_guild_replies);
+        running.filter(|handle| !handle.is_finished()).count()
     }
 
     #[cfg(test)]
