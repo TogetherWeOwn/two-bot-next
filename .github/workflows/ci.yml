@@ -693,11 +693,6 @@ jobs:
 
   migration:
     name: migration safety
-    permissions:
-      contents: read
-      # Find the releases that can be live.
-      actions: read
-      statuses: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -712,17 +707,8 @@ jobs:
         run: python3 scripts/check_migration_rollback_safe.py --base "$BASE_SHA"
       - name: Applied migrations are unchanged and locked
         env:
-          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if ! python3 scripts/check-migrations.py --base-ref "$BASE_SHA"; then
-            echo "Main can be ahead of production. Checking against every release that can be live."
-            releases=$(bash .github/scripts/live-release.sh)
-            node .github/scripts/removed-migrations.cjs "$BASE_SHA" "$releases" 'crates/*/migrations/*'
-            for live in $releases; do
-              python3 scripts/check-migrations.py --base-ref "$live"
-            done
-          fi
+        run: python3 scripts/check-migrations.py --base-ref "$BASE_SHA"
       - name: Offline fixtures for the migration safety check
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_check_migration_rollback_safe.py
 

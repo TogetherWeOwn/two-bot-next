@@ -79,8 +79,8 @@ that plan, since staging deploys now come from `deploy-preview.yml` and
 `workflow_dispatch`, and `.github/scripts/release-gate.sh` stops it unless its
 commit is the head of `main` with a green `Check`. There is no staging-run gate
 and no SHA input. Its
-`deploy` job runs in GitHub environment `production`, needs `changes` and
-`migrate_apply` (or its skip), and is scoped to this repository on
+`deploy` job runs in GitHub environment `production`, needs `changes`,
+`live_check` and `migrate_apply` (or its skip), and is scoped to this repository on
 `refs/heads/main`. `migrate_plan`/`migrate_apply` run in the
 `production-migrate-plan`/`production-migrate-apply` environments with no
 approval step. See [production-deploy.md](production-deploy.md) for the full

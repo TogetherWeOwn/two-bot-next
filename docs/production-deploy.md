@@ -18,18 +18,17 @@ merge during a deploy does not stop it.
 
 ## How a deploy works
 
-`deploy-production.yml` has four jobs:
+`deploy-production.yml` has these jobs, and `rollback` for a deploy that fails:
 
-1. **`changes`** — checks the release commit and [its migrations against the live
-   release](#migration-rules), then compares `crates/cutover/migrations`, `crates/store/migrations`
-   and `migrations.lock` between the current live revision (read from
-   production `/readyz` via `scripts/digest_resolve.py`) and the release commit.
-   If neither changed, migration planning is skipped.
+1. **`changes`** — checks the release commit with `.github/scripts/release-gate.sh`.
 2. **`migrate_plan`** (environment `production-migrate-plan`) — builds the
    `staging-migrate` binary at the release commit and runs it `--target production
    --plan`: a read-only report of migrations pending on both the cutover and
-   store chains. Only runs when `changes` found a migration diff.
-3. **`migrate_apply`** (environment `production-migrate-apply`) — runs
+   store chains. It runs in every deploy.
+3. **`live_check`** (environment `production`) — asks Cloudflare which commit
+   serves and checks the plan's pending migrations against its code
+   ([migration rules](#migration-rules)).
+4. **`migrate_apply`** (environment `production-migrate-apply`) — runs
    `staging-migrate --target production --apply` with exactly the pending
    versions the plan reported and the plan's manifest hash. No approval step;
    it applies whatever the same run's plan already showed as pending. It
@@ -37,15 +36,15 @@ merge during a deploy does not stop it.
    job reported as a job output, then takes the host, database and branch from
    that manifest. So it applies only to the database the plan verified, and the
    migrator login must point there.
-4. **`deploy`** (environment `production`, 15-minute timeout) — renders the
+5. **`deploy`** (environment `production`, 15-minute timeout) — renders the
    Wrangler config with `scripts/production_deploy.py render`, runs
    `wrangler deploy --env production`, takes over the gateway with
    `wrangler/scripts/production-ownership-control.mjs`, then checks `/health`
    and `/readyz` on the new build (see below). It posts the `deploy /
    production` commit status and records a GitHub Deployment.
 
-`deploy` needs `changes` and `migrate_apply` (or its skip) to succeed; a
-migration plan/apply failure blocks the deploy.
+`deploy` needs `changes`, `live_check` and `migrate_apply` (or its skip) to
+succeed. A failed plan stops `live_check`, so it blocks the deploy too.
 
 ## Environments, secrets and vars
 
@@ -234,14 +233,18 @@ must still run against the new schema. `scripts/check_migration_rollback_safe.py
 runs in the `Check` workflow on every PR and fails a PR whose migration drops
 or renames a column or table, or adds a `NOT NULL` column with no `DEFAULT`.
 Ship a contract (drop) migration only in a later release, after no code path
-still reads the dropped column. A deploy ships every merge since the live release,
-so `.github/scripts/live-release.sh` finds that release, every later commit whose deploy may have changed production and the versions that Cloudflare serves after a rollback by hand, and `changes` runs the same
-check against each before anything migrates. When it stops the deploy, revert the
-drop or rename. Then deploy code that no longer uses the name, and merge a drop again after that. Replace a rename: add the new name, move the code, then drop the old one. This works only while no deploy can have applied the
-migration, and CI lets only a plain drop go that no later migration builds on.
-Anything else, a rename too, goes only together with all code and migrations merged
-since the live release. One that a deploy
-can have applied stays, and the code has to work without the name.
+still reads the dropped column. A deploy can ship several merges, so
+`live_check` runs the same check again before anything migrates. There it asks
+Cloudflare which commit serves, takes the applied and pending migrations from the
+plan of this run, and runs them in a throwaway PostgreSQL
+([how it works](https://github.com/TogetherWeOwn/mausbot-tools/tree/main/checks/live-base)).
+
+When it stops the deploy, remove the pending migration that drops or renames, with its
+entry in `migrations.lock`. Deploy code that no longer uses the name. After that, merge
+the drop again as a new migration. Replace a rename: add the new name, move the code,
+then drop the old one. The `Check` workflow only warns about a removed migration, because
+it can't know whether production applied it. The deploy does know, and stops when an
+applied one changed or is missing: put its text back.
 
 After a failed migration job use **Re-run all jobs**, or start a new run. **Re-run
 failed jobs** stops there, because it would skip the checks in `changes`.

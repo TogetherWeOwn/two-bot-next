@@ -3617,8 +3617,9 @@ after the split.
 
 Production migrations and the production deploy are no longer separate manual
 workflows. `deploy-production.yml` runs `migrate_plan`/`migrate_apply` itself
-before `deploy`, when `main` differs from the live build in
-`crates/cutover/migrations`, `crates/store/migrations` or `migrations.lock`;
+before `deploy`. The plan runs in every deploy, and the apply only when the plan
+names pending migrations. `live_check` between them stops a migration that the
+serving code can't work with;
 there is no reviewed claim/apply step and no separate dispatch. See
 [production-deploy.md](production-deploy.md) for the job breakdown, the
 `/health`/`/readyz` build-identity gate and the environments/secrets table.

@@ -230,14 +230,15 @@ class WorkflowTests(unittest.TestCase):
 
     def test_production_migration_failure_blocks_the_deploy(self):
         jobs = self.workflows["deploy-production.yml"]["jobs"]
-        self.assertEqual(jobs["migrate_apply"]["needs"], ["changes", "migrate_plan"])
+        self.assertEqual(jobs["migrate_apply"]["needs"], ["changes", "migrate_plan", "live_check"])
         self.assertIn("pending == 'true'", jobs["migrate_apply"]["if"])
         deploy = jobs["deploy"]
-        self.assertEqual(deploy["needs"], ["changes", "migrate_plan", "migrate_apply"])
-        for job in ("migrate_plan", "migrate_apply"):
+        self.assertEqual(deploy["needs"], ["changes", "live_check", "migrate_apply"])
+        for job in ("live_check", "migrate_apply"):
             self.assertIn(f"needs.{job}.result == 'success'", deploy["if"])
-            self.assertIn(f"needs.{job}.result == 'skipped'", deploy["if"])
             self.assertNotIn(f"needs.{job}.result != ", deploy["if"])
+        self.assertIn("needs.migrate_apply.result == 'skipped'", deploy["if"])
+        self.assertNotIn("needs.live_check.result == 'skipped'", deploy["if"])
         self.assertEqual(jobs["rollback"]["needs"], "deploy")
 
     def test_duplicate_keys_cannot_hide_an_enabled_job(self):

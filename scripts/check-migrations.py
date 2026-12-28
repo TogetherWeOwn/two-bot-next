@@ -140,7 +140,9 @@ def validate(migrations, lock, previous=None, previous_lock=None):
             raise MigrationError(f"{path}: checksum changed; use a new migration or intentionally update the lock with a justification")
     for path, checksum in (previous or {}).items():
         if path not in migrations:
-            raise MigrationError(f"{path}: existing migrations cannot be removed or renamed")
+            # Main can be ahead of production. The deploy reads production's ledger and stops when it applied this one.
+            print(f"::warning::{path} is gone. If production applied it, the next deploy stops until it is back")
+            continue
         if migrations[path] != checksum:
             old_reason = (previous_lock or {}).get(path, {}).get("justification", "")
             if lock[path]["justification"].split() == old_reason.split():

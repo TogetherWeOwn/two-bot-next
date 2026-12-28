@@ -134,20 +134,20 @@ class MigrationTests(unittest.TestCase):
                 self.lock()
                 self.assertIn("fresh justification", self.cli("--base-ref", ref, success=False))
 
-    def test_removing_file_and_lock_entry_fails_against_baseline(self):
+    def test_removing_file_and_lock_entry_warns_because_only_production_knows(self):
         ref = self.commit_baseline()
         (self.root / FIRST).unlink()
         self.entries.clear()
         self.lock()
-        self.assertIn("cannot be removed or renamed", self.cli("--base-ref", ref, success=False))
+        self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
 
-    def test_renaming_file_and_lock_entry_fails_against_baseline(self):
+    def test_renaming_file_and_lock_entry_warns(self):
         ref = self.commit_baseline()
         (self.root / FIRST).rename((self.root / FIRST).with_name("0001_renamed.sql"))
         entry = self.entries.pop(FIRST)
         self.entries["crates/cutover/migrations/0001_renamed.sql"] = entry
         self.lock()
-        self.cli("--base-ref", ref, success=False)
+        self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
 
     def test_stale_lock_entry(self):
         (self.root / FIRST).unlink()
