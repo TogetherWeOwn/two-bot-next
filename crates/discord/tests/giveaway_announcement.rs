@@ -373,7 +373,7 @@ impl World {
         panic!("no membership check");
     }
 
-    async fn erase(&self, member: &str) {
+    async fn erase_on_request(&self, member: &str) {
         request_user_deletion(self.pool(), GUILD, member)
             .await
             .unwrap();
@@ -393,7 +393,7 @@ impl World {
         let runtime = self.runtime();
         let deletion = async {
             self.wait_for_check(before).await;
-            self.erase(leaver).await;
+            self.erase_on_request(leaver).await;
         };
         tokio::join!(runtime.command(&command), deletion);
         self.discord.lock().unwrap().member_delay = Duration::ZERO;
@@ -820,7 +820,7 @@ async fn an_entrant_whose_data_is_deleted_during_the_draw_does_not_win() {
         };
         let deletion = async {
             world.wait_for_check(before).await;
-            world.erase(&leaver).await;
+            world.erase_on_request(&leaver).await;
         };
         tokio::join!(draw, deletion);
         if by_staff {
@@ -885,7 +885,7 @@ async fn erasure_during_an_interrupted_end_keeps_entries_closed_until_recovery()
         }
         world.discord.lock().unwrap().member_delay = Duration::ZERO;
     }
-    world.erase(&FIRST_MEMBER.to_string()).await;
+    world.erase_on_request(&FIRST_MEMBER.to_string()).await;
     runtime.enter(&click("open", 2), "gw:open").await;
     assert_eq!(
         store::list_entries(world.pool(), GUILD, "open")
@@ -915,6 +915,13 @@ async fn erasure_of_the_only_round_allows_a_full_reroll_on_retry() {
     world.announced_draw(id, 1, 2).await;
     world
         .erase_during_reroll(id, None, &FIRST_MEMBER.to_string())
+        .await;
+    assert_eq!(world.draws(id).await.len(), 1);
+    // An erasure by an older version deleted the round.
+    world
+        .run(format!(
+            "DELETE FROM giveaway_draws WHERE giveaway_id = '{id}'"
+        ))
         .await;
     assert!(world.draws(id).await.is_empty());
 

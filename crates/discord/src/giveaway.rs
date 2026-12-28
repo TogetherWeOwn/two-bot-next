@@ -402,7 +402,8 @@ impl GiveawayRuntime {
         if row.status != "drawn" {
             return Ok("Giveaway has not been drawn yet.".into());
         }
-        // Erasure can remove every round. A full reroll still has the entries.
+        // Erasure by an older version can have removed every round. A full reroll
+        // still has the entries.
         let draws = store::get_draws(&self.pool, guild, id).await?;
         let latest = draws.last();
         let latest_winners: Vec<String> = latest

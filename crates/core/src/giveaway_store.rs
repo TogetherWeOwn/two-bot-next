@@ -717,7 +717,7 @@ pub async fn next_reroll_no(
 ///
 /// The check comes after the insert, because the insert locks the table that a
 /// deletion locks too. So a deletion is either visible here or comes after this
-/// round is saved and removes it.
+/// round is saved and takes the member out of it.
 pub async fn insert_reroll_draw_after(
     pool: &Pool<Postgres>,
     latest: Option<&GiveawayDrawRow>,
