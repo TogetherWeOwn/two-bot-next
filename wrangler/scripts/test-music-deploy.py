@@ -555,7 +555,7 @@ class MusicDeployTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(music.Refused):
                 music.require_tag(bad, SHA)
 
-    def test_uploader_must_be_a_successful_dispatch_of_the_named_action_on_main(self):
+    def test_uploader_must_be_a_successful_dispatch_of_the_named_action_on_main_or_a_production_tag(self):
         self.assertEqual(music.uploader("music staging run 42", {"staging"}), ("staging", "42"))
         self.assertEqual(music.uploader("music drain run 42", {"production", "drain"}), ("drain", "42"))
         for message in ("", "music production run 42", "music staging run 0", "music staging run 42 x"):
@@ -564,12 +564,13 @@ class MusicDeployTest(unittest.TestCase):
         with self.assertRaises(music.Refused):
             music.uploader("music staging run 42", {"production", "drain"})
         music.require_run(run(), "staging", "42", SHA, REPO)
+        music.require_run(run(head_branch="production-20261228-180000"), "staging", "42", SHA, REPO)
         music.require_run(run(display_title=f"music drain {SHA}"), "drain", "42", SHA, REPO)
         music.require_run(run(display_title=f"music production {SHA}", conclusion="failure"), "production", "42", SHA, REPO)
         with self.assertRaises(music.Refused):
             music.require_run(run(display_title=f"music production {SHA}", conclusion="skipped"), "production", "42", SHA, REPO)
         for change in ({"id": 43}, {"path": ".github/workflows/other.yml"}, {"event": "push"},
-                       {"head_branch": "feat/x"}, {"head_repository": {"full_name": "fork/two-bot-next"}},
+                       {"head_branch": "feat/x"}, {"head_branch": "main-2"}, {"head_branch": "preproduction-1"}, {"head_branch": None}, {"head_repository": {"full_name": "fork/two-bot-next"}},
                        {"display_title": f"music production {SHA}"}, {"display_title": f"music staging {'b' * 40}"},
                        {"run_attempt": 2}, {"status": "in_progress"}, {"conclusion": "failure"}):
             with self.subTest(change=change), self.assertRaises(music.Refused):
