@@ -83,12 +83,18 @@ until the durable hold allows it.
   servers it is in, and Discord may take up to five seconds per answer. If such a lookup
   keeps another `ActionExecutor` call of the same process from the lane, that call waits
   for its turn and is tried once more. The refused attempt never reached Discord. The
-  wait ends after ten seconds, for a read with a deadline at that deadline, and for an
-  interaction callback after 2.5 seconds. The reads of a start have the
-  [boot window](#boot-window) for it. Calls that waited go one after another, before
-  the next lookup. Each starts once the one before it has given the lane back. A self-role
-  call takes its turn first, before the last check that the change is still wanted.
-  Any other holder of the lane still refuses a call at once. A ticket opening then tries
+  wait ends after ten seconds, or for a read with a deadline at that deadline. The reads
+  of a start have the [boot window](#boot-window) for it. Calls that waited go one after
+  another, before the next lookup. Each starts once the one before it has given the lane
+  back. A self-role call takes its turn first, before the last check that the change is
+  still wanted.
+  Replies to interactions do not wait for the lookup. They
+  [take the lane from it](#replies-and-reads). If the lane still refuses the reply during
+  the lookup — for instance because of another reply — it tries again every 20 ms: a
+  callback or a component edit other than the RSVP answer for up to 2.5 seconds, and the
+  RSVP answer or any other edit, follow-up or original-reply delete for up to ten. Once
+  the lookup ends, a reply that is still refused gives its turn back right away, so later
+  calls do not wait behind it. Any other holder of the lane still refuses a call at once. A ticket opening then tries
   the call again for up to six seconds. An attempt that gets the lane after that gives it
   back unused. Interaction callbacks, interaction edits and answers to text commands such
   as `!faq` try again for up to 2.5 seconds. The answer to an acknowledged onboarding
@@ -99,8 +105,9 @@ until the durable hold allows it.
   ends. A lobby card's role change tries again for up to five seconds, and reads the role
   policy again before each attempt. A sticky repost tries again for up to 2.5 seconds too,
   for its post and for the delete of the copy it replaces. If the lane stays busy during
-  the post, the sticky stays where it is and tries again five seconds later, also when
-  nobody writes in the channel.
+  the post, or Discord answers the post with 429, the sticky stays where it is and tries
+  again five seconds later, also when nobody writes in the channel. The lane refuses these
+  tries until the delay that Discord asked for is over.
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An
@@ -219,6 +226,17 @@ the bound and leaves any unconfirmed durable outcome occupied; process loss
 still uses the lease below. Mutations, generic permit Drop, shutdown publication
 rules and the lease duration are unchanged.
 
+<a id="replies-and-reads"></a>
+**Replies do not wait for reads.** Discord drops an interaction after three
+seconds, but a read may hold the lane for five. `admit_reply` therefore lets a
+request on an interaction token (the callback, edits or deletion of the reply, and
+follow-ups) take the lane from a read that the same process has on the wire. It
+bumps the generation like a lease reclaim, so the read keeps running beside
+later requests but can no longer free the lane. A 429 that the read gets later
+still extends the hold. Holds, sends and strict claims block a reply as before,
+and so does a read of another process, such as an administrative tool. A reply is
+a send too, so replies that come at the same moment go one after another.
+
 `get_json_strict_until` and `current_bot_user_id_until` cap the caller’s deadline
 at the moderation budget (five seconds max). At cutoff the owner only settles
 ready claims or received 429 headers. A timed-out claim transaction discards
@@ -278,26 +296,25 @@ the lease activates on its own once the migration lands. Fence the production
 live sender.
 
 <a id="boot-window"></a>
-**Boot window.** The gateway's bootstrap reads (`GET /oauth2/applications/@me`,
-`GET /guilds/{id}`) and the boot registry publish race the supervised jobs'
-first reads for this single-flight lane, and a predecessor killed mid-request
-leaves its occupancy for up to the lease. A refusal there fails the gateway,
-which lingers 15 s (the startup linger) and exits for a container restart (October 2026: three to four
-starts and a 92-139 s staging redeploy; `custom_commands_init_failed` after every
-deploy). For `BOOT_WINDOW_MS` (120 s) after an executor is built,
-`current_application_id`, `guild_name` and `publish_guild_commands` therefore
-re-attempt **only** a pre-wire `Blocked` refusal (the publish only on its first
-send: a retry after its own 429/5xx re-checks admission once and refuses), polling every
-`BOOT_BLOCKED_RETRY_SLEEP_MS` (250 ms) for up to `BOOT_ADMISSION_BUDGET_MS`
-(65 s, just above the 60 s lease so a dead holder always clears inside the wait).
-If a lookup about the bot's servers has the lane, the two reads queue behind it instead of
-polling. That wait counts toward the 65 s and not toward the 5 s of the read.
-A `Blocked` attempt never reached the wire, so nothing is resent and the lease
-argument above is untouched; every other error returns at once, and past the
-window every caller gets the single bounded attempt as before. An indefinite
-hold never clears, so it now fails after the wait instead of after the first
-refusal; a finite cooldown clears when it expires, inside the wait if it is shorter
-than the budget.
+**Boot window.** During the first 120 s after an executor starts
+(`BOOT_WINDOW_MS`), the gateway's `current_application_id`, `guild_name` and
+`publish_guild_commands` wait for the send lane. The counter and rank roster
+pages, rank guild read and scheduled events read opt into the same wait.
+Each read or publish gets up to 65 s (`BOOT_ADMISSION_BUDGET_MS`) to outlast
+a dead predecessor's 60 s lease. The three website jobs have a 120 s timeout
+for the whole run.
+
+Only a `Blocked` refusal before the first send qualifies. The executor polls
+every 250 ms (`BOOT_BLOCKED_RETRY_SLEEP_MS`). A waiting job stays out of the
+lookup queue and yields to pending gateway calls, including a publish between
+roster pages. Gateway reads can queue behind a server lookup. That wait counts
+toward the 65 s budget and leaves the read its own 5 s.
+
+Each roster page still sends at most one request. A retry after a Discord
+response follows the caller's usual policy. The boot wait never restarts after
+a 429 or 5xx. Outside the window, all calls use their usual limits. Ordinary
+`get_json` calls, including emergency quarantine and onboarding, keep those
+limits even during boot.
 
 Indefinite holds require explicitly authorized reconciliation. There is
 intentionally no startup reset or "force send" switch. Before any manual
