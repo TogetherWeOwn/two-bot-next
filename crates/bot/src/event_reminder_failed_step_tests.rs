@@ -1,6 +1,7 @@
 //! The stored events are not always the newest thing the bot knows: Discord can have answered
 //! since, and saving that answer can have failed. So a reminder must not go out just because a
-//! step before it failed. These tests break every database step of a run once, one at a time.
+//! step before it failed, or because the answer came during the run. These tests break every
+//! database step of a run once, one at a time, and let Discord answer the poll before each step.
 //! Nobody is reminded of an event that Discord no longer lists, and an event that it still
 //! lists gets its reminder a run later at most.
 
@@ -11,16 +12,53 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+use two_bot_core::JobGate;
 
 use super::*;
 
 const NO_ANSWER: u16 = 403;
 
-/// The scheduler's database, with a connection that breaks when it sends one chosen statement.
+/// One step of a run, counted from the next one. With 0, there is none.
+#[derive(Debug, Clone, Default)]
+struct ChosenStep(Arc<AtomicUsize>);
+
+impl ChosenStep {
+    fn choose(&self, step: usize) {
+        self.0.store(step, Ordering::SeqCst);
+    }
+
+    fn is_next(&self) -> bool {
+        self.0.load(Ordering::SeqCst) > 0 && self.0.fetch_sub(1, Ordering::SeqCst) == 1
+    }
+
+    /// Whether the run got to the chosen step. No step is chosen after this.
+    fn was_reached(&self) -> bool {
+        self.0.swap(0, Ordering::SeqCst) == 0
+    }
+}
+
+/// A step at which a run stops until it may go on.
+#[derive(Debug, Clone, Default)]
+struct Stop {
+    step: ChosenStep,
+    stopped: Arc<Notify>,
+    go: Arc<Notify>,
+}
+
+impl Stop {
+    async fn here(&self) {
+        if self.step.is_next() {
+            self.stopped.notify_one();
+            self.go.notified().await;
+        }
+    }
+}
+
+/// The scheduler's database. Its connection breaks, or stops, when it sends a chosen statement.
 struct BreakingDatabase {
     pool: PgPool,
-    /// The statement that breaks, counted from the next one. With 0, none does.
-    breaks_at: Arc<AtomicUsize>,
+    breaks: ChosenStep,
+    stops: Stop,
 }
 
 impl BreakingDatabase {
@@ -29,12 +67,12 @@ impl BreakingDatabase {
         let address = (direct.get_host().to_owned(), direct.get_port());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("relay");
         let port = listener.local_addr().expect("relay address").port();
-        let breaks_at = Arc::new(AtomicUsize::new(0));
-        let left = breaks_at.clone();
+        let (breaks, stops) = (ChosenStep::default(), Stop::default());
+        let chosen = (breaks.clone(), stops.clone());
         tokio::spawn(async move {
             while let Ok((bot, _)) = listener.accept().await {
                 let database = TcpStream::connect(&address).await.expect("PostgreSQL");
-                tokio::spawn(relay(bot, database, left.clone()));
+                tokio::spawn(relay(bot, database, chosen.clone()));
             }
         });
         let relayed = direct.as_ref().clone().host("127.0.0.1").port(port);
@@ -47,15 +85,19 @@ impl BreakingDatabase {
             server.context.rest.clone(),
             server.guild.to_owned(),
         );
-        Self { pool, breaks_at }
+        Self {
+            pool,
+            breaks,
+            stops,
+        }
     }
 
     /// One run of the scheduler. False if it sent fewer statements than `step`.
     async fn run_breaks_at(&self, step: usize, server: &Server) -> bool {
         let requests = server.requests().len();
-        self.breaks_at.store(step, Ordering::SeqCst);
+        self.breaks.choose(step);
         let result = run(&server.context, &server.shutdown.subscribe()).await;
-        let broke = self.breaks_at.swap(0, Ordering::SeqCst) == 0;
+        let broke = self.breaks.was_reached();
         if broke && server.requests().len() == requests {
             assert_eq!(
                 result,
@@ -68,7 +110,11 @@ impl BreakingDatabase {
 }
 
 /// Pass on every message between the bot and PostgreSQL, up to the statement that breaks.
-async fn relay(bot: TcpStream, database: TcpStream, left: Arc<AtomicUsize>) -> io::Result<()> {
+async fn relay(
+    bot: TcpStream,
+    database: TcpStream,
+    (breaks, stops): (ChosenStep, Stop),
+) -> io::Result<()> {
     bot.set_nodelay(true)?;
     database.set_nodelay(true)?;
     let (mut from_bot, mut to_bot) = bot.into_split();
@@ -78,12 +124,11 @@ async fn relay(bot: TcpStream, database: TcpStream, left: Arc<AtomicUsize>) -> i
         loop {
             let length = from_bot.read_u32().await?;
             // "Bind" comes before each prepared statement, and "Query" is any other one.
-            let is_statement = matches!(message[..], [b'B' | b'Q']);
-            if is_statement
-                && left.load(Ordering::SeqCst) > 0
-                && left.fetch_sub(1, Ordering::SeqCst) == 1
-            {
-                return Ok::<(), io::Error>(());
+            if matches!(message[..], [b'B' | b'Q']) {
+                if breaks.is_next() {
+                    return Ok::<(), io::Error>(());
+                }
+                stops.here().await;
             }
             message.extend(length.to_be_bytes());
             let body = message.len();
@@ -228,4 +273,179 @@ async fn an_answer_that_was_not_saved_counts_until_there_is_a_newer_one() {
         assert_eq!(server.reminders(), 1);
         server.close().await;
     }
+}
+
+/// The send lane, which stops when it is asked for the chosen time.
+#[derive(Debug, Clone)]
+struct StoppingLane(PgSendAdmission, Stop);
+
+impl StoppingLane {
+    fn client(&self, server: &Server) -> ActionExecutor {
+        ActionExecutor::with_admission(
+            FIXTURE_BOT.to_owned(),
+            Some(server.discord.origin()),
+            Arc::new(self.clone()),
+        )
+        .expect("governed executor")
+    }
+}
+
+impl SendAdmission for StoppingLane {
+    fn token_key(&self) -> &TokenKey {
+        self.0.token_key()
+    }
+
+    fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        Box::pin(async move {
+            self.1.here().await;
+            self.0.admit().await
+        })
+    }
+}
+
+/// How the poll gets its answer during a run.
+#[derive(Debug, Clone, Copy)]
+struct Answer {
+    event_is_gone: bool,
+    /// Otherwise only the bot's memory has it.
+    can_be_saved: bool,
+    /// The poll waited for the lane since before the run. Otherwise it starts during the run.
+    poll_waited: bool,
+}
+
+impl Server {
+    /// One run of the scheduler, with the poll's answer at `step`, and one after it. Gives back
+    /// how many reminders went out before the answer and after it, or `None` if the run has
+    /// fewer steps.
+    async fn runs_with_an_answer(
+        &self,
+        stop: &Stop,
+        step: usize,
+        answer: Answer,
+    ) -> Option<[usize; 2]> {
+        let lane = StoppingLane(self.lane.clone(), Stop::default());
+        let rest = lane.client(self);
+        // The run can hold the lock on the events while it is stopped.
+        let direct = self.db.pool().connect_options().as_ref().clone();
+        let pool = PgPoolOptions::new().connect_lazy_with(direct.options([("lock_timeout", "50")]));
+        if !answer.can_be_saved {
+            pool.close().await;
+        }
+        let shutdown = self.shutdown.subscribe();
+        let (observation, gate) = (&self.context.observation, JobGate::default());
+        let mut poll = std::pin::pin!(Kind::run_events_tick(
+            &pool,
+            &rest,
+            self.guild,
+            observation,
+            &shutdown,
+            &gate
+        ));
+        if answer.poll_waited {
+            lane.1.step.choose(1);
+            tokio::select! {
+                _ = &mut poll => panic!("the poll did not wait"),
+                () = lane.1.stopped.notified() => {}
+            }
+        }
+
+        let before = self.reminders();
+        stop.step.choose(step);
+        let mut run = std::pin::pin!(self.scheduler_runs());
+        let stopped = tokio::select! {
+            () = &mut run => false,
+            () = stop.stopped.notified() => true,
+        };
+        stop.step.choose(0);
+        if !stopped {
+            return None;
+        }
+        if answer.event_is_gone {
+            self.discord_now_lists(json!([]));
+        }
+        lane.1.go.notify_one();
+        let polled = poll.await;
+        assert!(
+            answer.can_be_saved || polled == Err(ErrorClass::Database),
+            "{polled:?}"
+        );
+        self.lane_is_free_again().await;
+        // The bot learns nothing from any later read.
+        self.discord_now_answers(ScriptedResponse::status(NO_ANSWER));
+        let answered = self.reminders();
+        stop.go.notify_one();
+        run.await;
+        self.scheduler_runs().await;
+        pool.close().await;
+        Some([answered - before, self.reminders() - answered])
+    }
+}
+
+/// Let Discord answer the poll before each step of a run, one at a time. Gives back the steps
+/// that came out wrong.
+async fn answer_before_every_step(answer: Answer) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let Some(mut server) = Server::with_due_event(GUILD).await else {
+        return wrong;
+    };
+    let database = BreakingDatabase::between(&mut server).await;
+    let lane = StoppingLane(server.lane.clone(), Stop::default());
+    server.context.rest = lane.client(&server);
+    for (steps, stop) in [("statement", &database.stops), ("lane", &lane.1)] {
+        let mut used_up = 0;
+        for step in 1.. {
+            server.starts_over().await;
+            let sent = server.runs_with_an_answer(stop, step, answer).await;
+            let Some([before, after]) = sent else {
+                eprintln!("{} steps: {steps}, {answer:?}", step - 1);
+                break;
+            };
+            if before + after == 0 && !server.attempts().await.is_empty() {
+                used_up += 1;
+            }
+            let right = if answer.event_is_gone {
+                after == 0 && used_up <= 1
+            } else {
+                before + after == 1
+            };
+            if !right {
+                wrong.push(format!(
+                    "{steps} {step}: {before} before, {after} after, {used_up} used up, {answer:?}"
+                ));
+            }
+        }
+    }
+    database.pool.close().await;
+    server.close().await;
+    wrong
+}
+
+async fn answers_before_every_step(event_is_gone: bool) {
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
+    let cases = cases.map(|(can_be_saved, poll_waited)| {
+        tokio::spawn(answer_before_every_step(Answer {
+            event_is_gone,
+            can_be_saved,
+            poll_waited,
+        }))
+    });
+    let mut wrong = Vec::new();
+    for case in cases {
+        wrong.extend(case.await.expect("steps of a run"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The poll and the reminder share only the lane, so Discord can answer the poll before any
+/// step of a run: while the reminder waits for the database or for the lane, and right before
+/// the message goes out. An event that is gone can come back, so only an answer after the claim
+/// may use up its attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_reminder_goes_out_after_the_poll_learns_that_the_event_is_gone() {
+    answers_before_every_step(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reminder_goes_out_once_when_the_poll_still_lists_the_event() {
+    answers_before_every_step(false).await;
 }

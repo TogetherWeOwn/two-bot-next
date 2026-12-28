@@ -34,7 +34,7 @@ use crate::{
     activation::BootActivation,
     db_log::db_class,
     jobs::{self, ErrorClass, Job, JobAction},
-    website_jobs::{read_events, save_events, Context},
+    website_jobs::{read_events, save_events, Context, NewestEvents},
 };
 
 pub const NAMES: [&str; 1] = ["scheduled_messages"];
@@ -108,7 +108,8 @@ pub(crate) fn register(
 async fn run(context: &Context, shutdown: &watch::Receiver<bool>) -> Result<(), ErrorClass> {
     let pool = context.pool().await?;
     let ready = reminders_ready(pool, context, shutdown);
-    tick_with(pool, &context.rest, &context.guild, now_ms, ready).await
+    let newest = &context.observation.events;
+    tick_with(pool, &context.rest, &context.guild, now_ms, newest, ready).await
 }
 
 /// The events that may be reminded in this run. The others wait for a later one, and so do all
@@ -128,7 +129,7 @@ async fn reminders_ready(
     context: &Context,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<Vec<EventStart>, ErrorClass> {
-    use two_bot_core::{event_reminder_store::due_event_starts, now_iso};
+    use two_bot_core::event_reminder_store::due_event_starts;
 
     let guild = &context.guild;
     let newest = &context.observation.events;
@@ -157,9 +158,8 @@ async fn reminders_ready(
     }
     // Set before the read, so a run that is cancelled during the read counts as failed.
     *unread = due.iter().map(|(event, _)| event.clone()).collect();
-    let read_at = now_iso();
-    let read = read_events(&context.rest, guild, newest, &read_at);
-    let Ok(Ok(events)) = tokio::time::timeout(EVENT_REFRESH_TIMEOUT, read).await else {
+    let read = read_events(&context.rest, guild, newest);
+    let Ok(Ok((read_at, events))) = tokio::time::timeout(EVENT_REFRESH_TIMEOUT, read).await else {
         tracing::warn!("events not refreshed; the reminder uses the stored event");
         return Ok(open());
     };
@@ -254,12 +254,13 @@ async fn tick_with(
     rest: &ActionExecutor,
     guild: &str,
     clock: impl Fn() -> u64 + Send + Sync,
+    newest: &NewestEvents,
     reminders_ready: impl Future<Output = Result<Vec<EventStart>, ErrorClass>> + Send,
 ) -> Result<(), ErrorClass> {
     let started = tokio::time::Instant::now();
     let schedule_error = run_schedule_phase(pool, rest, guild, &clock).await;
     let reminder_error = match reminders_ready.await {
-        Ok(ready) => remind_event_attendees(pool, rest, guild, &clock, &ready)
+        Ok(ready) => remind_event_attendees(pool, rest, guild, &clock, newest, &ready)
             .await
             .err(),
         Err(error) => Some(error),
@@ -287,7 +288,8 @@ pub(crate) async fn tick(
         let due = due.into_iter().map(|(event, _)| event);
         Ok::<_, ErrorClass>(due.collect::<Vec<EventStart>>())
     };
-    tick_with(pool, rest, guild, &clock, all_due).await
+    let newest = NewestEvents::default();
+    tick_with(pool, rest, guild, &clock, &newest, all_due).await
 }
 
 /// Claim and run due scheduled occurrences, stopping the batch on the first
@@ -342,16 +344,20 @@ async fn run_schedule_phase(
 /// pre-wire audit fence for a start that can still come due, including after a
 /// definitive refusal, rendering failure or lost receipt.
 /// Wait for a free send lane before claiming the start.
+///
+/// The reminder can wait for the lane, the claim and its turn, and Discord can answer the poll
+/// in the meantime. So its newest list is asked again before the claim is saved, and once more
+/// when the message has the lane.
 async fn remind_event_attendees(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
     clock: &impl Fn() -> u64,
+    newest: &NewestEvents,
     ready: &[EventStart],
 ) -> Result<(), ErrorClass> {
     use two_bot_core::event_reminder_store::{
-        begin_event_reminder_delivery_with_clock, delete_passed_reminder_starts,
-        due_event_reminders_among,
+        begin_event_reminder_delivery_if, delete_passed_reminder_starts, due_event_reminders_among,
     };
 
     let due = due_event_reminders_among(pool, guild, clock(), Some(ready))
@@ -371,7 +377,12 @@ async fn remind_event_attendees(
             // This event may be out of time while a later one is not.
             continue;
         }
-        if !begin_event_reminder_delivery_with_clock(pool, guild, &event, clock)
+        let still_listed = {
+            let (newest, read_at) = (newest.clone(), event.read_at.clone());
+            let event = (event.event_id.clone(), event.starts_at.clone());
+            move || newest.agrees_with(&event, &read_at)
+        };
+        if !begin_event_reminder_delivery_if(pool, guild, &event, clock, &still_listed)
             .await
             .map_err(reminder_database)?
         {
@@ -382,10 +393,14 @@ async fn remind_event_attendees(
             ("failed", Some("reminder_window_closed"))
         } else if let Some(content) = event_reminder_content(guild, &event) {
             match rest
+                .sending_if(still_listed.clone())
                 .post_message_confirmed(&event.channel_id, &content, &random_nonce())
                 .await
             {
                 Ok(_) => ("posted", None),
+                Err(error) if error.is_admission_blocked() && !still_listed() => {
+                    ("failed", Some("event_cancelled_or_moved"))
+                }
                 Err(error) => (
                     if error.proves_no_effect() || error.is_admission_blocked() {
                         "failed"
@@ -929,6 +944,7 @@ mod event_reminder_review_regressions {
             channel_id: CHANNEL.to_owned(),
             attendees: vec!["1546451670500642666".to_owned()],
             attendee_count: 1,
+            read_at: format_iso_ms(NOW),
         };
         assert!(event_reminder_content(GUILD, &event).is_some());
         for count in [-1, 0, 2, 1500] {
@@ -949,6 +965,7 @@ mod event_reminder_review_regressions {
             channel_id: CHANNEL.to_owned(),
             attendees: vec!["1546451670500642666".to_owned()],
             attendee_count: 1,
+            read_at: format_iso_ms(NOW),
         };
         let content = event_reminder_content(GUILD, &event).expect("huge name falls back");
         assert!(content.contains("1 attendee"));

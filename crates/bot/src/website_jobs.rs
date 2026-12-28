@@ -15,7 +15,8 @@ use two_bot_core::{
     database_tls::{self, TlsPolicy},
     diagnose_rank_roles,
     event_reminder_store::EventStart,
-    match_rank_roles, normalize_events, now_iso, read_raid_windows, replace_events,
+    format_iso_millis, match_rank_roles, normalize_events, now_iso, read_raid_windows,
+    replace_events,
     website_store::write_rank_snapshot_at,
     write_counter, Config, EventStatus, JobGate, RankKey, RankRole, RankRungProblem,
     RawScheduledEvent, RosterMember, ScheduledEvent, ScheduledEventsSkip, WebsiteStoreError,
@@ -212,8 +213,8 @@ impl CounterRoster {
 
 /// The newest event list that Discord gave, to the poll or for a reminder. The stored events
 /// can be older, because saving a list can fail.
-#[derive(Default)]
-pub(crate) struct NewestEvents(std::sync::Mutex<EventList>);
+#[derive(Clone, Default)]
+pub(crate) struct NewestEvents(Arc<std::sync::Mutex<EventList>>);
 
 #[derive(Default)]
 struct EventList {
@@ -1134,10 +1135,7 @@ fn snapshot_age_exceeded(observed: time::OffsetDateTime, now: time::OffsetDateTi
     now - observed > MAX_SCHEDULED_EVENTS_SNAPSHOT_AGE
 }
 
-/// One Events snapshot attempt with the observation stamp injected.
-/// Production stamps `observed_at` from the real clock in [`snapshot_once`]
-/// immediately before the GET; age-bound tests inject a fixed stamp here
-/// instead of waiting for a slow response.
+/// One Events snapshot attempt.
 ///
 /// Whole-response gates, in order: the raw wire-body cap (including unknown
 /// fields and JSON-insignificant bytes), shape/normalization, then snapshot
@@ -1150,13 +1148,13 @@ pub(crate) async fn snapshot_events(
     guild: &str,
     newest: &NewestEvents,
     shutdown: &watch::Receiver<bool>,
-    observed_at: &str,
 ) -> Result<(), ErrorClass> {
-    let events = read_events(rest, guild, newest, observed_at).await?;
-    save_events(pool, guild, shutdown, observed_at, &events).await
+    let (read_at, events) = read_events(rest, guild, newest).await?;
+    save_events(pool, guild, shutdown, &read_at, &events).await
 }
 
-/// [`snapshot_events`] for a test that has no reminders.
+/// [`snapshot_events`] for a test that has no reminders. It sets the time of the read, so that
+/// it does not have to wait for a slow answer.
 #[cfg(test)]
 pub(crate) async fn snapshot_events_once(
     pool: &PgPool,
@@ -1165,21 +1163,25 @@ pub(crate) async fn snapshot_events_once(
     shutdown: &watch::Receiver<bool>,
     observed_at: &str,
 ) -> Result<(), ErrorClass> {
-    let newest = NewestEvents::default();
-    snapshot_events(pool, rest, guild, &newest, shutdown, observed_at).await
+    let (_, events) = read_events(rest, guild, &NewestEvents::default()).await?;
+    save_events(pool, guild, shutdown, observed_at, &events).await
 }
 
-/// Discord's current event list, which is also kept in `newest`. An error means that there is
-/// no usable answer.
+/// Discord's current event list and when it was read. It is also kept in `newest`. An error
+/// means that there is no usable answer.
+///
+/// The time is the one at which the request was sent. A request can wait for the send lane
+/// while a later one overtakes it, and its answer is still the newer one.
 pub(crate) async fn read_events(
     rest: &ActionExecutor,
     guild: &str,
     newest: &NewestEvents,
-    read_at: &str,
-) -> Result<Vec<ScheduledEvent>, ErrorClass> {
+) -> Result<(String, Vec<ScheduledEvent>), ErrorClass> {
     let path = format!("/guilds/{guild}/scheduled-events?with_user_count=true");
-    let (response, body_len) =
-        Kind::Events.read(rest.get_job_json_by(&path, rest.boot_lane_deadline()).await)?;
+    let read = rest.get_timed_job_json_by(&path, rest.boot_lane_deadline());
+    let (response, body_len, sent_at) = Kind::Events.read(read.await)?;
+    let sent = time::OffsetDateTime::now_utc() - sent_at.elapsed();
+    let read_at = format_iso_millis(sent.unix_timestamp() * 1000 + i64::from(sent.millisecond()));
     if body_len > MAX_SCHEDULED_EVENTS_BODY_BYTES {
         return Err(ErrorClass::Rest);
     }
@@ -1190,8 +1192,8 @@ pub(crate) async fn read_events(
         .map(|value| raw_event(value, guild))
         .collect::<Result<Vec<_>, _>>()?;
     let events = normalize_events(&raw).ok_or(ErrorClass::Rest)?;
-    newest.learn(read_at, &events);
-    Ok(events)
+    newest.learn(&read_at, &events);
+    Ok((read_at, events))
 }
 
 /// Replace the stored events with a list that was read at `observed_at`.
@@ -1240,9 +1242,7 @@ async fn snapshot_once(
     rank_config: RankLadderConfig<'_>,
 ) -> Result<(), ErrorClass> {
     if matches!(kind, Kind::Events) {
-        let fetched_at = now_iso();
-        let newest = &observation.events;
-        return snapshot_events(pool, rest, guild, newest, shutdown, &fetched_at).await;
+        return snapshot_events(pool, rest, guild, &observation.events, shutdown).await;
     }
     let mut lane = observation.lock().await;
     if publication_stopped(shutdown) {

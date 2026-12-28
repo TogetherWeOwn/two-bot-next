@@ -78,6 +78,8 @@ pub struct EventReminder {
     pub attendees: Vec<String>,
     /// Exact eligible total, not the overflow sentinel in the capped array.
     pub attendee_count: i64,
+    /// When the stored event was read from Discord.
+    pub read_at: String,
 }
 
 /// Only scheduled future events in this guild with attendees and a channel.
@@ -106,7 +108,7 @@ pub async fn due_event_reminders_among(
     let lead_ms = reminder_lead_ms(pool, guild).await?;
     let (ids, starts): (Vec<_>, Vec<_>) = events.unwrap_or_default().iter().cloned().unzip();
     sqlx::query_as(concat!(
-        "SELECT e.event_id, e.name, e.starts_at, e.channel_id,
+        "SELECT e.event_id, e.name, e.starts_at, e.channel_id, e.updated_at AS read_at,
                 ARRAY(SELECT r.user_id FROM event_rsvps r
                       WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
                         AND r.status IN ('going', 'interested')
@@ -273,23 +275,25 @@ pub async fn set_lead_minutes(
 /// Serializing guild admission also makes the retained-fence cap race-safe.
 /// NULL actor and event-only target contain no member data to erase.
 /// This variant uses a supplied reference time; live dispatch must use
-/// [`begin_event_reminder_delivery_with_clock`] to account for admission waits.
+/// [`begin_event_reminder_delivery_if`] to account for admission waits.
 pub async fn begin_event_reminder_delivery(
     pool: &PgPool,
     guild: &str,
     event: &EventReminder,
     now: u64,
 ) -> Result<bool, sqlx::Error> {
-    begin_event_reminder_delivery_with_clock(pool, guild, event, &|| now).await
+    begin_event_reminder_delivery_if(pool, guild, event, &|| now, &|| true).await
 }
 
-/// Sample the clock after acquiring the connection and guild lock. Callers must
-/// also recheck after commit, which can itself outlast the event start.
-pub async fn begin_event_reminder_delivery_with_clock(
+/// Sample the clock after acquiring the connection and guild lock, and ask right
+/// before the commit whether the reminder is still `wanted`. Callers must also
+/// recheck both after commit, which can itself outlast the event start.
+pub async fn begin_event_reminder_delivery_if(
     pool: &PgPool,
     guild: &str,
     event: &EventReminder,
     clock: &impl Fn() -> u64,
+    wanted: &impl Fn() -> bool,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     lock_guild(&mut tx, guild).await?;
@@ -345,8 +349,12 @@ pub async fn begin_event_reminder_delivery_with_clock(
     .bind(event.attendee_count)
     .execute(&mut *tx)
     .await?;
-    let admitted = inserted.rows_affected() == 1;
-    tx.commit().await?;
+    let admitted = inserted.rows_affected() == 1 && wanted();
+    if admitted {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
     Ok(admitted)
 }
 

@@ -356,14 +356,36 @@ pub struct RawResponse {
     pub(crate) completion: Option<two_bot_core::send_admission::AdmissionPermit>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum AttemptPolicy {
     RecoverReady,
     /// See [`ActionExecutor::starting_by`]. Retried callbacks use it too.
     StartBy(Instant),
+    /// See [`ActionExecutor::sending_if`].
+    If(Wanted),
     /// The replay is a single idempotent role PUT. Even an uncertain result
     /// ends this attempt. A future replay checks membership before granting.
     ReplayGrant,
+}
+
+impl AttemptPolicy {
+    /// Whether an attempt that just got the send lane may still go out.
+    fn may_start(&self) -> bool {
+        match self {
+            Self::StartBy(end) => Instant::now() < *end,
+            Self::If(Wanted(wanted)) => wanted(),
+            Self::RecoverReady | Self::ReplayGrant => true,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Wanted(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Wanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wanted")
+    }
 }
 
 enum SendBudget {
@@ -985,7 +1007,7 @@ impl HyperTransport {
                 })
             }
         };
-        if matches!(policy, AttemptPolicy::StartBy(at) if Instant::now() >= at) {
+        if !policy.may_start() {
             if let Some(permit) = permit {
                 complete_early_release(permit, "start_by").await;
             }
@@ -1513,6 +1535,7 @@ pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
     pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
     start_by: Option<Instant>,
+    wanted: Option<Wanted>,
     /// See [`ActionExecutor::self_roles_waiting_until`].
     self_roles_wait_until: Option<Instant>,
 }
@@ -1679,6 +1702,7 @@ impl ActionExecutor {
         Ok(Self {
             rsvp_webhook: None,
             start_by: None,
+            wanted: None,
             self_roles_wait_until: None,
             inner: Arc::new(ExecutorInner {
                 transport,
@@ -1716,6 +1740,19 @@ impl ActionExecutor {
     pub fn starting_by(&self, end: Instant) -> Self {
         Self {
             start_by: Some(end),
+            ..self.clone()
+        }
+    }
+
+    /// For a call that Discord's answer to another one can make unwanted. Pacing, a lookup or
+    /// the database can delay an attempt, so `wanted` is asked once it has the send lane: from
+    /// then on, no other call can get an answer before it is sent. If the attempt is no longer
+    /// wanted, it gives the lane back, sends nothing and fails as if the lane was taken. This
+    /// replaces [`Self::starting_by`]. Calls that retry on their own ignore it.
+    #[must_use]
+    pub fn sending_if(&self, wanted: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            wanted: Some(Wanted(Arc::new(wanted))),
             ..self.clone()
         }
     }
@@ -1965,17 +2002,18 @@ impl ActionExecutor {
         request: &Request,
         lane: Option<bool>,
     ) -> Result<(RawResponse, bool), DiscordError> {
-        let (wait, admission) = match self.start_by {
-            Some(end) => (
+        let (wait, policy) = match (&self.wanted, self.start_by) {
+            (Some(wanted), _) => (self.turn_wait(), AttemptPolicy::If(wanted.clone())),
+            (None, Some(end)) => (
                 end.saturating_duration_since(Instant::now())
                     .min(self.turn_wait()),
                 AttemptPolicy::StartBy(end),
             ),
-            None => (self.turn_wait(), AttemptPolicy::RecoverReady),
+            (None, None) => (self.turn_wait(), AttemptPolicy::RecoverReady),
         };
         let attempt = || {
             let deadline = Instant::now() + self.inner.moderation_timeout;
-            self.send_with_deadline(request, lane, deadline, admission)
+            self.send_with_deadline(request, lane, deadline, policy.clone())
         };
         let turns = &self.inner.transport.turns;
         if is_interaction_token_request(request) {
@@ -2736,7 +2774,7 @@ impl ActionExecutor {
         path: &str,
         backfill_wait: bool,
     ) -> Result<Option<(serde_json::Value, String, usize)>, String> {
-        let (res, observed_at) = self
+        let (res, observed_at, _) = self
             .observed_response(raw_get_route(path)?, backfill_wait, None)
             .await
             .map_err(|error| error.to_string())?;
@@ -2756,9 +2794,20 @@ impl ActionExecutor {
         path: &str,
         lane_deadline: Option<Instant>,
     ) -> Result<Option<(serde_json::Value, usize)>, DiscordError> {
+        let read = self.get_timed_job_json_by(path, lane_deadline).await?;
+        Ok(read.map(|(data, body_len, _)| (data, body_len)))
+    }
+
+    /// [`Self::get_job_json_by`] with the wire start of the answered attempt. Requests go out
+    /// one at a time, so of two answers, the one that was sent for later is the newer one.
+    pub async fn get_timed_job_json_by(
+        &self,
+        path: &str,
+        lane_deadline: Option<Instant>,
+    ) -> Result<Option<(serde_json::Value, usize, Instant)>, DiscordError> {
         let route = raw_get_route(path).map_err(DiscordError::Rejected)?;
-        let (res, _) = self.observed_response(route, false, lane_deadline).await?;
-        Ok(job_json(&res)?.map(|data| (data, res.body.len())))
+        let (res, _, sent_at) = self.observed_response(route, false, lane_deadline).await?;
+        Ok(job_json(&res)?.map(|data| (data, res.body.len(), sent_at)))
     }
 
     async fn observed_response(
@@ -2766,7 +2815,7 @@ impl ActionExecutor {
         route: Route<'static>,
         backfill_wait: bool,
         lane_deadline: Option<Instant>,
-    ) -> Result<(RawResponse, String), DiscordError> {
+    ) -> Result<(RawResponse, String, Instant), DiscordError> {
         let mut attempt: u32 = 0;
         let mut admitted_retry = false;
         loop {
@@ -2811,7 +2860,7 @@ impl ActionExecutor {
                     tokio::time::sleep(Duration::from_millis(backoff_ms(attempt))).await;
                     attempt += 1;
                 }
-                _ => return Ok((res, observed_at)),
+                _ => return Ok((res, observed_at, info.started_at)),
             }
         }
     }
@@ -4485,13 +4534,15 @@ impl ActionExecutor {
         let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
         let start_by = match policy {
             AttemptPolicy::StartBy(end) => end.min(deadline),
-            AttemptPolicy::RecoverReady | AttemptPolicy::ReplayGrant => deadline,
+            AttemptPolicy::RecoverReady | AttemptPolicy::If(_) | AttemptPolicy::ReplayGrant => {
+                deadline
+            }
         };
         let turns = &self.inner.transport.turns;
         let (mut res, _) = turns
             .reply(
                 budget.min(start_by.saturating_duration_since(Instant::now())),
-                || self.send_with_deadline(&req, None, deadline, policy),
+                || self.send_with_deadline(&req, None, deadline, policy.clone()),
             )
             .await?;
         match res.status {
