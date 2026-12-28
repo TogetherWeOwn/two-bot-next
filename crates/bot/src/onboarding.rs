@@ -186,10 +186,8 @@ impl QueueRow {
     /// erasure and an opt-out remove the record, and a later stay replaces it. A
     /// restore can bring it back, and then it takes the proof out of the job.
     fn join_on_record(&self, member: &QueuedMember) -> Option<i64> {
-        self.proven_join_ms.filter(|joined| {
-            member.joined_at_ms == Some(*joined)
-                && member.deleted_at_ms.is_none_or(|deleted| *joined > deleted)
-        })
+        self.proven_join_ms
+            .filter(|joined| member.stay_record().matches_proven(*joined))
     }
 
     /// A welcome needs a proven stay, and Discord has to say that the member is in
