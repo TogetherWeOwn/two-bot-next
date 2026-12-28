@@ -114,10 +114,6 @@ impl LaneWait {
         }
     }
 
-    fn none() -> Self {
-        Self::up_to(Duration::ZERO)
-    }
-
     fn reset(&mut self) {
         self.deadline = None;
     }
