@@ -33,8 +33,8 @@ jobs:
     if: >-
       toJSON(github.event.repository.private) == 'false'
       && github.run_attempt == '1'
-      && contains(fromJSON('["Rick7C2", "togetherweown[bot]", "two-ops-two-bot-next[bot]"]'), github.actor)
-      && contains(fromJSON('["Rick7C2", "togetherweown[bot]", "two-ops-two-bot-next[bot]"]'), github.triggering_actor)
+      && contains(fromJSON('["Rick7C2", "togetherweown[bot]", "two-ops-agent-2[bot]"]'), github.actor)
+      && contains(fromJSON('["Rick7C2", "togetherweown[bot]", "two-ops-agent-2[bot]"]'), github.triggering_actor)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

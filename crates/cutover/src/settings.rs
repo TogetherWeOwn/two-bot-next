@@ -15,7 +15,7 @@
 //! restart to apply), and ignored env-only/unknown rows (one log line each,
 //! never applied).
 
-use sqlx::{Pool, Postgres};
+use sqlx::{Executor, Pool, Postgres, Transaction};
 use two_bot_core::settings::{
     validate_write, IgnoreReason, KeyChange, RefreshReport, SettingRow, SettingsSnapshot,
     ValidatedWrite, WriteAction, WriteRefusal,
@@ -49,6 +49,13 @@ impl<'a> SettingsStore<'a> {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
+        Self::load_snapshot_in(tx).await
+    }
+
+    /// Finish a repeatable-read poll with the rows from that same snapshot.
+    pub async fn load_snapshot_in(
+        mut tx: Transaction<'_, Postgres>,
+    ) -> Result<SettingsSnapshot, sqlx::Error> {
         let revision = sqlx::query_scalar(
             "SELECT revision FROM guild_settings_revision WHERE singleton = TRUE",
         )
@@ -114,12 +121,18 @@ impl<'a> SettingsStore<'a> {
     /// the same revision with a new transaction ID. Resolve and check access
     /// to the settings table even on this path so schema failures surface.
     pub async fn poll_revision(&self) -> Result<SettingsRevision, sqlx::Error> {
+        Self::poll_revision_on(self.pool).await
+    }
+
+    pub async fn poll_revision_on(
+        db: impl Executor<'_, Database = Postgres>,
+    ) -> Result<SettingsRevision, sqlx::Error> {
         let (revision, transaction_id) = sqlx::query_as(
             "SELECT revision, xmin::text::bigint
              FROM guild_settings_revision WHERE singleton = TRUE
              AND NOT EXISTS (SELECT 1 FROM guild_settings WHERE FALSE)",
         )
-        .fetch_one(self.pool)
+        .fetch_one(db)
         .await?;
         Ok(SettingsRevision {
             revision,
@@ -137,11 +150,17 @@ impl<'a> SettingsStore<'a> {
 
     /// Read the revision identity and count together for poll reconciliation.
     pub async fn poll_counted_revision(&self) -> Result<(SettingsRevision, i64), sqlx::Error> {
+        Self::poll_counted_revision_on(self.pool).await
+    }
+
+    pub async fn poll_counted_revision_on(
+        db: impl Executor<'_, Database = Postgres>,
+    ) -> Result<(SettingsRevision, i64), sqlx::Error> {
         let (revision, transaction_id, rows) = sqlx::query_as(
             "SELECT revision, xmin::text::bigint, (SELECT count(*) FROM guild_settings)
              FROM guild_settings_revision WHERE singleton = TRUE",
         )
-        .fetch_one(self.pool)
+        .fetch_one(db)
         .await?;
         Ok((
             SettingsRevision {

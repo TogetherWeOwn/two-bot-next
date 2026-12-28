@@ -571,3 +571,34 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
     }
     cleanup(pool, &schema).await;
 }
+
+#[tokio::test]
+async fn an_old_offset_spelling_keeps_its_send_fence_and_lease() {
+    let (pool, schema) = setup().await;
+    let mut old = claim(&"a".repeat(64));
+    old.started_at = "2026-10-12T22:00:00.000+02:00".into();
+    let canonical = claim(&"b".repeat(64));
+    let token = claimed(claim_live(&pool, &old).await.unwrap());
+    assert_eq!(
+        claim_live(&pool, &canonical).await.unwrap(),
+        ClaimOutcome::InFlight
+    );
+    age_claim(&pool, &old.dedup_key, STALE_CLAIM_LEASE_SECS + 1).await;
+    let new_token = claimed(claim_live(&pool, &canonical).await.unwrap());
+    assert!(!mark_live_send_started(&pool, &old.dedup_key, &token)
+        .await
+        .unwrap());
+    assert!(
+        mark_live_send_started(&pool, &canonical.dedup_key, &new_token)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        claim_live(&pool, &old).await.unwrap(),
+        ClaimOutcome::Duplicate
+    );
+    let mut later = claim(&"c".repeat(64));
+    later.started_at = "2026-10-12T20:00:00.000000001Z".into();
+    claimed(claim_live(&pool, &later).await.unwrap());
+    cleanup(pool, &schema).await;
+}
