@@ -627,7 +627,18 @@ async fn a_delete_that_discord_may_have_seen_is_never_sent_again() {
         let bench = Bench::new().await;
         bench.world.lock().unwrap().delete_answer = Some(answer);
         bench.busy(busy_at(4, SHORT / 10));
-        let outcome = bench.process(create(BAD, "blocked")).await;
+        // In the bot such a call keeps the lane for a minute. Here it gets free at once, so
+        // that nothing but the rule keeps automod from another try.
+        let free = async {
+            loop {
+                tokio::time::sleep(SHORT / 20).await;
+                bench.lane.held.store(false, Ordering::SeqCst);
+            }
+        };
+        let outcome = tokio::select! {
+            outcome = bench.process(create(BAD, "blocked")) => outcome,
+            () = free => unreachable!(),
+        };
         assert_eq!(&outcome, expected, "answer {nth}");
         bench.lane.held.store(false, Ordering::SeqCst);
         let again = bench.process(create(BAD, "blocked")).await;
