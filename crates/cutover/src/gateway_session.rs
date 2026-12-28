@@ -556,6 +556,20 @@ impl Drop for DiscardUnlessReleased {
     }
 }
 
+/// Records that a gateway ran on this database since the last restore or import.
+/// Survives session clearing and member erasure; cleared only by `end_stay_proofs`.
+pub(crate) async fn mark_gateway_started(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO gateway_starts (singleton, started_at)
+         VALUES (TRUE, clock_timestamp())
+         ON CONFLICT (singleton) DO UPDATE
+         SET started_at = GREATEST(gateway_starts.started_at, EXCLUDED.started_at)",
+    )
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct GatewaySessionStore {
     pool: PgPool,
@@ -658,6 +672,9 @@ impl GatewaySessionStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if advanced == 1 {
+            mark_gateway_started(&mut tx).await?;
+        }
         tx.commit().await?;
         if advanced == 1 {
             *row = Row::Held(next);
@@ -759,6 +776,7 @@ impl GatewaySessionStore {
         .bind(&next.stored)
         .execute(&mut *tx)
         .await?;
+        mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *row = Row::Held(next);
         Ok(())
@@ -1187,6 +1205,7 @@ impl GatewaySessionStore {
         } else {
             BootDirective::None
         };
+        mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *row = loaded.map_or(Row::Next(None), Row::Held);
         Ok((saved, directive))
@@ -1280,6 +1299,8 @@ impl GatewaySessionStore {
         let mut tx = self.pool.begin().await?;
         self.hold(&mut row, &mut tx).await?;
         let Row::Held(held) = &*row else {
+            mark_gateway_started(&mut tx).await?;
+            tx.commit().await?;
             if let Row::Unread = *row {
                 *row = Row::Next(None);
             }
@@ -1300,6 +1321,7 @@ impl GatewaySessionStore {
         .bind(by_discord && !held.own)
         .execute(&mut *tx)
         .await?;
+        mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *row = Row::Next(Some(held));
         Ok(())
@@ -1796,6 +1818,7 @@ impl GatewaySessionStore {
             tx.rollback().await?;
             return Err(record_changed());
         }
+        mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *row = Row::Held(next);
         Ok((DispatchAction::Apply, job_id))

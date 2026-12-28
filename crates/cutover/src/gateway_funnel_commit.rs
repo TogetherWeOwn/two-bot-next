@@ -14,7 +14,8 @@ use two_bot_core::{
 };
 
 use super::{
-    decode_error, insert_event, milestone_event, only_messages, GatewaySessionStore, Held, Row,
+    decode_error, insert_event, mark_gateway_started, milestone_event, only_messages,
+    GatewaySessionStore, Held, Row,
 };
 use crate::db::{move_milestone_earlier, FunnelWrite};
 
@@ -580,6 +581,9 @@ impl GatewaySessionStore {
         .bind(row.stored())
         .fetch_optional(&mut **tx)
         .await?;
+        if reply.is_some() {
+            mark_gateway_started(tx).await?;
+        }
         Ok(reply.map(|sqlx::types::Json(reply)| reply))
     }
 }
