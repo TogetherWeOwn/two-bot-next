@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use sqlx::{PgConnection, Postgres, Transaction};
 use two_bot_core::backup::dump::WAITING_FOR_ROW;
 use two_bot_core::backup::DUMP_TABLES;
+use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 
 use crate::member_erasure::{
     is_identity_column, plan, redact_draw, redact_giveaway_draws, TablePlan,
@@ -344,18 +345,19 @@ const ONLY_A_RECEIPT: &str = "INSERT INTO privacy_opt_outs (guild_id, member_id,
 
 /// Whether a bot ran on the target since the backup ($1 the receipts in the file, $2 its
 /// saved positions). If Discord does not resume the session, a bot of an earlier version
-/// deletes the old position before it saves a new one, so a missing one shows that too. If
-/// the backup had none, an import brings the one of the live bot, and only another one shows
-/// a bot. An export without the backup file does not know what that had, only the last
-/// position there.
+/// deletes the old position before it saves a new one, so a missing one shows that too. A
+/// position that the file has too is of a live bot, and an import has brought it. If the
+/// backup had none, that can also be an earlier position of the same session. An export
+/// without the backup file does not know what that had, only the last position there.
 const BOT_RAN: &str = "SELECT CASE WHEN EXISTS (SELECT FROM gateway_sessions)
          THEN EXISTS (
              SELECT FROM gateway_sessions AS here
-             WHERE here.updated_at > known.saved OR known.saved IS NULL AND NOT EXISTS (
+             WHERE (here.updated_at > known.saved OR known.saved IS NULL) AND NOT EXISTS (
                  SELECT FROM jsonb_populate_recordset(NULL::gateway_sessions, $2) AS live
                  WHERE live.guild_id = here.guild_id AND live.shard_id = here.shard_id
                      AND live.session_id = here.session_id
-                     AND live.updated_at >= here.updated_at))
+                     AND (live.updated_at = here.updated_at
+                         OR known.saved IS NULL AND live.updated_at > here.updated_at)))
          ELSE known.saved IS NOT NULL END
      FROM (SELECT max((CASE WHEN receipt ? 'bot_ran_until_backup'
                THEN receipt ->> 'bot_ran_until_backup'
@@ -368,23 +370,34 @@ const KEPT_OUT: &str = "SELECT guild_id, member_id FROM privacy_opt_outs
          SELECT guild_id, member_id FROM jsonb_populate_recordset(NULL::privacy_opt_outs, $1))
      ORDER BY 1, 2";
 
+/// Clear what staff wrote in the saved unbans that an erasure at $3 kept, as `erase_member`
+/// does. If the file ($4 its saved unbans) has such a row with a text, that is from a ban
+/// after the erasure, and a part of the file has brought it.
+const CLEAR_KEPT_UNBANS: &str = "UPDATE moderation_scheduled_unbans AS kept
+     SET reason = $5, created_at = $3::timestamptz
+     WHERE guild_id = $1 AND user_id = $2 AND NOT EXISTS (
+         SELECT FROM jsonb_populate_recordset(NULL::moderation_scheduled_unbans, $4) AS live
+         WHERE live.request_id = kept.request_id AND live.reason <> $5)";
+
 struct Removed {
     /// The table that shows it, see [`Kind`].
     table: &'static str,
     /// With the time of the removal.
     file_newer: Vec<(Member, String)>,
-    target_newer: Vec<Member>,
+    /// With the time of the removal.
+    target_newer: Vec<(Member, String)>,
     /// What the removal deletes, as far as the target has the table.
     plan: Vec<TablePlan>,
 }
 
-/// The draws of the giveaways.
+/// An erasure keeps some rows of these two tables and clears what they say of the member.
+/// An opt-out leaves both tables alone.
 const DRAWS: &str = "giveaway_draws";
+const UNBANS: &str = "moderation_scheduled_unbans";
 
 impl Removed {
-    /// Whether this is an erasure, and the target has draws. An opt-out keeps them as they are.
-    fn redacts_draws(&self) -> bool {
-        self.plan.iter().any(|entry| entry.table == DRAWS)
+    fn covers(&self, table: &str) -> bool {
+        self.plan.iter().any(|entry| entry.table == table)
     }
 }
 
@@ -513,32 +526,54 @@ impl Erasures {
         Ok(mixed.into_iter().collect())
     }
 
-    /// Take whoever was erased in the target since the file out of the draws in the file. An
-    /// erasure keeps those of other giveaways, so [`Self::take_back`] does not delete them.
+    /// Clear in the file what it says of members who were erased in the target since, where an
+    /// erasure keeps the row: the draws of other giveaways, and what lifts a temporary ban.
+    /// So [`Self::take_back`] does not delete these rows.
     pub(crate) fn redact(&self, rows: &mut [ImportRow]) {
-        for (guild, member) in self
-            .removed
-            .iter()
-            .filter(|removed| removed.redacts_draws())
-            .flat_map(|removed| &removed.target_newer)
-        {
-            for row in rows.iter_mut().filter(|row| row.table == DRAWS) {
-                redact_draw(&mut row.row, guild, member);
+        for removed in &self.removed {
+            for ((guild, member), removed_at) in &removed.target_newer {
+                for ImportRow { table, row } in rows.iter_mut() {
+                    if table == DRAWS && removed.covers(DRAWS) {
+                        redact_draw(row, guild, member);
+                    } else if table == UNBANS
+                        && removed.covers(UNBANS)
+                        && row["guild_id"] == **guild
+                        && row["user_id"] == **member
+                    {
+                        row["reason"] = ERASED_UNBAN_REASON.into();
+                        row["created_at"] = removed_at.as_str().into();
+                    }
+                }
             }
         }
     }
 
     /// Repeat the removals that are new to the target, and count the deleted rows. The live
     /// database checked before its own that nothing of the member was in progress.
-    pub(crate) async fn repeat(&self, conn: &mut PgConnection) -> Result<u64, sqlx::Error> {
+    pub(crate) async fn repeat(
+        &self,
+        conn: &mut PgConnection,
+        file: &[ImportRow],
+    ) -> Result<u64, sqlx::Error> {
+        let unbans = of_table(file, UNBANS);
         let mut rows = 0;
         for removed in &self.removed {
-            for (member, _) in &removed.file_newer {
+            for (member, removed_at) in &removed.file_newer {
                 for entry in &removed.plan {
                     rows += delete(conn, entry, "TRUE", member).await?;
                 }
-                if removed.redacts_draws() {
+                if removed.covers(DRAWS) {
                     redact_giveaway_draws(conn, &member.0, &member.1).await?;
+                }
+                if removed.covers(UNBANS) {
+                    sqlx::query(CLEAR_KEPT_UNBANS)
+                        .bind(&member.0)
+                        .bind(&member.1)
+                        .bind(removed_at)
+                        .bind(&unbans)
+                        .bind(ERASED_UNBAN_REASON)
+                        .execute(&mut *conn)
+                        .await?;
                 }
                 rows += delete_waiting(conn, "TRUE").await?;
             }
@@ -604,7 +639,8 @@ impl Erasures {
     fn not_taken(&self, removed: &Removed, named: &BTreeSet<String>) -> BTreeSet<Member> {
         let opt_outs = removed.table == "privacy_opt_out_audit";
         let kept_out = self.kept_out.iter().filter(|_| opt_outs);
-        let members = removed.target_newer.iter().chain(kept_out);
+        let target_newer = removed.target_newer.iter().map(|(member, _)| member);
+        let members = target_newer.chain(kept_out);
         members
             .filter(|(_, member)| named.contains(member))
             .cloned()
@@ -965,16 +1001,16 @@ fn snowflakes<'a>(rows: impl Iterator<Item = &'a ImportRow>) -> BTreeSet<String>
     found
 }
 
-/// Members in the file whose removal is new to it.
+/// Members in the file whose removal is new to it, with the time of the removal.
 async fn new_to_file(
     conn: &mut PgConnection,
     kind: &Kind,
     rows: &[ImportRow],
-) -> Result<Vec<Member>, sqlx::Error> {
+) -> Result<Vec<(Member, String)>, sqlx::Error> {
     let members: Vec<String> = snowflakes(rows.iter()).into_iter().collect();
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let found: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH {}
-         SELECT held.guild_id, member
+         SELECT held.guild_id, member, held.at::text
          FROM unnest($2::text[]) AS ids (member)
          CROSS JOIN (SELECT DISTINCT guild_id FROM held) AS guilds
          JOIN held ON held.guild_id = guilds.guild_id
@@ -986,7 +1022,11 @@ async fn new_to_file(
     .bind(of_table(rows, kind.table))
     .bind(members)
     .fetch_all(conn)
-    .await
+    .await?;
+    let found = found.into_iter();
+    Ok(found
+        .map(|(guild, member, at)| ((guild, member), at))
+        .collect())
 }
 
 async fn delete(
