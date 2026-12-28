@@ -1618,7 +1618,7 @@ fn apply_dispatch<I: InviteSource>(
                 handle.block_on(checkpoint_io(
                     worker_state,
                     generation,
-                    failures,
+                    checkpoints,
                     deadline,
                     runtime.dispatch_self_role_reaction(
                         &dispatch.event,
