@@ -197,11 +197,10 @@ they use `PAPERCLIP_RUN_SCRATCH_DIR` when supplied; no database, Rust compilatio
 or network access is involved. The checker defaults to the repository containing
 the script; `--root` is available for fixtures/other checkouts.
 
-The `job inputs changed` job runs these fixtures and the checker when the
-migration selector is active, before the selected suites acquire runners.
-The checker uses the PR base SHA on pull requests, the merge-group base SHA
-in the merge queue, the push-before SHA on `main` pushes, and `origin/main`
-when the event supplies no baseline. Git history is fetched with
+The `migration safety` job runs these fixtures, `scripts/test_lint_migrations.py`,
+`scripts/test_check_migration_rollback_safe.py` and the checker on every CI run.
+The checker uses the PR base SHA on pull requests and the push-before SHA on
+`main` pushes. Git history is fetched with
 `fetch-depth: 0`, as documented by
 [actions/checkout](https://github.com/actions/checkout#fetch-all-history-for-all-tags-and-branches).
 Missing Git baselines fail closed. Symlinked migrations and ancestors (including
