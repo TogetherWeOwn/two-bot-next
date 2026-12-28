@@ -49,6 +49,26 @@ macro_rules! start_is_unclaimed {
     };
 }
 
+/// Scheduled future events of guild `$1` with attendees and a channel, whose
+/// reminder is due at `$2` for starts up to `$3`.
+macro_rules! due_events {
+    () => {
+        concat!(
+            " FROM scheduled_events e
+              WHERE e.guild_id = $1 AND e.status = 'scheduled'
+                AND e.channel_id IS NOT NULL AND e.starts_at > $2 AND e.starts_at <= $3
+                AND EXISTS (SELECT 1 FROM event_rsvps r
+                             WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
+                               AND r.status IN ('going', 'interested'))
+                AND ",
+            start_is_unclaimed!("$2")
+        )
+    };
+}
+
+/// Id and start of an event. An event that moved is another one here.
+pub type EventStart = (String, String);
+
 #[derive(sqlx::FromRow)]
 pub struct EventReminder {
     pub event_id: String,
@@ -70,20 +90,21 @@ pub async fn due_event_reminders(
     guild: &str,
     now: u64,
 ) -> Result<Vec<EventReminder>, sqlx::Error> {
-    due_event_reminders_before(pool, guild, now, u64::MAX).await
+    due_event_reminders_among(pool, guild, now, None).await
 }
 
-/// Apply an earlier start cutoff before reading any candidate's attendee roster.
-/// The cutoff cannot widen the ordinary lead window or the two-event batch.
+/// [`due_event_reminders`] for these events only, or for all with `None`.
+/// The other events take no place in the two-event batch.
 /// Give first reminders their last chance before moved events, but only when
 /// the guild has room for a first claim. Dispatch rechecks capacity under lock.
-pub async fn due_event_reminders_before(
+pub async fn due_event_reminders_among(
     pool: &PgPool,
     guild: &str,
     now: u64,
-    latest_start: u64,
+    events: Option<&[EventStart]>,
 ) -> Result<Vec<EventReminder>, sqlx::Error> {
     let lead_ms = reminder_lead_ms(pool, guild).await?;
+    let (ids, starts): (Vec<_>, Vec<_>) = events.unwrap_or_default().iter().cloned().unzip();
     sqlx::query_as(concat!(
         "SELECT e.event_id, e.name, e.starts_at, e.channel_id,
                 ARRAY(SELECT r.user_id FROM event_rsvps r
@@ -92,16 +113,10 @@ pub async fn due_event_reminders_before(
                       ORDER BY r.user_id LIMIT $5) AS attendees,
                 (SELECT count(*) FROM event_rsvps r
                   WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
-                    AND r.status IN ('going', 'interested')) AS attendee_count
-           FROM scheduled_events e
-          WHERE e.guild_id = $1 AND e.status = 'scheduled'
-            AND e.channel_id IS NOT NULL AND e.starts_at > $2 AND e.starts_at <= $3
-            AND EXISTS (SELECT 1 FROM event_rsvps r
-                         WHERE r.guild_id = e.guild_id AND r.event_id = e.event_id
-                           AND r.status IN ('going', 'interested'))
-            AND ",
-        start_is_unclaimed!("$2"),
-        " ORDER BY (e.starts_at <= $6
+                    AND r.status IN ('going', 'interested')) AS attendee_count",
+        due_events!(),
+        " AND ($8 OR (e.event_id, e.starts_at) IN (SELECT * FROM unnest($9::text[], $10::text[])))
+          ORDER BY (e.starts_at <= $6
                     AND NOT EXISTS (SELECT 1 FROM automation_audit_log d
                                      WHERE d.id = 'event:reminder:' || e.guild_id || ':' || e.event_id)
                     AND (SELECT count(*) FROM automation_audit_log
@@ -110,11 +125,34 @@ pub async fn due_event_reminders_before(
     ))
     .bind(guild)
     .bind(format_iso_ms(now))
-    .bind(format_iso_ms(latest_start.min(now.saturating_add(lead_ms))))
+    .bind(format_iso_ms(now.saturating_add(lead_ms)))
     .bind(EVENT_REMINDER_BATCH_LIMIT)
     .bind(MAX_RSVPS_PER_EVENT + 1)
     .bind(format_iso_ms(now.saturating_add(SCHEDULER_TICK_MS)))
     .bind(DELIVERY_CAP)
+    .bind(events.is_none())
+    .bind(ids)
+    .bind(starts)
+    .fetch_all(pool)
+    .await
+}
+
+/// Every event whose reminder is due, without the attendees. Discord allows 100
+/// scheduled events per server.
+pub async fn due_event_starts(
+    pool: &PgPool,
+    guild: &str,
+    now: u64,
+) -> Result<Vec<EventStart>, sqlx::Error> {
+    let lead_ms = reminder_lead_ms(pool, guild).await?;
+    sqlx::query_as(concat!(
+        "SELECT e.event_id, e.starts_at",
+        due_events!(),
+        " ORDER BY e.starts_at, e.event_id LIMIT 100"
+    ))
+    .bind(guild)
+    .bind(format_iso_ms(now))
+    .bind(format_iso_ms(now.saturating_add(lead_ms)))
     .fetch_all(pool)
     .await
 }
@@ -130,8 +168,7 @@ pub async fn configured_lead_minutes<'e>(
     Ok(lead.unwrap_or(DEFAULT_LEAD_MINUTES))
 }
 
-/// How long before its start an event of this guild becomes due.
-pub async fn reminder_lead_ms<'e>(
+async fn reminder_lead_ms<'e>(
     executor: impl PgExecutor<'e>,
     guild: &str,
 ) -> Result<u64, sqlx::Error> {

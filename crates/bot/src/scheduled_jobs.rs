@@ -20,9 +20,10 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 use two_bot_core::{
     activation::LiveCapability, audit_scheduled, begin_scheduled_delivery, claim_due,
-    clamp_retry_delay_ms, complete_run, format_iso_ms, lease_until_ms, neutralize_scheduled_body,
-    parse_iso_ms, post_failure_retryable, FeatureGates, OccurrenceOutcome, ScheduledAuditInput,
-    ScheduledMessageRow, ScheduledStoreError, SCHEDULER_TICK_MS, TICKER_BATCH_LIMIT,
+    clamp_retry_delay_ms, complete_run, event_reminder_store::EventStart, format_iso_ms,
+    lease_until_ms, neutralize_scheduled_body, parse_iso_ms, post_failure_retryable, FeatureGates,
+    OccurrenceOutcome, ScheduledAuditInput, ScheduledMessageRow, ScheduledStoreError,
+    SCHEDULER_TICK_MS, TICKER_BATCH_LIMIT,
 };
 use two_bot_discord::{
     executor::{ActionExecutor, DiscordError},
@@ -33,7 +34,7 @@ use crate::{
     activation::BootActivation,
     db_log::db_class,
     jobs::{self, ErrorClass, Job, JobAction},
-    website_jobs::{snapshot_events_once, Context},
+    website_jobs::{read_events, save_events, Context},
 };
 
 pub const NAMES: [&str; 1] = ["scheduled_messages"];
@@ -41,14 +42,13 @@ pub const NAMES: [&str; 1] = ["scheduled_messages"];
 const AUDIT_ACTION: &str = "scheduled.run";
 const ORPHAN_REASON: &str = "Scheduled message run was not recorded";
 const EVENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
-/// A failed read of the event list costs its timeout, and then the wait for a free send
-/// lane and the next run. An event that starts sooner than this is not worth that risk.
-const EVENT_REFRESH_MIN_LEAD_MS: u64 = 60_000;
+/// An event that starts sooner than this is reminded without a read. The answer to a read can
+/// take 15 seconds and then pause every request of the bot, often for up to a minute. After
+/// that, the reminder still needs a run or two.
+const EVENT_REFRESH_MIN_LEAD_MS: u64 = 120_000;
 /// The next run may be too late for an event that starts within this time: it comes up to
 /// 15 seconds later and posts its scheduled messages first.
 const LAST_RUN_LEAD_MS: u64 = SCHEDULER_TICK_MS + 5_000;
-/// Every due reminder may go out, whenever its event starts.
-const ANY_START: u64 = u64::MAX;
 
 #[cfg(test)]
 #[path = "scheduled_jobs_tests.rs"]
@@ -111,59 +111,73 @@ async fn run(context: &Context, shutdown: &watch::Receiver<bool>) -> Result<(), 
     tick_with(pool, &context.rest, &context.guild, now_ms, ready).await
 }
 
-/// The latest event start for which a reminder may go out in this run, if any.
+/// Which of the due reminders may go out in this run.
+enum Ready {
+    All,
+    /// Only those of these events. The others wait for a later run.
+    Only(Vec<EventStart>),
+}
+
+/// Find out which reminders may go out in this run, and read Discord's event list for them.
 ///
-/// The stored events are as old as the last poll, or older after downtime. Before a
-/// reminder goes out, this stores Discord's current list, so a cancelled or moved event
-/// pings nobody. If Discord does not answer in time, the reminder uses the stored event.
+/// The stored events are as old as the last poll, or older after downtime. If Discord
+/// answers, its answer decides: only an event that it lists at the stored start is reminded,
+/// also when the answer can't be saved.
 ///
-/// One failed read counts for every event that was due by then. Each read can block the send
-/// lane again, so the next one waits until those events are done. An event that is about to
-/// start does not wait for a read either.
+/// Without an answer, the events that were due for this read are reminded from the stored
+/// event. Each read can block the send lane again, so the next one, for events that became
+/// due since, waits until those are done. An event that is about to start does not wait for
+/// a read either.
 async fn reminders_ready(
     pool: &PgPool,
     context: &Context,
     shutdown: &watch::Receiver<bool>,
-) -> Option<u64> {
-    use two_bot_core::{
-        event_reminder_store::{due_event_reminders, reminder_lead_ms},
-        now_iso,
-    };
+) -> Ready {
+    use two_bot_core::{event_reminder_store::due_event_starts, now_iso, EventStatus};
 
     let guild = &context.guild;
     let now = now_ms();
-    let Ok(due) = due_event_reminders(pool, guild, now).await else {
-        return Some(ANY_START); // The reminder phase reports the failing database.
+    let Ok(due) = due_event_starts(pool, guild, now).await else {
+        return Ready::All; // The reminder phase reports the failing database.
     };
-    let first = due.into_iter().next().map(|event| event.starts_at);
-    let mut unread_until = context.events_unread_until.lock().await;
-    if first
-        .as_ref()
-        .is_none_or(|start| *start > format_iso_ms(*unread_until))
-    {
-        *unread_until = 0;
-    }
-    let stored_until = (*unread_until).max(now + EVENT_REFRESH_MIN_LEAD_MS);
-    if first? <= format_iso_ms(stored_until) {
-        return Some(stored_until);
+    let mut last = context.due_events.lock().await;
+    last.unread.retain(|event| due.contains(event));
+    last.gone.retain(|event| due.contains(event));
+    let mut open = due.clone();
+    open.retain(|event| !last.gone.contains(event));
+    let soon = format_iso_ms(now + EVENT_REFRESH_MIN_LEAD_MS);
+    let mut stored = open.clone();
+    stored.retain(|event| event.1 <= soon || last.unread.contains(event));
+    if !stored.is_empty() || due.iter().all(|event| last.unread.contains(event)) {
+        return Ready::Only(stored);
     }
     if !context.rest.send_lane_is_free().await {
         tracing::warn!("event reminder waits for the send lane");
-        return None;
+        return Ready::Only(Vec::new());
     }
-    let Ok(lead) = reminder_lead_ms(pool, guild).await else {
-        return Some(ANY_START);
-    };
     // Set before the read, so a run that is cancelled during the read counts as failed.
-    *unread_until = now + lead;
+    last.unread = due;
     let read_at = now_iso();
-    let refresh = snapshot_events_once(pool, &context.rest, guild, shutdown, &read_at);
-    if let Ok(Ok(())) = tokio::time::timeout(EVENT_REFRESH_TIMEOUT, refresh).await {
-        *unread_until = 0;
-        return Some(ANY_START);
+    let read = read_events(&context.rest, guild);
+    let Ok(Ok(events)) = tokio::time::timeout(EVENT_REFRESH_TIMEOUT, read).await else {
+        tracing::warn!("events not refreshed; the reminder uses the stored event");
+        return Ready::Only(open);
+    };
+    let listed: Vec<EventStart> = events
+        .iter()
+        .filter(|event| event.status == EventStatus::Scheduled)
+        .map(|event| (event.id.clone(), event.starts_at.clone()))
+        .collect();
+    last.gone = std::mem::take(&mut last.unread);
+    last.gone.retain(|event| !listed.contains(event));
+    let save = save_events(pool, guild, shutdown, &read_at, &events);
+    if !matches!(
+        tokio::time::timeout(EVENT_REFRESH_TIMEOUT, save).await,
+        Ok(Ok(()))
+    ) {
+        tracing::warn!("events not saved; the reminder still follows Discord's answer");
     }
-    tracing::warn!("events not refreshed; the reminder uses the stored event");
-    Some(*unread_until)
+    Ready::Only(listed)
 }
 
 /// Identity can only narrow the env gate: the ticker posts under the token's
@@ -240,14 +254,13 @@ enum Step {
 /// failing reports the tick as unhealthy; committed work in every phase is
 /// retained. No detached work, no phase parallelism, no timeout reset.
 ///
-/// `reminders_ready` runs right before the reminders. It gives the latest event start that
-/// may be reminded, or holds all reminders back for a later tick.
+/// `reminders_ready` runs right before the reminders and can hold some back for a later tick.
 async fn tick_with(
     pool: &PgPool,
     rest: &ActionExecutor,
     guild: &str,
     clock: impl Fn() -> u64 + Send + Sync,
-    reminders_ready: impl Future<Output = Option<u64>> + Send,
+    reminders_ready: impl Future<Output = Ready> + Send,
 ) -> Result<(), ErrorClass> {
     let started = tokio::time::Instant::now();
     let schedule_error = run_schedule_phase(pool, rest, guild, &clock).await;
@@ -270,7 +283,7 @@ pub(crate) async fn tick(
     guild: &str,
     clock: impl Fn() -> u64 + Send + Sync,
 ) -> Result<(), ErrorClass> {
-    tick_with(pool, rest, guild, clock, async { Some(ANY_START) }).await
+    tick_with(pool, rest, guild, clock, async { Ready::All }).await
 }
 
 /// Claim and run due scheduled occurrences, stopping the batch on the first
@@ -330,20 +343,20 @@ async fn remind_event_attendees(
     rest: &ActionExecutor,
     guild: &str,
     clock: &impl Fn() -> u64,
-    latest_start: Option<u64>,
+    ready: Ready,
 ) -> Result<(), ErrorClass> {
     use two_bot_core::event_reminder_store::{
         begin_event_reminder_delivery_with_clock, delete_passed_reminder_starts,
-        due_event_reminders_before,
+        due_event_reminders_among,
     };
 
-    // Even when no reminder is ready, expire old start claims below.
-    let due = match latest_start {
-        Some(start) => due_event_reminders_before(pool, guild, clock(), start)
-            .await
-            .map_err(reminder_database)?,
-        None => Vec::new(),
+    let only = match &ready {
+        Ready::All => None,
+        Ready::Only(events) => Some(events.as_slice()),
     };
+    let due = due_event_reminders_among(pool, guild, clock(), only)
+        .await
+        .map_err(reminder_database)?;
     for event in due {
         let start = parse_iso_ms(&event.starts_at);
         let left = start.unwrap_or_default().saturating_sub(clock());

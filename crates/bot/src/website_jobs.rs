@@ -13,11 +13,12 @@ use two_bot_core::{
     backup::guild_config::LIVE_GUILD_ID,
     build_community_snapshot, build_counter_reading,
     database_tls::{self, TlsPolicy},
-    diagnose_rank_roles, match_rank_roles, normalize_events, now_iso, read_raid_windows,
-    replace_events,
+    diagnose_rank_roles,
+    event_reminder_store::EventStart,
+    match_rank_roles, normalize_events, now_iso, read_raid_windows, replace_events,
     website_store::write_rank_snapshot_at,
     write_counter, Config, JobGate, RankKey, RankRole, RankRungProblem, RawScheduledEvent,
-    RosterMember, ScheduledEventsSkip, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS,
+    RosterMember, ScheduledEvent, ScheduledEventsSkip, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS,
     RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
 };
 use two_bot_discord::executor::{ActionExecutor, DiscordError};
@@ -291,9 +292,18 @@ pub(crate) struct Context {
     pub(crate) guild: String,
     observation: ObservationLane,
     events_gate: JobGate,
-    /// The latest start that was due when the event list could not be read. Reminders up to
-    /// this start use the stored events. 0 when none of them is left.
-    pub(crate) events_unread_until: tokio::sync::Mutex<u64>,
+    pub(crate) due_events: tokio::sync::Mutex<DueEvents>,
+}
+
+/// What the last read of the event list means for the events whose reminder is due.
+#[derive(Default)]
+pub(crate) struct DueEvents {
+    /// They were due when the list could not be read, so no other read is made for them. Their
+    /// reminder uses the stored event.
+    pub(crate) unread: Vec<EventStart>,
+    /// Discord did not list them at this start. They get no reminder, also when the stored
+    /// event could not be replaced yet.
+    pub(crate) gone: Vec<EventStart>,
 }
 
 impl Context {
@@ -368,7 +378,7 @@ impl Context {
             guild,
             observation: ObservationLane::default(),
             events_gate: JobGate::default(),
-            events_unread_until: Default::default(),
+            due_events: Default::default(),
         }
     }
 }
@@ -474,7 +484,7 @@ pub async fn serve(
                     guild: guild.to_string(),
                     observation: ObservationLane::with_watch(None, RosterWatch::global()),
                     events_gate: JobGate::default(),
-                    events_unread_until: Default::default(),
+                    due_events: Default::default(),
                 });
                 for (name, (kind, cadence, startup_jitter)) in NAMES
                     .into_iter()
@@ -1104,6 +1114,15 @@ pub(crate) async fn snapshot_events_once(
     shutdown: &watch::Receiver<bool>,
     observed_at: &str,
 ) -> Result<(), ErrorClass> {
+    let events = read_events(rest, guild).await?;
+    save_events(pool, guild, shutdown, observed_at, &events).await
+}
+
+/// Discord's current event list. An error means that there is no usable answer.
+pub(crate) async fn read_events(
+    rest: &ActionExecutor,
+    guild: &str,
+) -> Result<Vec<ScheduledEvent>, ErrorClass> {
     let path = format!("/guilds/{guild}/scheduled-events?with_user_count=true");
     let (response, body_len) =
         Kind::Events.read(rest.get_job_json_by(&path, rest.boot_lane_deadline()).await)?;
@@ -1116,7 +1135,17 @@ pub(crate) async fn snapshot_events_once(
         .iter()
         .map(|value| raw_event(value, guild))
         .collect::<Result<Vec<_>, _>>()?;
-    let events = normalize_events(&raw).ok_or(ErrorClass::Rest)?;
+    normalize_events(&raw).ok_or(ErrorClass::Rest)
+}
+
+/// Replace the stored events with a list that was read at `observed_at`.
+pub(crate) async fn save_events(
+    pool: &PgPool,
+    guild: &str,
+    shutdown: &watch::Receiver<bool>,
+    observed_at: &str,
+    events: &[ScheduledEvent],
+) -> Result<(), ErrorClass> {
     if publication_stopped(shutdown) {
         return Ok(());
     }
@@ -1131,7 +1160,7 @@ pub(crate) async fn snapshot_events_once(
         );
         return Ok(());
     }
-    match replace_events(pool, guild, observed_at, &events).await {
+    match replace_events(pool, guild, observed_at, events).await {
         Ok(None) => Ok(()),
         Ok(Some(skip)) => {
             tracing::warn!(
