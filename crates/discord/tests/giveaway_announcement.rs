@@ -12,8 +12,11 @@
 mod common;
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use common::{MockRest, RestRequest, ScriptedResponse};
@@ -27,6 +30,7 @@ use two_bot_core::{
     giveaway_store::{self as store, NewDraw, NewGiveaway},
     send_admission::{PgSendAdmission, SendAdmission},
 };
+use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
 use two_bot_discord::{giveaway::GiveawayRuntime, ActionExecutor};
 use two_bot_testsupport::TestDatabase;
 
@@ -65,6 +69,16 @@ impl Staff {
         sql.trim().trim_end_matches(';').replace("<guild>", GUILD)
     }
 }
+
+/// The two ways to delete a member's data.
+#[derive(Clone, Copy)]
+enum Erasure {
+    /// `/privacy delete`
+    OnRequest,
+    /// `erase-member`
+    ByOperator,
+}
+use Erasure::{ByOperator, OnRequest};
 
 /// What Discord does with one `POST`.
 #[derive(Clone, Copy)]
@@ -376,6 +390,65 @@ impl World {
         .unwrap()
     }
 
+    /// Delete the data of a member who is named in a saved draw.
+    async fn erase(&self, how: Erasure, member: u64) {
+        use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
+        let member = (FIRST_MEMBER + member).to_string();
+        assert!(self.saved().await.to_string().contains(&member));
+        match how {
+            OnRequest => {
+                request_user_deletion(self.pool(), GUILD, &member)
+                    .await
+                    .unwrap();
+                let report = run_retention(self.pool(), RetentionMode::Execute).await;
+                assert_eq!(report.unwrap().deletions_completed, 1);
+            }
+            ByOperator => {
+                let execute = ErasureMode::Execute { actor: STAFF };
+                erase_member(self.pool(), GUILD, &member, execute)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(!self.saved().await.to_string().contains(&member));
+    }
+
+    /// Run `work` until the bot sent its write number `count`. It stops there until
+    /// it is awaited again. The check comes before every step, so the bot cannot act
+    /// on the answer to that write.
+    async fn run_until_write<F: Future>(&self, count: usize, mut work: Pin<&mut F>) {
+        std::future::poll_fn(|context| {
+            if self.writes().len() >= count {
+                return Poll::Ready(());
+            }
+            let step = work.as_mut().poll(context);
+            assert!(step.is_pending(), "finished before write {count}");
+            Poll::Pending
+        })
+        .await;
+        assert_eq!(self.writes().len(), count);
+    }
+
+    /// Wait until somebody waits for a lock on `table`.
+    async fn wait_for_lock(&self, table: &str) {
+        for _ in 0..200 {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                    AND relation = $1::regclass
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+            )
+            .bind(table)
+            .fetch_one(self.pool())
+            .await
+            .unwrap();
+            if waits {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("nobody waits for {table}");
+    }
+
     async fn draws(&self, id: &str) -> Vec<store::GiveawayDrawRow> {
         store::get_draws(self.pool(), GUILD, id).await.unwrap()
     }
@@ -471,6 +544,21 @@ fn round(giveaway: &store::GiveawayRow, draw_no: i32, winners: u64) -> NewDraw {
     }
 }
 
+fn staff_command_with_id(name: &str, id: &str, interaction_id: u64) -> Interaction {
+    serde_json::from_value(json!({
+        "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
+        "id": interaction_id.to_string(), "token": format!("fixture-{interaction_id}"),
+        "type": 2, "version": 1,
+        "attachment_size_limit": 10485760, "guild_id": GUILD,
+        "channel": {"id": CHANNEL, "type": 0},
+        "member": {"permissions": "32", "roles": [], "deaf": false, "mute": false, "flags": 0,
+            "user": {"id": STAFF, "username": "staff", "discriminator": "0"}},
+        "data": {"id": "4444", "name": "giveaway", "type": 1, "options": [
+            {"name": name, "type": 1, "options": [{"name": "id", "type": 3, "value": id}]}]}
+    }))
+    .unwrap()
+}
+
 fn staff_command(name: &str, id: &str) -> Interaction {
     serde_json::from_value(json!({
         "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
@@ -483,6 +571,136 @@ fn staff_command(name: &str, id: &str) -> Interaction {
             {"name": name, "type": 1, "options": [{"name": "id", "type": 3, "value": id}]}]}
     }))
     .unwrap()
+}
+
+/// The entry button, clicked by a member at `at`.
+fn click_at(id: &str, member: u64, at: OffsetDateTime, seq: u64) -> Interaction {
+    let at_ms = (at.unix_timestamp_nanos() / 1_000_000) as u64;
+    let interaction = ((at_ms - 1_420_070_400_000) << 22) | (seq & 0x3f_ffff);
+    serde_json::from_value(json!({
+        "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
+        "id": interaction.to_string(), "token": format!("fixture-{seq}"), "type": 3, "version": 1,
+        "attachment_size_limit": 10485760, "guild_id": GUILD,
+        "channel": {"id": CHANNEL, "type": 0},
+        "member": {"permissions": "0", "roles": [], "deaf": false, "mute": false, "flags": 0,
+            "user": {"id": (FIRST_MEMBER + member).to_string(), "username": "member",
+                "discriminator": "0"}},
+        "data": {"custom_id": format!("gw:{id}"), "component_type": 2}
+    }))
+    .unwrap()
+}
+
+/// The entry button, clicked by a member right now.
+fn click(id: &str, member: u64) -> Interaction {
+    click_at(id, member, OffsetDateTime::now_utc(), member)
+}
+
+/// Clicks take turns with each other, with commands and with draws, so the turn
+/// of a click can come after the end.
+#[tokio::test]
+async fn a_click_before_the_end_counts_when_its_turn_comes_after_it() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("closing").await;
+    let in_time = click("closing", 1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let end = "UPDATE giveaways SET ends_at = clock_timestamp() WHERE id = 'closing'";
+    assert_eq!(world.run(end.into()).await, 1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let too_late = click("closing", 2);
+
+    let runtime = world.runtime();
+    runtime.enter(&in_time, "gw:closing").await;
+    runtime.enter(&too_late, "gw:closing").await;
+    let entries = store::list_entries(world.pool(), GUILD, "closing").await;
+    let mut members: Vec<_> = entries.unwrap().into_iter().map(|e| e.user_id).collect();
+    members.sort();
+    let expected = [FIRST_MEMBER, FIRST_MEMBER + 1].map(|member| member.to_string());
+    assert_eq!(members, expected);
+
+    assert!(world.tick().await);
+    assert_eq!(world.draws("closing").await[0].eligible_count, 2);
+    world.close().await;
+}
+
+/// Delayed clicks still consume the durable per-minute entry budget at
+/// processing time and keep processing time as `entered_at`.
+#[tokio::test]
+async fn delayed_clicks_keep_the_durable_entry_limit_across_restarts() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let member = (FIRST_MEMBER + 1).to_string();
+    let runtime = world.runtime();
+    let before = OffsetDateTime::now_utc();
+    for i in 0..10u64 {
+        let id = format!("delayed-budget-{i}");
+        world.giveaway(&id).await;
+        let open =
+            format!("UPDATE giveaways SET ends_at = now() + interval '1 hour' WHERE id = '{id}'");
+        assert_eq!(world.run(open).await, 1);
+        let delayed = OffsetDateTime::now_utc() - time::Duration::seconds(65);
+        let button = click_at(&id, 1, delayed, i + 1);
+        runtime.enter(&button, &format!("gw:{id}")).await;
+        store::cancel_audited(world.pool(), GUILD, &id, STAFF)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM giveaway_entries WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(GUILD)
+    .bind(&member)
+    .fetch_one(world.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 10);
+    let earliest: OffsetDateTime = sqlx::query_scalar(
+        "SELECT MIN(entered_at) FROM giveaway_entries WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(GUILD)
+    .bind(&member)
+    .fetch_one(world.pool())
+    .await
+    .unwrap();
+    assert!(
+        earliest >= before - time::Duration::seconds(30),
+        "entered_at must record processing time, got {earliest} (before {before})"
+    );
+
+    drop(runtime);
+    let restarted = world.runtime();
+    for (seq, id, at) in [
+        (11u64, "delayed-budget-10", OffsetDateTime::now_utc()),
+        (
+            12u64,
+            "delayed-budget-11",
+            OffsetDateTime::now_utc() - time::Duration::seconds(65),
+        ),
+    ] {
+        world.giveaway(id).await;
+        let open =
+            format!("UPDATE giveaways SET ends_at = now() + interval '1 hour' WHERE id = '{id}'");
+        assert_eq!(world.run(open).await, 1);
+        restarted
+            .enter(&click_at(id, 1, at, seq), &format!("gw:{id}"))
+            .await;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM giveaway_entries WHERE guild_id = $1 AND user_id = $2",
+        )
+        .bind(GUILD)
+        .bind(&member)
+        .fetch_one(world.pool())
+        .await
+        .unwrap();
+        assert_eq!(total, 10, "{id} must not exceed the durable limit");
+        let requests = world.rest.requests();
+        let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+        assert!(reply.contains("rate limit reached"), "{id}: {reply}");
+    }
+    world.close().await;
 }
 
 #[tokio::test]
@@ -571,6 +789,125 @@ async fn a_reroll_posts_only_its_own_round() {
 }
 
 #[tokio::test]
+async fn a_winner_who_deletes_their_data_costs_no_other_winner_their_prize() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.drawn("owed", 3).await;
+    world.script_posts([Reply::Refuse(403)]);
+    assert!(!world.tick().await);
+    assert_eq!(world.named(3), [0, 0, 0]);
+
+    // The second winner uses `/privacy delete` before Discord takes the post.
+    world.erase(OnRequest, 1).await;
+    world.pass(60).await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(3), [1, 0, 1]);
+    assert!(world.announced("owed").await);
+    world.close().await;
+}
+
+/// The bot has read the draw and edits the card when the winner's data goes.
+#[tokio::test]
+async fn a_winner_erased_before_the_claim_is_not_named() {
+    for how in [OnRequest, ByOperator] {
+        let Some(world) = World::start().await else {
+            return;
+        };
+        let runtime = world.runtime();
+        world.drawn("raced", 3).await;
+        let mut tick = Box::pin(runtime.tick(GUILD));
+        world.run_until_write(1, tick.as_mut()).await;
+        world.erase(how, 1).await;
+        assert!(tick.await.is_ok());
+        assert_eq!(world.named(4), [1, 0, 1, 0]);
+        assert!(world.announced("raced").await);
+
+        // The same in a reroll, which draws members 0, 2 and 3.
+        world
+            .run(format!(
+                "UPDATE giveaways SET winners_count = 3;
+                 INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, entered_at)
+                 SELECT '{GUILD}', 'raced', ({FIRST_MEMBER} + n)::text, now() FROM (VALUES (2), (3)) m(n)"
+            ))
+            .await;
+        let reroll = staff_command("reroll", "raced");
+        let mut reroll = Box::pin(runtime.command(&reroll));
+        world.run_until_write(3, reroll.as_mut()).await;
+        world.erase(how, 3).await;
+        reroll.await;
+        assert_eq!(world.draws("raced").await.len(), 2);
+        assert_eq!(world.named(4), [2, 0, 2, 0]);
+        assert!(world.announced("raced").await);
+        world.close().await;
+    }
+}
+
+/// The bot reaches the claim while the erasure has not finished.
+#[tokio::test]
+async fn a_claim_waits_for_an_erasure_that_is_still_running() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let runtime = world.runtime();
+    world.drawn("raced", 3).await;
+    let mut tick = Box::pin(runtime.tick(GUILD));
+    world.run_until_write(1, tick.as_mut()).await;
+    // The erasure locks its tables by name, so it has `giveaways` when it stops here.
+    let mut held = world.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE voice_rooms IN ROW EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let ((), ticked) = tokio::join!(world.erase(ByOperator, 1), async {
+        world.wait_for_lock("voice_rooms").await;
+        let release = async {
+            world.wait_for_lock("giveaways").await;
+            held.commit().await.unwrap();
+        };
+        tokio::join!(tick, release).0
+    });
+    assert!(ticked.is_ok());
+    assert_eq!(world.named(3), [1, 0, 1]);
+    world.close().await;
+}
+
+/// The first of two posts is on its way when a winner is erased. Everybody else is
+/// named once, also after a retry with the same nonce. `named` is how often the
+/// channel names the erased winner, in a post that Discord took before the erasure.
+#[tokio::test]
+async fn an_erasure_between_two_posts_moves_no_other_winner() {
+    for (how, reply, member, named) in [
+        (OnRequest, Reply::Accept, 10, 1),
+        (ByOperator, Reply::AcceptThenLose, 10, 1),
+        (OnRequest, Reply::Refuse(503), 10, 0),
+        (ByOperator, Reply::Accept, MANY - 1, 0),
+        (OnRequest, Reply::AcceptThenLose, MANY - 1, 0),
+    ] {
+        let Some(world) = World::start().await else {
+            return;
+        };
+        let runtime = world.runtime();
+        world.drawn("many", MANY).await;
+        world.script_posts([reply]);
+        let mut tick = Box::pin(runtime.tick(GUILD));
+        world.run_until_write(2, tick.as_mut()).await;
+        world.erase(how, member).await;
+        if tick.await.is_err() {
+            assert!(!world.announced("many").await);
+            world.pass(LANE_LEASE).await;
+            assert!(world.tick().await);
+        }
+        let mut expected = [1; MANY as usize];
+        expected[member as usize] = named;
+        assert_eq!(world.named(MANY), expected);
+        assert_eq!(world.posts(), 2);
+        assert!(world.announced("many").await);
+        world.close().await;
+    }
+}
+
+#[tokio::test]
 async fn workers_in_separate_processes_never_send_the_same_post() {
     let Some(world) = World::start().await else {
         return;
@@ -610,6 +947,114 @@ async fn a_reroll_while_another_process_posts_replaces_the_rest_of_the_old_round
     assert_eq!(posts.len(), 2);
     assert!(posts[1].contains(&next.seed));
     assert!(world.announced("crossed").await);
+    world.close().await;
+}
+
+/// One staff member presses twice, or two of them reroll at the same time.
+#[tokio::test]
+async fn a_reroll_sent_before_the_new_winners_were_announced_leaves_them_alone() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("twice").await;
+    assert!(world.tick().await);
+    let runtime = world.runtime();
+    let reroll = staff_command("reroll", "twice");
+    tokio::join!(runtime.command(&reroll), runtime.command(&reroll));
+    assert_eq!(world.draws("twice").await.len(), 2);
+    assert_eq!(world.posts(), 2, "the first winners and one reroll");
+    let requests = world.rest.requests();
+    let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(reply.contains("Giveaway not rerolled"), "{reply}");
+
+    // Now they know the new winners, so another reroll is what they want.
+    runtime.command(&reroll).await;
+    assert_eq!(world.draws("twice").await.len(), 3);
+    assert_eq!(world.posts(), 3);
+    world.close().await;
+}
+
+/// Discord accepts the first reroll post, then the completion update fails once
+/// so `announced_at` stays NULL. The queued reroll must preserve that reroll.
+#[tokio::test]
+async fn a_queued_reroll_preserves_the_first_reroll_when_recording_announcement_fails() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("reroll-announce-fail").await;
+    for offset in 1..8u64 {
+        sqlx::query(
+            "INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, entered_at)
+             VALUES ($1, $2, $3, now())",
+        )
+        .bind(GUILD)
+        .bind("reroll-announce-fail")
+        .bind((FIRST_MEMBER + offset).to_string())
+        .execute(world.pool())
+        .await
+        .unwrap();
+    }
+    assert!(world.tick().await);
+    assert_eq!(world.draws("reroll-announce-fail").await.len(), 1);
+    assert_eq!(world.posts(), 1);
+
+    for sql in [
+        "CREATE SEQUENCE fail_announce_once",
+        "CREATE FUNCTION fail_announce_once_fn() RETURNS trigger AS $$
+         BEGIN
+             IF nextval('fail_announce_once') = 1 THEN
+                 RAISE EXCEPTION 'injected announcement completion failure';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_announce_once_trg
+         BEFORE UPDATE ON giveaways
+         FOR EACH ROW
+         WHEN (OLD.announced_at IS NULL AND NEW.announced_at IS NOT NULL)
+         EXECUTE FUNCTION fail_announce_once_fn()",
+    ] {
+        world.run(sql.into()).await;
+    }
+
+    let runtime = world.runtime();
+    let first = staff_command_with_id("reroll", "reroll-announce-fail", 1_550_102_030_405_060_871);
+    let second = staff_command_with_id("reroll", "reroll-announce-fail", 1_550_102_030_405_060_872);
+    let before_replies = world.rest.requests().len();
+    tokio::join!(runtime.command(&first), runtime.command(&second));
+
+    assert_eq!(world.draws("reroll-announce-fail").await.len(), 2);
+    assert_eq!(world.posts(), 2);
+    assert!(!world.announced("reroll-announce-fail").await);
+    let replies: Vec<String> = world.rest.requests()[before_replies..]
+        .iter()
+        .filter(|request| request.method == "PATCH" && request.path.contains("/webhooks/"))
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect();
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains("its announcement will retry shortly")),
+        "{replies:?}"
+    );
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply.contains("Giveaway not rerolled")),
+        "{replies:?}"
+    );
+
+    world.pass(11).await;
+    assert!(world.tick().await);
+    assert!(world.announced("reroll-announce-fail").await);
+    assert_eq!(world.draws("reroll-announce-fail").await.len(), 2);
+    assert_eq!(world.posts(), 2);
+
+    let third = staff_command_with_id("reroll", "reroll-announce-fail", 1_550_102_030_405_060_873);
+    runtime.command(&third).await;
+    assert_eq!(world.draws("reroll-announce-fail").await.len(), 3);
+    assert_eq!(world.posts(), 3);
+    assert!(world.announced("reroll-announce-fail").await);
     world.close().await;
 }
 
@@ -681,6 +1126,134 @@ async fn a_restart_between_two_posts_finishes_the_list() {
     assert!(world.worker(true).wait().await.unwrap().success());
     assert_eq!(world.named(MANY), [1; MANY as usize]);
     assert!(world.announced("killed").await);
+    world.close().await;
+}
+
+/// The restart comes while `/giveaway end` checks the members, days before the
+/// deadline or during a pause. Entries are closed from then on.
+#[tokio::test]
+async fn a_restart_during_giveaway_end_only_delays_the_winners() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    for status in ["open", "paused"] {
+        world.giveaway(status).await;
+        let early = format!(
+            "UPDATE giveaways SET ends_at = now() + interval '3 days', status = '{status}'
+              WHERE id = '{status}'"
+        );
+        assert_eq!(world.run(early).await, 1);
+        let now = OffsetDateTime::now_utc();
+        let claimed = store::claim_specific(world.pool(), GUILD, status, now, now, "end").await;
+        claimed.unwrap().unwrap();
+    }
+    assert!(world.tick().await);
+    assert_eq!(world.posts(), 0, "the command may still be running");
+
+    world.pass(601).await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(1), [2]);
+    for id in ["open", "paused"] {
+        assert_eq!(world.draws(id).await.len(), 1);
+        assert!(world.announced(id).await);
+    }
+    world.close().await;
+}
+
+/// A paused giveaway carrying a draw claim must refuse `/giveaway resume` so
+/// it cannot reopen days early and still be drawn by the next tick.
+#[tokio::test]
+async fn a_claimed_paused_giveaway_cannot_resume_and_instead_finishes_its_draw() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let runtime = world.runtime();
+    world.giveaway("paused-claim").await;
+    world
+        .run(
+            "UPDATE giveaways SET ends_at = now() + interval '6 days' WHERE id = 'paused-claim'"
+                .into(),
+        )
+        .await;
+    runtime
+        .command(&staff_command("pause", "paused-claim"))
+        .await;
+    let paused = store::get_giveaway(world.pool(), GUILD, "paused-claim")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused.status, "paused");
+    let now = OffsetDateTime::now_utc();
+    store::claim_specific(world.pool(), GUILD, "paused-claim", now, now, "end")
+        .await
+        .unwrap()
+        .unwrap();
+    world.pass(601).await;
+
+    runtime
+        .command(&staff_command("resume", "paused-claim"))
+        .await;
+    let requests = world.rest.requests();
+    let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(reply.contains("mid-draw"), "{reply}");
+    let still_claimed = store::get_giveaway(world.pool(), GUILD, "paused-claim")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_claimed.status, "paused");
+    assert!(still_claimed.claim_token.is_some());
+    let resume_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM automation_audit_log
+          WHERE guild_id = $1 AND action = 'giveaway.resume' AND target_key = 'paused-claim'",
+    )
+    .bind(GUILD)
+    .fetch_one(world.pool())
+    .await
+    .unwrap();
+    assert_eq!(resume_audits, 0);
+
+    assert!(world.tick().await);
+    assert_eq!(world.draws("paused-claim").await.len(), 1);
+    assert_eq!(world.posts(), 1);
+    assert!(world.announced("paused-claim").await);
+
+    // Control: once a transient claim is released, resume reopens normally.
+    world.giveaway("paused-free").await;
+    world
+        .run(
+            "UPDATE giveaways SET ends_at = now() + interval '6 days' WHERE id = 'paused-free'"
+                .into(),
+        )
+        .await;
+    runtime
+        .command(&staff_command("pause", "paused-free"))
+        .await;
+    let now = OffsetDateTime::now_utc();
+    store::claim_specific(world.pool(), GUILD, "paused-free", now, now, "transient")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        store::release_claim(world.pool(), GUILD, "paused-free", "transient", now)
+            .await
+            .unwrap()
+    );
+    runtime
+        .command(&staff_command("resume", "paused-free"))
+        .await;
+    let requests = world.rest.requests();
+    let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(reply.contains("Giveaway resumed."), "{reply}");
+    let reopened = store::get_giveaway(world.pool(), GUILD, "paused-free")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.status, "open");
+    assert!(reopened.claim_token.is_none());
+    assert!(world.tick().await);
+    assert!(world.tick().await);
+    assert!(world.draws("paused-free").await.is_empty());
+    assert_eq!(world.posts(), 1);
     world.close().await;
 }
 

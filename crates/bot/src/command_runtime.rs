@@ -58,6 +58,7 @@ use std::{
 };
 
 use crate::member_runtime::MemberRuntime;
+use crate::reaction_queue::{Reaction, ReactionQueue, RETRY_EVERY};
 use crate::self_role_handlers::SelfRoleService;
 use sqlx::{Pool, Postgres};
 use tokio::time::Instant;
@@ -185,9 +186,10 @@ pub type VoiceKickVote =
 pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 
 /// Separate admission budgets prevent message bursts or registry pacing from
-/// consuming interaction acknowledgement capacity. No queued/spawned waiters, except
-/// one in the registry lane: a publication for a return to the configured server waits
-/// for the one that Discord may still be refusing. `registry_synced` puts them in order.
+/// consuming interaction acknowledgement capacity. No queued/spawned waiters, with two
+/// exceptions. In the registry lane a publication for a return to the configured server
+/// waits for the one that Discord may still be refusing; `registry_synced` puts them in
+/// order. Role-menu reactions wait in a bounded [`ReactionQueue`].
 /// `PRIVILEGED` is reserved for permission-gated slash commands from members who
 /// hold the permission; open interactions never enter it, so a burst of them
 /// cannot starve moderation. `BUSY` carries the one-call "busy" replies.
@@ -203,6 +205,10 @@ pub(crate) const LANE_PRIVILEGED: usize = 3;
 pub(crate) const LANE_BUSY: usize = 4;
 pub(crate) const LANE_REACTIONS: usize = 5;
 pub(crate) const LANE_TEXT_COMMANDS: usize = 6;
+
+/// Restriction replies to other guilds in flight at once. They use no lane, so
+/// another guild cannot fill one or add to this guild's drop counters.
+const OTHER_GUILD_REPLIES: usize = 2;
 
 const _: () = assert!(
     PER_USER_IN_FLIGHT < DISPATCH_LIMITS[LANE_REACTIONS],
@@ -220,6 +226,7 @@ struct DispatchTasks {
     sticky_cleanup: Option<tokio::task::AbortHandle>,
     help: help_ingress::HelpTasks,
     lanes: [Vec<tokio::task::AbortHandle>; DISPATCH_LIMITS.len()],
+    other_guild_replies: Vec<tokio::task::AbortHandle>,
     sticky_waits: HashMap<u64, StickyWait>,
     sticky_tasks: Vec<tokio::task::AbortHandle>,
     /// Per-lane drops (test-visible mirror of the global
@@ -233,12 +240,30 @@ struct DispatchTasks {
 #[derive(Default)]
 struct StickyWait {
     newest_message: u64,
-    waiting: bool,
-    had_no_turn: bool,
+    waiting: Option<tokio::task::AbortHandle>,
+    retry: Option<StickyRetry>,
     running_reposts: usize,
 }
 
+struct StickyRetry {
+    attempt: u64,
+    rate_limited: bool,
+}
+
 impl StickyWait {
+    fn cancel_wait(&mut self) {
+        if let Some(wait) = self.waiting.take() {
+            wait.abort();
+        }
+    }
+
+    fn cancel_rate_limit(&mut self) {
+        if self.retry.as_ref().is_some_and(|retry| retry.rate_limited) {
+            self.cancel_wait();
+            self.retry = None;
+        }
+    }
+
     fn start_repost<'a>(
         &mut self,
         tasks: &'a Mutex<DispatchTasks>,
@@ -263,7 +288,7 @@ impl Drop for RunningRepost<'_> {
             return;
         };
         state.running_reposts -= 1;
-        if state.running_reposts == 0 && !state.waiting {
+        if state.running_reposts == 0 && state.waiting.is_none() {
             tasks.sticky_waits.remove(&self.channel);
         }
     }
@@ -338,6 +363,9 @@ impl Drop for CommandDispatchGuard {
         if let Some(cleanup) = tasks.sticky_cleanup.take() {
             cleanup.abort();
         }
+        for handle in tasks.other_guild_replies.drain(..) {
+            handle.abort();
+        }
         for lane in &mut tasks.lanes {
             for handle in lane.drain(..) {
                 handle.abort();
@@ -392,6 +420,9 @@ pub struct CommandRuntime {
     sticky_cleanup: Arc<StickyCleanup>,
     /// Interactions admitted per member; see [`crate::interaction_admission`].
     user_slots: UserSlots,
+    /// Role-menu reactions waiting for a member slot, a lane slot or an earlier
+    /// action on the same role. Locked before `tasks`, never after.
+    reactions: Mutex<ReactionQueue>,
     /// Shared self-role surface; production boot stays parked pending acceptance.
     self_roles: Option<Arc<SelfRoleService>>,
     leveling: LevelingRuntime,
@@ -522,6 +553,7 @@ impl CommandRuntime {
             preview_deployment: OnceLock::new(),
             tasks: Mutex::new(DispatchTasks::default()),
             user_slots: UserSlots::default(),
+            reactions: Mutex::default(),
             self_roles,
             leveling,
             guild_id,
@@ -963,6 +995,62 @@ impl CommandRuntime {
         self.dispatch_event(event, None, Some((received, observed_at)))
     }
 
+    /// Answer a moderation command invoked in a guild this bot does not serve
+    /// with the router's restriction reply, without a member slot, a lane, a
+    /// handler or a stored row. Every other event is ignored, and so is a
+    /// command that arrives while all reply slots are in use.
+    pub(crate) fn refuse_in_another_guild(self: &Arc<Self>, event: &Event, received: Instant) {
+        let Event::InteractionCreate(event) = event else {
+            return;
+        };
+        let interaction = &event.0;
+        let elsewhere = interaction
+            .guild_id
+            .is_some_and(|guild| guild.get() != self.guild_id);
+        let application = self.application_id.load(Ordering::Relaxed);
+        if !elsewhere || interaction.application_id.get() != application {
+            return;
+        }
+        let identities = self.executor.command_identities();
+        let Some(command) = identities.resolve_interaction(interaction) else {
+            return;
+        };
+        let RoutedInteraction::Slash { outcome, .. } =
+            route_interaction(&self.interactions.router, &command, None)
+        else {
+            return;
+        };
+        let restricted = SlashOutcome::Refuse {
+            refusal: RouterRefusal::GuildRestricted,
+        };
+        if outcome != restricted {
+            return;
+        }
+        let Some(response) = response_for_slash(&outcome) else {
+            return;
+        };
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        let replies = &mut tasks.other_guild_replies;
+        replies.retain(|reply| !reply.is_finished());
+        if replies.len() >= OTHER_GUILD_REPLIES || tasks.stopped {
+            return;
+        }
+        let executor = self.executor.clone();
+        let (id, token) = (interaction.id.get(), interaction.token.clone());
+        let reply = tokio::spawn(async move {
+            let sent = executor
+                .answer_interaction_since_receipt(id, &token, &response, received)
+                .await;
+            if let Err(error) = sent {
+                warn!(
+                    reason = discord_class(&error),
+                    "restriction reply to another guild failed"
+                );
+            }
+        });
+        tasks.other_guild_replies.push(reply.abort_handle());
+    }
+
     #[cfg(test)]
     pub(crate) fn dispatch_remaining(self: &Arc<Self>, event: &Event) {
         self.dispatch_received(event, true, Instant::now(), &two_bot_core::now_iso());
@@ -1225,6 +1313,15 @@ impl CommandRuntime {
         let mut tasks = self.tasks.lock().expect("command task scope");
         tasks.lanes[lane].retain(|handle| !handle.is_finished());
         tasks.lanes[lane].len()
+    }
+
+    /// Test-only count of unfinished commands and replies.
+    #[cfg(test)]
+    pub(crate) fn work_in_flight(&self) -> usize {
+        let tasks = self.tasks.lock().expect("command task scope");
+        let running = tasks.lanes.iter().flatten();
+        let running = running.chain(&tasks.other_guild_replies);
+        running.filter(|handle| !handle.is_finished()).count()
     }
 
     #[cfg(test)]
@@ -1522,6 +1619,16 @@ impl CommandRuntime {
             }
             Event::ReactionAdd(reaction) => self.dispatch_self_role_reaction(&reaction.0, false),
             Event::ReactionRemove(reaction) => self.dispatch_self_role_reaction(&reaction.0, true),
+            Event::BanRemove(ban) if ban.guild_id.get() == self.guild_id => {
+                let Some(member) = self.member.clone() else {
+                    return false;
+                };
+                let executor = self.executor.clone();
+                let user_id = ban.user.id.to_string();
+                self.spawn(LANE_PRIVILEGED, async move {
+                    member.ban_removed(&executor, &user_id).await;
+                })
+            }
             Event::Ready(ready) => {
                 let ready_application = ready.application.id.get();
                 let pinned = self.application_id.load(Ordering::Relaxed);
@@ -1572,34 +1679,83 @@ impl CommandRuntime {
 
     /// Reactions run on their own lane: a reaction burst must consume neither
     /// message automation capacity nor interaction acknowledgement capacity.
-    /// Per-member fairness mirrors the interaction lane: one member holds at
-    /// most [`PER_USER_IN_FLIGHT`] reaction slots, so a single-member burst
-    /// cannot fill `LANE_REACTIONS` and starve other members. Excess reactions
-    /// drop (`false`) through the same counted, log-sampled path as saturated
-    /// lanes; no busy reply exists on the reaction path, which carries no
-    /// interaction token.
-    fn dispatch_self_role_reaction(&self, reaction: &GatewayReaction, remove: bool) -> bool {
+    /// One member runs at most
+    /// [`RUNNING_PER_MEMBER`](crate::reaction_queue::RUNNING_PER_MEMBER)
+    /// reactions, counted against the same slots as their interactions, so a
+    /// single-member burst cannot fill `LANE_REACTIONS` and starve other members.
+    /// A reaction that cannot start yet waits in the [`ReactionQueue`], because
+    /// no busy reply exists on this path. One refused at the queue's limits is counted and log-sampled like a
+    /// saturated lane.
+    fn dispatch_self_role_reaction(
+        self: &Arc<Self>,
+        reaction: &GatewayReaction,
+        remove: bool,
+    ) -> bool {
         if !self.interactions.router.gates().self_roles {
             return true;
         }
-        let Some(service) = self.self_roles.as_ref().cloned() else {
+        let Some(service) = &self.self_roles else {
             return true;
         };
         let Some(input) = service.reaction_input(reaction, remove) else {
             return true;
         };
-        let Some(slot) = self.user_slots.acquire(reaction.user_id.get()) else {
+        let user = reaction.user_id.get();
+        let mut queue = self.reactions.lock().expect("reaction queue");
+        let dropped = queue.push(Reaction { user, input });
+        if dropped.is_some() {
             self.tasks.lock().expect("command task scope").record_drop(
                 &[LANE_REACTIONS],
-                "reaction per-member cap reached",
+                "too many reactions waiting",
                 "command dispatch fairness drop; event not admitted (sampled; see two_bot_dispatch_drops_total)",
             );
-            return false;
+        }
+        self.start_reactions(&mut queue);
+        if !queue.is_empty() && !queue.retrying {
+            queue.retrying = true;
+            tokio::spawn(Arc::clone(self).retry_reactions());
+        }
+        dropped.is_none()
+    }
+
+    /// Start every waiting reaction that may run now. A stopped runtime starts
+    /// nothing more and forgets the rest.
+    fn start_reactions(&self, queue: &mut ReactionQueue) {
+        let Some(service) = &self.self_roles else {
+            return;
         };
-        self.spawn(LANE_REACTIONS, async move {
-            let _slot = slot;
-            let _ = service.handle(&input).await;
-        })
+        loop {
+            let mut tasks = self.tasks.lock().expect("command task scope");
+            if tasks.stopped {
+                return queue.clear();
+            }
+            let running = &mut tasks.lanes[LANE_REACTIONS];
+            running.retain(|handle| !handle.is_finished());
+            if running.len() >= DISPATCH_LIMITS[LANE_REACTIONS] {
+                return;
+            }
+            drop(tasks);
+            let Some(turn) = queue.start_next(&self.user_slots) else {
+                return;
+            };
+            let service = Arc::clone(service);
+            self.spawn(LANE_REACTIONS, async move {
+                let _ = service.handle(&turn.reaction.input).await;
+            });
+        }
+    }
+
+    /// Runs while reactions wait, at most once per runtime.
+    async fn retry_reactions(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(RETRY_EVERY).await;
+            let mut queue = self.reactions.lock().expect("reaction queue");
+            self.start_reactions(&mut queue);
+            if queue.is_empty() {
+                queue.retrying = false;
+                return;
+            }
+        }
     }
 
     async fn self_role_component(&self, interaction: &Interaction) {
@@ -2423,29 +2579,39 @@ impl CommandRuntime {
         .await
     }
 
-    fn sticky_had_no_turn(&self, channel: u64) -> bool {
+    fn sticky_retrying(&self, channel: u64) -> bool {
         let tasks = self.tasks.lock().expect("command task scope");
         let state = tasks.sticky_waits.get(&channel);
-        state.is_some_and(|state| state.had_no_turn)
+        state.is_some_and(|state| state.retry.is_some())
     }
 
     fn repost_sticky_later(&self, channel: u64, message: u64, wait: Duration) {
+        let mut tasks = self.tasks.lock().expect("command task scope");
+        self.repost_sticky_later_locked(&mut tasks, channel, message, wait);
+    }
+
+    fn repost_sticky_later_locked(
+        &self,
+        tasks: &mut DispatchTasks,
+        channel: u64,
+        message: u64,
+        wait: Duration,
+    ) {
         let Some(runtime) = self.weak_self.upgrade() else {
             return;
         };
-        let mut tasks = self.tasks.lock().expect("command task scope");
         if tasks.stopped {
             return;
         }
         let state = tasks.sticky_waits.entry(channel).or_default();
         state.newest_message = message.max(state.newest_message);
-        if std::mem::replace(&mut state.waiting, true) {
+        if state.waiting.is_some() {
             return;
         }
         let task = tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             let mut turn = None;
-            if runtime.sticky_had_no_turn(channel) {
+            if runtime.sticky_retrying(channel) {
                 let next_try = runtime.refused_stickies.lock().await;
                 tokio::time::sleep_until(*next_try).await;
                 turn = Some(next_try);
@@ -2455,7 +2621,11 @@ impl CommandRuntime {
                 let Some(state) = tasks.sticky_waits.get_mut(&channel) else {
                     return;
                 };
-                state.waiting = false;
+                // Cancellation can race with waking up. Only the current wait may take the turn.
+                if state.waiting.as_ref().map(|wait| wait.id()) != Some(tokio::task::id()) {
+                    return;
+                }
+                state.waiting = None;
                 (
                     state.newest_message,
                     state.start_repost(&runtime.tasks, channel),
@@ -2467,6 +2637,7 @@ impl CommandRuntime {
             };
             runtime.repost_sticky(channel, message, look).await;
         });
+        state.waiting = Some(task.abort_handle());
         tasks.sticky_tasks.retain(|task| !task.is_finished());
         tasks.sticky_tasks.push(task.abort_handle());
     }
@@ -2548,11 +2719,30 @@ impl CommandRuntime {
                 .post_sticky(&channel_id, &grant.body, attempt, &claim_token)
                 .await
         };
-        let no_turn = matches!(&posted, Err(failed) if failed.had_no_turn());
+        let rate_limited =
+            matches!(&posted, Err(failed) if matches!(failed.error, DiscordError::RateLimited));
+        let retry = rate_limited || matches!(&posted, Err(failed) if failed.had_no_turn());
         let already_audited = {
             let mut tasks = self.tasks.lock().expect("command task scope");
             let state = tasks.sticky_waits.get_mut(&channel);
-            state.is_some_and(|state| std::mem::replace(&mut state.had_no_turn, no_turn)) && no_turn
+            state.is_some_and(|state| {
+                let was_retrying = state.retry.is_some();
+                // A new Discord answer supersedes the last 429. A busy lane got no answer.
+                if retry {
+                    if rate_limited {
+                        state.cancel_wait();
+                    }
+                    let prior_limit = state.retry.as_ref().is_some_and(|retry| retry.rate_limited);
+                    state.retry = Some(StickyRetry {
+                        attempt,
+                        rate_limited: rate_limited || prior_limit,
+                    });
+                } else {
+                    state.cancel_rate_limit();
+                    state.retry = None;
+                }
+                was_retrying && retry
+            })
         };
         let outcome = match posted {
             Ok(message_id)
@@ -2652,18 +2842,23 @@ impl CommandRuntime {
                 ActivityOutcome::Held
             }
         };
-        let newest = {
-            let tasks = self.tasks.lock().expect("command task scope");
+        {
+            let mut tasks = self.tasks.lock().expect("command task scope");
             let state = tasks.sticky_waits.get(&channel);
-            state.map(|state| state.newest_message)
-        };
-        if no_turn {
-            self.repost_sticky_later(channel, message, POST_TIMEOUT);
-        } else if let Some(newest) = newest.filter(|newest| *newest > message) {
-            self.repost_sticky_later(channel, newest, next_look);
+            // The claim is released before the audit completes. A later answer or
+            // removal can replace or cancel this retry while the write is in flight.
+            let book_retry = state
+                .and_then(|state| state.retry.as_ref())
+                .is_some_and(|pending| pending.attempt == attempt);
+            let newest = state.map(|state| state.newest_message);
+            if book_retry {
+                self.repost_sticky_later_locked(&mut tasks, channel, message, POST_TIMEOUT);
+            } else if let Some(newest) = newest.filter(|newest| !retry && *newest > message) {
+                self.repost_sticky_later_locked(&mut tasks, channel, newest, next_look);
+            }
         }
         if let StickyLook::AfterRefusal(next_try) = look {
-            let pause = if no_turn {
+            let pause = if retry {
                 POST_TIMEOUT
             } else {
                 LANE_GAP_BETWEEN_REPOSTS
@@ -2811,6 +3006,16 @@ impl CommandRuntime {
             Ok(RemoveOutcome::Removed {
                 previous_message_id,
             }) => {
+                {
+                    let channel = channel_id.parse::<u64>().expect("interaction channel id");
+                    let mut tasks = self.tasks.lock().expect("command task scope");
+                    if let Some(state) = tasks.sticky_waits.get_mut(&channel) {
+                        state.cancel_rate_limit();
+                        if state.running_reposts == 0 && state.waiting.is_none() {
+                            tasks.sticky_waits.remove(&channel);
+                        }
+                    }
+                }
                 if let Some(previous) = previous_message_id {
                     let _ = self
                         .delete_old_sticky(&channel_id, &previous, REMOVE_REASON)
