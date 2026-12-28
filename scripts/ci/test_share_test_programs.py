@@ -5,7 +5,8 @@ import tempfile
 import tomllib
 import unittest
 
-from share_test_programs import LONG, ROOT
+from share_test_programs import ROOT
+from side_by_side import EXCLUSIVE
 
 SCRIPT = Path(__file__).with_name("share_test_programs.py")
 
@@ -56,11 +57,11 @@ class ShareTestProgramsTests(unittest.TestCase):
         self.share({"database_roles.rs": "#[test] fn works() {}\n"})
         self.assertEqual(self.layout(), ({"database_roles"}, set()))
 
-    def test_a_long_file_stays_separate_and_exists(self):
-        self.share({"rollback_erased_members.rs": "#[test] fn works() {}\n"})
-        self.assertEqual(self.layout(), ({"rollback_erased_members"}, set()))
-        manifest = tomllib.loads((ROOT / "crates/cutover/Cargo.toml").read_text())
-        self.assertLessEqual(LONG, {test["name"] for test in manifest["test"]})
+    def test_every_program_with_a_lock_exists(self):
+        for package, name in EXCLUSIVE:
+            manifest = ROOT / "crates" / package.removeprefix("two-bot-") / "Cargo.toml"
+            tests = tomllib.loads(manifest.read_text())["test"]
+            self.assertIn(name, {test["name"] for test in tests}, package)
 
     def test_a_helper_module_counts_as_part_of_the_file(self):
         self.share({

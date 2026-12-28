@@ -345,6 +345,15 @@ impl Rollback {
     }
 
     async fn back_up_what_is_stored(&mut self) {
+        self.dump().await;
+        self.restore().await;
+    }
+
+    async fn restore(&self) {
+        restore(self.target.pool(), &self.backup).await.unwrap();
+    }
+
+    async fn dump(&mut self) {
         self.cut = sqlx::query_scalar(
             "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
         )
@@ -353,7 +362,6 @@ impl Rollback {
         .unwrap();
         let _ = std::fs::remove_file(&self.backup);
         dump(self.live.pool(), &self.backup).await.unwrap();
-        restore(self.target.pool(), &self.backup).await.unwrap();
     }
 
     /// Back up while `write` waits in the database at its `statement` on `events`,
@@ -388,11 +396,12 @@ impl Rollback {
             {
                 tokio::task::yield_now().await;
             }
-            self.back_up_what_is_stored().await;
+            self.dump().await;
             hold.rollback().await.unwrap();
         };
         let (written, ()) = tokio::join!(write, backup);
         written.unwrap();
+        self.restore().await;
     }
 
     /// The export for a rollback to the backup, as `docs/rollback-delta.md` says.
@@ -487,6 +496,17 @@ impl Rollback {
         self.live.close().await.unwrap();
         self.target.close().await.unwrap();
     }
+}
+
+/// For a setup statement that fills a table. On a busy machine it takes longer than the
+/// limit of the fixture.
+async fn without_hurry(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '60s'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
 }
 
 /// All 24 orders of four messages.
@@ -1327,16 +1347,17 @@ async fn a_restore_keeps_only_the_messages_that_wait_for_the_same_row() {
 #[tokio::test]
 async fn waiting_messages_keep_the_export_limit() {
     let (run, _, note) = waits_before_the_backup([1, 2, 4], 3, Path::Funnel).await;
-    let live = run.live.pool();
+    let mut fill = without_hurry(run.live.pool()).await;
     sqlx::query(
         "INSERT INTO backfill_cursors
          SELECT $1 || n, 'channel:3', $2::timestamptz - interval '1 minute' FROM generate_series(1, 50000) AS n",
     )
     .bind(note["family"].as_str().unwrap())
     .bind(&run.cut)
-    .execute(live)
+    .execute(&mut *fill)
     .await
     .unwrap();
+    fill.commit().await.unwrap();
     let since = ["--since", &run.cut].map(str::to_owned);
     let count = |output: &std::process::Output| {
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();

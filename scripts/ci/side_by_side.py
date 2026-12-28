@@ -19,10 +19,14 @@ SLOTS = int(os.environ.get("SIDE_BY_SIDE_SLOTS", "4"))
 TIMEOUT_SECONDS = 900
 RUNNER_VARIABLE = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # Every database on the test server shares its roles and template1, so these programs take a
-# lock for themselves.
+# lock for themselves. Only one program with the same lock runs at a time.
 EXCLUSIVE = {
     ("two-bot-core", "database_roles"): "roles",
     ("two-bot-cutover", "staging_migrate_db"): "roles",
+    # Busy on every core for minutes. Side by side, their statements ran into time limits.
+    ("two-bot-cutover", "it"): "cutover",
+    ("two-bot-cutover", "gateway_milestone_rollback"): "cutover",
+    ("two-bot-cutover", "rollback_erased_members"): "cutover",
     # Holds a session on template1, which stops every CREATE DATABASE meanwhile.
     ("two-bot-testsupport", "it"): "server",
 }
