@@ -182,6 +182,20 @@ class Repo(unittest.TestCase):
         self.assertEqual(self.check(f"SELECT '/*'; {drop} SELECT '*/';\n"), 1)
         self.assertEqual(self.check(f"-- rollback-safe-drop: live_col\nSELECT '--'; {drop}\n"), 0)
 
+    def test_renaming_an_enum_label_the_live_release_uses_fails(self):
+        labels = ("$$active$$", "a--b", "a/*x*/b")
+        source = Path(self.dir) / "crates/bot/src/lib.rs"
+        for label in labels:
+            source.write_text(f"fn q() {{ let _ = \"SELECT '{label}'\"; }}\n")
+            run("git", "add", "-A", cwd=self.dir)
+            run("git", "commit", "-qm", "use label", cwd=self.dir)
+            self.base = run("git", "rev-parse", "HEAD", cwd=self.dir)
+            for renamed in labels:
+                with self.subTest(live=label, renamed=renamed):
+                    sql = f"ALTER TYPE k RENAME VALUE '{renamed}' TO 'z';\n"
+                    self.assertEqual(self.check(sql), int(renamed == label))
+                run("git", "reset", "-q", "--hard", self.base, cwd=self.dir)
+
     def test_dropping_an_unused_name_passes(self):
         self.assertEqual(self.check("ALTER TABLE things DROP COLUMN dead_col;\n"), 0)
 
