@@ -6066,3 +6066,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bug_cbe12d99;

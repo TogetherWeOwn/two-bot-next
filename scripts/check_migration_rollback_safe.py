@@ -32,6 +32,29 @@ GIT_TIMEOUT_SECONDS = 30
 
 IDENT = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
+# PostgreSQL joins strings on separate lines, and an E'' string keeps its escapes on the next line.
+NEXT_LINE = r"[ \t\f\v]*(?:--[^\n\r]*)?[\n\r](?:\s|--[^\n\r]*[\n\r])*"
+# Any non-ASCII character can be part of a name, so also of a dollar tag.
+WORD = r"\w\x80-\U0010ffff"
+LITERAL = (
+    rf"(?<![{WORD}$])[eE]'(?:[^'\\]|\\.|'')*'(?:{NEXT_LINE}'(?:[^'\\]|\\.|'')*')*"
+    r"|'[^']*(?:''[^']*)*'"
+    r'|"[^"]*(?:""[^"]*)*"'
+    rf"|(?<![{WORD}$])(\$(?:[A-Za-z_\x80-\U0010ffff][{WORD}]*)?\$).*?\1"
+)
+LITERAL_RE = re.compile(LITERAL, re.S)
+STRING_JOIN = re.compile(r"\s*(?:\|\|\s*(?:([A-Za-z_][\w$]*)\s*\|\|\s*)?|\n\s*)", re.I)
+ESCAPE_RE = re.compile(
+    r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|.)|''|'"
+    + NEXT_LINE + "'", re.S
+)
+SQL_CHANGE = re.compile(
+    r"\b(?:ALTER|DROP)\s+(?:TABLE|(?:MATERIALIZED\s+)?VIEW|FUNCTION|PROCEDURE|TYPE)\b", re.I
+)
+ALTER_TABLE_START = re.compile(r"\bALTER\s+TABLE\b", re.I)
+QUOTED_DATA = re.compile(r"\bquote_(?:literal|nullable)\s*\(\s*$", re.I)
+ENUM_LABEL = re.compile(r"\bRENAME\s+VALUE\s*$", re.I)
+LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n\r]*|/\*", re.S)
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
     rf"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
@@ -70,9 +93,114 @@ def git(*args, cwd=None, check=True):
     ).stdout
 
 
-def strip_comments(sql):
-    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
-    return re.sub(r"--[^\n]*", " ", sql)
+def blank_lines(text: str) -> str:
+    return re.sub(r"[^\n]", " ", text)
+
+
+def strip_sql_comments(sql: str) -> str:
+    """Blank -- and nested /* ... */ comments without moving any other character. Literals stay intact."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        token = LITERAL_OR_COMMENT_RE.search(sql, pos)
+        if not token:
+            out.append(sql[pos:])
+            return "".join(out)
+        out.append(sql[pos : token.start()])
+        pos = token.end()
+        if token.group() == "/*":
+            depth = 1
+            for mark in re.compile(r"/\*|\*/").finditer(sql, pos):
+                depth += 1 if mark.group() == "/*" else -1
+                if depth == 0:
+                    pos = mark.end()
+                    break
+            else:
+                pos = len(sql)
+        if token.group() == "/*" or token.group().startswith("--"):
+            out.append(blank_lines(sql[token.start() : pos]))
+        else:
+            out.append(token.group())
+
+
+def unquote_literal(literal: str) -> str | None:
+    """The text of a '...' or $tag$...$tag$ literal, or None for other forms."""
+    if literal.startswith("'"):
+        return literal[1:-1].replace("''", "'")
+    if literal.startswith("$"):
+        tag_end = literal.index("$", 1) + 1
+        return literal[tag_end:-tag_end]
+    return None
+
+
+def _unescape(escape: re.Match[str]) -> str:
+    code = escape.group(1)
+    if code is None:
+        return "'" if escape.group() == "''" else ""
+    if len(code) > 1 or code in "01234567":
+        number = int(code, 8) if code[0] in "01234567" else int(code[1:], 16)
+        return chr(number) if number <= sys.maxunicode else " "
+    return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}.get(code, code)
+
+
+def _string_value(text: str, *, is_data: bool = False) -> str:
+    if text[0] not in "eE":
+        value = unquote_literal(text)
+        if value is None:
+            raise ValueError("expected a single-quoted or dollar-quoted SQL string")
+        return value
+    value = ESCAPE_RE.sub(_unescape, text[2:-1])
+    if SQL_CHANGE.search(value) and not is_data:
+        return value
+    # Data such as quote_literal(E'\x3b'): an escaped separator must not split the SQL around it.
+    return ESCAPE_RE.sub(lambda e: re.sub(r"[;,()]", " ", _unescape(e)), text[2:-1])
+
+
+def strip_comments(sql: str) -> str:
+    """Blank comments, also those inside strings: a DO body or EXECUTE text is SQL too.
+
+    A comment marker inside a string never hides the SQL after that string. A string in an ALTER TABLE statement is a
+    value, such as DEFAULT E'\\x3b', so it is emptied: its ";", "," and "(" are not SQL.
+    """
+    cleaned = strip_sql_comments(sql)
+    in_alter_table = False
+    out: list[str] = []
+    pos = 0
+    while literal := LITERAL_RE.search(cleaned, pos):
+        between = cleaned[pos:literal.start()]
+        out.append(between)
+        pos = literal.end()
+        if ";" in between:
+            in_alter_table = False
+        if ALTER_TABLE_START.search(between.rsplit(";", 1)[-1]):
+            in_alter_table = True
+        if literal.group().startswith('"'):
+            # A ";" in here never ends a statement, and findings() splits on it.
+            out.append(literal.group().replace(";", " "))
+            continue
+        if in_alter_table:
+            out.append("''")
+            continue
+        if ENUM_LABEL.search(cleaned, 0, literal.start()):
+            out.append("'" + _string_value(literal.group()) + "'")
+            continue
+
+        # Comment boundaries in EXECUTE belong to the assembled SQL string.
+        is_data = bool(QUOTED_DATA.search(between))
+        parts = [_string_value(literal.group(), is_data=is_data)]
+        while join := STRING_JOIN.match(cleaned, pos):
+            following = LITERAL_RE.match(cleaned, join.end())
+            if not following or following.group().startswith('"'):
+                break
+            if join.group(1):
+                # A nonliteral between the comment delimiters is not SQL to scan.
+                if "/*" not in parts[-1] or "*/" not in following.group():
+                    break
+                parts.append(" ")
+            parts.append(_string_value(following.group()))
+            pos = following.end()
+        out.append("'" + strip_comments("".join(parts)) + "'")
+    return "".join(out) + cleaned[pos:]
 
 
 def bare(name):
