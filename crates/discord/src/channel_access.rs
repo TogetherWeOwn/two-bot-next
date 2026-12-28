@@ -25,18 +25,23 @@ pub fn guild_permissions(guild_id: u64, held: &[Id<RoleMarker>], roles: &[Role])
         })
 }
 
-/// What the bot may do in one channel. Discord's implicit denials are not applied:
-/// without View Channel, no other permission counts.
-pub fn channel_permissions(
+pub fn resolve_channel_access(
     guild_id: u64,
     bot_id: u64,
     held: &[Id<RoleMarker>],
     roles: &[Role],
     overwrites: &[PermissionOverwrite],
-) -> Permissions {
+) -> ChannelAccess {
     let mut permissions = guild_permissions(guild_id, held, roles);
-    if permissions.contains(Permissions::ADMINISTRATOR) {
-        return Permissions::all();
+    let admin = permissions.contains(Permissions::ADMINISTRATOR);
+    if admin {
+        return ChannelAccess {
+            view: true,
+            send: true,
+            embed: true,
+            manage_messages: true,
+            admin: true,
+        };
     }
 
     if let Some(everyone) = overwrites.iter().find(|overwrite| {
@@ -62,17 +67,7 @@ pub fn channel_permissions(
     }) {
         permissions = (permissions & !member.deny) | member.allow;
     }
-    permissions
-}
 
-pub fn resolve_channel_access(
-    guild_id: u64,
-    bot_id: u64,
-    held: &[Id<RoleMarker>],
-    roles: &[Role],
-    overwrites: &[PermissionOverwrite],
-) -> ChannelAccess {
-    let permissions = channel_permissions(guild_id, bot_id, held, roles, overwrites);
     let view = permissions.contains(Permissions::VIEW_CHANNEL);
     let send = view && permissions.contains(Permissions::SEND_MESSAGES);
     ChannelAccess {
@@ -81,7 +76,7 @@ pub fn resolve_channel_access(
         // Discord implicitly denies embeds without Send, and all access without View.
         embed: send && permissions.contains(Permissions::EMBED_LINKS),
         manage_messages: view && permissions.contains(Permissions::MANAGE_MESSAGES),
-        admin: permissions.contains(Permissions::ADMINISTRATOR),
+        admin,
     }
 }
 

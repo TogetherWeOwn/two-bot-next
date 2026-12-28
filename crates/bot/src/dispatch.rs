@@ -3,7 +3,7 @@
 //! frees.
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -40,7 +40,6 @@ where
 
 pub struct DispatchWorker<T> {
     rx: mpsc::Receiver<T>,
-    waiting: Arc<AtomicUsize>,
     barrier: Option<T>,
     progress: watch::Sender<Option<tokio::time::Instant>>,
     cancelled: Arc<AtomicBool>,
@@ -59,7 +58,6 @@ impl<T> DispatchWorker<T> {
 
     pub fn next_if(&mut self, compatible: impl FnOnce(&T) -> bool) -> Option<T> {
         let queued = self.rx.try_recv().ok()?;
-        self.waiting.fetch_sub(1, Ordering::AcqRel);
         if compatible(&queued) {
             return Some(queued);
         }
@@ -70,12 +68,6 @@ impl<T> DispatchWorker<T> {
     /// Snapshot how many followups can be considered before applying work.
     pub fn queued_len(&self) -> usize {
         self.rx.len()
-    }
-
-    /// Tells at any later moment, also while work is applied, whether events wait.
-    pub fn events_wait(&self) -> impl Fn() -> bool + Send + Sync + 'static {
-        let waiting = Arc::clone(&self.waiting);
-        move || waiting.load(Ordering::Acquire) > 0
     }
 }
 
@@ -144,21 +136,19 @@ where
     let (tx, rx) = mpsc::channel(capacity);
     let (progress, mut deadline) = watch::channel(None);
     let cancelled = Arc::new(AtomicBool::new(false));
-    let waiting = Arc::new(AtomicUsize::new(0));
     let mut dispatcher = DispatchWorker {
         rx,
-        waiting: Arc::clone(&waiting),
         barrier: None,
         progress,
         cancelled: Arc::clone(&cancelled),
         io_max,
     };
     let mut worker = tokio::task::spawn_blocking(move || {
-        while let Some(event) = dispatcher.barrier.take().or_else(|| {
-            let event = dispatcher.rx.blocking_recv()?;
-            dispatcher.waiting.fetch_sub(1, Ordering::AcqRel);
-            Some(event)
-        }) {
+        while let Some(event) = dispatcher
+            .barrier
+            .take()
+            .or_else(|| dispatcher.rx.blocking_recv())
+        {
             if !dispatcher.renew_deadline() {
                 break;
             }
@@ -197,7 +187,6 @@ where
             }
             item = stream.next(), if held.is_none() => {
                 let Some(event) = item else { break Ok(()) };
-                waiting.fetch_add(1, Ordering::AcqRel);
                 match tx.try_send(event) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(event)) => {
@@ -245,7 +234,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{mpsc::TryRecvError, Arc};
+    use std::sync::Arc;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn never_completing_handler_exits_essential_supervisor_without_overflow() {
@@ -302,56 +291,6 @@ mod tests {
             "gateway task stopped; container restart required",
             "supervisor must terminate without releasing the handler"
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_worker_sees_events_that_come_while_it_works() {
-        let (send, receive) = mpsc::unbounded_channel();
-        let stream = futures_util::stream::unfold(receive, |mut receive| async move {
-            receive.recv().await.map(|event| (event, receive))
-        });
-        let (seen, mut sees) = mpsc::unbounded_channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let mut next = async || {
-            tokio::time::timeout(Duration::from_secs(5), sees.recv())
-                .await
-                .expect("the worker sees the next change")
-        };
-        let worker = tokio::spawn(dispatch_bounded(
-            stream,
-            8,
-            move |event, worker| {
-                let events_wait = worker.events_wait();
-                let works_on = |event| {
-                    let mut before = None;
-                    while matches!(wait.try_recv(), Err(TryRecvError::Empty)) {
-                        let now = events_wait();
-                        if before.replace(now) != Some(now) {
-                            seen.send((event, now)).unwrap();
-                        }
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                };
-                works_on(event);
-                if event == 2 {
-                    works_on(worker.next_if(|_| true).unwrap());
-                }
-            },
-            || async {},
-            Duration::from_secs(20),
-            Duration::from_secs(20),
-        ));
-        send.send(1).unwrap();
-        assert_eq!(next().await, Some((1, false)));
-        send.send(2).unwrap();
-        send.send(3).unwrap();
-        assert_eq!(next().await, Some((1, true)));
-        drop(send);
-        for change in [Some((2, true)), Some((3, false)), None] {
-            release.send(()).unwrap();
-            assert_eq!(next().await, change);
-        }
-        assert_eq!(worker.await.unwrap(), Ok(()));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

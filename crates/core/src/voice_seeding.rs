@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::temporal::Span;
 use crate::{self_roles::DISCORD_EPOCH_MS, voice_config::ChannelKind};
 
 pub const SOLO_VOICE_XP_PER_MINUTE: u64 = 2;
@@ -99,7 +100,7 @@ pub fn solo_days(interval: Range<u64>) -> impl Iterator<Item = SoloDay> {
             let to = end.min(from.saturating_add(DAY_MS));
             SoloDay {
                 utc_day,
-                eligible_solo_seconds: (to - start.max(from)) / 1000,
+                eligible_solo_seconds: Span::from_millis(to - start.max(from)).floor_seconds(),
                 blocks: (to - start) / BLOCK_MS - from.saturating_sub(start) / BLOCK_MS,
             }
         })

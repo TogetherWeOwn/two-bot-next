@@ -273,20 +273,24 @@ member data into evidence.
 | Picker reply `No channel is available to you right now.` with saved roles | All picks unavailable (hub also dark). | Check channel visibility/overwrites; roles are correctly kept. |
 | Rising `degraded` in `channel_routed` rows | Primaries dark, members routed to the hub fallback. | Open or re-expose the real rooms; the count is the signal. |
 
-Delivery notes: at most 32 unfinished durable rows per shard owner with at
-most two onboarding workers; worker errors stop the essential runner and
+Delivery notes: at most two onboarding workers per shard owner; worker errors
+stop the essential runner and
 restart reclaims interrupted workers (at most three attempts per job).
 Exhaustion fails closed until an authorized correction resets that job —
 never substitute credentials or restart-loop to hide a
 permissions/configuration failure.
 
-A join or leave that finds the queue full is refused and its checkpoint stays
-put. The runner works off accepted jobs for up to 30 seconds, then stops, and the
-next start receives the refused event again if Discord still resumes the session.
-It takes no new job after 20 seconds and starts no message after 23. A message put
+A member can have 3 choices or menus open, and all members together 32. The bot
+refuses the next one, tells the member once for each rush, and counts it in
+`two_bot_gateway_choices_refused_total`. Joins and leaves have no limit: each is
+a durable row, and one welcome or goodbye goes out at a time. Neither ends the
+connection.
+
+A shutdown works off accepted jobs for up to 30 seconds. It takes no new job
+after 20 seconds and starts no message after 23. A message put
 off this way goes back to `pending` and the attempt does not count. A failure, a
-crash or a job still running when the 30 seconds end does count. A long backlog
-takes several such starts, and a ready gateway does not mean the backlog is done.
+crash or a job still running when the 30 seconds end does count. The next start
+goes on with a long backlog, and a ready gateway does not mean the backlog is done.
 
 A row whose message may already have arrived is closed as `interrupted`, with
 the warning `onboarding message outcome unknown; not sent again` and its job
@@ -459,9 +463,6 @@ These are lost for the events that the bot passes over:
 - The staff audit row for a ban, kick or other action. Its Discord entry ID would lead
   back to the person. Discord keeps its own audit log for 45 days.
 - The join-risk flag of a new account.
-- An automod check for which other calls keep the send lane busy for 2.5 s. Automod may
-  not store the message for later, so it leaves it up. The log then says
-  `automod gave up on a delivery that it may not store: send lane busy`, without an ID.
 - Joins, messages and voice time in statistics, levels and facts.
 - After a crash, the counts in memory. An alert can then come twice. A containment
   that was under way is not taken up again.

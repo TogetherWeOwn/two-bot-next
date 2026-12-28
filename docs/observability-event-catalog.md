@@ -50,6 +50,7 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `gateway dispatch refused: duplicate JSON key` | `crates/bot/src/gateway.rs` (`run_shard`) | MESSAGE_UPDATE bytes carried a repeated JSON key; parse and dispatch skipped with no verdict input, worker still commits the checkpoint so a resume replays nothing |
 | `member dispatch outside the checkpoint guild` | `crates/bot/src/gateway.rs` (`run_shard`) | A member add, update or remove from another guild skips member effects and proceeds to checkpoint commit. The warning has fixed `msg` value `gateway_member_dispatch_skipped` and includes `dispatch_kind`, `source_guild_id`, `shard` and `sequence` |
 | `gateway onboarding job invalid` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Dispatch-worker durable onboarding payload failed to serialize; recorded as a typed error, checkpoint unchanged |
+| `onboarding intake full; choice refused` | `crates/bot/src/onboarding.rs` (`refuse`) | A member had too many choices open, or all members together did. One line for each rush; `told` says whether Discord took the answer |
 | `onboarding interaction interrupted; member must reselect` | `crates/bot/src/gateway.rs` (`onboarding_queue`) | Durable onboarding job recovered without callback credentials; kept as interruption receipt |
 | `onboarding interaction expired before its acknowledgement; member must reselect` | `crates/bot/src/gateway.rs` (`onboarding_queue`) | Discord took no acknowledgement of a choice in time and has no response to edit (404, code 10015). Nothing was applied; the job (`job_id`) is closed as `interrupted` and the gateway keeps running |
 | `onboarding message outcome unknown; not sent again` | `crates/cutover/src/gateway_session.rs` (`recover_onboarding_jobs`) | A start found a welcome or goodbye whose send had begun; the job (`job_id`) is closed as `interrupted`, because the message may have arrived |
@@ -61,6 +62,7 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `retention lifecycle skipped; schema gap, nothing to cancel` | `crates/bot/src/gateway.rs` (`retention_lifecycle`) | Rejoin-cancel hit a schema gap (missing table/permission, SQLSTATE only); skipped, nothing to cancel, gateway survives a database behind the binary |
 | `retention purge skipped; schema gap, operator replay required` | `crates/bot/src/gateway.rs` (`retention_lifecycle`) | Real guild removal hit a schema gap; gateway acked past the only purge-queue write, Operator must replay it per privacy.md once the migration lands |
 | `retention guild purge held: the bot may be in this server, kept queued` | `crates/cutover/src/retention.rs` (`QueuedPurge::confirmed`) | A queued server purge waits because the gateway has not confirmed that the bot is out of that server: it is disconnected, READY has not listed the servers since the last start or lost dispatch, Discord's API has not confirmed the removal, or the bot is back. Carries `guild_id`, `waited_secs` since the removal, and `bot_is_in`, which is true if the connection or Discord's API says that the bot is in the server; repeats every pass until the server is confirmed gone or its return cancels the purge. `retention_run` counts these in `guild_purges_unconfirmed`, and purges queued for over 72 hours in `guild_purges_overdue`, except those with `bot_is_in` |
+| `retention_unqueued`, `retention_unqueued_failed` | `crates/bot/src/retention_unqueued.rs` (`job`) | One line for each check for missed removals. `count` is a lower bound, or absent for unknown. The `reason` `event_store_not_indexed` means that raw captures were not read. A failed read has only its `cause`. Neither names a server |
 | `retention return not noted, the purge stays queued and is held` | `crates/cutover/src/retention.rs` (`cancel_by_check`) | A server came back after the deadline, but neither the purge queue nor `retention_purge_checks` took that down. The queue row stays, because nothing else would show the breach. Every run holds the purge while the bot is in the server. A restart cancels it only if Discord lists the server as available and the write succeeds. Otherwise the row stays. Carries the bounded `cause` and names no server. It sets `two_bot_retention_alert_unrecorded` |
 | `live interaction cache full; evicted the oldest, its claim recovers from the durable job` | `crates/bot/src/gateway.rs` (`LiveCache::insert`) | Live-interaction cache hit its 1024-entry cap; the oldest arrival was evicted (`job_id`, `evicted_total`) and its claim falls back to the durable `OnboardingJob::recover` path |
 | `gateway prerequisites missing; gateway parked, /readyz reports down` | `crates/bot/src/main.rs` (`run`) | Token, database URL or guild ID missing; shard never starts |
@@ -157,6 +159,7 @@ Additional gateway series pair with the labels above:
 | `two_bot_gateway_disconnects_total` | Transport losses through the shard supervisor; each must pair with a later RESUME or fresh READY |
 | `two_bot_gateway_drain_skips_total` | Label-free auxiliary leveling drain skips for missing tables/grants; the `gateway_drain_skips` ticket consumes any increase. First sample and resets baseline, missing/invalid family is no window; see [bounded response](runbook.md#alert-gateway-drain-skips). No deployment is claimed |
 | `two_bot_gateway_missed_events_total` | Sequence gaps inside one session; any nonzero increase fails the zero-missed-events acceptance |
+| `two_bot_gateway_choices_refused_total` | Choices and menus of the onboarding pickers refused at reception: the member had 3 open, or all members together had 32 |
 | `two_bot_gateway_rsvp_refused_total` | RSVP interactions refused at reception because the in-flight RSVP bound (32) was exhausted: no prepare task spawned and nothing entered the serial drain. Non-RSVP interactions bypass admission and never increment it |
 | `two_bot_gateway_dispatch_waits_total` | Times the 64-event dispatch queue was full and reading paused until a slot freed. The matching `gateway_backlog_full` WARN carries `capacity` and the `waited_ms` of one pause, at most once a minute. Neither one reports lost events |
 | `two_bot_onboarding_start_opens_total` | Label-free process counter for successfully delivered private onboarding pickers opened from `#start-here` |
@@ -168,7 +171,7 @@ Additional gateway series pair with the labels above:
 | `two_bot_gateway_prefix_trigger_refused_total{reason="verdict"}` | In-scope prefix candidates refused by the automod verdict; the worker records candidates even when its capture-only gate prevents detached dispatch. Unmatched content, scope mismatches, bot/webhook messages and disabled text-command gates never increment it |
 | `two_bot_presence_capture_total{outcome}` | Presence-update capture decisions on the hot path; `outcome` is `inserted` (first delivery stored a row), `duplicate` (same-key retry absorbed by the dedup key) or `rejected` (refused before the insert). Deliberately unconsumed: no production callsite records the family yet |
 | `two_bot_channel_activity_dropped_rows_total{reason}` | Discarded channel-activity rows grouped by `queue_full`, `queue_closed` or `write_failed`. Each series starts at zero and the reason is the only label. Operators use these samples for the [controlled capture smoke](runbook.md#event-store-capture-gaps-and-lag) |
-| `two_bot_automod_decisions_total{outcome}` | Terminal automod inspection outcomes; `outcome` is `accepted`, `already_processed`, `dry_run`, `protected`, `deleted`, `warned`, `timed_out` or `sanction_refused`. `accepted` includes a match whose message was gone or broke no rule any more when automod read it. Recorded once per committed `StoredOutcome` by the shared activation; replays and retained claims never count. Fixed eight series from process start; no message text, excerpts or user IDs become labels. `sanction_refused` is consumed by `automod_sanction_refused` (tickets on any increase); the other seven outcomes are policy working as designed |
+| `two_bot_automod_decisions_total{outcome}` | Terminal automod inspection outcomes; `outcome` is `accepted`, `already_processed`, `dry_run`, `protected`, `deleted`, `warned`, `timed_out` or `sanction_refused`. Recorded once per committed `StoredOutcome` by the shared activation; replays and retained claims never count. Fixed eight series from process start; no message text, excerpts or user IDs become labels. `sanction_refused` is consumed by `automod_sanction_refused` (tickets on any increase); the other seven outcomes are policy working as designed |
 | `two_bot_automod_previews_total{result,filter,mode}` | Private preview outcomes counted before callback dispatch. See [the 24 fixed tuples](metrics.md#label-allowlists-stable). Successful audit replays and permission denials do not count; audit failures count only as `unavailable`. Not an alert input |
 
 ## Raid and join-risk observer drops
@@ -190,12 +193,11 @@ happen after gateway persistence and are not retried. See
 
 ## Automod facts read warnings
 
-Source: `RestAutomodFacts::read` in `crates/discord/src/automod_activation.rs`.
+Source: `RestAutomodFacts::get` in `crates/discord/src/automod_activation.rs`.
 
 | Event | Callsite (stable anchor) | Level | Fields | Meaning |
 | --- | --- | --- | --- | --- |
-| `automod_facts_read_failed` | `crates/discord/src/automod_activation.rs` (`RestAutomodFacts::read`) | WARN | `step`: `guild`, `bot_member`, `target_member` or `message`; `cause`: the fixed vocabulary from `DiscordError::cause()` in `crates/discord/src/executor.rs` | A strict Discord facts read failed; the caller still returns unavailable facts and preserves the existing fail-closed decision. A read that a busy send lane refused is tried again in the background, so `admission_blocked` means the lane stayed busy for 2.5 s. A read that ends because the bot stops is not logged here, and neither is a busy lane during [a later look](automod-operator-guide.md#deliveries-that-wait-for-a-later-look), which has no time limit. Enrichment's author-member read uses `target_member`. |
-| `automod_channel_unreadable` | `crates/discord/src/automod_activation.rs` (`RestAutomodFacts::warn_unreadable`) | WARN | `channel_id`: the channel or thread | Discord refused the read of a message that broke a rule, so automod did not delete it. The event covers every refusal that a repeat would not change, for example 400, 401 and 403, and does not say which one it was. Mostly the bot lacks [permissions in this channel](automod-operator-guide.md#channels-where-the-bot-cannot-read-messages), so check those first. If they are in place, look for another reason, such as an invalid bot token. |
+| `automod_facts_read_failed` | `crates/discord/src/automod_activation.rs` (`RestAutomodFacts::get`) | WARN | `step`: `guild`, `bot_member`, `target_member` or `message`; `cause`: the fixed vocabulary from `DiscordError::cause()` in `crates/discord/src/executor.rs` | A strict Discord facts read failed; the caller still returns unavailable facts and preserves the existing fail-closed decision. Enrichment's author-member read uses `target_member`. |
 
 Only `Err` emits: successful reads and 404 (`Ok(None)`) stay silent and do not
 consume the warning window. The first failure emits immediately, then at most
@@ -204,13 +206,10 @@ guilds. This constant-memory sampler also bounds each guild's warnings; a
 failure in one guild can suppress another guild's warning in the same window.
 Suppressed failures do not extend the window. The event carries no path,
 guild/member/message IDs, response body or formatted error. It adds no metric
-and does not change the eight terminal decision outcomes above. Missing or incomplete facts can still yield
+or retry and does not change `ActivationOutcome::Unavailable` or the eight
+terminal decision outcomes above. Missing or incomplete facts can still yield
 `Unavailable` without this warning; the warning is a sampled error signal,
 not a count of unavailable decisions.
-
-`automod_channel_unreadable` is separate from that sampler. Each channel gets at most
-one line an hour, for at most 100 channels an hour. The line carries only the channel
-ID: no guild, member, message or text.
 
 ## Voice stall gauge series
 
@@ -343,6 +342,7 @@ re-baseline, missing family is no window). Full semantics live in
 | `two_bot_retention_guild_purges_overdue` | Server purges that passed their 72 hours before the last retention run committed its deletions, even if it finished them, but not one held while the bot is known to be in the server. Gauge, set and absent like its sibling |
 | `two_bot_retention_deletions_overdue` | Member deletion requests that passed their 72 hours before the last retention run committed its deletions, even if it completed them. Gauge, set and absent like its siblings |
 | `two_bot_retention_deletions_missed` | Member deletion requests that ever missed their 72 hours or may have. Gauge read from the database by `judge_deletions` in `crates/cutover/src/retention.rs` in every execute run that gets that far, so it goes on after a restart. The Worker's read of the review list sets it too. If that query fails, the last count stays. Absent until the first one succeeds |
+| `two_bot_retention_unqueued_servers` | At least this many servers have data, no queued purge and no bot in them, on two checks that could tell. Gauge set by `crates/bot/src/retention_unqueued.rs`; absent while the answer is unknown, which is never 0 |
 | `two_bot_configured_guild_absent` | `1` if the connected bot is outside its configured server. Gauge set by `crates/bot/src/gateway.rs` from READY and from servers that come and go; absent until the first READY |
 | `two_bot_retention_alert_unrecorded` | `1` if the last execute run could not store what needs a review, also when it failed or timed out, or if a late return since that run began left no word. Gauge set by `crates/bot/src/retention_jobs.rs` and `cancel_by_check` in `crates/cutover/src/retention.rs`; absent until the first of them |
 
@@ -398,6 +398,7 @@ entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 | `event_social` | `event_social.rs` (`publisher_job`) | Event-social discovery and webhook delivery every 60 s; formerly counted under `other` |
 | `retention_alerts` | `retention_alerts.rs` (`delivery_job`) | Delivery of queued retention alerts every 60 s, registered only when the webhook is configured; fails while an alert is undelivered |
 | `member_count` | `member_count.rs` (`count_job`) | Private read-only Member count every 10 min, registered only with `TWO_MEMBER_COUNT=1` in the home guild; see [member-count.md](member-count.md) |
+| `retention_unqueued` | `retention_unqueued.rs` (`job`) | Read-only count of servers whose removal was missed, every 15 min, registered only in `execute` mode beside a gateway; a count that stays unknown is a success, only a failed read is a failure |
 | `giveaway_countdown` | `giveaway_runtime.rs` (`register`) | Giveaway countdown refresh every 15 s under the automations gate; formerly counted under `other` |
 | `giveaway_draw` | `giveaway_runtime.rs` (`register_draw`) | Giveaway due-scan draw every 15 s under the automations gate; formerly counted under `other` |
 
@@ -439,6 +440,7 @@ is the single shared spelling also pinned in `evidence.rs`
 | `retention_deletion_overdue` | `two_bot_retention_deletions_overdue` (optional scrape input) | Pages while a member deletion request is past its 72-hour deadline, or the last run completed one late; a valid 0 clears, missing/invalid holds |
 | `retention_deletion_missed` | `/ops/deletion-reviews` of the bot, read by `wrangler/src/deletion-reviews.ts` | Pages once for each review ID, also after a restart, an outage or a restore; repeats a notice until Discord has it; an event without RESOLVED; a person closes the review |
 | `retention_deletion_reviews_unread` | The same list and `two_bot_retention_deletions_missed` | Pages after 3 turns that could not read the list while the count is above 0; the next read clears |
+| `retention_unqueued_servers` | `two_bot_retention_unqueued_servers` (optional scrape input) | Logs `metrics_alert` when servers that the bot is not in have data and no queued purge, and names none. Nobody is paged, because `OPS_ALERT_FORWARDING` is off. A valid 0 clears, missing/invalid holds |
 | `configured_guild_absent` | `two_bot_configured_guild_absent` (optional scrape input) | Pages while the connected bot is outside its configured server; a valid 0 clears, missing/invalid holds |
 | `retention_alert_unrecorded` | `two_bot_retention_alert_unrecorded` (optional scrape input) | Pages while the last retention run could not store its alert, even if nothing is held or overdue any more; a valid 0 clears, missing/invalid holds |
 | `voice_dispatch_timeouts` | `two_bot_voice_dispatch_timeouts_total` (label-free counter; optional scrape input, so older containers without it hold the previous state) | Ticket, not page: any increase between valid samples (one ticket per over-budget turn); the turn ran to completion and the queue keeps its retries; baseline, restart and gap semantics mirror `retention_replay_needed` |

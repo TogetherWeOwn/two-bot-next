@@ -12,6 +12,7 @@
 //! keeps its claim, and a restarted bot does not wait for a lease to end.
 
 use std::fmt;
+use std::future::Future;
 
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{
@@ -23,16 +24,9 @@ use tokio::sync::Mutex;
 
 use crate::automod::AutomodFilter;
 use crate::automod_runtime::{
-    AutomodClaimLedger, AutomodMatch, DeliveryKey, LedgerClaim, MessageDeliveryKind,
-    MessageSubject, ViolationRecord, WaitingMatch,
+    AutomodClaimLedger, AutomodMatch, DeliveryKey, LedgerClaim, MessageSubject, ViolationRecord,
 };
 pub use crate::automod_runtime::{CompletionKind, StoredOutcome};
-
-/// How old a stored match may be when a start looks for it.
-pub const WAITING_MATCH_MAX_AGE_MINUTES: i32 = 15;
-/// The most stored matches that one start takes on. A start needs at least three Discord
-/// calls for each, 110 ms apart, so it cannot get through more before they are too old.
-pub const WAITING_MATCHES_MAX: i64 = 3_000;
 
 #[derive(Debug, Clone)]
 pub struct AutomodStore {
@@ -104,93 +98,67 @@ impl From<ClaimResult> for LedgerClaim<DeliveryClaim> {
     }
 }
 
-/// Why the claim store failed. The text of an sqlx error can repeat a credential, so this
-/// keeps only the kind of failure, and the SQLSTATE if the database gave one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimStoreError(String);
-
-impl From<sqlx::Error> for ClaimStoreError {
-    fn from(error: sqlx::Error) -> Self {
-        let kind = match &error {
-            sqlx::Error::PoolTimedOut => "pool_timeout",
-            sqlx::Error::PoolClosed => "pool_closed",
-            sqlx::Error::Io(_) | sqlx::Error::Tls(_) => "connection",
-            sqlx::Error::InvalidArgument(_) => "invalid_argument",
-            sqlx::Error::Database(error) => match error.code() {
-                Some(code) => return Self(format!("database {code}")),
-                None => "database",
-            },
-            _ => "other",
-        };
-        Self(kind.to_owned())
-    }
-}
-
-impl std::fmt::Display for ClaimStoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 /// Production ledger: delegates 1:1 so the SQL above stays the single
 /// arbitration authority for the shared activation orchestrator.
 impl AutomodClaimLedger for AutomodStore {
     type Claim = DeliveryClaim;
-    type Error = ClaimStoreError;
+    type Error = sqlx::Error;
 
     async fn ledger_claim(
         &self,
         key: &DeliveryKey,
-    ) -> Result<LedgerClaim<DeliveryClaim>, ClaimStoreError> {
-        Ok(self.claim(key).await?.into())
+    ) -> Result<LedgerClaim<DeliveryClaim>, sqlx::Error> {
+        self.claim(key).await.map(LedgerClaim::from)
     }
 
     async fn ledger_claim_with_repeat(
         &self,
         key: &DeliveryKey,
         repeated: bool,
-    ) -> Result<LedgerClaim<DeliveryClaim>, ClaimStoreError> {
-        Ok(self.claim_with_repeat(key, repeated).await?.into())
+    ) -> Result<LedgerClaim<DeliveryClaim>, sqlx::Error> {
+        self.claim_with_repeat(key, repeated)
+            .await
+            .map(LedgerClaim::from)
     }
 
-    async fn ledger_preserve(
+    fn ledger_preserve(
         &self,
         claim: &DeliveryClaim,
         matched: &AutomodMatch,
-    ) -> Result<bool, ClaimStoreError> {
-        Ok(self.preserve_match(claim, matched).await?)
+    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send {
+        self.preserve_match(claim, matched)
     }
 
-    async fn ledger_mark_started(&self, claim: &DeliveryClaim) -> Result<bool, ClaimStoreError> {
-        Ok(self.mark_mutation_started(claim).await?)
+    fn ledger_mark_started(
+        &self,
+        claim: &DeliveryClaim,
+    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send {
+        self.mark_mutation_started(claim)
     }
 
-    async fn ledger_complete(
+    fn ledger_complete(
         &self,
         claim: &DeliveryClaim,
         outcome: &StoredOutcome,
-    ) -> Result<bool, ClaimStoreError> {
-        Ok(self.complete(claim, outcome).await?)
+    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send {
+        self.complete(claim, outcome)
     }
 
-    async fn ledger_release(&self, claim: &DeliveryClaim) -> Result<bool, ClaimStoreError> {
-        Ok(self.release_unmutated(claim).await?)
+    fn ledger_release(
+        &self,
+        claim: &DeliveryClaim,
+    ) -> impl Future<Output = Result<bool, sqlx::Error>> + Send {
+        self.release_unmutated(claim)
     }
 
-    async fn ledger_record(
+    fn ledger_record(
         &self,
         claim: &DeliveryClaim,
         subject: &MessageSubject,
         filter: AutomodFilter,
         at_iso: &str,
-    ) -> Result<ViolationRecord, ClaimStoreError> {
-        Ok(self
-            .record_violation(claim, subject, filter, at_iso)
-            .await?)
-    }
-
-    async fn ledger_waiting(&self, guild_id: &str) -> Result<Vec<WaitingMatch>, ClaimStoreError> {
-        Ok(self.waiting_matches(guild_id).await?)
+    ) -> impl Future<Output = Result<ViolationRecord, sqlx::Error>> + Send {
+        self.record_violation(claim, subject, filter, at_iso)
     }
 }
 
@@ -203,16 +171,9 @@ type ClaimRow = (
     Option<String>,
     Option<String>,
     Option<String>,
-    Option<Vec<i64>>,
     bool,
     String,
 );
-
-/// Rows of a build before migration 0521 have none, so their repeats count as unproven.
-fn stored_copies(ages: Option<Vec<i64>>) -> Vec<u64> {
-    let ages = ages.unwrap_or_default().into_iter();
-    ages.map(i64::cast_unsigned).collect()
-}
 
 impl AutomodStore {
     #[must_use]
@@ -260,7 +221,7 @@ impl AutomodStore {
         }
         let row: Option<ClaimRow> = sqlx::query_as(
             "SELECT result_json, matched_filter, matched_guild_id, matched_channel_id,
-                    matched_message_id, matched_author_id, matched_earlier_copies_ms, released, claim_token
+                    matched_message_id, matched_author_id, released, claim_token
              FROM automod_delivery_claims
              WHERE guild_id = $1 AND message_id = $2 AND delivery_kind = $3
                AND dry_run = $4 AND request_hash = $5",
@@ -279,7 +240,6 @@ impl AutomodStore {
             channel_id,
             message_id,
             author_id,
-            copies,
             released,
             previous,
         )) = row
@@ -311,7 +271,6 @@ impl AutomodStore {
                         author_id,
                     },
                     filter,
-                    earlier_copies_ms: stored_copies(copies),
                     funnel: key.kind.funnel(true),
                 })
             }
@@ -378,71 +337,6 @@ impl AutomodStore {
         Ok(written)
     }
 
-    /// The matches that [`Self::claim`] would hand out as [`ClaimResult::Preserved`],
-    /// from the last [`WAITING_MATCH_MAX_AGE_MINUTES`]. Reads only.
-    pub async fn waiting_matches(&self, guild_id: &str) -> Result<Vec<WaitingMatch>, sqlx::Error> {
-        type Row = (
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            Option<Vec<i64>>,
-            String,
-        );
-        let rows: Vec<Row> = sqlx::query_as(
-            "SELECT message_id, delivery_kind, request_hash, matched_filter,
-                    matched_channel_id, matched_author_id, matched_earlier_copies_ms,
-                    to_char(claimed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
-             FROM automod_delivery_claims
-             WHERE guild_id = $1 AND dry_run = FALSE AND released = TRUE
-               AND result_json IS NULL AND mutation_started = FALSE AND counted = FALSE
-               AND matched_filter IS NOT NULL AND matched_channel_id IS NOT NULL
-               AND matched_author_id IS NOT NULL AND matched_guild_id = guild_id
-               AND matched_message_id = message_id
-               AND claimed_at > CURRENT_TIMESTAMP - make_interval(mins => $2)
-             ORDER BY claimed_at, message_id, delivery_kind
-             LIMIT $3",
-        )
-        .bind(guild_id)
-        .bind(WAITING_MATCH_MAX_AGE_MINUTES)
-        .bind(WAITING_MATCHES_MAX)
-        .fetch_all(&self.pool)
-        .await?;
-        let matches = rows.into_iter().filter_map(
-            |(message_id, kind, request_hash, filter, channel_id, author_id, copies, at_iso)| {
-                let kind = match kind.as_str() {
-                    "create" => MessageDeliveryKind::Create,
-                    "update" => MessageDeliveryKind::Update,
-                    _ => return None,
-                };
-                Some(WaitingMatch {
-                    matched: AutomodMatch {
-                        subject: MessageSubject {
-                            guild_id: guild_id.to_owned(),
-                            channel_id,
-                            message_id: message_id.clone(),
-                            author_id,
-                        },
-                        filter: AutomodFilter::from_persisted_name(&filter)?,
-                        earlier_copies_ms: stored_copies(copies),
-                        funnel: kind.funnel(true),
-                    },
-                    key: DeliveryKey {
-                        guild_id: guild_id.to_owned(),
-                        message_id,
-                        kind,
-                        dry_run: false,
-                        request_hash,
-                    },
-                    claimed_at_iso: at_iso,
-                })
-            },
-        );
-        Ok(matches.collect())
-    }
-
     /// Preserve a pre-count match decision on the winning claim. The gateway
     /// calls this immediately after `inspect` returns a match, before target
     /// resolution: a same-revision retry then replays these IDs/reason code
@@ -463,13 +357,11 @@ impl AutomodStore {
                 "preserved match requires a matching enforce claim".into(),
             ));
         }
-        let ages = matched.earlier_copies_ms.iter();
-        let earlier_copies: Vec<i64> = ages.map(|age| age.cast_signed()).collect();
         let query = sqlx::query(
             "UPDATE automod_delivery_claims
              SET matched_filter = $1, matched_guild_id = $2, matched_channel_id = $3,
-                 matched_message_id = $4, matched_author_id = $5, matched_earlier_copies_ms = $6
-             WHERE claim_token = $7 AND guild_id = $8 AND message_id = $9
+                 matched_message_id = $4, matched_author_id = $5
+             WHERE claim_token = $6 AND guild_id = $7 AND message_id = $8
                AND matched_filter IS NULL AND mutation_started = FALSE
                AND counted = FALSE AND result_json IS NULL AND released = FALSE",
         )
@@ -478,7 +370,6 @@ impl AutomodStore {
         .bind(&matched.subject.channel_id)
         .bind(&matched.subject.message_id)
         .bind(&matched.subject.author_id)
-        .bind(earlier_copies)
         .bind(claim.token.expose())
         .bind(&claim.key.guild_id)
         .bind(&claim.key.message_id);
@@ -726,22 +617,6 @@ mod tests {
     use crate::automod_runtime::{FunnelDisposition, MessageDeliveryKind};
 
     #[test]
-    fn a_claim_store_error_shows_only_its_kind() {
-        let text = || "fixture detail".to_owned();
-        for (error, kind) in [
-            (sqlx::Error::Io(std::io::Error::other(text())), "connection"),
-            (sqlx::Error::Tls(text().into()), "connection"),
-            (sqlx::Error::PoolTimedOut, "pool_timeout"),
-            (sqlx::Error::InvalidArgument(text()), "invalid_argument"),
-            (sqlx::Error::Configuration(text().into()), "other"),
-        ] {
-            let shown = ClaimStoreError::from(error);
-            assert_eq!(shown.to_string(), kind);
-            assert_eq!(format!("{shown:?}"), format!("ClaimStoreError({kind:?})"));
-        }
-    }
-
-    #[test]
     fn claim_debug_redacts_capability_in_nested_results() {
         let fixture_token = "automod-claim-capability-fixture";
         let key = DeliveryKey {
@@ -777,7 +652,6 @@ mod tests {
                 author_id: "author".into(),
             },
             filter: AutomodFilter::BadWords,
-            earlier_copies_ms: Vec::new(),
             funnel: FunnelDisposition::CaptureOnly,
         };
         let result = ClaimResult::Preserved(claim, matched);

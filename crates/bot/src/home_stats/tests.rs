@@ -15,7 +15,7 @@ async fn rolls_up_retained_events_and_reflects_privacy_changes() {
         .expect("disposable database");
     let pool = fixture.pool();
     let guild = 100_000_000_000_000_001;
-    let now = OffsetDateTime::now_utc();
+    let now = time::macros::datetime!(2026-01-01 00:00 UTC);
 
     sqlx::query(
         "INSERT INTO event_store

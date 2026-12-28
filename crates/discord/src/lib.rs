@@ -9,7 +9,6 @@ pub mod audit_mirror;
 mod automation_admission;
 pub mod automod;
 pub mod automod_activation;
-pub mod automod_lane;
 pub mod automod_preview_handler;
 pub mod brand;
 pub mod channel_access;

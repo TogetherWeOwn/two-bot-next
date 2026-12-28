@@ -25,7 +25,7 @@ use std::{
 };
 
 use sqlx::PgPool;
-use tokio::sync::{watch, Mutex, OnceCell};
+use tokio::sync::{Mutex, OnceCell};
 use two_bot_core::settings::{
     live_channel, IgnoreReason, LiveSettings, LiveSettingsWriter, RefreshReport, SettingsSnapshot,
     POLL_SECONDS,
@@ -54,20 +54,6 @@ pub fn live() -> Option<LiveSettings> {
     LIVE.get().cloned()
 }
 
-static READ: OnceLock<watch::Sender<bool>> = OnceLock::new();
-
-/// Announce the poll job. The gateway starts before the job is registered, and
-/// [`first_read`] must not take that for a process without one.
-pub fn will_poll() -> watch::Sender<bool> {
-    READ.get_or_init(|| watch::Sender::new(false)).clone()
-}
-
-pub async fn first_read() {
-    if let Some(read) = READ.get() {
-        let _ = read.subscribe().wait_for(|read| *read).await;
-    }
-}
-
 /// The supervised job: fixed-phase `POLL_SECONDS` cadence, jittered start,
 /// per-attempt [`TIMEOUT`], panic-isolated by the supervisor like every job.
 /// It reads through `open`, so one small query does not keep its own connection.
@@ -94,6 +80,13 @@ pub fn job(database_url: &str) -> Job {
     job_on(database_url, None)
 }
 
+/// Run the real poll without installing a process-wide reader for other tests.
+#[cfg(test)]
+pub(crate) fn isolated_tick(pool: PgPool) -> (jobs::JobFuture, LiveSettings) {
+    let (poll, reader) = Poll::with_pool(pool);
+    (Box::pin(async move { poll.tick().await }), reader)
+}
+
 /// Cadence overrides are compiled only into tests, never the deployed binary.
 fn cadence() -> Duration {
     #[cfg(test)]
@@ -113,7 +106,6 @@ struct Poll {
     /// process never opens one.
     pool: OnceCell<PgPool>,
     guild: Mutex<GuildPoll>,
-    read: watch::Sender<bool>,
 }
 
 /// Bound detection of count drift even if the revision row survives unchanged.
@@ -135,7 +127,6 @@ impl Poll {
                 writer,
                 last_count: None,
             }),
-            read: will_poll(),
         }
     }
 
@@ -152,16 +143,13 @@ impl Poll {
                     writer,
                     last_count: None,
                 }),
-                read: watch::Sender::new(false),
             },
             reader,
         )
     }
 
     async fn tick(&self) -> Result<(), ErrorClass> {
-        let fetched = poll_ops_record().await;
-        let ops_known = !matches!(fetched, Some(Err(_)));
-        if let Some(fetched) = fetched {
+        if let Some(fetched) = poll_ops_record().await {
             let mut guild = self.guild.lock().await;
             let outcome = guild
                 .writer
@@ -178,11 +166,7 @@ impl Poll {
                 Ok::<_, ErrorClass>(db.pool().clone())
             })
             .await?;
-        self.guild.lock().await.tick(pool, Instant::now()).await?;
-        if ops_known {
-            self.read.send_replace(true);
-        }
-        Ok(())
+        self.guild.lock().await.tick(pool, Instant::now()).await
     }
 }
 

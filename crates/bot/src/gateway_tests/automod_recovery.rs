@@ -83,13 +83,6 @@ fn answer(world: &mut World, request: &RestRequest) -> ScriptedResponse {
         .any(|id| call == format!("DELETE /channels/{CHANNEL}/messages/{id}"))
     {
         ScriptedResponse::status(204)
-    } else if let Some(id) = OTHER_MESSAGES
-        .iter()
-        .find(|id| call == format!("GET /channels/{CHANNEL}/messages/{id}"))
-    {
-        let mut other = world.message.clone().expect("message before the replay");
-        other["id"] = json!(id);
-        ScriptedResponse::json(200, other)
     } else if call == format!("PATCH /guilds/{STAGING_GUILD_ID}/members/{AUTHOR}") {
         ScriptedResponse::json(200, json!({"user": {"id": AUTHOR}}))
     } else if call == format!("GET {path}") {
@@ -534,12 +527,13 @@ async fn restart_finishes_what_a_killed_process_left() {
             bench.violations().await,
             bench.settled().await,
         );
-        eprintln!(
+        let report = format!(
             "{:<22} deletes, count, claim: {found:?}, want {expected:?}",
             crash.name
         );
+        eprintln!("{report}");
         if found != expected {
-            wrong.push(crash.name);
+            wrong.push(report);
         }
         bench.close().await;
     }
