@@ -341,28 +341,42 @@ struct Answer {
     poll_is_slow: bool,
 }
 
-impl Server {
-    /// One run of the scheduler, with the poll's answer at `step`, and one after it. Gives back
-    /// how many reminders went out before the answer and after it, or `None` if the run has
-    /// fewer steps.
-    async fn runs_with_an_answer(
-        &self,
-        stop: &Stop,
-        step: usize,
-        answer: Answer,
-    ) -> Option<[usize; 2]> {
-        let (lane, rest) = StoppingLane::of(self);
+/// What the poll uses. A client takes long to build, so a series of runs shares one.
+struct Poll {
+    lane: StoppingLane,
+    rest: ActionExecutor,
+    pool: PgPool,
+}
+
+impl Poll {
+    async fn of(server: &Server, answer: Answer) -> Self {
+        let (lane, rest) = StoppingLane::of(server);
         // The run can hold the lock on the events while it is stopped.
-        let direct = self.db.pool().connect_options().as_ref().clone();
+        let direct = server.db.pool().connect_options().as_ref().clone();
         let pool = PgPoolOptions::new().connect_lazy_with(direct.options([("lock_timeout", "50")]));
         if !answer.can_be_saved {
             pool.close().await;
         }
+        Self { lane, rest, pool }
+    }
+}
+
+impl Server {
+    /// One run of the scheduler, with the poll's answer at `step`, and one after it. Gives back
+    /// how many reminders went out before the answer and after it, or `None` if the run has
+    /// fewer steps. The poll can't be used again after that.
+    async fn runs_with_an_answer(
+        &self,
+        Poll { lane, rest, pool }: &Poll,
+        stop: &Stop,
+        step: usize,
+        answer: Answer,
+    ) -> Option<[usize; 2]> {
         let shutdown = self.shutdown.subscribe();
         let (observation, gate) = (&self.context.observation, JobGate::default());
         let mut poll = std::pin::pin!(Kind::run_events_tick(
-            &pool,
-            &rest,
+            pool,
+            rest,
             self.guild,
             observation,
             &shutdown,
@@ -413,7 +427,6 @@ impl Server {
             answer.can_be_saved || polled == Some(Err(ErrorClass::Database)),
             "{polled:?}"
         );
-        pool.close().await;
         Some([answered - before, after])
     }
 }
@@ -429,10 +442,11 @@ async fn answer_before_every_step(answer: Answer) -> Vec<String> {
     let (lane, rest) = StoppingLane::of(&server);
     server.context.rest = rest;
     for (steps, stop) in [("statement", &database.stops), ("lane", &lane.before)] {
+        let poll = Poll::of(&server, answer).await;
         let mut used_up = 0;
         for step in 1.. {
             server.starts_over().await;
-            let sent = server.runs_with_an_answer(stop, step, answer).await;
+            let sent = server.runs_with_an_answer(&poll, stop, step, answer).await;
             let Some([before, after]) = sent else {
                 eprintln!("{} steps: {steps}, {answer:?}", step - 1);
                 break;
@@ -451,6 +465,7 @@ async fn answer_before_every_step(answer: Answer) -> Vec<String> {
                 ));
             }
         }
+        poll.pool.close().await;
     }
     database.pool.close().await;
     server.close().await;
