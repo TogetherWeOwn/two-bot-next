@@ -760,9 +760,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     } catch { }
     await settleStart?.(!!done).catch(() => {});
     this.#endedPresses.delete(marker);
-    // A create attempt alone doesn't mean Discord delivered a replacement.
-    const used = action === "restore" ? !songs.length : done
-      || this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL AND message IS NOT NULL", press.channel).length;
+    // Once Restore has begun, neither another button nor a replacement card consumes its remaining songs.
+    const used = action === "restore" ? !songs.length : !card.restoring && (done
+      || this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL AND message IS NOT NULL", press.channel).length);
     if (used) this.sql.exec("UPDATE cards SET restore = NULL, due = ? WHERE marker = ?", Date.now(), marker);
     else if (action !== "restore") this.sql.exec("UPDATE cards SET restoring = ? WHERE marker = ?", card.restoring, marker);
     else if (done) done += ` Press Restore Queue again for the ${songs.length === 1 ? "last one" : `other ${songs.length}`}.`;
