@@ -319,12 +319,12 @@ test("a deploy checks its migrations against every release that can be live, not
       writeFileSync(join(repo, file), text);
     }
     git("add", "-A");
-    git("commit", "-qm", "x");
+    git("commit", "--allow-empty", "-qm", "x");
     return git("rev-parse", "HEAD");
   };
   git("init", "-q");
   const scripts = Object.fromEntries(
-    [".github/scripts/live-release.sh", "scripts/check_migration_rollback_safe.py"].map((file) => [file, readFileSync(join(__dirname, "../..", file), "utf8")]),
+    [".github/scripts/live-release.sh", ".github/scripts/removed-migrations.cjs", "scripts/check_migration_rollback_safe.py", "scripts/check-migrations.py", "scripts/lint_migrations.py", "scripts/script_intake.py"].map((file) => [file, readFileSync(join(__dirname, "../..", file), "utf8")]),
   );
   const before = commit({ ...scripts, "crates/a.rs": "SELECT id FROM things\n", "crates/store/migrations/0001_things.sql": "CREATE TABLE things (id TEXT, live_col TEXT);\n" });
   const reads = commit({ "crates/a.rs": "SELECT live_col FROM things\n" });
@@ -346,11 +346,18 @@ test("a deploy checks its migrations against every release that can be live, not
   );
   // The newest success serves, and `back` serves next to it after a rollback by hand. A version was uploaded inside the
   // run that deployed it, or by hand, when no run was going on.
-  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck } = {}) => {
+  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck, gap, earlier } = {}) => {
     const live = git("rev-list", "HEAD").split("\n").filter((sha) => states[sha]?.includes("success"));
-    const ran = (head_sha, from, to, conclusion = "success") => ({ head_sha, status: "completed", conclusion, created_at: from, updated_at: to });
+    const github = {};
+    // Each attempt is when it started and when it ended.
+    let id = 1000;
+    const ran = (head_sha, from, to, conclusion = "success", attempts = [[from, to]]) => {
+      id++;
+      for (const [n, [run_started_at, updated_at]] of attempts.entries()) github[`actions/runs/${id}/attempts/${n + 1}`] = { status: "completed", run_started_at, updated_at };
+      return { id, run_attempt: attempts.length, head_sha, status: "completed", conclusion, created_at: from, updated_at: to };
+    };
     const runs = live.map((sha) => ran(sha, "2026-01-01T00:00:00Z", "2026-01-01T00:15:00Z"));
-    if (stuck) runs.push({ head_sha: stuck, status: "queued", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" });
+    if (stuck) runs.push({ id: 1, run_attempt: 1, head_sha: stuck, status: "queued", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" });
     // Later runs that fill the first page of GitHub's answer.
     if (busy) runs.push(...Array.from({ length: 100 }, () => ran(live[0], "2026-01-02T00:05:00Z", "2026-01-02T00:06:00Z")));
     const cloudflare = {};
@@ -372,14 +379,18 @@ test("a deploy checks its migrations against every release that can be live, not
     }
     if (during) runs.push(ran(during, "2026-01-04T00:00:00Z", "2026-01-04T00:15:00Z"));
     if (secret) version("source", 10, back, 2, "upload", !rerun);
-    if (back && !secret) version("back", 20, back, 2, by, !hand && !rerun);
-    if (back && rerun) runs.push(ran(back, "2025-12-10T00:00:00Z", "2026-01-02T00:15:00Z"));
+    if (back && !secret) version("back", 20, back, 2, by, !hand && !rerun && !earlier);
+    const day = (date) => [`${date}T00:00:00Z`, `${date}T00:15:00Z`];
+    const again = (sha, ...days) => runs.push(ran(sha, day(days[0])[0], day(days.at(-1))[1], "failure", days.map(day)));
+    if (back && rerun) again(back, "2025-12-10", "2026-01-02");
+    if (back && earlier) again(back, "2026-01-02", "2026-01-05");
+    if (gap) again(gap, "2026-01-02", "2026-01-04");
     if (live.length) version("now", 30, live[0], 3, "upload", true);
     if (secret) version("back", 40, back, 4, by, false);
     const list = (names) => ({ result: { deployments: [{ versions: names.map((name) => ({ version_id: name, percentage: 50 })) }] } });
     const names = [...(live.length ? ["now"] : []), ...(back ? ["back"] : [])];
     Object.assign(cloudflare, { deployments: list(names), unchanged: list(["now"]), "versions?per_page=100": { result: { items } } });
-    return { cloudflare, github: { runs } };
+    return { cloudflare, github: { ...github, runs } };
   };
   // A started deploy is a commit, or a commit with what its migration check said in each attempt.
   const answers = (states, started) => {
@@ -466,6 +477,7 @@ test("a deploy checks its migrations against every release that can be live, not
     "from a deploy that failed later": { back: reads, by: "secret", ended: "failure" },
     "that two releases share": { back: stopped, by: "secret", twin: reads },
     "when the secret changed during another deploy": { back: reads, by: "secret", during: stopped },
+    "from the first attempt of a run that started again later": { back: reads, earlier: true },
     "from a run that started again after a hundred others": { back: reads, rerun: true, busy: true },
   })) {
     const hidden = deploy({ [stopped]: ["success"] }, "", [], script, "", hand);
@@ -477,6 +489,8 @@ test("a deploy checks its migrations against every release that can be live, not
   for (const broken of ["/deployments", "/versions/", "created=", "created=2025-12-02"]) {
     assert.notEqual(after({}, broken).status, 0, `a deploy goes on when ${broken} does not answer`);
   }
+  assert.equal(after({ gap: reads }).status, 0, "a run counts as serving although the upload came between its attempts");
+  assert.notEqual(after({ gap: reads }, "/attempts/").status, 0, "a deploy goes on when the attempts of a run are unreadable");
   assert.equal(after({ stuck: reads }).status, 0, "a deploy that never started counts as serving");
   // A drop that is applied already must not stop the deploy that brings newer code back.
   for (const hand of [{ back: reads }, { back: reads, by: "secret" }]) {
@@ -490,13 +504,12 @@ test("a deploy checks its migrations against every release that can be live, not
   assert.equal(asks("one:docs"), false, "a Worker with the source of this commit still counts as older");
 
   // A merge is no release: the pull request that takes the drop out again has to pass CI, or no deploy can start any more.
-  const gateFiles = Object.fromEntries(["scripts/check-migrations.py", "scripts/lint_migrations.py", "scripts/script_intake.py"].map((file) => [file, readFileSync(join(__dirname, "../..", file), "utf8")]));
   const { createHash } = require("node:crypto");
   const lock = (...files) => {
     const entry = (file) => [`crates/store/migrations/${file}`, { sha256: createHash("sha256").update(readFileSync(join(repo, "crates/store/migrations", file))).digest("hex"), justification: "x" }];
     return JSON.stringify({ version: 1, migrations: Object.fromEntries(files.map(entry)) });
   };
-  const merged = commit({ ...gateFiles, "migrations.lock": lock("0001_things.sql", "0002_drop.sql") });
+  const merged = commit({ "migrations.lock": lock("0001_things.sql", "0002_drop.sql") });
   const list = { "migrations.lock": lock("0001_things.sql") };
   const runs = [...workflow("ci.yml").matchAll(/^ {8}run: (?:\|\n((?: {10}.*\n)+)|(.*)\n)/gm)].map(([, lines, line]) => lines ?? line);
   const ci = runs.find((run) => run.includes('python3 scripts/check-migrations.py --base-ref "$BASE_SHA"')).replace(/^ {10}/gm, "");
@@ -536,6 +549,45 @@ test("a deploy checks its migrations against every release that can be live, not
     else assert.equal(names(checks, more), true, `a deploy that ${why} does not count as live`);
   }
   assert.notEqual(deploy(live, "/jobs", [{ sha: merged, checks: ["failure"] }]).status, 0, "a deploy goes on when the jobs of a run are unreadable");
+
+  // Code that stays can need what a merged migration adds. The live release is `stopped`, and `more` is another merge.
+  const clean = git("rev-parse", "HEAD");
+  const listed = (...files) => ({ "migrations.lock": lock(...files) });
+  const more = { "crates/b.rs": "SELECT 1\n" };
+  const takeOut = (sql, stays, broken) => {
+    git("reset", "-q", "--hard", clean);
+    commit({ "crates/store/migrations/0002_next.sql": sql, ...stays });
+    const both = commit(listed("0001_things.sql", "0002_next.sql"));
+    git("rm", "-q", "crates/store/migrations/0002_next.sql");
+    commit(listed("0001_things.sql"));
+    return deploy({ [stopped]: ["success"] }, broken, [], ci, both);
+  };
+  const column = "ALTER TABLE things ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;\n";
+  const index = "CREATE UNIQUE INDEX things_id ON things (id);\n";
+  const reader = (text) => ({ "crates/a.rs": `${text}\n` });
+  for (const [why, sql, stays] of [
+    ["adds a column that the code reads", column, reader("SELECT generation FROM things")],
+    ["adds a table that the code reads", "CREATE TABLE extra (id TEXT);\n", reader("SELECT id FROM extra")],
+    ["renames a column that the code reads", "ALTER TABLE things RENAME COLUMN live_col TO new_col;\n", reader("SELECT new_col FROM things")],
+    ["adds an index that the code relies on", index, reader("INSERT INTO things (id) VALUES (1) ON CONFLICT (id) DO NOTHING")],
+    ["drops one column and adds another", `ALTER TABLE things DROP COLUMN live_col;\n${column}`, reader("SELECT generation FROM things")],
+    ["hides an addition behind a comment", `-- '\n${column}-- '\n`, reader("SELECT generation FROM things")],
+    ["writes rows", "INSERT INTO things (id) VALUES ('a');\n", more],
+  ]) {
+    const partial = takeOut(sql, stays);
+    assert.notEqual(partial.status, 0, `a migration goes that ${why}`);
+    assert.match(partial.stdout, /Keep this migration/, `${why}: ${partial.stdout}${partial.stderr}`);
+  }
+  for (const [why, sql, stays] of [
+    ["only drops a column", "-- Unused.\nALTER TABLE things DROP COLUMN live_col;\n", more],
+    ["adds a column that no code names", column, more],
+    ["adds an index, with all code as in the live release", index, {}],
+  ]) {
+    const whole = takeOut(sql, stays);
+    assert.equal(whole.status, 0, `a migration has to stay that ${why}: ${whole.stdout}${whole.stderr}`);
+  }
+  assert.notEqual(takeOut(column, more, "/statuses").status, 0, "a migration goes when the live release is unknown");
+  git("reset", "-q", "--hard", clean);
 
   // Main reads the column again and nothing is deployed yet. A drop now breaks the code that the same deploy ships.
   commit({ "crates/a.rs": "SELECT live_col FROM things\n" });

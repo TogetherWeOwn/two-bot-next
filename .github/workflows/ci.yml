@@ -718,6 +718,7 @@ jobs:
           if ! python3 scripts/check-migrations.py --base-ref "$BASE_SHA"; then
             echo "Main can be ahead of production. Checking against every release that can be live."
             releases=$(bash .github/scripts/live-release.sh)
+            node .github/scripts/removed-migrations.cjs "$BASE_SHA" "$releases" 'crates/*/migrations/*'
             for live in $releases; do
               python3 scripts/check-migrations.py --base-ref "$live"
             done

@@ -239,8 +239,9 @@ so `.github/scripts/live-release.sh` finds that release, every later commit whos
 check against each before anything migrates. When it stops the deploy, revert the
 drop or rename. Then deploy code that no longer uses the name, and merge the
 migration again after that. This works only while no deploy can have applied the
-migration. One that a deploy can have applied stays, and the code has to work
-without the name.
+migration, and only for one that adds nothing the code still names. Otherwise CI
+keeps it until all code is back to that of the live release. One that a deploy
+can have applied stays, and the code has to work without the name.
 
 After a failed migration job use **Re-run all jobs**, or start a new run. **Re-run
 failed jobs** stops there, because it would skip the checks in `changes`.
