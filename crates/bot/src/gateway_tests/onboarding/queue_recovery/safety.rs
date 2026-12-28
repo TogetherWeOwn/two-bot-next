@@ -413,9 +413,9 @@ async fn repeats_around_an_erased_member(busy_for: Range<usize>) {
             if is_staging() {
                 expected.deleted = vec![event_id(&missed[3])];
                 counted.push((STAYS.to_string(), 1));
-                assert!(lane.attempts.load(Ordering::SeqCst) > busy_for.end);
             }
             assert_eq!(protection, expected, "named in {named:?}");
+            assert!(!is_staging() || lane.attempts.load(Ordering::SeqCst) > busy_for.end);
             assert_eq!(violations(bench).await, counted, "named in {named:?}");
             let passed_over = named.iter().map(|copy| event_id(&missed[*copy]));
             nothing_about(bench, passed_over.chain([ERASED.to_string()])).await;

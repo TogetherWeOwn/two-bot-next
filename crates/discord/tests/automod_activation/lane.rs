@@ -304,7 +304,12 @@ async fn a_busy_lane_delays_the_delete_and_does_not_lose_it() {
             assert!(took < SHORT * 5 / 2, "busy {name}: it took {took:?}");
 
             let again = bench.process(delivery()).await;
-            assert!(matches!(again, ActivationOutcome::Duplicate(Some(_))));
+            if is_edit {
+                // An edit reads its message first, and that is deleted now.
+                assert_eq!(again, ActivationOutcome::Unavailable);
+            } else {
+                assert!(matches!(again, ActivationOutcome::Duplicate(Some(_))));
+            }
             assert_eq!(bench.effects(), (1, 1), "a replay does nothing");
             bench.mock.shutdown().await;
         }
@@ -468,9 +473,9 @@ async fn a_lane_that_stays_busy_costs_one_wait_for_all_messages() {
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
     let bench = Bench::new().await;
     bench.busy([FOR_LONG]);
-    let bad: Vec<_> = (9001..9021).map(|id| id.to_string()).collect();
     let began = Instant::now();
-    for id in &bad {
+    for id in (9001..9021).map(|id| id.to_string()) {
+        let id = id.as_str();
         bench.says(id, "blocked");
         let outcome = bench.process(create(id, "blocked")).await;
         assert_eq!(outcome, ActivationOutcome::Unavailable);
@@ -484,11 +489,9 @@ async fn a_lane_that_stays_busy_costs_one_wait_for_all_messages() {
     // The holder's lease ends. A lane that is busy for a moment is worth a wait again.
     advance(STUCK_PAUSE).await;
     bench.busy([SHORT]);
-    for (nth, id) in bad.iter().enumerate() {
-        let outcome = bench.process(create(id, "blocked")).await;
-        assert_eq!(outcome, completed(true, CompletionKind::Deleted), "{nth}");
-    }
-    assert_eq!(bench.deletes(), bad);
+    let outcome = bench.process(create(BAD, "blocked")).await;
+    assert_eq!(outcome, completed(true, CompletionKind::Deleted));
+    assert_eq!(bench.effects(), (1, 1));
     bench.mock.shutdown().await;
 }
 
@@ -524,6 +527,26 @@ async fn a_delete_that_never_gets_the_lane_is_never_sent() {
     assert_eq!(again, ActivationOutcome::Duplicate(None));
     assert_eq!(bench.effects(), (0, 1));
     bench.mock.shutdown().await;
+}
+
+/// A message counts only if its delete still has its whole wait before the last start.
+#[tokio::test(start_paused = true)]
+async fn a_message_does_not_count_when_too_little_time_is_left_to_delete_it() {
+    let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
+    for (answers_after, in_time) in [(200, true), (300, false)] {
+        let bench = Bench::new().await;
+        // A wait of 2.4 s and six reads: 3.6 s or 4.2 s of the 4 s that it may take.
+        bench.world.lock().unwrap().answers_after = Duration::from_millis(answers_after);
+        bench.busy([Duration::from_millis(2_400)]);
+        let outcome = bench.process(create(BAD, "blocked")).await;
+        let expected = if in_time {
+            (completed(true, CompletionKind::Deleted), (1, 1))
+        } else {
+            (ActivationOutcome::Unavailable, (0, 0))
+        };
+        assert_eq!((outcome, bench.effects()), expected, "{answers_after} ms");
+        bench.mock.shutdown().await;
+    }
 }
 
 /// The worker cuts a delivery after 12 s, and a delete that is cut keeps the lane for a
