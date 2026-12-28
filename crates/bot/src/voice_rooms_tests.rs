@@ -10103,7 +10103,8 @@ mod voice_schedule;
 async fn interruption_voice_access_while_five_rooms_open() {
     use voice_schedule::Schedule;
     let (live, store, mut http, trace) = fixture();
-    http.join_delay = Some(Duration::from_millis(300));
+    let create_time = Duration::from_millis(300);
+    http.join_delay = Some(create_time);
     let mut worker = GuildRoomWorker::load(live.clone(), store, http)
         .await
         .unwrap();
@@ -10135,14 +10136,26 @@ async fn interruption_voice_access_while_five_rooms_open() {
         )
         .await;
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Before the first yield, the access request queues behind the joins but ahead of dispatch.
+    let started = tokio::time::Instant::now();
     let reply = runtime
         .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
         .await;
+    assert!(reply.is_some(), "room access timed out before creation");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // Once a create is in flight, only its remaining time may delay the reply.
+    let offset = Duration::from_millis(50);
+    tokio::time::sleep(offset).await;
+    let started = tokio::time::Instant::now();
+    let reply = runtime
+        .run_room_access(GUILD, MEMBER, false, PageArg::Missing)
+        .await;
+    assert!(reply.is_some(), "room access timed out during creation");
+    assert!(started.elapsed() <= create_time - offset);
     for &member in later {
         assert!(runtime.voice_frame(GUILD, member, Some(CREATOR), Some(false), "room".into()));
     }
     drop(runtime);
     handle.await.unwrap();
-    assert!(reply.is_some(), "room access timed out during creation");
 }
