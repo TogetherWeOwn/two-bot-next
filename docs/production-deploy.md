@@ -235,7 +235,7 @@ runs in the `Check` workflow on every PR and fails a PR whose migration drops
 or renames a column or table, or adds a `NOT NULL` column with no `DEFAULT`.
 Ship a contract (drop) migration only in a later release, after no code path
 still reads the dropped column. A deploy ships every merge since the live release,
-so `.github/scripts/live-release.sh` finds that release and every later commit whose deploy started, and `changes` runs the same
+so `.github/scripts/live-release.sh` finds that release and every later commit whose deploy may have changed production, and `changes` runs the same
 check against each before anything migrates. When it stops the deploy, revert the
 drop or rename, deploy, and merge it again.
 
