@@ -16,9 +16,9 @@ cloudflare() {
 check="Check the migrations against the live release"
 newest=
 for sha in $(git rev-list --first-parent --max-count=300 HEAD); do
-  # An earlier success counts: a later run for the same commit can fail and leave it live.
+  # An earlier success counts: a later run for the same commit can fail and leave it live. A skipped commit does not.
   live=$(gh api "$api/commits/$sha/statuses?per_page=100" --paginate |
-    jq -rs 'any(.[][]; .context == "deploy / production" and .state == "success")')
+    jq -rs 'any(.[][]; .context == "deploy / production" and .state == "success" and (.description // "" | startswith("Superseded") | not))')
   case $live in
     true) echo "$sha"; newest=$sha; break ;;
     false) ;;
