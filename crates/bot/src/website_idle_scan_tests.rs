@@ -256,7 +256,7 @@ async fn job_read_logs_the_cause_on_timeout_or_failure_but_not_for_missing_acces
     }
     .instrument(tracing::info_span!("website_reads", capture_case = case))
     .await;
-    let log = capture.text_for_case(Some(case));
+    let log = capture.text_for_case(case);
     let warnings: Vec<_> = log
         .lines()
         .filter(|line| line.starts_with("WARN") && line.contains("cause="))

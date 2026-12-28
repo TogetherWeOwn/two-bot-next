@@ -1834,8 +1834,7 @@ mod tests {
                 assert!(rendered.contains("[REDACTED]"));
             }
         }
-        let capture = crate::tracing_capture::global();
-        let start = capture.text().len();
+        let mark = crate::tracing_capture::global().mark();
         let state = Arc::new(ReceiverState::new(&reload_config_for(&old_secret)));
         let bound = router(Arc::clone(&state));
         let body = challenge_body();
@@ -1863,7 +1862,7 @@ mod tests {
         assert_eq!(&accepted_bytes[..], b"synthetic-challenge-0001");
         tracing::info!("reload log capture live");
 
-        let text = capture.text().split_off(start);
+        let text = mark.text();
         assert!(
             text.contains("reload log capture live"),
             "log capture missed events; the redaction assertions would pass vacuously"

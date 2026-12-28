@@ -9203,10 +9203,9 @@ async fn rename_without_access_logs_permission_denied() {
             name: "B".to_owned(),
         },
     );
-    let global = tracing_capture::global();
-    let before = global.text().len();
+    let mark = tracing_capture::global().mark();
     dispatch(&mut worker, 0).await;
-    let decision_log = global.text()[before..].to_owned();
+    let decision_log = mark.text();
     assert!(
         decision_log.contains("decision=\"permission_denied\""),
         "{decision_log}"
