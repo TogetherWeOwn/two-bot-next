@@ -172,6 +172,22 @@ test("after a pool reduction a room can play immediately when its retired player
   assert.deepEqual(sim.hears(OTHER), [THREE]);
 });
 
+test("a start takes the player that cleanup frees during its permission check", async (t) => {
+  const sim = musicRooms(t, server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY }), SAMPLES, 1);
+  assert.equal(await sim.play(MEMBER, LOUNGE, ONE), 204);
+  sim.time.now += LEASE_MS;
+  const fixture = globalThis.fetch;
+  sim.hooks.reading = async () => {
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      globalThis.fetch = fixture;
+      await sim.music.alarm();
+      return fixture(input, init);
+    }) as typeof fetch;
+  };
+  assert.equal(await sim.play(OTHER, TEMPORARY, TWO), 204);
+  assert.deepEqual([sim.leases(), sim.rooms()[TEMPORARY]!.queue], [[TEMPORARY], [TWO]]);
+});
+
 test("a start that expires or loses access while the old player stops takes no lease", async (t) => {
   for (const reason of ["deadline", "permission"]) await t.test(reason, async (t) => {
     const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY });

@@ -316,7 +316,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         if (refused) return { refused };
         if (start.until <= Date.now()) return { refused: 408 as const };
       }
-      if (slot.expires !== null) {
+      // Cleanup may have freed the player during that check.
+      if (this.#rows("SELECT identity FROM slots WHERE identity = ? AND epoch = ? AND expires IS NOT NULL", slot.identity, slot.epoch).length) {
         if (!await this.#reap(slot)) {
           if (same) break;
           continue;
