@@ -108,6 +108,13 @@ impl BaselineJoin {
         self.pending = None;
     }
 
+    /// Whether the member list requested with `nonce` is still missing.
+    pub fn awaits(&self, nonce: &str) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.nonce == nonce)
+    }
+
     /// Emits a candidate once at the final matching chunk, without publishing.
     pub fn observe(&mut self, raw: &str, at: WireTime) -> JoinResult<Option<Topics>> {
         let Some(mut pending) = self.pending.take() else {

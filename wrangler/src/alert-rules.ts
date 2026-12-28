@@ -108,8 +108,8 @@ export const HANDLER_SATURATED_SHARE = 0.01;
 export const HANDLER_SATURATED_SAMPLES = 3;
 export const VOICE_HEAT_JOB = "voice_heat";
 /** An older container does not report these, so a scrape without them is valid. */
-export const OPTIONAL_JOBS: readonly string[] = [VOICE_HEAT_JOB, "retention_alerts", "member_count"];
-export const JOB_RUNS_JOBS: readonly string[] = ["invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events", "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages", "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", VOICE_HEAT_JOB, "retention", "event_social", "retention_alerts", "member_count", "giveaway_countdown", "giveaway_draw", "other"];
+export const OPTIONAL_JOBS: readonly string[] = [VOICE_HEAT_JOB, "retention_alerts", "member_count", "retention_unqueued"];
+export const JOB_RUNS_JOBS: readonly string[] = ["invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events", "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages", "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", VOICE_HEAT_JOB, "retention", "event_social", "retention_alerts", "member_count", "retention_unqueued", "giveaway_countdown", "giveaway_draw", "other"];
 export const JOB_RUNS_OUTCOMES: readonly string[] = ["success", "failure"];
 export const JOB_FAILURE_SHARE_RATIO = 0.1;
 export const JOB_FAILURE_SHARE_MIN_RUNS = 10;
@@ -184,6 +184,7 @@ export const RULES: readonly RuleDef[] = [
   { id: "retention_deletion_reviews_unread", summary: `list of missed member deletions unread for ${FAILURE_THRESHOLD} turns`, runbook: "runbook.md#alert-retention-deletion-reviews-unread" },
   { id: "configured_guild_absent", summary: `bot is connected but not in its configured server`, runbook: "runbook.md#alert-configured-guild-absent" },
   { id: "retention_alert_unrecorded", summary: `retention run could not store its alert`, runbook: "runbook.md#alert-retention-alert-unrecorded" },
+  { id: "retention_unqueued_servers", summary: `data of a server that the bot is not in, and no purge queued; the 72 h may be over`, runbook: "runbook.md#alert-retention-unqueued-servers" },
 ];
 
 export const RUNBOOK_BASE_URL = "https://github.com/TogetherWeOwn/two-bot-next/blob/main/docs/";
@@ -1261,6 +1262,7 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     ["retention_purge_overdue", gauge("two_bot_retention_guild_purges_overdue")],
     ["retention_deletion_overdue", gauge("two_bot_retention_deletions_overdue")],
     ["retention_alert_unrecorded", gauge("two_bot_retention_alert_unrecorded")],
+    ["retention_unqueued_servers", gauge("two_bot_retention_unqueued_servers")],
     ["configured_guild_absent", gauge("two_bot_configured_guild_absent")],
   ] as const) {
     const count = exactSeries(rows, {});
