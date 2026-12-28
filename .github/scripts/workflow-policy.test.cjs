@@ -345,8 +345,7 @@ test("deploy checks the commit again only when `changes` checked it in an earlie
 test("a production deploy checks its commit before it migrates and before it reads a secret", () => {
   const text = workflow("deploy-production.yml");
   assert.deepEqual(ungatedJobs(text), []);
-  const renamed = text.replaceAll("- name: Check the release commit\n", "- name: Check the release commit before reading secrets\n");
-  assert.notEqual(renamed, text);
+  const renamed = text.replace(/^( {6}- name: ).*$/gm, "$1No secrets here");
   assert.deepEqual(ungatedJobs(renamed), [], "a step name is no secret");
   const run = "        run: bash .github/scripts/release-gate.sh\n";
   for (const broken of [
