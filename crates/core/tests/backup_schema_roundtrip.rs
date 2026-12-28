@@ -1118,9 +1118,10 @@ async fn excluded_allocators_agree_across_dump_restore_and_readiness() {
     }
 }
 
-/// The backup login may read the two music sequences, but not the tables.
+/// The backup login may read the two music sequences, but not the tables. Only the
+/// readiness check also needs the gateway queue's sequence.
 #[tokio::test]
-async fn the_documented_backup_grants_are_enough_for_both_music_positions() {
+async fn the_documented_grants_are_enough_for_backup_and_readiness() {
     let Some(source) = database().await else {
         return;
     };
@@ -1130,7 +1131,8 @@ async fn the_documented_backup_grants_are_enough_for_both_music_positions() {
     run(format!(
         "CREATE ROLE {role}; GRANT USAGE ON SCHEMA public TO {role};
          GRANT SELECT ON {}, _sqlx_migrations TO {role};
-         GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO {role};",
+         GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO {role};
+         REVOKE SELECT ON gateway_onboarding_jobs_id_seq FROM {role};",
         DUMP_TABLES.join(", ")
     ))
     .await;
@@ -1142,6 +1144,11 @@ async fn the_documented_backup_grants_are_enough_for_both_music_positions() {
 
     let directory = ArchiveDirectory::new();
     let dumped = dump(&login, &directory.path("two-funnel-login.ndjson.gz")).await;
+    let backup_only = sequences_verdict(&login, &directory).await;
+    run(format!(
+        "GRANT SELECT ON gateway_onboarding_jobs_id_seq TO {role}"
+    ))
+    .await;
     let covered = sequences_verdict(&login, &directory).await;
     use_music_ids(pool, 1, 1).await;
     let stale = sequences_verdict(&login, &directory).await;
@@ -1161,6 +1168,11 @@ async fn the_documented_backup_grants_are_enough_for_both_music_positions() {
             last
         );
     }
+    assert!(
+        backup_only.starts_with("FAIL sequences: 1 of ")
+            && backup_only.contains("no SELECT/USAGE on public.gateway_onboarding_jobs_id_seq"),
+        "{backup_only}"
+    );
     assert!(covered.starts_with("PASS "), "{covered}");
     assert!(
         stale.contains("music_favorites.id (live 5 > manifest 4"),
