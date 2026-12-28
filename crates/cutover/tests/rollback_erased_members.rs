@@ -1615,7 +1615,8 @@ async fn bans(db: &TestDatabase) -> Vec<String> {
 }
 
 /// Only these two rows lift a temporary ban, so an erasure keeps them and clears what staff
-/// wrote. The restore sets the unban of Ann aside for staff. Dan is not erased.
+/// wrote. The restore sets the unban of Ann aside for staff. An earlier one did that with the
+/// unban of Cat. Dan is not erased.
 #[tokio::test]
 async fn what_staff_wrote_about_a_temporary_ban_does_not_come_back() {
     let mut problems = Vec::new();
@@ -1624,11 +1625,19 @@ async fn what_staff_wrote_about_a_temporary_ban_does_not_come_back() {
         for order in ORDERS.iter().filter(|order| !order.contains(&"restore")) {
             let mut run = Rollback::new().await;
             temporary_ban(&run.live, ANN, "before").await;
+            temporary_ban(&run.live, CAT, "aside").await;
+            sqlx::query(
+                "UPDATE moderation_scheduled_unbans SET state = 'quarantined' WHERE user_id = $1",
+            )
+            .bind(CAT)
+            .execute(run.live.pool())
+            .await
+            .unwrap();
             temporary_ban(&run.live, DAN, "dan").await;
             run.back_up().await;
             temporary_ban(&run.live, BEN, "after").await;
             let stale = run.export().await;
-            for member in [ANN, BEN] {
+            for member in [ANN, BEN, CAT] {
                 remove(&run.live, member, removal).await;
             }
             let last = run.export().await;
@@ -1641,6 +1650,8 @@ async fn what_staff_wrote_about_a_temporary_ban_does_not_come_back() {
                 let wanted = [
                     "after ban accepted".to_owned(),
                     format!("after unban pending {ERASED_UNBAN_REASON}"),
+                    "aside ban accepted".to_owned(),
+                    format!("aside unban quarantined {ERASED_UNBAN_REASON}"),
                     "before ban accepted".to_owned(),
                     format!("before unban quarantined {ERASED_UNBAN_REASON}"),
                     "dan ban accepted".to_owned(),
