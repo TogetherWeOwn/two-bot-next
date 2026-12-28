@@ -7,6 +7,7 @@ The repository keeps one program per file, so `cargo test --test <file>` still w
 
 A file stays separate when it, or a module it loads, could behave differently beside others:
 it changes process-wide state, starts itself again by test name, or names its crate root.
+A long file stays separate too, so that it has a time limit of its own.
 """
 
 from pathlib import Path
@@ -22,6 +23,8 @@ SEPARATE = re.compile(
     r"|set_global_default|\bset_default\(|with_default\(|tracing_subscriber|set_hook\("
     r"|\bset_var\(|\bremove_var\(|set_current_dir\(|current_exe\(")
 LOCKED_BY_NAME = {name for _, name in EXCLUSIVE}
+# Together with these, the shared program of the cutover crate took more than 900 seconds.
+LONG = {"gateway_milestone_rollback", "rollback_erased_members"}
 # Only the last attribute may share a line with `mod`: letting any of them do so takes exponential time.
 MODULE = re.compile(
     r'(?m)^[ \t]*(?:#\[path = "([^"]+)"\]\s*)?(?:#\[[^\n]*\][ \t]*\n\s*)*(?:#\[[^\n]*\][ \t]*)?'
@@ -47,7 +50,7 @@ def sources(path, nested_in):
 
 
 def can_share(crate, test):
-    if set(test) != {"name", "path"} or test["name"] in LOCKED_BY_NAME | {"it"}:
+    if set(test) != {"name", "path"} or test["name"] in LOCKED_BY_NAME | LONG | {"it"}:
         return False
     path = crate / test["path"]
     texts = sources(path, path.parent) if path.parent == crate / "tests" else None

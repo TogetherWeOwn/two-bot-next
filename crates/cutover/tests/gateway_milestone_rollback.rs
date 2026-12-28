@@ -38,7 +38,7 @@ const BOT_MEMBER: u64 = 123_456_789_012_345_679;
 const RUNGS: [&str; 3] = ["first_message", "second_message", "third_message"];
 
 /// Both ways the gateway commits a message: alone, and with other writes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Path {
     Funnel,
     Full,
@@ -81,6 +81,11 @@ impl Process {
         sent: OffsetDateTime,
         path: Path,
     ) -> Result<(), sqlx::Error> {
+        self.receive(member, channel, sent);
+        self.commit(path).await
+    }
+
+    fn receive(&mut self, member: u64, channel: u64, sent: OffsetDateTime) {
         self.handlers.on_message(MessageInput {
             guild_id: GUILD.parse().unwrap(),
             member_id: member,
@@ -95,7 +100,25 @@ impl Process {
             content_length: None,
             has_embed_or_attachment: false,
         });
-        self.commit(path).await
+    }
+
+    /// One message of each of these members at most, all in one commit.
+    async fn deliver_batch(
+        &mut self,
+        batch: &[Case],
+        message: impl Fn(&Case) -> Option<(u64, OffsetDateTime)>,
+    ) {
+        let mut any = false;
+        for case in batch {
+            if let Some((message, sent)) = message(case) {
+                self.receive(case.member, message, sent);
+                any = true;
+            }
+        }
+        assert!(batch.iter().all(|case| case.path == batch[0].path));
+        if any {
+            self.commit(batch[0].path).await.unwrap();
+        }
     }
 
     /// Store what the handlers have recorded. Each save takes the checkpoint as it finds
@@ -484,7 +507,12 @@ struct Case {
     order: [u64; 4],
     split: u64,
     path: Path,
+    /// When each of the four messages is sent.
+    times: [OffsetDateTime; 4],
 }
+
+/// How many members of [`every_schedule`] share a commit.
+const BATCH: usize = 32;
 
 /// What went wrong in one backup point, by kind.
 type Wrong = BTreeMap<&'static str, usize>;
@@ -492,6 +520,9 @@ type Wrong = BTreeMap<&'static str, usize>;
 /// Every order and split of four messages, backed up after `cut` of them.
 /// With `next_day`, both processes are replaced at the backup, and messages
 /// later than all stored ones are sent after it. Otherwise all are sent before.
+/// Each schedule has a member of its own. Every message of a member is in a commit of its
+/// own, with messages of other members. `gateway_shared_milestones` has all orders and
+/// splits with a commit for each message.
 async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
     let mut run = Rollback::new().await;
     let mut cases = Vec::new();
@@ -499,24 +530,22 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
         for order in orders() {
             for split in 0..8 {
                 let member = MEMBER + 1_000 + cases.len() as u64;
+                let stored = order[..cut].iter().max().copied().unwrap_or(0);
+                let times = [1, 2, 3, 4].map(|message| {
+                    let later = next_day && message > stored;
+                    run.sent(message) + Duration::seconds(if later { 180 } else { 0 })
+                });
                 cases.push(Case {
                     member,
                     order,
                     split,
                     path,
+                    times,
                 });
             }
         }
     }
-    let sent = |case: &Case, message: u64| {
-        let stored = case.order[..cut].iter().max().copied().unwrap_or(0);
-        let later = next_day && message > stored;
-        run.sent(message) + Duration::seconds(if later { 180 } else { 0 })
-    };
-    let times: Vec<[OffsetDateTime; 4]> = cases
-        .iter()
-        .map(|case| [1, 2, 3, 4].map(|message| sent(case, message)))
-        .collect();
+    let message = |case: &Case, message: u64| Some((message, case.times[message as usize - 1]));
 
     let mut processes = run.processes().await;
     for step in 0..=4 {
@@ -528,25 +557,21 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
                 }
             }
         }
-        for (case, times) in cases.iter().zip(&times) {
-            if let Some(message) = case.order.get(step) {
-                let to = &mut processes[(case.split >> step & 1) as usize];
-                let at = times[*message as usize - 1];
-                to.deliver(case.member, *message, at, case.path)
-                    .await
-                    .unwrap();
+        for batch in cases.chunks(BATCH) {
+            for (n, process) in processes.iter_mut().enumerate() {
+                let next = |case: &Case| {
+                    let mine = (case.split >> step & 1) as usize == n;
+                    message(case, *case.order.get(step).filter(|_| mine)?)
+                };
+                process.deliver_batch(batch, next).await;
             }
         }
     }
     // Everything again to both, newest first.
     for process in &mut processes {
-        for (case, times) in cases.iter().zip(&times) {
-            for message in (1..=4).rev() {
-                let at = times[message as usize - 1];
-                process
-                    .deliver(case.member, message, at, case.path)
-                    .await
-                    .unwrap();
+        for batch in cases.chunks(BATCH) {
+            for n in (1..=4).rev() {
+                process.deliver_batch(batch, |case| message(case, n)).await;
             }
         }
     }
@@ -631,15 +656,13 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
     // A bot on the restored database gets everything again and one more message.
     let before = rows(run.target.pool()).await;
     let mut bot = Process::start(run.target.pool(), "restored").await;
-    for (case, times) in cases.iter().zip(&times) {
-        for message in case.order {
-            let at = times[message as usize - 1];
-            bot.deliver(case.member, message, at, case.path)
-                .await
-                .unwrap();
+    let next = run.started + Duration::minutes(10);
+    for batch in cases.chunks(BATCH) {
+        for step in 0..4 {
+            bot.deliver_batch(batch, |case| message(case, case.order[step]))
+                .await;
         }
-        let next = run.started + Duration::minutes(10);
-        bot.deliver(case.member, 5, next, case.path).await.unwrap();
+        bot.deliver_batch(batch, |_| Some((5, next))).await;
     }
     let after = rows(run.target.pool()).await;
     let changed_again = after.iter().filter(|(id, row)| before.get(id) != Some(row));
@@ -1637,21 +1660,20 @@ async fn rows_about_member(pool: &PgPool, member: u64) -> BTreeMap<String, i64> 
             .fetch_all(pool)
             .await
             .unwrap();
-    let mut found = BTreeMap::new();
-    for table in tables {
-        let sql = format!(
-            "SELECT count(*) FROM \"{table}\" AS t WHERE strpos(to_jsonb(t)::text, $1) > 0"
-        );
-        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(member.to_string())
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        if count > 0 {
-            found.insert(table, count);
-        }
-    }
-    found
+    // One statement for all tables, because one for each of them takes much longer.
+    let selects = tables.iter().map(|table| {
+        format!(
+            "SELECT '{table}', count(*) FROM \"{table}\" AS t
+             WHERE strpos(to_jsonb(t)::text, $1) > 0 HAVING count(*) > 0"
+        )
+    });
+    let sql = selects.collect::<Vec<_>>().join(" UNION ALL ");
+    let found: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(member.to_string())
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    found.into_iter().collect()
 }
 
 /// The backup still has a member who was erased or opted out after it. An export from
