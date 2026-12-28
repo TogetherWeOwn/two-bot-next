@@ -514,7 +514,7 @@ Before the gateway starts on the restored database:
    two-bot repeat-privacy
    ```
 
-   It prints four totals and `DRY RUN: no changes`, but no IDs.
+   It prints five totals and `DRY RUN: no changes`, but no IDs.
 4. Set `TWO_ERASURE_ACTOR` as for `erase-member`, and repeat them:
 
    ```sh
@@ -552,6 +552,18 @@ That loses what was stored since the start, also later choices.
 - It erases each member whose `/privacy delete` request came after the backup, or was
   completed after it. A request that was open then and is still open stays with the
   bot.
+- It queues the purge of each server that the previous database has a queued purge for,
+  or no longer has members and events of. It does so before it repeats anything about
+  members, and changes nothing about them if a server cannot be queued. The bot purges a
+  server only while Discord says that the bot is out of it, and drops the purge once
+  Discord names the server in a new session. So a server that is counted because all its
+  members opted out loses nothing else.
+- It cannot see that the bot left a server in two cases: if the backup has no members and
+  no events of that server and the previous database has other rows of it, and if the bot
+  came back since. The rows from before are then in the restored database again. If you
+  know of such a server, do not start the gateway on the restored database, and do not
+  delete single rows by hand. If the bot can still run on the previous database, start it
+  there again.
 - It checks everything again at the end. If something is left, it fails with the
   number. An unsettled moderation action can cause that, as for `erase-member`. Settle
   it and run the command again. A second run repeats only what is left.
@@ -567,8 +579,8 @@ For a rollback to a database from before a cutover, run steps 2 to 5 **before** 
 import the rows since then with `rollback-delta import`. Step 2 is needed because the
 gateway ran on that database before. The import of the rows also brings the later
 receipts and completed requests, and then nothing shows that the older database still
-has the data. After that import, run step 3 again. It must show no opt-outs and no
-requested deletions.
+has the data. After that import, run step 3 again. It must show no opt-outs, no
+requested deletions and no servers to purge.
 The import reports rows of `steam_member_erasure_fences` and
 `music_member_erasure_fences` as divergent. That is expected, because the database
 keeps its own later times.
