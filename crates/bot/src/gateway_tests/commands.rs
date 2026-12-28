@@ -300,6 +300,94 @@ fn assert_rendered_replies(rest: &MockRest, message_id: u64) {
 }
 
 #[tokio::test]
+async fn stalled_settings_poll_leaves_rank_and_readiness_working() {
+    use tower::ServiceExt as _;
+    use two_bot_core::send_admission::PgSendAdmission;
+
+    let db = TestDb::with_pool_max(two_bot_store::DB_POOL_MAX).await;
+    let rest = MockRest::start(
+        bootstrap_responses(),
+        ScriptedResponse::json(200, json!({"id": "9001"})),
+    )
+    .await;
+    let admission = PgSendAdmission::new(db.pool.clone(), TOKEN).unwrap();
+    let executor =
+        ActionExecutor::with_admission(TOKEN.into(), Some(rest.origin()), Arc::new(admission))
+            .unwrap();
+    let bot = bootstrap_with_executor(&db, &rest, &vars(Some("0")), executor).await;
+    let app = crate::server::router(crate::server::SharedState::new(
+        Arc::new(RwLock::new(GatewayState::Connected)),
+        Some(db.pool.clone()),
+    ));
+    let (tick, reader) = crate::settings_jobs::isolated_tick(db.pool.clone());
+    bot.set_live_settings(reader);
+    let blocker = db.independent_pool(1).await;
+    let mut tx = blocker.begin().await.unwrap();
+    sqlx::query("LOCK guild_settings_revision IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let busy = futures_util::future::try_join_all(
+        (1..two_bot_store::DB_POOL_MAX).map(|_| db.pool.acquire()),
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(tick);
+    tokio::time::timeout(BOUND, async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+             AND relation = 'guild_settings_revision'::regclass)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("settings read reached the locked table");
+
+    let mut data = slash(2, 20)["d"].clone();
+    data["data"]["name"] = json!("rank");
+    let rank = serde_json::from_value(data).unwrap();
+    let probe = axum::http::Request::builder()
+        .uri("/readyz")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (_, ready) = tokio::join!(bot.on_interaction(&rank), app.oneshot(probe));
+    let requests = rest.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.path.ends_with("/callback"))
+            .count(),
+        1
+    );
+    let edit = requests
+        .iter()
+        .find(|r| r.path.ends_with("/messages/@original"))
+        .expect("rank reply");
+    let body: Value = serde_json::from_slice(&edit.body).unwrap();
+    assert!(body["content"]
+        .as_str()
+        .unwrap()
+        .contains("Rank **Unranked**"));
+    assert_eq!(ready.unwrap().status(), axum::http::StatusCode::OK);
+
+    tx.rollback().await.unwrap();
+    tokio::time::timeout(BOUND, task)
+        .await
+        .expect("poll recovers")
+        .unwrap()
+        .unwrap();
+    drop(busy);
+    rest.shutdown().await;
+    blocker.close().await;
+    db.close().await;
+}
+
+#[tokio::test]
 async fn ready_routes_custom_slash_and_accepted_prefix_before_checkpoint() {
     let db = TestDb::new().await;
     seed(&db).await;

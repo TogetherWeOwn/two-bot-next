@@ -1380,9 +1380,10 @@ keepalive sample windows after a baseline. `dispatch_drops:<lane>` is a
 **ticket, not a page**, for each of the fixed `messages`, `interactions`,
 `registry`, `privileged`, `busy` and `reactions` lanes. A large single burst
 stays silent. Dispatch admission refused local work; this is **not proof of
-gateway packet loss** or a sequence gap. The `reactions` counter also includes
-per-member fairness refusals while lane slots remain free, so it can point at
-a hot member rather than an undersized lane.
+gateway packet loss** or a sequence gap. Role-menu reactions wait for a free
+slot, so the `reactions` counter counts only refusals at the limits of that
+queue (20 waiting for one member, 256 in total). It can point at a hot member
+rather than an undersized lane.
 
 First response: triage within the watch shift. Read the affected lane's counter
 through the existing authorized `/ops/metrics` path, correlate the window with
@@ -1991,6 +1992,80 @@ SELECT enqueued_at FROM retention_guild_purge_queue WHERE guild_id = '<server id
 
 Escalate at once if there is no row.
 
+#### Alert: retention unqueued servers
+
+`two_bot_retention_unqueued_servers` is above 0. At least that many servers have data that
+a purge would delete, no queued purge, and no bot in them. Two checks found each of them.
+In between, neither the connection nor an answer of Discord's API showed the bot in it. Most
+likely Discord never delivered the removal, so nothing deletes the data.
+
+The Worker logs this as `metrics_alert` and sends it to nobody. Forwarding is off in every
+environment. See [who gets the retention alerts](#who-gets-the-retention-alerts).
+
+**Escalate to the Operator and Privacy & Legal at once.** Nobody knows when the bot left,
+so treat the 72 hours as over. Do not wait for another check, and do not look for the server
+first.
+
+1. Read the count. This only reads the bot's log and shows no server ID:
+
+   ```sh
+   python3 scripts/container_stdout_read.py --service <container-application-id> \
+       --minutes 30 --contains retention_unqueued
+   ```
+
+2. Send both of them a direct message, not an issue, a pull request or a channel. Give the
+   environment, the `count`, the time of the first `metrics_alert`, and "removal time
+   unknown, treat the 72 hours as over". Leave out server IDs and names. This repository
+   has no address for either, so get both before you need them.
+3. Save the bot's log since its last start. Container logs expire after seven days. A
+   removal can have been lost at every `gateway_missed_events` line and every restart.
+4. Look for an active [`configured_guild_absent`](#alert-configured-guild-absent). The
+   count includes the configured server.
+5. Let the Operator and Privacy & Legal decide how to find the server. No lookup is
+   approved on production. On staging,
+   [the absence check](#staging-check-for-servers-the-bot-left) can find it once it is set
+   up. When they know the server, follow
+   [a removal that never arrived](#recovery-after-missed-discord-events).
+
+The count is a suspicion. Do not queue a purge, delete data or change a time because of it.
+
+| `count` in the log | Metric | Meaning |
+| --- | --- | --- |
+| Above 0 | The same | At least this many. Others can be unclear. |
+| 0 | 0 | No removal looks missed, and every table that a purge deletes from was read. The alert clears. |
+| No `count` | Absent | Unknown, never 0. An active alert stays active. |
+
+The count is always unknown in these cases:
+
+- The bot is not connected.
+- The read failed, for example because it took over 5 seconds. The line is
+  `retention_unqueued_failed`, and `job_consecutive_failures:retention_unqueued` fires
+  after three in a row.
+
+In these cases the check is incomplete. The count is then never 0. It is at least the
+number of servers that two checks confirmed, or unknown if there is none:
+
+- The line has the reason `event_store_not_indexed`. The check reads `event_store` only
+  with [a usable index that no migration builds](event-store.md#server-index). Until
+  someone builds it, an alert that fired stays active after the purge is queued. Read the
+  log to see that the `count` is gone.
+- The check found a server for the first time. The removal can still be on its way.
+- A removal that Discord did deliver is in doubt. Discord can deliver one again after the
+  bot came back, so the API has to confirm it. While the API lists the server, the server
+  does not count.
+- A return is not written yet.
+- A stored server ID is not a Discord ID.
+
+For a server without a removal in doubt, the connection decides, as for a purge. If READY
+lacks the server, two checks count it, even if Discord's API would still list it. The check
+never asks the API. When a retention run gets the API's list and the server is on it, the two
+checks start again. While every run gets such a list, the server stays unknown and raises no
+alert.
+
+The first check runs about 8 minutes after a start and the next ones every 15 minutes. A
+restart forgets what was found, so a count takes about 23 minutes. No alert fires for a
+count that stays unknown. The check runs only while `TWO_RETENTION_MODE` is `execute`.
+
 #### Alert: retention alert unrecorded
 
 `two_bot_retention_alert_unrecorded` is 1. The last retention run could not store what
@@ -2084,9 +2159,11 @@ the bot is in. If the purge already ran, the bot cannot bring the data back.
 Escalate.
 
 **A removal that never arrived.** Nothing queues it. For the configured server,
-[an alert](#alert-configured-guild-absent) shows it. For any other server none does. On
-staging, [the absence check](#staging-check-for-servers-the-bot-left) can find it once it
-is set up. Production has no approved check, so nobody notices it there.
+[an alert](#alert-configured-guild-absent) shows it. For any server,
+[the count of unqueued servers](#alert-retention-unqueued-servers) shows that a removal is
+missing, but not which one. On staging,
+[the absence check](#staging-check-for-servers-the-bot-left) can find the server once it
+is set up. Production has no approved way to find it.
 
 1. Confirm that the bot is out. It must be connected and have logged `READY` since
    the removal, and Discord must not list the server for it. An outage is not a
@@ -4213,6 +4290,8 @@ callback/edit use single five-second attempts without that pacing path; a sticky
 POST that provably left nothing in the channel releases its claim so later message
 activity can try again. A lane refusal is such a proof. The sticky first waits up to
 2.5 seconds for the lane, and then tries again every five seconds without new activity.
+So does a sticky POST that got a 429, once Discord's delay is over. A 403 or another
+refusal waits for the next message.
 Registry publication has at most five sends for repeated 429/5xx. Paced job GET
 429 retries do not consume the attempt count and rely on the outer job deadline.
 

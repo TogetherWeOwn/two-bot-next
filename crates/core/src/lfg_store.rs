@@ -573,6 +573,7 @@ pub async fn signup_lfg(
         .bind(joined_at)
         .execute(&mut *tx)
         .await?;
+        arm_lfg_message_refresh(&mut tx, id).await?;
     }
     tx.commit().await?;
     Ok(outcome)
@@ -580,12 +581,32 @@ pub async fn signup_lfg(
 
 /// Leave a post (legacy `leaveLfg`); `false` when the user was not signed up.
 pub async fn leave_lfg(pool: &sqlx::PgPool, id: &str, user_id: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let result = sqlx::query("DELETE FROM lfg_signups WHERE lfg_id = $1 AND user_id = $2")
         .bind(id)
         .bind(user_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(result.rows_affected() > 0)
+    let removed = result.rows_affected() > 0;
+    if removed {
+        arm_lfg_message_refresh(&mut tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(removed)
+}
+
+/// Record, in the transaction that changes the roster, that the saved message
+/// does not show it yet. The edit that follows clears this. After a crash or a
+/// failed edit the lifecycle worker finds it and edits the message instead.
+/// Shares the `close_refresh_*` columns with [`close_lfg`]: a post has one
+/// message, and one edit shows both its status and its roster. A backoff that
+/// is already running is kept, so joins cannot speed up a failing repair.
+async fn arm_lfg_message_refresh(tx: &mut sqlx::PgConnection, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE lfg_posts SET close_refresh_pending = TRUE WHERE id = $1")
+        .bind(id)
+        .execute(tx)
+        .await?;
+    Ok(())
 }
 
 /// Close a post (legacy `closeLfg`): open-only update, so a second close
@@ -621,10 +642,9 @@ pub async fn close_lfg(
     Ok(result.rows_affected() > 0)
 }
 
-/// Durable close-refresh retry state for one closed post: whether its
-/// close-message edit still needs a confirmed PATCH, how many attempts ran,
-/// and when the next attempt is eligible (`None` means now). Written only by
-/// close transitions and the lifecycle repair; historical rows predate the
+/// Durable retry state for the message of one post: whether its last close,
+/// join or leave still needs a confirmed PATCH, how many attempts ran, and when
+/// the next attempt is eligible (`None` means now). Historical rows predate the
 /// columns and read back not pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloseRefreshState {
@@ -656,8 +676,8 @@ pub async fn get_lfg_close_refresh(
 }
 
 /// Clear the retry state after a confirmed edit, a definitive Unknown Message
-/// outcome, or when there is no saved message to repair. Never touches the
-/// closed status, roster or audit history.
+/// outcome, or when a closed post has no saved message to repair. Never touches
+/// the status, roster or audit history.
 pub async fn clear_lfg_close_refresh(
     pool: &sqlx::PgPool,
     guild_id: &str,
@@ -667,7 +687,7 @@ pub async fn clear_lfg_close_refresh(
         "UPDATE lfg_posts
          SET close_refresh_pending = FALSE, close_refresh_attempts = 0,
              close_refresh_next_at = NULL
-         WHERE guild_id = $1 AND id = $2",
+         WHERE guild_id = $1 AND id = $2 AND close_refresh_pending",
     )
     .bind(guild_id)
     .bind(id)
@@ -677,8 +697,8 @@ pub async fn clear_lfg_close_refresh(
 }
 
 /// Defer the next attempt after a retryable failure, recording the grown
-/// attempt count and the next eligible instant. The row stays pending and
-/// closed; only [`clear_lfg_close_refresh`] settles it.
+/// attempt count and the next eligible instant. The row stays pending; only
+/// [`clear_lfg_close_refresh`] settles it.
 pub async fn defer_lfg_close_refresh(
     pool: &sqlx::PgPool,
     guild_id: &str,
