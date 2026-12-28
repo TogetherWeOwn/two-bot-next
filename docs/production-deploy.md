@@ -241,10 +241,13 @@ the ID as a secret by hand: that makes a live version without the commit tag, an
 `drain` then refuses until the next release.
 
 If production's token moves to another app, change the ID in the same reviewed
-release. Get the ID from Discord, with the token that production uses. Do not
-take it from a token's name.
+release, in `music.wrangler.toml` and in `MUSIC_APPS` in
+`wrangler/test/observability-config.test.ts`.
+Get the ID from Discord, with the token that production uses. Do not take it from a
+token's name. That test refuses any other ID and an ID in any other section, but it
+cannot tell who owns the token. With a wrong ID, every music button answers HTTP 401.
 
-The check compares what production declares. It does not prove that production's
+`qualify` compares what production declares. It does not prove that production's
 stored token belongs to that app, and it cannot see an upload made outside these
 workflows. It is not proof of an exit, and `promote` does not read it.
 
