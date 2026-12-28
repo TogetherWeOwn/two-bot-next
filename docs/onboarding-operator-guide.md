@@ -495,9 +495,10 @@ then, or leave the members' data out and start with an empty database.
 Before the gateway starts on the restored database:
 
 1. Stop the bot on the previous database, and let nobody write to it.
-2. If the restored database is from an older version, first apply the migrations that it
-   lacks. With a table missing, `repeat-privacy` stops with `database error` and changes
-   nothing. After `two-bot restore` none is missing.
+2. If the restored database lacks migrations, apply them first, whichever way it was
+   restored. Use `staging-migrate`, for production with `--target production`. Without
+   the migrations, `repeat-privacy` can stop with an error before it has repeated
+   everything. If it did, apply them and run it again.
 
    After a native PostgreSQL restore, import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
