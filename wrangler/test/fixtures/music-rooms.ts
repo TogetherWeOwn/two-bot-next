@@ -109,7 +109,8 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
     MUSIC_BOT: { getByName: (name: string) => bots.get(Number(name.split(":")[1]))!.bot },
   } as unknown as MusicEnv;
   const id = { equals: (other: { name: string }) => other.name === guild };
-  const music: GuildMusic = new GuildMusic({ storage, id } as unknown as DurableObjectState, env);
+  const start = () => new GuildMusic({ storage, id } as unknown as DurableObjectState, env);
+  let music: GuildMusic = start();
 
   const send = async (target: string, window: number, body: object) => {
     const text = JSON.stringify({ guild_id: guild, expires_at_ms: time.now + window, ...body });
@@ -128,7 +129,10 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
   };
   let presses = 0;
   return {
-    time, hooks, reads, launches, bots, music,
+    time, hooks, reads, launches, bots, db, players,
+    get music() { return music; },
+    /** The Worker restarts: only what is stored stays. */
+    restart: () => { music = start(); },
     /** `/music play` from `member`, signed as two-bot signs it: the answer's kind, or its status without one. */
     play: (member_id: string, channel_id: string, recording_mbid: string, extra: object = {}) =>
       send(PLAY_ROUTE, 45_000, { channel_id, member_id, recording_mbid, ...extra }),

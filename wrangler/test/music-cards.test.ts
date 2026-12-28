@@ -1171,7 +1171,7 @@ for (const count of [0, 230]) {
 }
 
 /** An ended card with a queue to restore, in a channel whose deletes Discord answers with `deletion`. */
-async function endedCard(t: TestContext, deletion: number, enqueue: (run: { music: GuildMusic }) => Promise<number>,
+async function endedCard(t: TestContext, deletion: number, answer: (run: { music: GuildMusic }) => Promise<number>,
   extra: Record<string, unknown> = {}) {
   const USER = "500000000000000001", SONG = "10000000-0000-4000-8000-000000000001";
   const start = String((1n << 10n) | (1n << 16n) | (1n << 20n) | (1n << 31n));
@@ -1192,7 +1192,7 @@ async function endedCard(t: TestContext, deletion: number, enqueue: (run: { musi
   }), undefined, {
     NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
     MUSIC_BOT: { getByName: () => ({
-      enqueue: async () => (started.push("restore"), enqueue(run)), join: async () => (started.push("join"), 204),
+      enqueue: async () => (started.push("restore"), answer(run)), join: async () => (started.push("join"), answer(run)),
     }) },
     ...extra,
   });
@@ -1264,14 +1264,14 @@ test("Restore can retry when Discord refuses the replacement card", async (t) =>
 });
 
 for (const [deletion, outcome] of [[204, "is deleted"], [500, "stays refused while Discord keeps it"]] as const) {
-  test(`an ended card whose press fails after a new card was delivered ${outcome}`, async (t) => {
+  test(`an ended card whose Join fails after a new card was delivered ${outcome}`, async (t) => {
     const { fire, press, started, calls, cards } = await endedCard(t, deletion, async ({ music }) => {
       assert.equal(await music.cardBegin(1, 2, NEWER), true);
       await music.cardSettled(1, 2, NEWER, sf(1));
       return 503;
     });
-    assert.match(String(await press("restore")), /Try again/);
-    assert.deepEqual(started.splice(0), ["restore"]);
+    assert.match(String(await press("join")), /Try again/);
+    assert.deepEqual(started.splice(0), ["join"]);
     for (const action of ["restore", "autoplay", "join"]) assert.equal(await press(action), ENDED, action);
     assert.deepEqual(started, [], "the new player is left alone");
     await fire();
@@ -1279,6 +1279,30 @@ for (const [deletion, outcome] of [[204, "is deleted"], [500, "stays refused whi
     assert.ok(cards().some(({ marker }) => marker === NEWER));
   });
 }
+
+test("an ended card whose Join failed still goes when a new card begins", async (t) => {
+  const { music, press } = await endedCard(t, 204, async () => 503);
+  assert.match(String(await press("join")), /Try again/);
+  assert.equal(await music.cardBegin(1, 2, NEWER), true);
+  assert.equal(await press("restore"), ENDED);
+});
+
+test("a Restore that fails after a new card was delivered keeps its songs for the next press", async (t) => {
+  let fails = true;
+  const { fire, press, calls } = await endedCard(t, 204, async ({ music }) => {
+    if (!fails) return 204;
+    fails = false;
+    assert.equal(await music.cardBegin(1, 2, NEWER), true);
+    await music.cardSettled(1, 2, NEWER, sf(1));
+    return 503;
+  });
+  assert.match(String(await press("restore")), /Try again/);
+  await fire();
+  assert.deepEqual(deletes(calls), []);
+  assert.deepEqual(await press("restore"), { message: `Restored 1 song in <#${CHANNEL}>.` });
+  await fire();
+  assert.deepEqual(deletes(calls), [ID]);
+});
 
 test("an empty last page is read by each record, never more often than without sharing", async (t) => {
   for (const [count, reads] of [

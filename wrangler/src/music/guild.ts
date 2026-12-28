@@ -210,6 +210,7 @@ export function retryDelay(failures: number, sinceEnd: number): number {
 export class GuildMusic extends DurableObject<MusicEnv> {
   protected readonly sql = this.ctx.storage.sql;
   readonly #cardWrites = new Set<string>();
+  readonly #endedPresses = new Set<string>();
   readonly #lyricViews = new Set<string>();
   readonly #scrobbler: Scrobbler;
   #historyTail: Promise<unknown> = Promise.resolve();
@@ -248,7 +249,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
     }
     if (!this.#rows("SELECT name FROM pragma_table_info('resume') WHERE name = 'holds'").length) this.sql.exec("ALTER TABLE resume ADD COLUMN holds TEXT");
-    for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"], ["restore", "TEXT"]] as const) {
+    for (const [column, type] of [["begun", "INTEGER"], ["proofs", "INTEGER NOT NULL DEFAULT 0"], ["restore", "TEXT"], ["restoring", "INTEGER NOT NULL DEFAULT 0"]] as const) {
       if (!this.#rows("SELECT name FROM pragma_table_info('cards') WHERE name = ?", column).length) {
         this.sql.exec(`ALTER TABLE cards ADD COLUMN ${column} ${type}`);
       }
@@ -529,8 +530,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return waiting.find(({ opened }) => opened === told.opened_ms) ?? (took ? undefined : waiting[0]);
   }
 
+  /** A card whose restore has begun (`restoring`) keeps the songs still missing until they are queued or its ten minutes are up. */
   async #retireEndedCard(channel: string, of?: { identity: number; epoch: number }) {
-    if (this.#rows(`UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL
+    if (this.#rows(`UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL AND NOT restoring
       AND identity = coalesce(?, identity) AND epoch = coalesce(?, epoch) RETURNING marker`,
       Date.now(), channel, of?.identity ?? null, of?.epoch ?? null).length) await this.#arm();
   }
@@ -695,8 +697,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   }
 
   async #endedPress(press: Press, marker: string, action: "restore" | "autoplay" | "join"): Promise<PressResult> {
-    const kept = () => this.#rows<{ restore: string; ended: number }>(
-      `SELECT restore, ended FROM cards WHERE marker = ? AND identity = ? AND channel = ? AND message = ?
+    const kept = () => this.#rows<{ restore: string; restoring: number; ended: number }>(
+      `SELECT restore, restoring, ended FROM cards WHERE marker = ? AND identity = ? AND channel = ? AND message = ?
         AND ended IS NOT NULL AND restore IS NOT NULL`, marker, press.identity, press.channel, press.message)[0];
     const original = kept();
     const expired = () => !original || Date.now() >= original.ended + ENDED_CARD_MS;
@@ -718,8 +720,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (expired()) return ENDED;
     const card = kept();
     if (recovering && (!card || this.#waiting(channel))) return { message: `Bringing the queue back in <#${channel}>.` };
-    if (!card) return ENDED;
-    this.sql.exec("UPDATE cards SET restore = NULL WHERE marker = ?", marker);
+    if (!card || this.#endedPresses.has(marker)) return ENDED;
+    this.#endedPresses.add(marker);
+    this.sql.exec("UPDATE cards SET restoring = 1 WHERE marker = ?", marker);
+    const songs = JSON.parse(card.restore) as Restore;
     let done: string | undefined;
     let refusal = UNAVAILABLE;
     let settleStart: ((started: boolean) => Promise<void>) | undefined;
@@ -739,24 +743,28 @@ export class GuildMusic extends DurableObject<MusicEnv> {
           }
         } else {
           let added = 0;
-          for (const [recording, duration] of JSON.parse(card.restore) as Restore) {
-            const result = await bot.enqueue(room, press.user, recording, duration, expires, false, undefined, undefined,
-              this.#awaited(channel));
-            if (result === 204) added++;
+          while (songs[0]) {
+            const result = await bot.enqueue(room, press.user, ...songs[0], expires, false, undefined, undefined, this.#awaited(channel));
+            if (result === 204) done = `Restored ${++added === 1 ? "1 song" : `${added} songs`} in <#${channel}>.`;
             else if (result !== "already_queued") {
               if (result === "queue_full") refusal = QUEUE_FULL;
               break;
             }
+            songs.shift();
+            this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", JSON.stringify(songs), marker);
           }
-          if (added) done = `Restored ${added === 1 ? "1 song" : `${added} songs`} in <#${channel}>.`;
+          if (!songs.length) done ??= `Those songs are already queued in <#${channel}>.`;
         }
       }
     } catch { }
     await settleStart?.(!!done).catch(() => {});
+    this.#endedPresses.delete(marker);
     // A create attempt alone doesn't mean Discord delivered a replacement.
-    if (done || this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL AND message IS NOT NULL", press.channel).length) {
-      this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
-    } else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
+    const used = action === "restore" ? !songs.length : done
+      || this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL AND message IS NOT NULL", press.channel).length;
+    if (used) this.sql.exec("UPDATE cards SET restore = NULL, due = ? WHERE marker = ?", Date.now(), marker);
+    else if (action !== "restore") this.sql.exec("UPDATE cards SET restoring = ? WHERE marker = ?", card.restoring, marker);
+    else if (done) done += ` Press Restore Queue again for the ${songs.length === 1 ? "last one" : `other ${songs.length}`}.`;
     await this.#arm();
     return done ? { message: done } : refusal;
   }
