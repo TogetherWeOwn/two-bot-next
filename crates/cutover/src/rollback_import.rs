@@ -726,8 +726,7 @@ pub async fn apply_import(
     }) {
         return Err(ImportApplyError::InvalidTombstoneTimestamp);
     }
-    let rows = &[rows, &rows_of_notes(rows)].concat();
-    let ordered = ordered_rows(rows);
+    let mut rows = [rows, &rows_of_notes(rows)].concat();
     let mut tx = pool.begin().await?;
     // The import must see what was stored while it waited for its tables.
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -739,8 +738,11 @@ pub async fn apply_import(
     sqlx::query("SET LOCAL DateStyle TO 'ISO, YMD'")
         .execute(&mut *tx)
         .await?;
-    lock_all(&mut tx, rows).await?;
-    let mut erasures = Erasures::compare(&mut tx, rows).await?;
+    lock_all(&mut tx, &rows).await?;
+    let mut erasures = Erasures::compare(&mut tx, &rows).await?;
+    erasures.redact(&mut rows);
+    let rows = &rows;
+    let ordered = ordered_rows(rows);
     let erased = erasures.repeat(&mut tx).await?;
     let opted_in = erasures.let_back_in(&mut tx).await?;
     let mut inserted: u64 = 0;

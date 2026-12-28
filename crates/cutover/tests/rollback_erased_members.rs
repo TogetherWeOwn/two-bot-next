@@ -10,6 +10,7 @@ use two_bot_core::backup::dump::{dump, restore};
 use two_bot_cutover::db::CutoverDb;
 use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
+use two_bot_cutover::privacy::restored::{repeat_after_restore, Repeated};
 use two_bot_cutover::privacy::{
     is_opted_out, opt_back_in, opt_out_member, opt_out_member_with_cooldown, OptOutOutcome,
 };
@@ -1453,6 +1454,110 @@ async fn a_removed_member_goes_from_the_rows_of_others_too() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// A giveaway with one draw.
+async fn draw(db: &TestDatabase, id: &str, host: &str, winners: &[&str], replaces: Option<&str>) {
+    sqlx::query(
+        "WITH giveaway AS (
+             INSERT INTO giveaways VALUES ($1, $2, 'prize', '1', '1', $3, 1, clock_timestamp(),
+                 'ended', '{}', 9, 'nonce', NULL, NULL, NULL, clock_timestamp(), clock_timestamp())
+             RETURNING *)
+         INSERT INTO giveaway_draws
+         SELECT guild_id, id, 0, updated_at, 3, 'hash', 'seed', to_jsonb($4::text[]), 'single:' || $5
+         FROM giveaway",
+    )
+    .bind(GUILD)
+    .bind(id)
+    .bind(host)
+    .bind(winners)
+    .bind(replaces)
+    .execute(db.pool())
+    .await
+    .unwrap();
+}
+
+async fn draws(db: &TestDatabase) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws(' ', giveaway_id, winner_ids, reroll_kind) FROM giveaway_draws ORDER BY 1",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap()
+}
+
+/// An erasure keeps the draws of giveaways that somebody else created, and takes the
+/// member out of them. An opt-out leaves them alone. Ann is in no other row at all.
+#[tokio::test]
+async fn an_erased_winner_does_not_come_back_in_the_draws_of_others() {
+    let mut problems = Vec::new();
+    for removal in REMOVALS {
+        for order in ORDERS {
+            let case = format!("{removal:?}, {order:?}");
+            let mut run = Rollback::new().await;
+            run.store(BEN, "member_join", -3000).await;
+            draw(&run.live, "before", DAN, &[ANN, BEN, DAN], None).await;
+            draw(&run.live, "reroll before", DAN, &[DAN], Some(ANN)).await;
+            run.back_up().await;
+            draw(&run.live, "after", DAN, &[DAN, ANN], Some(BEN)).await;
+            let stale = run.export().await;
+            for member in [ANN, BEN] {
+                remove(&run.live, member, removal).await;
+            }
+            let last = run.export().await;
+            for (n, step) in order.iter().enumerate() {
+                let outcome = match *step {
+                    "restore" => {
+                        run.restore().await;
+                        continue;
+                    }
+                    "stale" => run.import(&stale).await,
+                    _ => run.import(&last).await,
+                };
+                if outcome.divergent > 0 {
+                    let keys = outcome.divergent_keys;
+                    problems.push(format!("{case}, step {}: {keys:?}", n + 1));
+                }
+            }
+            let (there, live) = tokio::join!(draws(&run.target), draws(&run.live));
+            if there != live {
+                problems.push(format!("{case}: {there:?}, live {live:?}"));
+            }
+            run.close().await;
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The other way round: she is erased here after the rollback, and an export from the
+/// live database still names her. What the bot draws here after that stays.
+#[tokio::test]
+async fn a_winner_who_is_erased_after_the_rollback_stays_out_of_the_draws() {
+    let mut run = Rollback::new().await;
+    draw(&run.live, "before", DAN, &[ANN, DAN], None).await;
+    run.back_up().await;
+    let first = run.export().await;
+    draw(&run.live, "after", DAN, &[ANN, DAN], None).await;
+    draw(&run.live, "reroll after", DAN, &[DAN], Some(ANN)).await;
+    let last = run.export().await;
+    run.import(&first).await;
+    erase(&run.target, ANN).await;
+    draw(&run.target, "here", DAN, &[ANN], None).await;
+    let zeros = "0".repeat(ANN.len());
+    for _ in 0..2 {
+        let outcome = run.import(&last).await;
+        assert_eq!(outcome.divergent, 0, "{:?}", outcome.divergent_keys);
+        assert_eq!(
+            draws(&run.target).await,
+            [
+                format!(r#"after ["{zeros}", "{DAN}"]"#),
+                format!(r#"before ["{zeros}", "{DAN}"]"#),
+                format!(r#"here ["{ANN}"]"#),
+                format!(r#"reroll after ["{DAN}"] single:0"#),
+            ]
+        );
+    }
+    run.close().await;
+}
+
 /// After a native restore, an operator imports an empty file to end the trust in the saved
 /// position. It says nothing about who is opted out.
 #[tokio::test]
@@ -1674,6 +1779,66 @@ async fn an_opt_out_that_was_asked_for_again_is_never_undone() {
             }
             run.close().await;
         }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The same request, and somebody runs `repeat-privacy` after the import. By then the
+/// restored database can have a saved position of the live bot, from after her request.
+/// Ben did not ask again, so his later opt-in still counts.
+#[tokio::test]
+async fn an_opt_out_that_was_asked_for_again_outlasts_repeat_privacy() {
+    let mut problems = Vec::new();
+    for case in ["no position", "one position", "an older bot as well"] {
+        let mut run = Rollback::new().await;
+        for member in [ANN, BEN] {
+            run.store(member, "member_join", -3000).await;
+            opt_out(&run.live, GUILD, member).await;
+        }
+        if case != "no position" {
+            checkpoint(&run.live).await;
+        }
+        run.back_up().await;
+        for member in [ANN, BEN] {
+            opt_in(&run.live, member).await;
+        }
+        opt_out(&run.target, GUILD, ANN).await;
+        checkpoint(&run.live).await;
+        if case == "an older bot as well" {
+            sqlx::query(
+                "INSERT INTO gateway_sessions
+                 SELECT guild_id, 1000000, 'older', seq, resume_url, updated_at FROM gateway_sessions",
+            )
+            .execute(run.live.pool())
+            .await
+            .unwrap();
+        }
+        let last = run.export().await;
+        let [target, live] =
+            [&run.target, &run.live].map(|db| CutoverDb::from_pool(db.pool().clone()));
+        for n in 1..=2 {
+            run.import(&last).await;
+            for mode in [
+                ErasureMode::DryRun,
+                ErasureMode::Execute { actor: "test" },
+                ErasureMode::DryRun,
+            ] {
+                let repeated = repeat_after_restore(&target, &live, mode).await.unwrap();
+                let kept_only = Repeated {
+                    kept_opt_outs: 1,
+                    ..Repeated::default()
+                };
+                if repeated != kept_only {
+                    problems.push(format!("{case}, import {n}, {mode:?}: {repeated:?}"));
+                }
+            }
+            for (name, member, wanted) in [("Ann", ANN, true), ("Ben", BEN, false)] {
+                if is_opted_out(&target, GUILD, member).await.unwrap() != wanted {
+                    problems.push(format!("{case}, import {n}: {name} is out: {}", !wanted));
+                }
+            }
+        }
+        run.close().await;
     }
     assert!(problems.is_empty(), "{problems:#?}");
 }

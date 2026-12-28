@@ -684,13 +684,15 @@ impl GatewaySessionStore {
         &self.pool
     }
 
+    /// The saved session, from the row that this process goes on with. That can be the
+    /// row of an older bot, see [`Self::load_for_boot`].
     pub async fn load(&self) -> Result<Option<GatewaySession>, sqlx::Error> {
         let row = self.writer.lock().await;
         if let Row::Next(_) = *row {
             return Ok(None);
         }
-        self.read(self.shard_id, &mut *self.pool.acquire().await?)
-            .await
+        let place = row.held().map_or(self.shard_id, |held| held.place);
+        self.read(place, &mut *self.pool.acquire().await?).await
     }
 
     /// Moves the same session's committed sequence (and stamp) forward past
