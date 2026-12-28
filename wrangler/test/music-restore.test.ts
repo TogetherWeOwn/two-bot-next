@@ -383,15 +383,16 @@ test("a player that asks for favorites during a Start Autoplay is answered once 
   assert.deepEqual(seen, [1]);
 });
 
-for (const [answer, kept] of [["refused", false], ["lost", true]] as const) {
-  test(`a new player whose first song is ${answer} is ${kept ? "kept, as it may have the song" : "freed"}`, async (t) => {
+for (const [answer, kept] of [["refused", false], ["lost", true], ["full", true]] as const) {
+  // An empty player is full only while it keeps its places for a saved queue on its way.
+  test(`a new player whose first song is ${answer} is ${kept ? "kept" : "freed"}`, async (t) => {
     const { sim } = await endedCard(t);
     const { container } = (sim.bots.get(1)!.bot as unknown as { ctx: { container: { getTcpPort: () => unknown } } }).ctx;
     container.getTcpPort = () => ({ fetch: async () => {
       if (answer === "lost") throw Error("synthetic: no answer");
-      return new Response(null, { status: 408 });
+      return answer === "full" ? new Response(null, { status: 409, headers: { "x-music-enqueue-result": "queue_full" } }) : new Response(null, { status: 408 });
     } });
-    assert.equal(await sim.play(MEMBER, ROOM, SONGS[1]!), kept ? 503 : 408);
+    assert.equal(await sim.play(MEMBER, ROOM, SONGS[1]!), { refused: 408, lost: 503, full: "queue_full" }[answer]);
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(sim.leases(), kept ? [ROOM] : []);
   });

@@ -246,7 +246,10 @@ export class MusicBot extends Container<MusicEnv> {
         const told = await MusicBot.#told(this, room, expires);
         if (!told) return 503;
         const songs = awaited.saves.reduce((sum, [opened, count]) => sum + (opened === told.opened_ms ? 0 : count), 0);
-        if (!told.restored && told.upcoming.length + (told.current ? 1 : 0) + songs > MAX_UPCOMING) return "queue_full";
+        if (!told.restored && told.upcoming.length + (told.current ? 1 : 0) + songs > MAX_UPCOMING) {
+          MusicBot.#needed(this, epoch);
+          return "queue_full";
+        }
       }
       const response = await MusicBot.#playerCommand(this, room, member,
         { action: "enqueue", recording_mbid: recording, duration_ms: duration, requester: member,
@@ -437,14 +440,19 @@ export class MusicBot extends Container<MusicEnv> {
     });
     if (!saved && command.action !== "enqueue" && command.action !== "join") return request;
     // Only these can fill a player, and it stays empty if it refused. Without a clear answer it may have taken them.
+    // A full queue is no such refusal: an empty player gives it when it keeps its places for a saved queue on its way.
     let refused = false;
     try {
       const response = await request;
-      refused = response.status >= 400 && response.status < 500;
+      refused = response.status >= 400 && response.status < 500 && response.headers.get("x-music-enqueue-result") !== "queue_full";
       return response;
     } finally {
-      if (!refused && bot.unused?.epoch === room.epoch) bot.unused = undefined;
+      if (!refused) MusicBot.#needed(bot, room.epoch);
     }
+  }
+
+  static #needed(bot: MusicBot, epoch: number) {
+    if (bot.unused?.epoch === epoch) bot.unused = undefined;
   }
 
   static async #retire(bot: MusicBot, session: Session) {
