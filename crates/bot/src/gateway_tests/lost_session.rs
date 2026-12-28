@@ -304,11 +304,8 @@ enum Reply {
 }
 
 /// Counters and captured logs belong to the process, so each case runs again
-/// alone in its own. Returns true in the process that only waited for it. The
-/// child takes the same checkpoint key but cannot see the fence, so this one
-/// holds it meanwhile.
-async fn ran_alone() -> bool {
-    let _fence = CHECKPOINT_KEY_FENCE.clone().read_owned().await;
+/// alone in its own. Returns true in the process that only waited for it.
+fn ran_alone() -> bool {
     let waited = crate::tuning_test_support::isolated_log_test();
     if !waited {
         crate::tracing_capture::global();
@@ -536,7 +533,7 @@ async fn fill(discord: &Discord, handler: &Handler) {
 /// The process stays up. Its connection ends with a full queue, and Discord
 /// then accepts or refuses the RESUME.
 async fn outage(end: End, refusal: Option<Refusal>) {
-    if ran_alone().await {
+    if ran_alone() {
         return;
     }
     let (db, discord) = (TestDb::new().await, Discord::new().await);
@@ -635,7 +632,7 @@ async fn resumable_invalid_session_then_resume() {
 /// once even when Discord also refuses the next IDENTIFY.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ordinary_start_is_silent_and_one_loss_is_reported_once() {
-    if ran_alone().await {
+    if ran_alone() {
         return;
     }
     let (db, discord) = (TestDb::new().await, Discord::new().await);
@@ -677,7 +674,7 @@ enum Stop {
 
 /// The process ends with a full queue and a new one takes over.
 async fn restart(how: Stop, refusal: Option<Refusal>, wants_snapshot: bool) {
-    if ran_alone().await {
+    if ran_alone() {
         return;
     }
     let first = if how == Stop::Stuck {
