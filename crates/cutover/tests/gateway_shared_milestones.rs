@@ -610,7 +610,10 @@ async fn a_held_member_does_not_hold_up_the_bot_after_a_move() {
         .execute(&mut *stuck)
         .await
         .unwrap();
-    bot.message(member, 2, Path::Funnel).await;
+    let short = std::time::Duration::from_secs(5);
+    tokio::time::timeout(short, bot.message(member, 2, Path::Funnel))
+        .await
+        .expect("a save does not wait for the journal");
     stuck.rollback().await.unwrap();
     assert_eq!(milestones(db.pool(), member).await, ladder(&[1, 3]));
 
