@@ -1057,6 +1057,8 @@ class StagedCommitTests(unittest.TestCase):
         for sql in (
             f"SELECT '--'; {drop}\n",
             f"SELECT '/*'; {drop} SELECT '*/';\n",
+            f"SELECT $é$--$é$; {drop}\n",
+            f"SELECT E'hello'\n'it\\'s --'; {drop}\n",
             "ALTER TABLE members ADD COLUMN delimiter text DEFAULT E'\\x3b', DROP COLUMN live_col;\n",
             "ALTER TABLE members ADD COLUMN delimiter text DEFAULT E'\\073', DROP COLUMN live_col;\n",
         ):

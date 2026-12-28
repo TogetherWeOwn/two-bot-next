@@ -32,16 +32,21 @@ GIT_TIMEOUT_SECONDS = 30
 
 IDENT = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
+# PostgreSQL joins strings on separate lines, and an E'' string keeps its escapes on the next line.
+NEXT_LINE = r"[ \t\f\v]*(?:--[^\n\r]*)?[\n\r](?:\s|--[^\n\r]*[\n\r])*"
+# Any non-ASCII character can be part of a name, so also of a dollar tag.
+WORD = r"\w\x80-\U0010ffff"
 LITERAL = (
-    r"(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'"
+    rf"(?<![{WORD}$])[eE]'(?:[^'\\]|\\.|'')*'(?:{NEXT_LINE}'(?:[^'\\]|\\.|'')*')*"
     r"|'[^']*(?:''[^']*)*'"
     r'|"[^"]*(?:""[^"]*)*"'
-    r"|(?<![\w$])(\$(?:[A-Za-z_]\w*)?\$).*?\1"
+    rf"|(?<![{WORD}$])(\$(?:[A-Za-z_\x80-\U0010ffff][{WORD}]*)?\$).*?\1"
 )
 LITERAL_RE = re.compile(LITERAL, re.S)
 STRING_JOIN = re.compile(r"\s*(?:\|\|\s*(?:([A-Za-z_][\w$]*)\s*\|\|\s*)?|\n\s*)", re.I)
 ESCAPE_RE = re.compile(
-    r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|.)|''", re.S
+    r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|.)|''|'"
+    + NEXT_LINE + "'", re.S
 )
 SQL_CHANGE = re.compile(
     r"\b(?:ALTER|DROP)\s+(?:TABLE|(?:MATERIALIZED\s+)?VIEW|FUNCTION|PROCEDURE|TYPE)\b", re.I
@@ -49,7 +54,7 @@ SQL_CHANGE = re.compile(
 ALTER_TABLE_START = re.compile(r"\bALTER\s+TABLE\b", re.I)
 QUOTED_DATA = re.compile(r"\bquote_(?:literal|nullable)\s*\(\s*$", re.I)
 ENUM_LABEL = re.compile(r"\bRENAME\s+VALUE\s*$", re.I)
-LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
+LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n\r]*|/\*", re.S)
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
     rf"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
@@ -131,7 +136,7 @@ def unquote_literal(literal):
 def _unescape(escape):
     code = escape.group(1)
     if code is None:
-        return "'"
+        return "'" if escape.group() == "''" else ""
     if len(code) > 1 or code in "01234567":
         number = int(code, 8) if code[0] in "01234567" else int(code[1:], 16)
         return chr(number) if number <= sys.maxunicode else " "
