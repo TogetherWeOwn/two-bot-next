@@ -5,7 +5,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -14,6 +14,7 @@ use std::{
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
 use two_bot_core::{
+    event_instance_store::lock_guild,
     now_iso, put_scheduled,
     rsvp::{RsvpRecord, RsvpStatus},
     rsvp_store::put_rsvp,
@@ -134,8 +135,8 @@ impl Server {
     }
 
     /// The last poll stored these events, each with the time until it starts. The member goes
-    /// to all of them.
-    async fn has_events(&self, events: &[(&str, u64)]) {
+    /// to all of them. Gives back what Discord listed.
+    async fn has_events(&self, events: &[(&str, u64)]) -> Value {
         let listed = events.iter().map(|(id, starts_in)| {
             let mut listed = event(self.guild, now_ms() + starts_in, 1)[0].take();
             if *id != EVENT {
@@ -144,11 +145,13 @@ impl Server {
             }
             listed
         });
-        self.discord_now_lists(listed.collect());
+        let listed: Value = listed.collect();
+        self.discord_now_lists(listed.clone());
         self.poll_runs().await;
         for (id, _) in events {
             self.member_goes_to(id).await;
         }
+        listed
     }
 
     fn discord_now_lists(&self, events: Value) {
@@ -302,6 +305,66 @@ async fn an_unanswered_event_list_delays_the_reminder_until_the_lane_is_free() {
     server.close().await;
 }
 
+/// Discord answered, but the database is busy and keeps the old events. The answer decides: the
+/// event that it lists is reminded, and the cancelled one is not, not even when it is about
+/// to start.
+#[tokio::test]
+async fn an_event_list_that_cannot_be_saved_still_decides() {
+    let Some(server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    let events = [(OTHER, 125_000), (EVENT, 10 * MINUTE)];
+    let listed = server.has_events(&events).await;
+    server.discord_now_lists(json!([listed[1]]));
+    let mut busy = server.db.pool().begin().await.expect("other writer");
+    lock_guild(&mut busy, GUILD).await.expect("hold the events");
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), [LIST, LIST, REMINDER]);
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), [LIST, LIST, REMINDER, LIST]);
+    busy.rollback().await.expect("free the events");
+    server.close().await;
+}
+
+/// A failed read says nothing about an event whose reminder was not due then, because only a
+/// later poll added the event or because nobody had signed up yet.
+#[tokio::test]
+async fn an_event_that_became_due_after_a_failed_read_gets_its_own_read() {
+    for added_later in [true, false] {
+        let Some(server) = Server::with_due_event(GUILD).await else {
+            return;
+        };
+        let mut requests = vec![LIST, LIST, REMINDER];
+        let mut events = vec![(EVENT, 5 * MINUTE)];
+        if !added_later {
+            events.push((OTHER, 8 * MINUTE));
+        }
+        server.has_events(&events).await;
+        if !added_later {
+            sqlx::query("DELETE FROM event_rsvps WHERE event_id = $1")
+                .bind(OTHER)
+                .execute(server.db.pool())
+                .await
+                .expect("nobody signed up");
+        }
+        server.discord_now_answers(ScriptedResponse::status(403));
+        server.scheduler_runs().await;
+        assert_eq!(server.requests(), requests);
+
+        if added_later {
+            server.has_events(&[(OTHER, 8 * MINUTE)]).await;
+            requests.push(LIST);
+        } else {
+            server.member_goes_to(OTHER).await;
+        }
+        server.discord_now_lists(json!([]));
+        server.scheduler_runs().await;
+        requests.push(LIST);
+        assert_eq!(server.requests(), requests);
+        server.close().await;
+    }
+}
+
 /// A rate limit on the list pauses every request of the bot. The reminder waits for the end
 /// of the pause and does not read the list again, which could start the next pause. A
 /// scheduled message of the same run goes out before the read.
@@ -393,25 +456,25 @@ async fn a_reminder_that_waited_for_the_lane_follows_the_current_list() {
     server.close().await;
 }
 
-/// A slow answer to a new read would last until the event has started, and then no reminder
-/// goes out. So an event that is about to start is reminded from the stored event.
+/// A slow answer to a new read, or the pause that Discord asks for in it, could last until the
+/// event has started, and then no reminder goes out. So an event that is about to start is
+/// reminded from the stored event. With more than two minutes left, there is time for both.
 #[tokio::test]
 async fn an_event_about_to_start_is_reminded_before_the_list_is_read() {
-    let Some(server) = Server::with_due_event(GUILD).await else {
-        return;
-    };
-    server.discord_now_lists(event(GUILD, now_ms() + 8_000, 1));
-    server.poll_runs().await;
-    let late = ScriptedResponse::json(200, json!([])).delayed(Duration::from_secs(30));
-    server.discord_now_answers(late);
-    server.scheduler_runs().await;
-    assert_eq!(
-        server.requests(),
-        [LIST, REMINDER],
-        "the poll, the reminder"
-    );
-    assert_eq!(server.attempts().await, posted());
-    server.close().await;
+    for (starts_in, requests) in [
+        (8_000, [LIST, REMINDER]),
+        (110_000, [LIST, REMINDER]),
+        (130_000, [LIST, LIST]),
+    ] {
+        let Some(server) = Server::with_due_event(GUILD).await else {
+            return;
+        };
+        server.has_events(&[(EVENT, starts_in)]).await;
+        server.discord_now_lists(json!([]));
+        server.scheduler_runs().await;
+        assert_eq!(server.requests(), requests, "the poll comes first");
+        server.close().await;
+    }
 }
 
 #[tokio::test]
@@ -490,22 +553,52 @@ async fn an_event_that_ran_out_of_time_does_not_cost_the_next_one_its_reminder()
     server.close().await;
 }
 
-/// A lane whose store fails once.
+/// A lane that is disturbed at one claim: its store fails, or another request takes the lane
+/// just before and keeps it for a while.
 #[derive(Debug, Clone)]
-struct FlakyLane(PgSendAdmission, Arc<AtomicBool>);
+struct DisturbedLane {
+    lane: PgSendAdmission,
+    claims_before: Arc<AtomicUsize>,
+    other_request: Option<Duration>,
+}
 
-impl SendAdmission for FlakyLane {
+impl SendAdmission for DisturbedLane {
     fn token_key(&self) -> &TokenKey {
-        self.0.token_key()
+        self.lane.token_key()
     }
 
     fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         Box::pin(async move {
-            if self.1.swap(false, Ordering::SeqCst) {
-                return Err(AdmissionError::Storage);
+            let before = self.claims_before.fetch_sub(1, Ordering::SeqCst);
+            if before == 0 {
+                let Some(takes) = self.other_request else {
+                    return Err(AdmissionError::Storage);
+                };
+                let other = self.lane.admit().await?;
+                tokio::spawn(async move {
+                    tokio::time::sleep(takes).await;
+                    other.complete(None).await
+                });
             }
-            self.0.admit().await
+            self.lane.admit().await
         })
+    }
+}
+
+impl Server {
+    /// Disturb the claim of the lane that comes after so many others.
+    fn disturb_lane(&mut self, claims_before: usize, other_request: Option<Duration>) {
+        let lane = DisturbedLane {
+            lane: self.lane.clone(),
+            claims_before: Arc::new(AtomicUsize::new(claims_before)),
+            other_request,
+        };
+        self.context.rest = ActionExecutor::with_admission(
+            FIXTURE_BOT.to_owned(),
+            Some(self.discord.origin()),
+            Arc::new(lane),
+        )
+        .expect("governed executor");
     }
 }
 
@@ -515,21 +608,42 @@ async fn the_last_tick_checks_the_lane_again_after_a_failed_check() {
         return;
     };
     server.has_events(&[(EVENT, 8_000)]).await;
-    let fails = Arc::new(AtomicBool::new(true));
-    server.context.rest = ActionExecutor::with_admission(
-        FIXTURE_BOT.to_owned(),
-        Some(server.discord.origin()),
-        Arc::new(FlakyLane(server.lane.clone(), fails.clone())),
-    )
-    .expect("governed executor");
+    server.disturb_lane(0, None);
     server.scheduler_runs().await;
-    assert!(!fails.load(Ordering::SeqCst), "the check did not fail");
     assert_eq!(
         server.requests(),
         [LIST, REMINDER],
         "the poll, the reminder"
     );
     server.close().await;
+}
+
+/// Another request takes the lane between the last check and the reminder. The lane refuses
+/// the reminder, so it never reached Discord and may go out later: in the next run, or in the
+/// same one if that could be too late.
+#[tokio::test]
+async fn a_reminder_that_the_lane_refused_goes_out_later() {
+    for (starts_in, claims_before, sent_in_the_same_run) in [
+        (10 * MINUTE, 3, false), // the check, the read and the check before the reminder
+        (10_000, 1, true),       // the check before the reminder
+    ] {
+        let Some(mut server) = Server::with_due_event(GUILD).await else {
+            return;
+        };
+        server.has_events(&[(EVENT, starts_in)]).await;
+        server.disturb_lane(claims_before, Some(Duration::from_secs(1)));
+        server.scheduler_runs().await;
+        assert_eq!(server.reminders(), usize::from(sent_in_the_same_run));
+        if !sent_in_the_same_run {
+            assert_eq!(server.attempts().await, [], "the attempt is given back");
+            server.lane_is_free_again().await;
+            server.scheduler_runs().await;
+        }
+        server.scheduler_runs().await;
+        assert_eq!(server.reminders(), 1);
+        assert_eq!(server.attempts().await, posted());
+        server.close().await;
+    }
 }
 
 /// Another event that is due in the same run has time for the read, so it still follows

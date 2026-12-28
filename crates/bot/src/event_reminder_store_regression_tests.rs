@@ -6,7 +6,9 @@
 #![cfg(test)]
 
 use super::*;
-use two_bot_core::event_reminder_store::{begin_host_event_write, EVENT_REMINDER_LEAD_MS};
+use two_bot_core::event_reminder_store::{
+    begin_host_event_write, give_back_event_reminder, EVENT_REMINDER_LEAD_MS,
+};
 
 async fn required_fixture() -> TestDatabase {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test bootstrap required");
@@ -267,6 +269,49 @@ async fn late_uncertain_result_neither_blocks_the_new_start_nor_retries_the_old(
     outcomes.sort();
     assert_eq!(outcomes, ["delivery_uncertain", "posted", "unknown"]);
     mock.shutdown().await;
+    db.close().await.expect("verified teardown");
+}
+
+/// A claim that is given back leaves nothing behind, and leaves an earlier start of the event
+/// alone.
+#[tokio::test]
+async fn a_claim_given_back_can_be_claimed_again_and_an_earlier_start_cannot() {
+    let db = required_fixture().await;
+    let pool = db.pool();
+    seed_one(pool).await;
+    let first = candidate(pool, GUILD).await;
+    for _ in 0..2 {
+        assert!(begin_event_reminder_delivery(pool, GUILD, &first, T0)
+            .await
+            .unwrap());
+        give_back_event_reminder(pool, GUILD, &first).await.unwrap();
+        assert_eq!(
+            (count_attempts(pool, GUILD).await, count_starts(pool).await),
+            (0, 0)
+        );
+    }
+    assert!(begin_event_reminder_delivery(pool, GUILD, &first, T0)
+        .await
+        .unwrap());
+
+    move_event(pool, GUILD, START - 60_000, T0 + 1).await;
+    let second = candidate(pool, GUILD).await;
+    for _ in 0..2 {
+        assert!(begin_event_reminder_delivery(pool, GUILD, &second, T0 + 1)
+            .await
+            .unwrap());
+        give_back_event_reminder(pool, GUILD, &second)
+            .await
+            .unwrap();
+        assert_eq!(
+            (count_attempts(pool, GUILD).await, count_starts(pool).await),
+            (1, 1)
+        );
+    }
+    move_event(pool, GUILD, START, T0 + 2).await;
+    assert!(!begin_event_reminder_delivery(pool, GUILD, &first, T0 + 2)
+        .await
+        .unwrap());
     db.close().await.expect("verified teardown");
 }
 
