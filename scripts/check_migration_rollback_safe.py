@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Fail a PR whose new migration is not rollback-safe (expand/contract).
+"""Fail a PR or commit whose new/changed migration breaks the live release (expand/contract).
 
 Every merge to main deploys production, and its migrations apply first, so
 the release still serving must keep working on the new schema. For each
-migration file ADDED since --base this refuses:
+new or changed migration file since --base this refuses:
 
-* DROP TABLE, DROP [COLUMN], RENAME COLUMN, RENAME TO (a table rename),
+* DROP TABLE, DROP [MATERIALIZED] VIEW, DROP FUNCTION, DROP TYPE,
+  DROP [COLUMN], RENAME COLUMN/TABLE/VIEW/FUNCTION/TYPE/ENUM VALUE,
   ALTER COLUMN ... TYPE and ALTER COLUMN ... SET NOT NULL of a name the base
   source (what is live) still uses outside the migration files;
 * ADD COLUMN ... NOT NULL without a DEFAULT (old code cannot fill it).
@@ -19,18 +20,40 @@ reads needs the same expand/contract care, which this check cannot see.
 """
 
 import argparse
+from pathlib import Path
 import re
 import subprocess
 import sys
 
 MIGRATION_DIRS = ("crates/cutover/migrations", "crates/store/migrations")
-SOURCE_PATHS = ("crates", "wrangler/src")
+SOURCE_PATHS = ("crates", "wrangler/src", "sql")
 ZERO = "0" * 40
+GIT_TIMEOUT_SECONDS = 30
 
 IDENT = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
+DROP_VIEW = re.compile(
+    rf"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
+)
+DROP_FUNCTION = re.compile(
+    rf"\bDROP\s+(?:FUNCTION|PROCEDURE)\s+(?:IF\s+EXISTS\s+)?(.*)", re.I | re.S
+)
+FUNC_ITEM = re.compile(rf"^\s*({QUALIFIED})(?=\s|\(|$|;)", re.I)
+DROP_TYPE = re.compile(
+    rf"\bDROP\s+TYPE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
+)
 ALTER_TABLE = re.compile(rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?({QUALIFIED})\s+(.*)", re.I | re.S)
+ALTER_VIEW_RENAME = re.compile(
+    rf"\bALTER\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED})\s+RENAME\s+(?:(COLUMN\s+)?({IDENT})\s+TO\b|TO\b)",
+    re.I,
+)
+ALTER_FUNCTION_RENAME = re.compile(
+    rf"\bALTER\s+(?:FUNCTION|PROCEDURE)\s+({QUALIFIED})(?:\s*\([^)]*\))?\s+RENAME\s+TO\b", re.I
+)
+ALTER_TYPE_RENAME = re.compile(
+    rf"\bALTER\s+TYPE\s+({QUALIFIED})\s+RENAME\s+(?:VALUE\s+'([^']+)'\s+TO\b|TO\b)", re.I
+)
 DROP_COLUMN = re.compile(
     rf"\bDROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!(?:CONSTRAINT|DEFAULT|NOT|IDENTITY|EXPRESSION)\b)({IDENT})", re.I)
 TIGHTEN_COLUMN = re.compile(rf"\bALTER\s+(?:COLUMN\s+)?({IDENT})\s+(?:SET\s+DATA\s+TYPE|TYPE|SET\s+NOT\s+NULL)\b", re.I)
@@ -40,8 +63,11 @@ ADD_COLUMN = re.compile(rf"\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?({IDEN
 ACK = re.compile(r"--\s*rollback-safe-drop:\s*([A-Za-z0-9_\"$.]+)", re.I)
 
 
-def git(*args, check=True):
-    return subprocess.run(["git", *args], capture_output=True, text=True, check=check).stdout
+def git(*args, cwd=None, check=True):
+    cmd = ["git", *(["-C", str(cwd)] if cwd is not None else []), *args]
+    return subprocess.run(
+        cmd, capture_output=True, text=True, check=check, timeout=GIT_TIMEOUT_SECONDS
+    ).stdout
 
 
 def strip_comments(sql):
@@ -70,8 +96,20 @@ def split_clauses(body):
 def findings(sql):
     found = []
     for statement in strip_comments(sql).split(";"):
-        for match in DROP_TABLE.finditer(statement):
-            found += [("drop", bare(n)) for n in re.split(r"\s*,\s*", match.group(1).strip())]
+        for pattern in (DROP_TABLE, DROP_VIEW, DROP_TYPE):
+            for match in pattern.finditer(statement):
+                found += [("drop", bare(n)) for n in re.split(r"\s*,\s*", match.group(1).strip())]
+        for match in DROP_FUNCTION.finditer(statement):
+            for item in split_clauses(match.group(1)):
+                named = FUNC_ITEM.match(item)
+                if named:
+                    found.append(("drop", bare(named.group(1))))
+        for match in ALTER_VIEW_RENAME.finditer(statement):
+            found.append(("drop", bare(match.group(3) or match.group(1))))
+        for match in ALTER_FUNCTION_RENAME.finditer(statement):
+            found.append(("drop", bare(match.group(1))))
+        for match in ALTER_TYPE_RENAME.finditer(statement):
+            found.append(("drop", (match.group(2) or bare(match.group(1))).lower()))
         alter = ALTER_TABLE.search(statement)
         if not alter:
             continue
@@ -93,18 +131,54 @@ def findings(sql):
     return found
 
 
-def used_in_base(base, name):
-    out = subprocess.run(
-        ["git", "grep", "-l", "-i", "-w", "-F", "-e", name, base, "--", *SOURCE_PATHS,
-         *(f":(exclude){d}" for d in MIGRATION_DIRS)],
-        capture_output=True, text=True,
-    )
+def _existing_source_paths(base, cwd=None):
+    out = git("ls-tree", "--name-only", base, "--", *SOURCE_PATHS, cwd=cwd, check=False)
+    present = []
+    found_roots = {line.strip() for line in out.splitlines() if line.strip()}
+    for path in SOURCE_PATHS:
+        if path in found_roots or any(p == path or p.startswith(path + "/") for p in found_roots):
+            present.append(path)
+    return present or list(SOURCE_PATHS)
+
+
+def used_in_base(base, name, *, cwd=None, source_paths=None):
+    paths = source_paths if source_paths is not None else _existing_source_paths(base, cwd=cwd)
+    cmd = [
+        "git",
+        *(["-C", str(cwd)] if cwd is not None else []),
+        "grep", "-l", "-i", "-w", "-F", "-e", name, base, "--",
+        *paths,
+        *(f":(exclude){d}" for d in MIGRATION_DIRS),
+    ]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS)
     return bool(out.stdout.strip())
 
 
-def added_migrations(base):
-    names = git("diff", "--name-only", "--diff-filter=A", f"{base}...HEAD", "--", *MIGRATION_DIRS)
+def changed_migrations(base, *, cwd=None):
+    names = git("diff", "--name-only", "--diff-filter=AM", f"{base}...HEAD", "--", *MIGRATION_DIRS, cwd=cwd)
     return [n for n in names.splitlines() if n.endswith(".sql")]
+
+
+def check_files(git_root, base, paths, *, root=None):
+    file_root = Path(root) if root is not None else Path(git_root)
+    source_paths = _existing_source_paths(base, cwd=git_root)
+    problems = []
+    for path in paths:
+        sql = (file_root / path).read_text(encoding="utf-8")
+        acknowledged = {bare(m) for m in ACK.findall(sql)}
+        for kind, name in findings(sql):
+            if kind == "not-null":
+                problems.append(
+                    f"{path}: [production-read-incompatible] new NOT NULL column {name!r} has no DEFAULT; "
+                    "add it nullable or with a default, backfill, then tighten in a later release"
+                )
+            elif name not in acknowledged and used_in_base(base, name, cwd=git_root, source_paths=source_paths):
+                problems.append(
+                    f"{path}: [production-read-incompatible] drops, renames or tightens {name!r}, which the live release still uses; "
+                    "release the code change first, then drop it in a later release "
+                    "(or add `-- rollback-safe-drop: " + name + "` if the name only matches unrelated code)"
+                )
+    return problems
 
 
 def main(argv=None):
@@ -115,19 +189,7 @@ def main(argv=None):
     if not base or base == ZERO or git("cat-file", "-t", base, check=False).strip() != "commit":
         print("no base commit to compare with; nothing to check")
         return 0
-    problems = []
-    for path in added_migrations(base):
-        with open(path, encoding="utf-8") as handle:
-            sql = handle.read()
-        acknowledged = {bare(m) for m in ACK.findall(sql)}
-        for kind, name in findings(sql):
-            if kind == "not-null":
-                problems.append(f"{path}: new NOT NULL column {name!r} has no DEFAULT; "
-                                "add it nullable or with a default, backfill, then tighten in a later release")
-            elif name not in acknowledged and used_in_base(base, name):
-                problems.append(f"{path}: drops, renames or tightens {name!r}, which the live release still uses; "
-                                "release the code change first, then drop it in a later release "
-                                "(or add `-- rollback-safe-drop: " + name + "` if the name only matches unrelated code)")
+    problems = check_files(Path.cwd(), base, changed_migrations(base))
     for problem in problems:
         print(f"::error::{problem}")
     if problems:
