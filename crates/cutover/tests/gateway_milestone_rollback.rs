@@ -1377,7 +1377,7 @@ async fn waiting_messages_keep_the_export_limit() {
     let _ = std::fs::remove_file(file);
     sqlx::query("DELETE FROM backfill_cursors WHERE family = $1")
         .bind(note["family"].as_str().unwrap())
-        .execute(live)
+        .execute(run.live.pool())
         .await
         .unwrap();
     let lines = run.export(&run.cut).await;
