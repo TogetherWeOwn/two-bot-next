@@ -1195,7 +1195,7 @@ async fn a_later_post_refused_late_gets_one_new_post() {
 }
 
 #[tokio::test]
-async fn a_rate_limited_delayed_repost_waits_for_the_next_message() {
+async fn a_rate_limited_delayed_repost_is_made_after_the_limit() {
     fixture(|db| {
         Box::pin(async move {
             one_second_cooldown(db.pool()).await;
@@ -1207,11 +1207,9 @@ async fn a_rate_limited_delayed_repost_waits_for_the_next_message() {
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Held);
             tokio::time::sleep(Duration::from_secs(3)).await;
             assert_own_nonces(&discord, 2);
-            assert_eq!(Arc::strong_count(&runtime), idle, "no wait for a retry");
-            assert_eq!(runtime.sticky_channels(), 0);
 
             let limit = limit_ends_at(db.pool()).await;
-            let too_early = say(&discord, &runtime).await.1;
+            let (last, too_early) = say(&discord, &runtime).await;
             assert_eq!(too_early, ActivityOutcome::Held);
             assert!(now_millis_for_test() < limit, "the limit is still on");
             assert_own_nonces(&discord, 2);
@@ -1221,10 +1219,10 @@ async fn a_rate_limited_delayed_repost_waits_for_the_next_message() {
 
             sleep_until_ms(limit).await;
             assert_own_nonces(&discord, 2);
-            let (last, outcome) = say(&discord, &runtime).await;
-            assert_eq!(outcome, ActivityOutcome::Reposted);
+            nothing_is_running(&runtime, idle).await;
             assert_only_sticky_is_below(&discord, last);
             assert_own_nonces(&discord, 3);
+            assert_eq!(runtime.sticky_channels(), 0);
         })
     })
     .await;
@@ -1755,6 +1753,17 @@ async fn a_repost_without_a_turn_is_made_once_when_the_lane_is_free() {
 async fn a_lane_that_stays_busy_is_asked_again_every_five_seconds() {
     fixture(|db| {
         Box::pin(async move {
+            sqlx::raw_sql(
+                "CREATE FUNCTION slow_release() RETURNS trigger AS $$
+                 BEGIN PERFORM pg_sleep(0.150); RETURN NEW; END; $$ LANGUAGE plpgsql;
+                 CREATE TRIGGER slow_release BEFORE UPDATE ON sticky_messages FOR EACH ROW
+                 WHEN (OLD.claim_token IS NOT NULL AND NEW.claim_token IS NULL
+                       AND NEW.last_message_id IS NOT DISTINCT FROM OLD.last_message_id)
+                 EXECUTE FUNCTION slow_release();",
+            )
+            .execute(db.pool())
+            .await
+            .expect("slow the claim release so overlapping waits are observable");
             let discord = Discord::start(FirstPost::Confirm, Cleanup::Deleted).await;
             let (quiet, other_call) = NoTurn::for_the_repost(&discord, db.pool()).await;
             let mut members = JoinSet::new();
@@ -1859,8 +1868,17 @@ async fn a_repost_refused_after_the_wait_for_a_turn_is_not_sent_again() {
 }
 
 #[tokio::test]
-async fn a_repost_rate_limited_after_the_wait_for_a_turn_is_not_sent_again() {
-    answered_after_the_wait_it_is_not_sent_again(FirstPost::RateLimited, false).await;
+async fn a_repost_rate_limited_after_the_wait_for_a_turn_is_made_after_the_limit() {
+    fixture(|db| {
+        Box::pin(async move {
+            let script = vec![FirstPost::Confirm, FirstPost::RateLimited];
+            let discord = Discord::scripted(script, Cleanup::Deleted).await;
+            let (quiet, other_call) = NoTurn::for_the_repost(&discord, db.pool()).await;
+            other_call.complete(None).await.expect("the lane is free");
+            quiet.ends_with(&discord, 3).await;
+        })
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1916,6 +1934,36 @@ async fn sleep_until_ms(at: i64) {
     tokio::time::sleep(Duration::from_millis(left.max(0) as u64)).await;
 }
 
+async fn wait_for_limit(pool: &PgPool) -> Option<i64> {
+    tokio::time::timeout(POST_WAIT, async {
+        loop {
+            let limit = limit_ends_at(pool).await;
+            if limit > now_millis_for_test() {
+                return limit;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .ok()
+}
+
+#[tokio::test]
+async fn a_missing_429_hold_is_reported_promptly() {
+    fixture(|db| {
+        Box::pin(async move {
+            let discord = Discord::start(FirstPost::Rejected, Cleanup::Deleted).await;
+            let runtime = discord.production_lane_runtime(db.pool());
+            assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Held);
+            let limit = tokio::time::timeout(2 * POST_WAIT, wait_for_limit(db.pool()))
+                .await
+                .expect("still polling after a refusal");
+            assert_eq!(limit, None);
+        })
+    })
+    .await;
+}
+
 async fn a_message_during_a_limit(before_its_end: Duration, expected: ActivityOutcome) {
     fixture(move |db| {
         Box::pin(async move {
@@ -1926,10 +1974,11 @@ async fn a_message_during_a_limit(before_its_end: Duration, expected: ActivityOu
             let idle = Arc::strong_count(&runtime);
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Reposted);
             assert_eq!(say(&discord, &runtime).await.1, ActivityOutcome::Held);
-            nothing_is_running(&runtime, idle).await;
+            let limit = wait_for_limit(db.pool())
+                .await
+                .expect("expected a 429 hold");
             assert_own_nonces(&discord, 2);
 
-            let limit = limit_ends_at(db.pool()).await;
             sleep_until_ms(limit - before_its_end.as_millis() as i64).await;
             let (last_message, outcome) = say(&discord, &runtime).await;
             assert_eq!(outcome, expected);

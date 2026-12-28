@@ -14,6 +14,7 @@ use twilight_model::util::Timestamp;
 use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
 use two_bot_core::onboarding::*;
 use two_bot_core::onboarding_store::*;
+use two_bot_core::router::replies::InteractionReply;
 use two_bot_core::settings::SettingsCache;
 use two_bot_core::{
     ComponentHandler, ComponentOutcome, HandlerId, InteractionRouter, RouterGates, SlashOutcome,
@@ -22,6 +23,7 @@ use two_bot_cutover::gateway_session::{
     mark_onboarding_send, queued_member, unmark_onboarding_send, ClaimedGatewayJob, QueuedMember,
 };
 use two_bot_cutover::settings::SettingsStore;
+use two_bot_discord::interactions::text_response;
 use two_bot_discord::onboarding_config::OnboardingConfig;
 use two_bot_discord::onboarding_messages::{
     defer_ephemeral, picker_components, picker_components_with_apply_id,
@@ -186,10 +188,8 @@ impl QueueRow {
     /// erasure and an opt-out remove the record, and a later stay replaces it. A
     /// restore can bring it back, and then it takes the proof out of the job.
     fn join_on_record(&self, member: &QueuedMember) -> Option<i64> {
-        self.proven_join_ms.filter(|joined| {
-            member.joined_at_ms == Some(*joined)
-                && member.deleted_at_ms.is_none_or(|deleted| *joined > deleted)
-        })
+        self.proven_join_ms
+            .filter(|joined| member.stay_record().matches_proven(*joined))
     }
 
     /// A welcome needs a proven stay, and Discord has to say that the member is in
@@ -624,15 +624,38 @@ impl OnboardingRuntime {
             .is_ok()
     }
 
+    /// Tell a member that the bot did not use this choice.
+    pub async fn refuse(&self, interaction: &Interaction, received: tokio::time::Instant) {
+        let reply = text_response(InteractionReply {
+            content: "Too many choices at once, so I skipped this one. Wait a few seconds, then try again.".into(),
+            ephemeral: true,
+        });
+        let told = self
+            .executor
+            .answer_interaction_since_receipt(
+                interaction.id.get(),
+                &interaction.token,
+                &reply,
+                received,
+            )
+            .await
+            .is_ok();
+        tracing::warn!(
+            told,
+            "onboarding intake full; choice refused (one line a rush; see two_bot_gateway_choices_refused_total)"
+        );
+    }
+
     pub async fn unconfirmed_interaction(
         &self,
         interaction: &Interaction,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         if owns_welcome_preview(interaction) {
+            let banner = self.preview_banner();
             return self
-                .preview_guidance(
+                .reply_unconfirmed(
                     interaction,
-                    "I couldn't confirm this preview. Please try again. No delivery was attempted.",
+                    &format!("{banner}\nI couldn't confirm this preview. Please try again. No delivery was attempted."),
                 )
                 .await;
         }
@@ -642,13 +665,13 @@ impl OnboardingRuntime {
                 if data.custom_id == GAME_PREVIEW_SELECT_ID
         ) {
             return self
-                .reply(
+                .reply_unconfirmed(
                     interaction,
                     "Preview — roles not changed. I couldn't confirm this preview. No roles were changed. Please open the menu and try again.",
                 )
                 .await;
         }
-        self.reply(
+        self.reply_unconfirmed(
             interaction,
             "I couldn't confirm this interaction. Your selection may already have been processed, so I won't apply it again. Please open the menu and try again.",
         )
@@ -719,7 +742,7 @@ impl OnboardingRuntime {
             {
                 self.handle_acknowledged(&interaction, now_ms).await
             } else {
-                self.unconfirmed_interaction(&interaction).await
+                self.unconfirmed_interaction(&interaction).await.map(|_| ())
             };
         }
         let config = self.config().await?;
@@ -1697,6 +1720,27 @@ impl OnboardingRuntime {
                 &interaction.token,
                 content,
             ),
+        )
+        .await
+        .map_err(|_| RuntimeError::Discord)?
+        .map_err(|_| RuntimeError::Discord)
+    }
+
+    /// [`Self::reply`] without a confirmed acknowledgement. `false` if Discord never took
+    /// it, so that no reply can reach the member.
+    async fn reply_unconfirmed(
+        &self,
+        interaction: &Interaction,
+        content: &str,
+    ) -> Result<bool, RuntimeError> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.executor
+                .edit_unconfirmed_interaction_response_with_blocked_retry(
+                    interaction.application_id.get(),
+                    &interaction.token,
+                    content,
+                ),
         )
         .await
         .map_err(|_| RuntimeError::Discord)?

@@ -17,8 +17,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use tracing::warn;
+use two_bot_discord::give_way::{GiveWay, Urgent};
 use two_bot_discord::interactions::InteractionRuntime;
-use two_bot_discord::rsvp::{GiveWay, PreparedRsvp, Urgent};
+use two_bot_discord::rsvp::PreparedRsvp;
 use two_bot_discord::DiscordError;
 
 /// Cap on admitted in-flight RSVP work of one line per shard runner:
@@ -26,7 +27,7 @@ use two_bot_discord::DiscordError;
 pub(crate) const RSVP_IN_FLIGHT_LIMIT: usize = 32;
 
 /// Drop guard for the bounded RSVP admission counter
-/// ([`RSVP_IN_FLIGHT_LIMIT`]), in the `AckPermit` fail-closed shape. The
+/// ([`RSVP_IN_FLIGHT_LIMIT`]). The
 /// permit travels with its [`Accepted`] and releases when the RSVP is done,
 /// including by panic unwind, so a stalled line refuses new interactions
 /// instead of buffering them forever.

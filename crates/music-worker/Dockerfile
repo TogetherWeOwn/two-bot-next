@@ -16,13 +16,15 @@ ADD --checksum=sha256:7a9d6318627e548903bc65c3dc5a4de4a90290983efea9a49af8561ed3
 # One 256 KiB voice gateway message can cost far more than its size to decode. The MLS++
 # patch refuses a tree past 8191 nodes, every non-basic credential (#3019), a Commit past
 # 4096 proposals (#3331) and malformed unmerged leaves, which are quadratic to validate.
-# The libdave patch checks each proposal before it decodes the next (#3669). The tests
-# after the build prove these bounds.
+# The libdave patch checks each proposal before it decodes the next (#3669). The second
+# MLS++ patch lets a member who joined in a leaf that someone else left apply the next
+# commit (#3726). The tests after the build prove all of this.
 COPY crates/music-worker/native/*.patch /native-patches/
 RUN mkdir mlspp libdave \
     && tar -xf mlspp.tar.gz --strip-components=1 -C mlspp \
     && tar -xf libdave.tar.gz --strip-components=1 -C libdave \
     && patch -p1 --fuzz=0 -d mlspp < /native-patches/mlspp-ratchet-tree-limit.patch \
+    && patch -p1 --fuzz=0 -d mlspp < /native-patches/mlspp-unmerged-leaf-decap.patch \
     && patch -p1 --fuzz=0 -d libdave < /native-patches/libdave-proposal-list-limit.patch \
     && sed -i '/^add_subdirectory(mls_\(ds\|vectors\))$/d' mlspp/lib/CMakeLists.txt \
     && cmake -S mlspp -B mls-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/dave \
@@ -41,6 +43,10 @@ COPY crates/music-worker/native/dave_proposal_list_test.cc /native-patches/
 RUN g++ -std=c++17 -I/opt/dave/include -I/opt/dave/include/mlspp /native-patches/dave_proposal_list_test.cc -o dave-proposal-list-test \
         -L/opt/dave/lib -L/opt/dave/lib64 -ldave -lmlspp -lbytes -lhpke -ltls_syntax -lssl -lcrypto \
     && LD_LIBRARY_PATH=/opt/dave/lib ./dave-proposal-list-test
+COPY crates/music-worker/native/dave_vacated_leaf_test.cc /native-patches/
+RUN g++ -std=c++17 -I/opt/dave/include -I/opt/dave/include/mlspp /native-patches/dave_vacated_leaf_test.cc -o dave-vacated-leaf-test \
+        -L/opt/dave/lib -L/opt/dave/lib64 -ldave -lmlspp -lbytes -lhpke -ltls_syntax -lssl -lcrypto \
+    && LD_LIBRARY_PATH=/opt/dave/lib ./dave-vacated-leaf-test
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS base
 
