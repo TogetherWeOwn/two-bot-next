@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::time::Duration;
 
 use sqlx::PgPool;
@@ -87,9 +86,46 @@ const _: () = assert!(
         > two_bot_core::send_admission::IN_FLIGHT_LEASE_MS.unsigned_abs() as u128
 );
 const LANE_RETRY: Duration = Duration::from_millis(50);
-/// One round of an answer: it asks for the lane for 2.5 seconds, and an attempt that gets it
-/// at the end of those still has its five seconds. One cut off would hold the lane itself.
-const ANSWER_ROUND_MAX: Duration = Duration::from_secs(8);
+
+/// Picker funnel rows that may have committed before the reply reached Discord.
+#[derive(Debug)]
+pub(crate) struct CommittedPickerRows {
+    guild_id: String,
+    member_id: String,
+    occurred_at: String,
+}
+
+/// Starts the wait clock on the first send-lane refusal instead of before reads.
+struct LaneWait {
+    budget: Duration,
+    deadline: Option<Instant>,
+}
+
+impl LaneWait {
+    fn up_to(budget: Duration) -> Self {
+        Self {
+            budget,
+            deadline: None,
+        }
+    }
+
+    fn none() -> Self {
+        Self::up_to(Duration::ZERO)
+    }
+
+    fn reset(&mut self) {
+        self.deadline = None;
+    }
+
+    fn may_retry(&mut self) -> bool {
+        if self.budget.is_zero() {
+            return false;
+        }
+        let now = Instant::now();
+        let deadline = *self.deadline.get_or_insert_with(|| now + self.budget);
+        now < deadline
+    }
+}
 
 /// Values own pre-pipeline state: cache updates/removals cannot erase the
 /// pending transition or joined-at used by the asynchronous feature worker.
@@ -676,6 +712,17 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         now_ms: i64,
     ) -> Result<(), RuntimeError> {
+        let mut committed = None;
+        self.handle_acknowledged_tracked(interaction, now_ms, &mut committed)
+            .await
+    }
+
+    pub(crate) async fn handle_acknowledged_tracked(
+        &self,
+        interaction: &Interaction,
+        now_ms: i64,
+        committed: &mut Option<CommittedPickerRows>,
+    ) -> Result<(), RuntimeError> {
         let Some(interaction) = self.resolve_interaction(interaction) else {
             return Ok(());
         };
@@ -699,7 +746,24 @@ impl OnboardingRuntime {
                     .await;
             }
         };
-        self.interaction(&config, interaction, &occurred_at).await
+        self.interaction(&config, interaction, &occurred_at, committed)
+            .await
+    }
+
+    pub(crate) async fn retract_committed_picker(&self, rows: CommittedPickerRows) {
+        if let Err(retract) = retract_picker_rows(
+            &self.pool,
+            &rows.guild_id,
+            &rows.member_id,
+            &rows.occurred_at,
+        )
+        .await
+        {
+            tracing::warn!(
+                ?retract,
+                "could not retract picker rows after an interrupted reply"
+            );
+        }
     }
 
     #[cfg(test)]
@@ -740,7 +804,6 @@ impl OnboardingRuntime {
         }
         let config = self.config().await?;
         let occurred_at = two_bot_core::funnel::format_iso_millis(now_ms);
-        let lane_deadline = Instant::now() + LANE_WAIT_MAX;
         match job {
             OnboardingJob::Welcome {
                 guild_id,
@@ -762,7 +825,6 @@ impl OnboardingRuntime {
                     now_ms / 1000,
                     &occurred_at,
                     row.as_ref(),
-                    lane_deadline,
                 )
                 .await
             }
@@ -789,7 +851,7 @@ impl OnboardingRuntime {
                     return Ok(());
                 }
                 let channel = self
-                    .first_postable(&config, &config.goodbye_channel_ids, Some(lane_deadline))
+                    .first_postable(&config, &config.goodbye_channel_ids, Some(LANE_WAIT_MAX))
                     .await?;
                 if let Some(GoodbyeEffect::Post {
                     channel_id,
@@ -802,10 +864,11 @@ impl OnboardingRuntime {
                     channel.as_deref(),
                     config.gates.dry_run,
                 ) {
+                    let mut lane_wait = LaneWait::up_to(LANE_WAIT_MAX);
                     loop {
                         let live = match member_id {
                             Some(id) => {
-                                self.member_document(guild_id, id, row.as_ref(), lane_deadline)
+                                self.member_document(guild_id, id, row.as_ref(), &mut lane_wait)
                                     .await?
                             }
                             None => None,
@@ -826,14 +889,16 @@ impl OnboardingRuntime {
                             .await;
                         drop(hold);
                         let Err(error) = sent else { break };
-                        self.after_failed_send(row.as_ref(), &error, lane_deadline)
+                        self.after_failed_send(row.as_ref(), &error, &mut lane_wait)
                             .await?;
                     }
                 }
                 Ok(())
             }
             OnboardingJob::Interaction(interaction) => {
-                self.interaction(&config, &interaction, &occurred_at).await
+                let mut committed = None;
+                self.interaction(&config, &interaction, &occurred_at, &mut committed)
+                    .await
             }
         }
     }
@@ -842,13 +907,13 @@ impl OnboardingRuntime {
         &self,
         config: &OnboardingConfig,
         channels: &[u64],
-        lane_deadline: Option<Instant>,
+        lane_wait: Option<Duration>,
     ) -> Result<Option<String>, RuntimeError> {
         if channels.is_empty() {
             return Ok(None);
         }
         let Some(access) =
-            MemberAccess::load_by(&self.executor, config.guild_id, self.bot_id, lane_deadline)
+            MemberAccess::load_by(&self.executor, config.guild_id, self.bot_id, lane_wait)
                 .await
                 .map_err(|_| RuntimeError::Discord)?
         else {
@@ -857,7 +922,7 @@ impl OnboardingRuntime {
         for channel in channels {
             let channel = channel.to_string();
             if access
-                .permits_by(&self.executor, &channel, true, lane_deadline)
+                .permits_by(&self.executor, &channel, true, lane_wait)
                 .await
                 .map_err(|_| RuntimeError::Discord)?
             {
@@ -875,9 +940,9 @@ impl OnboardingRuntime {
         guild_id: u64,
         member_id: u64,
         row: Option<&QueueRow>,
-        lane_deadline: Instant,
+        lane_wait: &mut LaneWait,
     ) -> Result<FreshRecipient, RuntimeError> {
-        self.member_document(guild_id, member_id, row, lane_deadline)
+        self.member_document(guild_id, member_id, row, lane_wait)
             .await?
             .map_or(Ok(FreshRecipient::Ineligible), |body| {
                 fresh_recipient(member_id, &body)
@@ -891,13 +956,16 @@ impl OnboardingRuntime {
         guild_id: u64,
         member_id: u64,
         row: Option<&QueueRow>,
-        lane_deadline: Instant,
+        lane_wait: &mut LaneWait,
     ) -> Result<Option<serde_json::Value>, RuntimeError> {
         let path = format!("/guilds/{guild_id}/members/{member_id}");
         loop {
             match self.executor.get_json_strict(&path).await {
-                Ok(body) => return Ok(body),
-                Err(error) if error.is_admission_blocked() && Instant::now() < lane_deadline => {
+                Ok(body) => {
+                    lane_wait.reset();
+                    return Ok(body);
+                }
+                Err(error) if error.is_admission_blocked() && lane_wait.may_retry() => {
                     if row.is_some_and(QueueRow::drain_over) {
                         return Err(RuntimeError::DrainOver);
                     }
@@ -966,7 +1034,7 @@ impl OnboardingRuntime {
         &self,
         row: Option<&QueueRow>,
         error: &DiscordError,
-        lane_deadline: Instant,
+        lane_wait: &mut LaneWait,
     ) -> Result<(), RuntimeError> {
         let busy = error.is_admission_blocked();
         if let Some(row) =
@@ -976,8 +1044,11 @@ impl OnboardingRuntime {
                 .await
                 .map_err(|_| RuntimeError::Store)?;
         }
-        if !busy || Instant::now() >= lane_deadline {
+        if !busy || !lane_wait.may_retry() {
             return Err(RuntimeError::Discord);
+        }
+        if row.is_some_and(QueueRow::drain_over) {
+            return Err(RuntimeError::DrainOver);
         }
         tokio::time::sleep(LANE_RETRY).await;
         Ok(())
@@ -990,7 +1061,6 @@ impl OnboardingRuntime {
         now_secs: i64,
         at: &str,
         row: Option<&QueueRow>,
-        lane_deadline: Instant,
     ) -> Result<(), RuntimeError> {
         if welcome_delivery_disabled(config) {
             return Ok(());
@@ -1008,17 +1078,18 @@ impl OnboardingRuntime {
             return Ok(());
         }
         let Some(channel) = self
-            .first_postable(config, welcome_channels(config), Some(lane_deadline))
+            .first_postable(config, welcome_channels(config), Some(LANE_WAIT_MAX))
             .await?
         else {
             return Ok(());
         };
+        let mut lane_wait = LaneWait::up_to(LANE_WAIT_MAX);
         loop {
             let FreshRecipient::Eligible {
                 roles,
                 joined_at_ms,
             } = self
-                .current_recipient(config.guild_id, member_id, row, lane_deadline)
+                .current_recipient(config.guild_id, member_id, row, &mut lane_wait)
                 .await?
             else {
                 return Ok(());
@@ -1074,7 +1145,7 @@ impl OnboardingRuntime {
                 .await;
             if let Err(error) = sent {
                 drop(guard);
-                self.after_failed_send(row, &error, lane_deadline).await?;
+                self.after_failed_send(row, &error, &mut lane_wait).await?;
                 continue;
             }
             return if config.gates.mode == OnboardingMode::Anchor {
@@ -1092,6 +1163,7 @@ impl OnboardingRuntime {
         config: &OnboardingConfig,
         interaction: &Interaction,
         at: &str,
+        committed: &mut Option<CommittedPickerRows>,
     ) -> Result<(), RuntimeError> {
         if component_id(interaction) == Some(START_BUTTON_ID) {
             return self.reopen_menu(config, interaction).await;
@@ -1157,18 +1229,29 @@ impl OnboardingRuntime {
         let keys: Vec<_> = values.iter().map(String::as_str).collect();
         let processed = tokio::time::timeout(
             Duration::from_secs(20),
-            self.process_selection(config, interaction, handler, &keys, user.id.get(), at),
+            self.process_selection(
+                Selection {
+                    config,
+                    interaction,
+                    handler,
+                    keys: &keys,
+                    member_id: user.id.get(),
+                    at,
+                },
+                committed,
+            ),
         )
         .await
         .unwrap_or(Err(RuntimeError::Discord));
         // The answer may have to wait for the send lane, so it is not part of that limit.
         let (result, answer_failed) = match processed {
-            Ok(selection) => (
-                self.reply(interaction, &selection.reply)
-                    .await
-                    .map(|()| selection.finished),
-                true,
-            ),
+            Ok(selection) => match self.reply(interaction, &selection.reply).await {
+                Ok(()) => {
+                    *committed = None;
+                    (Ok(selection.finished), true)
+                }
+                Err(error) => (Err(error), true),
+            },
             Err(error) => (Err(error), false),
         };
         if let Err(error) = result {
@@ -1190,6 +1273,7 @@ impl OnboardingRuntime {
                     "could not retract picker rows after a failed reply"
                 );
             }
+            *committed = None;
             if matches!(error, RuntimeError::LaneHeld) {
                 return Err(error);
             }
@@ -1204,7 +1288,12 @@ impl OnboardingRuntime {
                 // The failed answer may hold the lane itself. It is a failure of its own,
                 // so do not wait for that.
                 return self
-                    .reply_by(interaction, content, Instant::now())
+                    .executor
+                    .edit_interaction_response_with_blocked_retry(
+                        interaction.application_id.get(),
+                        &interaction.token,
+                        content,
+                    )
                     .await
                     .map_err(|_| RuntimeError::Discord);
             }
@@ -1218,7 +1307,7 @@ impl OnboardingRuntime {
 
     async fn start_member_roles(&self, member_id: u64) -> Result<Vec<String>, &'static str> {
         match self
-            .current_recipient(self.guild_id, member_id, None, Instant::now())
+            .current_recipient(self.guild_id, member_id, None, &mut LaneWait::none())
             .await
         {
             Ok(FreshRecipient::Eligible { roles, .. }) => Ok(roles),
@@ -1340,13 +1429,17 @@ impl OnboardingRuntime {
 
     async fn process_selection(
         &self,
-        config: &OnboardingConfig,
-        interaction: &Interaction,
-        handler: ComponentHandler,
-        keys: &[&str],
-        member_id: u64,
-        at: &str,
+        selection: Selection<'_>,
+        committed: &mut Option<CommittedPickerRows>,
     ) -> Result<ProcessedSelection, RuntimeError> {
+        let Selection {
+            config,
+            interaction,
+            handler,
+            keys,
+            member_id,
+            at,
+        } = selection;
         let guild = config.guild_id.to_string();
         let member = member_id.to_string();
         if handler == ComponentHandler::SessionPicker {
@@ -1390,6 +1483,11 @@ impl OnboardingRuntime {
                 )
                 .await
                 .map_err(|_| RuntimeError::Store)?;
+                *committed = Some(CommittedPickerRows {
+                    guild_id: guild.clone(),
+                    member_id: member.clone(),
+                    occurred_at: at.to_owned(),
+                });
                 transaction
                     .commit()
                     .await
@@ -1460,6 +1558,7 @@ impl OnboardingRuntime {
                         },
                         &applied,
                         &writes[index..],
+                        committed,
                     )
                     .await
                     .map(ProcessedSelection::unfinished);
@@ -1517,6 +1616,11 @@ impl OnboardingRuntime {
         record_game_selection_in_transaction(&mut lock, &guild, &member, &selected, &plan, at)
             .await
             .map_err(|_| RuntimeError::Store)?;
+        *committed = Some(CommittedPickerRows {
+            guild_id: guild.clone(),
+            member_id: member.clone(),
+            occurred_at: at.to_owned(),
+        });
         lock.commit().await.map_err(|_| RuntimeError::Store)?;
         Ok(ProcessedSelection {
             reply,
@@ -1696,6 +1800,7 @@ impl OnboardingRuntime {
         target: GameSelectionTarget<'_>,
         applied: &[(&str, bool)],
         pending: &[(&str, bool)],
+        committed: &mut Option<CommittedPickerRows>,
     ) -> Result<String, RuntimeError> {
         if applied.is_empty() {
             return Err(RuntimeError::Role);
@@ -1716,6 +1821,13 @@ impl OnboardingRuntime {
         )
         .await
         .map_err(|_| RuntimeError::Store)?;
+        if !applied_keys.is_empty() {
+            *committed = Some(CommittedPickerRows {
+                guild_id: target.guild.to_owned(),
+                member_id: target.member.to_owned(),
+                occurred_at: target.at.to_owned(),
+            });
+        }
         lock.commit().await.map_err(|_| RuntimeError::Store)?;
         let labels = |writes: &[(&str, bool)]| {
             writes
@@ -1730,24 +1842,15 @@ impl OnboardingRuntime {
     }
 
     async fn reply(&self, interaction: &Interaction, content: &str) -> Result<(), RuntimeError> {
-        self.reply_by(interaction, content, Instant::now() + LANE_WAIT_MAX)
-            .await
-    }
-
-    async fn reply_by(
-        &self,
-        interaction: &Interaction,
-        content: &str,
-        lane_deadline: Instant,
-    ) -> Result<(), RuntimeError> {
-        once_lane_is_free(lane_deadline, || {
-            self.executor.edit_interaction_response_with_blocked_retry(
+        self.executor
+            .edit_interaction_response_waiting_until(
                 interaction.application_id.get(),
                 &interaction.token,
                 content,
+                Instant::now() + LANE_WAIT_MAX,
             )
-        })
-        .await
+            .await
+            .map_err(answer_error)
     }
 
     /// [`Self::reply`] without a confirmed acknowledgement. `false` if Discord never took
@@ -1758,24 +1861,14 @@ impl OnboardingRuntime {
         interaction: &Interaction,
         content: &str,
     ) -> Result<bool, RuntimeError> {
-        tokio::time::timeout(
-            ANSWER_ROUND_MAX,
-            self.executor
-                .edit_unconfirmed_interaction_response_with_blocked_retry(
-                    interaction.application_id.get(),
-                    &interaction.token,
-                    content,
-                ),
-        )
-        .await
-        .map_err(|_| RuntimeError::Discord)?
-        .map_err(|error| {
-            if error.is_admission_blocked() {
-                RuntimeError::LaneHeld
-            } else {
-                RuntimeError::Discord
-            }
-        })
+        self.executor
+            .edit_unconfirmed_interaction_response_with_blocked_retry(
+                interaction.application_id.get(),
+                &interaction.token,
+                content,
+            )
+            .await
+            .map_err(answer_error)
     }
 
     async fn reply_with_menu(
@@ -1784,37 +1877,34 @@ impl OnboardingRuntime {
         content: &str,
         components: &[twilight_model::channel::message::Component],
     ) -> Result<(), RuntimeError> {
-        once_lane_is_free(Instant::now() + LANE_WAIT_MAX, || {
-            self.executor
-                .edit_interaction_response_with_components_and_blocked_retry(
-                    interaction.application_id.get(),
-                    &interaction.token,
-                    content,
-                    components,
-                )
-        })
-        .await
+        self.executor
+            .edit_interaction_response_with_components_waiting_until(
+                interaction.application_id.get(),
+                &interaction.token,
+                content,
+                components,
+                Instant::now() + LANE_WAIT_MAX,
+            )
+            .await
+            .map_err(answer_error)
     }
 }
 
-/// Repeat `send` until `lane_deadline` while the send lane refuses it. A refused attempt
-/// never reached Discord, so the answer still goes out once at most.
-async fn once_lane_is_free<F, Fut>(lane_deadline: Instant, send: F) -> Result<(), RuntimeError>
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<(), DiscordError>>,
-{
-    loop {
-        match tokio::time::timeout(ANSWER_ROUND_MAX, send()).await {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) if error.is_admission_blocked() => {
-                if Instant::now() >= lane_deadline {
-                    return Err(RuntimeError::LaneHeld);
-                }
-            }
-            _ => return Err(RuntimeError::Discord),
-        }
+fn answer_error(error: DiscordError) -> RuntimeError {
+    if error.is_admission_blocked() {
+        RuntimeError::LaneHeld
+    } else {
+        RuntimeError::Discord
     }
+}
+
+struct Selection<'a> {
+    config: &'a OnboardingConfig,
+    interaction: &'a Interaction,
+    handler: ComponentHandler,
+    keys: &'a [&'a str],
+    member_id: u64,
+    at: &'a str,
 }
 
 /// A selection that is processed, but not answered yet.

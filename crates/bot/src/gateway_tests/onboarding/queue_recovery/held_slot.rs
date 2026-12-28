@@ -326,3 +326,113 @@ async fn onboarding_queue_menu_that_gets_the_slot_late_keeps_its_time() {
 async fn onboarding_queue_text_that_gets_the_slot_late_keeps_its_time() {
     answer_that_gets_the_slot_late("no such picker").await;
 }
+
+/// A concurrent server lookup lets the edit wait out a cooldown past the old eight-second
+/// round limit without dropping an admitted reply or leaving the send slot occupied.
+#[tokio::test]
+async fn onboarding_queue_answer_keeps_its_time_after_a_lookup_cooldown() {
+    let slow = receipt().delayed(Duration::from_secs(3));
+    let slot = Slot::new(ScriptedResponse::status(204), slow).await;
+    let result = bounded(async {
+        let runtime = slot.runtime(slot.admission());
+        let packet = reopen(3, CONFIRMED, MEMBER, "other");
+        let interaction = serde_json::from_value(packet["d"].clone()).unwrap();
+        assert!(
+            runtime
+                .acknowledge(&interaction, tokio::time::Instant::now())
+                .await
+        );
+        let claims = SlowClaims(slot.admission(), Duration::from_millis(300));
+        let lookup = ActionExecutor::with_admission(
+            TOKEN.into(),
+            Some(slot.bench.mock.origin()),
+            Arc::new(claims),
+        )
+        .unwrap();
+        slot.admission()
+            .extend(SendCooldown::FiniteMs(6000))
+            .await
+            .unwrap();
+        let (_, answered) = tokio::join!(
+            biased;
+            lookup.server_page(),
+            runtime.handle_acknowledged(&interaction, RECEIPT_AT)
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(answered.is_ok(), "{answered:?}");
+        assert_eq!(slot.sent(CONFIRMED), (1, 1));
+        assert!(slot.admission().admit().await.is_ok());
+    })
+    .await;
+    slot.bench.finish(result).await;
+}
+
+/// A gateway generation change that interrupts a confirmed choice while its reply waits
+/// for the send slot must retract the committed routing record.
+#[tokio::test]
+async fn onboarding_queue_interrupted_choice_retracts_its_routing_record() {
+    let slot = Slot::new(receipt(), receipt()).await;
+    let bench = &slot.bench;
+    let result = bounded(async {
+        let claims = SlowClaims(slot.admission(), Duration::from_millis(300));
+        let (ws, mut runner) = bench.start_with(slot.runtime(claims)).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+        ws.send(choice(3, CONFIRMED, MEMBER)).await;
+        while bench.recorded(EVENT_CHANNEL_ROUTED).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        slot.admission()
+            .extend(SendCooldown::FiniteMs(6000))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        ws.send(json!({"op": 9, "d": true})).await;
+        assert_eq!(
+            slot.settled(&mut runner, 3).await,
+            ("interrupted".into(), 1)
+        );
+        assert_eq!(slot.sent(CONFIRMED), (1, 0));
+        assert!(
+            bench.recorded(EVENT_CHANNEL_ROUTED).await.is_empty(),
+            "interrupted without a reply"
+        );
+        runner.stop().await;
+    })
+    .await;
+    slot.bench.finish(result).await;
+}
+
+/// A welcome whose reads took more than two seconds before a failed acknowledgement held
+/// the send slot still waits out the full lease instead of stopping the gateway.
+#[tokio::test]
+async fn onboarding_queue_welcome_outlasts_a_slot_taken_after_slow_reads() {
+    let slot = Slot::new(ScriptedResponse::status(500), receipt()).await;
+    let bench = &slot.bench;
+    let result = bounded_by(Duration::from_secs(85), async {
+        bench.world().read_delay = Duration::from_secs(4);
+        let (ws, mut runner) = slot.start().await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+        ws.send(join(3, MEMBER, JOINED_AT)).await;
+        wait_request(
+            &bench.mock,
+            "GET",
+            &format!("/api/v10/guilds/{}/members/{MEMBER}", server()),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        ws.send(choice(4, UNCONFIRMED, MEMBER + 1)).await;
+        assert_eq!(
+            slot.settled(&mut runner, 4).await,
+            ("interrupted".into(), 1)
+        );
+        assert_eq!(slot.sent(UNCONFIRMED), (1, 0));
+        assert!(slot.held().await);
+        assert_eq!(slot.settled(&mut runner, 3).await, ("completed".into(), 1));
+        assert_eq!(bench.welcomed(), vec![MEMBER]);
+        runner.stop().await;
+    })
+    .await;
+    slot.bench.finish(result).await;
+}

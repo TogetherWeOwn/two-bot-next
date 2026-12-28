@@ -2676,14 +2676,15 @@ impl ActionExecutor {
     }
 
     /// [`Self::get_json_checked`] that keeps trying while another request holds
-    /// the send lane, and gives up at `lane_deadline`. A refused attempt never
-    /// reached the wire. `None` counts a busy lane like any other failed attempt.
+    /// the send lane, waiting up to `lane_wait` from the first refusal. A
+    /// refused attempt never reached the wire. `None` counts a busy lane like
+    /// any other failed attempt.
     pub async fn get_json_checked_by(
         &self,
         path: &str,
-        lane_deadline: Option<Instant>,
+        lane_wait: Option<Duration>,
     ) -> Result<Option<serde_json::Value>, String> {
-        self.read_json(path, true, true, lane_deadline).await
+        self.read_json(path, true, true, lane_wait).await
     }
 
     /// Membership evidence is bounded by the successful attempt's request
@@ -2831,11 +2832,12 @@ impl ActionExecutor {
         path: &str,
         checked: bool,
         backfill_wait: bool,
-        lane_deadline: Option<Instant>,
+        lane_wait: Option<Duration>,
     ) -> Result<Option<serde_json::Value>, String> {
         let route = raw_get_route(path)?;
         let mut attempt: u32 = 0;
         let mut admitted_retry = false;
+        let mut lane_deadline: Option<Instant> = None;
         loop {
             let request = Request::from_route(&route);
             if admitted_retry {
@@ -2849,10 +2851,21 @@ impl ActionExecutor {
             }
             admitted_retry = false;
             let (res, global) = match self.send_admitted_in_turn(&request).await {
-                Ok(r) => r,
+                Ok(r) => {
+                    lane_deadline = None;
+                    r
+                }
                 Err(detail) => {
-                    let wait_ms = match lane_deadline.filter(|_| detail.is_admission_blocked()) {
-                        Some(deadline) if Instant::now() < deadline => BLOCKED_RETRY_SLEEP_MS,
+                    let wait_ms = match lane_wait.filter(|_| detail.is_admission_blocked()) {
+                        Some(max_wait) => {
+                            let now = Instant::now();
+                            let deadline = *lane_deadline.get_or_insert_with(|| now + max_wait);
+                            if now < deadline {
+                                BLOCKED_RETRY_SLEEP_MS
+                            } else {
+                                return Err(detail.to_string());
+                            }
+                        }
                         None if attempt < MAX_HTTP_TRIES - 1 => {
                             let wait_ms = backoff_ms(attempt);
                             attempt += 1;
@@ -4919,9 +4932,7 @@ impl ActionExecutor {
                 .allowed_mentions(Some(&mentions)),
         )?;
         let req = Self::explicit_mentions(req, &mentions)?;
-        let mut res = self
-            .call_once_raw_lane_for(&req, &[200], None, self.inner.moderation_timeout)
-            .await?;
+        let mut res = self.call_once_raw(req, &[200]).await?;
         mutation_receipt_id(&res.body)?;
         res.complete().await;
         Ok(())
@@ -4943,6 +4954,28 @@ impl ActionExecutor {
                 .await
         })
         .await
+    }
+
+    /// [`Self::edit_interaction_response_with_blocked_retry`] that keeps
+    /// trying pre-wire admission refusals until `deadline`. An attempt
+    /// admitted before `deadline` keeps its full wire timeout so it is not
+    /// cut off mid-flight; one admitted at or after `deadline` releases its
+    /// permit unused.
+    pub async fn edit_interaction_response_waiting_until(
+        &self,
+        application_id: u64,
+        interaction_token: &str,
+        content: &str,
+        deadline: Instant,
+    ) -> Result<(), DiscordError> {
+        let bounded = self.starting_by(deadline);
+        bounded
+            .retry_admission_blocked_before(
+                deadline,
+                Duration::from_millis(BLOCKED_RETRY_SLEEP_MS),
+                |_| bounded.edit_interaction_response(application_id, interaction_token, content),
+            )
+            .await
     }
 
     /// [`Self::edit_interaction_response_with_blocked_retry`] for an interaction whose
@@ -5051,6 +5084,35 @@ impl ActionExecutor {
             )
         })
         .await
+    }
+
+    /// [`Self::edit_interaction_response_with_components_and_blocked_retry`]
+    /// that keeps trying pre-wire admission refusals until `deadline`. An
+    /// attempt admitted before `deadline` keeps its full wire timeout; one
+    /// admitted at or after `deadline` releases its permit unused.
+    pub async fn edit_interaction_response_with_components_waiting_until(
+        &self,
+        application_id: u64,
+        interaction_token: &str,
+        content: &str,
+        components: &[twilight_model::channel::message::Component],
+        deadline: Instant,
+    ) -> Result<(), DiscordError> {
+        let bounded = self.starting_by(deadline);
+        bounded
+            .retry_admission_blocked_before(
+                deadline,
+                Duration::from_millis(BLOCKED_RETRY_SLEEP_MS),
+                |_| {
+                    bounded.edit_interaction_response_with_components(
+                        application_id,
+                        interaction_token,
+                        content,
+                        components,
+                    )
+                },
+            )
+            .await
     }
 
     /// [`Self::edit_interaction_response_without_mention_neutralization`] with
