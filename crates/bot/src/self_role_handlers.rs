@@ -123,6 +123,8 @@ pub(crate) struct SelfRoleService {
     panels: Vec<SelfRolePanel>,
     dry_run: bool,
     recovery_cursor: AtomicUsize,
+    /// Timestamp of the newest reaction order; see [`Self::reaction_order_ms`].
+    last_reaction_ms: Mutex<u64>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
     live_override: Mutex<Option<LiveSettings>>,
@@ -148,6 +150,7 @@ impl SelfRoleService {
             panels: gates.panels,
             dry_run: gates.dry_run,
             recovery_cursor: AtomicUsize::new(0),
+            last_reaction_ms: Mutex::new(0),
             live_override: Mutex::new(None),
         })
     }
@@ -396,6 +399,15 @@ impl SelfRoleService {
         }
     }
 
+    /// `now`, or the first later millisecond that no reaction has used. Reactions
+    /// have no ID from Discord, so two in one millisecond would sort by chance and
+    /// a single-choice panel could refuse the later one as superseded.
+    fn reaction_order_ms(&self, now: u64) -> u64 {
+        let mut last = self.last_reaction_ms.lock().expect("reaction order");
+        *last = now.max(last.saturating_add(1));
+        *last
+    }
+
     /// Mint one delivery identity/order BEFORE detached gateway work. Reaction
     /// remove has no member; neither path trusts cached roles for authorization.
     pub fn reaction_input(
@@ -424,7 +436,7 @@ impl SelfRoleService {
         };
         let option_key = reaction_option_key(panel, emoji_id.as_deref(), emoji_name)?;
         let event_id = format!("reaction:{}", new_id());
-        let now = two_bot_core::funnel::now_millis_for_test().max(0) as u64;
+        let now = self.reaction_order_ms(two_bot_core::funnel::now_millis_for_test().max(0) as u64);
         let request = SelfRoleRequest {
             event_order: event_order_for_event_id(&event_id, now),
             event_id,

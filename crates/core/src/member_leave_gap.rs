@@ -128,7 +128,7 @@ pub struct LeaveGap {
 pub struct ClassifyResult {
     /// Join-without-leave members confirmed gone, one entry each with fills.
     pub gaps: Vec<LeaveGap>,
-    /// Join-without-leave members still on the roster: correct, not a gap.
+    /// Joined members on the roster, also after a recorded leave: not a gap.
     pub present: usize,
     /// Off-roster members with at least one leave row: already resolved.
     pub resolved: usize,
@@ -251,12 +251,13 @@ pub fn classify_leave_gaps(
 
     for ((guild_id, member_id), (_, at)) in joins_by_member {
         let key = (guild_id, member_id);
-        if left_members.contains(&key) {
-            result.resolved += 1;
-            continue;
-        }
+        // The roster is current. A leave row only says they left once.
         if on_roster.contains(&key) {
             result.present += 1;
+            continue;
+        }
+        if left_members.contains(&key) {
+            result.resolved += 1;
             continue;
         }
         let mut times = at;
@@ -419,6 +420,48 @@ mod tests {
         assert!(r.gaps.is_empty());
         assert_eq!(r.present, 1);
         assert_eq!(r.resolved, 1);
+    }
+
+    /// Every history of up to 4 joins and leaves, for a member who is here now and one who is not.
+    #[test]
+    fn leave_report_never_counts_a_present_member_as_gone() {
+        // Neither row proves that the member is in this guild.
+        let unknown = [
+            on_roster(None),
+            GapRosterMember {
+                guild_id: 2,
+                member_id: Some(1),
+            },
+        ];
+        for length in 1..=4 {
+            for history in 0..1_u32 << length {
+                let joined = |minute: u32| history & (1 << minute) != 0;
+                let at = |minute: u32| format!("2026-01-01T00:0{minute}:00.000Z");
+                let joins: Vec<_> = (0..length)
+                    .filter(|&minute| joined(minute))
+                    .map(|minute| join(Some(1), &at(minute)))
+                    .collect();
+                let leaves: Vec<_> = (0..length)
+                    .filter(|&minute| !joined(minute))
+                    .map(|minute| leave(Some(1), &at(minute)))
+                    .collect();
+                let known = usize::from(!joins.is_empty());
+                for here in [true, false] {
+                    let mut roster = unknown.to_vec();
+                    if here {
+                        roster.push(on_roster(Some(1)));
+                    }
+                    let r = classify_leave_gaps(&joins, &leaves, &roster, None, &[]);
+                    let trace: Vec<_> = (0..length).map(joined).collect();
+                    let case = format!("joined {trace:?}, here now {here}: {r:?}");
+                    assert_eq!(r.present, if here { known } else { 0 }, "{case}");
+                    assert_eq!(r.present + r.resolved + r.gaps.len(), known, "{case}");
+                    if !here && !joined(length - 1) {
+                        assert_eq!(r.resolved, known, "stayed away, {case}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

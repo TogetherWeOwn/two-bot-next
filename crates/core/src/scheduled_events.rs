@@ -27,6 +27,8 @@
 //! than publishing "no events" as a transport error — including leaving it at
 //! zero rows. A successful empty response *does* delete the last event.
 
+use crate::temporal::Moment;
+
 /// Poll cadence (legacy `SCHEDULED_EVENTS_INTERVAL_MS`).
 pub const SCHEDULED_EVENTS_INTERVAL_MS: u64 = 10 * 60 * 1000;
 
@@ -168,21 +170,21 @@ pub fn normalize_event(raw: &RawScheduledEvent) -> Option<ScheduledEvent> {
     {
         return None;
     }
-    let start_millis = timestamp_millis(start)?;
+    let start = Moment::parse(start)?;
     let ends_at = match raw.scheduled_end_time.as_deref() {
         None => None,
         Some(end) => {
-            let end_millis = timestamp_millis(end)?;
-            if end_millis < start_millis {
+            let end = Moment::parse(end)?;
+            if end < start {
                 return None;
             }
-            Some(crate::funnel::format_iso_millis(end_millis))
+            Some(end.floor_iso_millis())
         }
     };
     Some(ScheduledEvent {
         id: id.to_owned(),
         name: name.to_owned(),
-        starts_at: crate::funnel::format_iso_millis(start_millis),
+        starts_at: start.floor_iso_millis(),
         ends_at,
         channel_id: raw.channel_id.clone(),
         description: raw.description.clone(),
@@ -212,19 +214,9 @@ pub fn normalize_events(raw: &[RawScheduledEvent]) -> Option<Vec<ScheduledEvent>
     Some(events)
 }
 
-/// Parse the complete RFC 3339 instant fallibly into UTC epoch millis (the
-/// input of the legacy `new Date(s).toISOString()` renderer). Malformed
-/// timestamps must reject the whole response, not panic or silently ignore
-/// trailing input.
-/// Source: <https://docs.rs/time/0.3.55/time/format_description/well_known/struct.Rfc3339.html>
-fn timestamp_millis(s: &str) -> Option<i64> {
-    let instant =
-        time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
-    i64::try_from(instant.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
-}
-
 #[cfg(test)]
 mod tests {
+    mod bug_e782b4d7;
     use super::*;
 
     fn raw(id: &str, name: &str, start: &str, status: i64) -> RawScheduledEvent {
