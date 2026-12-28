@@ -164,6 +164,16 @@ impl<W: SequenceWatermark> LiveGateway<W> {
         }
     }
 
+    /// Discord refused the member list of this nonce and takes the same request
+    /// again at `asked_again`. Keep collecting the baseline until its answer.
+    pub fn postpone_member_list(&mut self, nonce: &str, asked_again: Instant) {
+        if let Some(intake) = &mut self.0 {
+            if intake.join.awaits(nonce) {
+                intake.pending_until = Some(asked_again + BASELINE_TIMEOUT);
+            }
+        }
+    }
+
     /// Called by the shard owner for each accepted dispatch in receive order.
     pub async fn receive(
         &mut self,

@@ -817,8 +817,8 @@ impl LfgInteractions {
         post: &LfgPost,
         now: time::OffsetDateTime,
     ) -> Result<bool, LfgError> {
-        // The candidate scan already filtered to pending, due rows; re-check
-        // under the held runtime lock so a concurrent repair cannot double-PATCH.
+        // Freeing seats can arm a refresh after the scan. Check pending state
+        // and backoff under the runtime lock before editing.
         let state = store::get_lfg_close_refresh(&self.pool, guild_id, &post.id).await?;
         let eligible =
             state.is_some_and(|state| state.pending && state.next_at.is_none_or(|due| due <= now));

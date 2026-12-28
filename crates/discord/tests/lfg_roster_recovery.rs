@@ -2,8 +2,8 @@
 //! What a member sees on an open LFG post when the bot stops between saving a
 //! join or leave and showing it. The two sweeps kill a real process at every
 //! save and every Discord change (`support/crash.rs`). The other tests start
-//! from the saved state such a kill leaves. The last two are about members who
-//! leave the server. Discord is always a fake.
+//! from the saved state such a kill leaves. The last three cover members
+//! who leave the server. Discord is always a fake.
 
 use std::sync::{
     atomic::{AtomicU16, Ordering},
