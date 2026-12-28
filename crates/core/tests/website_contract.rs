@@ -29,8 +29,8 @@ use sqlx::{Pool, Postgres};
 use two_bot_core::{
     apply_web_contract, build_community_snapshot, match_rank_roles, normalize_events,
     read_raid_windows, replace_events, upsert_event, write_counter, write_rank_snapshot,
-    EventStatus, JobGate, RankKey, RankRole, RawScheduledEvent, RosterMember, ScheduledEvent,
-    WebsiteStoreError, WEB_CONTRACT_VERSION, WEB_CONTRACT_VIEWS,
+    CommunitySnapshot, EventStatus, JobGate, Observed, RankKey, RankRole, RawScheduledEvent,
+    RosterMember, ScheduledEvent, WebsiteStoreError, WEB_CONTRACT_VERSION, WEB_CONTRACT_VIEWS,
 };
 use two_bot_testsupport::{guard_database_url, TestDatabase};
 
@@ -46,6 +46,32 @@ mod rank_order;
 
 const GUILD: &str = "326474832151838730";
 const OBSERVED_AT: &str = "2026-08-25T20:00:00.000Z";
+
+/// Publish a count that was read at `at`.
+async fn count(
+    pool: &Pool<Postgres>,
+    guild: &str,
+    at: &str,
+    humans: i32,
+) -> Result<(), WebsiteStoreError> {
+    write_counter(pool, guild, &Observed::at_for_test(at, humans), at).await
+}
+
+/// Publish ranks that were read at `at`.
+async fn rank(
+    pool: &Pool<Postgres>,
+    guild: &str,
+    at: &str,
+    snapshot: &CommunitySnapshot,
+) -> Result<(), WebsiteStoreError> {
+    write_rank_snapshot(
+        pool,
+        guild,
+        &Observed::at_for_test(at, snapshot.clone()),
+        at,
+    )
+    .await
+}
 
 async fn connect() -> TestDatabase {
     let url = std::env::var("TWO_TEST_DATABASE_URL")
@@ -240,10 +266,10 @@ async fn counter_tick_rolls_back_both_upserts_when_metadata_pin_fails() {
     let fixture = connect().await;
     let pool = fixture.pool();
     let rejected_guild = "rejected-guild";
-    write_counter(pool, rejected_guild, OBSERVED_AT, 4)
+    count(pool, rejected_guild, OBSERVED_AT, 4)
         .await
         .expect("seed both counter rows");
-    write_counter(pool, GUILD, OBSERVED_AT, 2)
+    count(pool, GUILD, OBSERVED_AT, 2)
         .await
         .expect("pin metadata to another guild");
     sqlx::query(
@@ -254,9 +280,12 @@ async fn counter_tick_rolls_back_both_upserts_when_metadata_pin_fails() {
     .await
     .expect("reject the next metadata pin");
 
-    let error = write_counter(pool, rejected_guild, "2026-08-25T20:01:00.000Z", 9)
+    let error = count(pool, rejected_guild, "2026-08-25T20:01:00.000Z", 9)
         .await
         .expect_err("failed metadata pin rejects the whole write");
+    let WebsiteStoreError::Db(error) = error else {
+        panic!("expected a database error, got {error}");
+    };
     assert_eq!(
         error.as_database_error().and_then(|err| err.constraint()),
         Some("test_counter_pin"),
@@ -319,7 +348,7 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
 
     let gate = JobGate::default();
     let _guard = gate.try_acquire().expect("acquire");
-    write_rank_snapshot(&pool, GUILD, OBSERVED_AT, &snapshot)
+    rank(&pool, GUILD, OBSERVED_AT, &snapshot)
         .await
         .expect("write rank snapshot");
 
@@ -380,7 +409,7 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
         "stale snapshot ages out"
     );
     let fresh_at = future_iso(0);
-    write_rank_snapshot(&pool, GUILD, &fresh_at, &snapshot)
+    rank(&pool, GUILD, &fresh_at, &snapshot)
         .await
         .expect("fresh rank write");
     let rank_view: Vec<(String, Option<i32>)> =
@@ -469,7 +498,7 @@ async fn more_ranked_members_than_humans_is_a_finding_and_writes_nothing() {
     let mut snapshot = build_community_snapshot(&members, &matched, &windows).expect("snapshot");
     snapshot.ranked_member_count = 2;
 
-    let err = write_rank_snapshot(&pool, GUILD, OBSERVED_AT, &snapshot)
+    let err = rank(&pool, GUILD, OBSERVED_AT, &snapshot)
         .await
         .expect_err("impossible counts refused");
     assert!(matches!(

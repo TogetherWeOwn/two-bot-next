@@ -1,6 +1,6 @@
 //! A rank tick writes only the member ranks that changed (#3515).
 
-use two_bot_core::{CommunitySnapshot, MemberRank};
+use two_bot_core::MemberRank;
 
 use super::*;
 
@@ -25,7 +25,7 @@ fn snapshot(ranks: &[(&str, Option<RankKey>)]) -> CommunitySnapshot {
 }
 
 async fn tick(pool: &Pool<Postgres>, guild: &str, at: &str, ranks: &[(&str, Option<RankKey>)]) {
-    write_rank_snapshot(pool, guild, at, &snapshot(ranks))
+    rank(pool, guild, at, &snapshot(ranks))
         .await
         .expect("write rank snapshot");
 }

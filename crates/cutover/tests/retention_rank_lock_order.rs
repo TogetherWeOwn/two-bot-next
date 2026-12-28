@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use sqlx::PgPool;
-use two_bot_core::{write_rank_snapshot, CommunitySnapshot, MemberRank, RankKey};
+use two_bot_core::{write_rank_snapshot, CommunitySnapshot, MemberRank, Observed, RankKey};
 use two_bot_cutover::retention::{run_retention, RetentionMode};
 use two_bot_testsupport::TestDatabase;
 
@@ -82,7 +82,9 @@ async fn the_rank_job_and_the_retention_pass_never_deadlock() {
             let start_rank = || {
                 let (pool, snapshot) = (pool.clone(), snapshot.clone());
                 tokio::spawn(async move {
-                    write_rank_snapshot(&pool, GUILD, "2026-12-23T00:00:00.000Z", &snapshot).await
+                    let at = "2026-12-23T00:00:00.000Z";
+                    write_rank_snapshot(&pool, GUILD, &Observed::at_for_test(at, snapshot), at)
+                        .await
                 })
             };
             let start_retention = || {

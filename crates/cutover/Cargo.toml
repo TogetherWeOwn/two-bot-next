@@ -104,6 +104,7 @@ url = { workspace = true }
 libc = "0.2.189"
 
 [dev-dependencies]
+two-bot-core = { version = "0.4.0", path = "../core", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 # `db` for the scheduled-message retry functions.
 two-bot-discord = { version = "0.4.0", path = "../discord", features = ["db"] }

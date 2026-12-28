@@ -326,7 +326,11 @@ async fn publish(fx: &Fixture, reader: &PgPool) -> TestResult {
     )
     .expect("complete snapshot");
     let runtime = role_pool(fx, "two_bot_runtime").await?;
-    two_bot_core::write_rank_snapshot(&runtime, GUILD, &two_bot_core::now_iso(), &snapshot).await?;
+    {
+        let now = two_bot_core::now_iso();
+        let reading = two_bot_core::Observed::at_for_test(&now, snapshot);
+        two_bot_core::write_rank_snapshot(&runtime, GUILD, &reading, &now).await?;
+    }
     runtime.close().await;
     assert_eq!(
         cards(reader).await?,

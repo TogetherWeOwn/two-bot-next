@@ -14,7 +14,7 @@
 use two_bot_core::ScheduledEventsSkip;
 
 #[cfg(feature = "db")]
-use two_bot_core::{replace_events, write_counter, EventStatus, ScheduledEvent};
+use two_bot_core::{replace_events, write_counter, EventStatus, Observed, ScheduledEvent};
 #[cfg(feature = "db")]
 use two_bot_testsupport::TestDatabase;
 
@@ -113,7 +113,7 @@ async fn replace_events_reports_stale_only_for_strictly_older_snapshots() {
         None
     );
     assert_eq!(claim_epoch(db.pool(), GUILD).await.as_deref(), Some(T2));
-    write_counter(db.pool(), OTHER_GUILD, T0, 7)
+    write_counter(db.pool(), OTHER_GUILD, &Observed::at_for_test(T0, 7), T0)
         .await
         .expect("pin contract to other guild");
     assert_eq!(
@@ -186,7 +186,7 @@ async fn replace_events_reports_stale_only_for_strictly_older_snapshots() {
             .expect("equal-stamp deletion commits"),
         None
     );
-    write_counter(db.pool(), OTHER_GUILD, T0, 7)
+    write_counter(db.pool(), OTHER_GUILD, &Observed::at_for_test(T0, 7), T0)
         .await
         .expect("pin contract to other guild again");
     assert_eq!(

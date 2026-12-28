@@ -19,11 +19,10 @@ use two_bot_core::{
     diagnose_rank_roles,
     event_reminder_store::EventStart,
     format_iso_millis, match_rank_roles, normalize_events, now_iso, read_raid_windows,
-    replace_events,
-    website_store::write_rank_snapshot_at,
-    write_counter, Config, EventStatus, JobGate, RankKey, RankRole, RankRungProblem,
-    RawScheduledEvent, RosterMember, ScheduledEvent, ScheduledEventsSkip, WebsiteStoreError,
-    LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
+    replace_events, write_counter, write_rank_snapshot, Config, EventStatus, JobGate, Observed,
+    RankKey, RankRole, RankRungProblem, RawScheduledEvent, RosterMember, ScheduledEvent,
+    ScheduledEventsSkip, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS,
+    SCHEDULED_EVENTS_INTERVAL_MS,
 };
 use two_bot_discord::executor::{ActionExecutor, DiscordError};
 use two_bot_discord::internal_events::canonical_snowflake;
@@ -200,10 +199,8 @@ pub(crate) const ROSTER_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 
 pub(crate) struct CounterRoster {
     pub(crate) guild: String,
     pub(crate) started_at: Instant,
-    /// Ordering stamp for ranks. Reusing the roster must not advance it.
-    pub(crate) observed_at: String,
     pub(crate) generation: u64,
-    pub(crate) members: Vec<RosterMember>,
+    pub(crate) members: Observed<Vec<RosterMember>>,
 }
 
 impl CounterRoster {
@@ -343,46 +340,45 @@ impl Default for ObservationLane {
 /// during the scan leaves the result stale. `None`: truncated at the budget.
 async fn scan_roster(
     kind: Kind,
-    tick_started_at: String,
     rest: &ActionExecutor,
     guild: &str,
     lane: &ObservationLane,
 ) -> Result<Option<CounterRoster>, ErrorClass> {
     let generation = lane.watch.generation();
-    let mut started_at = None;
-    let mut after = 0;
-    let mut members = Vec::new();
-    for _ in 0..BOT_FLOOR_MAX_PAGES {
-        let path = format!("/guilds/{guild}/members?limit=1000&after={after}");
-        let (page, sent_at) = kind.read(
-            rest.get_job_json_once_by(&path, rest.boot_lane_deadline())
-                .await,
-        )?;
-        let first_send = *started_at.get_or_insert(sent_at);
-        let page = roster_page(&page, &mut after)?;
-        let complete = page.len() < 1000;
-        members.extend(page);
-        if complete {
-            return Ok(Some(CounterRoster {
-                guild: guild.to_owned(),
-                started_at: first_send,
-                // A counter hands off its completed scan. A rank tick owns its
-                // observation from before its first read.
-                observed_at: match kind {
-                    Kind::Rank => tick_started_at,
-                    _ => now_iso(),
-                },
-                generation,
-                members,
-            }));
+    let mut started_at = Instant::now();
+    let members = Observed::read(async {
+        let mut after = 0;
+        let mut members = Vec::new();
+        for page in 0..BOT_FLOOR_MAX_PAGES {
+            let path = format!("/guilds/{guild}/members?limit=1000&after={after}");
+            let (body, sent_at) = kind.read(
+                rest.get_job_json_once_by(&path, rest.boot_lane_deadline())
+                    .await,
+            )?;
+            if page == 0 {
+                started_at = sent_at;
+            }
+            let page = roster_page(&body, &mut after)?;
+            let complete = page.len() < 1000;
+            members.extend(page);
+            if complete {
+                return Ok(Some(members));
+            }
         }
-    }
-    // A full final page cannot prove completion. Never publish a partial roster.
-    tracing::warn!(
-        job = kind.name(),
-        "roster truncated at the page budget; publication skipped"
-    );
-    Ok(None)
+        // A full final page cannot prove completion. Never publish a partial roster.
+        tracing::warn!(
+            job = kind.name(),
+            "roster truncated at the page budget; publication skipped"
+        );
+        Ok(None)
+    })
+    .await?;
+    Ok(members.map(|members| CounterRoster {
+        guild: guild.to_owned(),
+        started_at,
+        generation,
+        members,
+    }))
 }
 
 /// Shared REST/DB context: website jobs also read `observation`; the community
@@ -1316,7 +1312,6 @@ async fn snapshot_once(
         return Ok(());
     }
     let previous = lane.take();
-    let tick_started_at = now_iso();
     let Some(windows) = read_raid_windows(pool, guild)
         .await
         .map_err(|_| ErrorClass::Database)?
@@ -1340,7 +1335,7 @@ async fn snapshot_once(
         Some(previous) if previous.is_current(guild, Instant::now(), generation, max_age) => {
             previous
         }
-        _ => match scan_roster(kind, tick_started_at, rest, guild, observation).await? {
+        _ => match scan_roster(kind, rest, guild, observation).await? {
             Some(scanned) => scanned,
             None => return Ok(()),
         },
@@ -1348,38 +1343,38 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    if matches!(kind, Kind::Counter) {
-        let reading = build_counter_reading(&observed.members, &windows).ok_or(ErrorClass::Rest)?;
-        let count =
-            i32::try_from(reading.human_member_count).map_err(|_| ErrorClass::Configuration)?;
+    let published = if matches!(kind, Kind::Counter) {
+        let count = observed
+            .members
+            .derive(|members| {
+                i32::try_from(build_counter_reading(members, &windows)?.human_member_count).ok()
+            })
+            .ok_or(ErrorClass::Rest)?;
+        write_counter(pool, guild, &count, &now_iso()).await
+    } else {
+        let (guild_object, _) = kind.read(
+            rest.get_job_json_by(&format!("/guilds/{guild}"), rest.boot_lane_deadline())
+                .await,
+        )?;
+        let ladder = rank_config.resolve(guild, &guild_object)?;
+        let snapshot = observed
+            .members
+            .derive(|members| build_community_snapshot(members, &ladder, &windows))
+            .ok_or(ErrorClass::Rest)?;
         if publication_stopped(shutdown) {
             return Ok(());
         }
-        write_counter(pool, guild, &now_iso(), count)
-            .await
-            .map_err(|_| ErrorClass::Database)?;
-        *lane = Some(observed);
-        return Ok(());
-    }
-    let (guild_object, _) = kind.read(
-        rest.get_job_json_by(&format!("/guilds/{guild}"), rest.boot_lane_deadline())
-            .await,
-    )?;
-    let ladder = rank_config.resolve(guild, &guild_object)?;
-    let snapshot =
-        build_community_snapshot(&observed.members, &ladder, &windows).ok_or(ErrorClass::Rest)?;
-    if publication_stopped(shutdown) {
-        return Ok(());
-    }
-    match write_rank_snapshot_at(pool, guild, &observed.observed_at, &now_iso(), &snapshot).await {
+        write_rank_snapshot(pool, guild, &snapshot, &now_iso()).await
+    };
+    match published {
         Ok(()) => {
             *lane = Some(observed);
             Ok(())
         }
         Err(WebsiteStoreError::Stale) => {
             tracing::warn!(
-                job = "rank",
-                "a newer snapshot is already published; publication skipped"
+                job = kind.name(),
+                "a newer reading is already published; publication skipped"
             );
             Ok(())
         }

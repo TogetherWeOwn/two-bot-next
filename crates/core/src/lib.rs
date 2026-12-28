@@ -559,5 +559,5 @@ pub use voice_vote_kick::{
 #[cfg(feature = "db")]
 pub use website_store::{
     apply_web_contract, read_raid_windows, replace_events, upsert_event, write_counter,
-    write_rank_snapshot, WebsiteStoreError, WEB_CONTRACT_VERSION, WEB_CONTRACT_VIEWS,
+    write_rank_snapshot, Observed, WebsiteStoreError, WEB_CONTRACT_VERSION, WEB_CONTRACT_VIEWS,
 };

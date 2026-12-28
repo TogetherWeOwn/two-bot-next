@@ -183,6 +183,7 @@ db = ["dep:sqlx"]
 test-support = []
 
 [dev-dependencies]
+two-bot-core = { version = "0.4.0", path = ".", features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 two-bot-testsupport = { path = "../testsupport", version = "0.4.0" }

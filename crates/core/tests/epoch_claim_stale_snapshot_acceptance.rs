@@ -19,7 +19,7 @@
 
 #![cfg(feature = "db")]
 
-use two_bot_core::{replace_events, write_counter, EventStatus, ScheduledEvent};
+use two_bot_core::{replace_events, write_counter, EventStatus, Observed, ScheduledEvent};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "326474832151838730";
@@ -140,7 +140,7 @@ async fn stale_after_newer_writes_nothing() {
     replace_events(db.pool(), GUILD, T2, &newer)
         .await
         .expect("newer snapshot commits");
-    write_counter(db.pool(), OTHER_GUILD, T0, 7)
+    write_counter(db.pool(), OTHER_GUILD, &Observed::at_for_test(T0, 7), T0)
         .await
         .expect("pin contract to other guild");
     let stale = vec![

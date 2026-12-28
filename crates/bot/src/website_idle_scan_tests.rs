@@ -239,7 +239,7 @@ async fn job_read_logs_the_cause_on_timeout_or_failure_but_not_for_missing_acces
     let lane = ObservationLane::default();
     async {
         let held = held_executor(&mock);
-        let pending = scan_roster(Kind::Counter, now_iso(), &held, GUILD, &lane);
+        let pending = scan_roster(Kind::Counter, &held, GUILD, &lane);
         assert!(tokio::time::timeout(Duration::from_secs(1), pending)
             .await
             .is_err());
@@ -249,7 +249,7 @@ async fn job_read_logs_the_cause_on_timeout_or_failure_but_not_for_missing_acces
         let ordinary = rest(&mock);
         for _ in 0..3 {
             assert!(matches!(
-                scan_roster(Kind::Rank, now_iso(), &ordinary, GUILD, &lane).await,
+                scan_roster(Kind::Rank, &ordinary, GUILD, &lane).await,
                 Err(ErrorClass::Rest)
             ));
         }

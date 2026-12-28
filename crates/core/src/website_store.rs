@@ -29,7 +29,7 @@
 use sqlx::{Pool, Postgres, Transaction};
 
 use super::community_snapshots::{window_bounds, CommunitySnapshot, RaidWindow, RAID_ANOMALIES};
-use super::funnel::{format_iso_millis, parse_iso_millis};
+use super::funnel::{format_iso_millis, now_iso, parse_iso_millis};
 use super::scheduled_events::{EventStatus, ScheduledEvent, ScheduledEventsSkip};
 
 /// Migration 0300 seeds 1.0; successful view installation publishes 1.3.
@@ -60,7 +60,51 @@ pub const WEB_CONTRACT_VIEWS: [&str; 15] = [
 /// fails the build, never a boot.
 const WEB_CONTRACT_SQL: &str = include_str!("../../../sql/web_v1.sql");
 
-/// Store failure: a database error, or a rank snapshot that must not publish.
+/// Something read from Discord, with the moment before Discord was asked. The
+/// stores keep the reading with the latest moment, so a slow read never replaces
+/// a newer one, whichever finishes first. Nothing can give a reading a later
+/// moment, not even using it again.
+///
+/// ```compile_fail,E0616
+/// fn restamp(reading: &mut two_bot_core::Observed<i32>) {
+///     reading.at = two_bot_core::now_iso();
+/// }
+/// ```
+/// ```compile_fail,E0451
+/// let forged = two_bot_core::Observed { at: two_bot_core::now_iso(), value: 1 };
+/// ```
+#[derive(Debug)]
+pub struct Observed<T> {
+    at: String,
+    value: T,
+}
+
+impl<T> Observed<T> {
+    pub async fn read<E>(
+        ask: impl std::future::Future<Output = Result<Option<T>, E>>,
+    ) -> Result<Option<Self>, E> {
+        let at = now_iso();
+        Ok(ask.await?.map(|value| Self { at, value }))
+    }
+
+    /// What follows from this reading is as old as the reading.
+    pub fn derive<U>(&self, f: impl FnOnce(&T) -> Option<U>) -> Option<Observed<U>> {
+        Some(Observed {
+            at: self.at.clone(),
+            value: f(&self.value)?,
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn at_for_test(at: &str, value: T) -> Self {
+        Self {
+            at: at.to_owned(),
+            value,
+        }
+    }
+}
+
+/// Store failure: a database error, or a reading that must not publish.
 #[derive(Debug, thiserror::Error)]
 pub enum WebsiteStoreError {
     #[error("database error: {0}")]
@@ -71,8 +115,8 @@ pub enum WebsiteStoreError {
         "rank snapshot violates the website invariant (ranked={ranked}, humans={humans}); wrote nothing"
     )]
     Invariant { ranked: usize, humans: usize },
-    /// A snapshot observed later is already stored. Nothing was written.
-    #[error("a newer rank snapshot is already stored; wrote nothing")]
+    /// A later reading is already stored. Nothing was written.
+    #[error("a newer reading is already stored; wrote nothing")]
     Stale,
 }
 
@@ -125,60 +169,48 @@ pub async fn read_raid_windows(
 }
 
 /// Counter tick write (legacy `writeCommunitySnapshot` → `writeCounterTables`):
-/// the same reading lands in `guild_counters` (what `web_v1.live_counts`
-/// serves) and `counter_snapshots` (the audit trail) in one statement, and
-/// the contract pins to this guild.
+/// the same count lands in `guild_counters` (what `web_v1.live_counts` serves)
+/// and `counter_snapshots` (the audit trail), and the contract pins to this
+/// guild.
 pub async fn write_counter(
     pool: &Pool<Postgres>,
     guild_id: &str,
-    observed_at: &str,
-    human_member_count: i32,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "WITH snapshot_write AS (
-           INSERT INTO counter_snapshots (guild_id, human_member_count, human_member_count_at)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (guild_id) DO UPDATE SET
-             human_member_count = excluded.human_member_count,
-             human_member_count_at = excluded.human_member_count_at
-           RETURNING 1
-         ), counter_write AS (
-           INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
-           SELECT $1, $2, $3 FROM snapshot_write
-           ON CONFLICT (guild_id) DO UPDATE SET
-             human_member_count = excluded.human_member_count,
-             human_member_count_at = excluded.human_member_count_at
-           RETURNING 1
-         )
-         UPDATE web_contract_meta SET guild_id = $1
-         WHERE singleton = TRUE AND EXISTS (SELECT 1 FROM counter_write)",
-    )
-    .bind(guild_id)
-    .bind(human_member_count)
-    .bind(observed_at)
-    .execute(pool)
-    .await?;
+    human_member_count: &Observed<i32>,
+    published_at: &str,
+) -> Result<(), WebsiteStoreError> {
+    let mut tx = pool.begin().await?;
+    write_counter_tables(&mut tx, guild_id, human_member_count, published_at).await?;
+    tx.commit().await?;
     Ok(())
 }
 
+/// `counter_snapshots` keeps when the count was read and decides which reading is
+/// newer. Its row stays locked until commit, so writers take turns.
+/// `guild_counters` keeps when it was published: the website hides a count that is
+/// 10 minutes old, and a quiet server's scan is used for longer than that.
 async fn write_counter_tables(
     tx: &mut Transaction<'_, Postgres>,
     guild_id: &str,
-    observed_at: &str,
-    human_member_count: i32,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    human_member_count: &Observed<i32>,
+    published_at: &str,
+) -> Result<(), WebsiteStoreError> {
+    let newest = sqlx::query(
         "INSERT INTO counter_snapshots (guild_id, human_member_count, human_member_count_at)
          VALUES ($1, $2, $3)
          ON CONFLICT (guild_id) DO UPDATE SET
            human_member_count = excluded.human_member_count,
-           human_member_count_at = excluded.human_member_count_at",
+           human_member_count_at = excluded.human_member_count_at
+         WHERE counter_snapshots.human_member_count_at IS NULL
+            OR counter_snapshots.human_member_count_at <= excluded.human_member_count_at",
     )
     .bind(guild_id)
-    .bind(human_member_count)
-    .bind(observed_at)
+    .bind(human_member_count.value)
+    .bind(&human_member_count.at)
     .execute(&mut **tx)
     .await?;
+    if newest.rows_affected() == 0 {
+        return Err(WebsiteStoreError::Stale);
+    }
     sqlx::query(
         "INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
          VALUES ($1, $2, $3)
@@ -187,8 +219,8 @@ async fn write_counter_tables(
            human_member_count_at = excluded.human_member_count_at",
     )
     .bind(guild_id)
-    .bind(human_member_count)
-    .bind(observed_at)
+    .bind(human_member_count.value)
+    .bind(published_at)
     .execute(&mut **tx)
     .await?;
     sqlx::query("UPDATE web_contract_meta SET guild_id = $1 WHERE singleton = TRUE")
@@ -204,10 +236,6 @@ async fn write_counter_tables(
 /// ladder would make the cross-view invariant unprovable at the exact moment
 /// it matters, so this is one commit or nothing.
 ///
-/// `observed_at` is when the observation began. Two bots overlap in a deploy,
-/// so a slow read can finish after a newer one has published. That write is
-/// refused as [`WebsiteStoreError::Stale`].
-///
 /// Refuses a ranked-over-human count before opening the transaction (legacy
 /// `rank_snapshot_invariant_failed`): a finding, not a row. Rows of ranks that
 /// left the ladder are not in the snapshot, so they are kept as they were.
@@ -216,51 +244,19 @@ async fn write_counter_tables(
 pub async fn write_rank_snapshot(
     pool: &Pool<Postgres>,
     guild_id: &str,
-    observed_at: &str,
-    snapshot: &CommunitySnapshot,
-) -> Result<(), WebsiteStoreError> {
-    write_rank_snapshot_at(pool, guild_id, observed_at, observed_at, snapshot).await
-}
-
-/// Like [`write_rank_snapshot`], with a separate publication time for a live
-/// scan. Only the rank aggregates use the observation time for ordering.
-pub async fn write_rank_snapshot_at(
-    pool: &Pool<Postgres>,
-    guild_id: &str,
-    observed_at: &str,
+    reading: &Observed<CommunitySnapshot>,
     published_at: &str,
-    snapshot: &CommunitySnapshot,
 ) -> Result<(), WebsiteStoreError> {
-    if snapshot.ranked_member_count > snapshot.human_member_count {
-        return Err(WebsiteStoreError::Invariant {
+    let snapshot = &reading.value;
+    let humans = reading
+        .derive(|s| i32::try_from(s.human_member_count).ok())
+        .filter(|_| snapshot.ranked_member_count <= snapshot.human_member_count)
+        .ok_or(WebsiteStoreError::Invariant {
             ranked: snapshot.ranked_member_count,
             humans: snapshot.human_member_count,
-        });
-    }
+        })?;
     let mut tx = pool.begin().await?;
-    write_counter_tables(
-        &mut tx,
-        guild_id,
-        published_at,
-        snapshot.human_member_count as i32,
-    )
-    .await?;
-    // The counter row stays locked until commit, so writers take turns and this
-    // read sees what the last one stored.
-    let ranks: Vec<&str> = snapshot.rank_rows.iter().map(|row| row.key.key()).collect();
-    let stale: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM rank_snapshots
-          WHERE guild_id = $1 AND rank_key = ANY($2) AND snapshot_at > $3)",
-    )
-    .bind(guild_id)
-    .bind(&ranks)
-    .bind(observed_at)
-    .fetch_one(&mut *tx)
-    .await?;
-    if stale {
-        tx.rollback().await?;
-        return Err(WebsiteStoreError::Stale);
-    }
+    write_counter_tables(&mut tx, guild_id, &humans, published_at).await?;
     for row in &snapshot.rank_rows {
         sqlx::query("UPDATE rank_ladder SET rank_label = $1, role_id = $2 WHERE rank_key = $3")
             .bind(row.key.label())
@@ -280,7 +276,7 @@ pub async fn write_rank_snapshot_at(
         .bind(row.key.key())
         .bind(row.member_count as i32)
         .bind(row.holders_count as i32)
-        .bind(observed_at)
+        .bind(&reading.at)
         .execute(&mut *tx)
         .await?;
     }

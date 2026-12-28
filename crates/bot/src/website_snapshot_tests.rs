@@ -284,9 +284,8 @@ async fn rank_rescans_after_a_stale_handoff_or_a_failed_counter_tick() {
             Some(CounterRoster {
                 guild: handoff_guild.to_owned(),
                 started_at: Instant::now() - age,
-                observed_at: now_iso(),
                 generation: roster_watch.generation() + u64::from(!current_generation),
-                members: Vec::new(),
+                members: Observed::at_for_test(&now_iso(), Vec::new()),
             }),
             roster_watch,
         );
@@ -396,6 +395,52 @@ async fn a_slow_rank_tick_never_replaces_a_newer_snapshot() {
         ]
     );
     assert_eq!(old.requests().len(), 2, "the old bot finished its reads");
+    old.shutdown().await;
+    new.shutdown().await;
+    db.close().await.expect("drop disposable test database");
+}
+
+/// The same overlap for the member count. Somebody leaves after the old bot has
+/// asked for the members.
+#[tokio::test]
+async fn a_slow_counter_tick_never_replaces_a_newer_count() {
+    let Some(db) = fixture().await else {
+        return;
+    };
+    let guild = "2222";
+    for (index, anomaly) in two_bot_core::RAID_ANOMALIES.iter().enumerate() {
+        let (start, _) = two_bot_core::window_bounds(anomaly.start, anomaly.end).unwrap();
+        sqlx::query("INSERT INTO members (guild_id, member_id, joined_at, is_bot) VALUES ($1,$2,$3::timestamptz,FALSE)")
+            .bind(guild).bind((9100 + index).to_string()).bind(start).execute(db.pool()).await.unwrap();
+    }
+    let roster = |people: u64| {
+        let page: Vec<Value> = (1..=people)
+            .map(|id| json!({"user": {"id": id.to_string(), "bot": false}, "roles": []}))
+            .collect();
+        ScriptedResponse::json(200, json!(page))
+    };
+    let (old, gate) =
+        MockRest::start_gated_at(vec![roster(10)], ScriptedResponse::status(500), 0).await;
+    let new = MockRest::start(vec![roster(9)], ScriptedResponse::status(500)).await;
+    let (old_rest, new_rest) = (executor(&old), executor(&new));
+    let (old_lane, new_lane) = (ObservationLane::default(), ObservationLane::default());
+    let (_stop, shutdown) = watch::channel(false);
+    let tick = |rest, lane| run_once(Kind::Counter, db.pool(), rest, guild, lane, &shutdown);
+    let overtake = async {
+        gate.wait_for_request().await;
+        // Stamps have millisecond precision.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        tick(&new_rest, &new_lane).await.unwrap();
+        gate.release();
+    };
+    let (slow, ()) = tokio::join!(tick(&old_rest, &old_lane), overtake);
+    assert_eq!(slow, Ok(()));
+    let shown: Option<i32> =
+        sqlx::query_scalar("SELECT human_member_count FROM web_v1.live_counts")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(shown, Some(9));
     old.shutdown().await;
     new.shutdown().await;
     db.close().await.expect("drop disposable test database");

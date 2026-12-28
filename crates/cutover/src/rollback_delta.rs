@@ -660,21 +660,26 @@ async fn write_predicate(
     spec: &TableSpec,
 ) -> Result<String, DeltaError> {
     let mut predicate = recency_predicate(spec)?;
-    if spec.table == "rank_snapshots" {
-        // snapshot_at dates the scan. Use the publication time from the same
-        // transaction (xmin), never a later counter tick or another guild.
-        // Member rows survive counter ticks, counters cover an empty roster.
-        for (table, column) in [
+    // Both tables date the scan. Use the publication time from the same
+    // transaction (xmin), never a later counter tick or another guild. For
+    // ranks, member rows survive counter ticks and counters cover an empty roster.
+    let counters = ("guild_counters", "human_member_count_at");
+    let published: &[_] = match spec.table {
+        "counter_snapshots" => &[counters],
+        "rank_snapshots" => &[
             ("member_ranks", "updated_at"),
             ("member_exclusions", "updated_at"),
-            ("counter_snapshots", "human_member_count_at"),
-        ] {
-            if table_exists(tx, table).await? {
-                predicate.push_str(&format!(
-                    " OR EXISTS (SELECT FROM {table} w WHERE w.guild_id = rank_snapshots.guild_id
-                        AND w.xmin = rank_snapshots.xmin AND w.{column}::timestamptz > $1::timestamptz)"
-                ));
-            }
+            counters,
+        ],
+        _ => &[],
+    };
+    let own = spec.table;
+    for (table, column) in published {
+        if table_exists(tx, table).await? {
+            predicate.push_str(&format!(
+                " OR EXISTS (SELECT FROM {table} w WHERE w.guild_id = {own}.guild_id
+                    AND w.xmin = {own}.xmin AND w.{column}::timestamptz > $1::timestamptz)"
+            ));
         }
     }
     Ok(predicate)

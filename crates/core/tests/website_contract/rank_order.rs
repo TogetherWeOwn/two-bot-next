@@ -2,10 +2,11 @@
 
 use sqlx::{Pool, Postgres};
 use two_bot_core::{
-    build_community_snapshot, write_rank_snapshot, CommunitySnapshot, RankKey, WebsiteStoreError,
+    build_community_snapshot, write_counter, CommunitySnapshot, Observed, RankKey,
+    WebsiteStoreError,
 };
 
-use super::{connect, format_iso_utc, ladder, member, GUILD};
+use super::{connect, count, format_iso_utc, ladder, member, rank, GUILD};
 
 const TABLES: [&str; 5] = [
     "guild_counters",
@@ -59,16 +60,16 @@ async fn an_older_rank_snapshot_never_replaces_a_newer_one() {
     let prospect = snapshot(&[RankKey::Prospect]);
     let promoted = snapshot(&RankKey::ALL);
 
-    write_rank_snapshot(&pool, GUILD, &first, &prospect)
+    rank(&pool, GUILD, &first, &prospect)
         .await
         .expect("first snapshot");
     let previous = stored(&pool).await;
-    write_rank_snapshot(&pool, GUILD, &second, &promoted)
+    rank(&pool, GUILD, &second, &promoted)
         .await
         .expect("newer snapshot");
     let newest = stored(&pool).await;
 
-    let refused = write_rank_snapshot(&pool, GUILD, &first, &prospect).await;
+    let refused = rank(&pool, GUILD, &first, &prospect).await;
     assert!(matches!(refused, Err(WebsiteStoreError::Stale)));
     assert_eq!(
         stored(&pool).await,
@@ -99,7 +100,7 @@ async fn an_older_rank_snapshot_never_replaces_a_newer_one() {
         shown(&pool).await,
         [row("prospect", 1, &first), row("member", 0, &first)]
     );
-    write_rank_snapshot(&pool, GUILD, &third, &promoted)
+    rank(&pool, GUILD, &third, &promoted)
         .await
         .expect("the next tick publishes");
     assert_eq!(
@@ -110,13 +111,53 @@ async fn an_older_rank_snapshot_never_replaces_a_newer_one() {
     fixture.close().await.expect("drop test database");
 }
 
+/// A count and a rank tick share one order, whichever publishes last.
+#[tokio::test]
+async fn an_older_count_never_replaces_a_newer_reading() {
+    let fixture = connect().await;
+    let pool = fixture.pool().clone();
+    let (first, second, third) = (minutes_ago(30), minutes_ago(20), minutes_ago(10));
+    let public = || async {
+        sqlx::query_as::<_, (Option<i32>, Option<String>)>(
+            "SELECT human_member_count, counts_updated_at FROM web_v1.live_counts",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("live_counts")
+    };
+
+    count(&pool, GUILD, &second, 9).await.expect("newer count");
+    let newest = stored(&pool).await;
+    let old_count = count(&pool, GUILD, &first, 10).await;
+    assert!(matches!(old_count, Err(WebsiteStoreError::Stale)));
+    let old_rank = rank(&pool, GUILD, &first, &snapshot(&RankKey::ALL)).await;
+    assert!(matches!(old_rank, Err(WebsiteStoreError::Stale)));
+    assert_eq!(
+        stored(&pool).await,
+        newest,
+        "a refused write changes nothing"
+    );
+
+    // The same reading again, as on a quiet server: it stays fresh in public.
+    let again = Observed::at_for_test(&second, 9);
+    write_counter(&pool, GUILD, &again, &third)
+        .await
+        .expect("the same reading");
+    assert_eq!(public().await, (Some(9), Some(third)));
+    assert!(matches!(
+        count(&pool, GUILD, &first, 10).await,
+        Err(WebsiteStoreError::Stale)
+    ));
+    fixture.close().await.expect("drop test database");
+}
+
 /// The older write starts while the newer one has not committed yet.
 #[tokio::test]
 async fn an_older_rank_snapshot_waits_for_a_newer_one_in_flight() {
     let fixture = connect().await;
     let pool = fixture.pool().clone();
     let (first, second, third) = (minutes_ago(30), minutes_ago(20), minutes_ago(10));
-    write_rank_snapshot(&pool, GUILD, &first, &snapshot(&[]))
+    rank(&pool, GUILD, &first, &snapshot(&[]))
         .await
         .expect("first snapshot");
 
@@ -133,9 +174,7 @@ async fn an_older_rank_snapshot_waits_for_a_newer_one_in_flight() {
     }
     let older = {
         let (pool, second) = (pool.clone(), second.clone());
-        tokio::spawn(async move {
-            write_rank_snapshot(&pool, GUILD, &second, &snapshot(&RankKey::ALL)).await
-        })
+        tokio::spawn(async move { rank(&pool, GUILD, &second, &snapshot(&RankKey::ALL)).await })
     };
     let waiting = async {
         while !sqlx::query_scalar::<_, bool>(
