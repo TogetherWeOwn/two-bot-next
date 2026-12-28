@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail a PR or commit whose new/changed migration breaks the live release (expand/contract).
 
-Every merge to main deploys production, and its migrations apply first, so
+A production deploy ships all of main, and its migrations apply first, so
 the release still serving must keep working on the new schema. For each
 new or changed migration file since --base this refuses:
 
@@ -279,11 +279,13 @@ def used_in_base(base, name, *, cwd=None, source_paths=None):
         *(f":(exclude){d}" for d in MIGRATION_DIRS),
     ]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS)
+    if out.returncode > 1:  # 1 is "not found". Anything else is a search that did not run.
+        out.check_returncode()
     return bool(out.stdout.strip())
 
 
 def changed_migrations(base, *, cwd=None):
-    names = git("diff", "--name-only", "--diff-filter=AM", f"{base}...HEAD", "--", *MIGRATION_DIRS, cwd=cwd)
+    names = git("diff", "--name-only", "--diff-filter=AMR", f"{base}...HEAD", "--", *MIGRATION_DIRS, cwd=cwd)
     return [n for n in names.splitlines() if n.endswith(".sql")]
 
 

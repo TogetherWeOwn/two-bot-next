@@ -16,6 +16,7 @@
 {"path":"scripts/check-migrations.py","scope":"read_lock","target":"entry","key":"\"sha256\"","count":2},
 {"path":"scripts/check-migrations.py","scope":"read_lock","target":"lock","key":"\"migrations\"","count":1},
 {"path":"scripts/check-migrations.py","scope":"read_lock","target":"lock","key":"\"version\"","count":2},
+{"path":"scripts/check-migrations.py","scope":"validate","target":"entry","key":"\"justification\"","count":1},
 {"path":"scripts/check-migrations.py","scope":"validate","target":"lock","key":"path","count":2},
 {"path":"scripts/check-migrations.py","scope":"validate","target":"lock[path]","key":"\"justification\"","count":1},
 {"path":"scripts/check-migrations.py","scope":"validate","target":"lock[path]","key":"\"sha256\"","count":1},

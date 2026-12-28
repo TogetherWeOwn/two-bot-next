@@ -64,6 +64,11 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def setUpModule():
+    # A cold cache downloads squawk here, so the download never counts against a test's time limit.
+    linter.resolve_squawk()
+
+
 class PlantedRulesTests(unittest.TestCase):
     def test_comment_text_is_not_concurrent_ddl(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -714,7 +719,7 @@ class StagedCommitTests(unittest.TestCase):
         (self.root / rel).write_text(sql, encoding="utf-8")
         self.lock_entries[rel] = {
             "sha256": sha256(sql.encode()),
-            "justification": "Test migration.",
+            "justification": f"Test migration {rel}.",
         }
         self._write_lock()
         if stage:
@@ -1078,6 +1083,20 @@ class StagedCommitTests(unittest.TestCase):
             self._assert_refused("[production-read-incompatible] drops, renames or tightens 'live_col'")
         self._add_migration(rel, f"-- rollback-safe-drop: live_col\nSELECT '--'; {drop}\n")
         self._assert_accepted()
+
+    def test_every_clause_after_a_separator_in_a_value_is_refused_at_commit_and_in_ci(self):
+        rel = "crates/cutover/migrations/0002_drop.sql"
+        dropped = "[production-read-incompatible] drops, renames or tightens 'live_col'"
+        for clauses, problem in (
+            ("ADD COLUMN sep text DEFAULT ';', DROP COLUMN live_col", dropped),
+            ("ALTER COLUMN sep SET DEFAULT ';', DROP COLUMN live_col", dropped),
+            ("ADD COLUMN sep text DEFAULT ';', ADD COLUMN n text NOT NULL",
+             "[production-read-incompatible] new NOT NULL column 'n' has no DEFAULT"),
+            ("ALTER COLUMN sep SET DEFAULT '(', DROP COLUMN unused_col, DROP COLUMN live_col", dropped),
+        ):
+            with self.subTest(clauses=clauses):
+                self._add_migration(rel, f"ALTER TABLE members {clauses};\n")
+                self._assert_refused(problem)
 
     def test_store_migrations_apply_after_cutover_migrations(self):
         self._edit_web_sql("SELECT 1 AS member_id;", "SELECT 2 AS member_id;")

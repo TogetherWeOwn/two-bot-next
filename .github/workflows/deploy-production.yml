@@ -1,24 +1,7 @@
 name: Deploy production
 
-# Every merge to main that changes more than tests deploys production. This is the whole path: no staging
-# soak, no reviewer, no SHA input. It follows t3code's deploy-relay.yml.
-# A workflow_dispatch from main redeploys main; to undo a change, merge a revert.
+# A maintainer starts this for the head of main; a merge does not. To undo a change, merge a revert and start it again.
 on:
-  push:
-    branches:
-      - main
-    # A push that changes only these files deploys nothing: the bot image does not contain them. The rerun check below
-    # reads this list too.
-    # The files listed by name only test, describe or steer deploys and releases. An edit to only those waits for the next
-    # deploy or a manual run.
-    paths-ignore:
-      - crates/*/tests/**
-      - .github/workflows/deploy-production.yml
-      - docs/production-deploy.md
-      - scripts/ci/test_workflows.py
-      - scripts/test-deploy-production.py
-      - wrangler/scripts/music-deploy.py
-      - wrangler/scripts/test-music-deploy.py
   workflow_dispatch:
 
 permissions:
@@ -31,15 +14,16 @@ concurrency:
 
 jobs:
   changes:
-    name: Detect migrations
+    name: Check the release commit
     if: github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      checks: read
       contents: read
-      deployments: read
     outputs:
-      migrations: ${{ steps.detect.outputs.migrations }}
+      # The run attempt that checked the commit. A rerun of only the later jobs keeps it.
+      attempt: ${{ steps.checked.outputs.attempt }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,30 +31,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Compare migrations with the live revision
-        id: detect
+      - name: Check the release commit
         env:
           GH_TOKEN: ${{ github.token }}
-          PRODUCTION_WORKER_URL: ${{ vars.PRODUCTION_WORKER_URL }}
-        run: |
-          set -euo pipefail
-          live=""
-          if GITHUB_OUTPUT="$RUNNER_TEMP/live.out" python3 scripts/digest_resolve.py >/dev/null 2>&1; then
-            live="$(sed -n 's/^live_sha=//p' "$RUNNER_TEMP/live.out" | head -n1)"
-          fi
-          changed=true
-          if [[ "$live" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$live" "$GITHUB_SHA"; then
-            if git diff --quiet "$live" "$GITHUB_SHA" -- crates/cutover/migrations crates/store/migrations migrations.lock; then
-              changed=false
-            fi
-          fi
-          echo "live=${live:-unknown} migrations=$changed"
-          echo "migrations=$changed" >> "$GITHUB_OUTPUT"
+        run: bash .github/scripts/release-gate.sh
+
+      - name: Record the attempt that checked the commit
+        id: checked
+        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   migrate_plan:
     name: Plan production migrations
     needs: changes
-    if: needs.changes.outputs.migrations == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
@@ -84,6 +56,13 @@ jobs:
       run:
         shell: bash
     steps:
+      # "Re-run failed jobs" keeps the old answer of `changes`, so nothing has checked the commit or the live release again.
+      - name: Stop a rerun that skips the release check
+        if: needs.changes.outputs.attempt != github.run_attempt
+        run: |
+          echo "::error::Use Re-run all jobs, or start a new run from main."
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,7 +93,6 @@ jobs:
           echo "plan_sha256=$(sha256sum production-migrate-manifest.json target/debug/staging-migrate | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload the plan and the runner
-        if: steps.plan.outputs.pending == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-migrate-plan
@@ -124,9 +102,59 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # A deploy can ship several merges, so its migrations have to work with the code that serves now.
+  live_check:
+    name: Check the pending migrations against production
+    needs: [changes, migrate_plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # For the Cloudflare token. Without a deployment record, because this job deploys nothing.
+    environment:
+      name: production
+      deployment: false
+    steps:
+      # "Re-run failed jobs" keeps the old answer of `changes` and the old plan.
+      - name: Stop a rerun that skips the release check
+        if: needs.changes.outputs.attempt != github.run_attempt
+        run: |
+          echo "::error::Use Re-run all jobs, or start a new run from main."
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Fetch this run's plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-migrate-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Ask production
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 scripts/live_ledger.py "$RUNNER_TEMP/plan/production-migrate-manifest.json" "$RUNNER_TEMP"
+          # --known: the version from before each deploy marked its own. Remove this line after the next deploy.
+          scripts/shared-check live-base --worker two-bot-next-production \
+            --known d079dc2a-b659-43bc-a4ee-4b4934f34dbc=17741dc0b51c4163811f27f8d2cc01fa9af60c50 \
+            --pg "crates/cutover/migrations/=$RUNNER_TEMP/cutover.json" \
+            --pg "crates/store/migrations/=$RUNNER_TEMP/store.json" \
+            -- python3 scripts/check_migration_rollback_safe.py --base {base}
+
   migrate_apply:
     name: Apply production migrations
-    needs: migrate_plan
+    needs: [changes, migrate_plan, live_check]
     if: needs.migrate_plan.outputs.pending == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -138,6 +166,13 @@ jobs:
       run:
         shell: bash
     steps:
+      # "Re-run failed jobs" keeps the old answer of `changes`, so nothing has checked the commit or the live release again.
+      - name: Stop a rerun that skips the release check
+        if: needs.changes.outputs.attempt != github.run_attempt
+        run: |
+          echo "::error::Use Re-run all jobs, or start a new run from main."
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -182,17 +217,18 @@ jobs:
 
   deploy:
     name: Deploy production
-    needs: [changes, migrate_plan, migrate_apply]
+    needs: [changes, live_check, migrate_apply]
     if: >-
       github.repository == 'TogetherWeOwn/two-bot-next' && github.ref == 'refs/heads/main' &&
       !cancelled() && needs.changes.result == 'success' &&
-      (needs.migrate_plan.result == 'success' || needs.migrate_plan.result == 'skipped') &&
+      needs.live_check.result == 'success' &&
       (needs.migrate_apply.result == 'success' || needs.migrate_apply.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       snapshot: ${{ steps.snapshot_artifact.outputs.name }}
     permissions:
+      checks: read
       contents: read
       deployments: write
       statuses: write
@@ -211,21 +247,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Refuse a rerun that main has moved past
-        if: github.run_attempt != '1'
+      # `changes` checked the commit before the migrations, and a merge since then must not stop this job. When `changes` ran
+      # in an earlier attempt, this rerun can come much later, so it checks again.
+      - name: Check the release commit
+        if: needs.changes.outputs.attempt != github.run_attempt
         working-directory: .
-        run: |
-          set -euo pipefail
-          git fetch --quiet --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" refs/heads/main
-          # The newest workflow decides which pushes start a run, so its list counts.
-          ignored=$(git show FETCH_HEAD:.github/workflows/deploy-production.yml |
-            sed -n '/^    paths-ignore:$/,/^  [^ ]/s/^      - \(.*\)$/:(exclude,glob)\1/p')
-          [ -n "$ignored" ] || { echo "::error::no paths-ignore on main"; exit 1; }
-          mapfile -t ignored <<< "$ignored"
-          if ! git diff --quiet --no-renames "$SHA" FETCH_HEAD -- . "${ignored[@]}"; then
-            echo "::error::main ($(git rev-parse FETCH_HEAD)) has changes to deploy after $SHA; merge or dispatch the newer commit instead"
-            exit 1
-          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-gate.sh
 
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -295,7 +324,7 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           environment: production
-          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ github.sha }} --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
+          command: deploy --config ${{ env.PRODUCTION_DEPLOY_CONFIG }} --env production --message ${{ github.sha }} --tag ${{ github.sha }} --var RELEASE_SHA:${{ github.sha }} --var TWO_MUSIC_LYRICS_ENABLED:${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
 
       - name: Read the new active production version
         id: after
@@ -378,8 +407,9 @@ jobs:
             --deploy-id "$DEPLOY_ID" --state "$state" --run-url "$RUN_URL" \
             --environment-url "$PRODUCTION_WORKER_URL"
 
+      # A run that stopped before the deploy changed nothing: the status of a live commit stays.
       - name: Publish deploy commit status
-        if: always()
+        if: always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'
         continue-on-error: true
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:

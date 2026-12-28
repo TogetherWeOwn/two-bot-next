@@ -2,6 +2,8 @@
 //! the parent's guarded, isolated TestDb. All database tests are opt-in.
 #[path = "feed_list_pages_acceptance.rs"]
 mod feed_list_pages_acceptance;
+#[path = "help_replay.rs"]
+mod help_replay;
 
 use super::*;
 
@@ -384,6 +386,259 @@ async fn stalled_settings_poll_leaves_rank_and_readiness_working() {
     drop(busy);
     rest.shutdown().await;
     blocker.close().await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn gateway_privately_refuses_moderation_registered_in_another_guild() {
+    let db = TestDb::new().await;
+    let mut script = bootstrap_responses();
+    script.push(ScriptedResponse::status(200));
+    let rest = MockRest::start(script, ScriptedResponse::status(204)).await;
+    let commands = bootstrap(&db, &rest, &vars(Some("0"))).await;
+    let mut gateway = CommandGateway::start(45000).await;
+    let (runner, _) = spawn_runner_with_commands(&db, &gateway.url, Some(commands)).await;
+    assert_eq!(gateway.authentication().await["op"], 2);
+    gateway.send(ready(&gateway.url, "command-session")).await;
+    wait_requests(&rest, 3).await;
+
+    let mut command = slash(2, 102);
+    let data = &mut command["d"];
+    data["guild_id"] = json!("9999");
+    data["authorizing_integration_owners"] = json!({"0": "9999"});
+    data["member"]["permissions"] = json!("4");
+    data["data"]["guild_id"] = json!("9999");
+    data["data"]["name"] = json!("tempban-list");
+    gateway.send(command).await;
+    wait_sequence(&db.store, 2).await;
+
+    let callback = tokio::time::timeout(BOUND, async {
+        loop {
+            if let Some(request) = rest.requests().into_iter().find(|r| {
+                r.path
+                    .ends_with("/interactions/102/custom-command-fixture/callback")
+            }) {
+                break request;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("missing callback for the other guild's moderation command");
+    let reply: Value = serde_json::from_slice(&callback.body).unwrap();
+    assert_eq!(reply["type"], 4);
+    assert_eq!(reply["data"]["flags"], 64);
+    assert!(reply["data"]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with(two_bot_core::router::GUILD_RESTRICTED_REPLY));
+
+    runner.abort();
+    let _ = runner.await;
+    gateway.stop().await;
+    rest.shutdown().await;
+    db.close().await;
+}
+
+const OTHER_GUILD: &str = "9999";
+
+/// A slash command invoked in, and registered for, a guild this bot does not serve.
+fn slash_elsewhere(sequence: u64, id: u64, name: &str) -> Value {
+    let mut command = slash(sequence, id);
+    let data = &mut command["d"];
+    data["guild_id"] = json!(OTHER_GUILD);
+    data["authorizing_integration_owners"] = json!({"0": OTHER_GUILD});
+    data["member"]["permissions"] = json!("8");
+    data["data"]["guild_id"] = json!(OTHER_GUILD);
+    data["data"]["name"] = json!(name);
+    data["data"]["options"] =
+        json!([{"name": "reason", "type": 3, "value": "words from elsewhere"}]);
+    command
+}
+
+/// Interaction ID and reply of every callback, once no command work is left.
+async fn callbacks_when_idle(
+    commands: &crate::command_runtime::CommandRuntime,
+    rest: &MockRest,
+) -> Vec<(String, Value)> {
+    tokio::time::timeout(BOUND, async {
+        while commands.work_in_flight() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("command work deadline");
+    rest.requests()
+        .iter()
+        .filter(|request| request.path.ends_with("/callback"))
+        .map(|request| {
+            let id = request.path.split('/').rev().nth(2).unwrap().to_owned();
+            (id, serde_json::from_slice(&request.body).unwrap())
+        })
+        .collect()
+}
+
+/// Every table with a row that names the other guild or repeats its text.
+async fn tables_naming_the_other_guild(pool: &PgPool) -> Vec<String> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables
+         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(tables.iter().any(|table| table == "moderation_audit"));
+    let mut named = Vec::new();
+    for table in tables {
+        let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT FROM \"{table}\" AS stored
+             WHERE to_jsonb(stored)::text LIKE '%\"{OTHER_GUILD}\"%'
+                OR to_jsonb(stored)::text LIKE '%words from elsewhere%')"
+        )))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if found {
+            named.push(table);
+        }
+    }
+    named
+}
+
+#[tokio::test]
+async fn moderation_refused_in_another_guild_stores_nothing() {
+    let db = TestDb::new().await;
+    let rest = MockRest::start(bootstrap_responses(), ScriptedResponse::status(204)).await;
+    let commands = bootstrap(&db, &rest, &vars(Some("0"))).await;
+    let mut gateway = CommandGateway::start(45000).await;
+    let (runner, _) = spawn_runner_with_commands(&db, &gateway.url, Some(commands.clone())).await;
+    assert_eq!(gateway.authentication().await["op"], 2);
+    gateway.send(ready(&gateway.url, "command-session")).await;
+    wait_requests(&rest, 3).await;
+
+    let names = [
+        "lockdown",
+        "unlock",
+        "slowmode",
+        "purge",
+        "purge-preview",
+        "lockdown-preview",
+        "channel-inspect",
+        "ban",
+        "tempban",
+        "warn",
+        "kick",
+        "timeout",
+        "tempban-list",
+        "moderation-recent",
+        "automod-preview",
+        "mod-preflight",
+    ];
+    for (sequence, name) in (2u64..).zip(names) {
+        gateway
+            .send(slash_elsewhere(sequence, 100 + sequence, name))
+            .await;
+        wait_sequence(&db.store, sequence).await;
+        callbacks_when_idle(&commands, &rest).await;
+    }
+    assert_eq!(
+        tables_naming_the_other_guild(&db.pool).await,
+        Vec::<String>::new()
+    );
+    let callbacks = callbacks_when_idle(&commands, &rest).await;
+    assert_eq!(callbacks.len(), names.len(), "one reply each");
+    for ((sequence, name), (id, reply)) in (2u64..).zip(names).zip(callbacks) {
+        assert_eq!(id, (100 + sequence).to_string(), "/{name}");
+        assert_eq!(reply["type"], 4, "/{name}");
+        assert_eq!(reply["data"]["flags"], 64, "/{name}");
+        assert_eq!(
+            reply["data"]["content"],
+            two_bot_core::router::GUILD_RESTRICTED_REPLY,
+            "/{name}"
+        );
+    }
+
+    runner.abort();
+    let _ = runner.await;
+    gateway.stop().await;
+    rest.shutdown().await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn only_moderation_is_answered_in_another_guild_even_at_the_member_limit() {
+    let db = TestDb::new().await;
+    let mut script = bootstrap_responses();
+    script.push(ScriptedResponse::status(200));
+    script.push(ScriptedResponse::status(204).delayed(Duration::from_millis(1500)));
+    let rest = MockRest::start(script, ScriptedResponse::status(204)).await;
+    let commands = bootstrap(&db, &rest, &vars(Some("0"))).await;
+    let _held = [3333; crate::interaction_admission::PER_USER_IN_FLIGHT]
+        .map(|user| commands.acquire_user_slot_for_test(user).unwrap());
+    let mut gateway = CommandGateway::start(45000).await;
+    let (runner, _) = spawn_runner_with_commands(&db, &gateway.url, Some(commands.clone())).await;
+    assert_eq!(gateway.authentication().await["op"], 2);
+    gateway.send(ready(&gateway.url, "command-session")).await;
+    wait_requests(&rest, 3).await;
+
+    let silent = |sequence, name: &str| slash_elsewhere(sequence, 100 + sequence, name);
+    let mut other_application = silent(8, "lockdown");
+    other_application["d"]["application_id"] = json!("1112");
+    let mut autocomplete = silent(9, "lockdown");
+    autocomplete["d"]["type"] = json!(4);
+    let mut registered_here = silent(10, "lockdown");
+    registered_here["d"]["data"]["guild_id"] = json!(GUILD);
+    let mut button = silent(11, "lockdown");
+    button["d"]["type"] = json!(3);
+    button["d"]["data"] = json!({"custom_id": "two:lfg:join", "component_type": 2});
+    button["d"]["message"] = json!({
+        "id": "777", "channel_id": "4444", "type": 0, "content": "",
+        "author": {"id": "1111", "username": "bot", "discriminator": "0000", "avatar": null},
+        "timestamp": "2026-09-30T12:00:00.000000+00:00", "edited_timestamp": null,
+        "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [],
+        "attachments": [], "embeds": [], "pinned": false
+    });
+    let frames = [
+        silent(2, "rank"),
+        silent(3, "faq"),
+        silent(4, "help"),
+        silent(5, "rsvp"),
+        silent(6, "lfg"),
+        silent(7, "not-a-command"),
+        other_application,
+        autocomplete,
+        registered_here,
+        button,
+    ];
+    for (sequence, frame) in (2..).zip(frames) {
+        let sent = frame.to_string();
+        gateway.send(frame).await;
+        wait_sequence(&db.store, sequence).await;
+        let callbacks = callbacks_when_idle(&commands, &rest).await;
+        assert!(callbacks.is_empty(), "{callbacks:?} for {sent}");
+    }
+
+    // Discord is slow to take the first reply, so the third command finds no slot.
+    for sequence in 12..=14 {
+        gateway.send(silent(sequence, "lockdown")).await;
+    }
+    wait_sequence(&db.store, 14).await;
+    let callbacks = callbacks_when_idle(&commands, &rest).await;
+    assert_eq!(callbacks[0].0, "112");
+    assert_eq!(
+        callbacks[0].1["data"]["content"],
+        two_bot_core::router::GUILD_RESTRICTED_REPLY
+    );
+    assert!(callbacks.iter().all(|(id, _)| id != "114"), "{callbacks:?}");
+    assert_eq!(
+        tables_naming_the_other_guild(&db.pool).await,
+        Vec::<String>::new()
+    );
+
+    runner.abort();
+    let _ = runner.await;
+    gateway.stop().await;
+    rest.shutdown().await;
     db.close().await;
 }
 
