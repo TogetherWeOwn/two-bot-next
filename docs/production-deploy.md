@@ -223,7 +223,10 @@ exists, Wrangler warns and then replaces it.
 
 That replacement removes the secret, so every later release needs the line.
 Without it, production builds no music cards and refuses their buttons. Keep the
-line in a revert. If an older commit is released, store the ID as a secret again.
+line in a revert, and merge a forward change instead of releasing a commit without it.
+If such a commit is already live, release a newer one that has the line. Do not store
+the ID as a secret by hand: that makes a live version without the commit tag, and
+`drain` then refuses until the next release.
 
 If production's token moves to another app, change the ID in the same reviewed
 release. Get the ID from Discord, with the token that production uses. Do not
