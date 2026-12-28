@@ -290,13 +290,15 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
     // After a version change the ownership Durable Object keeps running the
     // previous code until Cloudflare's deferred update reaches it (up to
     // about 300 s), and the edge can still route to the old version: the read
-    // answers 503 deployment_mismatch, or a 200 naming the old deployment.
+    // answers 503 deployment_mismatch, or a 200 naming the old deployment. A
+    // read that is under way when the object is replaced answers 503
+    // operation_failed.
     for (let attempt = 1; ; attempt++) {
       attempts = attempt;
       try {
         return await readState();
       } catch (error) {
-        const propagating = (error instanceof HttpFailure && error.status === 503 && error.reason === "deployment_mismatch") ||
+        const propagating = (error instanceof HttpFailure && error.status === 503 && ["deployment_mismatch", "operation_failed"].includes(error.reason)) ||
           (expectedDeploymentId !== undefined && !(error instanceof HttpFailure) && /^Production deployment mismatch/.test(error.message));
         if ((!propagating && !(error instanceof TransientFailure)) || attempt >= statusAttempts ||
             now() - started + statusRetryDelayMs > statusWindowMs) throw error;
