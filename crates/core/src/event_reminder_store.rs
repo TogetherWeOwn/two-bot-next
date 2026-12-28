@@ -15,7 +15,7 @@
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 
 use crate::rsvp::MAX_RSVPS_PER_EVENT;
-use crate::scheduled::format_iso_ms;
+use crate::scheduled::{format_iso_ms, SCHEDULER_TICK_MS};
 
 const DEFAULT_LEAD_MINUTES: i16 = 15;
 /// Default delivery window for a guild without a saved rule.
@@ -75,6 +75,8 @@ pub async fn due_event_reminders(
 
 /// Apply an earlier start cutoff before reading any candidate's attendee roster.
 /// The cutoff cannot widen the ordinary lead window or the two-event batch.
+/// Give first reminders their last chance before moved events, but only when
+/// the guild has room for a first claim. Dispatch rechecks capacity under lock.
 pub async fn due_event_reminders_before(
     pool: &PgPool,
     guild: &str,
@@ -99,13 +101,20 @@ pub async fn due_event_reminders_before(
                            AND r.status IN ('going', 'interested'))
             AND ",
         start_is_unclaimed!("$2"),
-        " ORDER BY e.starts_at, e.event_id LIMIT $4"
+        " ORDER BY (e.starts_at <= $6
+                    AND NOT EXISTS (SELECT 1 FROM automation_audit_log d
+                                     WHERE d.id = 'event:reminder:' || e.guild_id || ':' || e.event_id)
+                    AND (SELECT count(*) FROM automation_audit_log
+                          WHERE guild_id = $1 AND action = 'rsvp.reminder_attempt') < $7) DESC,
+                   e.starts_at, e.event_id LIMIT $4"
     ))
     .bind(guild)
     .bind(format_iso_ms(now))
     .bind(format_iso_ms(latest_start.min(now.saturating_add(lead_ms))))
     .bind(EVENT_REMINDER_BATCH_LIMIT)
     .bind(MAX_RSVPS_PER_EVENT + 1)
+    .bind(format_iso_ms(now.saturating_add(SCHEDULER_TICK_MS)))
+    .bind(DELIVERY_CAP)
     .fetch_all(pool)
     .await
 }

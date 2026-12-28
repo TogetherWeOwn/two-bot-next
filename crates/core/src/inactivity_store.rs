@@ -119,14 +119,16 @@ impl GuildSweep {
 
 /// SQL for the flag that covers a member's current quiet spell: their
 /// `inactive_flagged_at`, or NULL when they have been seen since it was
-/// decided. A sweep only flags members last seen before its cutoff, so anyone
-/// seen at or after that cutoff has returned, even if the activity was saved
-/// late and is older than the flag itself. The cutoff comes from the flag's
-/// own event, found by its unique key, because the threshold can change later.
-/// Without a readable event, only activity since the flag counts as a return.
+/// decided. A member was last seen when they were last active or when they
+/// joined, whichever is later, so a rejoin starts a new spell. A sweep only
+/// flags members last seen before its cutoff, so anyone seen at or after that
+/// cutoff has returned, even if the activity was saved late and is older than
+/// the flag itself. The cutoff comes from the flag's own event, found by its
+/// unique key, because the threshold can change later. Without a readable
+/// event, only activity since the flag counts as a return.
 macro_rules! current_flag {
     () => {
-        r#"CASE WHEN COALESCE(last_active_at, joined_at) >= COALESCE(
+        r#"CASE WHEN GREATEST(last_active_at, joined_at) >= COALESCE(
                     (SELECT members.inactive_flagged_at - make_interval(hours => 24 *
                             substring(flag.metadata FROM '^[{]"thresholdDays":([0-9]{1,6})[}]$')::int)
                        FROM events AS flag
@@ -190,11 +192,11 @@ async fn run_sweep_inner(
     macro_rules! select_members {
         ($guild_filter:literal) => {
             concat!(
-                "SELECT guild_id, member_id, COALESCE(last_active_at, joined_at), is_bot
+                "SELECT guild_id, member_id, GREATEST(last_active_at, joined_at), is_bot
                FROM members
               WHERE left_at IS NULL
                 AND NOT is_bot
-                AND COALESCE(last_active_at, joined_at) < $1::timestamptz
+                AND GREATEST(last_active_at, joined_at) < $1::timestamptz
                 AND ",
                 current_flag!(),
                 " IS NULL
@@ -287,7 +289,7 @@ async fn run_sweep_inner(
                 Option<sqlx::types::time::OffsetDateTime>,
             );
             let fresh: Option<FreshRow> = sqlx::query_as(concat!(
-                "SELECT COALESCE(last_active_at, joined_at), ",
+                "SELECT GREATEST(last_active_at, joined_at), ",
                 current_flag!(),
                 ", is_bot, left_at
                FROM members WHERE guild_id = $1 AND member_id = $2 FOR UPDATE",

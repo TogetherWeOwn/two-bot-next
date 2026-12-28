@@ -539,10 +539,15 @@ archive. Take a new backup with the writers stopped.
 Restore never moves the sequences of other excluded tables. The probe accepts
 that for `gateway_onboarding_jobs.id`, because the id is not used outside the bot.
 
+The probe still reads every live sequence, including that one. A login that also runs
+the live query from `--print-sequences-query` needs `SELECT` on
+`gateway_onboarding_jobs_id_seq` in addition to the dump role's grants. `USAGE` is not
+enough. Without it, the `sequences` check fails and names the sequence. The backup
+itself does not need this grant.
+
 A restore or a rollback import sets the next id of a sequence without allocating
 it, and `pg_sequences` shows such a sequence as never used. The probe therefore
-reads each sequence itself and counts every id before the next one as issued. The
-login that runs its query needs `SELECT` on every sequence. `USAGE` is not enough.
+reads each sequence itself and counts every id before the next one as issued.
 
 After upgrading, run the SQL from `--print-sequences-query` again and replace
 the JSON file you pass to `--sequences`. The probe rejects older results because
