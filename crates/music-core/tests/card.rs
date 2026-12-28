@@ -138,7 +138,7 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
         Status::Playing,
         track(Art::Returned(COVER), Source::Autoplay),
     );
-    let page_rows = rows(4..=6);
+    let page_rows = rows(1..=3);
     card.song = 3;
     card.rows = &page_rows;
     card.view = View::Queue { page: 1, pages: 3 };
@@ -155,7 +155,7 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
         "{text}"
     );
     assert!(
-        text.contains("-# `04`・<@123456789012345678>") && text.contains("-# `05`\n"),
+        text.contains("-# `01`\n") && text.contains("-# `02`・<@123456789012345678>"),
         "{text}"
     );
     let disabled = |body: &Value, action: &str| button_for(body, action)["disabled"] == true;
@@ -175,7 +175,7 @@ fn queue_view_pages_in_place_and_keeps_the_controls() {
     assert_eq!(button_for(&last, "queue_first")["style"], 1);
     assert_eq!(button_for(&last, "queue")["style"], 3);
     card.song = 1;
-    let full = rows(2..=6);
+    let full = rows(1..=5);
     card.rows = &full;
     card.view = View::Queue { page: 1, pages: 3 };
     let mut parts_used = 0;

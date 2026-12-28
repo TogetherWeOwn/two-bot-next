@@ -99,7 +99,8 @@ def prepare():
     for constant in constants.splitlines():
         if constant in cache:
             constants = constants.replace(constant, "")
-    insertion_start = gateway.index("if let Some(OnboardingJob::Interaction(interaction)) = onboarding_job")
+    registration = block(gateway, gateway.index("let registration = match onboarding_job {")) + ";"
+    insertion_start = gateway.index("if let Some((mut live, interaction)) = registration")
     insertion_start = gateway.index("Some(ticket) =>", insertion_start)
     insertion = block(gateway, insertion_start)
     insertion = insertion[insertion.index("{") + 1:-1]
@@ -114,6 +115,7 @@ def prepare():
     replacements = {
         "// SCHEDULING_SOURCE": poll + "\n" + schedule + "\n" + wrapper,
         "// CACHE_SOURCE": constants + "\n" + cache,
+        "// REGISTRATION_SOURCE": registration,
         "// INSERT_SOURCE": insertion,
         "// CLAIM_SOURCE": claim,
         "// RECOVERY_SOURCE": jobs,
