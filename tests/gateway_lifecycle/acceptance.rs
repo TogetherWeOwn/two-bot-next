@@ -172,6 +172,9 @@ mod cache_adapter {
     use twilight_model::application::interaction::Interaction;
     use two_bot_core::onboarding::MembershipTrigger;
 
+    // Room in the intake. This fixture starts after it.
+    struct Place;
+
     // RECOVERY_SOURCE
     // CACHE_SOURCE
 
@@ -184,6 +187,7 @@ mod cache_adapter {
         observed_generation: u64,
     ) {
         let onboarding_job = Some(OnboardingJob::Interaction(interaction));
+        let place = None;
         // REGISTRATION_SOURCE
         let (mut live, interaction) = registration.expect("an interaction is registered");
         // INSERT_SOURCE
