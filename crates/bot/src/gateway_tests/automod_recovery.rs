@@ -527,12 +527,13 @@ async fn restart_finishes_what_a_killed_process_left() {
             bench.violations().await,
             bench.settled().await,
         );
-        eprintln!(
+        let report = format!(
             "{:<22} deletes, count, claim: {found:?}, want {expected:?}",
             crash.name
         );
+        eprintln!("{report}");
         if found != expected {
-            wrong.push(crash.name);
+            wrong.push(report);
         }
         bench.close().await;
     }
