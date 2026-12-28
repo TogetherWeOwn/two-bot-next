@@ -36,6 +36,7 @@ mod retention_windows;
 mod role_rewards_cli;
 mod rollback_delta_dispositions_acceptance;
 mod rollback_delta_import_apply;
+mod rollback_import_readiness;
 mod scheduled_store;
 mod self_role_ack_acceptance;
 mod self_role_catalogue_drain;

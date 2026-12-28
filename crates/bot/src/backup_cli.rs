@@ -712,7 +712,7 @@ fn warn_missing_dump_data(manifest: &dump_file::DumpManifest) {
     let unmarked = manifest.missing_rowless_allocators();
     if !unmarked.is_empty() {
         eprintln!(
-            "restore: WARNING: v{} dump has no position for {}: a fresh target issues ids that old music tokens and playlist ids can match",
+            "restore: WARNING: v{} dump has no position for {}. A fresh target may reuse these ids",
             manifest.version,
             unmarked.join(", ")
         );
