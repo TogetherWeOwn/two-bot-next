@@ -580,11 +580,16 @@ For a rollback to a database from before a cutover, follow the
 [order of a rollback](rollback-delta.md#order-of-a-rollback). The
 last export has every receipt, and `rollback-delta import` itself repeats the opt-outs,
 the requested deletions and the operator erasures that came after the backup. So steps 2
-to 5 are not needed, so skip them. Step 4 before the import can even keep a member out who
+to 5 are not needed. Skip them. Step 4 before the import can even keep a member out who
 is in again: one who had repeated their opt-out right before the backup, and opted in, out
 and in again after it. Step 5, before or after the import, would also delete what a member
 who came back has stored since. After the import, step 3 shows if all of it is repeated: no
-opt-outs, no requested deletions and no operator erasures.
+opt-outs, no requested deletions and no operator erasures. If a member got a new opt-out on
+the restored database before this check, step 3 refuses with `the restored database knows
+of later changes than the previous one`, because the previous one does not have that
+request. The opt-out stays. Go by the import then: exit code 0 or 3 means that it repeated
+everything, see [What an import changes](rollback-delta.md#what-an-import-changes). Without
+such a request, check whether the URLs are swapped.
 
 A restored session is resumed only if the backup is at most 15 minutes old. From an
 older one, or if Discord refuses to resume, the bot does not learn who left since, as

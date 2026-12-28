@@ -492,8 +492,9 @@ impl Erasures {
     }
 
     /// Members whose removal is new to the target, although it has something from
-    /// after that: either such a row, or the bot ran there after the last time that
-    /// it ran on the live database. A message that it got then can be an old one.
+    /// after that: either such a row, or any row in that server, and the bot ran there
+    /// after the last time that it ran on the live database. A message that it got then
+    /// can be an old one.
     async fn mixed(
         &self,
         conn: &mut PgConnection,
@@ -518,7 +519,9 @@ impl Erasures {
                 .bind(removed_at)
                 .fetch_one(&mut *conn)
                 .await?;
-                if bot_ran || has_newer_rows(conn, &plan, member, removed_at).await? {
+                if bot_ran && has_rows(conn, removed, member).await?
+                    || has_newer_rows(conn, &plan, member, removed_at).await?
+                {
                     mixed.insert(member.clone());
                 }
             }
@@ -948,6 +951,39 @@ async fn with_newer_rows<'a>(
         }
     }
     Ok(found)
+}
+
+/// Whether the target has a row in this server that the removal deletes or clears.
+/// [`members_of`] also finds who has one in another server only.
+async fn has_rows(
+    conn: &mut PgConnection,
+    removed: &Removed,
+    (guild, member): &Member,
+) -> Result<bool, sqlx::Error> {
+    let deleted = removed.plan.iter();
+    let deleted = deleted.map(|entry| (&*entry.table, &*entry.predicate));
+    let cleared = [
+        (
+            DRAWS,
+            "guild_id = $1 AND (winner_ids ? $2 OR reroll_kind = 'single:' || $2)",
+        ),
+        (UNBANS, "guild_id = $1 AND user_id = $2"),
+    ];
+    let cleared = cleared
+        .into_iter()
+        .filter(|(table, _)| removed.covers(table));
+    for (table, predicate) in deleted.chain(cleared) {
+        let sql = format!("SELECT EXISTS (SELECT FROM {table} WHERE {predicate})");
+        let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(guild)
+            .bind(member)
+            .fetch_one(&mut *conn)
+            .await?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the target has a row of the member with a time after the removal. A backup

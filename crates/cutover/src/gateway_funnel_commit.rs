@@ -225,7 +225,12 @@ impl GatewaySessionStore {
         }
         for event in sent {
             let ladder = ladders.entry(event.member_id).or_default();
-            if place_message(&mut ladder.rungs, event.clone()) {
+            // Whoever holds a row may be giving it to an earlier message. Then the one that
+            // it has here is stored nowhere, and has to wait like a new one.
+            let may_go = ladder.held
+                && (ladder.rows.iter().flatten())
+                    .any(|(_, stored_at)| *stored_at == event.occurred_at);
+            if place_message(&mut ladder.rungs, event.clone()) || may_go {
                 ladder.sent.push(event);
             }
         }
