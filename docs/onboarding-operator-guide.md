@@ -559,16 +559,20 @@ That loses what was stored since the start, also later choices.
   bot.
 - It queues the purge of each server that the previous database has a queued purge for,
   or no longer has members and events of. It does so before it repeats anything about
-  members, and changes nothing about them if a server cannot be queued. The bot purges a
+  members, and changes nothing about them if one of these servers cannot be queued. A
+  repeated choice can be the first row about a server. If that server cannot be queued,
+  the command fails after the change, and the next run queues it. The bot purges a
   server only while Discord says that the bot is out of it, and drops the purge once
   Discord names the server in a new session. So a server that is counted because all its
   members opted out loses nothing else.
-- It cannot see that the bot left a server in two cases: if the backup has no members and
-  no events of that server and the previous database has other rows of it, and if the bot
-  came back since. The rows from before are then in the restored database again. If you
-  know of such a server, do not start the gateway on the restored database, and do not
-  delete single rows by hand. If the bot can still run on the previous database, start it
-  there again.
+- If the bot came back to a server after the backup and left it again, the purge gets the
+  deadline of the later removal.
+- It cannot see that the bot left a server in two cases: if the backup has no members, no
+  events and no captures (`event_store`) of that server and the previous database has
+  other rows of it, and if the bot came back since. The rows from before are then in the
+  restored database again. If you know of such a server, do not start the gateway on the
+  restored database, and do not delete single rows by hand. If the bot can still run on
+  the previous database, start it there again.
 - It checks everything again at the end. If something is left, it fails with the
   number. An unsettled moderation action can cause that, as for `erase-member`. Settle
   it and run the command again. A second run repeats only what is left.
