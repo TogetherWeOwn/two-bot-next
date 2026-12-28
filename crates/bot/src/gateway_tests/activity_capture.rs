@@ -27,6 +27,13 @@ fn frame(sequence: u64, kind: &str, mut data: Value) -> Message {
     Message::text(json!({"op":0,"s":sequence,"t":kind,"d":data}).to_string())
 }
 
+/// A leave from the server of these tests.
+fn leave(sequence: u64) -> Value {
+    let mut leave = super::leave(sequence);
+    leave["d"]["guild_id"] = json!(GUILD);
+    leave
+}
+
 fn vote(sequence: u64, answer: u64) -> Message {
     let data = json!({"channel_id":"4","message_id":"17","user_id":MEMBER,"answer_id":answer});
     frame(sequence, "MESSAGE_POLL_VOTE_ADD", data)
