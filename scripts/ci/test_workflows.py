@@ -241,6 +241,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("needs.live_check.result == 'skipped'", deploy["if"])
         self.assertEqual(jobs["rollback"]["needs"], "deploy")
 
+    def test_only_production_deploys_and_rollbacks_leave_a_deployment_record(self):
+        # The stable release finds the live commit in the ten newest records, so a job that only reads must not add one.
+        records = {(workflow, name) for workflow, text in self.workflows.items() for name, job in text["jobs"].items()
+                   if isinstance(environment := job.get("environment"), (str, dict))
+                   and (environment if isinstance(environment, str) else environment["name"]) == "production"
+                   and (isinstance(environment, str) or environment.get("deployment") != "false")}
+        self.assertEqual(records, {("deploy-production.yml", "deploy"), ("deploy-production.yml", "rollback"),
+                                   ("deploy-music-production.yml", "production")})
+
     def test_duplicate_keys_cannot_hide_an_enabled_job(self):
         with self.assertRaises(ValueError):
             yaml.load("jobs:\n  deploy:\n    if: '${{ false }}'\n    if: true\n", Loader=UniqueKeyLoader)

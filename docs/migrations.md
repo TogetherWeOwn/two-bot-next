@@ -173,8 +173,11 @@ exist yet, so a new view or function needs `IF to_regnamespace('web_v1') IS NOT 
 ## Existing migration changes
 
 Prefer an **additive new migration**, especially after a migration has shipped.
-Do not remove, rename or renumber existing files. If an exceptional edit is
-necessary before rollout, intentionally replace that file's `sha256` **and** its
+Do not remove, rename or renumber a file that production applied: the next deploy
+stops until it is back. A pending one can go, together with its lock entry, when
+[a deploy stops on it](production-deploy.md). The checker then warns, because it
+can't know what production applied. A file that replaces it under a new name or
+number needs a fresh justification. If an exceptional edit is necessary before rollout, intentionally replace that file's `sha256` **and** its
 `justification` with a fresh explanation of the specific edit and why it is safe.
 An unchanged justification (including whitespace-only changes) fails the
 baseline comparison even when the checksum has been regenerated.
@@ -213,8 +216,8 @@ are still compared.
 
 Without `--base-ref`, the checker verifies current numbering and hashes only;
 it cannot determine whether a justification was changed. CI always supplies the
-baseline so edits accompanied by silent checksum rewrites and removals of both a
-migration and its lock entry cannot pass.
+baseline, so an edit with a silent checksum rewrite cannot pass, under the same
+name or a new one. Removing both a migration and its lock entry passes with a warning.
 
 The disposable PR database proof uses the common ancestor for the prior
 binary and the selected merge commit for the candidate schema. If its

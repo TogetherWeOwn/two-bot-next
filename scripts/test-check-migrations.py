@@ -141,13 +141,33 @@ class MigrationTests(unittest.TestCase):
         self.lock()
         self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
 
-    def test_renaming_file_and_lock_entry_warns(self):
+    def test_a_replacement_under_a_new_name_needs_its_own_justification(self):
         ref = self.commit_baseline()
-        (self.root / FIRST).rename((self.root / FIRST).with_name("0001_renamed.sql"))
-        entry = self.entries.pop(FIRST)
-        self.entries["crates/cutover/migrations/0001_renamed.sql"] = entry
+        changed = SQL.replace(b"id bigint", b"id int")
+        reason = self.entries.pop(FIRST)["justification"]
+        (self.root / FIRST).unlink()
+        for path in ("crates/cutover/migrations/0001_revised.sql", "crates/cutover/migrations/0002_first.sql",
+                     "crates/store/migrations/0001_first.sql"):
+            for contents in (changed, SQL):
+                with self.subTest(path=path, changed=contents != SQL):
+                    self.write(path, contents)
+                    for copied in (reason, f"  {reason.replace(' ', '  ')} "):
+                        self.entries[path] = {"sha256": checker.digest(contents), "justification": copied}
+                        self.lock()
+                        self.assertIn(f"{path}: replaces {FIRST} and needs a fresh justification", self.cli("--base-ref", ref, success=False))
+                    self.entries[path]["justification"] = "Replace the first table before any database applied it."
+                    self.lock()
+                    self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
+                    del self.entries[path]
+                    (self.root / path).unlink()
+
+    def test_two_new_migrations_may_share_a_justification(self):
+        ref = self.commit_baseline()
+        for path in (SECOND, "crates/cutover/migrations/0003_third.sql"):
+            self.write(path, SQL.replace(b"first", path[-10:-4].strip("_").encode()))
+            self.entries[path] = {"sha256": checker.digest((self.root / path).read_bytes()), "justification": self.entries[FIRST]["justification"]}
         self.lock()
-        self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
+        self.cli("--base-ref", ref)
 
     def test_stale_lock_entry(self):
         (self.root / FIRST).unlink()

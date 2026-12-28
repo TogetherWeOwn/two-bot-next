@@ -138,15 +138,20 @@ def validate(migrations, lock, previous=None, previous_lock=None):
     for path, checksum in migrations.items():
         if checksum != lock[path]["sha256"]:
             raise MigrationError(f"{path}: checksum changed; use a new migration or intentionally update the lock with a justification")
+    def same_reason(path, old_path):
+        old_reason = (previous_lock or {}).get(old_path, {}).get("justification", "")
+        return lock[path]["justification"].split() == old_reason.split()
+
     for path, checksum in (previous or {}).items():
         if path not in migrations:
+            for new in sorted(set(migrations) - set(previous)):
+                if same_reason(new, path):
+                    raise MigrationError(f"{new}: replaces {path} and needs a fresh justification line")
             # Main can be ahead of production. The deploy reads production's ledger and stops when it applied this one.
             print(f"::warning::{path} is gone. If production applied it, the next deploy stops until it is back")
             continue
-        if migrations[path] != checksum:
-            old_reason = (previous_lock or {}).get(path, {}).get("justification", "")
-            if lock[path]["justification"].split() == old_reason.split():
-                raise MigrationError(f"{path}: changed migration needs a fresh justification line relative to the Git baseline")
+        if migrations[path] != checksum and same_reason(path, path):
+            raise MigrationError(f"{path}: changed migration needs a fresh justification line relative to the Git baseline")
 
 
 def main(argv=None):

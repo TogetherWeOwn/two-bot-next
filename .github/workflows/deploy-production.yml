@@ -108,9 +108,10 @@ jobs:
     needs: [changes, migrate_plan]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # For the Cloudflare token.
+    # For the Cloudflare token. Without a deployment record, because this job deploys nothing.
     environment:
       name: production
+      deployment: false
     steps:
       # "Re-run failed jobs" keeps the old answer of `changes` and the old plan.
       - name: Stop a rerun that skips the release check
