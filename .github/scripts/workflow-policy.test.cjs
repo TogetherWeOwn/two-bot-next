@@ -312,14 +312,15 @@ test("a deploy checks its migrations against every release that can be live, not
     '#!/usr/bin/env bash\ncase $2 in\n  */commits/*) sha=${2#*/commits/}; sha=${sha%%/*} ;;\n  */actions/workflows/deploy-production.yml/runs\\?head_sha=*) sha=${2#*head_sha=}; sha=${sha%%&*} ;;\n  *) exit 1 ;;\nesac\n[[ $sha != "$BROKEN" ]] || exit 1\nif [[ $2 == */commits/* ]]; then jq -c --arg sha "$sha" ".[\\$sha] // []" <<<"$STATUSES"; else jq -c --arg sha "$sha" "if . then {total_count: map(select(. == \\$sha)) | length} else {} end" <<<"$STARTED"; fi\n',
     { mode: 0o755 },
   );
-  const deploy = (states, broken = "", started = []) =>
-    spawnSync("bash", ["-e", "-c", script], {
+  const deploy = (states, broken = "", started = [], run = script, base = "") =>
+    spawnSync("bash", ["-e", "-c", run], {
       cwd: repo,
       encoding: "utf8",
       env: {
         PATH: `${join(repo, ".git")}:${process.env.PATH}`,
         GITHUB_REPOSITORY: "o/r",
         BROKEN: broken,
+        BASE_SHA: base,
         STARTED: JSON.stringify(started),
         STATUSES: JSON.stringify(
           Object.fromEntries(Object.entries(states).map(([sha, list]) => [sha, list.map((state) => ({ context: "deploy / production", state }))])),
@@ -344,6 +345,25 @@ test("a deploy checks its migrations against every release that can be live, not
   }
   assert.equal(deploy({ [stopped]: ["success"] }, "", [reads]).status, 0, "a deploy before the live release counts as live");
   assert.notEqual(deploy({ [before]: ["success"] }, "", null).status, 0, "a deploy goes on when the deploy runs are unreadable");
+
+  // A merge is no release: the pull request that takes the drop out again has to pass CI, or no deploy can start any more.
+  const gateFiles = Object.fromEntries(["scripts/check-migrations.py", "scripts/lint_migrations.py", "scripts/script_intake.py"].map((file) => [file, readFileSync(join(__dirname, "../..", file), "utf8")]));
+  const { createHash } = require("node:crypto");
+  const lock = (...files) => {
+    const entry = (file) => [`crates/store/migrations/${file}`, { sha256: createHash("sha256").update(readFileSync(join(repo, "crates/store/migrations", file))).digest("hex"), justification: "x" }];
+    return JSON.stringify({ version: 1, migrations: Object.fromEntries(files.map(entry)) });
+  };
+  const merged = commit({ ...gateFiles, "migrations.lock": lock("0001_things.sql", "0002_drop.sql") });
+  const list = { "migrations.lock": lock("0001_things.sql") };
+  const runs = [...workflow("ci.yml").matchAll(/^ {8}run: (?:\|\n((?: {10}.*\n)+)|(.*)\n)/gm)].map(([, lines, line]) => lines ?? line);
+  const ci = runs.find((run) => run.includes('python3 scripts/check-migrations.py --base-ref "$BASE_SHA"')).replace(/^ {10}/gm, "");
+  git("rm", "-q", "crates/store/migrations/0002_drop.sql");
+  commit(list);
+  const revert = (states, broken, started) => deploy(states, broken, started, ci, merged);
+  const undone = revert({ [reads]: ["success"] });
+  assert.equal(undone.status, 0, `a drop that was never deployed cannot be reverted: ${undone.stdout}${undone.stderr}`);
+  assert.notEqual(revert({ [reads]: ["success"] }, "", [merged]).status, 0, "a migration that a deploy can have applied goes");
+  assert.notEqual(revert({ [reads]: ["success"] }, merged).status, 0, "a migration goes when GitHub does not answer");
 });
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
