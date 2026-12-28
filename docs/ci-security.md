@@ -126,7 +126,7 @@ are preserved until those callers migrate.
 Every `ci.yml` job runs on `ubuntu-latest` unless the repository variable
 `CI_HEAVY_RUNNER` is `boat` and the run is a first attempt on protected `main`
 or a same-repository PR into `main`, started by `Rick7C2`,
-`togetherweown[bot]` or `two-ops-two-bot-next[bot]` (both the original and the
+`togetherweown[bot]` or `two-ops-agent-2[bot]` (both the original and the
 triggering actor). Reruns, forks, other refs and other actors fall back to
 `ubuntu-latest`. The `worker` job also has a fallback: a same-repository PR
 (including reruns and any actor) uses `blacksmith-2vcpu-ubuntu-2404` when

@@ -806,11 +806,11 @@ struct Histogram {
 
 impl Histogram {
     fn observe(&mut self, duration: Duration, bounds: &[u64]) {
-        let micros = duration.as_micros().min(u64::MAX as u128) as u64;
+        let elapsed = crate::temporal::Span::from(duration);
         self.count = self.count.saturating_add(1);
-        self.sum_micros = self.sum_micros.saturating_add(micros);
+        self.sum_micros = self.sum_micros.saturating_add(elapsed.floor_micros());
         for (bucket, bound) in self.buckets.iter_mut().zip(bounds) {
-            if micros <= *bound {
+            if elapsed <= Duration::from_micros(*bound).into() {
                 *bucket = bucket.saturating_add(1);
             }
         }
