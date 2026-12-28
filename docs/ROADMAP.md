@@ -20,7 +20,7 @@ proofs that a feature is active in production.
 Keep the always-on bot dependable: recover gateway sessions safely, make failures
 observable, and qualify changes with staging and rollback evidence. Voice-room
 correctness and safe recovery take precedence over expanding the feature set.
-This roadmap authorizes no deploy: every merge to `main` deploys production
+This roadmap authorizes no deploy: a maintainer starts each production deploy
 ([production deploy reference](production-deploy.md)).
 
 ### Member control and reusable responses
