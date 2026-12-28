@@ -331,8 +331,7 @@ async fn success_denial_and_store_errors_do_not_log_or_render_member_identity() 
     let db = database().await;
     seed(db.pool(), "LoggingControl", 0).await;
     let before = state(db.pool()).await;
-    let capture = crate::tracing_capture::global();
-    let start = capture.text().len();
+    let mark = crate::tracing_capture::global().mark();
     tracing::debug!("game-mix content acceptance capture active");
     let successful = dispatch(db.pool().clone(), staff()).await;
     let mut non_staff = staff();
@@ -344,7 +343,7 @@ async fn success_denial_and_store_errors_do_not_log_or_render_member_identity() 
         .await
         .expect("simulate unavailable report store");
     let failed = dispatch(db.pool().clone(), staff()).await;
-    let logged = capture.text().split_off(start);
+    let logged = mark.text();
     db.close().await.expect("dispose only owned database");
 
     assert_eq!(before, after, "success and refusal mutate nothing");

@@ -529,15 +529,6 @@ async fn missing_retention_tables_do_not_stop_the_gateway() {
     db.close().await.unwrap();
 }
 
-/// Process-wide tracing capture for the schema-gap skip lines, shared with
-/// every log-hygiene test in this binary (`crate::tracing_capture::global`).
-/// A thread-local `set_default` capture drops events from the spawned gateway
-/// worker on another thread once a sibling test caches callsite interest, so
-/// this test reads only the text appended after its own start offset.
-fn schema_gap_capture() -> &'static crate::tracing_capture::Capture {
-    crate::tracing_capture::global()
-}
-
 #[tokio::test]
 async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge() {
     let _replay_serial = replay_needed_serial().lock().await;
@@ -547,8 +538,7 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
         .execute(pool)
         .await
         .unwrap();
-    let capture = schema_gap_capture();
-    let start = capture.text().len();
+    let mark = crate::tracing_capture::global().mark();
     let mut peer = Peer::new().await;
     let (store, stop, task, _) = runner(pool, &mut peer, None).await;
     peer.send(delete(2, None)).await;
@@ -559,7 +549,7 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
         !task.is_finished(),
         "schema-gapped real delete must not stop the gateway"
     );
-    let logs = capture.text().split_off(start);
+    let logs = mark.text();
     assert!(
         logs.lines().any(|line| line.contains("ERROR")
             && line.contains("retention purge skipped; schema gap, operator replay required")
@@ -2315,10 +2305,9 @@ mod returns {
 
         let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
         assert_eq!(process.count_missed(pool).await, None);
-        let log = crate::tracing_capture::global();
-        let before = log.text().len();
+        let mark = crate::tracing_capture::global().mark();
         assert_eq!(process.count_missed(pool).await, Some(2));
-        let log = log.text()[before..].to_owned();
+        let log = mark.text();
         let line = log.lines().find(|line| line.contains("retention_unqueued"));
         let line = line.expect("the runbook reads the count from the log");
         assert!(line.contains("count=2"), "{line}");
