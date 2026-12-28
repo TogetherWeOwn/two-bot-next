@@ -57,16 +57,6 @@ fn guide_checks_export_size_offline_before_restore() {
     assert_eq!(large_line.status.code(), Some(2));
 }
 
-fn guide_sql(section: &'static str, relation: &str) -> &'static str {
-    section
-        .split("```sql")
-        .skip(1)
-        .filter_map(|block| block.split_once("```"))
-        .flat_map(|(sql, _)| sql.split(';'))
-        .find(|statement| statement.contains(relation))
-        .unwrap_or_else(|| panic!("missing guide query for {relation}"))
-}
-
 async fn guide_database() -> TestDatabase {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
     TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
@@ -236,7 +226,7 @@ async fn compare_needs_no_list_of_tables_and_sequences() -> TestResult {
     let starts = [
         "different Later on the key=sha256:",
         "extra Later on the key=sha256:",
-        "missing keyless row=",
+        "missing keyless n=1",
         "different later_names id=1",
         "different later_names id=2",
         "other columns or another key in table lfg_posts",
@@ -354,8 +344,8 @@ async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
              VALUES (1, '1', '7', '{actor}', '{at}');"
         )
     };
-    let erasure = |at: &str| {
-        format!("INSERT INTO member_erasure_audit (actor, erased_at) VALUES ('5', '{at}');")
+    let erasure = |actor: &str, at: &str| {
+        format!("INSERT INTO member_erasure_audit (actor, erased_at) VALUES ('{actor}', '{at}');")
     };
     let link = |member: &str| {
         format!("INSERT INTO steam_member_links VALUES ('1', '{member}', '9', '2026-07-01');")
@@ -395,6 +385,10 @@ async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
     let without = job(r#"{"Welcome":{"member_id":7}}"#);
     let spaced = job(r#"{"Welcome": {"member_id": 7, "proven_join_ms": 5}}"#);
     let escaped = job(r#"{"Welcome":{"member_id":7,"proven\u005fjoin_ms":5}}"#);
+    // Members choose their names. These say nothing about a proof.
+    let named = job(r#"{"Goodbye":{"username":"proven_join_ms","member_id":7}}"#);
+    let quoted = job(r#"{"Goodbye":{"username":"\"proven_join_ms\":\u0041\"","member_id":7}}"#);
+    let cut_off = job(r#"{"Welcome":{"proven_join_ms":5,"username":"#);
     let mut wrong = Vec::new();
     let (backup, gone, recovery) = ("2026-07-01", "2026-07-02", "2026-08-02");
     for (name, on_source, on_restored, safe) in [
@@ -406,6 +400,9 @@ async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
         ("job, kept", with_proof.clone(), with_proof, false),
         ("job, spaced", spaced.clone(), spaced, false),
         ("job, escaped", escaped.clone(), escaped, false),
+        ("job, only a name", named.clone(), named, true),
+        ("job, a quoted name", quoted.clone(), quoted, true),
+        ("job, cut off", cut_off.clone(), cut_off, false),
         (
             "unban",
             unban("pending", false),
@@ -436,34 +433,45 @@ async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
             unban("quarantined", false),
             false,
         ),
-        ("cutoff, repeated", cutoff(backup), cutoff(recovery), true),
-        ("cutoff, not repeated", cutoff(backup), cutoff(gone), false),
+        ("cutoff, same", cutoff(backup), cutoff(backup), true),
+        // The bot refuses what a member did before these times.
+        ("cutoff, later", cutoff(backup), cutoff(recovery), false),
         ("cutoff, earlier", cutoff(recovery), cutoff(backup), false),
-        ("cutoff, new", none(), cutoff(recovery), true),
-        ("cutoff, came back", none(), cutoff(backup), false),
-        ("cutoff, in the future", none(), cutoff("2999-01-01"), false),
+        ("cutoff, new", none(), cutoff(recovery), false),
         ("cutoff, lost", cutoff(backup), none(), false),
         (
             "opt-out, repeated",
             none(),
             opt_out("restore:5", recovery),
-            true,
-        ),
-        (
-            "opt-out, came back",
-            none(),
-            opt_out("restore:5", backup),
-            false,
-        ),
-        (
-            "opt-out, of a member",
-            none(),
-            opt_out("member", recovery),
             false,
         ),
         ("opt-out, lost", opt_out("member", backup), none(), false),
-        ("erasure, repeated", none(), erasure(recovery), true),
-        ("erasure, came back", none(), erasure(backup), false),
+        (
+            "erasure, repeated",
+            none(),
+            erasure("restore:5", recovery),
+            true,
+        ),
+        ("erasure, unmarked", none(), erasure("5", recovery), false),
+        (
+            "erasure, repeated again",
+            erasure("5", backup) + &erasure("restore:5", gone),
+            erasure("5", backup) + &erasure("restore:5", gone) + &erasure("restore:6", recovery),
+            true,
+        ),
+        (
+            "erasure, older than the source's",
+            erasure("5", gone),
+            erasure("5", gone) + &erasure("restore:5", backup),
+            false,
+        ),
+        (
+            "erasure, in the future",
+            none(),
+            erasure("restore:5", "2999-01-01"),
+            false,
+        ),
+        ("erasure, lost", erasure("restore:5", backup), none(), false),
         ("cleared", link("7") + &link("8"), none(), true),
         ("cleared in part", link("7") + &link("8"), link("7"), false),
         ("token, same", setting(-10), setting(-10), true),
@@ -513,88 +521,6 @@ fn guide_compares_every_table_right_before_startup() {
         .expect("compare");
     assert!(last_compare > last_import, "nothing may change after it");
     assert!(before_start[last_compare..].contains("exit **0**"));
-}
-
-/// Runs the guide's own commands for one row. What the recovery wrote has to survive.
-#[tokio::test]
-async fn guide_settles_one_row_and_keeps_the_rest() -> TestResult {
-    let (source, restored) = (guide_database().await, guide_database().await);
-    for (db, words) in [(&source, "new"), (&restored, "old")] {
-        sqlx::query(
-            "INSERT INTO sticky_messages (guild_id, channel_id, body, created_by, created_at, updated_by, updated_at)
-             VALUES ('1', '10', $1, '5', '2026-08-01', '5', '2026-08-01'),
-                    ('1', '11', 'same', '5', '2026-08-01', '5', '2026-08-01')",
-        )
-        .bind(words)
-        .execute(db.pool())
-        .await?;
-    }
-    let (_, step) = GUIDE.split_once("Settle every line").unwrap();
-    let block = step
-        .split("```sh")
-        .skip(1)
-        .filter_map(|block| block.split_once("```"))
-        .map(|(block, _)| block)
-        .find(|block| block.contains("psql"))
-        .expect("the guide has to show how to settle a row");
-    assert!(
-        !GUIDE.contains("TRUNCATE"),
-        "a whole table holds more than the named rows"
-    );
-    let dir = std::env::temp_dir().join(format!("rollback-row-{}", std::process::id()));
-    std::fs::create_dir(&dir)?;
-    let url = |db: &TestDatabase| format!("postgres://agent_test:@agent-testdb:5432/{}", db.name());
-    let done = std::process::Command::new("sh")
-        .current_dir(&dir)
-        .args(["-ec", block])
-        .env("TWO_PREVIOUS_DATABASE_URL", url(&source))
-        .env("TWO_DATABASE_URL", url(&restored))
-        .output()?;
-    let left = std::fs::read_dir(&dir)?.count();
-    std::fs::remove_dir_all(&dir)?;
-    assert!(
-        done.status.success(),
-        "{}",
-        String::from_utf8_lossy(&done.stderr)
-    );
-    assert_eq!(left, 0, "the row does not stay on disk");
-    let (code, lines, summary) = compare_command(&source, &restored);
-    assert_eq!((code, lines.as_str()), (Some(0), ""), "{summary}");
-    source.close().await?;
-    restored.close().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn guide_reserves_event_ids_missing_from_the_export() -> TestResult {
-    let (source, restored) = GUIDE.split_once("two-bot restore ").unwrap();
-    let (before_import, _) = restored.split_once("rollback-delta import --file").unwrap();
-    let read = guide_sql(source, "events_id_seq");
-    let advance = guide_sql(before_import, "events_id_seq");
-    let db = guide_database().await;
-    let pool = db.pool();
-    // An opt-out removed event 42. Only its journal entry survives.
-    sqlx::query("SELECT setval('events_id_seq', 42)")
-        .execute(pool)
-        .await?;
-    let mark: i64 = sqlx::query_scalar(read).fetch_one(pool).await?;
-    for (restored_mark, expected) in [(41_i64, 43_i64), (50, 51)] {
-        sqlx::query("SELECT setval('events_id_seq', $1)")
-            .bind(restored_mark)
-            .execute(pool)
-            .await?;
-        sqlx::query(sqlx::AssertSqlSafe(
-            advance.replace("event_mark", &mark.to_string()),
-        ))
-        .execute(pool)
-        .await?;
-        let next: i64 = sqlx::query_scalar("SELECT nextval('events_id_seq')")
-            .fetch_one(pool)
-            .await?;
-        assert_eq!(next, expected);
-    }
-    db.close().await.unwrap();
-    Ok(())
 }
 
 #[test]

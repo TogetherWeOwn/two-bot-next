@@ -12,15 +12,14 @@ use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::privacy::restored::{repeat_after_restore, RepeatError, Repeated};
 use two_bot_cutover::privacy::{is_opted_out, opt_back_in, opt_out_member};
 use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
-use two_bot_cutover::rollback_compare::{compare, Comparison, Kind};
 use two_bot_cutover::rollback_delta::export_delta;
 use two_bot_cutover::rollback_import::{apply_import, parse_import};
 use two_bot_testsupport::TestDatabase;
 
-const GUILD: &str = "1773000000000000001";
+pub(super) const GUILD: &str = "1773000000000000001";
 const OTHER_GUILD: &str = "1773000000000000002";
 /// Erased by an operator after the backup.
-const ERASED: &str = "123456789012345600";
+pub(super) const ERASED: &str = "123456789012345600";
 const EXECUTE: ErasureMode = ErasureMode::Execute { actor: "test" };
 
 #[derive(Clone, Copy)]
@@ -33,8 +32,8 @@ enum Step {
 }
 use Step::*;
 
-struct Story {
-    member: &'static str,
+pub(super) struct Story {
+    pub(super) member: &'static str,
     before: &'static [Step],
     after: &'static [Step],
     /// Whether the rows from before the backup stay.
@@ -94,7 +93,7 @@ const ASKED_BEFORE: Story = story(
     false,
     false,
 );
-const NOT_DELETED_YET: Story = story(
+pub(super) const NOT_DELETED_YET: Story = story(
     "123456789012345607",
     &[Joins],
     &[AsksForDeletion],
@@ -102,7 +101,7 @@ const NOT_DELETED_YET: Story = story(
     false,
 );
 /// Nothing to repeat for these.
-const SETTLED: [Story; 5] = [
+pub(super) const SETTLED: [Story; 5] = [
     story("123456789012345611", &[Joins], &[], true, false),
     story("123456789012345612", &[Joins, OptsOut], &[], false, true),
     story(
@@ -150,13 +149,13 @@ const TO_REPEAT: Repeated = Repeated {
     operator_erasures: 1,
 };
 
-struct Database {
-    test_db: TestDatabase,
+pub(super) struct Database {
+    pub(super) test_db: TestDatabase,
     db: CutoverDb,
 }
 
 impl Database {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let url =
             std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
         let test_db = TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
@@ -173,7 +172,7 @@ impl Database {
         Self { test_db, db }
     }
 
-    fn pool(&self) -> &PgPool {
+    pub(super) fn pool(&self) -> &PgPool {
         self.test_db.pool()
     }
 
@@ -223,7 +222,7 @@ impl Database {
         }
     }
 
-    async fn before_the_backup(&self) {
+    pub(super) async fn before_the_backup(&self) {
         self.joins(OTHER_GUILD, OPTED_OUT.member).await;
         self.joins(GUILD, ERASED).await;
         for story in stories() {
@@ -233,7 +232,7 @@ impl Database {
         }
     }
 
-    async fn after_the_backup(&self) {
+    pub(super) async fn after_the_backup(&self) {
         erase_member(
             self.pool(),
             GUILD,
@@ -266,7 +265,7 @@ impl Database {
         assert!(restore(self.pool(), &archive.0).await.unwrap().ok);
     }
 
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.db.close().await;
         self.test_db.close().await.expect("drop the database");
     }
@@ -402,172 +401,6 @@ async fn an_older_database_gets_them_before_a_rollback_import() {
         older.close().await;
         newer.close().await;
     }
-}
-
-/// Rows that an archive does not hold, and what a restore changes on purpose.
-const LEFT_OUT_OF_ARCHIVES: &str = r#"
-    INSERT INTO event_social_deliveries VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV', NULL, '2026-08-01');
-    INSERT INTO live_sequence_watermarks VALUES ('1773000000000000001', 7);
-    INSERT INTO xp_cooldowns VALUES ('1773000000000000001', '123456789012345611', 'message', '2026-08-01');
-    INSERT INTO gateway_onboarding_jobs (guild_id, shard_id, session_id, seq, occurred_at_ms, payload)
-    VALUES ('1773000000000000001', 0, 's', 1, 1, '{"kind":"welcome","proven_join_ms":1}');
-    INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
-    VALUES ('1773000000000000001', 0, 's', 1, 'wss://example.test', '2026-08-01');
-    UPDATE gateway_sessions SET verified_checkpoint = 1;
-    INSERT INTO guild_settings (guild_id, key, value, updated_by, updated_at)
-    VALUES ('1773000000000000001', 'k', '1', '5', '2026-08-01');
-    INSERT INTO moderation_scheduled_unbans (request_id, guild_id, user_id, execute_at, reason, state, created_at)
-    VALUES ('open', '1773000000000000001', '123456789012345611', '2027-08-01', 'x', 'pending', '2026-08-01');"#;
-
-/// Settle every named row of a table that holds nothing of the recovery itself.
-async fn settle(source: &PgPool, restored: &PgPool, table: &str) {
-    let rows: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]') FROM {table} t"
-    )))
-    .fetch_one(source)
-    .await
-    .unwrap();
-    let mut tx = restored.begin().await.unwrap();
-    for sql in [
-        format!("DELETE FROM {table} WHERE $1::jsonb IS NOT NULL"),
-        format!("INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table}, $1)"),
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(&rows)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-    }
-    tx.commit().await.unwrap();
-}
-
-const GUIDE: &str = include_str!("../../../docs/rollback-delta.md");
-
-async fn compared(source: &Database, restored: &Database) -> (Vec<String>, Comparison) {
-    let mut lines = Vec::new();
-    let mut keep = |line| {
-        lines.push(line);
-        Ok(())
-    };
-    let result = compare(source.pool(), restored.pool(), &mut keep)
-        .await
-        .unwrap();
-    assert_eq!(result.unexplained, lines.len() as u64);
-    (lines, result)
-}
-
-/// The whole way of the rollback guide, with an archive. The comparison has to become
-/// clean once every row is reconciled, or nobody could ever start the bot again.
-#[tokio::test]
-async fn a_reconciled_database_compares_equal_after_the_whole_guide() {
-    let (source, restored) = (Database::new().await, Database::new().await);
-    source.before_the_backup().await;
-    sqlx::raw_sql(LEFT_OUT_OF_ARCHIVES)
-        .execute(source.pool())
-        .await
-        .unwrap();
-    let archive = Archive::of(&source).await;
-    let since: String = sqlx::query_scalar("SELECT to_json(clock_timestamp()) #>> '{}'")
-        .fetch_one(source.pool())
-        .await
-        .unwrap();
-    source.after_the_backup().await;
-    let by_hand = ErasureMode::Execute { actor: "by hand" };
-    // Saved again with the same values. Only the tokens tell.
-    sqlx::raw_sql(
-        "UPDATE guild_settings SET guild_id = guild_id;
-         UPDATE guild_settings SET guild_id = guild_id;
-         UPDATE guild_settings SET guild_id = guild_id;",
-    )
-    .execute(source.pool())
-    .await
-    .unwrap();
-    // Nobody waits for a deletion when the source is frozen.
-    let waiting = [NOT_DELETED_YET.member, SETTLED[3].member];
-    for member in waiting {
-        erase_member(source.pool(), GUILD, member, by_hand)
-            .await
-            .unwrap();
-    }
-    let mut export = String::new();
-    let mut keep = |line: String| {
-        export.push_str(&line);
-        export.push('\n');
-        Ok(())
-    };
-    export_delta(source.pool(), &since, &mut keep)
-        .await
-        .unwrap();
-    restored.bring_back(&archive).await;
-    repeat_after_restore(&restored.db, &source.db, EXECUTE)
-        .await
-        .unwrap();
-    for member in [&waiting[..], &[ERASED]].concat() {
-        erase_member(restored.pool(), GUILD, member, by_hand)
-            .await
-            .unwrap();
-    }
-    apply_import(restored.pool(), &parse_import(&export).unwrap())
-        .await
-        .unwrap();
-
-    let (lines, result) = compared(&source, &restored).await;
-    let tables: Vec<&str> = lines
-        .iter()
-        .map(|line| line.split(' ').nth(1).unwrap())
-        .collect();
-    let to_copy = [
-        "event_social_deliveries",
-        "gateway_onboarding_jobs",
-        "guild_settings",
-        "guild_settings_revision",
-        "live_sequence_watermarks",
-        "xp_cooldowns",
-    ];
-    let sequences = ["sequence", "sequence"];
-    assert_eq!(tables, [&to_copy[..], &sequences].concat(), "{lines:?}");
-    let quarantined = ("moderation_scheduled_unbans".to_owned(), Kind::Different);
-    assert_eq!(result.explained[&quarantined].0, 1);
-
-    for table in to_copy
-        .into_iter()
-        .filter(|table| !table.starts_with("guild_settings"))
-    {
-        settle(source.pool(), restored.pool(), table).await;
-    }
-    sqlx::query(
-        "SELECT setval('gateway_onboarding_jobs_id_seq', (SELECT last_value FROM gateway_onboarding_jobs_id_seq) + 40)",
-    )
-    .execute(restored.pool())
-    .await
-    .unwrap();
-    let (revision, token): (i64, i64) = sqlx::query_as(
-        "SELECT revision, last_value FROM guild_settings_revision, guild_settings_cas_seq",
-    )
-    .fetch_one(source.pool())
-    .await
-    .unwrap();
-    let (_, guide) = GUIDE
-        .split_once("```sql\n   SELECT setval('public.guild_settings_cas_seq'")
-        .unwrap();
-    let (tokens, _) = guide.split_once("```").unwrap();
-    let tokens = format!("SELECT setval('public.guild_settings_cas_seq'{tokens}")
-        .replace("TOKEN_MARK", &token.to_string())
-        .replace("REVISION", &revision.to_string());
-    sqlx::raw_sql(sqlx::AssertSqlSafe(tokens))
-        .execute(restored.pool())
-        .await
-        .unwrap();
-    // The copied queue still trusts its proof.
-    let (lines, _) = compared(&source, &restored).await;
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].starts_with("different gateway_onboarding_jobs id="));
-    apply_import(restored.pool(), &[]).await.unwrap();
-    let (lines, result) = compared(&source, &restored).await;
-    assert!(lines.is_empty(), "{lines:?}");
-    assert!(result.rows > 0 && result.tables > 100 && result.sequences > 10);
-    source.close().await;
-    restored.close().await;
 }
 
 #[tokio::test]

@@ -8,8 +8,11 @@
 //! every other one. The only list here is `RULES`, what may differ and why. A gap in
 //! it keeps the bot off. It can never hide a row.
 //!
-//! A rule stands for something that a restore or the recovery after it does, and it
-//! accepts no more than that code does. Whatever the operator can settle has no rule.
+//! A rule stands for something that a restore does, and it accepts no more than that code
+//! does. What the recovery wrote afterwards is no reason by itself: the bot reads the time
+//! of a cutoff or of an opt-out receipt, so a later one changes what it does. The only
+//! exception is a receipt that says itself that the recovery wrote it, and that the bot
+//! never reads. Whatever the operator can settle has no rule.
 //!
 //! Both databases are only read, each in one snapshot. Rows are compared by a digest of
 //! every column as PostgreSQL writes it, and only keys are printed.
@@ -18,7 +21,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::TryStreamExt;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use thiserror::Error;
@@ -41,8 +43,8 @@ struct Rule {
     /// A number made of the columns in `apart`. It may be higher in the restored
     /// database, but never lower.
     rises: Option<&'static str>,
-    /// When the row was written, and what else is true of one that the recovery writes.
-    /// Only such a row may be extra or have risen.
+    /// When a receipt was written, and what says that the recovery wrote it. It may be
+    /// extra if it is also newer than every receipt of the source.
     recovery: Option<(&'static str, &'static str)>,
     /// All rows may be missing, as after a restore, but not some of them.
     cleared: bool,
@@ -69,6 +71,13 @@ const CLEARED: Rule = Rule {
     ..EQUAL
 };
 
+/// True of a payload without a proof, however JSON writes it. A payload can be cut off, so
+/// this reads text. Quotes in a value are escaped, so only a name has a colon after its
+/// closing quote. The second part is a name with a letter written as an escape. No version
+/// writes one, and it could be the name of the proof.
+const NO_QUEUED_PROOF: &str = r#"payload IS NULL OR payload !~
+    '"proven_join_ms"\s*:|"([^"\\]|\\.)*\\u00[4-7]([^"\\]|\\.)*"\s*:'"#;
+
 const RULES: &[Rule] = &[
     // The proofs must be gone, whatever the source says. See `end_stay_proofs`.
     Rule {
@@ -84,8 +93,7 @@ const RULES: &[Rule] = &[
     Rule {
         table: "gateway_onboarding_jobs",
         becomes: &[("payload", PAYLOAD_WITHOUT_PROOF)],
-        // The second part is a letter of the name written as a JSON escape.
-        holds: r#"payload IS NULL OR payload !~ '"proven_join_ms"|\\u00[4-7]'"#,
+        holds: NO_QUEUED_PROOF,
         ..EQUAL
     },
     // From #3770. A row there says that the gateway already ran on this database.
@@ -126,31 +134,10 @@ const RULES: &[Rule] = &[
         reason: "the restore quarantined these open unbans, so they cannot run. Settle them with docs/moderation-disable-preflight.md",
         ..EQUAL
     },
-    Rule {
-        table: "steam_member_erasure_fences",
-        apart: &["erased_at"],
-        rises: Some("(extract(epoch FROM erased_at) * 1000000)::bigint"),
-        recovery: Some(("erased_at", "TRUE")),
-        reason: "cutoffs of the erasures that the recovery repeated",
-        ..EQUAL
-    },
-    Rule {
-        table: "music_member_erasure_fences",
-        apart: &["fenced_at"],
-        rises: Some("(extract(epoch FROM fenced_at) * 1000000)::bigint"),
-        recovery: Some(("fenced_at", "TRUE")),
-        reason: "cutoffs of the erasures that the recovery repeated",
-        ..EQUAL
-    },
-    Rule {
-        table: "privacy_opt_out_audit",
-        recovery: Some(("opted_out_at", "starts_with(actor, 'restore:')")),
-        reason: "receipts of the opt-outs that repeat-privacy repeated",
-        ..EQUAL
-    },
+    // It names no member, and nothing in the bot reads it.
     Rule {
         table: "member_erasure_audit",
-        recovery: Some(("erased_at", "TRUE")),
+        recovery: Some(("erased_at", "starts_with(actor, 'restore:')")),
         reason: "receipts of the erasures that the recovery repeated",
         ..EQUAL
     },
@@ -303,23 +290,24 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn key_sql(key: &[String]) -> String {
-    let columns: Vec<String> = key.iter().map(|c| format!("t.{}", quoted(c))).collect();
-    format!("jsonb_build_array({})::text", columns.join(", "))
+impl Relation {
+    /// What identifies a row. Without a primary key that is every column.
+    fn row_key(&self) -> &[String] {
+        if self.key.is_empty() {
+            &self.names
+        } else {
+            &self.key
+        }
+    }
 }
 
-/// The latest write that the source shows, in microseconds. What the recovery wrote into
-/// the restored database is later. A row that came with the backup is not.
-async fn last_write(source: &mut Transaction<'_, Postgres>) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT (extract(epoch FROM GREATEST(
-             (SELECT max(occurred_at) FROM public.events),
-             (SELECT max(updated_at) FROM public.gateway_sessions),
-             (SELECT max(opted_out_at) FROM public.privacy_opt_out_audit),
-             (SELECT max(erased_at) FROM public.member_erasure_audit))) * 1000000)::bigint",
-    )
-    .fetch_one(&mut **source)
-    .await
+/// Each value as PostgreSQL writes it, so the guide's lookup finds it again.
+fn key_sql(key: &[String]) -> String {
+    let columns: Vec<String> = key
+        .iter()
+        .map(|c| format!("t.{}::text", quoted(c)))
+        .collect();
+    format!("jsonb_build_array({})::text", columns.join(", "))
 }
 
 #[derive(sqlx::FromRow)]
@@ -335,8 +323,8 @@ struct Row {
     holds: bool,
 }
 
-/// One row per table row in key order, the same order on every server. A table without
-/// a primary key goes by the digest, so a changed row is one missing and one extra.
+/// One row per table row in key order, the same order on every server. In a table without
+/// a primary key a changed row is one missing and one extra.
 ///
 /// A digest covers the whole row as text, column by column. PostgreSQL writes NULL there
 /// as nothing and every value as something, so no two different rows look the same.
@@ -345,7 +333,7 @@ fn rows_sql(
     relation: &Relation,
     rule: &Rule,
     after_restore: bool,
-    last_write: Option<i64>,
+    last_receipt: Option<i64>,
 ) -> String {
     let digest = |change: &dyn Fn(&str) -> Option<String>| {
         let columns: Vec<String> = relation
@@ -373,16 +361,13 @@ fn rows_sql(
     } else {
         digest(&may_become)
     };
-    let key = if relation.key.is_empty() {
-        format!("encode({row}, 'hex')")
-    } else {
-        key_sql(&relation.key)
-    };
-    let recovered = match (rule.recovery, last_write) {
-        (Some((at, and)), Some(last)) => format!(
-            "COALESCE({at} <= now() AND extract(epoch FROM {at}) * 1000000 > {last} AND {and}, FALSE)"
+    let key = key_sql(relation.row_key());
+    let recovered = match rule.recovery {
+        Some((at, wrote)) => format!(
+            "({wrote}) AND {at} <= now() AND extract(epoch FROM {at}) * 1000000 > {}",
+            last_receipt.unwrap_or(i64::MIN)
         ),
-        _ => "FALSE".to_owned(),
+        None => "FALSE".to_owned(),
     };
     format!(
         "SELECT * FROM (SELECT {key} AS row_key, {row} AS digest, {changed} AS changed,
@@ -398,13 +383,13 @@ fn rows_sql(
 /// The key as `column=value`. IDs, numbers and dates are shown. Anything else, such as
 /// a name that somebody chose or a token, is shown as the start of its SHA-256.
 fn shown_key(columns: &[String], key: &str) -> String {
-    let Ok(Value::Array(values)) = serde_json::from_str(key) else {
-        return format!("row={}", key.get(..16).unwrap_or(key));
-    };
-    let shown = |(column, value): (&String, &Value)| match value {
-        Value::String(text)
+    let values: Vec<Option<String>> = serde_json::from_str(key).unwrap_or_default();
+    let shown = |(column, value): (&String, &Option<String>)| match value {
+        None => format!("{column} is null"),
+        Some(text)
             if column != "id"
                 && !column.ends_with("_id")
+                && !matches!(text.as_str(), "true" | "false")
                 && !text
                     .bytes()
                     .all(|b| b.is_ascii_digit() || b"-:.+TZ ".contains(&b)) =>
@@ -414,8 +399,7 @@ fn shown_key(columns: &[String], key: &str) -> String {
             format!("{column}=sha256:{start}")
         }
         // Debug escapes a line break, so a key can never look like another line.
-        Value::String(text) => format!("{column}={}", format!("{text:?}").trim_matches('"')),
-        other => format!("{column}={other}"),
+        Some(text) => format!("{column}={}", format!("{text:?}").trim_matches('"')),
     };
     let parts: Vec<String> = columns.iter().zip(&values).map(shown).collect();
     parts.join(" ")
@@ -463,7 +447,6 @@ pub async fn compare(
     if !here.tables.contains_key("events") {
         return Err(CompareError::NoSource);
     }
-    let last_write = last_write(&mut source).await?;
     let mut result = Comparison::default();
 
     let tables: BTreeSet<&String> = here.tables.keys().chain(there.tables.keys()).collect();
@@ -480,7 +463,6 @@ pub async fn compare(
                     &mut restored,
                     (table.as_str(), a),
                     rule,
-                    last_write,
                     &mut result,
                     write,
                 )
@@ -527,13 +509,22 @@ async fn compare_table(
     restored: &mut Transaction<'_, Postgres>,
     (table, relation): (&str, &Relation),
     rule: &'static Rule,
-    last_write: Option<i64>,
     result: &mut Comparison,
     write: &mut dyn FnMut(String) -> std::io::Result<()>,
 ) -> Result<(), CompareError> {
     let read = |_| CompareError::Read(table.to_owned());
-    let ours = rows_sql(table, relation, rule, true, last_write);
-    let theirs = rows_sql(table, relation, rule, false, last_write);
+    let last_receipt: Option<i64> = match rule.recovery {
+        Some((at, _)) => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT (extract(epoch FROM max({at})) * 1000000)::bigint FROM public.{}",
+            quoted(table)
+        )))
+        .fetch_one(&mut **source)
+        .await
+        .map_err(read)?,
+        None => None,
+    };
+    let ours = rows_sql(table, relation, rule, true, last_receipt);
+    let theirs = rows_sql(table, relation, rule, false, last_receipt);
     let mut ours = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(ours)).fetch(&mut **source);
     let mut theirs = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(theirs)).fetch(&mut **restored);
     let mut a = ours.try_next().await.map_err(read)?;
@@ -557,7 +548,7 @@ async fn compare_table(
                     b = theirs.try_next().await.map_err(read)?;
                     continue;
                 }
-                let risen = same && y.height > x.height && (y.recovered || rule.recovery.is_none());
+                let risen = same && y.height > x.height;
                 let changed = x.changed.as_ref() == Some(&y.digest);
                 (x, Kind::Different, (risen || changed) && y.holds)
             }
@@ -571,7 +562,7 @@ async fn compare_table(
             write(format!(
                 "{} {table} {}",
                 kind.name(),
-                shown_key(&relation.key, &row.row_key)
+                shown_key(relation.row_key(), &row.row_key)
             ))?;
         }
         if kind != Kind::Extra {
@@ -619,11 +610,12 @@ mod tests {
 
     #[test]
     fn keys_show_ids_and_dates_but_no_words() {
-        let columns = ["guild_id", "name", "day", "place"].map(str::to_owned);
-        let shown = shown_key(&columns, r#"["1773", "secret\nword", "2026-12-28", 4]"#);
+        let columns = ["guild_id", "name", "day", "place", "on", "by"].map(str::to_owned);
+        let key = r#"["1773", "secret\nword", "2026-12-28", "4", "true", null]"#;
+        let shown = shown_key(&columns, key);
         let (start, rest) = shown.split_once(" name=sha256:").unwrap();
         assert_eq!(start, "guild_id=1773");
-        assert_eq!(&rest[16..], " day=2026-12-28 place=4");
+        assert_eq!(&rest[16..], " day=2026-12-28 place=4 on=true by is null");
         assert!(!shown.contains("secret") && !shown.contains('\n'));
         let line = shown_key(&["id".to_owned()], r#"["a\nmissing table x"]"#);
         assert!(!line.contains('\n'), "{line}");
@@ -657,9 +649,8 @@ mod tests {
                     rule.table
                 );
             }
-            if rule.table == "privacy_opt_out_audit" {
-                let actor = format!("starts_with(actor, '{ACTOR_PREFIX}')");
-                assert_eq!(rule.recovery, Some(("opted_out_at", actor.as_str())));
+            if let Some((_, wrote)) = rule.recovery {
+                assert_eq!(wrote, format!("starts_with(actor, '{ACTOR_PREFIX}')"));
             }
         }
     }

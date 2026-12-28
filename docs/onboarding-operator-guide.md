@@ -506,6 +506,10 @@ Before the gateway starts on the restored database:
      import --file empty.ndjson --apply --allow-live-target
    ```
 
+   After every restore, also run step 4 of
+   [Importing an export after a restore](rollback-delta.md#importing-an-export-after-a-restore).
+   It advances the sequences, so that no ID is given a second time.
+
 3. See what is left to repeat. `TWO_DATABASE_URL` is the restored database, and
    `TWO_PREVIOUS_DATABASE_URL` the one before it. The command only reads the second one:
 
@@ -525,7 +529,14 @@ Before the gateway starts on the restored database:
    [`erase-member`](privacy.md#procedure). `operator erasures to repeat by hand` is how
    many of them the restored database does not have. Their receipts do not name the
    members, so take them from the requests. If you cannot name each one, keep the
-   database offline.
+   database offline. Put `restore:` before the actor. The comparison in step 7 accepts
+   only a new receipt that says so:
+
+   ```sh
+   TWO_ERASURE_ACTOR="restore:$TWO_ERASURE_ACTOR" \
+     two-bot erase-member --guild "$guild" --user "$member" --execute
+   ```
+
 6. Check that the queue has no open rows if you also go back to an older version. See
    [Rollback](#rollback).
 7. Run `rollback-delta compare`, as in step 8 of
@@ -562,8 +573,9 @@ For a rollback to a database from before a cutover, run steps 3 to 5 **before**
 requests, and then nothing shows that the older database still has the data. Import
 after that, and run step 3 again. It must show no opt-outs and no requested deletions.
 The import reports rows of `steam_member_erasure_fences` and
-`music_member_erasure_fences` as divergent. That is expected, because the database
-keeps its own later times.
+`music_member_erasure_fences` as divergent. That is expected, because the import keeps
+the later times of the repeated erasures. The comparison names them, and you copy those
+of the previous database.
 
 A restored session is resumed only if the backup is at most 15 minutes old. From an
 older one, or if Discord refuses to resume, the bot does not learn who left since, as

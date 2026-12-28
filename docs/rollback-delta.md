@@ -43,38 +43,35 @@ window under the source database's retention rules.
 Exports preserve row IDs. On a fresh target, `events.id` resumes at its
 backup position if the archive records it. With v21 and v22 archives,
 `rollback_journal.id` starts at 1. If the bot reuses an ID, the importer
-skips the exported row.
+skips the exported row. Step 4 prevents that.
 
-1. Stop the bot on the source database. Then finish the deletions that
-   members still wait for:
+A test runs every command of these steps on a restored database.
 
-   ```sql
-   SELECT guild_id, user_id FROM public.retention_deletion_requests WHERE status = 'pending';
-   ```
-
-   Erase each of these members on the source with
-   [`erase-member`](privacy.md#procedure), and write down who they are. In step 5
-   you erase them on the restored database too. If `erase-member` refuses, leave
-   that request open. The bot then finishes it after its next start.
-
-   From here on, let nobody write to the source.
-   Record both sequence positions on the frozen source, even without
-   an export. An opt-out can remove a post-backup event while its ID
-   remains in `rollback_journal`. The next gateway event could reuse
-   that ID and inherit the old journal entry.
+1. While the bot still runs on the source database, let it finish the deletions
+   that members wait for. With `TWO_RETENTION_MODE=execute` it does this every
+   15 minutes. Then this returns no row:
 
    ```sql
-   SELECT last_value AS journal_mark FROM public.rollback_journal_id_seq;
-   SELECT last_value AS event_mark FROM public.events_id_seq;
+   SELECT request_id FROM public.retention_deletion_requests WHERE status = 'pending';
    ```
 
-   If you cannot read `event_mark`, keep the bot off. You cannot infer
-   it from the surviving events.
+   If the bot cannot run, or a request stays open, leave it open. The bot
+   finishes it after its next start. Do not use `erase-member` for it. That
+   command also deletes the record of the request and of earlier ones.
+
+   Then stop the bot, and let nobody write to the source from here on. If you
+   cannot read the source any more, keep the bot off.
 2. If the frozen source is reachable and you need an export, take one
-   fresh export after all privacy actions. Follow the `--export` example
-   above with `--since` set to `T_f`. Use this file in place of older
-   exports. After a successful export, run this offline check from the
-   export directory before restoring the backup.
+   fresh export after all privacy actions. `TWO_DATABASE_URL` still names
+   the source, and `$since` is `T_f`. Use this file in place of older
+   exports.
+
+   ```sh
+   rollback-delta --since "$since" --export rollback-rows.ndjson > rollback-delta.json
+   ```
+
+   After a successful export, run this offline check from the export
+   directory before restoring the backup.
 
    ```sh
    rollback-delta import --file rollback-rows.ndjson
@@ -91,33 +88,38 @@ skips the exported row.
    file offline. If you cannot preserve that order or any check still
    fails, stop and keep the bot off.
 
-   If only `journal_mark` is unavailable, use the highest `rollback_journal.id`
-   across all exports, or 1 if none has journal rows. If files may be
-   missing, choose a value far above that maximum.
 3. Restore the backup into a separate database. Keep the bot off. For a
-   logical restore, set `TWO_RESTORE_URL` to a fresh, migrated database. Run
-   `two-bot restore backup.ndjson.gz --force` with your archive path.
-   An empty database without the schema fails with exit **1**.
-4. After either a logical or a native PostgreSQL restore, advance both
-   sequences on the restored database. Substitute the numbers from step 1
-   for `journal_mark` and `event_mark`. Keep any higher target positions.
-   Gaps do no harm.
+   logical restore, set `TWO_RESTORE_URL` to a fresh, migrated database. Use
+   your archive path. An empty database without the schema fails with exit **1**.
 
-   ```sql
-   SELECT setval('public.rollback_journal_id_seq', GREATEST(journal_mark, last_value), true)
-   FROM public.rollback_journal_id_seq;
-   SELECT setval('public.events_id_seq', GREATEST(event_mark, last_value), true)
-   FROM public.events_id_seq;
+   ```sh
+   two-bot restore backup.ndjson.gz --force
    ```
 
-5. Set `TWO_DATABASE_URL` to the restored database and
-   `TWO_PREVIOUS_DATABASE_URL` to the source. For a native restore with
-   no export to import, run the empty import in step 2 of
+   Then set `TWO_DATABASE_URL` to the restored database and
+   `TWO_PREVIOUS_DATABASE_URL` to the source, for all steps that follow.
+4. After either a logical or a native PostgreSQL restore, advance every
+   sequence to its position in the source. Otherwise the bot could give an ID
+   a second time. An opt-out can remove an event while its ID remains in
+   `rollback_journal`, so the rows alone do not show which IDs were used.
+   A higher position stays. Gaps do no harm.
+
+   ```sh
+   psql "$TWO_PREVIOUS_DATABASE_URL" -XqAtw -v ON_ERROR_STOP=1 -o sequences.sql -c "
+     SELECT format('SELECT setval(%L, %s(%s, last_value)) FROM public.%I;',
+                   format('public.%I', sequencename),
+                   CASE WHEN increment_by > 0 THEN 'GREATEST' ELSE 'LEAST' END,
+                   last_value, sequencename)
+     FROM pg_sequences WHERE schemaname = 'public' AND last_value IS NOT NULL"
+   psql "$TWO_DATABASE_URL" -Xqw1 -v ON_ERROR_STOP=1 -o /dev/null -f sequences.sql
+   rm sequences.sql
+   ```
+
+5. For a native restore with no export to import, run the empty import in step 2 of
    [Restored databases](onboarding-operator-guide.md#restored-databases).
    This ends stay proofs and clears `gateway_sessions.verified_checkpoint`.
    For every restore, complete that guide's privacy steps 3 to 5 before
-   importing any export. The members whom you erased in step 1 are operator
-   erasures too. If you cannot read the source, keep the bot off.
+   importing any export.
 
    `rollback-delta import` does not check opt-outs, deletion requests, or
    erasure fences. An older export can bring back rows removed by a later
@@ -149,8 +151,8 @@ skips the exported row.
 
    - Stop if any `rollback_journal` or `events` row diverges. Stop on a
      serial ID collision in any table. Keep the bot off.
-   - After step 5, accept conflicts in `steam_member_erasure_fences` and
-     `music_member_erasure_fences` if the target kept the newer cutoffs.
+   - After step 5, expect conflicts in `steam_member_erasure_fences` and
+     `music_member_erasure_fences`. Step 8 settles them.
    - Expect `rollback_watermarks` conflicts with multiple files after a
      logical restore, or on the first file after a native PostgreSQL restore.
      A skipped row leaves the target's `last_journal_id` unchanged.
@@ -174,11 +176,62 @@ skips the exported row.
    rollback-delta compare > differences.txt
    ```
 
-   Each line names one row or sequence. Settle every line, with the bot off:
+   Each line names one row or sequence. Settle every line, with the bot off, and
+   never change the source. Take the table and the key from the line:
 
-   - `extra` row: delete it from the restored database by its key.
-   - `missing` or `different` row: copy this one row from the source, as below.
-     Never change the source.
+   ```sh
+   table=sticky_messages
+   key="guild_id = '1' AND channel_id = '10'"
+   ```
+
+   `COLUMN is null` in the line is already a condition. For a value that starts
+   with `sha256:`, the condition is
+   `encode(sha256(convert_to(COLUMN::text, 'UTF8')), 'hex') LIKE 'DIGITS%'`.
+
+   - `extra` row: delete it from the restored database.
+
+     ```sh
+     psql "$TWO_DATABASE_URL" -Xqw -v ON_ERROR_STOP=1 \
+       -c "DELETE FROM public.$table WHERE $key"
+     ```
+
+   - `missing` row: copy it from the source. Do not delete anything first.
+
+     ```sh
+     psql "$TWO_PREVIOUS_DATABASE_URL" -Xqw -v ON_ERROR_STOP=1 \
+       -c "\copy (SELECT * FROM public.$table WHERE $key) TO 'row.tsv'"
+     psql "$TWO_DATABASE_URL" -Xqw1 -v ON_ERROR_STOP=1 \
+       -c "\copy public.$table FROM 'row.tsv'"
+     rm row.tsv
+     ```
+
+   - `different` row: delete it, then copy it.
+   - `behind sequence`: run step 4 again.
+   - `other settings of sequence`, a missing or extra table, or other columns: the
+     two databases have different migrations. Restore again into a database of the
+     same version.
+
+   A key may cover several rows if all of them are named. If PostgreSQL refuses a
+   command:
+
+   - A row is still referenced from another table: first delete the rows there that
+     refer to it, also if they are not named. The error gives the table and the
+     value. Deleting a row can also delete rows that belong to it. The next
+     comparison names all of these as `missing`, so copy them then.
+   - A row refers to one that is not there yet: copy that one first.
+   - `guild_settings_audit` is append-only: only a missing row can be settled.
+     With an extra or different one, restore again.
+
+   These tables need more than that:
+
+   - `privacy_opt_out_audit`, `steam_member_erasure_fences` and
+     `music_member_erasure_fences`: step 5 wrote later times here. They have to
+     be those of the source again, because the bot refuses what a member did before
+     such a time. All rows have to equal the source, so here `key=TRUE` may delete
+     and copy the whole table.
+   - `member_erasure_audit`: an extra receipt that does not start with `restore:` is
+     from an erasure without that prefix. Repeat that erasure as in step 5, then
+     delete the named receipt.
    - `moderation_scheduled_unbans`: the command accepts open unbans that the
      restore quarantined.
    - `steam_member_games`, `steam_member_links`, `music_play_history` and
@@ -188,39 +241,13 @@ skips the exported row.
      again.
    - Rows of a member whose deletion is still open in the source: copy them back.
      The bot deletes them after its start.
-   - `behind sequence NAME: the source is at N`: run
-     `SELECT setval('public.NAME', N, true);` on the restored database.
-   - `other settings of sequence`, a missing or extra table, or other columns: the
-     two databases have different migrations. Restore again into a database of the
-     same version.
-
-   Settle only what is named, one row at a time. Never replace a whole table. It can
-   hold what this recovery wrote, such as the receipts and cutoffs of the erasures in
-   step 5. The source does not have those, so the comparison would not notice that
-   they are gone.
-
-   ```sh
-   key="guild_id = '1' AND channel_id = '10'"
-   psql "$TWO_PREVIOUS_DATABASE_URL" -Xqw -v ON_ERROR_STOP=1 \
-     -c "\copy (SELECT * FROM public.sticky_messages WHERE $key) TO 'row.tsv'"
-   psql "$TWO_DATABASE_URL" -Xqw1 -v ON_ERROR_STOP=1 \
-     -c "DELETE FROM public.sticky_messages WHERE $key" \
-     -c "\copy public.sticky_messages FROM 'row.tsv'"
-   rm row.tsv
-   ```
-
-   Deleting a row can also delete rows that belong to it. The next comparison names
-   those.
 
    `guild_settings` gets a new token on every write, and an old token must not fit
-   again. Settle its values first. If its rows or `guild_settings_cas_seq` are still
-   named, run this on the restored database. `TOKEN_MARK` is the position that the
-   line for the sequence shows, or else the `last_value` of that sequence in the
-   source. `REVISION` is `revision` in `guild_settings_revision` of the source.
+   again. Settle its values first. If its rows or `guild_settings_revision` are
+   still named, run this on the restored database. `REVISION` is `revision` in
+   `guild_settings_revision` of the source.
 
    ```sql
-   SELECT setval('public.guild_settings_cas_seq', LEAST(TOKEN_MARK, last_value), true)
-   FROM public.guild_settings_cas_seq;
    UPDATE public.guild_settings SET guild_id = guild_id;
    UPDATE public.guild_settings_revision SET revision = REVISION;
    ```
@@ -254,16 +281,16 @@ It writes to neither.
   of this guide names.
 - It compares every column of every row by SHA-256. A sequence may be ahead of
   the source, but not behind.
-- stdout names rows by key only. IDs, numbers and dates are shown. Other key
-  columns appear as the first 16 digits of their SHA-256. To find such a row, use
-  `WHERE encode(sha256(convert_to(COLUMN, 'UTF8')), 'hex') LIKE 'DIGITS%'`.
-  Member IDs are personal data, so delete `differences.txt` afterwards.
+- stdout names rows by key only, or by all columns in a table without a key. IDs,
+  numbers and dates are shown. Other values appear as the first 16 digits of their
+  SHA-256. Step 8 shows how to find such a row. Member IDs are personal data, so
+  delete `differences.txt` afterwards.
 - What may differ is listed in `RULES` in the code, with the reason. Each rule stands
-  for something that the restore or steps 4 to 6 do, and accepts no more than that:
+  for something that the restore or these steps do, and accepts no more than that:
   - Stay proofs have to be gone.
   - Open unbans may be quarantined.
-  - Receipts and cutoffs of erasures may be extra or later, if they are from after the
-    last write of the source.
+  - Erasure receipts may be extra, if they say that the recovery wrote them and are
+    newer than every receipt of the source.
   - Tables that a restore clears may be empty.
   - Settings may have newer tokens.
 
@@ -437,9 +464,11 @@ across `events`, `members`, `member_levels`, `tickets`, and
 `guild_settings`, asserts exact counts, unmeasurable/missing reporting, the
 25006 read-only proof, the export row total, and the usage-error exits.
 It also runs `compare` on rows that a restore took back without a new time.
-`crates/cutover/tests/privacy_restored.rs` goes through this whole guide with a
-real archive until `compare` finds nothing:
+`crates/cutover/tests/privacy_restored.rs` runs every command of the import steps on
+a restored database until `compare` finds nothing, and settles a row of every table.
+It needs the bot's own binary, so build that first:
 
 ```sh
-python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --test rollback_delta_db
+python3 scripts/cargo_cache.py run -- build -p two-bot --bin two-bot
+python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --test rollback_delta_db --test it -- privacy_restored rollback guide compare
 ```
