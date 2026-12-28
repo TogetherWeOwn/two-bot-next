@@ -268,6 +268,8 @@ pub struct StoreError {
     /// attempt. Ambiguous commits, post-dispatch failures and conflicting
     /// durable rows stay fenced (`false`).
     rolled_back: bool,
+    /// The store failed during or after the action, so it may already count.
+    possibly_applied: bool,
 }
 
 impl StoreError {
@@ -276,6 +278,7 @@ impl StoreError {
         Self {
             message: message.into(),
             rolled_back: false,
+            possibly_applied: false,
         }
     }
 
@@ -288,6 +291,7 @@ impl StoreError {
         Self {
             message: message.into(),
             rolled_back: true,
+            possibly_applied: false,
         }
     }
 
@@ -297,6 +301,18 @@ impl StoreError {
     #[must_use]
     pub fn is_safe_pre_mutation(&self) -> bool {
         self.rolled_back
+    }
+
+    /// True when the action may already be saved or applied. A new request
+    /// could then repeat it, so nobody should be told to just try again.
+    #[must_use]
+    pub fn is_possibly_applied(&self) -> bool {
+        self.possibly_applied
+    }
+
+    fn after_claim(mut self) -> Self {
+        self.possibly_applied = !self.rolled_back;
+        self
     }
 }
 
@@ -332,6 +348,11 @@ pub struct AuditRow {
     /// Pre-rendered JSON object string (legacy `metadata_json`).
     pub metadata_json: String,
 }
+
+/// The reason of a saved unban that outlived the deletion of its member's data. No
+/// version of the bot ever saved these words for another reason, so they also mark
+/// what a deletion kept.
+pub const ERASED_UNBAN_REASON: &str = "The temporary ban has ended";
 
 /// One claimed-due unban job (legacy `claimDueUnbans` rows).
 #[derive(Clone, PartialEq, Eq)]
@@ -1302,7 +1323,10 @@ where
                     "store"
                 };
                 self.audit_failed(exec, audit_outcome, stage).await;
-                return Err(err);
+                return Err(match err {
+                    MemberError::Store(store) => store.after_claim().into(),
+                    other => other,
+                });
             }
         };
 
@@ -1324,7 +1348,7 @@ where
             .await
         {
             self.audit_failed(exec, "in_progress", "store").await;
-            return Err(err.into());
+            return Err(err.after_claim().into());
         }
         Ok(MemberResult {
             outcome,

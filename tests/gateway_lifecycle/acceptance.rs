@@ -176,12 +176,16 @@ mod cache_adapter {
     // CACHE_SOURCE
 
     fn commit(
+        handle: &tokio::runtime::Handle,
         writer_live: &LiveInteractions,
         id: i64,
         interaction: Box<Interaction>,
         ticket: tokio::sync::oneshot::Receiver<bool>,
         observed_generation: u64,
     ) {
+        let onboarding_job = Some(OnboardingJob::Interaction(interaction));
+        // REGISTRATION_SOURCE
+        let (mut live, interaction) = registration.expect("an interaction is registered");
         // INSERT_SOURCE
     }
 
@@ -190,7 +194,7 @@ mod cache_adapter {
         payload: String,
     }
 
-    fn claim(
+    async fn claim(
         live_interactions: &LiveInteractions,
         saved: &Saved,
     ) -> Result<(Option<LiveInteraction>, Option<OnboardingJob>), sqlx::Error> {
@@ -221,12 +225,15 @@ mod cache_adapter {
     const BUDGET: usize = 1024;
     const BURST: usize = 1536;
 
-    fn burst() -> (LiveInteractions, Vec<tokio::sync::oneshot::Sender<bool>>) {
+    fn burst(
+        handle: &tokio::runtime::Handle,
+    ) -> (LiveInteractions, Vec<tokio::sync::oneshot::Sender<bool>>) {
         let live = LiveInteractions::default();
         let mut tickets = Vec::new();
         for index in 0..BURST {
             let (sender, receiver) = tokio::sync::oneshot::channel();
             commit(
+                handle,
                 &live,
                 10_000 - index as i64,
                 interaction(1_000_000 + index as u64),
@@ -240,19 +247,22 @@ mod cache_adapter {
 
     #[test]
     fn evicted_claim_uses_durable_recovery_without_replaying_credentials() {
-        let (live, _tickets) = burst();
+        // The writer runs outside the runtime, as in the bot, and the worker inside it.
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (live, _tickets) = burst(runtime.handle());
         let payload = OnboardingJob::Interaction(interaction(1_000_000))
             .durable_payload()
             .expect("durable marker");
         assert!(!payload.contains("synthetic-interaction-token"));
-        let (cached, recovered) = claim(
-            &live,
-            &Saved {
-                id: 10_000,
-                payload,
-            },
-        )
-        .expect("recover oldest claim");
+        let (cached, recovered) = runtime
+            .block_on(claim(
+                &live,
+                &Saved {
+                    id: 10_000,
+                    payload,
+                },
+            ))
+            .expect("recover oldest claim");
         assert!(
             cached.is_none(),
             "oldest claim incorrectly retained the live credential-bearing interaction"

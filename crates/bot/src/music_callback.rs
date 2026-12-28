@@ -96,6 +96,8 @@ struct Requesters {
     guild_id: String,
     user_ids: Vec<String>,
     opened_ms: i64,
+    #[serde(default)]
+    refresh: bool,
 }
 
 #[derive(Deserialize)]
@@ -383,11 +385,12 @@ async fn member_data(
         {
             return Err(Code::BAD_REQUEST);
         }
-        let visible = music_member::visible_requesters(
+        let visible = music_member::requester_tags(
             pool.ok_or(Code::SERVICE_UNAVAILABLE)?,
             &input.guild_id,
             &input.user_ids,
             input.opened_ms,
+            input.refresh,
         )
         .await
         .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
@@ -719,6 +722,43 @@ mod tests {
             *version
         );
         assert_eq!(status(stale).await, StatusCode::CONFLICT);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn card_recheck_keeps_an_opted_out_departure_hidden() {
+        let Some(db) = fixture::database().await else {
+            return;
+        };
+        let pool = db.pool();
+        let guild = "100000000000000001";
+        let member = "200000000000000001";
+        let other = "200000000000000002";
+        let key = rand::random();
+        let reader = Readback::new(guild.parse().unwrap(), key, Arc::default());
+        let app = router(
+            Some(Arc::new(reader)),
+            Arc::new(RwLock::new(GatewayState::Connected)),
+            Some(pool.clone()),
+        );
+        let opened = UNIX_EPOCH.elapsed().unwrap().as_millis();
+        let visible = async |refresh: bool| {
+            let mut body = json!({"guild_id":guild,"user_ids":[member,other],"opened_ms":opened});
+            if refresh {
+                body["refresh"] = json!(true);
+            }
+            let req = fixture::signed(REQUESTERS, body.to_string(), &key, rand::random());
+            fixture::json_response(app.clone().oneshot(req).await.unwrap()).await
+        };
+        assert_eq!(visible(false).await, json!([member, other]));
+        let cutover = two_bot_cutover::CutoverDb::from_pool(pool.clone());
+        two_bot_cutover::privacy::opt_out_member(&cutover, guild, member, "fixture-music-opt-out")
+            .await
+            .unwrap();
+        music_member::erase_departed_member(pool, guild, member)
+            .await
+            .unwrap();
+        assert_eq!(visible(true).await, json!([other]));
         db.close().await.unwrap();
     }
 

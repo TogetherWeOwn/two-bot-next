@@ -8,16 +8,16 @@ export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 
 setup:
 	cargo fetch --locked
-	bash .githooks/install.sh
+	git config --get core.hooksPath >/dev/null || git config core.hooksPath .githooks
 
 fmt:
 	cargo fmt --all
 
 fmt-check:
-	bash .config/rust-checks.sh fmt
+	cargo fmt --all --check
 
 lint:
-	bash .config/rust-checks.sh lint
+	cargo clippy --workspace --all-targets --locked -- -D warnings
 
 typecheck:
 	cargo check --workspace --all-targets --locked
@@ -42,8 +42,7 @@ python-check:
 staged-python:
 	@bash scripts/lint-python.sh --staged
 
-staged: staged-python staged-migrations
-	bash .config/rust-checks.sh all
+staged: staged-python staged-migrations fmt-check lint
 
 # Checks a copy of the tree Git is about to commit, not the working files. `write-tree`
 # follows `git commit <path>` and leaves out files marked with `git add -N`.

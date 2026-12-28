@@ -155,6 +155,10 @@ def expect_list(
     return [_wrap_json_value(item) for item in value]
 
 
+def field_names(obj: JsonObject) -> tuple[str, ...]:
+    return tuple(obj._data)
+
+
 def has_field(obj: JsonObject, key: str) -> bool:
     return key in obj._data
 

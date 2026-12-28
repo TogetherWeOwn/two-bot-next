@@ -8,7 +8,10 @@ from http.client import BadStatusLine, HTTPResponse, IncompleteRead
 import importlib.util
 import io
 import json
+import os
 import re
+import subprocess
+import tempfile
 import tomllib
 import unittest
 import urllib.error
@@ -942,6 +945,52 @@ class MusicDeployTest(unittest.TestCase):
         for name, base, ancestor, changed, expected in cases:
             with self.subTest(name):
                 self.assertEqual(music.release_needed(base, SHA, ancestor, changed)[0], expected)
+
+    def test_music_changed_ignores_tests_that_do_not_reach_the_image(self):
+        with tempfile.TemporaryDirectory() as repo:
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args],
+                                      cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+            def commit(files):
+                for name, text in files.items():
+                    path = Path(repo, name)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+                git("add", "-A")
+                git("commit", "-qm", "merge")
+                return git("rev-parse", "HEAD")
+
+            git("init", "-qb", "main")
+            old = commit({"crates/core/src/lib.rs": "a", "crates/core/tests/it.rs": "a"})
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(repo)
+            for name, files, expected in (
+                ("tests", {"crates/core/tests/it.rs": "b", "crates/music-worker/tests/data/new.json": "b"}, False),
+                ("the embedded test tone", {"crates/music-audio/tests/fixtures/tone-44100.flac": "b"}, True),
+                ("a unit test file", {"crates/core/src/lib_tests.rs": "b"}, True),
+                ("tests and source", {"crates/core/tests/it.rs": "b", "crates/core/src/lib.rs": "b"}, True),
+            ):
+                with self.subTest(name):
+                    git("reset", "-q", "--hard", old)
+                    self.assertIs(music.music_changed(old, commit(files)), expected)
+            git("reset", "-q", "--hard", old)
+            git("mv", "crates/core/src/lib.rs", "crates/core/tests/lib.rs")
+            git("commit", "-qm", "merge")
+            self.assertIs(music.music_changed(old, git("rev-parse", "HEAD")), True, "source moved into tests")
+            self.assertIs(music.music_changed("0" * 40, old), True, "an unreadable comparison releases")
+
+    def test_tests_that_the_music_image_embeds_stay_release_inputs(self):
+        root = HERE.parents[1]
+        crates = [root / item for item in music.RELEASE_INPUTS if item.startswith("crates/")]
+        for source in (path for crate in crates for path in (crate / "src").rglob("*.rs")):
+            text = source.read_text().split("#[cfg(test)]")[0]
+            if "tests" in source.stem or "tests" in source.parts:
+                continue
+            for target in re.findall(r'(?:include\w*!\(|#\[path = )"([^"]*tests/[^"]*)"', text):
+                relative = Path(os.path.normpath(source.parent / target)).relative_to(root).as_posix()
+                excluded = [item for item in music.RELEASE_TESTS if relative.startswith(item.removeprefix(":(exclude)"))]
+                self.assertEqual(excluded, [], f"{source} embeds {relative}")
 
     def test_a_release_run_proves_its_own_staging_upload_and_later_ones(self):
         release = run(display_title=f"music release {SHA}", status="in_progress", conclusion=None)

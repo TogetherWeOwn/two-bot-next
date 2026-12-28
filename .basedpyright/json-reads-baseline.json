@@ -117,7 +117,7 @@
 {"path":"scripts/rollback_readiness_probe.py","scope":"read_manifest","target":"t","key":"\"count\"","count":1},
 {"path":"scripts/rollback_readiness_probe.py","scope":"sequence_positions","target":"mark","key":"\"increment\"","count":2},
 {"path":"scripts/rollback_readiness_probe.py","scope":"sequence_positions","target":"mark","key":"\"lastValue\"","count":1},
-{"path":"scripts/rollback_readiness_probe.py","scope":"validate_manifest","target":"obj","key":"\"version\"","count":1},
+{"path":"scripts/rollback_readiness_probe.py","scope":"validate_manifest","target":"obj","key":"\"version\"","count":2},
 {"path":"scripts/runtime-image-evidence.py","scope":"collect","target":"metadata","key":"\"Architecture\"","count":1},
 {"path":"scripts/runtime-image-evidence.py","scope":"collect","target":"metadata","key":"\"Config\"","count":1},
 {"path":"scripts/runtime-image-evidence.py","scope":"collect","target":"metadata","key":"\"Id\"","count":1},

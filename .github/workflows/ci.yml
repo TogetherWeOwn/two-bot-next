@@ -149,7 +149,7 @@ jobs:
         run: bash .github/scripts/install-rust-toolchain.sh
 
       - name: Check formatting
-        run: bash .config/rust-checks.sh fmt
+        run: cargo fmt --all -- --check
 
       - name: Docker dependency-layer manifests (offline)
         run: python3 scripts/check-docker-manifests.py
@@ -177,17 +177,19 @@ jobs:
           SIDE_BY_SIDE_DIR="$RUNNER_TEMP/side-by-side" python3 scripts/ci/side_by_side.py start bash -ec '
             export CARGO_TARGET_DIR=target/build
             cargo build --workspace --locked --all-features
-            bash .config/rust-checks.sh check-bot-test
+            cargo check --profile test -p two-bot --lib --bins --features two-bot-core/db --locked
           '
 
       - name: Check lints
-        run: bash .config/rust-checks.sh clippy-workspace
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Check lints (two-bot-core with db only)
-        run: bash .config/rust-checks.sh clippy-core-db
+        run: cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings
 
       - name: Check rustdoc
-        run: bash .config/rust-checks.sh rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --all-features --no-deps --locked
 
       - name: Build, and packages built alone
         shell: bash

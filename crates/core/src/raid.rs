@@ -329,6 +329,9 @@ pub fn scan_joins_for_bursts(
 /// Strict RFC 3339 to epoch milliseconds; sub-millisecond digits truncate.
 fn parse_rfc3339_millis(value: &str) -> Option<i64> {
     use time::format_description::well_known::Rfc3339;
+    if !matches!(value.as_bytes().get(10), Some(b'T' | b't')) {
+        return None;
+    }
     let parsed = time::OffsetDateTime::parse(value, &Rfc3339).ok()?;
     Some(parsed.unix_timestamp() * 1000 + i64::from(parsed.millisecond()))
 }
@@ -543,6 +546,20 @@ mod tests {
         assert_eq!(alert.span_seconds, 4);
         assert!(!alert.repeat);
         assert_eq!(alert.member_ids, ["0", "1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn historical_scan_skips_invalid_timestamp_separators() {
+        let mut joins = [0, 1, 2, 3, 4].map(|i| HistoricalJoin {
+            guild_id: "g1".into(),
+            member_id: i.to_string(),
+            occurred_at: format!("2025-01-01T00:00:0{i}Z"),
+        });
+        for (separator, expected) in [('T', 1), ('t', 1), ('X', 0)] {
+            joins[4].occurred_at = format!("2025-01-01{separator}00:00:04Z");
+            let alerts = scan_joins_for_bursts(&joins, RaidScanOptions::default()).unwrap();
+            assert_eq!(alerts.len(), expected, "separator {separator}");
+        }
     }
 
     #[test]
