@@ -973,6 +973,14 @@ async fn a_restored_database_gets_the_purges_of_servers() {
     restored.close().await;
 }
 
+/// The servers whose purge is queued.
+async fn queue(database: &Database) -> Vec<String> {
+    sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue ORDER BY 1")
+        .fetch_all(database.pool())
+        .await
+        .unwrap()
+}
+
 async fn add_capture(database: &Database, guild: &str, key: &str) {
     sqlx::query(
         "INSERT INTO event_store (event_type, guild_id, event_time, dedup_key)
@@ -1119,6 +1127,93 @@ async fn a_server_where_everyone_opted_out_keeps_the_rest() {
     restored.close().await;
 }
 
+/// Such a server has no members and no events that could show it.
+#[tokio::test]
+async fn a_server_of_which_nothing_is_left_is_queued() {
+    for erased_since in [false, true] {
+        let (previous, restored) = (Database::new().await, Database::new().await);
+        for database in [&previous, &restored] {
+            add_capture(database, GUILD, "before").await;
+        }
+        handle_guild_delete(previous.pool(), GUILD, None)
+            .await
+            .unwrap();
+        run_retention(previous.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+        if erased_since {
+            erase_member(previous.pool(), GUILD, ERASED, EXECUTE)
+                .await
+                .unwrap();
+        }
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert_eq!(repeated.unwrap().servers, 1, "erased since: {erased_since}");
+        assert_eq!(queue(&restored).await, [GUILD]);
+        previous.close().await;
+        restored.close().await;
+    }
+}
+
+/// A server purge keeps completed requests. So the backup has only such a request about
+/// the server, until a later one is repeated.
+#[tokio::test]
+async fn a_repeated_deletion_does_not_outlive_its_server() {
+    let member = SETTLED[0].member;
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    let visit = async || {
+        for step in [Joins, AsksForDeletion, IsDeleted] {
+            previous.does(member, step).await;
+        }
+        handle_guild_delete(previous.pool(), GUILD, None)
+            .await
+            .unwrap();
+        run_retention(previous.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+    };
+    visit().await;
+    restored.bring_back(&Archive::of(&previous).await).await;
+    visit().await;
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    let expected = Repeated {
+        deletions: 1,
+        servers: 1,
+        ..Default::default()
+    };
+    assert_eq!(repeated.unwrap(), expected);
+    assert_eq!(queue(&restored).await, [GUILD]);
+    previous.close().await;
+    restored.close().await;
+}
+
+/// The database can drop an entry without an error, as a trigger does here.
+#[tokio::test]
+async fn a_server_that_is_not_in_the_queue_afterwards_is_reported() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    for database in [&previous, &restored] {
+        database.joins(GUILD, SETTLED[0].member).await;
+    }
+    handle_guild_delete(previous.pool(), GUILD, None)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION no_entry() RETURNS trigger LANGUAGE plpgsql
+             AS 'BEGIN RETURN NULL; END';
+         CREATE TRIGGER no_entry BEFORE INSERT ON retention_guild_purge_queue
+             FOR EACH ROW EXECUTE FUNCTION no_entry()",
+    )
+    .execute(restored.pool())
+    .await
+    .unwrap();
+    let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert!(
+        matches!(result, Err(RepeatError::Unconfirmed(1))),
+        "{result:?}"
+    );
+    previous.close().await;
+    restored.close().await;
+}
+
 /// Before migration 0513 a queued purge had no ID.
 #[tokio::test]
 async fn a_queue_without_removal_ids_works_on_either_side() {
@@ -1147,12 +1242,7 @@ async fn a_queue_without_removal_ids_works_on_either_side() {
         let repeated = repeated.unwrap();
         assert_eq!((repeated.opt_outs, repeated.servers), (1, 2));
         assert!(restored.joined(GUILD, member).await.is_empty());
-        let queued: Vec<String> =
-            sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue ORDER BY 1")
-                .fetch_all(restored.pool())
-                .await
-                .unwrap();
-        assert_eq!(queued, [GUILD, OTHER_GUILD]);
+        assert_eq!(queue(&restored).await, [GUILD, OTHER_GUILD]);
         previous.close().await;
         restored.close().await;
     }
