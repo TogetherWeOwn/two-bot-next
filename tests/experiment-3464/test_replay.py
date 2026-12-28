@@ -52,5 +52,33 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(state.exits, ["bot 1 exited 1"])
 
 
+class QuietTests(unittest.TestCase):
+    def setUp(self):
+        self.state = Replay.__new__(Replay)
+        self.state.discord = SimpleNamespace(log=[])
+        self.state.db = Mock()
+        self.state.name = "test"
+        self.now = 0
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def wait(self):
+        with patch("replay.time.monotonic", lambda: self.now), patch("replay.time.sleep", self.advance):
+            self.state.quiet(roles=False, members=True)
+
+    def test_pending_onboarding_stops_replay(self):
+        self.state.db.psql.return_value = "1"
+        with self.assertRaisesRegex(RuntimeError, "still pending"):
+            self.wait()
+        self.assertGreaterEqual(self.now, 15)
+
+    def test_onboarding_finishes_before_next_event(self):
+        self.state.db.psql.side_effect = ["1", "0"]
+        self.wait()
+        self.assertEqual(self.state.db.psql.call_count, 2)
+        self.assertLess(self.now, 15)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -234,7 +234,9 @@ class Replay:
             time.sleep(1)
         busy = ("SELECT (SELECT count(*) FROM self_role_audit WHERE outcome = 'processing') + "
                 "(SELECT count(*) FROM gateway_onboarding_jobs WHERE state IN ('pending', 'running'))")
-        while (roles or members) and self.db.psql(busy, self.name).strip() != "0" and time.monotonic() < end:
+        while (roles or members) and self.db.psql(busy, self.name).strip() != "0":
+            if time.monotonic() >= end:
+                raise RuntimeError("role or onboarding work still pending after 15 s")
             time.sleep(0.1)
 
     def alive(self):
