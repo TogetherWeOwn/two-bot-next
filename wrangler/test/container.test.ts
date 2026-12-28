@@ -7,6 +7,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { setImmediate } from "node:timers/promises";
 import worker, { TwoBotContainer, gatewayComponentReady, type Env } from "../src/index.ts";
+import { control as productionControl } from "../scripts/production-ownership-control.mjs";
 import { runStagingAutomodProtectedHost } from "../scripts/staging-automod-protected-host.ts";
 import { bindStagingAutomodDeploymentTransport } from "../scripts/staging-automod-deployment-transport.ts";
 import { runStagingAutomodInstanceHost } from "../scripts/staging-automod-instance-host.ts";
@@ -110,6 +111,7 @@ type StartConfig = {
 async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: {
   owner?: unknown; readError?: boolean; stopError?: boolean; unreadableKey?: string; running?: boolean;
   values?: Map<string, unknown>; retentionError?: boolean;
+  signal?: (this: { running: boolean }, signal: number) => void;
 } | Map<string, unknown> = {}, sqlStore?: DatabaseSync) {
   const database = sqlStore ?? new DatabaseSync(":memory:");
   if (!sqlStore) t.after(() => database.close());
@@ -133,6 +135,7 @@ async function harness(t: TestContext, env: Partial<Env> = WORKER_ENV, options: 
   let probeResponse: ((status: number, pathname: string, redirect?: RequestRedirect) => Response) | undefined;
   const runtime = {
     running: flags.running ?? false,
+    signal: t.mock.fn(flags.signal ?? ((_signal: number) => {})),
     destroys: 0,
     async destroy() {
       this.destroys++;
@@ -1632,6 +1635,7 @@ test("bounded staging: native expiry stops a lost runner's container, consumes s
   t.mock.timers.tick(120_000);
   await h.bot.alarm();
   await assertNativeExpiryStopped(h);
+  assert.equal(h.runtime.signal.mock.callCount(), 0);
   const receipt = h.logs.filter((line) => line.startsWith("{"))
     .map((line) => JSON.parse(line)).find((event) => event.event === "staging_use" && event.action === "expiry");
   assert.ok(receipt, "a lost/cancelled runner still gets a native stop receipt");
@@ -2950,13 +2954,22 @@ test("ownership loss inside a keepalive probe cannot notify or rearm monitoring"
   assert.ok(h.logs.includes(JSON.stringify({ event: "ownership_refused", reason: "not_owner" })));
 });
 
-test("DO reconstruction destroys an inactive running process before any probe", async (t) => {
-  const h = await harness(t, { ...WORKER_ENV, CF_VERSION_METADATA: { id: "deployment-B" } }, { running: true });
-  assert.equal(h.runtime.destroys, 1);
-  assert.equal(h.runtime.running, false);
-  assert.equal((await h.bot.fetch(probeRequest("https://worker.invalid/health"))).status, 503);
-  assert.equal(h.starts.length, 0);
-});
+for (const [reason, env, options] of [
+  ["missing owner", WORKER_ENV, { owner: undefined }],
+  ["invalid owner", WORKER_ENV, { owner: { ...ACTIVE_OWNER, epoch: -1 } }],
+  ["fenced owner", WORKER_ENV, { owner: { ...ACTIVE_OWNER, phase: "fenced", deploymentId: null } }],
+  ["unreadable owner", WORKER_ENV, { readError: true }],
+  ["previous staging owner", BOUNDED_STAGING_ENV, { owner: { ...ACTIVE_OWNER, deploymentId: "deployment-old" } }],
+] as const) {
+  test(`DO reconstruction destroys immediately before any probe (${reason})`, async (t) => {
+    const h = await harness(t, env, { ...options, running: true });
+    assert.equal(h.runtime.signal.mock.callCount(), 0);
+    assert.equal(h.runtime.destroys, 1);
+    assert.equal(h.runtime.running, false);
+    assert.equal((await h.bot.fetch(probeRequest("https://worker.invalid/health"))).status, 503);
+    assert.equal(h.starts.length, 0);
+  });
+}
 
 function controlRequest(body?: object, token = CONTROL_TOKEN): Request {
   return probeRequest(`https://worker.invalid${CONTROL_PATH}`, {
@@ -3037,25 +3050,170 @@ test("exact schema fence refuses a routed version mismatch and confirms a matchi
   assert.partialDeepStrictEqual(state, { owner: { deploymentId: null, epoch: 2 }, running: false });
 });
 
+test("production status then takeover drains a running previous owner before the first status", async (t) => {
+  const previous = { ...ACTIVE_OWNER, deploymentId: "deployment-old" };
+  const values = new Map<string, unknown>([[OWNER_KEY, previous]]);
+  let ownerAtSignal: unknown;
+  const h = await harness(t, WORKER_ENV, {
+    values, running: true,
+    signal(signal) {
+      ownerAtSignal = values.get(OWNER_KEY);
+      if (signal === 15) this.running = false;
+    },
+  });
+  const url = "https://two-bot-next-production.fixture.workers.dev/";
+  const args = { url, productionUrl: url, token: CONTROL_TOKEN, expectedDeploymentId: ID,
+    actor: "fixture-release", releaseFence: true };
+  const methods: string[] = [];
+  const send = (endpoint: URL, init: RequestInit) => {
+    methods.push(init.method!);
+    return worker.fetch(new Request(endpoint, init), {
+      ...WORKER_ENV, TWO_BOT: { getByName: () => h.bot },
+    } as unknown as Env, {} as ExecutionContext);
+  };
+  const status = await productionControl({ ...args, action: "status" }, send);
+  const result = await productionControl({ ...args, action: "takeover", expectedEpoch: status.owner.epoch }, send);
+  assert.deepEqual(methods, ["GET", "GET", "POST"]);
+  assert.deepEqual({
+    signals: h.runtime.signal.mock.calls.map(call => call.arguments[0]),
+    destroys: h.runtime.destroys,
+  }, { signals: [15], destroys: 0 });
+  assert.partialDeepStrictEqual(ownerAtSignal, { phase: "fenced", oldDeploymentId: previous.deploymentId });
+  assert.deepEqual(status.owner, ownerAtSignal);
+  assert.equal(status.running, false);
+  assert.partialDeepStrictEqual(result, {
+    owner: { phase: "active", deploymentId: ID, epoch: status.owner.epoch + 1 }, running: false,
+  });
+  assert.equal(h.starts.length, 0);
+});
+
+test("production status reports a running, fenced bot if reattachment cannot confirm shutdown", async (t) => {
+  const h = await harness(t, WORKER_ENV, {
+    owner: { ...ACTIVE_OWNER, deploymentId: "deployment-old" }, running: true, stopError: true,
+    signal() { throw new Error("signal failed"); },
+  });
+  assert.equal(h.runtime.signal.mock.callCount(), 1);
+  assert.equal(h.runtime.destroys, 1);
+  const status = await h.bot.fetch(controlRequest());
+  assert.partialDeepStrictEqual(await status.json(), {
+    owner: { phase: "fenced", deploymentId: null, epoch: 2 }, running: true,
+  });
+  const probe = await h.bot.fetch(probeRequest("https://worker.invalid/health"));
+  assert.equal(probe.status, 503);
+  assert.equal((await probe.json()).reason, "shutdown_unconfirmed");
+  assert.equal(h.requests.length, 0);
+});
+
+test("production takeover sends SIGTERM and lets the old bot exit cleanly", async (t) => {
+  const h = await harness(t, { ...WORKER_ENV, TWO_DEPLOY_ENV: "production" }, {
+    owner: { ...ACTIVE_OWNER, deploymentId: "deployment-old" },
+  });
+  h.runtime.running = true;
+  h.runtime.signal.mock.mockImplementation(() => { h.runtime.running = false; });
+  const response = await h.bot.fetch(controlRequest({ action: "takeover", expectedEpoch: 1, actor: "fixture-release" }));
+  assert.equal(response.status, 200);
+  assert.deepEqual({
+    signals: h.runtime.signal.mock.calls.map(call => call.arguments[0]),
+    destroys: h.runtime.destroys,
+  }, { signals: [15], destroys: 0 });
+  assert.partialDeepStrictEqual(await response.json(), {
+    owner: { phase: "active", deploymentId: ID, epoch: 2 }, running: false,
+  });
+});
+
+test("production takeover keeps requests fenced while the old bot drains", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const h = await harness(t);
+  const probe = () => h.bot.fetch(probeRequest("https://worker.invalid/health"));
+  assert.equal((await probe()).status, 200);
+  assert.equal(h.starts.length, 1);
+  h.values.set(OWNER_KEY, { ...ACTIVE_OWNER, deploymentId: "deployment-old" });
+  const signalled = Promise.withResolvers<unknown>();
+  h.runtime.signal.mock.mockImplementation(() => signalled.resolve(h.values.get(OWNER_KEY)));
+  const takeover = h.bot.fetch(controlRequest({ action: "takeover", expectedEpoch: 1, actor: "fixture-release" }));
+  assert.partialDeepStrictEqual(await signalled.promise, { phase: "fenced", epoch: 2 });
+  await setImmediate();
+  t.mock.timers.tick(1_000);
+  await setImmediate();
+  assert.equal(h.runtime.running, true);
+  assert.equal(h.values.has(`${AUDIT_PREFIX}2:active`), false);
+
+  h.runtime.running = false;
+  assert.equal((await probe()).status, 503);
+  assert.equal(h.starts.length, 1);
+  t.mock.timers.tick(1_000);
+  assert.equal((await takeover).status, 200);
+  assert.equal(h.runtime.destroys, 0);
+  assert.equal((await h.bot.getState()).status, "stopped");
+  assert.equal(h.pending().length, 0);
+  assert.equal((await probe()).status, 200);
+  assert.equal(h.starts.length, 2);
+});
+
+async function changeIgnoringSigterm(t: TestContext, h: Awaited<ReturnType<typeof harness>>, change: object) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const signalled = Promise.withResolvers<number>();
+  h.runtime.signal.mock.mockImplementation(signal => signalled.resolve(signal));
+  const response = h.bot.fetch(controlRequest(change));
+  assert.equal(await signalled.promise, 15);
+  await setImmediate();
+  t.mock.timers.tick(7_999);
+  await setImmediate();
+  assert.equal(h.runtime.destroys, 0);
+  assert.partialDeepStrictEqual(h.values.get(OWNER_KEY), { phase: "fenced" });
+  t.mock.timers.tick(1);
+  return response;
+}
+
+test("production fence destroys a bot that ignores SIGTERM at the eight-second limit", async (t) => {
+  const h = await harness(t, WORKER_ENV, { running: true });
+  const response = await changeIgnoringSigterm(t, h, { action: "fence", expectedEpoch: 1, actor: "fixture-release" });
+  assert.equal(response.status, 200);
+  assert.equal(h.runtime.signal.mock.callCount(), 1);
+  assert.equal(h.runtime.destroys, 1);
+  assert.partialDeepStrictEqual(await response.json(), { owner: { phase: "fenced", deploymentId: null }, running: false });
+});
+
+test("production takeover refuses a still-running bot even when destroy resolves", async (t) => {
+  const h = await harness(t, WORKER_ENV, { owner: { ...ACTIVE_OWNER, deploymentId: "deployment-old" } });
+  h.runtime.running = true;
+  h.runtime.signal.mock.mockImplementation(() => { throw new Error("signal failed"); });
+  const destroy = t.mock.method(h.runtime, "destroy", async () => {});
+  const response = await h.bot.fetch(controlRequest({ action: "takeover", expectedEpoch: 1, actor: "fixture-release" }));
+  assert.equal(h.runtime.signal.mock.callCount(), 1);
+  assert.equal(destroy.mock.callCount(), 1);
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).reason, "shutdown_unconfirmed");
+  assert.partialDeepStrictEqual(h.values.get(OWNER_KEY), { phase: "fenced" });
+  assert.equal(h.values.has(`${AUDIT_PREFIX}2:active`), false);
+});
+
 test("authenticated takeover is CAS audited, tears down first and never auto-starts", async (t) => {
-  const h = await harness(t, { ...WORKER_ENV, CF_VERSION_METADATA: { id: "deployment-B" } }, { running: true });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  const pending = harness(t, { ...WORKER_ENV, CF_VERSION_METADATA: { id: "deployment-B" } }, { running: true });
+  await setImmediate();
+  t.mock.timers.tick(8_000);
+  const h = await pending;
+  assert.equal(h.runtime.signal.mock.callCount(), 1);
+  assert.partialDeepStrictEqual(h.values.get(`${AUDIT_PREFIX}2:fenced`), { oldDeploymentId: ID, deploymentId: null });
   const asB = (body?: object) => {
     const request = controlRequest(body);
     request.headers.set(DEPLOYMENT_HEADER, "deployment-B");
     return request;
   };
-  const result = await h.bot.fetch(asB({ action: "takeover", expectedEpoch: 1, actor: "fixture-operator" }));
+  assert.equal((await h.bot.fetch(asB({ action: "takeover", expectedEpoch: 1, actor: "fixture-operator" }))).status, 409);
+  const result = await h.bot.fetch(asB({ action: "takeover", expectedEpoch: 2, actor: "fixture-operator" }));
   assert.equal(result.status, 200);
   const state = await result.json();
-  assert.equal(state.owner.epoch, 2);
-  assert.equal(state.owner.oldEpoch, 1);
+  assert.equal(state.owner.epoch, 3);
+  assert.equal(state.owner.oldEpoch, 2);
   assert.equal(state.owner.actor, "fixture-operator");
   assert.ok(Number.isFinite(Date.parse(state.owner.timestamp)));
   assert.equal(state.running, false);
   assert.equal(h.runtime.destroys, 1);
   assert.equal(h.starts.length, 0, "control must not start replacement");
-  assert.deepEqual(h.values.get(`${AUDIT_PREFIX}2:active`), state.owner);
-  assert.equal((await h.bot.fetch(asB({ action: "takeover", expectedEpoch: 1, actor: "fixture-operator" }))).status, 409);
+  assert.deepEqual(h.values.get(`${AUDIT_PREFIX}3:active`), state.owner);
+  assert.equal((await h.bot.fetch(asB({ action: "takeover", expectedEpoch: 2, actor: "fixture-operator" }))).status, 409);
   await h.bot.keepalive(KEEPALIVE, { taskId: "stale-task" });
   assert.equal(h.starts.length, 0, "old epoch is harmless even on the same deployment");
   const probe = probeRequest("https://worker.invalid/health");
@@ -3075,6 +3233,7 @@ test("same-owner exact-epoch takeover repeat is a read-only no-op", async (t) =>
   assert.equal(state.owner.epoch, 1);
   assert.equal(state.owner.deploymentId, "deployment-A");
   assert.equal(state.owner.phase, "active");
+  assert.equal(h.runtime.signal.mock.callCount(), 0);
   assert.equal(h.runtime.destroys, destroys, "no-op must not tear down");
   assert.ok([...h.values.keys()].every((key) => !String(key).startsWith(AUDIT_PREFIX)), "no-op writes no audit row");
   const fresh = h.logs.slice(logMark).join("\n");
@@ -3090,7 +3249,7 @@ test("same-owner exact-epoch takeover while recoveryFailed still destroys and cl
   (h.bot as unknown as { recoveryFailed: boolean }).recoveryFailed = true;
   const destroys = h.runtime.destroys;
   const logMark = h.logs.length;
-  const repeat = await h.bot.fetch(controlRequest({ action: "takeover", expectedEpoch: 2, actor: "fixture-operator" }));
+  const repeat = await changeIgnoringSigterm(t, h, { action: "takeover", expectedEpoch: 2, actor: "fixture-operator" });
   assert.equal(repeat.status, 200);
   const state = await repeat.json();
   assert.equal(state.owner.epoch, 3);
@@ -3110,8 +3269,9 @@ test("same-owner exact-epoch takeover while recoveryFailed refuses an unconfirme
   await h.bot.fetch(probeRequest("https://worker.invalid/health"));
   (h.bot as unknown as { recoveryFailed: boolean }).recoveryFailed = true;
   const starts = h.starts.length;
-  const repeat = await h.bot.fetch(controlRequest({ action: "takeover", expectedEpoch: 2, actor: "fixture-operator" }));
+  const repeat = await changeIgnoringSigterm(t, h, { action: "takeover", expectedEpoch: 2, actor: "fixture-operator" });
   assert.equal(repeat.status, 503, "a repeat must not report success over an unconfirmed teardown");
+  assert.equal((await repeat.json()).reason, "shutdown_unconfirmed");
   assert.equal((h.bot as unknown as { recoveryFailed: boolean }).recoveryFailed, true);
   assert.equal((h.values.get(OWNER_KEY) as { phase: string }).phase, "fenced");
   assert.equal((await h.bot.fetch(probeRequest("https://worker.invalid/health"))).status, 503);
@@ -3132,6 +3292,7 @@ test("different-deployment takeover at the fresh epoch still commits", async (t)
   assert.equal(state.owner.epoch, 2);
   assert.equal(state.owner.deploymentId, "deployment-B");
   assert.equal(state.owner.phase, "active");
+  assert.equal(h.runtime.signal.mock.callCount(), 0);
   assert.equal(h.runtime.destroys, 0);
 });
 
@@ -3197,7 +3358,9 @@ test("PRE predecessor preserves readiness build fields through ordinary ownershi
 test("shutdown failure retains durable revocation and refuses warm proxying", async (t) => {
   const h = await harness(t, WORKER_ENV, { stopError: true });
   await h.bot.fetch(probeRequest("https://worker.invalid/health"));
-  assert.equal((await h.bot.fetch(controlRequest({ action: "fence", expectedEpoch: 1, actor: "fixture-operator" }))).status, 503);
+  const response = await changeIgnoringSigterm(t, h, { action: "fence", expectedEpoch: 1, actor: "fixture-operator" });
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).reason, "shutdown_unconfirmed");
   assert.equal((h.values.get(OWNER_KEY) as any).phase, "fenced");
   const requests = h.requests.length;
   assert.equal((await h.bot.fetch(probeRequest("https://worker.invalid/health"))).status, 503);

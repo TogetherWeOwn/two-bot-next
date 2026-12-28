@@ -97,6 +97,8 @@ WORKER_RESTORE_POLL_SECONDS = 10
 ROLLOUT_TIMEOUT_SECONDS = 600
 GATE_TIMEOUT_SECONDS = 900
 CONTROL_TIMEOUT_SECONDS = 420
+FENCE_CONFIRM_SECONDS = 30
+FENCE_POLL_SECONDS = 2
 AUTH_STATUSES = ("401", "403")
 ACTOR = re.compile(r"[a-zA-Z0-9_.:@/-]{1,128}")
 SAFE_CONTROL_LINE = re.compile(
@@ -405,7 +407,7 @@ def gateway_state(report):
 def control_client(variant, token, worker_url, staging_url, actor, root=None):
     root = Path(root or Path(__file__).resolve().parents[1])
 
-    def control(action, epoch=None, expected_deployment=None):
+    def control(action, epoch=None, expected_deployment=None, *, timeout=CONTROL_TIMEOUT_SECONDS):
         command = ["node", str(root / "wrangler/scripts" / CONTROL_SCRIPTS[variant]), action]
         if epoch is not None:
             command.append(str(epoch))
@@ -425,7 +427,7 @@ def control_client(variant, token, worker_url, staging_url, actor, root=None):
             env["OWNERSHIP_EXPECTED_DEPLOYMENT"] = expected_deployment
         try:
             result = subprocess.run(
-                command, env=env, capture_output=True, timeout=CONTROL_TIMEOUT_SECONDS, text=True, check=False
+                command, env=env, capture_output=True, timeout=timeout, text=True, check=False
             )
         except (OSError, subprocess.SubprocessError):
             raise GateError("ownership_control_unavailable") from None
@@ -494,16 +496,22 @@ def owner_of(state):
     return owner if isinstance(owner, dict) else {}
 
 
+def control_timed_out(error):
+    return (str(error) == "ownership_control_failed"
+            and error.detail == "Ownership control request timeout")
+
+
 class Rollback:
     def __init__(self, client, control, url, variant, worker, application, app_id,
                  expected_sha, run_id, *, now=time.time, sleep=time.sleep, log=print,
-                 staging_use=None):
+                 staging_use=None, actor=None):
         self.client, self.control, self.url = client, control, url
         self.variant, self.worker, self.application, self.app_id = (
             variant, worker, application, app_id)
         self.expected_sha, self.run_id = expected_sha, run_id
         self.now, self.sleep, self.log = now, sleep, log
         self.staging_use = staging_use
+        self.actor = actor
         self.evidence = {"worker": worker, "application": application, "variant": variant}
 
     def stamp(self, name):
@@ -612,16 +620,51 @@ class Rollback:
                     f"waiting_for={waiting_for} rollout={status}")
             self.sleep(POLL_SECONDS)
 
+    def fence(self, epoch):
+        require(type(epoch) is int, "owner_epoch_missing")
+        observed = None
+        try:
+            self.control("fence", epoch)
+        except GateError as error:
+            if self.variant != "production" or not self.actor or not control_timed_out(error):
+                raise
+            # "observe" reads status once. The normal "status" can retry for 330s.
+            deadline = self.now() + FENCE_CONFIRM_SECONDS
+            while (remaining := deadline - self.now()) > 0:
+                try:
+                    observed = self.control("observe", timeout=remaining)
+                except GateError as read_error:
+                    # The Worker serves one request at a time, so a read waits
+                    # behind the running fence and can time out as well.
+                    if not control_timed_out(read_error):
+                        raise
+                    self.sleep(min(FENCE_POLL_SECONDS, max(0, deadline - self.now())))
+                    continue
+                owner = owner_of(observed)
+                remaining = deadline - self.now()
+                if (remaining <= 0 or type(owner.get("epoch")) is not int
+                        or type(observed.get("running")) is not bool):
+                    raise
+                # The Worker writes the fence before stopping the container.
+                if (owner.get("phase") == "fenced" and owner["epoch"] == epoch + 1
+                        and owner.get("actor") == self.actor and owner.get("deploymentId") is None):
+                    if observed["running"] is False:
+                        break
+                elif owner.get("phase") != "active" or owner["epoch"] != epoch:
+                    raise
+                self.sleep(min(FENCE_POLL_SECONDS, remaining))
+            else:
+                raise
+        self.stamp("fenced")
+        return observed
+
     def take_over(self, version):
         state = self.control("status")
         phase = owner_of(state).get("phase")
         require(phase in ("active", "fenced"), "owner_state_unexpected")
         epoch = owner_of(state).get("epoch")
         if phase == "active":
-            require(type(epoch) is int, "owner_epoch_missing")
-            self.control("fence", epoch)
-            self.stamp("fenced")
-            state = self.control("status")
+            state = self.fence(epoch) or self.control("status")
             epoch = owner_of(state).get("epoch")
         if self.variant == "staging":
             self.control("deployment-takeover", expected_deployment=version)
@@ -710,10 +753,7 @@ class Rollback:
     def take_over_fence_first(self):
         state = self.control("status")
         if owner_of(state).get("phase") == "active":
-            epoch = owner_of(state).get("epoch")
-            require(type(epoch) is int, "owner_epoch_missing")
-            self.control("fence", epoch)
-            self.stamp("fenced")
+            self.fence(owner_of(state).get("epoch"))
         else:
             # A parked owner only proves revocation; a failed native shutdown leaves it running.
             require(state.get("running") is False, "owner_stop_unconfirmed")
@@ -863,7 +903,7 @@ def main(argv=None, *, environ=None, client_factory=RollbackClient):
         rollback = Rollback(client, control, url, args.variant, worker, application,
                             application_by_name(client, application)["id"],
                             expected_sha, env.get("GITHUB_RUN_ID", ""),
-                            log=print, staging_use=staging_use)
+                            log=print, staging_use=staging_use, actor=args.actor)
         evidence = rollback.run(restore_version, restore_image)
         if receipt is not None:
             evidence.update({"provenance": "validated", "provenance_sha": receipt.sha})
