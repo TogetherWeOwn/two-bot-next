@@ -40,6 +40,7 @@ ADMIN_BIT = 8
 MAX_HELP_PAGES = 128
 
 UNVERIFIED_OFFLINE = (
+    "Default replay validates the hand-written fixture in verification/help/fixtures/member_help_journey.json; runtime drift in real /help or /rank output is not detected unless a fresh Rust bundle is passed via --rust-payloads (which covers /help embeds only, not /rank).",
     "Live Discord gateway slash-interaction delivery for /help and /rank requires a real human member in TWO Staging.",
     "Live test-bot branded embed readback (scripts/staging_help_embed_smoke.py) requires operator staging bindings.",
     "Live staging health and command-registry readback (scripts/staging_smoke_run.py) requires staging Worker and bot bindings.",

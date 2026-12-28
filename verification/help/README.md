@@ -1,6 +1,6 @@
 # TWO Bot help journey verification
 
-This directory holds the verification map, synthetic fixture, deterministic replay verifier, and unit tests for the ordinary member `/help` journey.
+This directory holds the verification map, synthetic fixture, and deterministic replay verifier for the ordinary member `/help` journey. The CI-run unit tests live in [tests/test_help_journey_replay.py](../../tests/test_help_journey_replay.py).
 
 ## Scope
 
@@ -8,6 +8,8 @@ This check covers one member journey:
 
 1. An ordinary guild member (`permissions_bitmask: 0`) runs `/help` with no options.
 2. The member follows one listed member command (`/rank`) advertised in the `/help` reply.
+
+The offline replay reads the hand-written fixture in [fixtures/member_help_journey.json](fixtures/member_help_journey.json). A change in the bot's real `/help` or `/rank` runtime output does not make this offline replay fail unless a caller passes a fresh Rust bundle with `--rust-payloads`, and that bundle (`help_embed_smoke_payloads`) covers `/help` embeds only, not `/rank`. The live member check in TWO Staging has not been run yet.
 
 All other TWO Bot features remain uncovered by this check. The full uncovered list lives in [journey-map.json](journey-map.json).
 
@@ -29,13 +31,15 @@ Run the deterministic replay verifier against the isolated synthetic fixture in 
 PYTHONDONTWRITEBYTECODE=1 python3 verification/help/replay.py
 ```
 
-Run the full unit test suite (happy path, missing response, duplicate response, unavailable admin and unpublished commands, brand mismatch, forbidden output, and fence refusals):
+Run the full unit test suite in [tests/test_help_journey_replay.py](../../tests/test_help_journey_replay.py) (happy path, missing response, duplicate response, unavailable admin and unpublished commands, brand mismatch, forbidden output, and fence refusals):
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s verification/help -p 'test_*.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_help_journey_replay.py' -v
 ```
 
-To cross-check a Rust-generated payload bundle from `help_embed_smoke_payloads`, pass `--rust-payloads <path>`. To save a redacted receipt tied to the tested build SHA, pass `--evidence <path>`.
+CI runs this file automatically through `python3 scripts/ci/run_script_tests.py`.
+
+To cross-check a freshly generated Rust payload bundle from `help_embed_smoke_payloads` (`/help` embeds only, not `/rank`), pass `--rust-payloads <path>`. To save a redacted receipt tied to the tested build SHA, pass `--evidence <path>`.
 
 ### Live private test-guild check
 
@@ -59,4 +63,4 @@ The replay verifier writes redacted JSON receipts under schema `two_bot_help_jou
 
 ## Undo
 
-Remove this check from the reviewer procedure and revert the pull request that adds `verification/help/`. No runtime code, database migration, workflow, or existing test changes when this directory is removed.
+Remove this check from the reviewer procedure and revert the pull request that adds `verification/help/` and `tests/test_help_journey_replay.py`. No runtime code, database migration, workflow, or existing test changes when these files are removed.

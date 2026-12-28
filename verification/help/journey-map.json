@@ -123,13 +123,14 @@
       "Mark offline replay receipts mock=true with an explicit unverified list so they cannot masquerade as live staging PASS."
     ]
   },
-  "undo": "Remove this check from the reviewer procedure and revert the pull request that adds verification/help/. No runtime code, database schema, workflow, or existing test is modified.",
+  "undo": "Remove this check from the reviewer procedure and revert the pull request that adds verification/help/ and tests/test_help_journey_replay.py. No runtime code, database schema, workflow, or existing test is modified.",
   "coverage_boundary": {
     "covered": [
-      "/help page-1 branded discovery reply contract and member-visible listing",
-      "/rank follow-up member command availability and reply contract"
+      "/help page-1 branded discovery reply contract and member-visible listing (replayed against hand-written fixture; optional --rust-payloads checks compiled Rust /help embeds only)",
+      "/rank follow-up member command availability against the published inventory and reply contract (replayed against hand-written fixture only; not covered by --rust-payloads)"
     ],
     "uncovered_features": [
+      "Runtime drift in real /help or /rank bot output when replaying only the hand-written fixture (without fresh --rust-payloads for /help, and never for /rank)",
       "/help pagination button callbacks and HelpRecovery states (Stale, Expired, Invalid, Busy, CannotBuild)",
       "/help command: detail replies and subcommand branch replies",
       "/leaderboard, /privacy, /reopen, /rsvp, /rsvp-attendance",

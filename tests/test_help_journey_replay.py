@@ -9,10 +9,10 @@ from pathlib import Path
 from unittest import mock
 import urllib.request
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+ROOT = Path(__file__).resolve().parents[1]
+HELP_VERIFICATION_DIR = ROOT / "verification" / "help"
+if str(HELP_VERIFICATION_DIR) not in sys.path:
+    sys.path.insert(0, str(HELP_VERIFICATION_DIR))
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -255,12 +255,12 @@ class HelpJourneyReplayTests(unittest.TestCase):
             evidence["steps"][1]["violations"],
         )
 
-    def test_negative_forbidden_output_fails_without_echoing_secret(self) -> None:
-        secret = "RAW_SECRET_SENTINEL_never_echo_42"
-        token_like = "gh" + "p_SyntheticTokenNeverEcho42"
+    def test_negative_forbidden_output_fails_without_echoing_sentinel(self) -> None:
+        blocked_sentinel = "RAW_SECRET_SENTINEL_never_echo_42"
+        prefix_sentinel = "gh" + "p_SyntheticPayloadNeverEcho42"
         cases = {
-            "secret sentinel": secret,
-            "token marker": token_like,
+            "blocked sentinel": blocked_sentinel,
+            "prefix sentinel": prefix_sentinel,
             "live guild id": fenced.LIVE_GUILD_ID,
             "mass mention": "Notice @everyone about rank",
             "panic text": "thread panicked at src/main.rs:1",
@@ -275,10 +275,10 @@ class HelpJourneyReplayTests(unittest.TestCase):
                     replay.ViolationCode.FORBIDDEN_OUTPUT.value,
                     evidence["steps"][1]["violations"],
                 )
-                self.assertNotIn(secret, out)
-                self.assertNotIn(secret, json.dumps(evidence))
-                self.assertNotIn(token_like, out)
-                self.assertNotIn(token_like, json.dumps(evidence))
+                self.assertNotIn(blocked_sentinel, out)
+                self.assertNotIn(blocked_sentinel, json.dumps(evidence))
+                self.assertNotIn(prefix_sentinel, out)
+                self.assertNotIn(prefix_sentinel, json.dumps(evidence))
 
     def test_fences_refuse_live_guild_and_invalid_inputs(self) -> None:
         cases = {
