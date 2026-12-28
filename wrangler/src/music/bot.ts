@@ -1,6 +1,6 @@
 import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST, permissionUnverified, startRefusal } from "../music-bridge.ts";
-import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, notListening, notPermitted, SNOWFLAKE, STALE, START_CHECK_MS,
+import { AUTOPLAY_TURN_MS, ENDED, FREED, type MusicEnv, type MusicSettings, notListening, notPermitted, SNOWFLAKE, STALE, START_CHECK_MS,
   UNAVAILABLE } from "./guild.ts";
 import { control, NEEDS_HISTORY, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, readBody, type PlayerCommand } from "./control.ts";
@@ -101,6 +101,8 @@ export class MusicBot extends Container<MusicEnv> {
   private unused: Session | undefined;
   /** Starts from members now waiting on this player. */
   private starts: number | undefined;
+  /** The player that a refused start is freeing, or freed last. */
+  private freeing: { epoch: number; done: Promise<void> } | undefined;
   /** Epoch and reason of the refusal just before this write, so a run of the same one is logged once. Any accepted write clears it. */
   private refusedSave: string | undefined;
 
@@ -209,26 +211,31 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   /** Runs a member's start. If it launched the player and nothing was sent there, the last start to give up frees the player. */
-  static async #start<T>(bot: MusicBot, run: () => Promise<T>): Promise<T> {
+  static async #start<T>(bot: MusicBot, epoch: number, run: () => Promise<T>): Promise<T | typeof FREED> {
+    if (bot.freeing?.epoch === epoch) {
+      await bot.freeing.done;
+      return FREED;
+    }
     bot.starts = (bot.starts ?? 0) + 1;
     try { return await run(); } finally {
       bot.starts--;
       const { unused } = bot;
       if (unused && !bot.starts) {
         bot.unused = undefined;
-        bot.stopped = Math.max(bot.stopped, unused.epoch);
-        bot.ctx.waitUntil(MusicBot.#retire(bot, unused));
+        const done = MusicBot.#retire(bot, unused).catch(() => {});
+        bot.freeing = { epoch: unused.epoch, done };
+        bot.ctx.waitUntil(done);
       }
     }
   }
 
   async enqueue(room: Session, member: string, recording: string, duration: number, expires: number, playNext = false,
-    requested_at_ms?: number, live?: LiveHint, awaited?: Awaited): Promise<number | EnqueueRefusal | "permission_unverified"> {
+    requested_at_ms?: number, live?: LiveHint, awaited?: Awaited): Promise<number | EnqueueRefusal | "permission_unverified" | typeof FREED> {
     const { guild, channel, epoch, identity } = room;
     const token = this.env[`MUSIC_BOT_TOKEN_${identity}`];
     if (!token || ![guild, channel, member].every((id) => typeof id === "string" && SNOWFLAKE.test(id))
       || !Number.isSafeInteger(epoch) || epoch <= 0 || !Number.isSafeInteger(expires)) return 400;
-    return MusicBot.#start(this, async () => {
+    return MusicBot.#start(this, room.epoch, async () => {
       if (!await MusicBot.#awake(this, room, expires, true)) return 409;
       if (awaited) {
         // An older player keeps no places free, so the queue that comes back would push songs out.
@@ -250,8 +257,8 @@ export class MusicBot extends Container<MusicEnv> {
     });
   }
 
-  async join(room: Session, member: string, expires: number): Promise<number> {
-    return MusicBot.#start(this, async () => {
+  async join(room: Session, member: string, expires: number): Promise<number | typeof FREED> {
+    return MusicBot.#start(this, room.epoch, async () => {
       if (!await MusicBot.#awake(this, room, expires, true)) return 409;
       const response = await MusicBot.#playerCommand(this, room, member, { action: "join" }, expires);
       void response.body?.cancel().catch(() => {});
