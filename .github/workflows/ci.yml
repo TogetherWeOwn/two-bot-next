@@ -100,8 +100,8 @@ jobs:
     runs-on: &boat-main-or-heavy-pr >-
       ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
       && github.run_attempt == '1'
-      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
-      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-agent-2[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-agent-2[bot]')
       && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main' && github.ref_protected
       || github.event_name == 'pull_request'
@@ -536,8 +536,8 @@ jobs:
     runs-on: >-
       ${{ github.repository == 'TogetherWeOwn/two-bot-next' && toJSON(github.event.repository.private) == 'false'
       && github.run_attempt == '1'
-      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-two-bot-next[bot]')
-      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-two-bot-next[bot]')
+      && (github.actor == 'Rick7C2' || github.actor == 'togetherweown[bot]' || github.actor == 'two-ops-agent-2[bot]')
+      && (github.triggering_actor == 'Rick7C2' || github.triggering_actor == 'togetherweown[bot]' || github.triggering_actor == 'two-ops-agent-2[bot]')
       && ((github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main' && github.ref_protected
       || github.event_name == 'pull_request'
