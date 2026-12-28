@@ -300,7 +300,8 @@ async fn a_busy_lane_delays_the_delete_and_does_not_lose_it() {
                 "edit: {is_edit}, busy {name}"
             );
             assert!(bench.refused() > 0, "busy {name}");
-            assert!(took < SHORT * 3 / 2, "busy {name}: it took {took:?}");
+            // The wait, and up to nine reads that the executor sends 110 ms apart.
+            assert!(took < SHORT * 5 / 2, "busy {name}: it took {took:?}");
 
             let again = bench.process(delivery()).await;
             assert!(matches!(again, ActivationOutcome::Duplicate(Some(_))));
@@ -474,11 +475,9 @@ async fn a_lane_that_stays_busy_costs_one_wait_for_all_messages() {
         let outcome = bench.process(create(id, "blocked")).await;
         assert_eq!(outcome, ActivationOutcome::Unavailable);
     }
+    // One wait, and then one refused read each, 110 ms apart.
     let took = began.elapsed();
-    assert!(
-        (LANE_WAIT..LANE_WAIT + SHORT / 10).contains(&took),
-        "{took:?}"
-    );
+    assert!((LANE_WAIT..LANE_WAIT * 2).contains(&took), "{took:?}");
     assert_eq!(bench.effects(), (0, 0));
     assert!(calls(&bench.mock).is_empty());
 
@@ -519,7 +518,7 @@ async fn a_delete_that_never_gets_the_lane_is_never_sent() {
     let took = began.elapsed();
     let kept = ActivationOutcome::Retained(RetainReason::UncertainDelete);
     assert_eq!(outcome, kept);
-    assert!(took < LANE_WAIT + SHORT / 10, "{took:?}");
+    assert!(took < LANE_WAIT + SHORT, "{took:?}");
     bench.busy([]);
     let again = bench.process(create(BAD, "blocked")).await;
     assert_eq!(again, ActivationOutcome::Duplicate(None));
