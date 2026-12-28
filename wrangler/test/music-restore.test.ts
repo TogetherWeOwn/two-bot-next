@@ -344,9 +344,9 @@ test("a Start Autoplay cut off by a restart leaves radio on only if the player t
 });
 
 test("Start Autoplay turns radio on for no room while its player starts, and keeps what staff choose meanwhile", async (t) => {
-  for (const choice of [undefined, "off", "similar"] as const) await t.test(`staff choose ${choice ?? "nothing"}`, async (t) => {
+  for (const [was, choice] of [["off"], ["similar", "off"], ["off", "similar"], ["off", "off"], ["similar", "similar"]] as const) await t.test(`${was}, staff choose ${choice ?? "nothing"}`, async (t) => {
     const { sim, press } = await endedCard(t);
-    await sim.music.updateSettings(GUILD, { autoplay_mode: choice === "off" ? "similar" : "off" });
+    await sim.music.updateSettings(GUILD, { autoplay_mode: was });
     const mode = async () => (await sim.music.settings()).autoplay_mode, seen: string[] = [];
     const { bot } = sim.bots.get(1)!, up = bot.startAndWaitForPorts.bind(bot);
     bot.startAndWaitForPorts = (async (options: Parameters<typeof up>[0]) => {
@@ -356,7 +356,7 @@ test("Start Autoplay turns radio on for no room while its player starts, and kee
     }) as typeof up;
     assert.deepEqual(await press("autoplay"), { message: choice ? `Joined <#${ROOM}>. Add a song with \`/music play\`.`
       : `Autoplay is on: playing members' favorites in <#${ROOM}>.` });
-    assert.deepEqual([seen, await mode()], [[choice === "off" ? "similar" : "off"], choice ?? "radio"]);
+    assert.deepEqual([seen, await mode()], [[was], choice ?? "radio"]);
   });
 });
 

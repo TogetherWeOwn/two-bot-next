@@ -261,7 +261,7 @@ export class MusicBot extends Container<MusicEnv> {
     });
   }
 
-  /** `autoplay` is the settings revision a Start Autoplay read: radio goes on only once the player took the Join. */
+  /** `autoplay` is the count of staff choices a Start Autoplay read: radio goes on only once the player took the Join. */
   async join(room: Session, member: string, expires: number, autoplay?: number): Promise<number | typeof FREED> {
     const joining = MusicBot.#start(this, room.epoch, async () => {
       if (!await MusicBot.#awake(this, room, expires, true)) return 409;

@@ -244,7 +244,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = 'revision'").length) {
       this.sql.exec("ALTER TABLE settings ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     }
-    for (const [column, value] of [["stay_247", 0], ["pause_when_empty", 1], ["small_art", 1]] as const) {
+    // `choices` counts what staff chose for autoplay, also the mode it already had, so a pending Start Autoplay never overrides them.
+    for (const [column, value] of [["stay_247", 0], ["pause_when_empty", 1], ["small_art", 1], ["choices", 0]] as const) {
       if (!this.#rows("SELECT name FROM pragma_table_info('settings') WHERE name = ?", column).length) {
         this.sql.exec(`ALTER TABLE settings ADD COLUMN ${column} INTEGER NOT NULL DEFAULT ${value}`);
       }
@@ -741,7 +742,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!card || this.#endedPresses.has(marker)) return ENDED;
     this.#endedPresses.add(marker);
     if (action === "restore") this.sql.exec("UPDATE cards SET restoring = 1 WHERE marker = ?", marker);
-    const revision = action === "autoplay" ? this.#autoplaySetting().revision : undefined;
+    const choices = action === "autoplay" ? this.#autoplaySetting().choices : undefined;
     const songs = JSON.parse(card.restore) as Restore;
     let done: string | undefined;
     let refusal = UNAVAILABLE;
@@ -751,11 +752,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         const room = { guild: press.guild, channel, ...player }, expires = Date.now() + ENDED_PRESS_MS;
         const bot = this.#bot(player.identity);
         if (action !== "restore") {
-          const joined = await bot.join(room, press.user, expires, revision);
+          const joined = await bot.join(room, press.user, expires, choices);
           if (joined === FREED) return FREED;
           if (joined === 204) {
             // The player's object did this already, unless it still runs the version before it.
-            if (revision !== undefined) await this.startAutoplay(press.guild, revision).catch(() => {});
+            if (choices !== undefined) await this.startAutoplay(press.guild, choices).catch(() => {});
             done = this.#autoplaySetting().autoplay !== AUTOPLAY_SETTING.radio || action === "join" ? `Joined <#${channel}>. Add a song with \`/music play\`.`
               : `Autoplay is on: playing members' favorites in <#${channel}>.`;
           }
@@ -1103,17 +1104,18 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (this.#autoplayTurn()) throw RangeError("another autoplay turn");
   }
 
-  /** Turns radio on once a player took a Start Autoplay, unless the setting changed since the press read `revision`. */
-  async startAutoplay(guild: string, revision: number): Promise<void> {
+  /** Turns radio on once a player took a Start Autoplay, unless staff chose a mode since the press read `choices`. */
+  async startAutoplay(guild: string, choices: number): Promise<void> {
     this.#bind(guild);
-    if (this.#autoplaySetting().revision !== revision || this.#autoplaySetting().autoplay === AUTOPLAY_SETTING.radio) return;
+    const setting = this.#autoplaySetting();
+    if (setting.choices !== choices || setting.autoplay === AUTOPLAY_SETTING.radio) return;
     await this.#switchFree();
-    this.sql.exec("UPDATE settings SET revision = revision + 1, autoplay = ? WHERE revision = ? AND autoplay IS NOT ?",
-      AUTOPLAY_SETTING.radio, revision, AUTOPLAY_SETTING.radio);
+    this.sql.exec("UPDATE settings SET revision = revision + 1, autoplay = ? WHERE choices = ? AND autoplay IS NOT ?",
+      AUTOPLAY_SETTING.radio, choices, AUTOPLAY_SETTING.radio);
   }
 
   #autoplaySetting() {
-    return this.sql.exec<{ autoplay: number; revision: number }>("SELECT autoplay, revision FROM settings").one();
+    return this.sql.exec<{ autoplay: number; choices: number }>("SELECT autoplay, choices FROM settings").one();
   }
 
   async toggleSetting(guild: string, setting: "stay_247" | "pause_when_empty" | "small_art", press: Pick<Press, "id" | "until">, to?: boolean): Promise<MusicSettings> {
@@ -1133,10 +1135,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (accent !== undefined && accent !== "cover" && accent !== "off") throw RangeError("invalid accent");
     if (autoplay_mode !== undefined) await this.#switchFree();
     const mode = autoplay_mode === undefined ? null : AUTOPLAY_SETTING[autoplay_mode];
-    this.sql.exec(`UPDATE settings SET revision = revision + (autoplay IS NOT coalesce(?, autoplay)),
+    this.sql.exec(`UPDATE settings SET revision = revision + (autoplay IS NOT coalesce(?, autoplay)), choices = choices + ?,
       autoplay = coalesce(?, autoplay), stay_247 = coalesce(?, stay_247),
       pause_when_empty = coalesce(?, pause_when_empty), accent = coalesce(?, accent), small_art = coalesce(?, small_art)`,
-      mode, mode, stay_247 === undefined ? null : Number(stay_247),
+      mode, Number(mode !== null), mode, stay_247 === undefined ? null : Number(stay_247),
       pause_when_empty === undefined ? null : Number(pause_when_empty), accent ?? null, small_art === undefined ? null : Number(small_art));
     if ([accent, small_art, stay_247, pause_when_empty].some((value) => value !== undefined)) {
       const live = this.#rows<{ identity: number; epoch: number }>("SELECT identity, epoch FROM slots WHERE stopping = 0 AND expires > ? AND identity <= ?",
