@@ -207,7 +207,12 @@ test("a staff Start Autoplay whose Join fails leaves the server's autoplay setti
     }
   }
   await music.updateSettings(GUILD, { autoplay_mode: "off" });
-  assert.deepEqual(await start(0, async () => 204), started(0));
+  let joining: string | undefined;
+  assert.deepEqual(await start(0, async () => {
+    joining = await mode();
+    return 204;
+  }), started(0));
+  assert.equal(joining, "off", "no room gets radio before a player took the Join");
   assert.equal(await mode(), "radio");
 });
 

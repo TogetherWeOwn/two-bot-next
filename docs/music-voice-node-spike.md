@@ -525,6 +525,8 @@ where no last word is sent. A lease reaped without an exit is not restored.
   begun, the card keeps every song the queue has not accepted for the rest of
   those ten minutes, also across a Worker restart or a new card. While the channel's
   queue is coming back, Restore Queue only waits for it.
+- Start Autoplay turns radio on only after the player took the Join. Until then no
+  room's setting changes, so a refused or interrupted start has nothing to undo.
 - A lost enqueue reply can leave an accepted song on the card. A retry can
   repeat it if it is already playing, has finished, or goes to a different
   member or room. Only matching upcoming requests by the same member are deduplicated.

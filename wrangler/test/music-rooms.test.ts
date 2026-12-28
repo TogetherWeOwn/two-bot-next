@@ -231,6 +231,30 @@ for (const fault of [403, 503]) {
   });
 }
 
+for (const action of ["pause", "skip", "resume", "previous"]) {
+  test(`a concurrent ${action} cannot keep the only player after a refused start`, async (t) => {
+    const discord = server({ [MEMBER]: LOUNGE, [OTHER]: LOUNGE });
+    const sim = musicRooms(t, discord, SAMPLES, 1);
+    const fixture = globalThis.fetch;
+    let control: unknown;
+    sim.hooks.starting = () => {
+      globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+        globalThis.fetch = fixture;
+        control = await sim.command(OTHER, LOUNGE, action);
+        denied(discord);
+        return fixture(input, init);
+      }) as typeof fetch;
+    };
+    assert.equal(await sim.play(MEMBER, LOUNGE, ONE), 403);
+    assert.equal(control, 204);
+    sim.hooks.starting = undefined;
+    await settled();
+    assert.deepEqual(sim.leases(), []);
+    discord.voice[OTHER] = TEMPORARY;
+    assert.equal(await sim.play(OTHER, TEMPORARY, TWO), 204);
+  });
+}
+
 test("a refused start leaves the player to another member starting in the same room, whichever answers first", async (t) => {
   for (const order of [[MEMBER, OTHER], [OTHER, MEMBER]] as const) await t.test(order[0] === MEMBER ? "refused first" : "refused last", async (t) => {
     const discord = server({ [MEMBER]: LOUNGE, [OTHER]: LOUNGE });
