@@ -106,6 +106,37 @@ class DeployProduction(unittest.TestCase):
         restore = next(s for s in steps if s.get("name", "").startswith("Roll back to the pre-deploy"))
         self.assertEqual(restore["if"], "steps.changed.outputs.changed == 'true'")
 
+    def restores(self, outcome, serves):
+        """Whether the rollback job restores the snapshot, after `Deploy to production` ended as `outcome`."""
+        expression = re.fullmatch(r"\$\{\{ (.+) \}\}", self.deploy["outputs"]["snapshot"])[1]
+        values = {"steps.deploy.outcome": outcome, "steps.snapshot_artifact.outputs.name": "production-rollback-snapshot-1"}
+        python = re.sub(r"steps\.[\w.]+", lambda m: repr(values[m[0]]), expression).replace("&&", "and").replace("||", "or")
+        name = eval(python, {"__builtins__": {}})  # noqa: S307
+        steps = {s.get("id"): s for s in self.workflow["jobs"]["rollback"]["steps"]}
+        self.assertEqual(steps["snapshot"]["if"], "needs.deploy.outputs.snapshot != ''")
+        self.assertEqual(steps["changed"]["if"], "steps.snapshot.outcome == 'success'")
+        if not name:
+            return False
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory, "snapshot/production-rollback-snapshot.json")
+            snapshot.parent.mkdir()
+            snapshot.write_text(json.dumps({"has_previous": True, "serving_version": "before"}))
+            output = Path(directory, "output")
+            subprocess.run(["bash", "-e", "-c", steps["changed"]["run"]], check=True, env={
+                "PATH": os.environ["PATH"], "RUNNER_TEMP": directory, "GITHUB_OUTPUT": str(output),
+                "ACTIVE": json.dumps({"versions": [{"version_id": serves, "percentage": 100}]})})
+            return output.read_text() == "changed=true\n"
+
+    def test_a_deploy_that_stopped_before_its_upload_leaves_a_manual_change_in_place(self):
+        """The rollback job sees only that another version serves. Before the upload, that can't be this run's version."""
+        upload = next(s for s in self.deploy["steps"] if s.get("id") == "deploy")
+        self.assertNotIn("if", upload, "so it is skipped once an earlier step fails or the job is cancelled")
+        self.assertFalse(self.restores("skipped", "by hand"))
+        for outcome in ("success", "failure", "cancelled"):
+            with self.subTest(outcome):
+                self.assertTrue(self.restores(outcome, "this run's upload"))
+                self.assertFalse(self.restores(outcome, "before"), "production did not change")
+
 
 class Previews(unittest.TestCase):
     def test_preview_deploys_only_labeled_same_repository_prs_one_at_a_time(self):
