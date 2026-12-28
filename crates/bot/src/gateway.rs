@@ -354,6 +354,19 @@ async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, 
     }
 }
 
+async fn drain_over(drain_began: &DrainBegan, wake: &tokio::sync::Notify) {
+    loop {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(began) = drain_began.get() {
+            tokio::time::sleep_until(*began + DRAIN_SEND_MAX).await;
+            return;
+        }
+        notified.await;
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct Header {
     op: u8,
@@ -638,7 +651,9 @@ pub(crate) fn onboarding_worker_failure(cause: OnboardingWorkerFailure) -> sqlx:
         OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Role) => {
             "onboarding worker failed (role); durable job retained for bounded restart recovery"
         }
-        OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Discord) => {
+        OnboardingWorkerFailure::Runtime(
+            crate::onboarding::RuntimeError::Discord | crate::onboarding::RuntimeError::LaneHeld,
+        ) => {
             "onboarding worker failed (discord); durable job retained for bounded restart recovery"
         }
         OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Store) => {
@@ -2795,6 +2810,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let writer_signal = Arc::clone(&queue_signal);
     let writer_onboarding = onboarding.clone();
     let drain_began = DrainBegan::default();
+    let drain_wake = Arc::new(tokio::sync::Notify::new());
     let drain_signal = Arc::clone(&queue_signal);
     let queue_worker = onboarding.clone().map(|runtime| {
         onboarding_queue(
@@ -2808,6 +2824,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 signal: Arc::clone(&queue_signal),
                 generation_wake: Arc::clone(&generation_wake),
                 drain_began: Arc::clone(&drain_began),
+                drain_wake: Arc::clone(&drain_wake),
                 opening_confirmed: opening_rx,
             },
         )
@@ -3102,6 +3119,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         result.is_ok() && error.lock().expect("gateway error lock").is_none();
                     if writer_drained_cleanly {
                         let _ = drain_began.set(tokio::time::Instant::now());
+                        drain_wake.notify_waiters();
                         drain_signal.notify_one();
                         let drained = tokio::time::timeout(
                             crate::dispatch::DISPATCH_DRAIN_MAX,
@@ -3196,6 +3214,7 @@ struct OnboardingQueueSignals {
     signal: Arc<tokio::sync::Notify>,
     generation_wake: Arc<tokio::sync::Notify>,
     drain_began: DrainBegan,
+    drain_wake: Arc<tokio::sync::Notify>,
     opening_confirmed: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -3296,33 +3315,92 @@ async fn onboarding_queue(
                     let generation = Arc::clone(&generation);
                     let generation_wake = Arc::clone(&signals.generation_wake);
                     let drain_began = Arc::clone(&signals.drain_began);
+                    let drain_wake = Arc::clone(&signals.drain_wake);
                     feature_jobs.spawn(async move {
-                        let interrupted =
+                        let mut committed = None;
+                        let reply_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let result =
                             tokio::time::timeout(std::time::Duration::from_secs(90), async {
                                 if let Some(live) = live {
-                                    tokio::select! {
+                                    let _place = live.place;
+                                    let cancelled = async {
+                                        tokio::select! {
+                                            () = generation_changed(
+                                                &generation,
+                                                &generation_wake,
+                                                live.generation,
+                                            ) => {}
+                                            () = drain_over(&drain_began, &drain_wake) => {}
+                                        }
+                                        if reply_dispatched.load(Ordering::Acquire) {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    };
+                                    let outcome = tokio::select! {
                                         biased;
-                                        _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
+                                        () = cancelled => None,
                                         result = async {
-                                            let _place = live.place;
                                             if live.ticket.await.unwrap_or(false) {
-                                                runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await.map(|()| true)
+                                                runtime
+                                                    .handle_acknowledged_tracked(
+                                                        &live.interaction,
+                                                        saved.occurred_at_ms,
+                                                        &mut committed,
+                                                        Arc::clone(&reply_dispatched),
+                                                    )
+                                                    .await
+                                                    .map(|()| true)
                                             } else {
                                                 runtime.unconfirmed_interaction(&live.interaction).await
                                             }
-                                        } => if !result? {
+                                        } => Some(result),
+                                    };
+                                    match outcome {
+                                        None => {
+                                            if !reply_dispatched.load(Ordering::Acquire) {
+                                                if let Some(rows) = committed.take() {
+                                                    runtime.retract_committed_picker(rows).await;
+                                                }
+                                            }
+                                            return Ok(true);
+                                        }
+                                        Some(Ok(true)) => {}
+                                        Some(Ok(false)) => {
                                             warn!(job_id = saved.id, "onboarding interaction expired before its acknowledgement; member must reselect");
                                             return Ok(true);
-                                        },
+                                        }
+                                        Some(Err(crate::onboarding::RuntimeError::LaneHeld)) => {
+                                            warn!(job_id = saved.id, "onboarding interaction not answered while the send lane is held; member must reselect");
+                                            return Ok(true);
+                                        }
+                                        Some(Err(_))
+                                            if generation.load(Ordering::Acquire)
+                                                != live.generation =>
+                                        {
+                                            return Ok(true);
+                                        }
+                                        Some(Err(error)) => return Err(error),
                                     }
                                 } else {
                                     runtime.deliver(job, &saved, drain_began).await?;
                                 }
                                 Ok::<_, crate::onboarding::RuntimeError>(false)
                             })
-                            .await
-                            .map_err(|_| OnboardingWorkerFailure::Timeout)?
-                            .map_err(OnboardingWorkerFailure::Runtime)?;
+                            .await;
+                        let interrupted = match result {
+                            Ok(Ok(interrupted)) => interrupted,
+                            Ok(Err(error)) => {
+                                return Err(OnboardingWorkerFailure::Runtime(error));
+                            }
+                            Err(_) => {
+                                if !reply_dispatched.load(Ordering::Acquire) {
+                                    if let Some(rows) = committed.take() {
+                                        runtime.retract_committed_picker(rows).await;
+                                    }
+                                }
+                                return Err(OnboardingWorkerFailure::Timeout);
+                            }
+                        };
                         Ok::<_, OnboardingWorkerFailure>((saved.id, interrupted))
                     });
                 } else {
