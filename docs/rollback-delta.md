@@ -47,7 +47,25 @@ skips the exported row.
 2. If the frozen source is reachable and you need an export, take one
    fresh export after all privacy actions. Follow the `--export` example
    above with `--since` set to `T_f`. Use this file in place of older
-   exports. Read `N` on the source.
+   exports. After a successful export, run this offline check from the
+   export directory before restoring the backup.
+
+   ```sh
+   rollback-delta import --file rollback-rows.ndjson
+   ```
+
+   Even below the export limit of 50,000 rows per table, both the dry run
+   and `--apply` refuse files over 8 MiB or lines over 1 MiB with exit **2**.
+   If a line is too large, stop and keep the bot off. Never truncate a row.
+
+   If only the file is too large, split the same fresh export into files
+   of at most 8 MiB. Keep each complete NDJSON line exactly once. The
+   importer orders rows and commits separately for each file. Put parents
+   in the same file as their children or in an earlier file. Check each
+   file offline. If you cannot preserve that order or any check still
+   fails, stop and keep the bot off.
+
+   Read `N` on the source.
 
    ```sql
    SELECT last_value FROM public.rollback_journal_id_seq;
@@ -92,8 +110,9 @@ skips the exported row.
    the rows of every member who opted out or was erased after it was
    taken. If you cannot tell who that is, do not import it and keep the
    bot off.
-6. Import every required export before starting the bot. Run this for
-   each file with its own path.
+6. Confirm that every required file passes the offline check in step 2
+   before applying any of them. Import the files in parent-first order
+   before starting the bot. Run this for each file with its own path.
 
    ```sh
    rollback-delta import --file rollback-rows.ndjson --apply --allow-live-target
