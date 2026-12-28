@@ -61,6 +61,7 @@ mod guild_event_tools;
 mod gateway_backoff;
 mod gateway_commands;
 mod gateway_failure;
+mod gateway_intake;
 mod gateway_metrics;
 mod gateway_replay;
 mod gateway_restart;
@@ -96,6 +97,7 @@ mod live_feed;
 mod logging;
 mod member_cli;
 mod member_count;
+mod member_list;
 mod member_runtime;
 mod membership;
 mod metrics_http;
@@ -127,6 +129,7 @@ mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
+mod reaction_queue;
 mod repeat_privacy_cli;
 mod restore_drill;
 mod retention_alerts;
@@ -135,6 +138,7 @@ mod retention_error_chain_acceptance_tests;
 mod retention_jobs;
 #[cfg(test)]
 mod retention_runtime_tests;
+mod retention_unqueued;
 mod roster_watch;
 mod schedule_runtime;
 mod scheduled_jobs;
@@ -417,6 +421,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         match logging::time_startup("feature_pool", connect).await {
             Ok(Ok(store)) => {
                 metrics_http::register_pool(store.pool().clone());
+                two_bot_core::database_pool::release_idle(store.pool(), 2);
                 Some(store)
             }
             _ => {
