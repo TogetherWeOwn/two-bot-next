@@ -110,9 +110,10 @@ until the durable hold allows it.
 
   The scheduler gets one reminder attempt per event start. Before it uses that attempt,
   it takes the lane and gives it back unused. If the lane is busy, the scheduler checks
-  again on the next run, 15 seconds later. If the event would already have started by
-  then, the scheduler waits for a lookup or cooldown to finish and checks the lane
-  until the event starts. It never claims the reminder while it waits.
+  again on the next run, 15 seconds later. That could be too late for an event that starts
+  within 20 seconds, so for such an event the scheduler waits for a lookup or cooldown to
+  finish and checks the lane until the event starts. It never claims the reminder while it
+  waits. If the lane stays busy until then, the next event still gets its own check.
 
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An

@@ -291,8 +291,9 @@ pub(crate) struct Context {
     pub(crate) guild: String,
     observation: ObservationLane,
     events_gate: JobGate,
-    /// Due events, as id and start, for which the last read of the event list failed.
-    pub(crate) events_unread: tokio::sync::Mutex<Vec<(String, String)>>,
+    /// The latest start that was due when the event list could not be read. Reminders up to
+    /// this start use the stored events. 0 when none of them is left.
+    pub(crate) events_unread_until: tokio::sync::Mutex<u64>,
 }
 
 impl Context {
@@ -367,7 +368,7 @@ impl Context {
             guild,
             observation: ObservationLane::default(),
             events_gate: JobGate::default(),
-            events_unread: Default::default(),
+            events_unread_until: Default::default(),
         }
     }
 }
@@ -473,7 +474,7 @@ pub async fn serve(
                     guild: guild.to_string(),
                     observation: ObservationLane::with_watch(None, RosterWatch::global()),
                     events_gate: JobGate::default(),
-                    events_unread: Default::default(),
+                    events_unread_until: Default::default(),
                 });
                 for (name, (kind, cadence, startup_jitter)) in NAMES
                     .into_iter()

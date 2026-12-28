@@ -1596,33 +1596,30 @@ impl ActionExecutor {
         Self::build(token, proxy_url, Some(admission))
     }
 
-    /// Check the shared lane before spending a single delivery attempt.
+    /// Check the shared lane before spending a single delivery attempt. This takes the lane
+    /// and gives it back in one task, so a cancelled caller cannot leave it taken.
     pub async fn send_lane_is_free(&self) -> bool {
-        self.check_send_lane().await.is_ok()
-    }
-
-    /// Wait behind server lookups as a POST would. Only a blocked lane warrants
-    /// another check, and the wait ends even if a lookup is still running.
-    pub async fn wait_for_send_lane(&self, wait: Duration) -> bool {
-        let end = Instant::now() + wait;
-        let pause = Duration::from_millis(BOOT_BLOCKED_RETRY_SLEEP_MS);
-        let ready = self.retry_admission_blocked_before(end, pause, |_| async {
-            let _turn = self.turn().await.ok_or(DiscordError::Timeout)?;
-            self.check_send_lane().await
-        });
-        matches!(tokio::time::timeout_at(end, ready).await, Ok(Ok(())))
-    }
-
-    /// Take and release the permit in one task so cancellation cannot strand it.
-    async fn check_send_lane(&self) -> Result<(), DiscordError> {
         let Some(admission) = self.inner.transport.admission.clone() else {
-            return Ok(());
+            return true;
         };
-        let owner = tokio::spawn(async move { admission.admit().await?.complete(None).await });
-        owner
-            .await
-            .map_err(|_| DiscordError::Timeout)?
-            .map_err(|error| DiscordError::Unavailable(error.to_string()))
+        let check = tokio::spawn(async move { admission.admit().await?.complete(None).await });
+        matches!(check.await, Ok(Ok(())))
+    }
+
+    /// Wait behind server lookups as a POST would. Nothing is sent here, so whatever stops
+    /// one check, the next one may pass: only the end of `wait` ends the wait.
+    pub async fn wait_for_send_lane(&self, wait: Duration) -> bool {
+        let checks = async {
+            loop {
+                if let Some(_turn) = self.turn().await {
+                    if self.send_lane_is_free().await {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(BOOT_BLOCKED_RETRY_SLEEP_MS)).await;
+            }
+        };
+        tokio::time::timeout(wait, checks).await.is_ok()
     }
 
     /// Explicit shared guard injection for isolated mock tests or embedding.

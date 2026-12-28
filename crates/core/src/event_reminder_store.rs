@@ -130,7 +130,8 @@ pub async fn configured_lead_minutes<'e>(
     Ok(lead.unwrap_or(DEFAULT_LEAD_MINUTES))
 }
 
-async fn reminder_lead_ms<'e>(
+/// How long before its start an event of this guild becomes due.
+pub async fn reminder_lead_ms<'e>(
     executor: impl PgExecutor<'e>,
     guild: &str,
 ) -> Result<u64, sqlx::Error> {

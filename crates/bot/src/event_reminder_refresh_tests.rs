@@ -4,7 +4,10 @@
 //! database are disposable doubles.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -30,12 +33,15 @@ use crate::{
 
 const GUILD: &str = "3333";
 const EVENT: &str = "1546451670500642999";
+const OTHER: &str = "1546451670500643000";
+const THIRD: &str = "1546451670500643001";
 const CHANNEL: &str = "1546451670500642111";
 const MEMBER: &str = "1546451670500642888";
 const FIXTURE_BOT: &str = "synthetic-reminder-test-bot";
 const MINUTE: u64 = 60_000;
 const LIST: &str = "read the event list";
 const REMINDER: &str = "Event reminder: Games night starts soon.\n<@1546451670500642888>";
+const OTHER_REMINDER: &str = "Event reminder: Quiz night starts soon.\n<@1546451670500642888>";
 
 struct Server {
     guild: &'static str,
@@ -127,6 +133,24 @@ impl Server {
         .expect("store the RSVP");
     }
 
+    /// The last poll stored these events, each with the time until it starts. The member goes
+    /// to all of them.
+    async fn has_events(&self, events: &[(&str, u64)]) {
+        let listed = events.iter().map(|(id, starts_in)| {
+            let mut listed = event(self.guild, now_ms() + starts_in, 1)[0].take();
+            if *id != EVENT {
+                listed["id"] = json!(id);
+                listed["name"] = json!("Quiz night");
+            }
+            listed
+        });
+        self.discord_now_lists(listed.collect());
+        self.poll_runs().await;
+        for (id, _) in events {
+            self.member_goes_to(id).await;
+        }
+    }
+
     fn discord_now_lists(&self, events: Value) {
         self.discord_now_answers(ScriptedResponse::json(200, events));
     }
@@ -188,7 +212,10 @@ impl Server {
     async fn lane_is_free_again(&self) {
         let waited = tokio::time::Instant::now();
         while !self.context.rest.send_lane_is_free().await {
-            assert!(waited.elapsed() < Duration::from_secs(5), "lane stays held");
+            assert!(
+                waited.elapsed() < Duration::from_secs(15),
+                "lane stays held"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -228,17 +255,28 @@ async fn an_event_moved_since_the_last_poll_is_reminded_at_its_new_time_only() {
     server.close().await;
 }
 
-/// The stored event still reminds when Discord refuses the list, and Discord's
-/// list is read only while a reminder is due.
+/// The stored events still remind when Discord refuses the list. One read is enough for all
+/// events that are due, also for one that waits for the next run, which sends two at most.
 #[tokio::test]
-async fn an_unreadable_event_list_keeps_the_reminder_and_one_read_is_enough() {
+async fn an_unreadable_event_list_keeps_the_reminders_and_one_read_is_enough() {
     let Some(server) = Server::with_due_event(GUILD).await else {
         return;
     };
+    let due = [
+        (EVENT, 5 * MINUTE),
+        (OTHER, 6 * MINUTE),
+        (THIRD, 7 * MINUTE),
+    ];
+    server.has_events(&due).await;
     server.discord_now_answers(ScriptedResponse::status(403));
+    server.scheduler_runs().await;
+    let mut requests = vec![LIST, LIST, REMINDER, OTHER_REMINDER];
+    assert_eq!(server.requests(), requests, "the poll comes first");
+
+    requests.push(OTHER_REMINDER);
     for _ in 0..2 {
         server.scheduler_runs().await;
-        assert_eq!(server.requests(), [LIST, REMINDER]);
+        assert_eq!(server.requests(), requests);
     }
     server.close().await;
 }
@@ -258,6 +296,7 @@ async fn an_unanswered_event_list_delays_the_reminder_until_the_lane_is_free() {
         server.lane_is_free_again().await;
         server.scheduler_runs().await;
     }
+    assert_eq!(server.requests()[0], LIST, "the reminder skipped the read");
     assert_eq!(server.reminders(), 1);
     assert_eq!(server.attempts().await, posted());
     server.close().await;
@@ -302,6 +341,37 @@ async fn a_rate_limited_event_list_delays_only_the_reminder() {
     server.scheduler_runs().await;
     assert_eq!(server.requests(), ["standup", LIST, REMINDER]);
     assert_eq!(server.attempts().await, posted());
+    server.close().await;
+}
+
+/// A pause held the first reminder back. Another event that is due by now must not start the
+/// next read, and with it the next pause, before that reminder went out. The client repeats a
+/// read by itself after a shorter pause than this one.
+#[tokio::test]
+async fn a_reminder_that_was_held_back_goes_out_before_the_next_read() {
+    const LIMITED_GUILD: &str = "3335";
+    let Some(server) = Server::with_due_event(LIMITED_GUILD).await else {
+        return;
+    };
+    let events = [(EVENT, 10 * MINUTE), (OTHER, 20 * MINUTE)];
+    server.has_events(&events).await;
+    server.discord_now_answers(ScriptedResponse::rate_limited(12.0, "12"));
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), [LIST, LIST], "the poll, the read");
+    assert_eq!(server.attempts().await, []);
+
+    sqlx::query("INSERT INTO guild_event_tools (guild_id, lead_minutes) VALUES ($1, 30)")
+        .bind(LIMITED_GUILD)
+        .execute(server.db.pool())
+        .await
+        .expect("make the other event due");
+    server.lane_is_free_again().await;
+    server.discord_now_answers(ScriptedResponse::rate_limited(90.0, "90"));
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), [LIST, LIST, REMINDER]);
+    assert_eq!(server.attempts().await, posted());
+    server.scheduler_runs().await;
+    assert_eq!(server.requests(), [LIST, LIST, REMINDER, LIST]);
     server.close().await;
 }
 
@@ -372,25 +442,93 @@ async fn the_last_tick_waits_for_a_server_lookup() {
 }
 
 /// A 60-second cooldown set just after the first tick still holds the lane
-/// at second 60. Recreate the remaining pause with five seconds to start.
+/// at second 60. Recreate the remaining pause with five seconds to start, and with
+/// 17, when the next tick would leave only two.
 #[tokio::test]
 async fn the_last_tick_waits_for_a_cooldown_that_ends_before_the_event() {
+    for starts_in in [5_000, 17_000] {
+        let Some(server) = Server::with_due_event(GUILD).await else {
+            return;
+        };
+        server.has_events(&[(EVENT, starts_in)]).await;
+        server
+            .lane
+            .extend(SendCooldown::FiniteMs(500))
+            .await
+            .expect("cooldown");
+
+        server.scheduler_runs().await;
+        assert_eq!(server.reminders(), 1);
+        assert_eq!(server.attempts().await, posted());
+        server.scheduler_runs().await;
+        assert_eq!(server.requests(), [LIST, REMINDER]);
+        server.close().await;
+    }
+}
+
+/// The lane reopens after the first event has started. The second one still has time, but the
+/// next tick would come after its start.
+#[tokio::test]
+async fn an_event_that_ran_out_of_time_does_not_cost_the_next_one_its_reminder() {
     let Some(server) = Server::with_due_event(GUILD).await else {
         return;
     };
-    server.discord_now_lists(event(GUILD, now_ms() + 5_000, 1));
-    server.poll_runs().await;
+    server.has_events(&[(OTHER, 2_000), (EVENT, 12_000)]).await;
     server
         .lane
-        .extend(SendCooldown::FiniteMs(500))
+        .extend(SendCooldown::FiniteMs(3_000))
         .await
         .expect("cooldown");
 
     server.scheduler_runs().await;
-    assert_eq!(server.reminders(), 1);
+    assert_eq!(
+        server.requests(),
+        [LIST, REMINDER],
+        "the poll, the reminder"
+    );
     assert_eq!(server.attempts().await, posted());
+    server.close().await;
+}
+
+/// A lane whose store fails once.
+#[derive(Debug, Clone)]
+struct FlakyLane(PgSendAdmission, Arc<AtomicBool>);
+
+impl SendAdmission for FlakyLane {
+    fn token_key(&self) -> &TokenKey {
+        self.0.token_key()
+    }
+
+    fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        Box::pin(async move {
+            if self.1.swap(false, Ordering::SeqCst) {
+                return Err(AdmissionError::Storage);
+            }
+            self.0.admit().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_last_tick_checks_the_lane_again_after_a_failed_check() {
+    let Some(mut server) = Server::with_due_event(GUILD).await else {
+        return;
+    };
+    server.has_events(&[(EVENT, 8_000)]).await;
+    let fails = Arc::new(AtomicBool::new(true));
+    server.context.rest = ActionExecutor::with_admission(
+        FIXTURE_BOT.to_owned(),
+        Some(server.discord.origin()),
+        Arc::new(FlakyLane(server.lane.clone(), fails.clone())),
+    )
+    .expect("governed executor");
     server.scheduler_runs().await;
-    assert_eq!(server.requests(), [LIST, REMINDER]);
+    assert!(!fails.load(Ordering::SeqCst), "the check did not fail");
+    assert_eq!(
+        server.requests(),
+        [LIST, REMINDER],
+        "the poll, the reminder"
+    );
     server.close().await;
 }
 
@@ -398,18 +536,11 @@ async fn the_last_tick_waits_for_a_cooldown_that_ends_before_the_event() {
 /// Discord's current list.
 #[tokio::test]
 async fn an_event_about_to_start_does_not_skip_the_read_for_another_event() {
-    const LATER: &str = "1546451670500643000";
     let Some(server) = Server::with_due_event(GUILD).await else {
         return;
     };
-    let mut both = event(GUILD, now_ms() + 30_000, 1);
-    let mut later = event(GUILD, now_ms() + 10 * MINUTE, 1)[0].take();
-    later["id"] = json!(LATER);
-    both.as_array_mut().expect("event list").push(later);
-    server.discord_now_lists(both);
-    server.poll_runs().await;
-    server.member_goes_to(LATER).await;
-
+    let events = [(EVENT, 30_000), (OTHER, 10 * MINUTE)];
+    server.has_events(&events).await;
     server.discord_now_lists(json!([]));
     server.scheduler_runs().await;
     assert_eq!(

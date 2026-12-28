@@ -44,6 +44,9 @@ const EVENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 /// A failed read of the event list costs its timeout, and then the wait for a free send
 /// lane and the next run. An event that starts sooner than this is not worth that risk.
 const EVENT_REFRESH_MIN_LEAD_MS: u64 = 60_000;
+/// The next run may be too late for an event that starts within this time: it comes up to
+/// 15 seconds later and posts its scheduled messages first.
+const LAST_RUN_LEAD_MS: u64 = SCHEDULER_TICK_MS + 5_000;
 /// Every due reminder may go out, whenever its event starts.
 const ANY_START: u64 = u64::MAX;
 
@@ -113,44 +116,54 @@ async fn run(context: &Context, shutdown: &watch::Receiver<bool>) -> Result<(), 
 /// The stored events are as old as the last poll, or older after downtime. Before a
 /// reminder goes out, this stores Discord's current list, so a cancelled or moved event
 /// pings nobody. If Discord does not answer in time, the reminder uses the stored event.
-/// That holds for later runs too: a list that keeps failing, and blocks the send lane each
-/// time, must not keep the reminder back.
 ///
-/// An event that is about to start is reminded first, from the stored event. The others
-/// wait for the next run, which reads the list for them.
+/// One failed read counts for every event that was due by then. Each read can block the send
+/// lane again, so the next one waits until those events are done. An event that is about to
+/// start does not wait for a read either.
 async fn reminders_ready(
     pool: &PgPool,
     context: &Context,
     shutdown: &watch::Receiver<bool>,
 ) -> Option<u64> {
-    use two_bot_core::{event_reminder_store::due_event_reminders, now_iso};
+    use two_bot_core::{
+        event_reminder_store::{due_event_reminders, reminder_lead_ms},
+        now_iso,
+    };
 
     let guild = &context.guild;
     let now = now_ms();
     let Ok(due) = due_event_reminders(pool, guild, now).await else {
         return Some(ANY_START); // The reminder phase reports the failing database.
     };
-    let soon = now + EVENT_REFRESH_MIN_LEAD_MS;
-    if due.first()?.starts_at <= format_iso_ms(soon) {
-        return Some(soon);
+    let first = due.into_iter().next().map(|event| event.starts_at);
+    let mut unread_until = context.events_unread_until.lock().await;
+    if first
+        .as_ref()
+        .is_none_or(|start| *start > format_iso_ms(*unread_until))
+    {
+        *unread_until = 0;
     }
-    let starts: Vec<_> = due.into_iter().map(|e| (e.event_id, e.starts_at)).collect();
-    let mut unread = context.events_unread.lock().await;
-    if starts.iter().all(|start| unread.contains(start)) {
-        return Some(ANY_START);
+    let stored_until = (*unread_until).max(now + EVENT_REFRESH_MIN_LEAD_MS);
+    if first? <= format_iso_ms(stored_until) {
+        return Some(stored_until);
     }
     if !context.rest.send_lane_is_free().await {
         tracing::warn!("event reminder waits for the send lane");
         return None;
     }
-    *unread = starts;
-    let now = now_iso();
-    let refresh = snapshot_events_once(pool, &context.rest, guild, shutdown, &now);
-    match tokio::time::timeout(EVENT_REFRESH_TIMEOUT, refresh).await {
-        Ok(Ok(())) => unread.clear(),
-        _ => tracing::warn!("events not refreshed; the reminder uses the stored event"),
+    let Ok(lead) = reminder_lead_ms(pool, guild).await else {
+        return Some(ANY_START);
+    };
+    // Set before the read, so a run that is cancelled during the read counts as failed.
+    *unread_until = now + lead;
+    let read_at = now_iso();
+    let refresh = snapshot_events_once(pool, &context.rest, guild, shutdown, &read_at);
+    if let Ok(Ok(())) = tokio::time::timeout(EVENT_REFRESH_TIMEOUT, refresh).await {
+        *unread_until = 0;
+        return Some(ANY_START);
     }
-    Some(ANY_START)
+    tracing::warn!("events not refreshed; the reminder uses the stored event");
+    Some(*unread_until)
 }
 
 /// Identity can only narrow the env gate: the ticker posts under the token's
@@ -334,15 +347,16 @@ async fn remind_event_attendees(
     for event in due {
         let start = parse_iso_ms(&event.starts_at);
         let left = start.unwrap_or_default().saturating_sub(clock());
-        // A busy lane can reopen before the event but after its last tick.
-        let ready = if (1..=SCHEDULER_TICK_MS).contains(&left) {
+        // A busy lane can reopen before the event but after its last run.
+        let ready = if (1..=LAST_RUN_LEAD_MS).contains(&left) {
             rest.wait_for_send_lane(Duration::from_millis(left)).await
         } else {
             rest.send_lane_is_free().await
         };
         if !ready {
             tracing::warn!("event reminder waits for the send lane");
-            break;
+            // This event may be out of time while a later one is not.
+            continue;
         }
         if !begin_event_reminder_delivery_with_clock(pool, guild, &event, clock)
             .await
