@@ -461,6 +461,22 @@ pub(crate) async fn redact_giveaway_draws(
     Ok(())
 }
 
+/// The same for one row of `giveaway_draws` in a rollback export, before it is stored.
+pub(crate) fn redact_draw(draw: &mut serde_json::Value, guild: &str, member: &str) {
+    if draw["guild_id"] != guild {
+        return;
+    }
+    let winners = draw
+        .get_mut("winner_ids")
+        .and_then(|ids| ids.as_array_mut());
+    for winner in winners.into_iter().flatten().filter(|id| *id == member) {
+        *winner = "0".repeat(member.len()).into();
+    }
+    if draw["reroll_kind"] == format!("single:{member}") {
+        draw["reroll_kind"] = "single:0".into();
+    }
+}
+
 /// Guild-wide unresolved replay-guard probe for the guild-purge path.
 /// Returns true when any guard fence is unresolved anywhere in the guild
 /// (any member): in-flight idempotency intents, unsettled self-role

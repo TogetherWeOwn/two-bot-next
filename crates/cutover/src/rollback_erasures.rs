@@ -32,7 +32,9 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use two_bot_core::backup::dump::WAITING_FOR_ROW;
 use two_bot_core::backup::DUMP_TABLES;
 
-use crate::member_erasure::{is_identity_column, plan, TablePlan};
+use crate::member_erasure::{
+    is_identity_column, plan, redact_draw, redact_giveaway_draws, TablePlan,
+};
 use crate::privacy::restored::ACTOR_PREFIX;
 use crate::rollback_delta::{recency_predicate, BackupRows, TableMeasure, TableSpec, TABLE_SPECS};
 use crate::rollback_import::{ImportApplyError, ImportRow};
@@ -303,11 +305,14 @@ const NOT_ASKED_AGAIN: &str = "UPDATE privacy_opt_outs AS added SET opted_out_at
      WHERE added.xmin = pg_current_xact_id()::xid AND added.opted_out_at > newest.at
          AND newest.guild_id = added.guild_id AND newest.member_id = added.member_id";
 
-/// ... and one that somebody asked for again stays later than the receipts of the file.
+/// ... and one that somebody asked for again stays later than what the file brought: the
+/// receipts, and the saved position of the live bot. `repeat-privacy` compares it with both.
 const STILL_ASKED_AGAIN: &str = "UPDATE privacy_opt_outs AS held
      SET opted_out_at = newest.at + interval '1 microsecond'
-     FROM (SELECT max(opted_out_at) AS at FROM privacy_opt_out_audit
-           WHERE guild_id = $1 AND member_id = $2) AS newest
+     FROM (SELECT GREATEST(
+               (SELECT max(opted_out_at) FROM privacy_opt_out_audit
+                WHERE guild_id = $1 AND member_id = $2),
+               (SELECT max(updated_at) FROM gateway_sessions)) AS at) AS newest
      WHERE held.guild_id = $1 AND held.member_id = $2 AND held.opted_out_at <= newest.at";
 
 /// The newest receipt of each member in the file ($1), and in the target before this import.
@@ -371,6 +376,16 @@ struct Removed {
     target_newer: Vec<Member>,
     /// What the removal deletes, as far as the target has the table.
     plan: Vec<TablePlan>,
+}
+
+/// The draws of the giveaways.
+const DRAWS: &str = "giveaway_draws";
+
+impl Removed {
+    /// Whether this is an erasure, and the target has draws. An opt-out keeps them as they are.
+    fn redacts_draws(&self) -> bool {
+        self.plan.iter().any(|entry| entry.table == DRAWS)
+    }
 }
 
 impl Erasures {
@@ -498,7 +513,22 @@ impl Erasures {
         Ok(mixed.into_iter().collect())
     }
 
-    /// Repeat the removals that are new to the target, and count the rows. The live
+    /// Take whoever was erased in the target since the file out of the draws in the file. An
+    /// erasure keeps those of other giveaways, so [`Self::take_back`] does not delete them.
+    pub(crate) fn redact(&self, rows: &mut [ImportRow]) {
+        for (guild, member) in self
+            .removed
+            .iter()
+            .filter(|removed| removed.redacts_draws())
+            .flat_map(|removed| &removed.target_newer)
+        {
+            for row in rows.iter_mut().filter(|row| row.table == DRAWS) {
+                redact_draw(&mut row.row, guild, member);
+            }
+        }
+    }
+
+    /// Repeat the removals that are new to the target, and count the deleted rows. The live
     /// database checked before its own that nothing of the member was in progress.
     pub(crate) async fn repeat(&self, conn: &mut PgConnection) -> Result<u64, sqlx::Error> {
         let mut rows = 0;
@@ -506,6 +536,9 @@ impl Erasures {
             for (member, _) in &removed.file_newer {
                 for entry in &removed.plan {
                     rows += delete(conn, entry, "TRUE", member).await?;
+                }
+                if removed.redacts_draws() {
+                    redact_giveaway_draws(conn, &member.0, &member.1).await?;
                 }
                 rows += delete_waiting(conn, "TRUE").await?;
             }

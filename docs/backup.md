@@ -419,24 +419,30 @@ the entry is stored as an `update` without a pre-image. Every other update or
 delete still needs a pre-image, for writing and for reading.
 
 The moves that one message causes and their entries commit together, or none of
-them does. If the database refuses one, or a lock takes longer than half a second,
-the milestones stay as they are and the message waits. The gateway commits the
-rest, and with it a note in `backfill_cursors`: the row id of one of the member's
-milestones, the message time and the channel. The bot tries these messages again
-when it starts and every 30 seconds, and stops at the first that fails again. The
-note goes in the transaction that moves the milestones. While messages wait, the bot
-logs `late_messages_waiting` with their number.
+them does. If the database refuses one, somebody else holds one of the member's
+milestones, or another lock takes longer than half a second, the milestones stay as
+they are and the message waits. The gateway commits the rest, and with it a note in
+`backfill_cursors`: the row id of one of the member's milestones, the message time
+and the channel. The bot tries these messages again when it starts and every 30
+seconds, and stops at the first that fails again. The note goes in the transaction
+that moves the milestones. While messages wait, the bot logs `late_messages_waiting`
+with their number.
+
+A backfill that moves a milestone waits at most two seconds for each lock, because it
+can hold rows that the bot needs. If that is not enough, it prints `write failed` and
+stops. Run it again.
 
 A backup leaves these notes out. In a rollback, [`rollback-delta`](rollback-delta.md)
 takes them from the live database. If only the backup is left, they are lost with
 everything else since then, and those milestones stay on the later message. A restore
 keeps a note that is already in the target only if the backup has the same row for it.
 
-If the note can't be written either, or the connection is lost, the whole gateway
-commit fails, the saved position stays where it was, and the bot stops. The next
-process asks Discord to resume from that position. If Discord accepts, it sends that
-message and the later ones again. If Discord refuses, the bot starts a new session,
-and those messages are lost.
+If the note can't be written either, somebody else holds the member's row in
+`members` for too long, or the connection is lost, the whole gateway commit fails, the
+saved position stays where it was, and the bot stops. The next process asks Discord to
+resume from that position. If Discord accepts, it sends that message and the later
+ones again. If Discord refuses, the bot starts a new session, and those messages are
+lost.
 
 Migration ledgers (`_sqlx_migrations`, `schema_migrations` and the store
 chain's `_two_bot_migrations`) describe target DDL and are never restored.

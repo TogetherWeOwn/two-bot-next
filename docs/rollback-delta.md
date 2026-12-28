@@ -188,6 +188,9 @@ receipt of the newest removal in the file:
   member. The import leaves the member's rows out and counts them apart. It can also
   refuse the whole file, if a row belongs to a removed one.
 
+The draw of somebody else's giveaway stays for its other winners. In both directions, zeros
+take the place of a winner who was erased, as `erase-member` does it.
+
 An import of an earlier version could store an opt-out without its receipt. If the live
 database has such a one, the import takes the time of the opt-out for the receipt and
 stores one with the actor `restore:rollback-delta`.
@@ -253,7 +256,8 @@ opt-out in the target if all of this is so:
   every receipt and every saved position in the target, whatever the clock says. This
   version does that with `/privacy opt-out` and with `privacy-opt-out --execute`. An
   opt-out with such a time stays, also if the live bot has gone on since, and also if the
-  target was moved since with a backup and a restore.
+  target was moved since with a backup and a restore. The import makes it later than what
+  the file brought, so `two-bot repeat-privacy` keeps it too.
 - That time is not the one in the backup file. Somebody can have asked again on the live
   database before the backup, and an opt-in after the backup is newer than that. The export
   takes the time from the file that `--backup` names. Without `--backup` the import keeps
