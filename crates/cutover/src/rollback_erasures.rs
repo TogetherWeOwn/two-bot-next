@@ -105,12 +105,14 @@ pub(crate) const NOTES: [&str; 7] = [
 pub(crate) const OPT_OUT_RECEIPT_KEY: [&str; 3] = ["guild_id", "member_id", "opted_out_at"];
 
 /// Insert a receipt ($1) that the target lacks. If the `id` is taken or missing, it gets a
-/// new one.
+/// new one. This runs once per receipt, so it must not read the whole table.
 pub(crate) const INSERT_OPT_OUT_RECEIPT: &str = "INSERT INTO privacy_opt_out_audit
      SELECT receipt.* FROM jsonb_populate_record(NULL::privacy_opt_out_audit, $1::jsonb || (
          SELECT jsonb_build_object('id', CASE
-             WHEN bool_or(id = ($1::jsonb ->> 'id')::bigint) OR $1::jsonb ->> 'id' IS NULL
-             THEN COALESCE(max(id), 0) + 1 ELSE ($1::jsonb ->> 'id')::bigint END) FROM privacy_opt_out_audit
+             WHEN $1::jsonb ->> 'id' IS NULL OR EXISTS (
+                 SELECT FROM privacy_opt_out_audit WHERE id = ($1::jsonb ->> 'id')::bigint)
+             THEN (SELECT COALESCE(max(id), 0) + 1 FROM privacy_opt_out_audit)
+             ELSE ($1::jsonb ->> 'id')::bigint END)
      )) AS receipt
      WHERE NOT EXISTS (SELECT FROM privacy_opt_out_audit AS held
          WHERE held.guild_id = receipt.guild_id AND held.member_id = receipt.member_id
