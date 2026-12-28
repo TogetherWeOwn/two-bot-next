@@ -724,6 +724,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const token = this.env[`MUSIC_BOT_TOKEN_${press.identity}`];
     if (expired()) return ENDED;
     if (!token || !poolSize(this.env) || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return UNAVAILABLE;
+    // Staff can choose even the same mode again during the first Discord read.
+    const choices = action === "autoplay" ? this.#autoplaySetting().choices : undefined;
     const now = Date.now();
     const channel = await this.#voiceChannel(token, press, now);
     if (channel === undefined) return UNAVAILABLE;
@@ -742,7 +744,6 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!card || this.#endedPresses.has(marker)) return ENDED;
     this.#endedPresses.add(marker);
     if (action === "restore") this.sql.exec("UPDATE cards SET restoring = 1 WHERE marker = ?", marker);
-    const choices = action === "autoplay" ? this.#autoplaySetting().choices : undefined;
     const songs = JSON.parse(card.restore) as Restore;
     let done: string | undefined;
     let refusal = UNAVAILABLE;
