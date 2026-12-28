@@ -1,6 +1,6 @@
 #![cfg(feature = "db")]
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use std::str::FromStr;
 use two_bot_core::automod_runtime::{
     AutomodMatch, DeliveryKey, FunnelDisposition, MessageDeliveryKind, MessageSubject,
@@ -45,6 +45,41 @@ async fn acquire(store: &AutomodStore, key: &DeliveryKey) -> DeliveryClaim {
         panic!("expected claim")
     };
     claim
+}
+
+/// The number of the lock that the owner of this claim holds while it is alive.
+async fn owner_lock(pool: &PgPool, key: &DeliveryKey) -> i64 {
+    sqlx::query_scalar(
+        "SELECT split_part(claim_token, '.', 1)::bigint FROM automod_delivery_claims
+         WHERE guild_id = $1 AND message_id = $2",
+    )
+    .bind(&key.guild_id)
+    .bind(&key.message_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The server process that holds this lock, if any.
+async fn lock_holder(pool: &PgPool, lock: i64) -> Option<i32> {
+    sqlx::query_scalar(
+        "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted
+         AND (classid::bigint << 32) | objid::bigint = $1",
+    )
+    .bind(lock)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// Nothing says when PostgreSQL frees the lock of an owner that is gone. Dropping a claim
+/// only asks for it, on a task of its own. So queue for the lock.
+async fn wait_until_free(pool: &PgPool, lock: i64) {
+    let free = sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(lock);
+    tokio::time::timeout(std::time::Duration::from_secs(30), free.execute(pool))
+        .await
+        .expect("the lock of an owner that is gone")
+        .unwrap();
 }
 
 #[tokio::test]
@@ -343,26 +378,52 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
             assert!(matches!(second.await.unwrap(), ClaimResult::Replayed(r) if r == clean));
         }
     }
-    // Once a message has matched, there is nothing to wait for.
-    let matched_key = key("matched", "create", false);
-    let matching = acquire(&store, &matched_key).await;
-    let matched = AutomodMatch {
-        subject: subject("matched"),
-        filter: AutomodFilter::BadWords,
-        funnel: FunnelDisposition::CaptureOnly,
-    };
-    assert!(store.preserve_match(&matching, &matched).await.unwrap());
-    let second = store.claim(&matched_key);
-    let second = tokio::time::timeout(std::time::Duration::from_secs(1), second).await;
-    assert!(matches!(second.unwrap().unwrap(), ClaimResult::InFlight));
-    // Its owner died, so there is nothing to wait for either.
-    drop(matching);
-    let taken = tokio::time::timeout(std::time::Duration::from_secs(1), store.claim(&matched_key));
-    let ClaimResult::Recovered(recovered, Some(decision)) = taken.await.unwrap().unwrap() else {
-        panic!("the next bot takes over the claim and its match")
-    };
-    assert_eq!(decision.subject, subject("matched"));
-    drop(recovered);
+    for end in ["the claim is dropped", "the connection is lost"] {
+        let matched_key = key(end, "create", false);
+        let matching = acquire(&store, &matched_key).await;
+        let matched = AutomodMatch {
+            subject: subject(end),
+            filter: AutomodFilter::BadWords,
+            funnel: FunnelDisposition::CaptureOnly,
+        };
+        assert!(store.preserve_match(&matching, &matched).await.unwrap());
+        let lock = owner_lock(&pool, &matched_key).await;
+        let within = std::time::Duration::from_secs(1);
+
+        // Once a message has matched, there is nothing to wait for while its owner lives.
+        let second = tokio::time::timeout(within, store.claim(&matched_key)).await;
+        assert!(
+            matches!(second.unwrap().unwrap(), ClaimResult::InFlight),
+            "{end}: the owner is alive"
+        );
+        let owner = lock_holder(&pool, lock).await;
+        let owner = owner.expect("a refused claim leaves the owner its lock");
+
+        let matching = if end == "the claim is dropped" {
+            drop(matching);
+            None
+        } else {
+            sqlx::query("SELECT pg_terminate_backend($1)")
+                .bind(owner)
+                .execute(&pool)
+                .await
+                .unwrap();
+            Some(matching)
+        };
+        wait_until_free(&pool, lock).await;
+
+        // Its owner is gone, so the next claim takes the message over, and at once.
+        let taken = tokio::time::timeout(within, store.claim(&matched_key)).await;
+        let ClaimResult::Recovered(recovered, Some(decision)) = taken.unwrap().unwrap() else {
+            panic!("{end}: the next bot takes over the claim and its match")
+        };
+        assert_eq!(decision.subject, subject(end));
+        if let Some(matching) = matching {
+            let sent = store.mark_mutation_started(&matching).await;
+            assert!(!sent.unwrap_or(false), "the old owner must not act anymore");
+        }
+        assert!(store.mark_mutation_started(&recovered).await.unwrap());
+    }
 
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM automod_processed_messages")
         .fetch_one(&pool)
