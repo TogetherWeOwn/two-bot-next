@@ -106,6 +106,7 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
             ClaimResult::InFlight => in_flight += 1,
             ClaimResult::Replayed(_) => panic!("not completed yet"),
             ClaimResult::Preserved(_, _) => panic!("no decision preserved yet"),
+            ClaimResult::Recovered(_, _) => panic!("the owner is alive"),
         }
     }
     assert_eq!(claims.len(), 1);
@@ -339,6 +340,8 @@ async fn durable_claims_ledger_concurrency_and_recovery() {
     .unwrap();
     assert_eq!(text_columns, 0);
 
+    // Closing the pool waits for the connections of unsettled claims.
+    drop((claim3, delayed));
     pool.close().await;
     sqlx::QueryBuilder::<sqlx::Postgres>::new("DROP SCHEMA ")
         .push(&schema)
