@@ -198,8 +198,7 @@ async fn run_replay(
     missed: &[Value],
 ) -> (Vec<String>, Vec<String>, String) {
     let already = mock.requests().len();
-    let capture = crate::tracing_capture::global();
-    let start = capture.text().len();
+    let mark = crate::tracing_capture::global().mark();
     let mut ws = gateway(true).await;
     sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
         .bind(&ws.mock.url)
@@ -272,8 +271,7 @@ async fn run_replay(
             _ => {}
         }
     }
-    let logs = capture.text().split_off(start);
-    (deleted, timed_out, logs)
+    (deleted, timed_out, mark.text())
 }
 
 fn retain_lines<'a>(logs: &'a str, reason: &str) -> Vec<&'a str> {
