@@ -371,6 +371,11 @@ pub struct AuditRow {
     pub metadata_json: String,
 }
 
+/// The reason of a saved unban that outlived the deletion of its member's data. No
+/// version of the bot ever saved these words for another reason, so they also mark
+/// what a deletion kept.
+pub const ERASED_UNBAN_REASON: &str = "The temporary ban has ended";
+
 /// One claimed-due unban job (legacy `claimDueUnbans` rows).
 #[derive(Clone, PartialEq, Eq)]
 pub struct UnbanJob {
