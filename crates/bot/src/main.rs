@@ -96,6 +96,7 @@ mod live_feed;
 mod logging;
 mod member_cli;
 mod member_count;
+mod member_list;
 mod member_runtime;
 mod membership;
 mod metrics_http;
