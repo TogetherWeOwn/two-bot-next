@@ -21,6 +21,7 @@ jobs:
     permissions:
       checks: read
       contents: read
+      statuses: read
       deployments: read
     outputs:
       migrations: ${{ steps.detect.outputs.migrations }}
@@ -37,6 +38,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release-gate.sh
+
+      - name: Check the migrations against the live release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          live=$(bash .github/scripts/live-release.sh)
+          python3 scripts/check_migration_rollback_safe.py --base "$live"
 
       - name: Compare migrations with the live revision
         id: detect
@@ -76,6 +84,13 @@ jobs:
       run:
         shell: bash
     steps:
+      # "Re-run failed jobs" keeps the old answer of `changes`, so nothing has checked the commit or the live release again.
+      - name: Stop a rerun that skips the release check
+        if: needs.changes.outputs.attempt != github.run_attempt
+        run: |
+          echo "::error::Use Re-run all jobs, or start a new run from main."
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,7 +133,7 @@ jobs:
 
   migrate_apply:
     name: Apply production migrations
-    needs: migrate_plan
+    needs: [changes, migrate_plan]
     if: needs.migrate_plan.outputs.pending == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -130,6 +145,13 @@ jobs:
       run:
         shell: bash
     steps:
+      # "Re-run failed jobs" keeps the old answer of `changes`, so nothing has checked the commit or the live release again.
+      - name: Stop a rerun that skips the release check
+        if: needs.changes.outputs.attempt != github.run_attempt
+        run: |
+          echo "::error::Use Re-run all jobs, or start a new run from main."
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -364,8 +386,9 @@ jobs:
             --deploy-id "$DEPLOY_ID" --state "$state" --run-url "$RUN_URL" \
             --environment-url "$PRODUCTION_WORKER_URL"
 
+      # A run that stopped before the deploy changed nothing: the status of a live commit stays.
       - name: Publish deploy commit status
-        if: always()
+        if: always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'
         continue-on-error: true
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:

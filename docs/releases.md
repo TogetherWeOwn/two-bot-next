@@ -13,8 +13,8 @@ crate versions in `Cargo.toml` are not release versions.
 - **Stable** is a manual `release.yml` dispatch (`channel: stable`, which
   releases the commit of the latest nightly) or a pushed `vYYYY.MMDD.N` tag.
   It requires production to be serving that exact commit, read from `/readyz`
-  `build_revision` (`scripts/digest_resolve.py`), so wait for the
-  merge's automatic `deploy-production.yml` run (or redeploy `main`) first. If `/readyz` is unreadable, the script falls
+  `build_revision` (`scripts/digest_resolve.py`), so start
+  `deploy-production.yml` for `main` and wait for it first. If `/readyz` is unreadable, the script falls
   back to the newest successful production Deployment record, which can name a
   different commit than the one serving traffic.
 - **Preview** is a manual dry-run channel that stays a draft and publishes

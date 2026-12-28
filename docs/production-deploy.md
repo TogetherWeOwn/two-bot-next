@@ -20,7 +20,8 @@ merge during a deploy does not stop it.
 
 `deploy-production.yml` has four jobs:
 
-1. **`changes`** — checks the release commit, then compares `crates/cutover/migrations`, `crates/store/migrations`
+1. **`changes`** — checks the release commit and [its migrations against the live
+   release](#migration-rules), then compares `crates/cutover/migrations`, `crates/store/migrations`
    and `migrations.lock` between the current live revision (read from
    production `/readyz` via `scripts/digest_resolve.py`) and the release commit.
    If neither changed, migration planning is skipped.
@@ -233,7 +234,13 @@ must still run against the new schema. `scripts/check_migration_rollback_safe.py
 runs in the `Check` workflow on every PR and fails a PR whose migration drops
 or renames a column or table, or adds a `NOT NULL` column with no `DEFAULT`.
 Ship a contract (drop) migration only in a later release, after no code path
-still reads the dropped column.
+still reads the dropped column. A deploy ships every merge since the live release,
+so `.github/scripts/live-release.sh` finds that release and `changes` runs the same
+check against it before anything migrates. When it stops the deploy, revert the
+drop or rename, deploy, and merge it again.
+
+After a failed migration job use **Re-run all jobs**, or start a new run. **Re-run
+failed jobs** stops there, because it would skip the checks in `changes`.
 
 Role grants for new tables (`sql/database_role_matrix.sql`) are not part of
 this pipeline — an operator still applies them by hand. A deploy whose new

@@ -230,7 +230,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_production_migration_failure_blocks_the_deploy(self):
         jobs = self.workflows["deploy-production.yml"]["jobs"]
-        self.assertEqual(jobs["migrate_apply"]["needs"], "migrate_plan")
+        self.assertEqual(jobs["migrate_apply"]["needs"], ["changes", "migrate_plan"])
         self.assertIn("pending == 'true'", jobs["migrate_apply"]["if"])
         deploy = jobs["deploy"]
         self.assertEqual(deploy["needs"], ["changes", "migrate_plan", "migrate_apply"])

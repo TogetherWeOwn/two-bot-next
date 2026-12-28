@@ -109,8 +109,8 @@ enforcement; those offline configuration fixtures are not a replacement for it.
 
 ## Static audit exceptions
 
-`deploy-production.yml` triggers only on `push` to `main` and
-`workflow_dispatch` — no `workflow_run` trigger, so there is no
+`deploy-production.yml` triggers only on `workflow_dispatch` — no
+`workflow_run` trigger, so there is no
 `dangerous-triggers` suppression to carry. It has two `github-env`
 suppressions in the `deploy` job: the deploy-ID computation step (the script
 prints only a shape-enforced `DEPLOY_ID=<id>` line) and the config-render
