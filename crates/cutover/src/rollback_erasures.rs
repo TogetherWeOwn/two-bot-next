@@ -599,13 +599,15 @@ impl Erasures {
             let only_a_receipt = sqlx::query(only_a_receipt).bind(&receipts);
             only_a_receipt.execute(&mut *conn).await?;
             sqlx::query(NOT_ASKED_AGAIN).execute(&mut *conn).await?;
-            for (guild, member) in &self.asked_again {
-                let still = sqlx::query(STILL_ASKED_AGAIN).bind(guild).bind(member);
-                still.execute(&mut *conn).await?;
-            }
-            // The empty file that ends the trust after a native restore says nothing of them.
-            // An export is never empty after the live bot ran, because it has its position.
+            // The empty file that ends the trust after a native restore says nothing of anybody:
+            // not who is opted out, and not whether an opt-out that looks asked for again was
+            // so in the backup already. An export is never empty after the live bot ran,
+            // because it has its position.
             if !file.is_empty() {
+                for (guild, member) in &self.asked_again {
+                    let still = sqlx::query(STILL_ASKED_AGAIN).bind(guild).bind(member);
+                    still.execute(&mut *conn).await?;
+                }
                 self.kept_out = sqlx::query_as(KEPT_OUT)
                     .bind(of_table(file, "privacy_opt_outs"))
                     .fetch_all(&mut *conn)
