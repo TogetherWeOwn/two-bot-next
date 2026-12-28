@@ -389,11 +389,14 @@ impl Rollback {
         let backup = async {
             let waits = "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND locktype = 'advisory' AND objid = 3507
                  AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
+            let started = std::time::Instant::now();
             while !sqlx::query_scalar::<_, bool>(waits)
                 .fetch_one(&mut *hold)
                 .await
                 .unwrap()
             {
+                let waited = started.elapsed().as_secs();
+                assert!(waited < 30, "no {statement} on events to wait for");
                 tokio::task::yield_now().await;
             }
             self.dump().await;

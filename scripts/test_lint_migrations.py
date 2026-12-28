@@ -707,7 +707,7 @@ class StagedCommitTests(unittest.TestCase):
         (self.root / rel).write_text(sql, encoding="utf-8")
         self.lock_entries[rel] = {
             "sha256": sha256(sql.encode()),
-            "justification": "Test migration.",
+            "justification": f"Test migration {rel}.",
         }
         self._write_lock()
         if stage:

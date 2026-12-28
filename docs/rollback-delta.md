@@ -437,6 +437,7 @@ from this map, and the acceptance battery pins the JSON encoding):
 | `backfill_history_messages` | `manual-reconcile-required` | Catch-up inserts are invisible after the fact; no alternate measured evidence is named for the window |
 | `community_scorecard_attempts` | `accept-with-reason` | A completed week is visible via `community_scorecard_runs.generated_at` |
 | `gateway_onboarding_jobs` | `accept-with-reason` | Transient restart-recovery queue; rows hold no durable member state |
+| `gateway_starts` | `accept-with-reason` | Local gateway-start marker cleared on restore and import; holds no durable member state |
 | `giveaway_draws` | `manual-reconcile-required` | Erasure edits winners and rerolls without changing `drawn_at`. [Reconcile all rounds](#reconcile-giveaway-draws-before-starting-the-gateway). |
 | `guild_settings_revision` | `accept-with-reason` | Changes are visible via `guild_settings.updated_at` |
 | `level_role_rewards` | `manual-reconcile-required` | Wholesale-replaced configuration with no alternate evidence named |

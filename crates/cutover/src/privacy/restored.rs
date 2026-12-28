@@ -15,6 +15,12 @@
 //! An opt-out that was asked for again has a later time and no new receipt. If that was
 //! in the previous database before the backup, an opt-in there since is the later choice.
 //! If it was here after the restore, it is not known there, so the opt-out stays.
+//!
+//! Once a gateway has started on the restored database, the choices there can be the
+//! later ones, and an opt-in leaves no receipt that says so. Both the saved gateway
+//! position and `gateway_starts` (which survives session clearing and member erasure)
+//! show such a start, and then nothing is repeated. The same goes for an opt-in there
+//! after an opt-out that both databases know, whatever the gateway state says.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -53,6 +59,12 @@ pub enum RepeatError {
         "the restored database knows of later changes than the previous one. Are the URLs swapped?"
     )]
     NotLater,
+    #[error(
+        "a gateway has run on the restored database since the restore, or the URLs are swapped"
+    )]
+    GatewayRan,
+    #[error("the saved gateway state in the restored database was not reset")]
+    PositionNotReset,
     #[error("{0} of these changes could not be made or verified")]
     Unconfirmed(usize),
     #[error("database error (details redacted)")]
@@ -73,8 +85,20 @@ pub struct Repeated {
     pub kept_opt_outs: usize,
 }
 
+/// What a gateway last saved about its position.
+struct Position {
+    saved_at: OffsetDateTime,
+    /// `verified_checkpoint` is `NULL`. A restore, an import and an erasure set it so.
+    /// The next start of a gateway writes a value again.
+    reset: bool,
+}
+
 #[derive(Default)]
 struct Evidence {
+    /// By guild and shard.
+    positions: HashMap<(String, i32), Position>,
+    /// When a gateway last ran here since restore or import (`gateway_starts`).
+    gateway_started_at: Option<OffsetDateTime>,
     receipts: HashSet<(Pair, OffsetDateTime)>,
     /// The latest receipt of each pair.
     purged: HashMap<Pair, OffsetDateTime>,
@@ -95,6 +119,30 @@ impl Evidence {
         tx.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
         let mut evidence = Self::default();
+        // As JSON, because a database from before migration 0509 lacks the column.
+        let positions: Vec<(String, i32, OffsetDateTime, bool)> = sqlx::query_as(
+            "SELECT guild_id, shard_id, updated_at,
+                    (to_jsonb(saved) ->> 'verified_checkpoint') IS NULL
+             FROM gateway_sessions AS saved",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        evidence.positions = positions
+            .into_iter()
+            .map(|(guild, shard, saved_at, reset)| ((guild, shard), Position { saved_at, reset }))
+            .collect();
+        // Tolerate databases from before migration 0519.
+        let has_starts: bool = sqlx::query_scalar(
+            "SELECT to_regclass(format('%I.gateway_starts', current_schema())) IS NOT NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_starts {
+            evidence.gateway_started_at =
+                sqlx::query_scalar("SELECT started_at FROM gateway_starts LIMIT 1")
+                    .fetch_optional(&mut *tx)
+                    .await?;
+        }
         let receipts: Vec<(String, String, String, OffsetDateTime)> = sqlx::query_as(
             "SELECT guild_id, member_id, actor, opted_out_at FROM privacy_opt_out_audit",
         )
@@ -184,6 +232,7 @@ impl Work {
         if newer_here || !here.receipts.is_subset(&previous.receipts) {
             return Err(RepeatError::NotLater);
         }
+        gateway_has_run(&here, previous)?;
         let mut work = Self::default();
         let known: BTreeSet<&Pair> = previous
             .purged
@@ -255,6 +304,47 @@ impl Work {
         }
         Ok(work)
     }
+}
+
+/// Fails if a gateway has started on the restored database since the restore. It records
+/// `gateway_starts` on boot, checkpoint, and session clear, and saves its position before
+/// answering commands. `gateway_starts` survives session clearing and member erasure, and
+/// only restore or import removes it. Checks definite `GatewayRan` evidence before the
+/// `PositionNotReset` fallback.
+fn gateway_has_run(here: &Evidence, previous: &Evidence) -> Result<(), RepeatError> {
+    let later = |(key, position): (&(String, i32), &Position)| {
+        let before = previous.positions.get(key);
+        before.is_some_and(|before| position.saved_at > before.saved_at)
+    };
+    if here.positions.iter().any(later) {
+        return Err(RepeatError::GatewayRan);
+    }
+    let previous_at = previous
+        .positions
+        .values()
+        .map(|position| position.saved_at)
+        .chain(previous.gateway_started_at)
+        .max();
+    if here
+        .gateway_started_at
+        .is_some_and(|at| previous_at.is_some_and(|before| at > before))
+    {
+        return Err(RepeatError::GatewayRan);
+    }
+    let later_opt_in = previous.opted_out.iter().any(|(pair, since)| {
+        let purged = previous.purged.get(pair);
+        purged >= Some(since)
+            && !here.opted_out.contains_key(pair)
+            && here.purged.get(pair) >= purged
+    });
+    if later_opt_in {
+        return Err(RepeatError::GatewayRan);
+    }
+    if here.gateway_started_at.is_some() || here.positions.values().any(|position| !position.reset)
+    {
+        return Err(RepeatError::PositionNotReset);
+    }
+    Ok(())
 }
 
 /// Which of the `asked` purge tables have rows that an opt-out would delete.
@@ -330,9 +420,9 @@ async fn lock(connection: &mut PgConnection) -> Result<(), RepeatError> {
     }
 }
 
-/// Repeat in `restored` what `previous` shows, then check that nothing is left. Only
-/// for the time before the gateway starts on `restored`, because it takes the choices
-/// in `previous` for the latest. A second run finds nothing more to do.
+/// Repeat in `restored` what `previous` shows, then check that nothing is left. It takes
+/// the choices in `previous` for the latest, so it refuses once a gateway has started on
+/// `restored`. Until then, a second run finds nothing more to do.
 pub async fn repeat_after_restore(
     restored: &CutoverDb,
     previous: &CutoverDb,

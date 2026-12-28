@@ -500,8 +500,9 @@ Before the gateway starts on the restored database:
 1. Stop the bot on the previous database, and let nobody write to it.
 2. After a native PostgreSQL restore, import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
-   import adds no rows, but it ends the proofs and the trust. Run it from an operator
-   checkout, with `TWO_DATABASE_URL` set to the restored database:
+   import adds no rows, but it ends the proofs and the trust. Without it,
+   `repeat-privacy` refuses to run. After `two-bot restore` you do not need it. Run it
+   from an operator checkout, with `TWO_DATABASE_URL` set to the restored database:
 
    ```sh
    : > empty.ndjson
@@ -533,7 +534,11 @@ Before the gateway starts on the restored database:
    [Rollback](#rollback).
 
 Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
-the choices in the previous database for the latest.
+the choices in the previous database for the latest. It refuses and changes nothing once
+the gateway has run on the restored database, also after an erasure or a cleared session.
+Do not import an empty file to get past that. If the gateway started before you repeated
+everything, stop it, restore the backup into another database and begin again at step 1.
+That loses what was stored since the start, also later choices.
 
 `repeat-privacy` does this:
 
@@ -560,6 +565,11 @@ the choices in the previous database for the latest.
   it and run the command again. A second run repeats only what is left.
 - It refuses to run if both URLs name one database, or if the restored database has
   later opt-outs than the previous one.
+- It also refuses if the restored database shows a gateway start that was not reset
+  since the restore, or one that is later than the previous database. Session clearing
+  (such as Discord close 4007 or 4009) and member erasure leave that marker in place.
+- It also refuses if a member opted in on the restored database after an opt-out that
+  both databases have on record, whatever the gateway state says.
 
 If a member asks for an opt-out before the bot is back, run steps 3 and 4 first. Then
 store the request with [`privacy-opt-out --execute`](runbook.md#opt-out-requests) of this

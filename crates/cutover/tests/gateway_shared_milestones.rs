@@ -610,7 +610,10 @@ async fn a_held_member_does_not_hold_up_the_bot_after_a_move() {
         .execute(&mut *stuck)
         .await
         .unwrap();
-    bot.message(member, 2, Path::Funnel).await;
+    let short = std::time::Duration::from_secs(5);
+    tokio::time::timeout(short, bot.message(member, 2, Path::Funnel))
+        .await
+        .expect("a save does not wait for the journal");
     stuck.rollback().await.unwrap();
     assert_eq!(milestones(db.pool(), member).await, ladder(&[1, 3]));
 
@@ -1325,6 +1328,58 @@ async fn an_erasure_waits_for_rows_that_are_on_their_way() {
         let held = bot.store.hold_record().await.map(|_| ());
         assert_refused(held, bot.session);
     }
+    close(db, second).await;
+}
+
+/// `repeat-privacy` must not undo what members chose since a bot started here. A restore
+/// takes away the mark that shows such a start. So each step that stores a position has to
+/// leave it again, also next to another bot.
+#[tokio::test]
+async fn each_step_that_stores_a_position_leaves_the_mark_of_a_start() {
+    let Some((db, second)) = database().await else {
+        return;
+    };
+    let marked = async |step: &str| {
+        let marks = sqlx::query("DELETE FROM gateway_starts")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(marks.rows_affected(), 1, "{step}");
+    };
+    let mut old = Process::start(db.pool(), "old").await;
+    let mut new = Process::start(&second, "new").await;
+    old.store.clear().await.unwrap();
+    marked("no session to leave").await;
+    old.store.load_for_boot().await.unwrap();
+    marked("the first start").await;
+    let mut message = 0;
+    for bot in ["alone", "the older of two"] {
+        for path in PATHS {
+            message += 1;
+            let write = old.receive(7, message);
+            save(&old.store, write, path).await.unwrap();
+            marked(&format!("{bot}: a milestone, {path:?}")).await;
+            let mut write = old.receive(7, message);
+            write.batch = FunnelBatch::default();
+            save(&old.store, write, path).await.unwrap();
+            marked(&format!("{bot}: no milestone, {path:?}")).await;
+        }
+        let position = old.receive(7, message).session;
+        assert!(old.store.advance(&position).await.unwrap());
+        marked(&format!("{bot}: only the position")).await;
+        if bot == "alone" {
+            old.store.unverify().await.unwrap();
+            marked("a gap").await;
+            new.store.load_for_boot().await.unwrap();
+            marked("a start next to another bot").await;
+            new.store.session_ended().await.unwrap();
+            marked("a refused resume").await;
+            begin(&mut new).await;
+            marked("the first save next to another bot").await;
+        }
+    }
+    new.store.clear().await.unwrap();
+    marked("a session that is left").await;
     close(db, second).await;
 }
 
