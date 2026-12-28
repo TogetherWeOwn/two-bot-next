@@ -7,6 +7,8 @@
 
 #[allow(dead_code)]
 mod common;
+#[path = "automod_activation/lane.rs"]
+mod lane;
 
 use std::collections::{HashMap, HashSet};
 use std::future::{ready, Future, Ready};
@@ -34,6 +36,7 @@ use two_bot_discord::automod_activation::{
     Activation, ActivationOutcome, AutomodActivation, AutomodFacts, FetchedMessage,
     RestAutomodFacts, RetainReason,
 };
+use two_bot_discord::automod_lane::LaneWait;
 use two_bot_discord::{ActionExecutor, NoClassification, NoInvites, Pipeline};
 
 const CHANNEL: &str = "222222222222222222";
@@ -325,6 +328,7 @@ impl StaticFacts {
 impl AutomodFacts for StaticFacts {
     fn fetch_message(
         &self,
+        _: &LaneWait<'_>,
         _: &str,
         _: &str,
         _: &str,
@@ -332,7 +336,11 @@ impl AutomodFacts for StaticFacts {
         ready(None)
     }
 
-    fn target_facts(&self, _: &MessageSubject) -> impl Future<Output = Option<TargetFacts>> + Send {
+    fn target_facts(
+        &self,
+        _: &LaneWait<'_>,
+        _: &MessageSubject,
+    ) -> impl Future<Output = Option<TargetFacts>> + Send {
         self.0.target_calls.fetch_add(1, Ordering::SeqCst);
         ready(self.0.target.lock().unwrap().clone())
     }

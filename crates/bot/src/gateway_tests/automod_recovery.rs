@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use sqlx::postgres::PgConnectOptions;
 use two_bot_core::automod_runtime::{CompletionKind, MessageDelivery, STAGING_GUILD_ID};
 use two_bot_core::gateway_session::ResumePolicy;
+use two_bot_core::send_admission::{PgSendAdmission, SendAdmission as _};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_discord::automod::{partial_edit_delivery, PartialEdit};
 use two_bot_discord::automod_activation::{Activation, ActivationOutcome};
@@ -251,6 +252,22 @@ impl Bench {
 }
 
 fn automod(pool: PgPool, rest: &str) -> Arc<ProductionAutomod> {
+    let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(rest.to_owned())).unwrap();
+    automod_with(pool, executor)
+}
+
+fn send_lane(pool: PgPool) -> Arc<PgSendAdmission> {
+    Arc::new(PgSendAdmission::new(pool, TOKEN).unwrap())
+}
+
+/// Automod as in production: its calls take the send lane that the whole bot shares.
+fn automod_on_the_lane(pool: PgPool, rest: &str) -> Arc<ProductionAutomod> {
+    let lane = send_lane(pool.clone());
+    let executor = ActionExecutor::with_admission(TOKEN.into(), Some(rest.to_owned()), lane);
+    automod_with(pool, executor.unwrap())
+}
+
+fn automod_with(pool: PgPool, executor: ActionExecutor) -> Arc<ProductionAutomod> {
     let vars = [
         ("TWO_AUTOMOD", "1"),
         ("TWO_AUTOMOD_ENFORCE", "1"),
@@ -264,7 +281,6 @@ fn automod(pool: PgPool, rest: &str) -> Arc<ProductionAutomod> {
         automod_gateway::resolve(&HashMap::from(vars), STAGING_GUILD_ID.parse().unwrap())
             .unwrap()
             .unwrap();
-    let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(rest.to_owned())).unwrap();
     automod_gateway::build(resolved, pool, executor)
 }
 
@@ -310,9 +326,16 @@ fn session_store(pool: &PgPool) -> GatewaySessionStore {
 }
 
 async fn run_bot(pool: PgPool, gateway: &str, rest: &str) -> JoinHandle<Result<(), sqlx::Error>> {
-    let automod = automod(pool.clone(), rest);
+    run_with(&pool, gateway, automod(pool.clone(), rest)).await
+}
+
+async fn run_with(
+    pool: &PgPool,
+    gateway: &str,
+    automod: Arc<ProductionAutomod>,
+) -> JoinHandle<Result<(), sqlx::Error>> {
     let forever = std::future::pending();
-    spawn_runner_with_store(&session_store(&pool), gateway, None, Some(automod), forever)
+    spawn_runner_with_store(&session_store(pool), gateway, None, Some(automod), forever)
         .await
         .0
 }
@@ -320,6 +343,11 @@ async fn run_bot(pool: PgPool, gateway: &str, rest: &str) -> JoinHandle<Result<(
 /// Sends the message as sequence 2 to every connection: once after READY, and
 /// again to whoever resumes, as Discord does until a checkpoint covers it.
 async fn gateway(content: &str) -> (String, JoinHandle<()>) {
+    gateway_and_then(content, vec![]).await
+}
+
+/// The same, with `more` frames after the first delivery of the message.
+async fn gateway_and_then(content: &str, more: Vec<Value>) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let ready = ready(&url, "automod-session").to_string();
@@ -330,6 +358,7 @@ async fn gateway(content: &str) -> (String, JoinHandle<()>) {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let (ready, create, resumed) = (ready.clone(), create.clone(), resumed.clone());
+            let more: Vec<_> = more.iter().map(Value::to_string).collect();
             connections.spawn(async move {
                 let (_, mut ws) = ServerBuilder::new().accept(stream).await.unwrap();
                 let hello = r#"{"op":10,"d":{"heartbeat_interval":45000}}"#;
@@ -341,7 +370,7 @@ async fn gateway(content: &str) -> (String, JoinHandle<()>) {
                     let packet: Value = serde_json::from_str(text).unwrap();
                     let frames = match packet["op"].as_u64() {
                         Some(1) => vec![r#"{"op":11,"d":null}"#.to_owned()],
-                        Some(2) => vec![ready.clone(), create.clone()],
+                        Some(2) => [vec![ready.clone(), create.clone()], more.clone()].concat(),
                         Some(6) => vec![create.clone(), resumed.clone()],
                         _ => vec![],
                     };
@@ -855,5 +884,84 @@ async fn recovered_claim_no_longer_blocks_an_erasure() {
     worker.process(created("blocked"), AT).await;
     erase().await.unwrap();
     assert_eq!((bench.deletes(), bench.violations().await), (1, 0));
+    bench.close().await;
+}
+
+/// Another Discord call has the send lane when the message comes (#3512). The message is
+/// deleted and counted once, also if the bot restarts and Discord sends it again.
+#[tokio::test]
+async fn automod_deletes_once_while_another_call_has_the_send_lane() {
+    let bench = Bench::new("blocked").await;
+    let (gateway, server) = gateway("blocked").await;
+    let store = session_store(bench.db.pool());
+    let start = async || {
+        let pool = bench.db.independent_pool().await.unwrap();
+        let automod = automod_on_the_lane(pool.clone(), &bench.rest.origin());
+        run_with(&pool, &gateway, automod).await
+    };
+    let other_call = send_lane(bench.db.pool().clone()).admit().await.unwrap();
+    let bot = start().await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        bench.rest.requests().is_empty(),
+        "the other call is not over"
+    );
+    other_call.complete(None).await.unwrap();
+    wait_sequence(&store, 2).await;
+    let deleted = (1, 1, Some(CompletionKind::Deleted));
+    let effects = async || {
+        (
+            bench.deletes(),
+            bench.violations().await,
+            bench.settled().await,
+        )
+    };
+    assert_eq!(effects().await, deleted);
+    bot.abort();
+    let _ = bot.await;
+
+    let restarted = start().await;
+    wait_sequence(&store, 3).await;
+    assert_eq!(effects().await, deleted, "the replay does nothing");
+    restarted.abort();
+    let _ = restarted.await;
+    server.abort();
+    bench.close().await;
+}
+
+/// While automod waits, more messages come than the worker's queue holds. The connection
+/// stays, and every message is processed.
+#[tokio::test]
+async fn messages_that_come_while_automod_waits_for_the_lane_are_all_processed() {
+    const CLEAN: u64 = 80;
+    let bench = Bench::new("blocked").await;
+    let clean = (0..CLEAN).map(|n| {
+        let mut clean = message(&format!("clean {n}"));
+        clean["id"] = json!((666_666_666_666_660_000 - n).to_string());
+        json!({"op": 0, "s": 3 + n, "t": "MESSAGE_CREATE", "d": clean})
+    });
+    let (gateway, server) = gateway_and_then("blocked", clean.collect()).await;
+    let pool = bench.db.independent_pool().await.unwrap();
+    let automod = automod_on_the_lane(pool.clone(), &bench.rest.origin());
+    let other_call = send_lane(bench.db.pool().clone()).admit().await.unwrap();
+    let bot = run_with(&pool, &gateway, automod).await;
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    other_call.complete(None).await.unwrap();
+    wait_sequence(&session_store(bench.db.pool()), 2 + CLEAN).await;
+
+    assert!(!bot.is_finished(), "the shard stopped");
+    assert_eq!((bench.deletes(), bench.violations().await), (1, 1));
+    let kinds: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT result_json->>'outcome', count(*) FROM automod_delivery_claims
+         GROUP BY 1 ORDER BY 2",
+    )
+    .fetch_all(bench.db.pool())
+    .await
+    .unwrap();
+    let kinds: Vec<_> = kinds.iter().map(|(_, count)| *count).collect();
+    assert_eq!(kinds, [1, CLEAN as i64], "one deleted, the others accepted");
+    bot.abort();
+    let _ = bot.await;
+    server.abort();
     bench.close().await;
 }

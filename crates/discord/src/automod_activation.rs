@@ -22,7 +22,8 @@ use two_bot_core::containment::DANGEROUS_PERMISSIONS;
 use two_bot_core::{ModerationPolicy, ModerationTarget};
 
 use crate::automod::with_fetched_message;
-use crate::executor::{timeout_until_iso, ActionExecutor};
+use crate::automod_lane::{LaneWait, Stuck};
+use crate::executor::{timeout_until_iso, ActionExecutor, DiscordError};
 
 const PERM_ADMINISTRATOR: u64 = 1 << 3;
 
@@ -35,22 +36,29 @@ pub struct FetchedMessage {
 
 /// Fresh resolver facts for enrichment and target protection. `None` is a
 /// failed or uncertain lookup, never an empty role list or an unprotected
-/// target.
+/// target. A lookup that the busy send lane refuses waits as `lane` allows.
 pub trait AutomodFacts: Send + Sync {
     fn fetch_message(
         &self,
+        lane: &LaneWait<'_>,
         guild_id: &str,
         channel_id: &str,
         message_id: &str,
     ) -> impl Future<Output = Option<FetchedMessage>> + Send;
 
     /// Whether Discord confirms that a message it could not return is deleted.
-    fn is_gone(&self, _channel_id: &str, _message_id: &str) -> impl Future<Output = bool> + Send {
+    fn is_gone(
+        &self,
+        _lane: &LaneWait<'_>,
+        _channel_id: &str,
+        _message_id: &str,
+    ) -> impl Future<Output = bool> + Send {
         async { false }
     }
 
     fn target_facts(
         &self,
+        lane: &LaneWait<'_>,
         subject: &MessageSubject,
     ) -> impl Future<Output = Option<TargetFacts>> + Send;
 }
@@ -126,6 +134,16 @@ pub struct AutomodActivation<L, F> {
     ledger: L,
     facts: F,
     executor: ActionExecutor,
+    lane_stuck: Stuck,
+}
+
+/// A match on its way to its effects.
+struct Case<'a> {
+    delivery: &'a MessageDelivery,
+    matched: &'a AutomodMatch,
+    at_iso: &'a str,
+    /// Its claim was taken over from an owner that died.
+    recovered: bool,
 }
 
 impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
@@ -136,6 +154,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             ledger,
             facts,
             executor,
+            lane_stuck: Stuck::default(),
         }
     }
 
@@ -192,7 +211,8 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             return activation(kind.funnel(false), ActivationOutcome::Bypassed);
         }
         let unavailable = activation(kind.funnel(true), ActivationOutcome::Unavailable);
-        let Some(delivery) = self.enrich(delivery).await else {
+        let lane = LaneWait::new(&self.lane_stuck);
+        let Some(delivery) = self.enrich(&lane, delivery).await else {
             return unavailable;
         };
         let Some(key) = DeliveryKey::from_delivery(&delivery, dry_run) else {
@@ -247,7 +267,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             }
         };
         if recovered {
-            match self.still_matches(&delivery, &matched).await {
+            match self.still_matches(&lane, &delivery, &matched, None).await {
                 Some(true) => {}
                 Some(false) => {
                     let receipt = receipt(true, false, CompletionKind::AlreadyProcessed);
@@ -256,8 +276,13 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 None => return retain(&matched, RetainReason::RecheckUnavailable),
             }
         }
-        self.enforce(ledger, &claim, &matched, at_iso, recovered)
-            .await
+        let case = Case {
+            delivery: &delivery,
+            matched: &matched,
+            at_iso,
+            recovered,
+        };
+        self.enforce(ledger, &claim, &case, &lane).await
     }
 
     fn runtime(&self) -> MutexGuard<'_, AutomodRuntime> {
@@ -266,34 +291,40 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
 
     /// Partial updates and role-less creates need the authoritative message
     /// and its author's roles. A failed lookup is not an empty snapshot.
-    async fn enrich(&self, delivery: MessageDelivery) -> Option<MessageDelivery> {
+    async fn enrich(
+        &self,
+        lane: &LaneWait<'_>,
+        delivery: MessageDelivery,
+    ) -> Option<MessageDelivery> {
         if delivery.snapshot.is_some() {
             return Some(delivery);
         }
         let guild_id = delivery.guild_id.as_deref()?;
         let fetched = self
             .facts
-            .fetch_message(guild_id, &delivery.channel_id, &delivery.message_id)
+            .fetch_message(lane, guild_id, &delivery.channel_id, &delivery.message_id)
             .await?;
         with_fetched_message(&delivery, &fetched.message, &fetched.author_role_ids)
     }
 
-    /// Whether a recovered match still stands: a moderator may have removed
-    /// the message, or its author may have cleaned it, since the owner died.
-    /// `None` when Discord cannot say.
+    /// Whether a match still stands after time has passed: a moderator may have
+    /// removed the message, its author may have cleaned it, or the author may
+    /// have a role now that `facts` protects. `None` when Discord cannot say.
     async fn still_matches(
         &self,
+        lane: &LaneWait<'_>,
         delivery: &MessageDelivery,
         matched: &AutomodMatch,
+        facts: Option<&TargetFacts>,
     ) -> Option<bool> {
         let subject = &matched.subject;
         let (channel_id, message_id) = (&subject.channel_id, &subject.message_id);
         let Some(current) = self
             .facts
-            .fetch_message(&subject.guild_id, channel_id, message_id)
+            .fetch_message(lane, &subject.guild_id, channel_id, message_id)
             .await
         else {
-            let gone = self.facts.is_gone(channel_id, message_id).await;
+            let gone = self.facts.is_gone(lane, channel_id, message_id).await;
             return gone.then_some(false);
         };
         let revision = MessageDelivery {
@@ -301,7 +332,42 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             ..delivery.clone()
         };
         let now = with_fetched_message(&revision, &current.message, &current.author_role_ids)?;
-        Some(self.runtime().still_matches(matched, delivery, &now))
+        let protected = facts.is_some_and(|facts| {
+            let protected = &facts.policy.protected_role_ids;
+            let mut roles = current.author_role_ids.iter();
+            roles.any(|role| protected.contains(role))
+        });
+        Some(!protected && self.runtime().still_matches(matched, delivery, &now))
+    }
+
+    /// Delete the message. A delete that the busy lane refused was never sent. It is
+    /// sent again only right after another look at the message, because the message may
+    /// have changed. `None`: it did, so the delete is off.
+    async fn delete(
+        &self,
+        lane: &LaneWait<'_>,
+        case: &Case<'_>,
+        facts: Option<&TargetFacts>,
+        reason: &str,
+    ) -> Option<Result<(), DiscordError>> {
+        let subject = &case.matched.subject;
+        loop {
+            let deleted = lane
+                .limits(&self.executor)
+                .delete_message(&subject.channel_id, &subject.message_id, reason)
+                .await;
+            if !lane.tries_again(&deleted) {
+                return Some(deleted);
+            }
+            match self
+                .still_matches(lane, case.delivery, case.matched, facts)
+                .await
+            {
+                Some(true) => {}
+                Some(false) => return None,
+                None => return Some(deleted),
+            }
+        }
     }
 
     /// Capture only: no preservation, target fetch, count or mutation.
@@ -332,13 +398,23 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         &self,
         ledger: &T,
         claim: &T::Claim,
-        matched: &AutomodMatch,
-        at_iso: &str,
-        recovered: bool,
+        case: &Case<'_>,
+        lane: &LaneWait<'_>,
     ) -> Activation {
-        let facts = self.facts.target_facts(&matched.subject).await;
+        let (matched, recovered) = (case.matched, case.recovered);
+        let facts = self.facts.target_facts(lane, &matched.subject).await;
         let gate = self.runtime().target_gate(matched, facts.as_ref());
-        if !matches!(gate, TargetGate::Allowed | TargetGate::Protected(_)) {
+        let stands = match gate {
+            TargetGate::Allowed | TargetGate::Protected(_) if lane.has_waited() => {
+                // A protected author stays protected, and the message counts.
+                let facts = facts.as_ref().filter(|_| gate == TargetGate::Allowed);
+                self.still_matches(lane, case.delivery, matched, facts)
+                    .await
+            }
+            TargetGate::Allowed | TargetGate::Protected(_) => Some(true),
+            _ => None,
+        };
+        if stands.is_none() || (stands == Some(true) && !lane.may_count()) {
             // A released claim skips the message recheck on its next delivery.
             if recovered {
                 return retain(matched, RetainReason::RecheckUnavailable);
@@ -346,16 +422,17 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             self.release(ledger, claim).await;
             return activation(matched.funnel, ActivationOutcome::Unavailable);
         }
-        if recovered
-            && facts
-                .as_ref()
-                .is_some_and(|facts| self.runtime().bypasses_automod(facts))
+        if stands == Some(false)
+            || recovered
+                && facts
+                    .as_ref()
+                    .is_some_and(|facts| self.runtime().bypasses_automod(facts))
         {
             let receipt = receipt(true, false, CompletionKind::AlreadyProcessed);
             return self.settle(ledger, claim, matched.funnel, receipt).await;
         }
         let violation = match ledger
-            .ledger_record(claim, &matched.subject, matched.filter, at_iso)
+            .ledger_record(claim, &matched.subject, matched.filter, case.at_iso)
             .await
         {
             Ok(violation) => violation,
@@ -390,17 +467,18 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         }
         let subject = &plan.subject;
         let reason = format!("automod: {}", plan.filter);
-        match self
-            .executor
-            .delete_message(&subject.channel_id, &subject.message_id, &reason)
-            .await
-        {
-            Ok(()) => {}
-            Err(error) if error.is_safe_pre_mutation() => {
+        let lane = lane.for_delete();
+        match self.delete(&lane, case, facts.as_ref(), &reason).await {
+            Some(Ok(())) => {}
+            None => {
+                let receipt = receipt(true, false, CompletionKind::AlreadyProcessed);
+                return self.settle(ledger, claim, plan.funnel, receipt).await;
+            }
+            Some(Err(error)) if error.is_safe_pre_mutation() => {
                 let receipt = receipt(true, false, CompletionKind::SanctionRefused);
                 return self.settle(ledger, claim, plan.funnel, receipt).await;
             }
-            Err(_) => return retain(matched, RetainReason::UncertainDelete),
+            Some(Err(_)) => return retain(matched, RetainReason::UncertainDelete),
         }
         let outcome = if refused {
             CompletionKind::SanctionRefused
@@ -410,8 +488,8 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 Some(AutomodEffect::WarnMember) => CompletionKind::Warned,
                 Some(AutomodEffect::TimeoutMember { seconds }) => {
                     let until = timeout_until_iso(*seconds);
-                    match self
-                        .executor
+                    match lane
+                        .limits(&self.executor)
                         .timeout_member(
                             &subject.guild_id,
                             &subject.author_id,
@@ -524,8 +602,8 @@ impl RestAutomodFacts {
         }
     }
 
-    async fn get(&self, path: &str, step: &'static str) -> Option<Value> {
-        match self.executor.get_json_strict(path).await {
+    async fn get(&self, lane: &LaneWait<'_>, path: &str, step: &'static str) -> Option<Value> {
+        match lane.call(|| self.executor.get_json_strict(path)).await {
             Ok(value) => value,
             Err(error) => {
                 let warn = {
@@ -551,27 +629,36 @@ impl RestAutomodFacts {
         }
     }
 
-    async fn bot_user_id(&self) -> Option<String> {
+    async fn bot_user_id(&self, lane: &LaneWait<'_>) -> Option<String> {
         if let Some(id) = self.bot_user_id.get() {
             return Some(id.clone());
         }
-        let id = self.executor.current_bot_user_id().await.ok()?.to_string();
+        let id = lane.call(|| self.executor.current_bot_user_id()).await;
+        let id = id.ok()?.to_string();
         Some(self.bot_user_id.get_or_init(|| id).clone())
     }
 
-    async fn resolve_target(&self, subject: &MessageSubject) -> Option<TargetFacts> {
+    async fn resolve_target(
+        &self,
+        lane: &LaneWait<'_>,
+        subject: &MessageSubject,
+    ) -> Option<TargetFacts> {
         let guild_id = subject.guild_id.as_str();
-        let guild = self.get(&format!("/guilds/{guild_id}"), "guild").await?;
+        let guild = self
+            .get(lane, &format!("/guilds/{guild_id}"), "guild")
+            .await?;
         let owner_id = text(&guild, "owner_id")?;
-        let bot_id = self.bot_user_id().await?;
+        let bot_id = self.bot_user_id(lane).await?;
         let bot_member = self
             .get(
+                lane,
                 &format!("/guilds/{guild_id}/members/{bot_id}"),
                 "bot_member",
             )
             .await?;
         let member = self
             .get(
+                lane,
                 &format!("/guilds/{guild_id}/members/{}", subject.author_id),
                 "target_member",
             )
@@ -638,46 +725,51 @@ impl RestAutomodFacts {
 impl AutomodFacts for RestAutomodFacts {
     async fn fetch_message(
         &self,
+        lane: &LaneWait<'_>,
         guild_id: &str,
         channel_id: &str,
         message_id: &str,
     ) -> Option<FetchedMessage> {
-        let value = self
-            .get(
-                &format!("/channels/{channel_id}/messages/{message_id}"),
-                "message",
-            )
-            .await?;
-        let message: Message = serde_json::from_value(value).ok()?;
-        let author_id = message.author.id.to_string();
-        let member = self
-            .get(
-                &format!("/guilds/{guild_id}/members/{author_id}"),
-                "target_member",
-            )
-            .await?;
-        if text(member.get("user")?, "id")? != author_id {
-            return None;
+        let path = format!("/channels/{channel_id}/messages/{message_id}");
+        loop {
+            let value = self.get(lane, &path, "message").await?;
+            let message: Message = serde_json::from_value(value).ok()?;
+            let author_id = message.author.id.to_string();
+            let refusals = lane.refusals();
+            let member = self
+                .get(
+                    lane,
+                    &format!("/guilds/{guild_id}/members/{author_id}"),
+                    "target_member",
+                )
+                .await?;
+            if lane.refusals() > refusals {
+                // The message may have changed while the author's read waited.
+                continue;
+            }
+            if text(member.get("user")?, "id")? != author_id {
+                return None;
+            }
+            let author_role_ids = member_roles(&member)?;
+            return Some(FetchedMessage {
+                message,
+                author_role_ids,
+            });
         }
-        let author_role_ids = member_roles(&member)?;
-        Some(FetchedMessage {
-            message,
-            author_role_ids,
-        })
     }
 
-    async fn is_gone(&self, channel_id: &str, message_id: &str) -> bool {
+    async fn is_gone(&self, lane: &LaneWait<'_>, channel_id: &str, message_id: &str) -> bool {
         let path = format!("/channels/{channel_id}/messages/{message_id}");
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let found = self.executor.get_json_strict_until(&path, deadline).await;
+        let found = lane.call(|| self.executor.get_json_strict(&path)).await;
         matches!(found, Ok(None))
     }
 
     fn target_facts(
         &self,
+        lane: &LaneWait<'_>,
         subject: &MessageSubject,
     ) -> impl Future<Output = Option<TargetFacts>> + Send {
-        self.resolve_target(subject)
+        self.resolve_target(lane, subject)
     }
 }
 
