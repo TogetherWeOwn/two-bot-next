@@ -45,9 +45,9 @@ const LATE: RangeInclusive<u64> = 301..=304;
 /// Pressed after recovery.
 const FRESH: RangeInclusive<u64> = 501..=501;
 
-/// Onboarding menu choices. This one is made while the bot is down, and Discord
-/// takes [`SLOW`] to answer the first question the bot asks about its member.
+/// Onboarding menu choices. This one is made while the bot is down.
 const SLOW_CHOICE: u64 = 103;
+/// How long Discord takes for what is slow.
 const SLOW: Duration = Duration::from_secs(3);
 /// Right behind the buffered presses.
 const CHOICE: u64 = 206;
@@ -111,6 +111,12 @@ struct World {
     in_other: bool,
     /// Discord answers an acknowledgement this long after it got it.
     slow_acks: Duration,
+    /// Discord is slow to tell the bot about the members who made these choices.
+    slow_choices: Vec<u64>,
+    /// How Discord answers the next final reply, if not at once.
+    reply: Option<ScriptedResponse>,
+    /// The next RESUME gets only what the bot missed. The test sends RESUMED later.
+    resumed_later: bool,
     /// The bot's calls to Discord share one lane, as in production.
     one_lane: bool,
     /// What a process that died had claimed of the lane stays claimed for a minute. The
@@ -369,7 +375,9 @@ impl Discord {
                 if session < world.oldest {
                     return None;
                 }
-                world.push(session, "RESUMED", json!({}));
+                if !std::mem::take(&mut world.resumed_later) {
+                    world.push(session, "RESUMED", json!({}));
+                }
                 if std::mem::take(&mut world.press_with_resumed) {
                     world.press(session, BUFFERED);
                     world.choose(session, CHOICE);
@@ -390,12 +398,18 @@ impl Discord {
         look(&self.world.lock().unwrap())
     }
 
-    fn press_fresh(&self) {
+    /// Returns the choice that was made with the RSVP. With one lane there is none: a
+    /// choice does not wait for its turn there yet, and would be lost (#3793).
+    fn press_fresh(&self) -> Option<u64> {
         self.change(|world| {
             let session = world.sessions.len() - 1;
             world.press(session, FRESH);
-            world.choose(session, FRESH_CHOICE);
-        });
+            let choice = (!world.one_lane).then_some(FRESH_CHOICE);
+            if let Some(id) = choice {
+                world.choose(session, id);
+            }
+            choice
+        })
     }
 
     fn identifies(&self) -> usize {
@@ -412,7 +426,8 @@ async fn rest(world: Arc<Mutex<World>>) -> MockRest {
             "GET" if path.contains("/members/") => {
                 let user = path.rsplit('/').next().unwrap();
                 let found = ScriptedResponse::json(200, json!({"user":{"id":user},"roles":[]}));
-                if user == member(SLOW_CHOICE) {
+                let world = world.lock().unwrap();
+                if world.slow_choices.iter().any(|id| user == member(*id)) {
                     return found.delayed(SLOW);
                 }
                 found
@@ -446,7 +461,10 @@ async fn rest(world: Arc<Mutex<World>>) -> MockRest {
                     )
                 }
             }
-            _ => ScriptedResponse::json(200, json!({"id":"99"})),
+            _ => {
+                let reply = world.lock().unwrap().reply.take();
+                reply.unwrap_or_else(|| ScriptedResponse::json(200, json!({"id":"99"})))
+            }
         }
     })
     .await
@@ -850,15 +868,21 @@ impl Down {
             let order: Vec<_> = actors.iter().filter(|a| pressed.contains(*a)).collect();
             assert_eq!(order, pressed.iter().collect::<Vec<_>>());
         }
-        let recorded: Vec<String> = sqlx::query_scalar(
-            "SELECT member_id FROM events WHERE event_type = $1 ORDER BY member_id",
-        )
-        .bind(EVENT_CHANNEL_ROUTED)
-        .fetch_all(&self.db.pool)
-        .await
-        .unwrap();
-        assert_eq!(recorded, routed, "each routed choice is recorded once");
+        assert_eq!(
+            self.recorded().await,
+            routed,
+            "each routed choice is recorded once"
+        );
         self.acknowledged_in_time();
+    }
+
+    /// The members of the recorded choices.
+    async fn recorded(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT member_id FROM events WHERE event_type = $1 ORDER BY member_id")
+            .bind(EVENT_CHANNEL_ROUTED)
+            .fetch_all(&self.db.pool)
+            .await
+            .unwrap()
     }
 
     /// Discord drops a press that is not acknowledged within three seconds.
@@ -891,6 +915,33 @@ impl Down {
         })
         .await
         .expect("the choices finish");
+    }
+
+    /// Discord replays one choice and does not say yet that the session is resumed. So
+    /// the bot works on the choice before it can open the new session.
+    async fn start_with_one_choice(&self, memory: &Memory) -> Bot {
+        self.only_these_presses();
+        self.discord.change(|world| {
+            world.one_lane = true;
+            world.resumed_later = true;
+            world.choose(0, CHOICE);
+        });
+        self.start(memory).await
+    }
+
+    /// The bot has opened the new session, and gets events from it.
+    async fn switched(&self) {
+        until("the new session", || {
+            self.discord
+                .see(|world| world.written.get(1).is_some_and(|written| *written > 0))
+        })
+        .await;
+    }
+
+    async fn resumed_and_switched(&self) {
+        self.discord
+            .change(|world| world.push(0, "RESUMED", json!({})));
+        self.switched().await;
     }
 
     /// The start reads its checkpoint, and then every save waits for as long as
@@ -1122,11 +1173,13 @@ impl Down {
     ) {
         memory.recovered().await;
         wait_connected(&bot.state).await;
-        self.discord.press_fresh();
+        let fresh = self.discord.press_fresh();
         self.answered(FRESH).await;
-        self.answered(FRESH_CHOICE..=FRESH_CHOICE).await;
         let mut choices = choices.to_vec();
-        choices.push((FRESH_CHOICE, Choice::Routed));
+        if let Some(id) = fresh {
+            self.answered(id..=id).await;
+            choices.push((id, Choice::Routed));
+        }
         self.choices_finished(choices.len() as i64).await;
         self.trace(name).await;
         self.each_press_once(again, &choices).await;
@@ -1223,33 +1276,39 @@ async fn presses_that_arrive_with_a_warm_resume_are_answered_once() {
 }
 
 /// The bot is still working on a choice when it opens the new session, or, with
-/// a warm cache, while it keeps the old one. A lost connection ends that work.
+/// a warm cache, while it keeps the old one. A lost connection ends that work. The
+/// bot works on two choices at a time, so then both have to be slow: it is right to
+/// finish the other one before the connection ends.
 async fn a_choice_takes_long(warm: bool, lost: bool, name: &str) {
     let down = Down::new().await;
-    down.discord.change(|world| world.choose(0, SLOW_CHOICE));
+    let slow = &[SLOW_CHOICE, CHOICE][..1 + usize::from(lost)];
+    down.discord.change(|world| {
+        world.slow_choices = slow.to_vec();
+        world.choose(0, SLOW_CHOICE);
+    });
     let memory = if warm {
         down.memory.clone()
     } else {
         Memory::cold(&down.db)
     };
     let bot = down.start(&memory).await;
-    let asked = member(SLOW_CHOICE);
-    until("the bot starts on the slow choice", || {
+    until("the bot starts on each slow choice", || {
         let requests = down.rest.requests();
-        requests
-            .iter()
-            .any(|request| request.path.ends_with(&asked))
+        slow.iter().all(|id| {
+            let asked = member(*id);
+            requests
+                .iter()
+                .any(|request| request.path.ends_with(&asked))
+        })
     })
     .await;
     if !warm {
-        until("the new session", || {
-            down.discord
-                .see(|world| world.written.get(1).is_some_and(|written| *written > 0))
-        })
-        .await;
+        down.switched().await;
     }
     let answers = answers(&down.rest);
-    assert_eq!(answers[&SLOW_CHOICE], (1, vec![]), "still at work");
+    for id in slow {
+        assert_eq!(answers[id], (1, vec![]), "still at work on {id}");
+    }
     if lost {
         down.discord
             .change(|world| world.end = Some(End::Reconnect));
@@ -1281,6 +1340,110 @@ async fn a_connection_lost_after_the_switch_cancels_waiting_choices() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_lost_after_a_warm_resume_cancels_waiting_choices() {
     a_choice_takes_long(true, true, "slow choice, warm, lost").await;
+}
+
+/// The bot has recorded a choice, and only its answer is left. That has to wait for the
+/// send lane, and still does when the bot opens the new session (#3712).
+async fn an_answer_waits_for_the_lane(lost: bool, name: &str) {
+    let down = Down::alone().await;
+    let busy = "CREATE FUNCTION lane_busy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+            UPDATE public.discord_send_admission SET hold_until_ms = 9e15;
+            RETURN NEW; END $$;
+        CREATE TRIGGER lane_busy AFTER INSERT ON events FOR EACH ROW
+            WHEN (NEW.event_type = 'channel_routed') EXECUTE FUNCTION lane_busy();";
+    sqlx::raw_sql(busy).execute(&down.db.pool).await.unwrap();
+    let memory = Memory::cold(&down.db);
+    let bot = down.start_with_one_choice(&memory).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while down.recorded().await != [member(CHOICE)] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the choice is recorded");
+    assert_eq!(down.discord.identifies(), 1, "before the switch");
+    down.resumed_and_switched().await;
+    memory.recovered().await;
+    assert_eq!(answers(&down.rest)[&CHOICE], (1, vec![]), "still waits");
+    if lost {
+        down.discord
+            .change(|world| world.end = Some(End::Reconnect));
+        down.choices_finished(1).await;
+    }
+    let free = "DROP TRIGGER lane_busy ON events;
+        UPDATE public.discord_send_admission SET hold_until_ms = 0;";
+    sqlx::raw_sql(free).execute(&down.db.pool).await.unwrap();
+    let end = if lost {
+        Choice::Cancelled
+    } else {
+        Choice::Routed
+    };
+    down.finish(bot, &memory, 0..=0, end, name).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_waits_for_the_lane_outlives_the_switch() {
+    an_answer_waits_for_the_lane(false, "waits for the lane").await;
+}
+
+/// The member gets no answer, so the record goes too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_lost_after_the_switch_ends_an_answer_that_waits_for_the_lane() {
+    an_answer_waits_for_the_lane(true, "waits for the lane, lost").await;
+}
+
+/// The answer to a choice is on its way to Discord, and has the lane, when the bot
+/// opens the new session.
+async fn an_answer_on_its_way(reply: ScriptedResponse) -> (Down, Memory, Bot) {
+    let down = Down::new().await;
+    down.discord
+        .change(|world| world.reply = Some(reply.delayed(SLOW)));
+    let memory = Memory::cold(&down.db);
+    let bot = down.start_with_one_choice(&memory).await;
+    down.answered(CHOICE..=CHOICE).await;
+    assert_eq!(down.discord.identifies(), 1, "before the switch");
+    down.resumed_and_switched().await;
+    let lane = send_lane(&down.db, &down.discord).admit().await;
+    assert!(lane.is_err(), "the answer still has the lane");
+    (down, memory, bot)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_on_its_way_outlives_the_switch() {
+    let (down, memory, bot) =
+        an_answer_on_its_way(ScriptedResponse::json(200, json!({"id":"99"}))).await;
+    // Until then a fresh press gets no turn on the lane.
+    down.choices_finished(1).await;
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "on its way")
+        .await;
+}
+
+/// The same as without a switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_fails_after_the_switch_stops_the_bot() {
+    let (down, _memory, bot) = an_answer_on_its_way(ScriptedResponse::status(500)).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(20), bot.runner)
+        .await
+        .expect("the bot stops");
+    let cause = stopped.unwrap().unwrap_err().to_string();
+    assert!(
+        cause.contains("onboarding worker failed (discord)"),
+        "{cause}"
+    );
+    down.close().await;
+}
+
+/// The lost connection has ended the choice, so its answer is no longer needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_fails_after_a_lost_connection_ends_only_its_choice() {
+    let (down, memory, bot) = an_answer_on_its_way(ScriptedResponse::status(500)).await;
+    down.discord
+        .change(|world| world.end = Some(End::Reconnect));
+    down.choices_finished(1).await;
+    memory.recovered().await;
+    wait_connected(&bot.state).await;
+    bot.stop().await;
+    down.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
