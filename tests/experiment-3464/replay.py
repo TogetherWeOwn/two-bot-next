@@ -198,10 +198,14 @@ class Replay:
         time.sleep(1)
         return self.bots[-1], connection
 
-    def stop_bot(self, bot):
-        bot.send_signal(signal.SIGTERM)
+    def stop_bot(self, index):
+        bot, _ = self.connections[index]
+        if bot.poll() is None:
+            bot.send_signal(signal.SIGTERM)
         try:
-            bot.wait(40)
+            status = bot.wait(40)
+            if status:
+                self.exits.append(f"bot {index + 1} exited {status}")
         except subprocess.TimeoutExpired:
             bot.kill()
             raise RuntimeError("the bot did not stop in 40 s") from None
@@ -298,16 +302,16 @@ class Replay:
                 play(case)
         if kind == "restart":
             self.finish()
-            self.stop_bot(self.connections[0][0])
+            self.stop_bot(0)
             self.connections[0] = self.start_bot()
         if kind in ("later", "restart"):
             time.sleep(62)
             for case in self.cases:
                 send(case.event, roles=case.name.startswith("role "))
         self.finish()
-        for bot in self.bots:
-            if bot.poll() is None:
-                self.stop_bot(bot)
+        # Earlier processes were already accounted for at restart or recovery.
+        for index in range(len(self.connections)):
+            self.stop_bot(index)
 
     def finish(self):
         if not self.settle(30):

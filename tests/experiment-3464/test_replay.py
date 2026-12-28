@@ -52,6 +52,40 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(state.exits, ["bot 1 exited 1"])
 
 
+class ShutdownTests(unittest.TestCase):
+    def deliver(self, kind, *bots):
+        state = Replay.__new__(Replay)
+        state.bots = list(bots)
+        state.connections = []
+        state.exits = []
+        state.cases = []
+        state.spec = {"delivery": kind}
+        state.start_bot = Mock(side_effect=[(bot, None) for bot in bots])
+        state.finish = Mock()
+        with patch("replay.time.sleep"):
+            state.deliver()
+        return state.exits
+
+    def test_final_shutdown_reports_both_kinds_of_failure(self):
+        running, exited = Mock(), Mock()
+        running.poll.return_value = None
+        running.wait.return_value = 7
+        exited.poll.return_value = exited.wait.return_value = 8
+        self.assertEqual(self.deliver("two bots", running, exited),
+                         ["bot 1 exited 7", "bot 2 exited 8"])
+        exited.send_signal.assert_not_called()
+
+    def test_restart_reports_old_process_once_and_clean_exit_stays_quiet(self):
+        old, new = Mock(), Mock()
+        old.poll.side_effect = [None, 7]
+        old.wait.return_value = 7
+        new.poll.return_value = None
+        new.wait.return_value = 0
+        self.assertEqual(self.deliver("restart", old, new), ["bot 1 exited 7"])
+        old.wait.assert_called_once_with(40)
+        new.wait.assert_called_once_with(40)
+
+
 class QuietTests(unittest.TestCase):
     def setUp(self):
         self.state = Replay.__new__(Replay)
