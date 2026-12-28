@@ -278,10 +278,6 @@ async fn stop_runner(stop: watch::Sender<bool>, task: JoinHandle<Result<(), sqlx
         .expect("clean shutdown commits");
 }
 
-fn capture() -> &'static crate::tracing_capture::Capture {
-    crate::tracing_capture::global()
-}
-
 /// Log lines containing every needle. The capture is process-global, so each
 /// needles set pairs the fault's SQLSTATE with `leveling`: retention's own
 /// schema-gap skip lines can never match.
@@ -302,11 +298,10 @@ async fn run_message_dispatch(
     assert_eq!(auth["op"], 2, "fresh fixture must IDENTIFY");
     peer.send(ready(&peer.url, "cause-session")).await;
     wait_sequence(store, 1).await;
-    let start = capture().text().len();
+    let mark = crate::tracing_capture::global().mark();
     peer.send(message(2)).await;
     let outcome = await_outcome(store, task, 2).await;
-    let logs = capture().text().split_off(start);
-    (outcome, logs)
+    (outcome, mark.text())
 }
 
 #[tokio::test]

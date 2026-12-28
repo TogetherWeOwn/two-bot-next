@@ -715,7 +715,7 @@ class StagedCommitTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def _add_migration(self, rel, sql, *, stage=True):
+    def _add_migration(self, rel: str, sql: str, *, stage: bool = True) -> None:
         (self.root / rel).write_text(sql, encoding="utf-8")
         self.lock_entries[rel] = {
             "sha256": sha256(sql.encode()),
@@ -1034,7 +1034,7 @@ class StagedCommitTests(unittest.TestCase):
             (self.root / rel).write_text(text.replace(old, new), encoding="utf-8")
             run("git", "add", rel, cwd=self.root)
 
-    def _assert_refused(self, expected):
+    def _assert_refused(self, expected: str) -> None:
         res, _ = self._commit("refused")
         self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn(expected, res.stderr)
@@ -1097,6 +1097,20 @@ class StagedCommitTests(unittest.TestCase):
             with self.subTest(clauses=clauses):
                 self._add_migration(rel, f"ALTER TABLE members {clauses};\n")
                 self._assert_refused(problem)
+
+    def test_a_drop_in_concatenated_execute_text_is_refused_at_commit_and_in_ci(self):
+        rel = "crates/cutover/migrations/0002_drop.sql"
+        for text in (
+            "'UPDATE members SET live_col = ''' || 'x' || '/*''; ALTER TABLE members DROP COLUMN live_col'",
+            "$q$ALTER TABLE members$q$ || ' DROP COLUMN live_col'",
+            "'ALTER TABLE members' || ' DROP COLUMN live_col'",
+            "'ALTER TABLE members ADD COLUMN z int DEFAULT ' || n + 1 || ', DROP COLUMN live_col'",
+            "'ALTER TABLE members ADD COLUMN z text DEFAULT ' || quote_literal(';') || ', DROP COLUMN live_col'",
+            "'ALTER TABLE members ADD COLUMN z text DEFAULT ' || now() - interval '1 day' || ', DROP COLUMN live_col'",
+        ):
+            with self.subTest(text=text):
+                self._add_migration(rel, f"DO $$ BEGIN EXECUTE {text}; END $$;\n")
+                self._assert_refused("[production-read-incompatible] drops, renames or tightens 'live_col'")
 
     def test_store_migrations_apply_after_cutover_migrations(self):
         self._edit_web_sql("SELECT 1 AS member_id;", "SELECT 2 AS member_id;")

@@ -589,7 +589,7 @@ async fn rank_diagnostic_capture_reproduces_collision_and_detects_same_case_leak
     tokio::join!(mine, poison);
     tracing::warn!(role_name = probe_name, "unattributed role sentinel");
 
-    let logs = capture.text_for_case(Some(case));
+    let logs = capture.text_for_case(case);
     assert!(
         logs.contains("79999"),
         "the old numeric probe collides with timing alone"
@@ -600,11 +600,9 @@ async fn rank_diagnostic_capture_reproduces_collision_and_detects_same_case_leak
             !logs.contains(private),
             "sibling diagnostics must not contaminate this tick"
         );
-        assert!(capture.text_for_case(Some(sibling)).contains(private));
+        assert!(capture.text_for_case(sibling).contains(private));
     }
-    assert!(capture
-        .text_for_case(Some("rank-diagnostic-absent"))
-        .is_empty());
+    assert!(capture.text_for_case("rank-diagnostic-absent").is_empty());
 
     async {
         tokio::task::yield_now().await;
@@ -612,7 +610,7 @@ async fn rank_diagnostic_capture_reproduces_collision_and_detects_same_case_leak
     }
     .instrument(tracing::info_span!("rank_diagnostic", capture_case = case))
     .await;
-    let logs = capture.text_for_case(Some(case));
+    let logs = capture.text_for_case(case);
     for private in [probe_id.as_str(), probe_name] {
         assert!(
             logs.contains(private),
@@ -627,7 +625,7 @@ async fn rank_diagnostic_capture_reproduces_collision_and_detects_same_case_leak
     }
     .instrument(tracing::info_span!("rank_diagnostic", capture_case = multiline))
     .await;
-    let logs = capture.text_for_case(Some(multiline));
+    let logs = capture.text_for_case(multiline);
     assert!(logs.contains("\ncontinued dependency diagnostic"));
     for private in [probe_id.as_str(), probe_name] {
         assert!(
@@ -685,7 +683,7 @@ async fn rank_tick_missing_rung_names_the_rung_and_writes_nothing() {
     let outcome = tick(Kind::Rank, &pool, &executor(&mock), guild, &observation)
         .instrument(tracing::info_span!("rank_diagnostic", capture_case = case))
         .await;
-    let logs = capture.text_for_case(Some(case));
+    let logs = capture.text_for_case(case);
     assert_eq!(outcome, Err(ErrorClass::Configuration));
     for query in [
         "SELECT count(*) FROM rank_snapshots WHERE guild_id=$1",

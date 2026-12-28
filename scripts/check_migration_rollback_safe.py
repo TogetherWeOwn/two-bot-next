@@ -20,6 +20,7 @@ reads needs the same expand/contract care, which this check cannot see.
 """
 
 import argparse
+from collections.abc import Iterator
 from pathlib import Path
 import re
 import subprocess
@@ -54,6 +55,12 @@ SQL_CHANGE = re.compile(
 ALTER_TABLE_START = re.compile(r"\bALTER\s+TABLE\b", re.I)
 QUOTED_DATA = re.compile(r"\bquote_(?:literal|nullable)\s*\(\s*$", re.I)
 ENUM_LABEL = re.compile(r"\bRENAME\s+VALUE\s*$", re.I)
+CAST = rf"(?:\s*::\s*[\w.]+(?:\s*\([\d\s,]*\)|\s*\[\d*\])*|\s*\b(?i:COLLATE)\s+{QUALIFIED})*"
+CAST_RE = re.compile(CAST)
+CONCAT_RE = re.compile(rf"{CAST}\s*\|\|\s*|[^\S\n]*\n\s*(?=')")
+VALUE_TOKEN_RE = re.compile(LITERAL + r"|\s*[(\[]|[\w$.]+|\|\||.", re.S)
+VALUE_ENDS = frozenset((",", ")", "]", "||", "USING", "INTO", "THEN", "LOOP", "WHEN", "ELSE", "END"))
+UNKNOWN_PART = "\nunresolved\n"
 LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n\r]*|/\*", re.S)
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
@@ -156,16 +163,71 @@ def _string_value(text: str, *, is_data: bool = False) -> str:
     return ESCAPE_RE.sub(lambda e: re.sub(r"[;,()]", " ", _unescape(e)), text[2:-1])
 
 
-def strip_comments(sql: str) -> str:
+def value_end(sql: str, start: int) -> int:
+    """Where the value at start ends, with its operators: n + 1, now() - interval '1 day', f(x) or CASE ... END."""
+    end = start
+    depth = 0
+    for token in VALUE_TOKEN_RE.finditer(sql, start):
+        text = token.group().strip().upper()
+        if text == ";" or (depth == 0 and text in VALUE_ENDS):
+            break
+        if text in ("(", "[", "CASE"):
+            depth += 1
+        elif text in (")", "]", "END"):
+            depth -= 1
+        end = token.end()
+    return end
+
+
+def read_concatenation(sql: str, literal: re.Match[str]) -> tuple[list[str], int]:
+    """Read 'a' || x || 'b', starting at its first literal. Returns every SQL text to check, and where it ends.
+
+    A part that is not a string can be anything: a name, nothing, or the end of a comment. It is read as a name on its
+    own line, as the strings inside it (CASE ... THEN ', DROP COLUMN c' END), and alone. The strings between two such
+    parts are read alone too.
+    """
+    named = [_string_value(literal.group())]
+    filled = named[:]
+    runs = named[:]
+    alone: list[str] = []
+    pos = literal.end()
+    while concat := CONCAT_RE.match(sql, pos):
+        start = concat.end()
+        string = LITERAL_RE.match(sql, start)
+        if string and string.group().startswith('"'):
+            string = None
+        if string:
+            named.append(_string_value(string.group()))
+            filled.append(named[-1])
+            runs[-1] += named[-1]
+            cast = CAST_RE.match(sql, string.end())
+            if cast is None:
+                raise ValueError("expected an optional SQL cast after the literal")
+            start = cast.end()
+        pos = value_end(sql, start)
+        unknown = sql[start:pos]
+        if unknown.strip():
+            alone.append(unknown)
+            strings = [_string_value(s.group()) for s in LITERAL_RE.finditer(unknown) if not s.group().startswith('"')]
+            named.append(UNKNOWN_PART)
+            runs.append("")
+            filled.append("\n".join(filter(None, strings)) or ("" if string else UNKNOWN_PART))
+    return ["".join(named), "".join(filled), *alone, *runs], pos
+
+
+def strip_comments(sql: str, joined: list[str] | None = None) -> str:
     """Blank comments, also those inside strings: a DO body or EXECUTE text is SQL too.
 
     A comment marker inside a string never hides the SQL after that string. A string in an ALTER TABLE statement is a
     value, such as DEFAULT E'\\x3b', so it is emptied: its ";", "," and "(" are not SQL.
+
+    The result holds joined strings only up to a part that is not a string, such as quote_ident(t). The readings of the
+    whole expression are added to joined.
     """
     cleaned = strip_sql_comments(sql)
     in_alter_table = False
     out: list[str] = []
-    pos = 0
+    pos = joined_to = 0
     while literal := LITERAL_RE.search(cleaned, pos):
         between = cleaned[pos:literal.start()]
         out.append(between)
@@ -185,6 +247,10 @@ def strip_comments(sql: str) -> str:
             out.append("'" + _string_value(literal.group()) + "'")
             continue
 
+        if joined is not None and literal.start() >= joined_to:
+            texts, joined_to = read_concatenation(cleaned, literal)
+            joined.extend(texts)
+
         # Comment boundaries in EXECUTE belong to the assembled SQL string.
         is_data = bool(QUOTED_DATA.search(between))
         parts = [_string_value(literal.group(), is_data=is_data)]
@@ -199,16 +265,18 @@ def strip_comments(sql: str) -> str:
                 parts.append(" ")
             parts.append(_string_value(following.group()))
             pos = following.end()
-        out.append("'" + strip_comments("".join(parts)) + "'")
+        out.append("'" + strip_comments("".join(parts), joined) + "'")
     return "".join(out) + cleaned[pos:]
 
 
-def bare(name):
+def bare(name: str) -> str:
     return name.split(".")[-1].strip().strip('"').lower()
 
 
-def split_clauses(body):
-    clauses, depth, current = [], 0, []
+def split_clauses(body: str) -> list[str]:
+    clauses: list[str] = []
+    depth = 0
+    current: list[str] = []
     for char in body:
         depth += char == "("
         depth -= char == ")"
@@ -221,9 +289,21 @@ def split_clauses(body):
     return clauses
 
 
-def findings(sql):
-    found = []
-    for statement in strip_comments(sql).split(";"):
+def readable_statements(sql: str) -> Iterator[str]:
+    """The statements in sql, then those in every reading of its joined strings. Each text is read once."""
+    texts = {sql: None}
+    queue = [sql]
+    for text in queue:
+        joined: list[str] = []
+        yield from strip_comments(text, joined).split(";")
+        new = [t for t in dict.fromkeys(joined) if t not in texts]
+        texts.update(dict.fromkeys(new))
+        queue.extend(new)
+
+
+def findings(sql: str) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for statement in readable_statements(sql):
         for pattern in (DROP_TABLE, DROP_VIEW, DROP_TYPE):
             for match in pattern.finditer(statement):
                 found += [("drop", bare(n)) for n in re.split(r"\s*,\s*", match.group(1).strip())]
@@ -256,7 +336,7 @@ def findings(sql):
                 if re.search(r"\bNOT\s+NULL\b", rest, re.I) and not serial and not re.search(
                         r"\b(?:DEFAULT|GENERATED|IDENTITY)\b", rest, re.I):
                     found.append(("not-null", bare(add.group(1))))
-    return found
+    return list(dict.fromkeys(found))
 
 
 def _existing_source_paths(base, cwd=None):
