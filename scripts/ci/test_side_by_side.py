@@ -48,6 +48,11 @@ class SideBySideTests(unittest.TestCase):
         self.start("staging_migrate_db", ALONE, CARGO_PKG_NAME="two-bot-cutover")
         self.assertEqual(self.runner("finish").returncode, 0)
 
+    def test_the_busy_programs_of_the_cutover_crate_take_turns(self):
+        for name in ("gateway_milestone_rollback", "it", "rollback_erased_members"):
+            self.start(name, ALONE, CARGO_PKG_NAME="two-bot-cutover")
+        self.assertIn("3 programs passed, 0 failed", self.runner("finish").stdout)
+
     def test_a_program_that_holds_the_server_runs_alone(self):
         shares = '[ -e alone ] && exit 1; mkdir "$1"; sleep 0.3; [ ! -e alone ]; code=$?; rmdir "$1"; exit $code'
         self.start("other", shares, "sharing-1")

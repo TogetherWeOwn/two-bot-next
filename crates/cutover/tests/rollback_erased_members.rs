@@ -130,6 +130,26 @@ impl Rollback {
         output
     }
 
+    /// Another one in the same state, so that several cases can share one setup.
+    async fn copy(&mut self) -> Self {
+        let live = self.live.copy().await.unwrap();
+        let target = self.target.copy().await.unwrap();
+        let backup = std::env::temp_dir().join(format!("{}.ndjson.gz", live.name()));
+        std::fs::copy(&self.backup, &backup).unwrap();
+        Self {
+            live,
+            target,
+            backup,
+            cut: self.cut.clone(),
+        }
+    }
+
+    /// Go on with a copy of `restored`, which nothing was imported into.
+    async fn start_again(&mut self, restored: &mut TestDatabase) {
+        let used = std::mem::replace(&mut self.target, restored.copy().await.unwrap());
+        used.close().await.unwrap();
+    }
+
     async fn close(self) {
         std::fs::remove_file(&self.backup).unwrap();
         self.live.close().await.unwrap();
@@ -150,6 +170,17 @@ async fn program(db: &TestDatabase, args: &[&str]) -> Output {
     // This process may still have to roll back a refused import.
     let output = tokio::task::spawn_blocking(move || program.output());
     output.await.unwrap().unwrap()
+}
+
+/// For a setup statement that fills a table. On a busy machine it takes longer than the
+/// limit of the fixture.
+async fn without_hurry(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '60s'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
 }
 
 /// Something that happened `seconds` from now.
@@ -200,29 +231,48 @@ async fn erase(db: &TestDatabase, member: &str) {
     erase_member(db.pool(), GUILD, member, mode).await.unwrap();
 }
 
+async fn all_tables(db: &TestDatabase) -> Vec<String> {
+    sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'")
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+}
+
+/// The rows of each table that contain `text`, without the column `left_out`. One statement
+/// reads all tables, because one for each of them takes much longer.
+async fn rows_with(
+    db: &TestDatabase,
+    tables: impl IntoIterator<Item = &String>,
+    text: &str,
+    left_out: &str,
+) -> BTreeMap<String, Vec<String>> {
+    let mut found = BTreeMap::new();
+    let mut selects = Vec::new();
+    for table in tables {
+        found.insert(table.clone(), Vec::new());
+        selects.push(format!(
+            "SELECT '{table}', (to_jsonb(t) - $2)::text FROM \"{table}\" AS t
+             WHERE $1 = '' OR strpos(to_jsonb(t)::text, $1) > 0"
+        ));
+    }
+    let sql = format!("{} ORDER BY 1, 2", selects.join(" UNION ALL "));
+    let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(text)
+        .bind(left_out)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    for (table, row) in rows {
+        found.get_mut(&table).unwrap().push(row);
+    }
+    found
+}
+
 /// Every row that names the member, by table. The last activity of a member row
 /// that is already there is never imported, so it is left out.
 async fn about(db: &TestDatabase, member: &str) -> BTreeMap<String, Vec<String>> {
-    let tables: Vec<String> =
-        sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'")
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
-    let mut found = BTreeMap::new();
-    for table in tables {
-        let sql = format!(
-            "SELECT (to_jsonb(t) - 'last_active_at')::text FROM \"{table}\" AS t
-             WHERE strpos(to_jsonb(t)::text, $1) > 0 ORDER BY 1"
-        );
-        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(member)
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
-        if !rows.is_empty() {
-            found.insert(table, rows);
-        }
-    }
+    let mut found = rows_with(db, &all_tables(db).await, member, "last_active_at").await;
+    found.retain(|_, rows| !rows.is_empty());
     found
 }
 
@@ -245,26 +295,28 @@ const ORDERS: [&[&str]; 5] = [
 #[tokio::test]
 async fn an_erased_member_stays_erased_in_any_order_of_files() {
     let mut problems = Vec::new();
+    let mut run = Rollback::new().await;
+    run.store(DAN, "member_join", -3000).await;
+    // The restored database has this older erasure. The later one must replace it.
+    erase(&run.live, ANN).await;
+    run.ticket("801", ANN, None).await;
+    run.back_up().await;
+    run.messages(ANN, -40).await;
+    run.messages(BEN, -900).await;
+    run.store(CAT, "first_voice_session", -600).await;
+    run.messages(DAN, -30).await;
+    run.ticket("802", BEN, None).await;
+    run.ticket("803", DAN, Some(ANN)).await;
+    run.ticket("804", DAN, None).await;
+    let stale = run.export().await;
+    for member in [ANN, BEN, CAT] {
+        erase(&run.live, member).await;
+        assert_eq!(about(&run.live, member).await, BTreeMap::new());
+    }
+    let last = run.export().await;
+    let mut restored = run.target.copy().await.unwrap();
     for order in ORDERS {
-        let mut run = Rollback::new().await;
-        run.store(DAN, "member_join", -3000).await;
-        // The restored database has this older erasure. The later one must replace it.
-        erase(&run.live, ANN).await;
-        run.ticket("801", ANN, None).await;
-        run.back_up().await;
-        run.messages(ANN, -40).await;
-        run.messages(BEN, -900).await;
-        run.store(CAT, "first_voice_session", -600).await;
-        run.messages(DAN, -30).await;
-        run.ticket("802", BEN, None).await;
-        run.ticket("803", DAN, Some(ANN)).await;
-        run.ticket("804", DAN, None).await;
-        let stale = run.export().await;
-        for member in [ANN, BEN, CAT] {
-            erase(&run.live, member).await;
-            assert_eq!(about(&run.live, member).await, BTreeMap::new());
-        }
-        let last = run.export().await;
+        run.start_again(&mut restored).await;
 
         // Nothing in the restored database shows an erasure until `last` comes.
         let mut known = false;
@@ -302,8 +354,9 @@ async fn an_erased_member_stays_erased_in_any_order_of_files() {
                 problems.push(format!("{case}: nothing was reported"));
             }
         }
-        run.close().await;
     }
+    restored.close().await.unwrap();
+    run.close().await;
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -311,25 +364,27 @@ async fn an_erased_member_stays_erased_in_any_order_of_files() {
 #[tokio::test]
 async fn an_opted_out_member_stays_out_in_any_order_of_files() {
     let mut problems = Vec::new();
+    let mut run = Rollback::new().await;
+    for member in [ANN, CAT, DAN] {
+        run.store(member, "member_join", -3000).await;
+    }
+    run.back_up().await;
+    for member in [ANN, CAT, DAN] {
+        run.messages(member, -40).await;
+    }
+    run.messages(BEN, -900).await;
+    run.ticket("801", ANN, None).await;
+    let stale = run.export().await;
+    let live = CutoverDb::from_pool(run.live.pool().clone());
+    for member in [ANN, BEN, CAT] {
+        opt_out_member(&live, GUILD, member, "test").await.unwrap();
+    }
+    assert!(opt_back_in(&live, GUILD, CAT).await.unwrap());
+    run.store(CAT, "first_message", -10).await;
+    let last = run.export().await;
+    let mut restored = run.target.copy().await.unwrap();
     for order in ORDERS {
-        let mut run = Rollback::new().await;
-        for member in [ANN, CAT, DAN] {
-            run.store(member, "member_join", -3000).await;
-        }
-        run.back_up().await;
-        for member in [ANN, CAT, DAN] {
-            run.messages(member, -40).await;
-        }
-        run.messages(BEN, -900).await;
-        run.ticket("801", ANN, None).await;
-        let stale = run.export().await;
-        let live = CutoverDb::from_pool(run.live.pool().clone());
-        for member in [ANN, BEN, CAT] {
-            opt_out_member(&live, GUILD, member, "test").await.unwrap();
-        }
-        assert!(opt_back_in(&live, GUILD, CAT).await.unwrap());
-        run.store(CAT, "first_message", -10).await;
-        let last = run.export().await;
+        run.start_again(&mut restored).await;
 
         let mut known = false;
         for (n, step) in order.iter().enumerate() {
@@ -353,8 +408,9 @@ async fn an_opted_out_member_stays_out_in_any_order_of_files() {
                 }
             }
         }
-        run.close().await;
     }
+    restored.close().await.unwrap();
+    run.close().await;
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -365,6 +421,23 @@ async fn an_opted_out_member_stays_out_in_any_order_of_files() {
 #[tokio::test]
 async fn a_member_who_came_back_has_only_the_new_rows() {
     let mut problems = Vec::new();
+    let mut run = Rollback::new().await;
+    run.store(ANN, "member_join", -3000).await;
+    run.store(ANN, "first_message", -2900).await;
+    run.back_up().await;
+    let (mut files, mut states) = (Vec::new(), Vec::new());
+    for round in 0..3 {
+        if round > 0 {
+            erase(&run.live, ANN).await;
+            run.store(ANN, "member_join", -60 + round).await;
+            run.messages(ANN, -50 + round).await;
+        }
+        // Late: from before the erasure, but it arrived after it.
+        run.store(ANN, "first_voice_session", -100 + round).await;
+        files.push(run.export().await);
+        states.push(about(&run.live, ANN).await);
+    }
+    let mut restored = run.target.copy().await.unwrap();
     for order in [
         [0, 1, 2],
         [0, 2, 1],
@@ -373,22 +446,7 @@ async fn a_member_who_came_back_has_only_the_new_rows() {
         [2, 0, 1],
         [2, 1, 0],
     ] {
-        let mut run = Rollback::new().await;
-        run.store(ANN, "member_join", -3000).await;
-        run.store(ANN, "first_message", -2900).await;
-        run.back_up().await;
-        let (mut files, mut states) = (Vec::new(), Vec::new());
-        for round in 0..3 {
-            if round > 0 {
-                erase(&run.live, ANN).await;
-                run.store(ANN, "member_join", -60 + round).await;
-                run.messages(ANN, -50 + round).await;
-            }
-            // Late: from before the erasure, but it arrived after it.
-            run.store(ANN, "first_voice_session", -100 + round).await;
-            files.push(run.export().await);
-            states.push(about(&run.live, ANN).await);
-        }
+        run.start_again(&mut restored).await;
         let mut newest = 0;
         for (n, &file) in order.iter().chain(&[2, 2]).enumerate() {
             newest = newest.max(file);
@@ -402,8 +460,9 @@ async fn a_member_who_came_back_has_only_the_new_rows() {
                 ));
             }
         }
-        run.close().await;
     }
+    restored.close().await.unwrap();
+    run.close().await;
     assert!(
         problems.is_empty(),
         "{} of 30: {problems:#?}",
@@ -609,21 +668,7 @@ async fn bot_runs(db: &TestDatabase, member: &str, ticket_id: &str) {
 
 /// The whole database, to show that nothing at all has changed.
 async fn everything(db: &TestDatabase) -> BTreeMap<String, Vec<String>> {
-    let mut all = BTreeMap::new();
-    let tables: Vec<String> =
-        sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'")
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
-    for table in tables {
-        let sql = format!("SELECT to_jsonb(t)::text FROM \"{table}\" AS t ORDER BY 1");
-        let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
-        all.insert(table, rows);
-    }
-    all
+    rows_with(db, &all_tables(db).await, "", "").await
 }
 
 /// If the rows differ, how many there are and should be.
@@ -863,20 +908,22 @@ async fn an_old_row_alone_does_not_show_a_second_restore() {
 #[tokio::test]
 async fn an_import_after_the_bot_ran_is_refused_as_a_whole() {
     for removal in REMOVALS {
+        let mut run = Rollback::new().await;
+        for member in [ANN, BEN] {
+            run.store(member, "member_join", -3000).await;
+            award(&run.live, member, -2900).await;
+        }
+        checkpoint(&run.live).await;
+        run.back_up().await;
+        run.messages(DAN, -40).await;
+        remove(&run.live, ANN, removal).await;
+        run.messages(ANN, -5).await;
+        checkpoint(&run.live).await;
+        let file = run.export().await;
+        let mut restored = run.target.copy().await.unwrap();
         for only_late in [false, true] {
             let case = format!("{removal:?}, only a late message: {only_late}");
-            let mut run = Rollback::new().await;
-            for member in [ANN, BEN] {
-                run.store(member, "member_join", -3000).await;
-                award(&run.live, member, -2900).await;
-            }
-            checkpoint(&run.live).await;
-            run.back_up().await;
-            run.messages(DAN, -40).await;
-            remove(&run.live, ANN, removal).await;
-            run.messages(ANN, -5).await;
-            checkpoint(&run.live).await;
-            let file = run.export().await;
+            run.start_again(&mut restored).await;
 
             // Ben is not removed, and Ann may only have something old. The new rows get
             // ids that the file does not have. If they are the same, the import keeps
@@ -923,8 +970,9 @@ async fn an_import_after_the_bot_ran_is_refused_as_a_whole() {
                 .unwrap();
             run.import(&file).await;
             assert_eq!(about(&run.target, ANN).await, about(&run.live, ANN).await);
-            run.close().await;
         }
+        restored.close().await.unwrap();
+        run.close().await;
     }
 }
 
@@ -1095,6 +1143,9 @@ async fn as_on_live(run: &Rollback, case: &str) -> Vec<String> {
 #[tokio::test]
 async fn an_opt_in_after_the_backup_is_kept_in_any_order_of_files() {
     let mut problems = Vec::new();
+    let (mut run, stale) = opted_out_during_the_backup(true).await;
+    let last = run.export().await;
+    let mut restored = run.target.copy().await.unwrap();
     for order in [
         &["last", "last"][..],
         &["stale", "last", "last"],
@@ -1102,8 +1153,7 @@ async fn an_opt_in_after_the_backup_is_kept_in_any_order_of_files() {
         &["last", "restore", "last", "stale"],
         &["stale", "restore", "last"],
     ] {
-        let (run, stale) = opted_out_during_the_backup(true).await;
-        let last = run.export().await;
+        run.start_again(&mut restored).await;
         let mut known = false;
         for (n, step) in order.iter().enumerate() {
             match *step {
@@ -1125,8 +1175,9 @@ async fn an_opt_in_after_the_backup_is_kept_in_any_order_of_files() {
             }
         }
         assert!(is_opted_out(&target, OTHER_GUILD, ANN).await.unwrap());
-        run.close().await;
     }
+    restored.close().await.unwrap();
+    run.close().await;
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -1136,6 +1187,11 @@ async fn an_opt_in_after_the_backup_is_kept_in_any_order_of_files() {
 #[tokio::test]
 async fn a_newer_opt_out_is_never_undone() {
     let mut problems = Vec::new();
+    let (mut run, stale) = opted_out_during_the_backup(true).await;
+    let last = run.export().await;
+    opt_out(&run.live, GUILD, ANN).await;
+    let newest = run.export().await;
+    let mut restored = run.target.copy().await.unwrap();
     for order in [
         &["in", "out"][..],
         &["out", "in"],
@@ -1145,10 +1201,7 @@ async fn a_newer_opt_out_is_never_undone() {
         &["here", "in", "stale"],
         &["others", "out", "in"],
     ] {
-        let (run, stale) = opted_out_during_the_backup(true).await;
-        let last = run.export().await;
-        opt_out(&run.live, GUILD, ANN).await;
-        let newest = run.export().await;
+        run.start_again(&mut restored).await;
         let mut out = false;
         for (n, step) in order.iter().enumerate() {
             let outcome = match *step {
@@ -1187,8 +1240,9 @@ async fn a_newer_opt_out_is_never_undone() {
                 problems.push(format!("{order:?}, step {}: Ann is not named", n + 1));
             }
         }
-        run.close().await;
     }
+    restored.close().await.unwrap();
+    run.close().await;
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -1402,7 +1456,8 @@ async fn a_backup_without_a_saved_position_is_no_sign_of_a_bot() {
 /// a bot ran here, and Ann stays opted in. A position that has moved since does show it.
 #[tokio::test]
 async fn a_position_from_a_part_of_the_file_is_no_sign_of_a_bot() {
-    let (run, _) = opted_out_during_the_backup(false).await;
+    let (mut run, _) = opted_out_during_the_backup(false).await;
+    let mut restored = run.target.copy().await.unwrap();
     for session in ["first", "second"] {
         let bot = GatewaySessionStore::new(run.live.pool().clone(), GUILD.into(), 0);
         let mut saved = bot.load_for_boot().await.unwrap().0.unwrap();
@@ -1421,7 +1476,7 @@ async fn a_position_from_a_part_of_the_file_is_no_sign_of_a_bot() {
     for cut in 0..=lines.len() {
         let case = format!("{cut} of {} lines", lines.len());
         for bot_ran in [false, true] {
-            run.restore().await;
+            run.start_again(&mut restored).await;
             run.import(&lines[..cut].join("\n")).await;
             let there: i64 = sqlx::query_scalar(positions)
                 .fetch_one(run.target.pool())
@@ -1447,6 +1502,7 @@ async fn a_position_from_a_part_of_the_file_is_no_sign_of_a_bot() {
     }
     assert!(brought > 0, "no part has brought a position");
     assert!(problems.is_empty(), "{}: {problems:#?}", problems.len());
+    restored.close().await.unwrap();
     run.close().await;
 }
 
@@ -1547,18 +1603,20 @@ async fn draws(db: &TestDatabase) -> Vec<String> {
 async fn an_erased_winner_does_not_come_back_in_the_draws_of_others() {
     let mut problems = Vec::new();
     for removal in REMOVALS {
+        let mut run = Rollback::new().await;
+        run.store(BEN, "member_join", -3000).await;
+        draw(&run.live, "before", DAN, &[ANN, BEN, DAN], None).await;
+        draw(&run.live, "reroll before", DAN, &[DAN], Some(ANN)).await;
+        run.back_up().await;
+        let stale = run.export().await;
+        for member in [ANN, BEN] {
+            remove(&run.live, member, removal).await;
+        }
+        let last = run.export().await;
+        let mut restored = run.target.copy().await.unwrap();
         for order in ORDERS {
             let case = format!("{removal:?}, {order:?}");
-            let mut run = Rollback::new().await;
-            run.store(BEN, "member_join", -3000).await;
-            draw(&run.live, "before", DAN, &[ANN, BEN, DAN], None).await;
-            draw(&run.live, "reroll before", DAN, &[DAN], Some(ANN)).await;
-            run.back_up().await;
-            let stale = run.export().await;
-            for member in [ANN, BEN] {
-                remove(&run.live, member, removal).await;
-            }
-            let last = run.export().await;
+            run.start_again(&mut restored).await;
             for (n, step) in order.iter().enumerate() {
                 let outcome = match *step {
                     "restore" => {
@@ -1577,8 +1635,9 @@ async fn an_erased_winner_does_not_come_back_in_the_draws_of_others() {
             if there != live {
                 problems.push(format!("{case}: {there:?}, live {live:?}"));
             }
-            run.close().await;
         }
+        restored.close().await.unwrap();
+        run.close().await;
     }
     assert!(problems.is_empty(), "{problems:#?}");
 }
@@ -1621,26 +1680,28 @@ async fn bans(db: &TestDatabase) -> Vec<String> {
 async fn what_staff_wrote_about_a_temporary_ban_does_not_come_back() {
     let mut problems = Vec::new();
     for removal in [Removal::Operator, Removal::OwnRequest] {
+        let mut run = Rollback::new().await;
+        temporary_ban(&run.live, ANN, "before").await;
+        temporary_ban(&run.live, CAT, "aside").await;
+        sqlx::query(
+            "UPDATE moderation_scheduled_unbans SET state = 'quarantined' WHERE user_id = $1",
+        )
+        .bind(CAT)
+        .execute(run.live.pool())
+        .await
+        .unwrap();
+        temporary_ban(&run.live, DAN, "dan").await;
+        run.back_up().await;
+        temporary_ban(&run.live, BEN, "after").await;
+        let stale = run.export().await;
+        for member in [ANN, BEN, CAT] {
+            remove(&run.live, member, removal).await;
+        }
+        let last = run.export().await;
+        let mut restored = run.target.copy().await.unwrap();
         // A database with moderation history does not take a second restore.
         for order in ORDERS.iter().filter(|order| !order.contains(&"restore")) {
-            let mut run = Rollback::new().await;
-            temporary_ban(&run.live, ANN, "before").await;
-            temporary_ban(&run.live, CAT, "aside").await;
-            sqlx::query(
-                "UPDATE moderation_scheduled_unbans SET state = 'quarantined' WHERE user_id = $1",
-            )
-            .bind(CAT)
-            .execute(run.live.pool())
-            .await
-            .unwrap();
-            temporary_ban(&run.live, DAN, "dan").await;
-            run.back_up().await;
-            temporary_ban(&run.live, BEN, "after").await;
-            let stale = run.export().await;
-            for member in [ANN, BEN, CAT] {
-                remove(&run.live, member, removal).await;
-            }
-            let last = run.export().await;
+            run.start_again(&mut restored).await;
             let mut known = false;
             for (n, step) in order.iter().enumerate() {
                 let is_last = *step == "last";
@@ -1665,8 +1726,9 @@ async fn what_staff_wrote_about_a_temporary_ban_does_not_come_back() {
                     ));
                 }
             }
-            run.close().await;
         }
+        restored.close().await.unwrap();
+        run.close().await;
     }
     assert!(problems.is_empty(), "{problems:#?}");
 }
@@ -1749,6 +1811,7 @@ async fn a_ban_from_after_the_erasure_outlasts_what_the_erasure_kept() {
 #[tokio::test]
 async fn an_export_with_many_opt_outs_can_be_imported() {
     let mut run = Rollback::new().await;
+    let mut fill = without_hurry(run.live.pool()).await;
     sqlx::query(
         "WITH held AS (
              INSERT INTO privacy_opt_outs
@@ -1758,9 +1821,10 @@ async fn an_export_with_many_opt_outs_can_be_imported() {
          SELECT guild_id, member_id, 'member:self-serve', opted_out_at FROM held",
     )
     .bind(GUILD)
-    .execute(run.live.pool())
+    .execute(&mut *fill)
     .await
     .unwrap();
+    fill.commit().await.unwrap();
     run.back_up().await;
     let file = run.export().await;
     assert_eq!(file.lines().count(), 24_000);
@@ -1783,6 +1847,7 @@ async fn an_export_with_many_opt_outs_can_be_imported() {
 async fn an_export_that_no_import_would_take_is_refused() {
     let mut run = Rollback::new().await;
     run.back_up().await;
+    let mut fill = without_hurry(run.live.pool()).await;
     sqlx::query(
         "INSERT INTO events (guild_id, member_id, event_type, occurred_at, source, idempotency_key, metadata)
          SELECT $1, 300000000000000000 + n, 'first_message', '2026-01-01T00:00:00.000Z', 'test',
@@ -1790,9 +1855,10 @@ async fn an_export_that_no_import_would_take_is_refused() {
          FROM generate_series(1, 45000) AS n",
     )
     .bind(GUILD)
-    .execute(run.live.pool())
+    .execute(&mut *fill)
     .await
     .unwrap();
+    fill.commit().await.unwrap();
     let path = run.backup.with_extension("export");
     let args = ["--since", &run.cut, "--export", path.to_str().unwrap()];
     let output = program(&run.live, &args).await;
@@ -1850,13 +1916,15 @@ async fn an_export_with_many_removals_finishes_in_time() {
     let receipts = "INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor, opted_out_at)
          SELECT $1, 300000000000000000 + n * 100, 'member:self-serve', clock_timestamp()
          FROM generate_series(1, 200) AS n";
+    let mut fill = without_hurry(run.live.pool()).await;
     for sql in [events, receipts] {
         sqlx::query(sql)
             .bind(GUILD)
-            .execute(run.live.pool())
+            .execute(&mut *fill)
             .await
             .unwrap();
     }
+    fill.commit().await.unwrap();
     run.cut = "2026-06-01T00:00:00Z".to_owned();
     let rows = parse_import(&run.export_with(&[]).await).unwrap();
     let events = rows.iter().filter(|row| row.table == "events");
@@ -1871,15 +1939,7 @@ async fn an_export_with_many_removals_finishes_in_time() {
 /// Every row of these tables, without the last activity of a member row. An import
 /// never changes that in a row that is already there.
 async fn rows_of(db: &TestDatabase, tables: &BTreeSet<String>) -> BTreeMap<String, Vec<String>> {
-    let mut found = BTreeMap::new();
-    for table in tables {
-        let sql = format!(
-            "SELECT (to_jsonb(t) - 'last_active_at')::text FROM \"{table}\" AS t ORDER BY 1"
-        );
-        let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(sql));
-        found.insert(table.clone(), rows.fetch_all(db.pool()).await.unwrap());
-    }
-    found
+    rows_with(db, tables, "", "last_active_at").await
 }
 
 /// Dump the restored database and put it back, as somebody does who moves it.
@@ -1897,6 +1957,7 @@ async fn move_target(run: &Rollback) {
 #[tokio::test]
 async fn an_opt_out_that_was_asked_for_again_is_never_undone() {
     let mut problems = Vec::new();
+    let (mut setup, _) = opted_out_during_the_backup(true).await;
     for by_operator in [true, false] {
         for case in [
             "no bot",
@@ -1914,7 +1975,7 @@ async fn an_opt_out_that_was_asked_for_again_is_never_undone() {
             let (moved, live_went_on) = (has("moved"), has("live went on"));
             let (no_backup_file, another) = (has("no backup file"), has("another opt-out there"));
             let case = format!("{case}, by an operator: {by_operator}");
-            let (run, _) = opted_out_during_the_backup(true).await;
+            let run = setup.copy().await;
             if case.starts_with("clock behind") {
                 // The live server was an hour ahead, so the receipts are from later on.
                 for db in [&run.live, &run.target] {
@@ -2026,6 +2087,7 @@ async fn an_opt_out_that_was_asked_for_again_is_never_undone() {
             run.close().await;
         }
     }
+    setup.close().await;
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -2131,27 +2193,29 @@ async fn an_opt_out_that_is_asked_for_during_the_import_lasts() {
 async fn an_opt_in_after_a_repeated_opt_out_is_kept() {
     let mut problems = Vec::new();
     for before_backup in [2, 1, 0] {
+        let mut run = Rollback::new().await;
+        for member in [ANN, BEN] {
+            run.store(member, "member_join", -3000).await;
+            for _ in 0..before_backup {
+                opt_out(&run.live, GUILD, member).await;
+            }
+        }
+        run.back_up().await;
+        for member in [ANN, BEN] {
+            for _ in before_backup..2 {
+                opt_out(&run.live, GUILD, member).await;
+            }
+        }
+        let stale = run.export().await;
+        opt_in(&run.live, ANN).await;
+        run.store(ANN, "first_message", -20).await;
+        // The bot saves its position with the event that it gets for the opt-in.
+        checkpoint(&run.live).await;
+        let last = run.export().await;
+        let mut restored = run.target.copy().await.unwrap();
         for moved in [true, false] {
             let case = format!("asked {before_backup} times before the backup, moved: {moved}");
-            let mut run = Rollback::new().await;
-            for member in [ANN, BEN] {
-                run.store(member, "member_join", -3000).await;
-                for _ in 0..before_backup {
-                    opt_out(&run.live, GUILD, member).await;
-                }
-            }
-            run.back_up().await;
-            for member in [ANN, BEN] {
-                for _ in before_backup..2 {
-                    opt_out(&run.live, GUILD, member).await;
-                }
-            }
-            let stale = run.export().await;
-            opt_in(&run.live, ANN).await;
-            run.store(ANN, "first_message", -20).await;
-            // The bot saves its position with the event that it gets for the opt-in.
-            checkpoint(&run.live).await;
-            let last = run.export().await;
+            run.start_again(&mut restored).await;
             for (n, file) in [&stale, &last, &last].into_iter().enumerate() {
                 if moved {
                     move_target(&run).await;
@@ -2171,8 +2235,9 @@ async fn an_opt_in_after_a_repeated_opt_out_is_kept() {
             }
             let (ann, live) = tokio::join!(about(&run.target, ANN), about(&run.live, ANN));
             problems.extend(difference(&format!("{case}: Ann"), &ann, &live));
-            run.close().await;
         }
+        restored.close().await.unwrap();
+        run.close().await;
     }
     assert!(problems.is_empty(), "{problems:#?}");
 }
@@ -2221,7 +2286,8 @@ async fn removed_and_back() -> (Rollback, String, String) {
 /// lines. If `stale_too`, the older file comes between the two. The end is always the
 /// live database, and whoever is out there is not captured here.
 async fn every_cut(turn_round: bool, stale_too: bool) -> Vec<String> {
-    let (run, stale, last) = removed_and_back().await;
+    let (mut run, stale, last) = removed_and_back().await;
+    let mut restored = run.target.copy().await.unwrap();
     let mut lines: Vec<&str> = last.lines().collect();
     if turn_round {
         lines.reverse();
@@ -2232,13 +2298,7 @@ async fn every_cut(turn_round: bool, stale_too: bool) -> Vec<String> {
     let mut problems = Vec::new();
     for cut in 0..=lines.len() {
         let case = format!("{cut} of {} lines", lines.len());
-        run.restore().await;
-        sqlx::raw_sql(
-            "TRUNCATE steam_member_erasure_fences, music_member_erasure_fences, gateway_sessions",
-        )
-        .execute(run.target.pool())
-        .await
-        .unwrap();
+        run.start_again(&mut restored).await;
         run.import(&lines[..cut].join("\n")).await;
         if stale_too {
             run.import(&stale).await;
@@ -2262,6 +2322,7 @@ async fn every_cut(turn_round: bool, stale_too: bool) -> Vec<String> {
             }
         }
     }
+    restored.close().await.unwrap();
     run.close().await;
     problems
 }
@@ -2292,7 +2353,8 @@ async fn the_last_lines_of_a_file_do_not_spoil_the_whole_one() {
 /// comes after the part or came before it.
 #[tokio::test]
 async fn a_part_of_a_newer_file_is_newer_than_an_older_one() {
-    let (run, _) = opted_out_during_the_backup(true).await;
+    let (mut run, _) = opted_out_during_the_backup(true).await;
+    let mut restored = run.target.copy().await.unwrap();
     let last = run.export().await;
     opt_out(&run.live, GUILD, ANN).await;
     let newest = run.export().await;
@@ -2307,13 +2369,13 @@ async fn a_part_of_a_newer_file_is_newer_than_an_older_one() {
         lines.iter().copied().filter(|line| shows_it(line)).count(),
         2
     );
-    let target = CutoverDb::from_pool(run.target.pool().clone());
     let mut problems = Vec::new();
     for cut in 0..=lines.len() {
         let part = lines[..cut].join("\n");
         let shown = lines[..cut].iter().copied().any(|line| shows_it(&line));
         for files in [[&part, &last], [&last, &part]] {
-            run.restore().await;
+            run.start_again(&mut restored).await;
+            let target = CutoverDb::from_pool(run.target.pool().clone());
             for file in files {
                 run.import(file).await;
             }
@@ -2336,6 +2398,7 @@ async fn a_part_of_a_newer_file_is_newer_than_an_older_one() {
             }
         }
     }
+    restored.close().await.unwrap();
     run.close().await;
     assert!(problems.is_empty(), "{problems:#?}");
 }
