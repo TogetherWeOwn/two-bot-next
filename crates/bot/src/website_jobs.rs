@@ -14,9 +14,11 @@ use two_bot_core::{
     build_community_snapshot, build_counter_reading,
     database_tls::{self, TlsPolicy},
     diagnose_rank_roles, match_rank_roles, normalize_events, now_iso, read_raid_windows,
-    replace_events, write_counter, write_rank_snapshot, Config, JobGate, RankKey, RankRole,
-    RankRungProblem, RawScheduledEvent, RosterMember, ScheduledEventsSkip, WebsiteStoreError,
-    LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
+    replace_events,
+    website_store::write_rank_snapshot_at,
+    write_counter, Config, JobGate, RankKey, RankRole, RankRungProblem, RawScheduledEvent,
+    RosterMember, ScheduledEventsSkip, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS,
+    RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
 };
 use two_bot_discord::executor::ActionExecutor;
 use two_bot_discord::internal_events::canonical_snowflake;
@@ -156,23 +158,30 @@ fn website_tick_schedules(roster_sample: u64) -> [(Kind, Duration, Duration); 3]
     ]
 }
 
-/// While no member change is signalled, a scanned roster is reused for this
-/// long, then the counter reconciles with one scan: at most 96 scans a day.
+/// While the gateway delivers no member events, a scanned roster is reused only
+/// this long: enough for the rank tick right behind the counter to share it.
+const MAX_SHARED_ROSTER_AGE: Duration = Duration::from_secs(10);
+
+/// While member events flow and no change is signalled, a scanned roster is
+/// reused for this long, then the counter reconciles with one scan: at most 96
+/// scans a day.
 pub(crate) const ROSTER_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// The roster one tick read; `generation` was read before its first request.
 pub(crate) struct CounterRoster {
     pub(crate) guild: String,
     pub(crate) started_at: Instant,
+    /// Ordering stamp for ranks. Reusing the roster must not advance it.
+    pub(crate) observed_at: String,
     pub(crate) generation: u64,
     pub(crate) members: Vec<RosterMember>,
 }
 
 impl CounterRoster {
-    fn is_current(&self, guild: &str, now: Instant, generation: u64) -> bool {
+    fn is_current(&self, guild: &str, now: Instant, generation: u64, max_age: Duration) -> bool {
         self.guild == guild
             && self.generation == generation
-            && now.saturating_duration_since(self.started_at) < ROSTER_RECONCILE_INTERVAL
+            && now.saturating_duration_since(self.started_at) < max_age
     }
 }
 
@@ -198,14 +207,14 @@ impl ObservationLane {
 #[cfg(test)]
 impl Default for ObservationLane {
     fn default() -> Self {
-        Self::with_watch(None, Box::leak(Box::new(RosterWatch::default())))
+        Self::with_watch(None, RosterWatch::leaked_live())
     }
 }
 
 /// Page the roster, stamping the watch generation first so a member change
 /// during the scan leaves the result stale. `None`: truncated at the budget.
 async fn scan_roster(
-    kind: Kind,
+    rank_started_at: Option<String>,
     rest: &ActionExecutor,
     guild: &str,
     lane: &ObservationLane,
@@ -216,14 +225,17 @@ async fn scan_roster(
         RosterScan::Complete(members) => Ok(Some(CounterRoster {
             guild: guild.to_owned(),
             started_at,
+            // A counter hands off its completed scan. A rank tick owns its
+            // observation from before its first read.
+            observed_at: rank_started_at.unwrap_or_else(now_iso),
             generation,
             members,
         })),
         RosterScan::Truncated => {
-            let job = if matches!(kind, Kind::Counter) {
-                "counter"
-            } else {
+            let job = if rank_started_at.is_some() {
                 "rank"
+            } else {
+                "counter"
             };
             tracing::warn!(
                 job,
@@ -257,6 +269,7 @@ impl Context {
                 )
                 .await
                 .map_err(|_| ErrorClass::Database)?;
+                two_bot_core::database_pool::release_idle(db.pool(), 0);
                 Ok(db.pool().clone())
             })
             .await
@@ -405,9 +418,12 @@ pub async fn serve(
     let mut parked = Vec::new();
     let activation = BootActivation::from_config(config);
     if let Ok((token, url, guild)) = crate::gateway_prerequisites(config) {
-        registered.push(crate::settings_jobs::job(url));
+        registered.push(crate::settings_jobs::job_on(url, gateway.database.clone()));
         let rest = admission_pool(url).and_then(|pool| {
-            governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool)
+            let executor =
+                governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool.clone())?;
+            two_bot_core::database_pool::release_idle(&pool, 0);
+            Ok(executor)
         });
         match rest {
             Ok(rest) => {
@@ -500,6 +516,10 @@ pub async fn serve(
     }
 
     let member_count_cache = voice_cache.clone();
+    registered.extend(crate::retention_unqueued::register(
+        config,
+        Arc::clone(&membership),
+    ));
     if let RetentionRegistration::Active(job, heat) = retention_registration(config, membership) {
         if let Some((pool, guild)) = heat {
             registered.push(heat::job(pool, guild, voice_cache, gateway.gateway.clone()));
@@ -589,6 +609,7 @@ fn retention_registration(
     };
     match crate::retention_jobs::pool_from_url(&url) {
         Ok(pool) => {
+            two_bot_core::database_pool::release_idle(&pool, 0);
             let heat = match (mode, crate::gateway_prerequisites(config)) {
                 (two_bot_cutover::retention::RetentionMode::Execute, Ok((_, _, guild))) => {
                     Some((pool.clone(), guild))
@@ -646,6 +667,7 @@ async fn registered_statuses(
         crate::event_social::NAME,
         crate::retention_alerts::NAME,
         crate::member_count::NAME,
+        crate::retention_unqueued::NAME,
     ] {
         if registered.iter().any(|job| job.name == name) {
             names.push(name);
@@ -1149,6 +1171,7 @@ async fn snapshot_once(
         return Ok(());
     }
     let previous = lane.take();
+    let rank_started_at = matches!(kind, Kind::Rank).then(now_iso);
     let Some(windows) = read_raid_windows(pool, guild)
         .await
         .map_err(|_| ErrorClass::Database)?
@@ -1166,12 +1189,17 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    let current_generation = observation.watch.generation();
+    let max_age = if observation.watch.is_live() {
+        ROSTER_RECONCILE_INTERVAL
+    } else {
+        MAX_SHARED_ROSTER_AGE
+    };
+    let generation = observation.watch.generation();
     let observed = match previous {
-        Some(previous) if previous.is_current(guild, Instant::now(), current_generation) => {
+        Some(previous) if previous.is_current(guild, Instant::now(), generation, max_age) => {
             previous
         }
-        _ => match scan_roster(kind, rest, guild, observation).await? {
+        _ => match scan_roster(rank_started_at, rest, guild, observation).await? {
             Some(scanned) => scanned,
             None => return Ok(()),
         },
@@ -1199,12 +1227,19 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    write_rank_snapshot(pool, guild, &now_iso(), &snapshot)
-        .await
-        .map_err(|error| match error {
-            WebsiteStoreError::Invariant { .. } => ErrorClass::Configuration,
-            _ => ErrorClass::Database,
-        })?;
-    *lane = Some(observed);
-    Ok(())
+    match write_rank_snapshot_at(pool, guild, &observed.observed_at, &now_iso(), &snapshot).await {
+        Ok(()) => {
+            *lane = Some(observed);
+            Ok(())
+        }
+        Err(WebsiteStoreError::Stale) => {
+            tracing::warn!(
+                job = "rank",
+                "a newer snapshot is already published; publication skipped"
+            );
+            Ok(())
+        }
+        Err(WebsiteStoreError::Invariant { .. }) => Err(ErrorClass::Configuration),
+        Err(WebsiteStoreError::Db(_)) => Err(ErrorClass::Database),
+    }
 }

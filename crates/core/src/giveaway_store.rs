@@ -344,8 +344,10 @@ macro_rules! too_late {
 /// `SKIP LOCKED` lets a second ticker take another row instead of blocking.
 /// Due means `open` with `ends_at <= now`, unclaimed or holding an expired
 /// lease (`claimed_at <= reclaim_before`); the claim stamps a fresh token
-/// and `claimed_at = now`. Returns the leased row, or `None` when nothing is
-/// due. Giveaways of [`count_overdue_giveaways`] are not due.
+/// and `claimed_at = now`. An expired lease before the deadline, or on a
+/// `paused` giveaway, is a `/giveaway end` that a restart stopped, so that is
+/// due too. Returns the leased row, or `None` when nothing is due. Giveaways of
+/// [`count_overdue_giveaways`] are not due.
 pub async fn claim_due_giveaway(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -356,10 +358,15 @@ pub async fn claim_due_giveaway(
     sqlx::query_as::<_, GiveawayRow>(concat!(
         "WITH due AS (
            SELECT guild_id, id FROM giveaways
-            WHERE guild_id = $1 AND status = 'open' AND ends_at <= $2
-              AND ends_at > ",
+            WHERE guild_id = $1
+              AND CASE WHEN status = 'open' AND ends_at <= $2
+                       THEN ends_at > ",
         too_late!(),
         " AND (claim_token IS NULL OR claimed_at <= $3)
+                       ELSE status IN ('open', 'paused') AND claimed_at <= $3
+                            AND claimed_at > ",
+        too_late!(),
+        " END
             ORDER BY ends_at, id
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -367,7 +374,7 @@ pub async fn claim_due_giveaway(
          UPDATE giveaways
             SET claim_token = $4, claimed_at = $2, updated_at = $2
           WHERE (guild_id, id) IN (SELECT guild_id, id FROM due)
-            AND status = 'open' AND ends_at <= $2
+            AND status IN ('open', 'paused')
          RETURNING guild_id, id, prize, channel_id, message_id, created_by,
                    winners_count, ends_at, status, requirements_json, max_entries,
                    draw_nonce, claim_token, claimed_at, paused_at, announced_at, created_at,
@@ -708,8 +715,8 @@ pub async fn insert_reroll_draw(
     Ok(draw)
 }
 
-/// List every draw row of a giveaway in round order. Rerolls append rows;
-/// the first draw row is never updated.
+/// List every draw row of a giveaway in round order. Rerolls append rows and
+/// change none. Only a member erasure changes one: it writes zeros over that member.
 pub async fn get_draws(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -867,12 +874,16 @@ pub async fn count_held_announcements(
 /// Take the right to send the next winners post of `draw`, and save that
 /// Discord may have it from now on. Returns its index, or `None` when another
 /// process is sending it, sending it again could repeat it, or nothing is owed.
+///
+/// Also returns the winners that are saved now. An erasure can have taken one out
+/// after `draw` was read, so only these may be named. Both lock `giveaways`, so an
+/// erasure is either visible here or comes after this claim.
 pub async fn claim_winners_post(
     pool: &Pool<Postgres>,
     draw: &GiveawayDrawRow,
     now: OffsetDateTime,
-) -> Result<Option<usize>, sqlx::Error> {
-    let post: Option<i32> = sqlx::query_scalar(concat!(
+) -> Result<Option<(usize, serde_json::Value)>, sqlx::Error> {
+    let post: Option<(i32, serde_json::Value)> = sqlx::query_as(concat!(
         "UPDATE giveaways g
             SET claim_token = COALESCE(g.claim_token, $5),
                 claimed_at = COALESCE(g.claimed_at, $2), updated_at = $2
@@ -881,7 +892,7 @@ pub async fn claim_winners_post(
             AND d.guild_id = g.guild_id AND d.giveaway_id = g.id AND d.draw_no = $4
             AND ",
         may_send!(),
-        " RETURNING split_part(g.claim_token, ':', 3)::int"
+        " RETURNING split_part(g.claim_token, ':', 3)::int, d.winner_ids"
     ))
     .bind(&draw.guild_id)
     .bind(now)
@@ -890,7 +901,7 @@ pub async fn claim_winners_post(
     .bind(announcement(draw.draw_no, 0))
     .fetch_optional(pool)
     .await?;
-    Ok(post.and_then(|post| usize::try_from(post).ok()))
+    Ok(post.and_then(|(post, winners)| Some((usize::try_from(post).ok()?, winners))))
 }
 
 /// Discord has winners post `post`: move on to the next one, or record the
@@ -1035,6 +1046,21 @@ pub async fn admit_entry(
     standing: &crate::giveaway::MemberStanding,
     now: OffsetDateTime,
 ) -> Result<EntryAdmission, sqlx::Error> {
+    admit_entry_at(pool, guild_id, id, user_id, standing, now, now).await
+}
+
+/// Like [`admit_entry`], but checks the giveaway deadline against `clicked_at`
+/// while keeping processing time `now` for the rolling write budget and stored
+/// `entered_at`.
+pub async fn admit_entry_at(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    id: &str,
+    user_id: &str,
+    standing: &crate::giveaway::MemberStanding,
+    clicked_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Result<EntryAdmission, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let row: Option<GiveawayRow> =
         sqlx::query_as("SELECT * FROM giveaways WHERE guild_id = $1 AND id = $2 FOR UPDATE")
@@ -1043,13 +1069,15 @@ pub async fn admit_entry(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Closed);
     };
     if row.status != "open"
-        || row.ends_at <= now
+        || row.ends_at <= clicked_at
         || row.claim_token.is_some()
         || row.message_id == "pending"
     {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Closed);
     }
     // Role ids originate as typed, nonzero Discord Role options. Deserialize
@@ -1064,16 +1092,19 @@ pub async fn admit_entry(
             .iter()
             .any(|id| id.parse::<u64>().is_err() || id == "0")
     {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Ineligible);
     }
     if crate::giveaway::adjudicate_eligibility(&requirements, standing)
         != crate::giveaway::Eligibility::Eligible
     {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Ineligible);
     }
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM giveaway_entries WHERE guild_id = $1 AND giveaway_id = $2 AND user_id = $3)")
         .bind(guild_id).bind(id).bind(user_id).fetch_one(&mut *tx).await?;
     if exists {
+        tx.rollback().await?;
         return Ok(EntryAdmission::AlreadyEntered);
     }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1083,6 +1114,7 @@ pub async fn admit_entry(
     let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM giveaway_entries WHERE guild_id = $1 AND user_id = $2 AND entered_at > $3")
         .bind(guild_id).bind(user_id).bind(now - time::Duration::minutes(1)).fetch_one(&mut *tx).await?;
     if writes >= 10 {
+        tx.rollback().await?;
         return Ok(EntryAdmission::RateLimited);
     }
     let count: i64 = sqlx::query_scalar(
@@ -1093,6 +1125,7 @@ pub async fn admit_entry(
     .fetch_one(&mut *tx)
     .await?;
     if count >= i64::from(row.max_entries) {
+        tx.rollback().await?;
         return Ok(EntryAdmission::Full);
     }
     sqlx::query("INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, weight, entered_at) VALUES ($1, $2, $3, 1, $4) ON CONFLICT DO NOTHING")
@@ -1182,9 +1215,9 @@ pub async fn pause_audited(
 /// Resume a paused giveaway: the deadline moves forward by the paused span
 /// (see [`crate::giveaway::resume_deadline_ms`]), the pause marker clears,
 /// and entries reopen. Returns the new deadline, or `None` when the giveaway
-/// is unknown, not paused, or the recomputed deadline is unrepresentable.
-/// The row lock serializes racing resumes; the second finds `open` and
-/// reports `None`.
+/// is unknown, not paused, claimed for a draw, or the recomputed deadline is
+/// unrepresentable. The row lock serializes racing resumes and draw claims; a
+/// second resume finds `open` and reports `None`.
 pub async fn resume_giveaway(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -1210,15 +1243,18 @@ pub async fn resume_audited(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Ok(None);
     };
-    if row.status != "paused" {
+    if row.status != "paused" || row.claim_token.is_some() {
+        tx.rollback().await?;
         return Ok(None);
     }
     let paused_ms = row.paused_at.map_or(epoch_ms(now), epoch_ms);
     let ends_ms =
         crate::giveaway::resume_deadline_ms(epoch_ms(row.ends_at), paused_ms, epoch_ms(now));
     let Ok(ends_at) = OffsetDateTime::from_unix_timestamp_nanos(ends_ms as i128 * 1_000_000) else {
+        tx.rollback().await?;
         return Ok(None);
     };
     let updated: GiveawayRow = sqlx::query_as(
@@ -1269,16 +1305,20 @@ pub async fn extend_audited(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(row) = row else {
+        tx.rollback().await?;
         return Ok(None);
     };
     if !matches!(row.status.as_str(), "open" | "paused") || row.claim_token.is_some() {
+        tx.rollback().await?;
         return Ok(None);
     }
     let Ok(ends_ms) = crate::giveaway::extend_deadline_ms(epoch_ms(row.ends_at), extra_seconds)
     else {
+        tx.rollback().await?;
         return Ok(None);
     };
     let Ok(ends_at) = OffsetDateTime::from_unix_timestamp_nanos(ends_ms as i128 * 1_000_000) else {
+        tx.rollback().await?;
         return Ok(None);
     };
     let updated: GiveawayRow = sqlx::query_as(

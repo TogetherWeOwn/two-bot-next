@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { format, inspect } from "node:util";
-import { newPlay, Secret, type Track } from "../src/music/scrobbler.ts";
+import { newPlay, Scrobbler, Secret, type Track } from "../src/music/scrobbler.ts";
 import { credential, fixture, workerdOutbox } from "./fixtures/music-scrobbler.ts";
 
 const { track_metadata: track } = JSON.parse(readFileSync(
@@ -183,4 +184,41 @@ test("invalid inputs and a missing binding produce neither a request nor a store
   assert.equal(await scrobbler.record(play, { ...track, additional_info: { ...track.additional_info, artist_mbids: [canary.id] } }, 10, 5), false);
   assert.deepEqual(rows(), []);
   assert.deepEqual(requests, []);
+});
+
+test("playingNow catches wake failures without rejecting waitUntil or leaking secrets", async (t) => {
+  const logs: string[] = [];
+  t.mock.method(console, "warn", (...parts: string[]) => logs.push(format(...parts)));
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const sql = {
+    exec(query: string, ...args: (string | number)[]) {
+      const rows = db.prepare(query).all(...args);
+      return { toArray: () => rows, one: () => rows[0] };
+    },
+  } as unknown as SqlStorage;
+  let shouldFailWake = false;
+  let sends = 0;
+  const scrobbler = new Scrobbler(
+    { sql },
+    { LISTENBRAINZ_TOKEN: credential },
+    {
+      wake: async () => {
+        if (shouldFailWake) throw new Error(`alarm failed for ${credential}`);
+      },
+      count: () => {},
+      send: async () => {
+        sends += 1;
+        return new Response();
+      },
+    },
+  );
+  await scrobbler.record(newPlay(), memberTrack, 10_000, 5_000);
+  shouldFailWake = true;
+  await scrobbler.playingNow(memberTrack);
+  assert.equal(logs.includes("music_scrobble_playing_now_failed"), true);
+  assert.equal(logs.some((line) => line.includes(credential) || line.includes(canary.id)), false);
+  shouldFailWake = false;
+  await scrobbler.playingNow(memberTrack);
+  assert.equal(sends, 2);
 });

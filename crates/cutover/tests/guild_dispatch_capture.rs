@@ -5,7 +5,7 @@ use time::{Duration, OffsetDateTime};
 use two_bot_core::gateway_session::GatewaySession;
 use two_bot_cutover::{
     deletion_intake::request_member_deletion,
-    gateway_session::{GatewayCapture, GatewaySessionStore},
+    gateway_session::{GatewayCapture, GatewaySessionStore, LifecycleCapture},
     guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture},
     privacy::{opt_out_member, set_analytics_settings},
     retention::{fulfill_user_deletion, run_retention, RetentionMode},
@@ -307,4 +307,173 @@ fn malformed_frames_project_nothing_for_every_supported_dispatch() {
     .to_string();
     assert!(!project("MESSAGE_CREATE", &message));
     assert!(!project("READY", &message));
+}
+
+const VOTES: [&str; 2] = ["MESSAGE_POLL_VOTE_ADD", "MESSAGE_POLL_VOTE_REMOVE"];
+
+fn vote_text(guild: u64, user: &str, answer: u32) -> String {
+    json!({"d": {"guild_id": guild.to_string(), "channel_id": "4", "message_id": "17",
+        "user_id": user, "answer_id": answer}})
+    .to_string()
+}
+
+type StoredVote = (String, String, Option<String>, Option<i64>);
+
+async fn stored_votes(pool: &PgPool) -> Vec<StoredVote> {
+    sqlx::query_as(
+        "SELECT event_type, guild_id, user_id, dispatch_answer_id FROM event_store ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn direct_poll_votes_are_refused_and_the_batch_stores_them_once() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut expected: Vec<StoredVote> = Vec::new();
+        for kind in VOTES {
+            let sequence = expected.len() as u64 + 1;
+            let cursor = session("sentinel-direct", sequence, now_ms());
+            let text = vote_text(GUILD_NUMBER, MEMBER, 3);
+            let row = || ActivityRow::project(GUILD_NUMBER, kind, &text, &cursor).unwrap();
+            let projected = GatewayCapture {
+                extra: GuildDispatchCapture::project(GUILD_NUMBER, kind, &text),
+                ..Default::default()
+            };
+            assert!(projected.extra.is_some());
+            let beside_its_batch = GatewayCapture {
+                extra: GuildDispatchCapture::project(GUILD_NUMBER, kind, &text),
+                activity: vec![row()],
+                ..Default::default()
+            };
+            let labelled = GatewayCapture {
+                event_type: kind,
+                user_id: Some(MEMBER.into()),
+                ..Default::default()
+            };
+            let lifecycle = LifecycleCapture {
+                event_type: kind,
+                user_id: Some(MEMBER.parse().unwrap()),
+                ..Default::default()
+            };
+            for (form, capture, lifecycle) in [
+                ("projected", Some(projected), vec![]),
+                ("beside its batch", Some(beside_its_batch), vec![]),
+                ("labelled", Some(labelled), vec![]),
+                ("lifecycle", None, vec![lifecycle]),
+            ] {
+                let result = store
+                    .commit_dispatch_with_captures(
+                        &cursor,
+                        Default::default(),
+                        None,
+                        capture,
+                        &lifecycle,
+                    )
+                    .await;
+                assert_eq!(stored_votes(&pool).await, expected, "{kind} {form}");
+                assert!(
+                    matches!(result, Err(sqlx::Error::InvalidArgument(_))),
+                    "{kind} {form}: {result:?}"
+                );
+                let saved = store
+                    .load()
+                    .await
+                    .unwrap()
+                    .map_or(0, |saved| saved.sequence);
+                assert_eq!(saved, sequence - 1, "{kind} {form}");
+            }
+
+            // The refusals held the cursor, so the batch can still store the vote.
+            expected.push((kind.into(), GUILD.into(), Some(MEMBER.into()), Some(3)));
+            for replay in ["first", "same cursor", "lost checkpoint"] {
+                if replay == "lost checkpoint" {
+                    store.clear().await.unwrap();
+                }
+                store.commit_activity(&cursor, vec![row()]).await.unwrap();
+                assert_eq!(stored_votes(&pool).await, expected, "{kind} {replay}");
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn foreign_guild_rows_are_dropped_without_displacing_local_ones() {
+    with_fixture(|pool| async move {
+        let foreign = GUILD_NUMBER + 1;
+        let opted_out = "200000000000000013";
+        let db = CutoverDb::from_pool(pool.clone());
+        opt_out_member(&db, GUILD, opted_out, "fixture")
+            .await
+            .unwrap();
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let vote = |guild, sequence, user, answer| {
+            let cursor = session("sentinel-foreign", sequence, now_ms());
+            let text = vote_text(guild, user, answer);
+            ActivityRow::project(guild, VOTES[0], &text, &cursor).unwrap()
+        };
+        let sequence = || async { store.load().await.unwrap().unwrap().sequence };
+
+        // Only foreign rows: nothing is stored under either guild.
+        let cursor = session("sentinel-foreign", 1, now_ms());
+        store
+            .commit_activity(&cursor, vec![vote(foreign, 1, MEMBER, 9)])
+            .await
+            .unwrap();
+        assert_eq!(stored_votes(&pool).await, []);
+        assert_eq!(sequence().await, 1);
+
+        // Foreign rows arrive first with a local row's session and sequence.
+        let mixed = || {
+            vec![
+                vote(foreign, 2, MEMBER, 9),
+                vote(GUILD_NUMBER, 2, MEMBER, 1),
+                vote(GUILD_NUMBER, 3, opted_out, 1),
+                vote(foreign, 4, MEMBER, 9),
+                vote(GUILD_NUMBER, 4, MEMBER, 2),
+            ]
+        };
+        let expected = [1, 2].map(|answer| {
+            (
+                VOTES[0].to_owned(),
+                GUILD.to_owned(),
+                Some(MEMBER.to_owned()),
+                Some(answer),
+            )
+        });
+        let cursor = session("sentinel-foreign", 4, now_ms());
+        for replay in ["first", "same cursor", "lost checkpoint"] {
+            if replay == "lost checkpoint" {
+                store.clear().await.unwrap();
+            }
+            store.commit_activity(&cursor, mixed()).await.unwrap();
+            assert_eq!(stored_votes(&pool).await, expected, "{replay}");
+            assert_eq!(sequence().await, 4, "{replay}");
+        }
+
+        // A foreign projection through the single-dispatch path is dropped too.
+        let text = json!({"d": {"guild_id": foreign.to_string(), "channel_id": "4", "id": "17",
+            "author": {"id": MEMBER}, "poll": {"answers": [{}]}}})
+        .to_string();
+        let extra = GuildDispatchCapture::project(foreign, "MESSAGE_CREATE", &text);
+        assert!(extra.is_some());
+        store
+            .commit_dispatch_with_capture(
+                &session("sentinel-foreign", 5, now_ms()),
+                Default::default(),
+                None,
+                Some(GatewayCapture {
+                    extra,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored_votes(&pool).await, expected);
+        assert_eq!(sequence().await, 5);
+    })
+    .await;
 }
