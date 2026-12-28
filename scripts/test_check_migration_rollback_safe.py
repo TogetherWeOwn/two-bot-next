@@ -212,6 +212,27 @@ class Repo(unittest.TestCase):
         finally:
             os.chdir(cwd)
 
+    def test_a_renamed_and_edited_migration_is_checked(self):
+        pending = "CREATE TABLE later (a TEXT, b TEXT, c TEXT, d TEXT);\nCREATE INDEX later_a ON later (a);\n"
+        self.assertEqual(self.check(pending), 0)
+        self.base = run("git", "rev-parse", "HEAD", cwd=self.dir)
+        folder = Path(self.dir) / MIGRATIONS
+        (folder / "0002_change.sql").rename(folder / "0003_change.sql")
+        (folder / "0003_change.sql").write_text(pending + "ALTER TABLE things DROP COLUMN live_col;\n")
+        run("git", "add", "-A", cwd=self.dir)
+        run("git", "commit", "-qm", "rename", cwd=self.dir)
+        self.assertRegex(run("git", "diff", "--name-status", self.base, "HEAD", cwd=self.dir), r"^R\d")
+        cwd = os.getcwd()
+        os.chdir(self.dir)
+        try:
+            self.assertEqual(check.main(["--base", self.base]), 1)
+        finally:
+            os.chdir(cwd)
+
+    def test_a_search_that_git_could_not_do_is_not_an_unused_name(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            check.used_in_base("0" * 39 + "1", "live_col", cwd=self.dir, source_paths=["crates"])
+
     def test_dropping_a_name_the_live_release_uses_fails(self):
         self.assertEqual(self.check("ALTER TABLE things DROP COLUMN live_col;\n"), 1)
 

@@ -138,13 +138,14 @@ def validate(migrations, lock, previous=None, previous_lock=None):
     for path, checksum in migrations.items():
         if checksum != lock[path]["sha256"]:
             raise MigrationError(f"{path}: checksum changed; use a new migration or intentionally update the lock with a justification")
-    for path, checksum in (previous or {}).items():
-        if path not in migrations:
-            raise MigrationError(f"{path}: existing migrations cannot be removed or renamed")
-        if migrations[path] != checksum:
-            old_reason = (previous_lock or {}).get(path, {}).get("justification", "")
-            if lock[path]["justification"].split() == old_reason.split():
-                raise MigrationError(f"{path}: changed migration needs a fresh justification line relative to the Git baseline")
+    for path in sorted(set(previous or {}) - set(migrations)):
+        raise MigrationError(f"{path}: existing migrations cannot be removed or renamed")
+    # No added or changed migration may reuse a reason that the baseline already has, for any path.
+    used = {" ".join(entry["justification"].split()) for entry in (previous_lock or {}).values()}
+    for path, checksum in migrations.items():
+        changed = previous is not None and previous.get(path) != checksum
+        if changed and " ".join(lock[path]["justification"].split()) in used:
+            raise MigrationError(f"{path}: added or changed migration needs a fresh justification line; the Git baseline already has this one")
 
 
 def main(argv=None):
