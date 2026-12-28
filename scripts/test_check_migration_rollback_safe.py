@@ -130,6 +130,20 @@ class Findings(unittest.TestCase):
         two = r"DO $d$ BEGIN EXECUTE E'ALTER TABLE t DROP a\x3b ALTER TABLE t DROP b'; END $d$;"
         self.assertEqual(self.kinds(two), [("drop", "a"), ("drop", "b")])
 
+    def test_every_clause_after_a_separator_in_a_value_is_reported(self):
+        for clauses, expected in (
+            ("ADD COLUMN s text DEFAULT ';', DROP COLUMN a", [("drop", "a")]),
+            ("ALTER COLUMN s SET DEFAULT ';', DROP COLUMN a", [("drop", "a")]),
+            ("ADD COLUMN s text DEFAULT ';', ADD COLUMN n text NOT NULL", [("not-null", "n")]),
+            ("ALTER COLUMN s SET DEFAULT '(', DROP COLUMN a, DROP COLUMN b", [("drop", "a"), ("drop", "b")]),
+            ("ALTER COLUMN s SET DEFAULT ')', DROP COLUMN a, DROP COLUMN b", [("drop", "a"), ("drop", "b")]),
+        ):
+            alter = f"ALTER TABLE t {clauses};"
+            execute = "EXECUTE '" + alter.replace("'", "''") + "';"
+            for sql in (alter, f"DO $d$ BEGIN {alter} END $d$;", f"DO $d$ BEGIN {execute} END $d$;"):
+                with self.subTest(sql=sql):
+                    self.assertEqual(self.kinds(sql), expected)
+
     def test_enum_labels_are_compared_as_written(self):
         for literal, label in (
             ("'$$active$$'", "$$active$$"),
