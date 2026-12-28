@@ -13,9 +13,15 @@
 //! identity-bearing exception remains because changing it would let a delayed
 //! delivery claim afresh. The linked `moderation_audit` row, including matching
 //! key and free-text reason, remains covered by the erasure manifest.
+//!
+//! A temporary ban that is still to end keeps its saved unban and its ban row, because
+//! only they lift it. The staff's reason goes, and the retention run deletes both rows
+//! once the unban is settled. A restore leaves an unban that only staff can carry out
+//! (`quarantined`). Such a one stays until the ban was to end.
 
 use serde::Deserialize;
 use sqlx::{Acquire, PgConnection, PgPool, Postgres, Transaction};
+use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 
 pub(crate) const SCHEMA_GAP_REFUSAL: &str = "erasure schema coverage incomplete";
 pub(crate) const REPLAY_GUARD_REFUSAL: &str = "unresolved erasure replay guard";
@@ -316,10 +322,114 @@ const REPLAY_GUARDS: &[(&str, &str)] = &[
     ("voice_create_reservations", "settled_at IS NULL"),
 ];
 
+/// The plan's predicate of one table.
+fn predicate(table: &str) -> String {
+    let entry = plan().tables.into_iter().find(|entry| entry.table == table);
+    entry.expect("table must be in the erasure plan").predicate
+}
+
+/// Clear what staff wrote in the saved unbans that the plan just kept. This also marks
+/// them for [`release_kept_unbans`], with the time of the deletion.
+pub(crate) async fn mark_kept_unbans(
+    conn: &mut PgConnection,
+    guild: &str,
+    member: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE moderation_scheduled_unbans SET reason = $3, created_at = now()
+          WHERE guild_id = $1 AND user_id = $2",
+    )
+    .bind(guild)
+    .bind(member)
+    .bind(ERASED_UNBAN_REASON)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Delete what deletions kept for unbans that nobody waits for any more, and what the
+/// bot recorded about these unbans since. Every retention run looks again, so a stop
+/// between the unban and this step only delays it.
+pub(crate) async fn release_kept_unbans(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let members: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT guild_id, user_id FROM moderation_scheduled_unbans WHERE reason = $1",
+    )
+    .bind(ERASED_UNBAN_REASON)
+    .fetch_all(&mut *conn)
+    .await?;
+    let settled = format!(
+        "FROM moderation_scheduled_unbans AS kept WHERE ({}) AND reason = $3",
+        predicate("moderation_scheduled_unbans")
+    );
+    for (guild, member) in &members {
+        for sql in [
+            // Also a ban that was being sent when the deletion ran.
+            format!(
+                "DELETE FROM moderation_member_bans WHERE ({}) AND EXISTS (SELECT 1 {settled}
+                     AND (kept.request_id = moderation_member_bans.request_id
+                          OR kept.created_at >= moderation_member_bans.created_at))",
+                predicate("moderation_member_bans")
+            ),
+            format!(
+                "DELETE FROM moderation_audit WHERE guild_id = $1 AND target_id = $2 AND request_id IN (
+                     SELECT request_id || ':unban' {settled}
+                     UNION ALL SELECT request_id || ':unban-failed' {settled})"
+            ),
+            format!("DELETE {settled}"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(guild)
+                .bind(member)
+                .bind(ERASED_UNBAN_REASON)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether another ban of a member whose temporary ban the plan keeps is just being
+/// sent. Its answer can still bring staff's words into the audit. In a server that
+/// waits for its purge nobody can answer, and the purge waits for the deletion.
+async fn ban_is_being_sent(
+    conn: &mut PgConnection,
+    guild: &str,
+    member: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM moderation_member_bans
+                         WHERE guild_id = $1 AND user_id = $2 AND state = 'prepared' AND NOT ({}))
+            AND NOT EXISTS (SELECT 1 FROM retention_guild_purge_queue WHERE guild_id = $1)",
+        predicate("moderation_member_bans")
+    )))
+    .bind(guild)
+    .bind(member)
+    .fetch_one(conn)
+    .await
+}
+
+/// How many rows of this member an erasure keeps until their temporary ban ended.
+pub async fn kept_for_unban(pool: &PgPool, guild: &str, member: &str) -> Result<i64, sqlx::Error> {
+    let kept = |table| {
+        let erased = predicate(table);
+        format!("(SELECT count(*) FROM {table} WHERE guild_id = $1 AND user_id = $2 AND NOT ({erased}))")
+    };
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {} + {}",
+        kept("moderation_scheduled_unbans"),
+        kept("moderation_member_bans")
+    )))
+    .bind(guild)
+    .bind(member)
+    .fetch_one(pool)
+    .await
+}
+
 /// Shared unresolved replay-guard probe used by both `erase_member` and the
 /// retention user-deletion path. Returns true when any guard fence is
 /// unresolved for (guild, member): in-flight idempotency intents, unsettled
-/// self-role effects/leases, unsettled automod or voice-create claims, or active containment.
+/// self-role effects/leases, unsettled automod or voice-create claims, active
+/// containment, or a ban being sent to a member whose temporary ban is kept.
 /// Callers must refuse deletion while this returns true, leaving rows untouched.
 pub async fn has_unresolved_guards(
     conn: &mut PgConnection,
@@ -346,7 +456,33 @@ pub async fn has_unresolved_guards(
             return Ok(true);
         }
     }
-    Ok(false)
+    ban_is_being_sent(conn, guild, member).await
+}
+
+/// Take the member out of every draw that the plan keeps. The plan deletes only
+/// the draws of giveaways they created. Any other draw also decides what the
+/// remaining winners get, and whether the bot can still announce it. Zeros of the
+/// same length take the place of a winner's ID, because a long list is split by
+/// length, and a part of it can be posted already. `0` stands for the replaced
+/// winner of a reroll. No Discord ID starts with a zero.
+pub(crate) async fn redact_giveaway_draws(
+    conn: &mut PgConnection,
+    guild: &str,
+    member: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE giveaway_draws
+            SET winner_ids = replace(winner_ids::text, to_json($2::text)::text,
+                                     to_json(repeat('0', length($2::text)))::text)::jsonb,
+                reroll_kind = CASE WHEN reroll_kind = 'single:' || $2 THEN 'single:0'
+                                   ELSE reroll_kind END
+          WHERE guild_id = $1 AND (winner_ids ? $2 OR reroll_kind = 'single:' || $2)",
+    )
+    .bind(guild)
+    .bind(member)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Guild-wide unresolved replay-guard probe for the guild-purge path.
@@ -477,6 +613,7 @@ pub async fn erase_member(
                 ));
             }
         }
+        redact_giveaway_draws(&mut tx, guild, member).await?;
         // Discord sends a resumed session what the bot missed, also events about
         // this member from before now. So the checkpoint is no longer trusted.
         sqlx::query("UPDATE gateway_sessions SET verified_checkpoint = NULL WHERE guild_id = $1")
@@ -485,6 +622,7 @@ pub async fn erase_member(
             .await?;
         crate::privacy::steam_import::fence_erased_link(&mut tx, guild, member).await?;
         crate::music_member::fence_erased_member(&mut tx, guild, member).await?;
+        mark_kept_unbans(&mut tx, guild, member).await?;
         sqlx::query(
             "INSERT INTO member_erasure_audit (actor, erased_at) VALUES ($1, clock_timestamp())",
         )

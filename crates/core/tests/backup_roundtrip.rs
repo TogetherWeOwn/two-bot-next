@@ -117,6 +117,14 @@ async fn build_schema(pool: &PgPool) {
             .unwrap();
         }
     }
+    for (table, column) in two_bot_core::backup::dump_file::ROWLESS_ALLOCATORS {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE IF NOT EXISTS {table} ({column} BIGSERIAL PRIMARY KEY)"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
     sqlx::query("CREATE TABLE schema_migrations (id TEXT PRIMARY KEY)")
         .execute(pool)
         .await
