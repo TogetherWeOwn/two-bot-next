@@ -35,8 +35,6 @@ pub struct GatewayJob {
     pub occurred_at_ms: i64,
 }
 
-const QUEUE_FULL: &str = "onboarding durable queue capacity exceeded; checkpoint unchanged";
-
 /// An erasure, a restore or an import changed the record while the bot ran, or
 /// another process saved events. What this one has received may be older than that,
 /// so it has to start again.
@@ -109,11 +107,6 @@ impl Held {
     fn replays(held: Option<&Self>) -> bool {
         held.is_some_and(|held| matches!(held.trust, Trust::Replay(_)))
     }
-}
-
-/// The refused dispatch stays with Discord until accepted jobs make room.
-pub fn is_onboarding_queue_full(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::InvalidArgument(reason) if reason == QUEUE_FULL)
 }
 
 /// Opens the payload of a job whose message is on its way to Discord. Every
@@ -1318,18 +1311,6 @@ impl GatewaySessionStore {
             }
         }
         let job_id = if let Some(job) = job {
-            let queued: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM gateway_onboarding_jobs
-                 WHERE guild_id = $1 AND shard_id = $2
-                 AND state IN ('pending', 'running', 'failed')",
-            )
-            .bind(&self.guild_id)
-            .bind(self.shard_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if queued >= 32 {
-                return Err(sqlx::Error::InvalidArgument(QUEUE_FULL.into()));
-            }
             // An archive holds no jobs. Restored in place, it takes the checkpoint
             // back, and Discord sends events again whose jobs are still there.
             sqlx::query_scalar::<_, i64>(

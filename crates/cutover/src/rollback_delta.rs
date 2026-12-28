@@ -116,7 +116,10 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "gateway_sessions", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "giveaways", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "giveaway_entries", measure: TableMeasure::Columns(&["entered_at"]) },
-    TableSpec { table: "giveaway_draws", measure: TableMeasure::Columns(&["drawn_at"]) },
+    TableSpec {
+        table: "giveaway_draws",
+        measure: TableMeasure::Unmeasurable("drawn_at records the draw only. Reconcile all rounds and later winner erasures before reopening access", DISPOSITION_MANUAL_RECONCILE_REQUIRED),
+    },
     TableSpec { table: "guild_analytics_settings", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "guild_counters", measure: TableMeasure::Columns(&["human_member_count_at", "online_count_at"]) },
     TableSpec { table: "guild_settings", measure: TableMeasure::Columns(&["updated_at"]) },
@@ -554,7 +557,9 @@ async fn report_at(
         })?;
     let mut tables = Vec::with_capacity(TABLE_SPECS.len());
     for spec in TABLE_SPECS {
-        if spec.table == "voice_heat_hours" && !table_exists(&mut tx, spec.table).await? {
+        if matches!(spec.table, "voice_heat_hours" | "giveaway_draws")
+            && !table_exists(&mut tx, spec.table).await?
+        {
             tables.push(missing_table(spec.table));
             continue;
         }

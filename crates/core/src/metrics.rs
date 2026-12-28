@@ -887,6 +887,7 @@ struct Values {
     game_price_cache_hits: u64,
     game_price_link_renders: u64,
     rsvp_refused: u64,
+    choices_refused: u64,
     dispatch_waits: u64,
     onboarding_start: [u64; 2],
     latency_micros: Option<u64>,
@@ -1281,6 +1282,16 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.missed_events = values.missed_events.saturating_add(count);
+    }
+
+    /// One choice or menu refused at reception: its member, or all members together, had
+    /// too many open. No job and no acknowledgement comes from it.
+    pub fn gateway_choice_refused(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.choices_refused = values.choices_refused.saturating_add(1);
     }
 
     /// One RSVP interaction refused at reception: the in-flight RSVP bound
@@ -2378,6 +2389,12 @@ impl Metrics {
             "two_bot_gateway_rsvp_refused_total",
             "counter",
             values.rsvp_refused,
+        );
+        scalar(
+            &mut out,
+            "two_bot_gateway_choices_refused_total",
+            "counter",
+            values.choices_refused,
         );
         scalar(
             &mut out,
@@ -5115,16 +5132,19 @@ mod tests {
         assert!(text.contains("two_bot_gateway_disconnects_total 0\n"));
         assert!(text.contains("two_bot_gateway_missed_events_total 0\n"));
         assert!(text.contains("two_bot_gateway_rsvp_refused_total 0\n"));
+        assert!(text.contains("two_bot_gateway_choices_refused_total 0\n"));
         metrics.gateway_disconnect();
         metrics.gateway_missed_events(0);
         metrics.gateway_missed_events(3);
         metrics.gateway_rsvp_refused();
+        metrics.gateway_choice_refused();
         metrics.gateway_dispatch_wait();
         let text = metrics.render(None);
         assert!(text.contains("two_bot_gateway_dispatch_waits_total 1\n"));
         assert!(text.contains("two_bot_gateway_disconnects_total 1\n"));
         assert!(text.contains("two_bot_gateway_missed_events_total 3\n"));
         assert!(text.contains("two_bot_gateway_rsvp_refused_total 1\n"));
+        assert!(text.contains("two_bot_gateway_choices_refused_total 1\n"));
         {
             let mut values = metrics.0.lock().unwrap();
             values.disconnects = u64::MAX;
