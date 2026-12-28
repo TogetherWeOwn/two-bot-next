@@ -11,18 +11,19 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::time::{sleep, Instant};
-use two_bot_core::send_admission::AdmissionError;
 
 use crate::executor::{
-    ActionExecutor, DiscordError, BLOCKED_RETRY_SLEEP_MS, RECEIPT_ADMISSION_BUDGET_MS,
+    ActionExecutor, DiscordError, BLOCKED_RETRY_SLEEP_MS, MODERATION_TIMEOUT_MS,
+    RECEIPT_ADMISSION_BUDGET_MS,
 };
 
 pub const LANE_WAIT: Duration = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
 
-/// A delivery that has waited starts no Discord call after this age. A call takes up to
-/// 5 s, so it ends before the worker's 12 s limit for one delivery. A delete that this
-/// limit cut would keep the lane for a minute.
-pub const LAST_START: Duration = Duration::from_millis(6_500);
+/// A delivery that has waited starts no delete after this age, and its reads end by then.
+/// A delete takes up to 5 s and then gives the lane back, so it is over before the
+/// worker's 12 s limit for one delivery. If that limit cut it, the lane would stay busy
+/// for a minute.
+pub const LAST_START: Duration = Duration::from_secs(6);
 
 /// A lane whose holder died stays busy for a minute. After a wait in which no call got
 /// through, nobody waits for this long, so that the events do not wait for that minute.
@@ -85,7 +86,16 @@ impl<'a> LaneWait<'a> {
         !self.has_waited() || Instant::now() + LANE_WAIT <= self.began + LAST_START
     }
 
-    /// For a call that must not begin after [`LAST_START`].
+    /// When a read that starts now has to end.
+    pub(crate) fn read_by(&self) -> Instant {
+        if self.has_waited() {
+            self.began + LAST_START
+        } else {
+            Instant::now() + Duration::from_millis(MODERATION_TIMEOUT_MS)
+        }
+    }
+
+    /// For a change that must not begin after [`LAST_START`].
     pub(crate) fn limits(&self, executor: &ActionExecutor) -> ActionExecutor {
         if self.has_waited() {
             executor.starting_by(self.began + LAST_START)
@@ -100,10 +110,6 @@ impl<'a> LaneWait<'a> {
         F: Future<Output = Result<T, DiscordError>>,
     {
         loop {
-            if self.has_waited() && Instant::now() >= self.began + LAST_START {
-                let refused = AdmissionError::Blocked.to_string();
-                return Err(DiscordError::Unavailable(refused));
-            }
             let result = attempt().await;
             if !self.tries_again(&result) {
                 return result;

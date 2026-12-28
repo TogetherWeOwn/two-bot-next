@@ -51,9 +51,11 @@ const EXPIRY_CADENCE: Duration = Duration::from_secs(60);
 /// its mutation started it waits for recorded reconciliation and is never resent.
 pub(crate) const PROCESS_MAX: Duration = Duration::from_secs(12);
 
-// This bound never cuts a call of a delivery that has waited for the send lane.
-const _: () =
-    assert!(LAST_START.as_millis() + (MODERATION_TIMEOUT_MS as u128) < PROCESS_MAX.as_millis());
+// This bound never cuts a delete that has waited for the send lane. After the answer it
+// has a second to give the lane back, as long as the executor gives a read.
+const _: () = assert!(
+    LAST_START.as_millis() + MODERATION_TIMEOUT_MS as u128 + 1_000 <= PROCESS_MAX.as_millis()
+);
 
 /// Gates resolved from configuration. Owen and the protected roles come from
 /// the moderation settings, never from `TWO_AUTOMOD_ENFORCE`.

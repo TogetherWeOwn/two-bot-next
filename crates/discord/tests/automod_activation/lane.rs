@@ -26,6 +26,8 @@ const FOR_LONG: Duration = Duration::from_secs(3_600);
 struct World {
     messages: HashMap<String, serde_json::Value>,
     author_roles: Vec<&'static str>,
+    author_role_permissions: &'static str,
+    owner: &'static str,
     answers_after: Duration,
     delete_answer: Option<ScriptedResponse>,
 }
@@ -52,8 +54,9 @@ fn answer(world: &mut World, request: &common::RestRequest) -> ScriptedResponse 
         let bot = PERM_MODERATE_MEMBERS | (1 << 13);
         ScriptedResponse::json(
             200,
-            json!({"id": STAGING_GUILD_ID, "owner_id": OWNER, "roles": [
-                role(STAGING_GUILD_ID, 0, "0".into()), role(AUTHOR_ROLE, 1, "0".into()),
+            json!({"id": STAGING_GUILD_ID, "owner_id": world.owner, "roles": [
+                role(STAGING_GUILD_ID, 0, "0".into()),
+                role(AUTHOR_ROLE, 1, world.author_role_permissions.into()),
                 role(EXEMPT_ROLE, 2, "0".into()),
                 // May ban, so automod protects it.
                 role(STAFF_ROLE, 3, "4".into()), role(BOT_ROLE, 5, bot.to_string()),
@@ -164,6 +167,8 @@ impl Bench {
         let world = Arc::new(Mutex::new(World {
             messages: HashMap::new(),
             author_roles: vec![AUTHOR_ROLE],
+            author_role_permissions: "0",
+            owner: OWNER,
             answers_after: FREE,
             delete_answer: None,
         }));
@@ -300,8 +305,8 @@ async fn a_busy_lane_delays_the_delete_and_does_not_lose_it() {
                 "edit: {is_edit}, busy {name}"
             );
             assert!(bench.refused() > 0, "busy {name}");
-            // The wait, and up to nine reads that the executor sends 110 ms apart.
-            assert!(took < SHORT * 5 / 2, "busy {name}: it took {took:?}");
+            // The waits, and the reads that the executor sends 110 ms apart.
+            assert!(took < LANE_WAIT + SHORT, "busy {name}: it took {took:?}");
 
             let again = bench.process(delivery()).await;
             if is_edit {
@@ -359,6 +364,18 @@ async fn automod_acts_on_the_message_as_it_is_after_the_wait() {
             (0, 1, Protected),
             counted,
         ),
+        meanwhile(
+            "their role may ban now",
+            |world| world.author_role_permissions = "4",
+            (0, 1, Protected),
+            counted,
+        ),
+        meanwhile(
+            "now the owner",
+            |world| world.owner = AUTHOR,
+            (0, 1, Protected),
+            counted,
+        ),
     ];
     // Reads 0 to 3 are about the author and the bot. After a wait, 4 and 5 read the
     // message and its author again.
@@ -371,10 +388,13 @@ async fn automod_acts_on_the_message_as_it_is_after_the_wait() {
     let uncounted = [0, 1, 2, 3]
         .map(|n| (busy_at(n, SHORT), n))
         .into_iter()
-        .chain([twice(0, 4), twice(0, 5)]);
-    // Without a wait before it, the delete is call 4, and the look after its refusal
-    // makes calls 4 and 5. With one, it is call 6.
-    let counted = [(busy_at(4, SHORT), 4), twice(4, 5), twice(0, 6)];
+        .chain([twice(0, 2), twice(0, 4), twice(0, 5)]);
+    // Without a wait before it, the delete is call 4. After its refusal, calls 4 to 6
+    // read the server, the bot and the author, and 7 and 8 the message and its author.
+    // With a wait before it, the delete is call 6.
+    let counted = [(busy_at(4, SHORT), 4), twice(0, 6)]
+        .into_iter()
+        .chain([5, 6, 7, 8].map(|n| twice(4, n)));
     let waits = uncounted
         .map(|wait| (wait, false))
         .chain(counted.map(|wait| (wait, true)));
@@ -392,13 +412,7 @@ async fn automod_acts_on_the_message_as_it_is_after_the_wait() {
             } else {
                 change.uncounted
             };
-            // The author's role comes after the target's roles are known.
-            let late = !is_counted && call > 3 && change.name == "now staff";
-            let expected = if late {
-                (completed(false, AlreadyProcessed), (0, 0))
-            } else {
-                (completed(kind == Deleted, kind), (deletes, violations))
-            };
+            let expected = (completed(kind == Deleted, kind), (deletes, violations));
             let found = (outcome, bench.effects());
             if found != expected {
                 let name = change.name;
@@ -533,9 +547,9 @@ async fn a_delete_that_never_gets_the_lane_is_never_sent() {
 #[tokio::test(start_paused = true)]
 async fn a_message_does_not_count_when_too_little_time_is_left_to_delete_it() {
     let _series_guard = AUTOMOD_DECISION_SERIES_GUARD.lock().await;
-    for (answers_after, in_time) in [(200, true), (300, false)] {
+    for (answers_after, in_time) in [(150, true), (200, false)] {
         let bench = Bench::new().await;
-        // A wait of 2.4 s and six reads: 3.6 s or 4.2 s of the 4 s that it may take.
+        // A wait of 2.4 s and six reads: 3.3 s or 3.6 s of the 3.5 s that it may take.
         bench.world.lock().unwrap().answers_after = Duration::from_millis(answers_after);
         bench.busy([Duration::from_millis(2_400)]);
         let outcome = bench.process(create(BAD, "blocked")).await;

@@ -424,15 +424,38 @@ async fn repeats_around_an_erased_member(busy_for: Range<usize>) {
     }
 }
 
+/// CI names no server role, and automod acts only on staging. So the test runs once more
+/// as on staging. Whether this is that run.
+fn runs_as_on_staging(test: &str) -> bool {
+    if std::env::var_os("TWO_DEPLOY_ENV").is_some() {
+        return true;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture", &format!("{module}::{test}")])
+        .env("TWO_DEPLOY_ENV", "staging")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && said.contains("1 passed"), "{said}");
+    false
+}
+
 #[tokio::test]
 async fn onboarding_queue_automod_counts_repeats_around_an_erased_member() {
-    repeats_around_an_erased_member(0..0).await;
+    let test = "onboarding_queue_automod_counts_repeats_around_an_erased_member";
+    if runs_as_on_staging(test) {
+        repeats_around_an_erased_member(0..0).await;
+    }
 }
 
 /// Another call has the send lane when the third copy comes.
 #[tokio::test]
 async fn onboarding_queue_automod_counts_these_repeats_on_a_busy_lane() {
-    repeats_around_an_erased_member(0..20).await;
+    let test = "onboarding_queue_automod_counts_these_repeats_on_a_busy_lane";
+    if runs_as_on_staging(test) {
+        repeats_around_an_erased_member(0..20).await;
+    }
 }
 
 fn bans(seq: u64, by: u64, target: u64) -> Value {
