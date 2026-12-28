@@ -340,6 +340,13 @@ async fn run_with(
         .0
 }
 
+/// One start of the bot whose automod shares the send lane of `bench`.
+async fn run_on_the_lane(bench: &Bench, gateway: &str) -> JoinHandle<Result<(), sqlx::Error>> {
+    let pool = bench.db.independent_pool().await.unwrap();
+    let automod = automod_on_the_lane(pool.clone(), &bench.rest.origin());
+    run_with(&pool, gateway, automod).await
+}
+
 /// Sends the message as sequence 2 to every connection: once after READY, and
 /// again to whoever resumes, as Discord does until a checkpoint covers it.
 async fn gateway(content: &str) -> (String, JoinHandle<()>) {
@@ -894,13 +901,8 @@ async fn automod_deletes_once_while_another_call_has_the_send_lane() {
     let bench = Bench::new("blocked").await;
     let (gateway, server) = gateway("blocked").await;
     let store = session_store(bench.db.pool());
-    let start = async || {
-        let pool = bench.db.independent_pool().await.unwrap();
-        let automod = automod_on_the_lane(pool.clone(), &bench.rest.origin());
-        run_with(&pool, &gateway, automod).await
-    };
     let other_call = send_lane(bench.db.pool().clone()).admit().await.unwrap();
-    let bot = start().await;
+    let bot = run_on_the_lane(&bench, &gateway).await;
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert!(
         bench.rest.requests().is_empty(),
@@ -920,7 +922,7 @@ async fn automod_deletes_once_while_another_call_has_the_send_lane() {
     bot.abort();
     let _ = bot.await;
 
-    let restarted = start().await;
+    let restarted = run_on_the_lane(&bench, &gateway).await;
     wait_sequence(&store, 3).await;
     assert_eq!(effects().await, deleted, "the replay does nothing");
     restarted.abort();
@@ -941,10 +943,8 @@ async fn messages_that_come_while_automod_waits_for_the_lane_are_all_processed()
         json!({"op": 0, "s": 3 + n, "t": "MESSAGE_CREATE", "d": clean})
     });
     let (gateway, server) = gateway_and_then("blocked", clean.collect()).await;
-    let pool = bench.db.independent_pool().await.unwrap();
-    let automod = automod_on_the_lane(pool.clone(), &bench.rest.origin());
     let other_call = send_lane(bench.db.pool().clone()).admit().await.unwrap();
-    let bot = run_with(&pool, &gateway, automod).await;
+    let bot = run_on_the_lane(&bench, &gateway).await;
     tokio::time::sleep(Duration::from_millis(2_000)).await;
     other_call.complete(None).await.unwrap();
     wait_sequence(&session_store(bench.db.pool()), 2 + CLEAN).await;
