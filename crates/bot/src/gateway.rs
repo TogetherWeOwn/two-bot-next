@@ -2624,6 +2624,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if is_foreign_outage_or_presence(event) {
                                 return true;
                             }
+                            // A moderation command still gets its private refusal.
+                            if let Some(runtime) = &runtime {
+                                runtime.refuse_in_another_guild(event, received_at);
+                            }
                             // Discord delivers every guild on the shard, and the
                             // checkpoint refuses another guild's effects. Keep this
                             // sequence in the ordered checkpoint stream without
@@ -2953,13 +2957,17 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     restart_replay,
                 } => {
                     if unverified {
-                        handle.block_on(checkpoint_io(
-                            &worker_state,
-                            &generation,
-                            &checkpoints,
-                            deadline,
-                            store.unverify(),
-                        ))?;
+                        handle
+                            .block_on(checkpoint_io(
+                                &worker_state,
+                                &generation,
+                                &checkpoints,
+                                deadline,
+                                store.unverify(),
+                            ))
+                            .inspect_err(|_| {
+                                two_bot_core::metrics::global().checkpoint_failure("commit");
+                            })?;
                     }
                     let returned = foreign_return
                         .as_deref()

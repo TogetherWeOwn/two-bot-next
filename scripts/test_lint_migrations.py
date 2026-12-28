@@ -63,6 +63,11 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def setUpModule():
+    # A cold cache downloads squawk here, so the download never counts against a test's time limit.
+    linter.resolve_squawk()
+
+
 class PlantedRulesTests(unittest.TestCase):
     def test_comment_text_is_not_concurrent_ddl(self):
         with tempfile.TemporaryDirectory() as tmp:
