@@ -461,32 +461,6 @@ pub(crate) async fn redact_giveaway_draws(
     Ok(())
 }
 
-/// Take the member out of every draw that the plan keeps. The plan deletes only
-/// the draws of giveaways they created. Any other draw also decides what the
-/// remaining winners get, and whether the bot can still announce it. Zeros of the
-/// same length take the place of a winner's ID, because a long list is split by
-/// length, and a part of it can be posted already. `0` stands for the replaced
-/// winner of a reroll. No Discord ID starts with a zero.
-pub(crate) async fn redact_giveaway_draws(
-    conn: &mut PgConnection,
-    guild: &str,
-    member: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE giveaway_draws
-            SET winner_ids = replace(winner_ids::text, to_json($2::text)::text,
-                                     to_json(repeat('0', length($2::text)))::text)::jsonb,
-                reroll_kind = CASE WHEN reroll_kind = 'single:' || $2 THEN 'single:0'
-                                   ELSE reroll_kind END
-          WHERE guild_id = $1 AND (winner_ids ? $2 OR reroll_kind = 'single:' || $2)",
-    )
-    .bind(guild)
-    .bind(member)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
 /// Guild-wide unresolved replay-guard probe for the guild-purge path.
 /// Returns true when any guard fence is unresolved anywhere in the guild
 /// (any member): in-flight idempotency intents, unsettled self-role
