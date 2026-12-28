@@ -35,18 +35,20 @@ const runsProjectCode = (block) =>
     block,
   );
 
+// A name on one line is text for people. One with an expression, an escape or a second line stays.
+const withoutNames = (text) => text.replace(/^ *(?:- )?name: (?:[\w(][^$\\\n]*|"[^"$\\\n]*"|'[^'$\\\n]*')$/gm, "");
+
 // Outside the steps of a job the word may not appear at all, because YAML can spread one expression over several lines.
 // An escape such as "\\x73" could spell it, so that counts too.
-// Only a plain name or description on one line is free, because it is text for people, and the list of secrets that a
-// reusable workflow asks for.
+// A plain description on one line is free too, and so is the list of secrets that a reusable workflow asks for.
 function sharedSecrets(text) {
   const named = /\bsecrets\b|\\[xu]/i;
-  const outsideSteps = (block) => block.replace(/^ {4}steps:\n(?: {6}.*\n| *\n)*/m, "").replace(/^ {4}name: \w[\w ,.()/-]*$/m, "");
+  const outsideSteps = (block) => block.replace(/^ {4}steps:\n(?: {6}.*\n| *\n)*/m, "");
   return [
-    ...(named.test(text.split(/^jobs:\n/m)[0].replace(/^name: \w[\w ,.()/-]*$|^ +description: \w[\w ,.()/-]*$|^ {4}secrets:$/gm, "")) ? ["the workflow"] : []),
+    ...(named.test(withoutNames(text.split(/^jobs:\n/m)[0]).replace(/^ +description: \w[\w ,.()/-]*$|^ {4}secrets:$/gm, "")) ? ["the workflow"] : []),
     ...Object.entries(jobs(text))
       // A call of a reusable workflow passes secrets: explicitly.
-      .filter(([, block]) => !/^ {4}uses: /m.test(block) && named.test(outsideSteps(block)))
+      .filter(([, block]) => !/^ {4}uses: /m.test(block) && named.test(withoutNames(outsideSteps(block))))
       .map(([name]) => name),
   ];
 }
@@ -156,8 +158,11 @@ test("a secret for a whole workflow or job is seen in every form, in any workflo
 
 test("a name may mention secrets, and an expression in it may not", () => {
   const text = (name, more = "") => `name: ${name}\non: push\njobs:\n  a:\n    name: ${name}\n${more}    steps:\n      - run: echo\n`;
-  assert.deepEqual(sharedSecrets(text("Deploy production without shared secrets")), []);
-  for (const name of ["${{ secrets.A }}", '"${{ secrets.A }}"', "all\n      ${{ secrets.A }}", '"\\x73ecrets"', ">-\n      ${{\n      secrets.A }}"]) {
+  for (const name of ["Deploy production without shared secrets", "No secrets!", "(no) secrets & more: none", '"No secrets, please"']) {
+    assert.deepEqual(sharedSecrets(text(name)), [], name);
+    assert.equal(withoutNames(`      - name: ${name}\n        run: echo\n`), "\n        run: echo\n", name);
+  }
+  for (const name of ["${{ secrets.A }}", '"${{ secrets.A }}"', "all\n      ${{ secrets.A }}", "a ${{ secrets.A }}", '"no\n      ${{ secrets.A }}"', '"\\x73ecrets"', ">-\n      ${{\n      secrets.A }}"]) {
     assert.deepEqual(sharedSecrets(text(name)), ["the workflow", "a"], name);
   }
   assert.deepEqual(sharedSecrets(text("secrets", "    env:\n      name: ${{ secrets.A }}\n")), ["a"]);
@@ -302,7 +307,7 @@ function ungatedJobs(text) {
       return /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(always) && !otherShell(always) && !/^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m.test(always);
     };
     const all = steps(block);
-    const secret = all.findIndex((step) => /secrets|\\[xu]/i.test(step));
+    const secret = all.findIndex((step) => /secrets|\\[xu]/i.test(withoutNames(step)));
     const gate = all.findIndex(gateStep);
     return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || otherShell(text.split(/^jobs:/m)[0]) || otherShell(header(block)) || gate < 0 || (secret >= 0 && gate >= secret);
   });
@@ -340,6 +345,9 @@ test("deploy checks the commit again only when `changes` checked it in an earlie
 test("a production deploy checks its commit before it migrates and before it reads a secret", () => {
   const text = workflow("deploy-production.yml");
   assert.deepEqual(ungatedJobs(text), []);
+  const renamed = text.replaceAll("- name: Check the release commit\n", "- name: Check the release commit before reading secrets\n");
+  assert.notEqual(renamed, text);
+  assert.deepEqual(ungatedJobs(renamed), [], "a step name is no secret");
   const run = "        run: bash .github/scripts/release-gate.sh\n";
   for (const broken of [
     "",
