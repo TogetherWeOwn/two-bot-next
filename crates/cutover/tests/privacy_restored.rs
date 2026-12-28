@@ -432,6 +432,47 @@ async fn the_wrong_databases_are_refused_and_change_nothing() {
     previous.close().await;
 }
 
+/// The restore brings back what staff wrote about a temporary ban. Its rows stay after
+/// a deletion, so they alone do not show that the deletion must be repeated.
+#[tokio::test]
+async fn a_repeated_deletion_clears_the_staffs_words_about_a_temporary_ban() {
+    const BANNED: &str = "123456789012345620";
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    sqlx::query(
+        "INSERT INTO moderation_scheduled_unbans
+           (request_id, guild_id, user_id, execute_at, reason, state, created_at)
+         VALUES ('r', $1, $2, now() + interval '300 days', 'Temporary ban expired: staff text',
+                 'pending', now())",
+    )
+    .bind(GUILD)
+    .bind(BANNED)
+    .execute(previous.pool())
+    .await
+    .unwrap();
+    previous.before_the_backup().await;
+    let archive = Archive::of(&previous).await;
+    previous.after_the_backup().await;
+    for step in [AsksForDeletion, IsDeleted] {
+        previous.does(BANNED, step).await;
+    }
+    restored.bring_back(&archive).await;
+
+    for deletions in [4, 0] {
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert_eq!(repeated.unwrap().deletions, deletions);
+    }
+    let saved: Vec<String> = sqlx::query_scalar(
+        "SELECT concat_ws(' ', user_id, state, reason) FROM moderation_scheduled_unbans",
+    )
+    .fetch_all(restored.pool())
+    .await
+    .unwrap();
+    let kept = two_bot_core::member_moderation::ERASED_UNBAN_REASON;
+    assert_eq!(saved, [format!("{BANNED} quarantined {kept}")]);
+    restored.close().await;
+    previous.close().await;
+}
+
 /// A deletion waits for a moderation step that is not settled. The rest is done, and
 /// the result says that one is missing. The next run does it.
 #[tokio::test]

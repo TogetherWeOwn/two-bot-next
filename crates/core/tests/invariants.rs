@@ -163,11 +163,23 @@ mod giveaways {
                     let pool = single_reroll_pool(&eligible, &keep);
                     let next = single_reroll_winners(&winners, replaced, &draw(&pool, &seed, 1));
                     let distinct: BTreeSet<_> = next.iter().collect();
+                    let has_replacement = eligible.iter().any(|person| !winners.contains(person));
+                    let expected_len = winners.len() - 1 + usize::from(has_replacement);
                     assert_eq!(distinct.len(), next.len(), "{winners:?} -> {next:?}");
-                    assert!(next.len() <= winners.len());
+                    assert_eq!(
+                        next.len(),
+                        expected_len,
+                        "{eligible:?} / {winners:?} - {replaced} -> {next:?}"
+                    );
                     assert!(!next.contains(replaced), "{replaced} kept their seat");
                     for kept in winners.iter().filter(|winner| *winner != replaced) {
                         assert!(next.contains(kept), "{kept} lost their seat");
+                    }
+                    for person in &next {
+                        assert!(
+                            winners.contains(person) || eligible.contains(person),
+                            "{person} was neither kept nor eligible"
+                        );
                     }
                 }
             }
@@ -1595,12 +1607,13 @@ mod room_queue {
             wanted: String,
             renamed_at: Option<u64>,
         }
+        const FIVE_MINUTES_MS: u64 = 5 * 60 * 1_000;
         let ops = [
             Op::Want("Ark"),
             Op::Want("Bo"),
             Op::Apply,
-            Op::Wait(RENAME_MIN_INTERVAL_MS - 1),
-            Op::Wait(RENAME_MIN_INTERVAL_MS),
+            Op::Wait(FIVE_MINUTES_MS - 1),
+            Op::Wait(FIVE_MINUTES_MS),
         ];
         every_sequence(7, &ops, Case::default, |case, op| {
             match op {
@@ -1612,7 +1625,7 @@ mod room_queue {
                 Op::Apply => {
                     let allowed = case
                         .renamed_at
-                        .is_none_or(|at| case.now - at >= RENAME_MIN_INTERVAL_MS);
+                        .is_none_or(|at| case.now - at >= FIVE_MINUTES_MS);
                     let due = case.real.take_due(case.now);
                     ensure(due.is_empty() || allowed, || format!("{due:?} too early"))?;
                     if let Some((_, name)) = due.into_iter().next() {

@@ -190,10 +190,8 @@ impl QueueRow {
     /// erasure and an opt-out remove the record, and a later stay replaces it. A
     /// restore can bring it back, and then it takes the proof out of the job.
     fn join_on_record(&self, member: &QueuedMember) -> Option<i64> {
-        self.proven_join_ms.filter(|joined| {
-            member.joined_at_ms == Some(*joined)
-                && member.deleted_at_ms.is_none_or(|deleted| *joined > deleted)
-        })
+        self.proven_join_ms
+            .filter(|joined| member.stay_record().matches_proven(*joined))
     }
 
     /// A welcome needs a proven stay, and Discord has to say that the member is in
@@ -611,12 +609,13 @@ impl OnboardingRuntime {
     pub async fn unconfirmed_interaction(
         &self,
         interaction: &Interaction,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         if owns_welcome_preview(interaction) {
+            let banner = self.preview_banner();
             return self
-                .preview_guidance(
+                .reply_unconfirmed(
                     interaction,
-                    "I couldn't confirm this preview. Please try again. No delivery was attempted.",
+                    &format!("{banner}\nI couldn't confirm this preview. Please try again. No delivery was attempted."),
                 )
                 .await;
         }
@@ -626,13 +625,13 @@ impl OnboardingRuntime {
                 if data.custom_id == GAME_PREVIEW_SELECT_ID
         ) {
             return self
-                .reply(
+                .reply_unconfirmed(
                     interaction,
                     "Preview — roles not changed. I couldn't confirm this preview. No roles were changed. Please open the menu and try again.",
                 )
                 .await;
         }
-        self.reply(
+        self.reply_unconfirmed(
             interaction,
             "I couldn't confirm this interaction. Your selection may already have been processed, so I won't apply it again. Please open the menu and try again.",
         )
@@ -703,7 +702,7 @@ impl OnboardingRuntime {
             {
                 self.handle_acknowledged(&interaction, now_ms).await
             } else {
-                self.unconfirmed_interaction(&interaction).await
+                self.unconfirmed_interaction(&interaction).await.map(|_| ())
             };
         }
         let config = self.config().await?;
@@ -1706,6 +1705,27 @@ impl OnboardingRuntime {
                 &interaction.token,
                 content,
             ),
+        )
+        .await
+        .map_err(|_| RuntimeError::Discord)?
+        .map_err(|_| RuntimeError::Discord)
+    }
+
+    /// [`Self::reply`] without a confirmed acknowledgement. `false` if Discord never took
+    /// it, so that no reply can reach the member.
+    async fn reply_unconfirmed(
+        &self,
+        interaction: &Interaction,
+        content: &str,
+    ) -> Result<bool, RuntimeError> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.executor
+                .edit_unconfirmed_interaction_response_with_blocked_retry(
+                    interaction.application_id.get(),
+                    &interaction.token,
+                    content,
+                ),
         )
         .await
         .map_err(|_| RuntimeError::Discord)?
