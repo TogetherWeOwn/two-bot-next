@@ -46,8 +46,9 @@ in the same change. Pushes to `main` run every job with the whole checkout.
 
 ## Staging and production
 
-A merge to `main` does not change production. [`deploy-production.yml`](../../.github/workflows/deploy-production.yml)
-ships one approved [release candidate](../release-candidates.md). Labeling a same-repository PR
+A merge to `main` changes nothing in production. A maintainer starts
+[`deploy-production.yml`](../../.github/workflows/deploy-production.yml)
+for the head of `main`; there is no staging soak and no SHA input. Labeling a same-repository PR
 `preview` deploys its head to the shared staging Worker through
 [`deploy-preview.yml`](../../.github/workflows/deploy-preview.yml) instead;
 removing the label or closing the PR hands staging back to `main` through

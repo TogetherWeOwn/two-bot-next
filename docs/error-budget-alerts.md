@@ -187,7 +187,7 @@ None of these rules changes the burn thresholds, windows or budget above.
 `two_bot_dispatch_drops_total{lane}` grows in three consecutive completed
 keepalive sample windows after a baseline. The fixed lanes are `messages`,
 `interactions`, `registry`, `privileged`, `busy` and `reactions`; each has its
-own streak. Reaction drops include per-member fairness refusals, so sustained
+own streak. Reaction drops are refusals at the role-menu queue's limits, so sustained
 growth is not by itself proof of undersizing, nor of gateway packet loss.
 
 A single burst stays silent. Flat or backwards counter windows clear the

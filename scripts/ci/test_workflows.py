@@ -213,8 +213,8 @@ class WorkflowTests(unittest.TestCase):
         workflow = self.workflows["deploy-production.yml"]
         self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         self.assertEqual(workflow["concurrency"],
-                         {"group": "two-bot-production", "cancel-in-progress": "false", "queue": "max"})
-        for name in ("gate", "deploy"):
+                         {"group": "two-bot-production", "cancel-in-progress": "false"})
+        for name in ("changes", "deploy"):
             self.assertIn("github.ref == 'refs/heads/main'", workflow["jobs"][name]["if"], name)
 
     def test_production_keeps_secrets_out_of_checkouts_and_shared_env(self):
@@ -224,22 +224,31 @@ class WorkflowTests(unittest.TestCase):
         for name, job in workflow["jobs"].items():
             self.assertNotIn("secrets.", str(job.get("env", "")), f"{name}: job-level secret")
             self.assertNotIn("secrets", job, f"{name}: no inherited secrets")
-            for step in job.get("steps", []):
+            for step in job["steps"]:
                 if str(step.get("uses", "")).startswith("actions/checkout@"):
                     self.assertEqual(step["with"]["persist-credentials"], "false", name)
 
     def test_production_migration_failure_blocks_the_deploy(self):
         jobs = self.workflows["deploy-production.yml"]["jobs"]
-        self.assertEqual(jobs["migrate_apply"]["needs"], "gate")
-        self.assertIn("migrations_pending == 'true'", jobs["migrate_apply"]["if"])
+        self.assertEqual(jobs["migrate_apply"]["needs"], ["changes", "migrate_plan", "live_check"])
+        self.assertIn("pending == 'true'", jobs["migrate_apply"]["if"])
         deploy = jobs["deploy"]
-        self.assertEqual(deploy["needs"], ["gate", "migrate_apply"])
-        self.assertIn("needs.gate.result == 'success'", deploy["if"])
-        self.assertNotIn("needs.gate.result == 'skipped'", deploy["if"])
-        self.assertIn("needs.migrate_apply.result == 'success'", deploy["if"])
+        self.assertEqual(deploy["needs"], ["changes", "live_check", "migrate_apply"])
+        for job in ("live_check", "migrate_apply"):
+            self.assertIn(f"needs.{job}.result == 'success'", deploy["if"])
+            self.assertNotIn(f"needs.{job}.result != ", deploy["if"])
         self.assertIn("needs.migrate_apply.result == 'skipped'", deploy["if"])
-        self.assertNotIn("result != ", deploy["if"])
-        self.assertEqual(jobs["rollback"]["needs"], ["gate", "deploy"])
+        self.assertNotIn("needs.live_check.result == 'skipped'", deploy["if"])
+        self.assertEqual(jobs["rollback"]["needs"], "deploy")
+
+    def test_only_production_deploys_and_rollbacks_leave_a_deployment_record(self):
+        # The stable release finds the live commit in the ten newest records, so a job that only reads must not add one.
+        records = {(workflow, name) for workflow, text in self.workflows.items() for name, job in text["jobs"].items()
+                   if isinstance(environment := job.get("environment"), (str, dict))
+                   and (environment if isinstance(environment, str) else environment["name"]) == "production"
+                   and (isinstance(environment, str) or environment.get("deployment") != "false")}
+        self.assertEqual(records, {("deploy-production.yml", "deploy"), ("deploy-production.yml", "rollback"),
+                                   ("deploy-music-production.yml", "production")})
 
     def test_duplicate_keys_cannot_hide_an_enabled_job(self):
         with self.assertRaises(ValueError):
@@ -492,7 +501,7 @@ sys.exit(1) if answers.get(sys.argv[-1]) is None else print(json.dumps(answers[s
             ("music-staging-b3-probe.yml", "probe", 3,
              {"PLAYER_TOKEN": "S2", "LISTENER_TOKEN": "S3", "ADMIN_TOKEN": "R1", "REVISION": "candidate"}, "S2,S3,R1"),
             # The run cannot read the tokens already stored on staging, so it has none to compare.
-            ("deploy-music-production.yml", "staging", 8, {"STAGING_INTERACTIONS": "true", "GITHUB_RUN_ATTEMPT": "1"}, ""),
+            ("deploy-music-production.yml", "staging", 6, {"STAGING_INTERACTIONS": "true", "GITHUB_RUN_ATTEMPT": "1"}, ""),
         )
         # Every command that would leave the machine is a stub. Uploads, images and players land in `effects`.
         stub = """#!/bin/bash

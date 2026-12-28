@@ -28,7 +28,6 @@
 - [Backfill](backfill-runbook.md)
 - [Deploy preflight](preflight.md)
 - [Deploy](production-deploy.md)
-- [Release candidates](release-candidates.md)
 - [Releases](releases.md)
 - [Logging](logging.md)
 - [Event catalog](observability-event-catalog.md)
