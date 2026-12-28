@@ -199,6 +199,7 @@ pub fn reply_response(mut response: InteractionResponse) -> InteractionResponse 
 
 #[cfg(test)]
 mod tests {
+    mod bug_d7c9204e;
     use super::*;
 
     fn interaction(kind: u8, data: serde_json::Value) -> Interaction {
