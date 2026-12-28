@@ -218,7 +218,6 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   #historyTail: Promise<unknown> = Promise.resolve();
   #switchWriters = 0;
   /** Start Autoplays still waiting on their player, and the setting to put back if they all fail. A newer choice drops it. */
-  #autoplayStarts: { pending: number; was: number } | undefined;
   readonly #restoring = new Map<string, Promise<void>>();
 
   constructor(ctx: DurableObjectState, env: MusicEnv) {
@@ -256,6 +255,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         this.sql.exec(`ALTER TABLE cards ADD COLUMN ${column} ${type}`);
       }
     }
+    // A Join or Start Autoplay that a restart cut off kept its card beside the new player's. Nothing else retires it then.
+    this.sql.exec(`UPDATE cards SET restore = NULL, due = ? WHERE restore IS NOT NULL AND ended IS NOT NULL AND NOT restoring AND EXISTS (
+      SELECT 1 FROM cards AS newer WHERE newer.channel = cards.channel AND newer.marker != cards.marker AND newer.message IS NOT NULL
+        AND newer.started >= cards.ended)`, Date.now());
   }
 
   #rows<T>(query: string, ...args: (string | number | null)[]): T[] {
@@ -544,11 +547,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return waiting.find(({ opened }) => opened === told.opened_ms) ?? (took ? undefined : waiting[0]);
   }
 
-  /** A card whose restore has begun (`restoring`) keeps the songs still missing until they are queued or its ten minutes are up. */
+  /** A card whose restore has begun (`restoring`) keeps the songs still missing until they are queued or its ten minutes are up.
+   * One whose button is being handled keeps them until that ends. */
   async #retireEndedCard(channel: string, of?: { identity: number; epoch: number }) {
     if (this.#rows(`UPDATE cards SET restore = NULL, due = ? WHERE channel = ? AND restore IS NOT NULL AND ended IS NOT NULL AND NOT restoring
-      AND identity = coalesce(?, identity) AND epoch = coalesce(?, epoch) RETURNING marker`,
-      Date.now(), channel, of?.identity ?? null, of?.epoch ?? null).length) await this.#arm();
+      AND identity = coalesce(?, identity) AND epoch = coalesce(?, epoch) AND marker NOT IN (SELECT value FROM json_each(?)) RETURNING marker`,
+      Date.now(), channel, of?.identity ?? null, of?.epoch ?? null, JSON.stringify([...this.#endedPresses])).length) await this.#arm();
   }
 
   async cardBegin(identity: number, epoch: number, marker: string): Promise<boolean> {
@@ -736,22 +740,23 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (recovering && (!card || this.#waiting(channel))) return { message: `Bringing the queue back in <#${channel}>.` };
     if (!card || this.#endedPresses.has(marker)) return ENDED;
     this.#endedPresses.add(marker);
-    this.sql.exec("UPDATE cards SET restoring = 1 WHERE marker = ?", marker);
+    if (action === "restore") this.sql.exec("UPDATE cards SET restoring = 1 WHERE marker = ?", marker);
+    const revision = action === "autoplay" ? this.#autoplaySetting().revision : undefined;
     const songs = JSON.parse(card.restore) as Restore;
     let done: string | undefined;
     let refusal = UNAVAILABLE;
-    let settleStart: ((started: boolean) => Promise<void>) | undefined;
     try {
       await this.#restoreFirst(channel, Math.min(press.until, Date.now() + RESTORE_WAIT_MS));
       const answer = await this.#onPlayer(press.guild, channel, { user: press.user, until: press.until }, async (player) => {
-        if (action === "autoplay") settleStart ??= await this.#startAutoplay();
         const room = { guild: press.guild, channel, ...player }, expires = Date.now() + ENDED_PRESS_MS;
         const bot = this.#bot(player.identity);
         if (action !== "restore") {
-          const joined = await bot.join(room, press.user, expires);
+          const joined = await bot.join(room, press.user, expires, revision);
           if (joined === FREED) return FREED;
           if (joined === 204) {
-            done = action === "join" ? `Joined <#${channel}>. Add a song with \`/music play\`.`
+            // The player's object did this already, unless it still runs the version before it.
+            if (revision !== undefined) await this.startAutoplay(press.guild, revision).catch(() => {});
+            done = this.#autoplaySetting().autoplay !== AUTOPLAY_SETTING.radio || action === "join" ? `Joined <#${channel}>. Add a song with \`/music play\`.`
               : `Autoplay is on: playing members' favorites in <#${channel}>.`;
           }
           return;
@@ -773,14 +778,12 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if ("refused" in answer) refusal = answer.refused === 403 ? notPermitted(channel) : UNAVAILABLE;
       else if ("busy" in answer) refusal = BUSY;
     } catch { }
-    await settleStart?.(!!done).catch(() => {});
     this.#endedPresses.delete(marker);
     // Once Restore has begun, neither another button nor a replacement card consumes its remaining songs.
     const used = action === "restore" ? !songs.length : !card.restoring && (done
       || this.#rows("SELECT marker FROM cards WHERE channel = ? AND ended IS NULL AND message IS NOT NULL", press.channel).length);
     if (used) this.sql.exec("UPDATE cards SET restore = NULL, due = ? WHERE marker = ?", Date.now(), marker);
-    else if (action !== "restore") this.sql.exec("UPDATE cards SET restoring = ? WHERE marker = ?", card.restoring, marker);
-    else if (done) done += ` Press Restore Queue again for the ${songs.length === 1 ? "last one" : `other ${songs.length}`}.`;
+    else if (action === "restore" && done) done += ` Press Restore Queue again for the ${songs.length === 1 ? "last one" : `other ${songs.length}`}.`;
     await this.#arm();
     return done ? { message: done } : refusal;
   }
@@ -1100,26 +1103,17 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (this.#autoplayTurn()) throw RangeError("another autoplay turn");
   }
 
-  #switchAutoplay(mode: number) {
-    this.sql.exec("UPDATE settings SET revision = revision + (autoplay IS NOT ?), autoplay = ?", mode, mode);
+  /** Turns radio on once a player took a Start Autoplay, unless the setting changed since the press read `revision`. */
+  async startAutoplay(guild: string, revision: number): Promise<void> {
+    this.#bind(guild);
+    if (this.#autoplaySetting().revision !== revision || this.#autoplaySetting().autoplay === AUTOPLAY_SETTING.radio) return;
+    await this.#switchFree();
+    this.sql.exec("UPDATE settings SET revision = revision + 1, autoplay = ? WHERE revision = ? AND autoplay IS NOT ?",
+      AUTOPLAY_SETTING.radio, revision, AUTOPLAY_SETTING.radio);
   }
 
-  /** Turns autoplay on for a player that may still refuse. Call the result with whether it started. */
-  async #startAutoplay(): Promise<(started: boolean) => Promise<void>> {
-    await this.#switchFree();
-    const starts = this.#autoplayStarts ??= { pending: 0, was: this.sql.exec<{ autoplay: number }>("SELECT autoplay FROM settings").one().autoplay };
-    starts.pending++;
-    this.#switchAutoplay(AUTOPLAY_SETTING.radio);
-    return async (started) => {
-      starts.pending--;
-      if (!started) {
-        if (starts.pending) return;
-        await this.#switchFree();
-        if (starts.pending || this.#autoplayStarts !== starts) return;
-        this.#switchAutoplay(starts.was);
-      }
-      if (this.#autoplayStarts === starts) this.#autoplayStarts = undefined;
-    };
+  #autoplaySetting() {
+    return this.sql.exec<{ autoplay: number; revision: number }>("SELECT autoplay, revision FROM settings").one();
   }
 
   async toggleSetting(guild: string, setting: "stay_247" | "pause_when_empty" | "small_art", press: Pick<Press, "id" | "until">, to?: boolean): Promise<MusicSettings> {
@@ -1137,10 +1131,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (pause_when_empty !== undefined && typeof pause_when_empty !== "boolean") throw RangeError("invalid pause mode");
     if (small_art !== undefined && typeof small_art !== "boolean") throw RangeError("invalid art size");
     if (accent !== undefined && accent !== "cover" && accent !== "off") throw RangeError("invalid accent");
-    if (autoplay_mode !== undefined) {
-      await this.#switchFree();
-      this.#autoplayStarts = undefined;
-    }
+    if (autoplay_mode !== undefined) await this.#switchFree();
     const mode = autoplay_mode === undefined ? null : AUTOPLAY_SETTING[autoplay_mode];
     this.sql.exec(`UPDATE settings SET revision = revision + (autoplay IS NOT coalesce(?, autoplay)),
       autoplay = coalesce(?, autoplay), stay_247 = coalesce(?, stay_247),

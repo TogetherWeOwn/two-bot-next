@@ -97,12 +97,14 @@ export class MusicBot extends Container<MusicEnv> {
   private admitting = false;
   private commandLaunch: { epoch: number; ready: Promise<void> } | undefined;
   private stopped = 0;
-  /** The session a member's start launched, until the player is sent something to do. A refused start must not leave it running. */
+  /** The session a member's start launched, until the player may have taken a song, a Join or a saved queue. A refused start must not leave it running. */
   private unused: Session | undefined;
-  /** Starts from members now waiting on this player. */
+  /** Starts and saved queues now waiting on this player. */
   private starts: number | undefined;
   /** The player that a refused start is freeing, or freed last. */
   private freeing: { epoch: number; done: Promise<void> } | undefined;
+  /** Settles once a Start Autoplay that is waiting on this player has turned radio on or was refused. */
+  private autoplayStart: Promise<unknown> | undefined;
   /** Epoch and reason of the refusal just before this write, so a run of the same one is logged once. Any accepted write clears it. */
   private refusedSave: string | undefined;
 
@@ -210,7 +212,7 @@ export class MusicBot extends Container<MusicEnv> {
     await bot.ctx.storage.put(SESSION, { ...launch, phase: "running" });
   }
 
-  /** Runs a member's start. If it launched the player and nothing was sent there, the last start to give up frees the player. */
+  /** Runs what may fill the player. If a member's start launched it and it took nothing, the last to give up frees it. */
   static async #start<T>(bot: MusicBot, epoch: number, run: () => Promise<T>): Promise<T | typeof FREED> {
     if (bot.freeing?.epoch === epoch) {
       await bot.freeing.done;
@@ -222,9 +224,11 @@ export class MusicBot extends Container<MusicEnv> {
       const { unused } = bot;
       if (unused && !bot.starts) {
         bot.unused = undefined;
-        const done = MusicBot.#retire(bot, unused).catch(() => {});
-        bot.freeing = { epoch: unused.epoch, done };
-        bot.ctx.waitUntil(done);
+        if (bot.stopped < unused.epoch) {
+          const done = MusicBot.#retire(bot, unused).catch(() => {});
+          bot.freeing = { epoch: unused.epoch, done };
+          bot.ctx.waitUntil(done);
+        }
       }
     }
   }
@@ -257,29 +261,37 @@ export class MusicBot extends Container<MusicEnv> {
     });
   }
 
-  async join(room: Session, member: string, expires: number): Promise<number | typeof FREED> {
-    return MusicBot.#start(this, room.epoch, async () => {
+  /** `autoplay` is the settings revision a Start Autoplay read: radio goes on only once the player took the Join. */
+  async join(room: Session, member: string, expires: number, autoplay?: number): Promise<number | typeof FREED> {
+    const joining = MusicBot.#start(this, room.epoch, async () => {
       if (!await MusicBot.#awake(this, room, expires, true)) return 409;
       const response = await MusicBot.#playerCommand(this, room, member, { action: "join" }, expires);
       void response.body?.cancel().catch(() => {});
+      if (response.status === 204 && autoplay !== undefined) {
+        await this.env.GUILD_MUSIC.getByName(room.guild).startAutoplay(room.guild, autoplay).catch(() => {});
+      }
       return response.status;
     });
+    if (autoplay !== undefined) this.autoplayStart = joining.catch(() => {});
+    return joining;
   }
 
   async restore(room: Session, state: string, expires: number): Promise<number> {
-    this.unused = undefined;
-    if (!await MusicBot.#awake(this, room, expires)) return 409;
-    const response = await MusicBot.#sendCommand(this, room, state, expires);
-    void response.body?.cancel().catch(() => {});
-    return response.status;
+    const answer = await MusicBot.#start(this, room.epoch, async () => {
+      if (!await MusicBot.#awake(this, room, expires)) return 409;
+      const response = await MusicBot.#sendCommand(this, room, state, expires);
+      void response.body?.cancel().catch(() => {});
+      return response.status;
+    });
+    return answer === FREED ? 409 : answer;
   }
 
   /** The player's `opened_ms`, and the saved queues it took. An older player does not tell those: it takes only the first,
    * answers 204 to every other, and has the first one's `opened_ms` from then on. */
   async restored(room: Session, expires: number): Promise<Told | undefined> {
-    // A saved queue is about to come back to this player, so a refused start must leave it running.
-    this.unused = undefined;
-    return await MusicBot.#awake(this, room, expires) ? MusicBot.#told(this, room, expires) : undefined;
+    const told = await MusicBot.#start(this, room.epoch, async () =>
+      await MusicBot.#awake(this, room, expires) ? MusicBot.#told(this, room, expires) : undefined);
+    return told === FREED ? undefined : told;
   }
 
   static async #told(bot: MusicBot, room: Session, expires: number): Promise<Told | undefined> {
@@ -416,14 +428,23 @@ export class MusicBot extends Container<MusicEnv> {
       || session.epoch !== room.epoch || bot.stopped >= room.epoch || session.identity !== room.identity
       || session.guild !== room.guild || session.channel !== room.channel) return new Response(null, { status: 409 });
     const saved = typeof command === "string";
-    if (saved || command.action !== "status") bot.unused = undefined;
-    return container.getTcpPort(bot.defaultPort).fetch(`http://music/${saved ? "restore" : "control"}`, {
+    const request = container.getTcpPort(bot.defaultPort).fetch(`http://music/${saved ? "restore" : "control"}`, {
       method: "POST", signal: AbortSignal.timeout(remaining),
       headers: { "x-music-session": session.key, "x-music-command-expires": String(expires),
         // A header, because an older player refuses a body field it does not know.
         ...(awaited && { "x-music-saved": JSON.stringify(awaited) }) },
       body: saved ? command : JSON.stringify(command),
     });
+    if (!saved && command.action !== "enqueue" && command.action !== "join") return request;
+    // Only these can fill a player, and it stays empty if it refused. Without a clear answer it may have taken them.
+    let refused = false;
+    try {
+      const response = await request;
+      refused = response.status >= 400 && response.status < 500;
+      return response;
+    } finally {
+      if (!refused && bot.unused?.epoch === room.epoch) bot.unused = undefined;
+    }
   }
 
   static async #retire(bot: MusicBot, session: Session) {
@@ -436,6 +457,7 @@ export class MusicBot extends Container<MusicEnv> {
   }
 
   static async #end(bot: MusicBot, session: Session) {
+    if (bot.unused?.epoch === session.epoch) bot.unused = undefined;
     if ((await MusicBot.#session(bot))?.epoch === session.epoch) await bot.ctx.storage.delete(SESSION);
     await bot.env.GUILD_MUSIC.getByName(session.guild).release(session.identity, session.epoch);
   }
@@ -560,6 +582,8 @@ export class MusicBot extends Container<MusicEnv> {
     try {
       if (path === "/autoplay/similar" && similarEnabled) return await MusicBot.#commitSimilar(this, session, request);
       if (path === "/autoplay/candidates") {
+        // The player asks once, as soon as it is up or took the Join, so the answer waits for the switch.
+        await this.autoplayStart;
         const enabled = await revision();
         if (enabled !== null) {
           return input ? await autoplayCandidates(input, enabled, async () => this.stopped < epoch && await revision() === enabled) : refused();

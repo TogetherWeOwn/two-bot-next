@@ -285,3 +285,124 @@ test("a part-restored card nobody retries is deleted when its ten minutes are up
   }
   assert.deepEqual([shown(), given()], [false, SONGS.slice(0, 2)]);
 });
+
+/** Presses `action` and cuts GuildMusic off before it hears the player's answer: resolves to that answer, after the restart. */
+async function cutOff({ sim, press }: Awaited<ReturnType<typeof endedCard>>, action: "join" | "autoplay", before?: () => Promise<unknown>) {
+  const { bot } = sim.bots.get(1)!, join = bot.join.bind(bot), answered = Promise.withResolvers<number | string>();
+  bot.join = (...args) => new Promise(() => { void join(...args).then(answered.resolve, answered.reject); });
+  void press(action);
+  const answer = await answered.promise;
+  await before?.();
+  sim.restart();
+  return answer;
+}
+
+for (const posted of ["after", "before"] as const) {
+  test(`a Join cut off by a restart leaves no old card to restore from once a new card came ${posted} it`, async (t) => {
+    const card = await endedCard(t, 1, 3), { sim, newCard, restore, given } = card;
+    const post = async () => {
+      assert.ok(await newCard());
+      await sim.music.cardSettled(1, card.epoch(), "zyxwvutsrq9876543210", "800000000000000009");
+    };
+    assert.equal(await cutOff(card, "join", posted === "before" ? post : undefined), 204);
+    assert.equal(await sim.play(OTHER, ROOM, SONGS[4]!), 204);
+    if (posted === "after") await post();
+    assert.equal(await restore(), ENDED);
+    assert.deepEqual(given(), [SONGS[4]]);
+    await sim.music.alarm();
+    assert.equal(card.shown(), false, "the old card is deleted");
+  });
+}
+
+test("a Join cut off by a restart before any new card leaves the old card's songs to restore", async (t) => {
+  const card = await endedCard(t, 1, 3);
+  assert.equal(await cutOff(card, "join"), 204);
+  assert.deepEqual(await card.restore(), restored("3 songs"));
+});
+
+test("a Start Autoplay cut off by a restart leaves radio on only if the player took the Join", async (t) => {
+  for (const was of ["off", "similar", "radio"] as const) for (const refused of [true, false]) {
+    await t.test(`${was}, ${refused ? "refused" : "joined"}`, async (t) => {
+      const card = await endedCard(t), { sim, discord } = card;
+      await sim.music.updateSettings(GUILD, { autoplay_mode: was });
+      if (refused) sim.hooks.starting = () => { discord.overwrites[ROOM] = [deny(MEMBER, 1)]; };
+      assert.equal(await cutOff(card, "autoplay"), refused ? 403 : 204);
+      assert.equal((await sim.music.settings()).autoplay_mode, refused ? was : "radio");
+    });
+  }
+});
+
+test("Start Autoplay turns radio on for no room while its player starts, and keeps what staff choose meanwhile", async (t) => {
+  for (const choice of [undefined, "off", "similar"] as const) await t.test(`staff choose ${choice ?? "nothing"}`, async (t) => {
+    const { sim, press } = await endedCard(t);
+    await sim.music.updateSettings(GUILD, { autoplay_mode: choice === "off" ? "similar" : "off" });
+    const mode = async () => (await sim.music.settings()).autoplay_mode, seen: string[] = [];
+    const { bot } = sim.bots.get(1)!, up = bot.startAndWaitForPorts.bind(bot);
+    bot.startAndWaitForPorts = (async (options: Parameters<typeof up>[0]) => {
+      seen.push(await mode());
+      if (choice) await sim.music.updateSettings(GUILD, { autoplay_mode: choice });
+      await up(options);
+    }) as typeof up;
+    assert.deepEqual(await press("autoplay"), { message: choice ? `Joined <#${ROOM}>. Add a song with \`/music play\`.`
+      : `Autoplay is on: playing members' favorites in <#${ROOM}>.` });
+    assert.deepEqual([seen, await mode()], [[choice === "off" ? "similar" : "off"], choice ?? "radio"]);
+  });
+});
+
+test("a player that asks for favorites during a Start Autoplay is answered once radio is on", async (t) => {
+  const { sim, press } = await endedCard(t);
+  const { bot } = sim.bots.get(1)!, seen: (number | null)[] = [];
+  const revision = sim.music.autoplayRevision.bind(sim.music);
+  sim.music.autoplayRevision = (...args) => { const at = revision(...args); seen.push(at); return at; };
+  let asked: Promise<Response> | undefined;
+  const fixture = globalThis.fetch;
+  // The player is up, and the member's last checks still run.
+  sim.hooks.starting = () => {
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      globalThis.fetch = fixture;
+      await new Promise((resolve) => setImmediate(resolve));
+      const { epoch, key } = sim.players.get(1)!;
+      asked = bot.confirmAutoplay(epoch, key, new Request("http://music/autoplay/candidates", { method: "POST" }));
+      return fixture(input, init);
+    }) as typeof fetch;
+  };
+  await press("autoplay");
+  assert.ok(asked);
+  await asked;
+  assert.deepEqual(seen, [1]);
+});
+
+for (const action of ["pause", "skip", "resume", "previous"] as const) {
+  test(`${action} on a player still starting does not keep it when the song is then denied`, async (t) => {
+    const { sim, discord } = await endedCard(t), fixture = globalThis.fetch;
+    let sent: number | string | undefined;
+    sim.hooks.starting = () => {
+      globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+        globalThis.fetch = fixture;
+        sent = await sim.command(OTHER, ROOM, action);
+        discord.overwrites[ROOM] = [deny(MEMBER, 1)];
+        return fixture(input, init);
+      }) as typeof fetch;
+    };
+    assert.equal(await sim.play(MEMBER, ROOM, SONGS[1]!), 403);
+    assert.equal(sent, 204);
+    sim.hooks.starting = undefined;
+    await new Promise((resolve) => setImmediate(resolve));
+    discord.voice[OTHER] = ELSEWHERE;
+    assert.equal(await sim.play(OTHER, ELSEWHERE, SONGS[2]!), 204);
+  });
+}
+
+for (const [answer, kept] of [["refused", false], ["lost", true]] as const) {
+  test(`a new player whose first song is ${answer} is ${kept ? "kept, as it may have the song" : "freed"}`, async (t) => {
+    const { sim } = await endedCard(t);
+    const { container } = (sim.bots.get(1)!.bot as unknown as { ctx: { container: { getTcpPort: () => unknown } } }).ctx;
+    container.getTcpPort = () => ({ fetch: async () => {
+      if (answer === "lost") throw Error("synthetic: no answer");
+      return new Response(null, { status: 408 });
+    } });
+    assert.equal(await sim.play(MEMBER, ROOM, SONGS[1]!), kept ? 503 : 408);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(sim.leases(), kept ? [ROOM] : []);
+  });
+}
