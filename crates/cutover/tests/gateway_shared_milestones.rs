@@ -12,13 +12,16 @@
 //! that, each save takes the checkpoint as it finds it, so what a process remembers can
 //! be older than what is stored.
 
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use two_bot_core::backup::dump::end_stay_proofs;
 use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
 use two_bot_core::gateway_session::GatewaySession;
 use two_bot_core::{ChannelClass, EventType, FunnelEvent, FunnelHandlers, MessageInput};
+use two_bot_cutover::db::CutoverDb;
 use two_bot_cutover::gateway_session::{FunnelDispatch, GatewayJob, GatewaySessionStore};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
+use two_bot_cutover::{record_earliest, FunnelWrite, STATEMENT_TIMEOUT_MS};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: u64 = 1_545_644_954_272_137_297;
@@ -630,6 +633,118 @@ async fn a_held_member_does_not_hold_up_the_bot_after_a_move() {
     close(db, second).await;
 }
 
+/// Somebody else holds one of the member's milestones for a long time. The bot saves the
+/// rest within its five seconds, and only this member's message waits.
+#[tokio::test]
+async fn a_held_milestone_does_not_hold_up_the_bot() {
+    let Some((db, second)) = database().await else {
+        return;
+    };
+    let short = std::time::Duration::from_secs(5);
+    for path in PATHS {
+        let [member, other] = [9_200, 9_300].map(|member| member + path as u64);
+        let mut bot = Process::start(db.pool(), "bot").await;
+        for message in [1, 3] {
+            bot.message(member, message, path).await;
+        }
+        let mut stuck = second.begin().await.unwrap();
+        let held = sqlx::query(
+            "SELECT FROM events WHERE member_id = $1 AND event_type = 'second_message' FOR UPDATE",
+        )
+        .bind(member.to_string())
+        .execute(&mut *stuck)
+        .await
+        .unwrap();
+        assert_eq!(held.rows_affected(), 1);
+        for (member, message) in [(member, 4), (other, 5)] {
+            let write = bot.receive(member, message);
+            tokio::time::timeout(short, bot.commit(write, path))
+                .await
+                .unwrap_or_else(|_| panic!("{path:?}: the bot stops after five seconds"));
+        }
+        let store = bot.any_checkpoint();
+        let saved = store.load().await.unwrap().unwrap();
+        assert_eq!(saved.sequence, bot.sequence, "{path:?}");
+        assert_eq!(milestones(db.pool(), other).await, ladder(&[5]), "{path:?}");
+        assert_eq!(milestones(db.pool(), member).await, ladder(&[1, 3]));
+        let left = tokio::time::timeout(short, store.settle_late_messages()).await;
+        assert_eq!(left.expect("a save waits as long").unwrap(), 1, "{path:?}");
+
+        stuck.rollback().await.unwrap();
+        assert_eq!(store.settle_late_messages().await.unwrap(), 0, "{path:?}");
+        assert_eq!(milestones(db.pool(), member).await, ladder(&[1, 3, 4]));
+        sqlx::query("DELETE FROM gateway_sessions")
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    close(db, second).await;
+}
+
+/// The backfill found the member's first message, and its journal entry waits. Meanwhile it
+/// holds that milestone and the member. It gives way before the bot's five seconds are over.
+#[tokio::test]
+async fn a_backfill_that_waits_does_not_hold_up_the_bot() {
+    let Some((db, second)) = database().await else {
+        return;
+    };
+    // The backfill has more time for a statement than the bot.
+    let limit = format!("{STATEMENT_TIMEOUT_MS}ms");
+    let options = PgConnectOptions::clone(&second.connect_options());
+    let patient = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.options([("statement_timeout", limit)]))
+        .await
+        .unwrap();
+    let short = std::time::Duration::from_secs(5);
+    for path in PATHS {
+        let member = 9_400 + path as u64;
+        let mut bot = Process::start(db.pool(), "bot").await;
+        for message in [2, 3] {
+            bot.message(member, message, path).await;
+        }
+        let mut stuck = second.begin().await.unwrap();
+        sqlx::query("SELECT FROM rollback_watermarks WHERE table_name = 'events' FOR UPDATE")
+            .execute(&mut *stuck)
+            .await
+            .unwrap();
+        let backfill = CutoverDb::from_pool(patient.clone());
+        let found = FunnelWrite {
+            member_id: Some(member.to_string()),
+            guild_id: GUILD.to_string(),
+            event_type: "first_message".into(),
+            occurred_at: "2026-10-13T00:00:01.000Z".into(),
+            source: "channel:1".into(),
+            metadata: None,
+        };
+        let waits = tokio::spawn({
+            let (backfill, found) = (backfill.clone(), found.clone());
+            async move { record_earliest(&backfill, &found).await }
+        });
+        waiting(db.pool(), 1).await;
+        let write = bot.receive(member, 4);
+        tokio::time::timeout(short, bot.commit(write, path))
+            .await
+            .unwrap_or_else(|_| panic!("{path:?}: the bot stops after five seconds"));
+        let store = bot.any_checkpoint();
+        let saved = store.load().await.unwrap().unwrap();
+        assert_eq!(saved.sequence, bot.sequence, "{path:?}");
+
+        waits.await.unwrap().expect_err("it gave way");
+        stuck.rollback().await.unwrap();
+        // An operator starts it again.
+        record_earliest(&backfill, &found).await.unwrap();
+        assert_eq!(store.settle_late_messages().await.unwrap(), 0, "{path:?}");
+        assert_eq!(milestones(db.pool(), member).await, ladder(&[1, 3, 4]));
+        sqlx::query("DELETE FROM gateway_sessions")
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    patient.close().await;
+    close(db, second).await;
+}
+
 #[tokio::test]
 async fn a_late_message_respects_an_opt_out_and_a_disabled_guild() {
     let Some((db, second)) = database().await else {
@@ -1082,6 +1197,13 @@ async fn a_start_goes_on_with_the_session_that_nobody_else_finishes() {
             bots[1].session
         };
         assert_eq!(saved.session_id, expected, "{case}");
+        // The runner reads it again, and compares what Discord sends with it.
+        let again = store.load().await.unwrap().unwrap();
+        assert_eq!(
+            (again.session_id, again.sequence),
+            (saved.session_id, saved.sequence),
+            "{case}"
+        );
         if older {
             for write in unsaved {
                 save(&store, write, Path::Funnel).await.unwrap();
@@ -1099,28 +1221,28 @@ async fn a_start_goes_on_with_the_session_that_nobody_else_finishes() {
     }
 }
 
+/// Until so many connections wait for a lock.
+async fn waiting(pool: &PgPool, connections: i64) {
+    for _ in 0..1_000 {
+        let found: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if found == connections {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no {connections} connections wait for a lock");
+}
+
 /// The start can come while the newest bot saves for the first time and moves the row of
 /// the older one. It sees both rows then.
 #[tokio::test]
 async fn a_start_waits_for_the_first_save_of_the_newest_bot() {
-    /// Until so many connections wait for a lock.
-    async fn waiting(pool: &PgPool, connections: i64) {
-        for _ in 0..1_000 {
-            let found: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
-            )
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            if found == connections {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        panic!("no {connections} connections wait for a lock");
-    }
-
     let Some((db, second)) = database().await else {
         return;
     };
