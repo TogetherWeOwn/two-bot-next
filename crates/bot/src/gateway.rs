@@ -18,6 +18,7 @@ use std::sync::{
 };
 
 use crate::community_classifier::classifier_config_from_live;
+use crate::gateway_intake::{Admission, Choice, Intake, Place};
 use crate::gateway_replay::{LimitedReplay, Unrecorded, UnrecordedLedger};
 use crate::membership::{is_foreign_return, written_return, Membership};
 use crate::onboarding::OnboardingJob;
@@ -37,8 +38,8 @@ use two_bot_core::gateway_session::{
 };
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
-    is_onboarding_queue_full, FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore,
-    LifecycleCapture, MusicDeparture,
+    FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
+    MusicDeparture,
 };
 use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
@@ -277,7 +278,6 @@ const DRAIN_CLAIM_MAX: std::time::Duration = std::time::Duration::from_secs(20);
 pub(crate) const DRAIN_SEND_MAX: std::time::Duration = std::time::Duration::from_secs(23);
 /// Set once, when a drain begins.
 pub(crate) type DrainBegan = Arc<std::sync::OnceLock<tokio::time::Instant>>;
-const ACK_LIMIT: usize = 32;
 
 const CHECKPOINT_IO_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 const CHECKPOINT_IO_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
@@ -288,6 +288,8 @@ struct LiveInteraction {
     interaction: Box<twilight_model::application::interaction::Interaction>,
     ticket: tokio::sync::oneshot::Receiver<bool>,
     generation: u64,
+    /// Taken in the intake until this choice ends.
+    place: Option<Place>,
 }
 
 // Upper bound on committed interactions awaiting a worker claim. Claims
@@ -516,46 +518,12 @@ async fn checkpoint_io<T>(
     result
 }
 
-/// Drop guard for the bounded detached-ACK admission counter (`ACK_LIMIT`).
-///
-/// The permit releases when its acknowledgement task finishes — including by
-/// panic unwind — so a panicking `acknowledge` cannot leak capacity until
-/// every later interaction fails with "gateway ingress capacity exhausted".
-struct AckPermit {
-    in_flight: Arc<AtomicUsize>,
-}
-
-impl AckPermit {
-    /// Admit one detached acknowledgement, or `None` at capacity. A refused
-    /// admission rolls its optimistic increment back immediately.
-    fn try_acquire(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
-        if in_flight.fetch_add(1, Ordering::AcqRel) >= ACK_LIMIT {
-            in_flight.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        }
-        Some(Self {
-            in_flight: Arc::clone(in_flight),
-        })
-    }
-
-    #[cfg(test)]
-    fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for AckPermit {
-    fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Cap on admitted in-flight RSVP work per shard runner: spawned-but-
 /// uncompleted prepares plus queued drain entries.
 const RSVP_IN_FLIGHT_LIMIT: usize = 32;
 
 /// Drop guard for the bounded RSVP admission counter
-/// (`RSVP_IN_FLIGHT_LIMIT`), in the [`AckPermit`] fail-closed shape. The
+/// (`RSVP_IN_FLIGHT_LIMIT`). The
 /// permit travels with its [`AcceptedRsvp`] and releases when the serial
 /// drain completes it — including by panic unwind — so a stalled drain
 /// refuses new interactions instead of buffering them forever.
@@ -689,12 +657,6 @@ pub(crate) fn onboarding_worker_failure(cause: OnboardingWorkerFailure) -> sqlx:
         }
     };
     sqlx::Error::InvalidArgument(message.into())
-}
-
-/// Bounded detached-ACK admission is full: reception refuses the interaction
-/// instead of queueing unbounded acknowledgement work.
-fn ingress_capacity_failure() -> sqlx::Error {
-    sqlx::Error::InvalidArgument("gateway ingress capacity exhausted".into())
 }
 
 /// Fatal-runner reason fence: at most 512 chars of the dispatch-supervisor
@@ -864,6 +826,7 @@ struct ReceivedDispatch {
     observed_at: String,
     received: tokio::time::Instant,
     completion: Option<tokio::sync::oneshot::Receiver<bool>>,
+    choice: Choice,
     voice_snapshot_generation: Option<u64>,
     capture_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
     lifecycle_guild: Option<Id<GuildMarker>>,
@@ -876,6 +839,7 @@ impl ReceivedDispatch {
             observed_at: two_bot_core::now_iso(),
             received: tokio::time::Instant::now(),
             completion: None,
+            choice: Choice::None,
             voice_snapshot_generation: None,
             capture_guild: None,
             lifecycle_guild: None,
@@ -1579,6 +1543,7 @@ fn apply_dispatch<I: InviteSource>(
     let timer = crate::gateway_metrics::DispatchTimer::start();
     let mut connected: Option<&str> = None;
     let mut onboarding_job = None;
+    let mut place = None;
     let mut discord_join = None;
     let disposition = automod.as_ref().and_then(|automod| {
         let (delivery, at) = match (edit, dispatch.as_deref()) {
@@ -1634,7 +1599,11 @@ fn apply_dispatch<I: InviteSource>(
         }
         onboarding_job = writer_onboarding
             .as_ref()
+            .filter(|_| !matches!(dispatch.choice, Choice::Refused))
             .and_then(|runtime| runtime.capture(&dispatch.event, pipeline));
+        if let Choice::Open(open) = dispatch.choice {
+            place = Some(open);
+        }
         if let Event::MemberAdd(member) = &dispatch.event {
             discord_join = member
                 .joined_at
@@ -1908,6 +1877,7 @@ fn apply_dispatch<I: InviteSource>(
                                     interaction,
                                     ticket,
                                     generation: observed_generation,
+                                    place,
                                 },
                             );
                         }
@@ -2224,7 +2194,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let command_runtime = runtime.clone();
     let receive_state = Arc::clone(&state);
     let receive_onboarding = onboarding.clone();
-    let in_flight_acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let intake = Intake::default();
     let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
@@ -2287,7 +2257,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let rsvp_sender = receive_rsvp.clone();
             let ack_tracker = Arc::clone(&receive_acks);
             let onboarding = receive_onboarding.clone();
-            let in_flight_acks = Arc::clone(&in_flight_acks);
+            let intake = intake.clone();
             let in_flight_rsvp = Arc::clone(&in_flight_rsvp);
             let pipeline = Arc::clone(&receive_pipeline);
             let voice = receive_voice.clone();
@@ -2654,7 +2624,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
-                            Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, voice_snapshot_generation, capture_guild, lifecycle_guild })
+                            Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, capture_guild, lifecycle_guild })
                         });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
@@ -2730,22 +2700,31 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                         }
                         let acknowledgement = match (onboarding.as_ref(), dispatch.as_deref_mut()) {
-                            (Some(runtime), Some(ReceivedDispatch { event: Event::InteractionCreate(interaction), .. })) => {
+                            (Some(runtime), Some(ReceivedDispatch { event: Event::InteractionCreate(interaction), choice, .. })) => {
                                 match runtime.resolve_interaction(&interaction.0).map(|resolved| resolved.into_owned()) {
                                     Some(resolved) => {
                                         interaction.0 = resolved.clone();
-                                        let permit = match AckPermit::try_acquire(&in_flight_acks) {
-                                            Some(permit) => permit,
-                                            None => return Err(ingress_capacity_failure()),
-                                        };
-                                        let (send, receive) = tokio::sync::oneshot::channel();
                                         let runtime = Arc::clone(runtime);
-                                        tokio::spawn(async move {
-                                            let _permit = permit;
-                                            let confirmed = runtime.acknowledge(&resolved, received_at).await;
-                                            let _ = send.send(confirmed);
-                                        });
-                                        Some(receive)
+                                        let admission = intake.admit(resolved.author_id());
+                                        if let Admission::Open(place) = admission {
+                                            *choice = Choice::Open(place);
+                                            let (send, receive) = tokio::sync::oneshot::channel();
+                                            tokio::spawn(async move {
+                                                let confirmed = runtime.acknowledge(&resolved, received_at).await;
+                                                let _ = send.send(confirmed);
+                                            });
+                                            Some(receive)
+                                        } else {
+                                            *choice = Choice::Refused;
+                                            two_bot_core::metrics::global().gateway_choice_refused();
+                                            if let Admission::Tell(place) = admission {
+                                                tokio::spawn(async move {
+                                                    let _place = place;
+                                                    runtime.refuse(&resolved, received_at).await;
+                                                });
+                                            }
+                                            None
+                                        }
                                     }
                                     None => None,
                                 }
@@ -3113,12 +3092,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
             tokio::select! {
                 result = dispatch => {
                     let result = result.map_err(bounded_runner_reason);
-                    let queue_full = {
-                        let failure = error.lock().expect("gateway error lock");
-                        writer_drained_cleanly = result.is_ok() && failure.is_none();
-                        failure.as_ref().is_some_and(is_onboarding_queue_full)
-                    };
-                    if writer_drained_cleanly || queue_full {
+                    writer_drained_cleanly =
+                        result.is_ok() && error.lock().expect("gateway error lock").is_none();
+                    if writer_drained_cleanly {
                         let _ = drain_began.set(tokio::time::Instant::now());
                         drain_signal.notify_one();
                         let drained = tokio::time::timeout(
@@ -3127,12 +3103,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         )
                         .await;
                         match drained {
-                            // A full queue already failed this start. The drain only
-                            // makes room, so the next one can accept the refused event.
-                            Ok(Err(worker_error)) if queue_full => {
-                                warn!(error = %worker_error, "onboarding queue drain stopped early");
-                                result
-                            }
                             Ok(Err(worker_error)) => {
                                 *state.write().await = GatewayState::Draining;
                                 Err(worker_error)
@@ -3328,6 +3298,7 @@ async fn onboarding_queue(
                                         biased;
                                         _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
                                         result = async {
+                                            let _place = live.place;
                                             if live.ticket.await.unwrap_or(false) {
                                                 runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await.map(|()| true)
                                             } else {
@@ -4974,27 +4945,6 @@ mod tests {
             store.load().await.expect("load").expect("session").sequence,
             7,
             "failed facts drain must still commit the cursor"
-        );
-    }
-
-    /// The ACK permit is a drop guard: a panicking acknowledgement releases its
-    /// slot during unwind, so repeated panics never trip ingress capacity.
-    #[tokio::test]
-    async fn gateway_ack_permit_releases_on_panicking_acknowledge() {
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        for _ in 0..ACK_LIMIT + 1 {
-            let permit = AckPermit::try_acquire(&in_flight).expect("permit must release on panic");
-            assert_eq!(permit.in_flight(), 1);
-            let waiter = tokio::spawn(async move {
-                let _permit = permit;
-                unreachable!("fixture ack panic");
-            });
-            assert!(waiter.await.unwrap_err().is_panic());
-            assert_eq!(in_flight.load(Ordering::Acquire), 0);
-        }
-        assert!(
-            AckPermit::try_acquire(&in_flight).is_some(),
-            "33 panicking acknowledgements must not exhaust ingress capacity"
         );
     }
 }

@@ -564,3 +564,93 @@ async fn a_repeated_opt_out_keeps_what_an_older_one_kept() {
     restored.close().await;
     previous.close().await;
 }
+
+#[tokio::test]
+async fn restored_draws_repeat_deletions_even_without_an_entry() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    sqlx::raw_sql(
+        "INSERT INTO giveaways
+           (guild_id,id,prize,channel_id,message_id,created_by,winners_count,ends_at,
+            status,requirements_json,max_entries,draw_nonce,created_at,updated_at)
+         VALUES ('1773000000000000001','g','prize','1','2','3',3,'2020-01-01',
+                 'drawn','{}',10,'nonce','2020-01-01','2020-01-01');
+         INSERT INTO giveaway_entries VALUES
+           ('1773000000000000001','g','123456789012345601',1,'2020-01-01');
+         INSERT INTO giveaway_draws VALUES
+           ('1773000000000000001','g',1,'2020-01-02T00:00:00Z',4,'hash','seed',
+            '[\"123456789012345601\",\"123456789012345602\",\"123456789012345604\"]',
+            'single:123456789012345603');",
+    )
+    .execute(previous.pool())
+    .await
+    .unwrap();
+    let archive = Archive::of(&previous).await;
+    for member in [
+        "123456789012345601",
+        "123456789012345602",
+        "123456789012345603",
+    ] {
+        previous.does(member, AsksForDeletion).await;
+        previous.does(member, IsDeleted).await;
+    }
+    restored.bring_back(&archive).await;
+    let since = "2021-01-01T00:00:00Z";
+    let report = two_bot_cutover::rollback_delta::report(previous.pool(), since)
+        .await
+        .unwrap();
+    let draws = report
+        .tables
+        .iter()
+        .find(|t| t.table == "giveaway_draws")
+        .unwrap();
+    for start in [since, "2019-01-01T00:00:00Z"] {
+        let mut export = String::new();
+        export_delta(previous.pool(), start, &mut |line| {
+            export.push_str(&line);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(!export.contains("giveaway_draws"));
+    }
+    assert!(matches!(
+        parse_import(r#"{"table":"giveaway_draws","row":{}}"#),
+        Err(two_bot_cutover::rollback_import::ImportError::UnknownTable { .. })
+    ));
+    let dry = repeat_after_restore(&restored.db, &previous.db, ErasureMode::DryRun)
+        .await
+        .unwrap();
+    let done = repeat_after_restore(&restored.db, &previous.db, EXECUTE)
+        .await
+        .unwrap();
+    let again = repeat_after_restore(&restored.db, &previous.db, EXECUTE)
+        .await
+        .unwrap();
+    for db in [&previous, &restored] {
+        let row: (serde_json::Value, String, bool) = sqlx::query_as(
+            "SELECT winner_ids, reroll_kind, drawn_at = '2020-01-02T00:00:00Z' FROM giveaway_draws",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            row.0,
+            serde_json::json!([
+                "000000000000000000",
+                "000000000000000000",
+                "123456789012345604"
+            ])
+        );
+        assert_eq!(row.1, "single:0");
+        assert!(row.2);
+    }
+    assert_eq!((dry.deletions, done.deletions, again.deletions), (3, 3, 0));
+    assert_eq!(draws.status, "unmeasurable");
+    assert_eq!(draws.count, None);
+    assert_eq!(
+        draws.disposition.as_deref(),
+        Some("manual-reconcile-required")
+    );
+    restored.close().await;
+    previous.close().await;
+}

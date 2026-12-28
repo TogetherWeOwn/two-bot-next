@@ -15,6 +15,7 @@ use twilight_model::util::Timestamp;
 use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
 use two_bot_core::onboarding::*;
 use two_bot_core::onboarding_store::*;
+use two_bot_core::router::replies::InteractionReply;
 use two_bot_core::settings::SettingsCache;
 use two_bot_core::{
     ComponentHandler, ComponentOutcome, HandlerId, InteractionRouter, RouterGates, SlashOutcome,
@@ -23,6 +24,7 @@ use two_bot_cutover::gateway_session::{
     mark_onboarding_send, queued_member, unmark_onboarding_send, ClaimedGatewayJob, QueuedMember,
 };
 use two_bot_cutover::settings::SettingsStore;
+use two_bot_discord::interactions::text_response;
 use two_bot_discord::onboarding_config::OnboardingConfig;
 use two_bot_discord::onboarding_messages::{
     defer_ephemeral, picker_components, picker_components_with_apply_id,
@@ -613,6 +615,28 @@ impl OnboardingRuntime {
             .await,
             Ok(Ok(()))
         )
+    }
+
+    /// Tell a member that the bot did not use this choice.
+    pub async fn refuse(&self, interaction: &Interaction, received: tokio::time::Instant) {
+        let reply = text_response(InteractionReply {
+            content: "Too many choices at once, so I skipped this one. Wait a few seconds, then try again.".into(),
+            ephemeral: true,
+        });
+        let told = self
+            .executor
+            .answer_interaction_since_receipt(
+                interaction.id.get(),
+                &interaction.token,
+                &reply,
+                received,
+            )
+            .await
+            .is_ok();
+        tracing::warn!(
+            told,
+            "onboarding intake full; choice refused (one line a rush; see two_bot_gateway_choices_refused_total)"
+        );
     }
 
     pub async fn unconfirmed_interaction(

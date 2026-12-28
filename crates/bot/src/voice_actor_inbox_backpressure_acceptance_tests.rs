@@ -25,7 +25,7 @@
 //!
 //! - Keep `GuildActor.tx` as `mpsc::UnboundedSender<ActorCommand>` and add
 //!   inherent `GuildActor::try_send_command(&self, command: ActorCommand)
-//!   -> bool` with exactly this signature, permit-gated in the `AckPermit`
+//!   -> bool` with exactly this signature, permit-gated in the `RsvpPermit`
 //!   shape: a bounded count of outstanding inbox entries, released as the
 //!   actor loop receives. Method resolution prefers the inherent method
 //!   over the adapter trait below, so these tests exercise the real bound
