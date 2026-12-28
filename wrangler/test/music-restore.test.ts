@@ -73,8 +73,9 @@ async function endedCard(t: TestContext, pool = 1, count = 5) {
   } });
 
   let presses = 0;
-  const restore = () => sim.music.press({ id: `r${++presses}`, until: sim.time.now + MINUTE, identity: 1, guild: GUILD, channel: ROOM,
-    message: CARD, user: MEMBER, roles: [], permissions: "0", customId: `twm:${marker}:1:restore` });
+  const press = (action: "restore" | "join" | "autoplay") => sim.music.press({ id: `r${++presses}`, until: sim.time.now + MINUTE, identity: 1, guild: GUILD, channel: ROOM,
+    message: CARD, user: MEMBER, roles: [], permissions: action === "autoplay" ? "32" : "0", customId: `twm:${marker}:1:${action}` });
+  const restore = () => press("restore");
   /** A press that fails once `at` songs are in. `during` runs inside the press, at the failure. */
   const interrupt = async (kind: NonNullable<typeof fault.kind> = "discord", { at = 2, during }: { at?: number; during?: () => Promise<unknown> } = {}) => {
     Object.assign(fault, { kind, at, during, hits: 0 });
@@ -86,7 +87,7 @@ async function endedCard(t: TestContext, pool = 1, count = 5) {
   const epoch = () => sim.players.get(1)!.epoch;
   /** The new player posts its own now-playing card, as it does once it has a song. */
   const newCard = () => sim.music.cardBegin(1, epoch(), "zyxwvutsrq9876543210");
-  return { sim, discord, given, restore, interrupt, fault, revoke, newCard, epoch, shown: () => posted };
+  return { sim, discord, given, press, restore, interrupt, fault, revoke, newCard, epoch, shown: () => posted };
 }
 
 for (const finished of [0, 1, 2]) {
@@ -128,6 +129,28 @@ for (const when of ["during", "after"] as const) {
     assert.deepEqual([await restore(), given()], [restored("3 songs"), SONGS]);
     await sim.music.alarm();
     assert.deepEqual([shown(), given()], [false, SONGS], "the finished card is then cleaned up");
+  });
+}
+
+for (const action of ["join", "autoplay"] as const) {
+  test(`a failed ${action} beside a delivered card keeps the two songs still waiting for Restore`, async (t) => {
+    const { sim, given, press, restore, interrupt, newCard, epoch } = await endedCard(t);
+    assert.deepEqual(await interrupt("full", { at: 3 }), restored("3 songs", " Press Restore Queue again for the other 2."));
+    assert.equal(await newCard(), true);
+    await sim.music.cardSettled(1, epoch(), "zyxwvutsrq9876543210", "800000000000000002");
+
+    const fixture = globalThis.fetch;
+    let reads = 0;
+    t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+      if (String(input).endsWith(`/channels/${ROOM}`) && ++reads === 2) return new Response(null, { status: 429 });
+      return fixture(input, init);
+    });
+    assert.equal(await press(action), UNAVAILABLE);
+    assert.equal(reads, 2);
+    assert.deepEqual(given(), SONGS.slice(0, 3));
+    await sim.music.alarm();
+    assert.deepEqual([await restore(), given()], [restored("2 songs"), SONGS]);
+    assert.deepEqual([await restore(), given()], [ENDED, SONGS]);
   });
 }
 
