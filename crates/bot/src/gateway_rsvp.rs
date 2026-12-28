@@ -26,7 +26,7 @@ use two_bot_discord::DiscordError;
 pub(crate) const RSVP_IN_FLIGHT_LIMIT: usize = 32;
 
 /// Drop guard for the bounded RSVP admission counter
-/// ([`RSVP_IN_FLIGHT_LIMIT`]), in the `AckPermit` fail-closed shape. The
+/// ([`RSVP_IN_FLIGHT_LIMIT`]). The
 /// permit travels with its [`Accepted`] and releases when the RSVP is done,
 /// including by panic unwind, so a stalled line refuses new interactions
 /// instead of buffering them forever.

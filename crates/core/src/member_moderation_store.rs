@@ -11,7 +11,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 
 use crate::member_moderation::{
     AuditRow, BanAttempt, ClaimState, HistoricalBanAcceptance, MemberModerationStore, MemberQueues,
-    StoreError, UnbanJob, UnbanResolution, UncertainKind, UncertainRow,
+    StoreError, UnbanJob, UnbanResolution, UncertainKind, UncertainRow, ERASED_UNBAN_REASON,
 };
 
 mod warning_history;
@@ -138,9 +138,7 @@ impl PgMemberModerationStore {
         .await
         .map_err(rolled_back_error)?;
         if uncertain {
-            return Err(StoreError::rolled_back(
-                "member has an uncertain ban or unban; resolve it before banning",
-            ));
+            return Err(StoreError::unresolved_effect());
         }
         Ok(())
     }
@@ -209,6 +207,35 @@ impl PgMemberModerationStore {
             .collect()
     }
 
+    /// Whether the member has a saved unban that [`Self::cancel_open_unban`] settles.
+    pub async fn has_open_unban(&self, user_id: &str) -> Result<bool, StoreError> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM moderation_scheduled_unbans WHERE {OPEN_UNBAN})"
+        )))
+        .bind(&self.guild_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_error)
+    }
+
+    /// The member is not banned any more, so settle the saved unban. A deletion can then
+    /// delete its rows, before or after this, and it lifts no later ban. Call this in the
+    /// member's queue, and only if Discord just said so: an old event is no proof.
+    pub async fn cancel_open_unban(&self, user_id: &str) -> Result<(), StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE moderation_scheduled_unbans SET state = 'cancelled', completed_at = NOW(),
+               dispatch_uncertain = FALSE
+             WHERE {OPEN_UNBAN}"
+        )))
+        .bind(&self.guild_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
     /// Bounded operator page over the same fenced rows `surface_uncertain`
     /// reports, oldest request first: at most `limit` rows plus the total
     /// fenced count so `--list` can print its truncation receipt. The limit
@@ -258,6 +285,13 @@ impl PgMemberModerationStore {
         Ok((uncertain, total))
     }
 }
+
+/// A saved unban that is still to run and that nobody is sending. One that is being sent
+/// settles itself. A ban without its answer can still land, and then it needs its unban.
+const OPEN_UNBAN: &str = "guild_id = $1 AND user_id = $2
+    AND state IN ('staged', 'pending', 'quarantined')
+    AND NOT EXISTS (SELECT 1 FROM moderation_member_bans AS ban
+                     WHERE ban.guild_id = $1 AND ban.user_id = $2 AND ban.state = 'prepared')";
 
 const REQUEST_ID_IN_USE: &str = "ban request id is already in use";
 const UNBAN_REQUEST_ID_IN_USE: &str = "unban request id is already in use";
@@ -540,6 +574,26 @@ impl MemberModerationStore for PgMemberModerationStore {
         .bind(&self.guild_id)
         .bind(user)
         .bind(generation)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        // A restore quarantined it and the member's data is deleted, so nobody needs it
+        // after this ban. An imported one has no ban row that could show its order.
+        sqlx::query(
+            "UPDATE moderation_scheduled_unbans AS job SET state = 'superseded',
+               completed_at = $1::text::timestamptz, claim_token = NULL
+             WHERE job.guild_id = $2 AND job.user_id = $3
+               AND job.state = 'quarantined' AND job.reason = $5
+               AND NOT EXISTS (
+                 SELECT 1 FROM moderation_member_bans AS own
+                 WHERE own.request_id = job.request_id AND own.generation >= $4
+               )",
+        )
+        .bind(now)
+        .bind(&self.guild_id)
+        .bind(user)
+        .bind(generation)
+        .bind(ERASED_UNBAN_REASON)
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;

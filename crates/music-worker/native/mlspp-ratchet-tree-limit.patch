@@ -18,6 +18,27 @@
  // struct {
  //     CredentialType credential_type;
  //     select (credential_type) {
+--- a/include/mls/messages.h
++++ b/include/mls/messages.h
+@@ -391,6 +391,18 @@
+   TLS_SERIALIZABLE(proposals, path)
+ };
+ 
++// The most proposals this build decodes in one Commit: one for each leaf of the
++// largest ratchet tree it decodes. A proposal reference can be two bytes on the wire,
++// so the message size does not bound the list: stop before allocating more.
++constexpr size_t MAX_COMMIT_PROPOSALS = 4096;
++
++inline tls::istream&
++operator>>(tls::istream& str, Commit& obj)
++{
++  return str.read_vector_limited(obj.proposals, MAX_COMMIT_PROPOSALS) >>
++         obj.path;
++}
++
+ // struct {
+ //     opaque group_id<0..255>;
+ //     uint32 epoch;
 --- a/include/mls/treekem.h
 +++ b/include/mls/treekem.h
 @@ -130,6 +130,10 @@
@@ -115,3 +136,23 @@
    if (nodes.empty()) {
      return str;
    }
+@@ -1403,6 +1404,19 @@
+     if (!at_leaf && !holds_parent) {
+       throw InvalidParameterError("Leaf node in parent node position");
+     }
++
++    // Parent-hash validation is quadratic in these lists, and a repeated leaf costs
++    // four bytes. RFC 9420 wants them sorted, and each leaf below its parent node.
++    if (holds_parent) {
++      auto next = uint32_t(0);
++      for (const auto leaf : var::get<ParentNode>(node).unmerged_leaves) {
++        if (leaf.val < next || !(leaf < obj.size) ||
++            !NodeIndex(leaf).is_below(i)) {
++          throw InvalidParameterError("Malformed unmerged leaves");
++        }
++        next = leaf.val + 1;
++      }
++    }
+   }
+ 
+   return str;

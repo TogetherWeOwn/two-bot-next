@@ -45,6 +45,10 @@ const ORPHAN_REASON: &str = "Scheduled message run was not recorded";
 mod tests;
 
 #[cfg(test)]
+#[path = "scheduled_sticky_tests.rs"]
+mod sticky_tests;
+
+#[cfg(test)]
 #[path = "scheduled_stale_audit_acceptance_tests.rs"]
 mod acceptance_tests;
 
@@ -151,11 +155,12 @@ enum Step {
 /// the attempt so the supervisor metrics report them; a failed audit write
 /// is logged, finishes the batch, and then fails the attempt too.
 ///
-/// The tick runs two sequential phases sharing one supervisor deadline and
-/// cancellation: scheduled occurrences first, then bounded event reminders.
+/// The tick runs three sequential phases sharing one supervisor deadline and
+/// cancellation: scheduled occurrences first, then bounded event reminders,
+/// then the stickies that a scheduled message landed below.
 /// A completed schedule-store failure stops its batch but still permits the
-/// reminder phase when activation and ownership remain valid. Either phase
-/// failing reports the tick as unhealthy; committed work in either phase is
+/// later phases when activation and ownership remain valid. Any phase
+/// failing reports the tick as unhealthy; committed work in every phase is
 /// retained. No detached work, no phase parallelism, no timeout reset.
 pub(crate) async fn tick(
     pool: &PgPool,
@@ -163,15 +168,17 @@ pub(crate) async fn tick(
     guild: &str,
     clock: impl Fn() -> u64 + Send + Sync,
 ) -> Result<(), ErrorClass> {
+    let started = tokio::time::Instant::now();
     let schedule_error = run_schedule_phase(pool, rest, guild, &clock).await;
     let reminder_error = remind_event_attendees(pool, rest, guild, &clock)
         .await
         .err();
-    match (schedule_error, reminder_error) {
-        (None, None) => Ok(()),
-        (Some(error), None) | (None, Some(error)) => Err(error),
-        (Some(schedule), Some(_)) => Err(schedule),
-    }
+    let sticky_error = crate::scheduled_sticky::repost_buried(pool, rest, guild, &clock, started)
+        .await
+        .map_err(sticky_database)
+        .err();
+    let error = schedule_error.or(reminder_error).or(sticky_error);
+    error.map_or(Ok(()), Err)
 }
 
 /// Claim and run due scheduled occurrences, stopping the batch on the first
@@ -222,8 +229,9 @@ async fn run_schedule_phase(
 }
 
 /// Event reminders share this supervised, activation-fenced ticker, but are
-/// optional one-attempt effects. Never recycle their pre-wire audit fence,
-/// including after a definitive refusal, rendering failure or lost receipt.
+/// optional effects with one attempt per event start. Never recycle their
+/// pre-wire audit fence for a start that can still come due, including after a
+/// definitive refusal, rendering failure or lost receipt.
 async fn remind_event_attendees(
     pool: &PgPool,
     rest: &ActionExecutor,
@@ -231,7 +239,8 @@ async fn remind_event_attendees(
     clock: &impl Fn() -> u64,
 ) -> Result<(), ErrorClass> {
     use two_bot_core::event_reminder_store::{
-        begin_event_reminder_delivery_with_clock, due_event_reminders,
+        begin_event_reminder_delivery_with_clock, delete_passed_reminder_starts,
+        due_event_reminders,
     };
 
     for event in due_event_reminders(pool, guild, clock())
@@ -277,7 +286,9 @@ async fn remind_event_attendees(
             .await
             .map_err(reminder_database)?;
     }
-    Ok(())
+    delete_passed_reminder_starts(pool, guild, clock())
+        .await
+        .map_err(reminder_database)
 }
 
 fn event_reminder_content(
@@ -635,6 +646,14 @@ fn database(error: sqlx::Error) -> ErrorClass {
 
 fn reminder_database(error: sqlx::Error) -> ErrorClass {
     tracing::warn!(reason = db_class(&error), "event reminder store failed");
+    ErrorClass::Database
+}
+
+fn sticky_database(error: sqlx::Error) -> ErrorClass {
+    tracing::warn!(
+        reason = db_class(&error),
+        "sticky after a scheduled message failed"
+    );
     ErrorClass::Database
 }
 
