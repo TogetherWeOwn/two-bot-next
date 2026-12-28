@@ -43,6 +43,11 @@ STRING_JOIN = re.compile(r"\s*(?:\|\|\s*(?:([A-Za-z_][\w$]*)\s*\|\|\s*)?|\n\s*)"
 ESCAPE_RE = re.compile(
     r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|.)|''", re.S
 )
+SQL_CHANGE = re.compile(
+    r"\b(?:ALTER|DROP)\s+(?:TABLE|(?:MATERIALIZED\s+)?VIEW|FUNCTION|PROCEDURE|TYPE)\b", re.I
+)
+ALTER_TABLE_START = re.compile(r"\bALTER\s+TABLE\b", re.I)
+QUOTED_DATA = re.compile(r"\bquote_(?:literal|nullable)\s*\(\s*$", re.I)
 ENUM_LABEL = re.compile(r"\bRENAME\s+VALUE\s*$", re.I)
 LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
@@ -133,33 +138,48 @@ def _unescape(escape):
     return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}.get(code, code)
 
 
-def _string_value(text):
-    if text[0] in "eE":
-        return ESCAPE_RE.sub(_unescape, text[2:-1])
-    return unquote_literal(text)
+def _string_value(text, *, is_data=False):
+    if text[0] not in "eE":
+        return unquote_literal(text)
+    value = ESCAPE_RE.sub(_unescape, text[2:-1])
+    if SQL_CHANGE.search(value) and not is_data:
+        return value
+    # Data such as quote_literal(E'\x3b'): an escaped separator must not split the SQL around it.
+    return ESCAPE_RE.sub(lambda e: re.sub(r"[;,()]", " ", _unescape(e)), text[2:-1])
 
 
 def strip_comments(sql):
     """Blank comments, also those inside strings: a DO body or EXECUTE text is SQL too.
 
-    A comment marker inside a string never hides the SQL after that string.
+    A comment marker inside a string never hides the SQL after that string. A string in an ALTER TABLE statement is a
+    value, such as DEFAULT E'\\x3b', so it is emptied: its ";", "," and "(" are not SQL.
     """
     cleaned = strip_sql_comments(sql)
+    in_alter_table = False
     out = []
     pos = 0
     while literal := LITERAL_RE.search(cleaned, pos):
-        out.append(cleaned[pos:literal.start()])
+        between = cleaned[pos:literal.start()]
+        out.append(between)
         pos = literal.end()
+        if ";" in between:
+            in_alter_table = False
+        if ALTER_TABLE_START.search(between.rsplit(";", 1)[-1]):
+            in_alter_table = True
         if literal.group().startswith('"'):
             # A ";" in here never ends a statement, and findings() splits on it.
             out.append(literal.group().replace(";", " "))
+            continue
+        if in_alter_table:
+            out.append("''")
             continue
         if ENUM_LABEL.search(cleaned, 0, literal.start()):
             out.append("'" + _string_value(literal.group()) + "'")
             continue
 
         # Comment boundaries in EXECUTE belong to the assembled SQL string.
-        parts = [_string_value(literal.group())]
+        is_data = bool(QUOTED_DATA.search(between))
+        parts = [_string_value(literal.group(), is_data=is_data)]
         while join := STRING_JOIN.match(cleaned, pos):
             following = LITERAL_RE.match(cleaned, join.end())
             if not following or following.group().startswith('"'):

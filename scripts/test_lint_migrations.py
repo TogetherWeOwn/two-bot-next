@@ -1054,7 +1054,12 @@ class StagedCommitTests(unittest.TestCase):
     def test_a_drop_after_a_string_with_a_comment_marker_is_refused_at_commit_and_in_ci(self):
         rel = "crates/cutover/migrations/0002_drop.sql"
         drop = "ALTER TABLE members DROP COLUMN live_col;"
-        for sql in (f"SELECT '--'; {drop}\n", f"SELECT '/*'; {drop} SELECT '*/';\n"):
+        for sql in (
+            f"SELECT '--'; {drop}\n",
+            f"SELECT '/*'; {drop} SELECT '*/';\n",
+            "ALTER TABLE members ADD COLUMN delimiter text DEFAULT E'\\x3b', DROP COLUMN live_col;\n",
+            "ALTER TABLE members ADD COLUMN delimiter text DEFAULT E'\\073', DROP COLUMN live_col;\n",
+        ):
             self._add_migration(rel, sql)
             self._assert_refused("[production-read-incompatible] drops, renames or tightens 'live_col'")
         self._add_migration(rel, f"-- rollback-safe-drop: live_col\nSELECT '--'; {drop}\n")

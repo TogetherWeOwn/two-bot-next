@@ -105,6 +105,24 @@ class Findings(unittest.TestCase):
             [("drop", "a"), ("drop", "b")],
         )
 
+    def test_separators_in_string_values_do_not_hide_a_drop(self):
+        for value in (
+            r"E'\x3b'", r"E'\073'", r"E'\u003b'", r"E'\U0000003b'", r"E'\x28'", r"E'\x29'", r"E'\x2c'", r"E'\x22'",
+            "';'", "'('", "$$;$$",
+        ):
+            alter = f"ALTER TABLE t ADD COLUMN x text DEFAULT {value}, DROP COLUMN a;"
+            with self.subTest(value=value):
+                self.assertEqual(self.kinds(alter), [("drop", "a")])
+                self.assertEqual(self.kinds(f"DO $d$ BEGIN {alter} END $d$;"), [("drop", "a")])
+                execute = "EXECUTE '" + alter.replace("'", "''") + "';"
+                self.assertEqual(self.kinds(f"DO $d$ BEGIN {execute} END $d$;"), [("drop", "a")])
+        for value in (r"E'\x3b'", r"E'\x28'", r"E'add\x3b drop'", r"E'\x3bALTER TABLE'"):
+            joined = f"'ALTER TABLE t ADD COLUMN x text DEFAULT ' || quote_literal({value}) || ', DROP COLUMN a'"
+            with self.subTest(joined=joined):
+                self.assertEqual(self.kinds(f"DO $d$ BEGIN EXECUTE {joined}; END $d$;"), [("drop", "a")])
+        two = r"DO $d$ BEGIN EXECUTE E'ALTER TABLE t DROP a\x3b ALTER TABLE t DROP b'; END $d$;"
+        self.assertEqual(self.kinds(two), [("drop", "a"), ("drop", "b")])
+
     def test_enum_labels_are_compared_as_written(self):
         for literal, label in (
             ("'$$active$$'", "$$active$$"),
