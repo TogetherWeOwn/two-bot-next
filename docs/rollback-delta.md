@@ -44,6 +44,18 @@ backup position if the archive records it. With v21 and v22 archives,
 skips the exported row.
 
 1. Stop the bot on the source database and let nobody write to it.
+   Record both sequence positions on the frozen source, even without
+   an export. An opt-out can remove a post-backup event while its ID
+   remains in `rollback_journal`. The next gateway event could reuse
+   that ID and inherit the old journal entry.
+
+   ```sql
+   SELECT last_value AS journal_mark FROM public.rollback_journal_id_seq;
+   SELECT last_value AS event_mark FROM public.events_id_seq;
+   ```
+
+   If you cannot read `event_mark`, keep the bot off. You cannot infer
+   it from the surviving events.
 2. If the frozen source is reachable and you need an export, take one
    fresh export after all privacy actions. Follow the `--export` example
    above with `--since` set to `T_f`. Use this file in place of older
@@ -65,26 +77,23 @@ skips the exported row.
    file offline. If you cannot preserve that order or any check still
    fails, stop and keep the bot off.
 
-   Read `N` on the source.
-
-   ```sql
-   SELECT last_value FROM public.rollback_journal_id_seq;
-   ```
-
-   If the source does not answer, set `N` to the highest `rollback_journal.id`
+   If only `journal_mark` is unavailable, use the highest `rollback_journal.id`
    across all exports, or 1 if none has journal rows. If files may be
-   missing, choose a value far above that maximum. Gaps do no harm.
+   missing, choose a value far above that maximum.
 3. Restore the backup into a separate database. Keep the bot off. For a
    logical restore, set `TWO_RESTORE_URL` to a fresh, migrated database. Run
    `two-bot restore backup.ndjson.gz --force` with your archive path.
    An empty database without the schema fails with exit **1**.
-4. On the restored database, set the `rollback_journal.id` sequence if the
-   archive lacks its position. This includes every v21 and v22 archive.
-   After a native PostgreSQL restore, do this if any post-backup export
-   may be missing. Substitute the number from step 2 for `N`.
+4. After either a logical or a native PostgreSQL restore, advance both
+   sequences on the restored database. Substitute the numbers from step 1
+   for `journal_mark` and `event_mark`. Keep any higher target positions.
+   Gaps do no harm.
 
    ```sql
-   SELECT setval('public.rollback_journal_id_seq', GREATEST(N, (SELECT last_value FROM public.rollback_journal_id_seq)), true);
+   SELECT setval('public.rollback_journal_id_seq', GREATEST(journal_mark, last_value), true)
+   FROM public.rollback_journal_id_seq;
+   SELECT setval('public.events_id_seq', GREATEST(event_mark, last_value), true)
+   FROM public.events_id_seq;
    ```
 
 5. Set `TWO_DATABASE_URL` to the restored database and
@@ -139,6 +148,23 @@ skips the exported row.
    [`manual-reconcile-required` table](#dispositions-for-unmeasurable-tables)
    by hand. On a rerun, `--acknowledge-divergent` changes exit **3** to
    **0**. It still skips conflicting rows.
+
+   Even on exit **0**, compare every `scheduled_messages` row on the
+   restored database with the frozen source. Cancellation deletes a row.
+   Delivery can change its state without changing `updated_at`. Both
+   changes can be absent from the export and the conflict report.
+   Run this on both databases to compare full rows without printing messages.
+
+   ```sql
+   SELECT id, sha256(convert_to(to_jsonb(s)::text, 'UTF8'))
+   FROM public.scheduled_messages AS s ORDER BY id;
+   ```
+
+   Investigate every missing ID and differing row. Reconcile definitions
+   and delivery state before startup. Remove cancelled schedules, keep
+   completed one-shots disabled, and preserve the next run of recurring
+   schedules. Preserve claims, occurrence nonces and `delivery_uncertain`.
+   Keep the bot off if you cannot reconcile a difference or verify delivery.
 
    After the last import and the reconciliation, run
    `two-bot repeat-privacy` again as a dry run. Confirm **0 opt-outs** and
