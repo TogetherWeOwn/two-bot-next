@@ -831,6 +831,33 @@ mod tests {
     }
 
     #[test]
+    fn ready_listing_a_server_restarts_the_missed_removal_count() {
+        let membership = Membership::default();
+        membership.observe(&ready(&[]));
+        assert_eq!(missed(&membership, &[HERE]), None);
+
+        membership.observe(&ready(&[HERE]));
+        membership.observe(&ready(&[]));
+        assert_eq!(missed(&membership, &[HERE]), None);
+        assert_eq!(missed(&membership, &[HERE]), Some(1));
+    }
+
+    #[test]
+    fn guild_create_restarts_the_missed_removal_count() {
+        let membership = Membership::default();
+        membership.observe(&ready(&[]));
+        assert_eq!(missed(&membership, &[HERE]), None);
+
+        membership.observe(&dispatch(
+            "GUILD_CREATE",
+            json!({"id":HERE,"unavailable":true}),
+        ));
+        membership.observe(&ready(&[]));
+        assert_eq!(missed(&membership, &[HERE]), None);
+        assert_eq!(missed(&membership, &[HERE]), Some(1));
+    }
+
+    #[test]
     fn what_nobody_can_tell_is_neither_zero_nor_a_look() {
         let membership = Membership::default();
         assert_eq!(missed(&membership, &[]), None, "no READY yet");

@@ -18,6 +18,7 @@ use std::sync::{
 };
 
 use crate::community_classifier::classifier_config_from_live;
+use crate::gateway_intake::{Admission, Choice, Intake, Place};
 use crate::gateway_replay::{LimitedReplay, Unrecorded, UnrecordedLedger};
 use crate::membership::{is_foreign_return, written_return, Membership};
 use crate::onboarding::OnboardingJob;
@@ -37,8 +38,8 @@ use two_bot_core::gateway_session::{
 };
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
-    is_onboarding_queue_full, FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore,
-    LifecycleCapture, MusicDeparture,
+    FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
+    MusicDeparture,
 };
 use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
@@ -277,9 +278,9 @@ const DRAIN_CLAIM_MAX: std::time::Duration = std::time::Duration::from_secs(20);
 pub(crate) const DRAIN_SEND_MAX: std::time::Duration = std::time::Duration::from_secs(23);
 /// Set once, when a drain begins.
 pub(crate) type DrainBegan = Arc<std::sync::OnceLock<tokio::time::Instant>>;
-const ACK_LIMIT: usize = 32;
 
 const CHECKPOINT_IO_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+const CHECKPOINT_IO_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 /// The most that the optional voice room lookup can add to a start.
 const VOICE_ROOMS_READ_MAX: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -287,6 +288,8 @@ struct LiveInteraction {
     interaction: Box<twilight_model::application::interaction::Interaction>,
     ticket: tokio::sync::oneshot::Receiver<bool>,
     generation: u64,
+    /// Taken in the intake until this choice ends.
+    place: Option<Place>,
 }
 
 // Upper bound on committed interactions awaiting a worker claim. Claims
@@ -415,89 +418,104 @@ impl Header {
     }
 }
 
-/// Client-side bound from pool acquisition through COMMIT, including stalled
-/// responses on an acquired connection. Never restore readiness during drain.
-/// A successful call restores only the snapshot it armed itself: a newer Ready
-/// publication in the same generation, an overlapping failure, or a disconnect
-/// that bumped the generation, stays.
-/// A failed call re-arms only its own generation and records the failure so an
-/// overlapping success cannot restore readiness afterwards: a stale failure
-/// from before a disconnect must not clobber the newer state.
-/// Source: <https://docs.rs/tokio/1/tokio/time/fn.timeout.html>
+/// Shared by the dispatch writer and onboarding queue under the gateway lock.
+#[derive(Default)]
+struct CheckpointState {
+    generation: u64,
+    slow: usize,
+    restore: Option<GatewayState>,
+    failures: u64,
+}
+
+/// Bound pool acquisition through COMMIT with one deadline. Quick successes
+/// leave readiness alone. After the grace period, overlapping slow calls share
+/// one Armed interval. Only the last success can restore the prior state.
+/// A failure immediately arms its generation, records the failure and cancels
+/// restoration. Never overwrite Draining, a new generation or a newer Ready
+/// with a saved snapshot.
 async fn checkpoint_io<T>(
     state: &RwLock<GatewayState>,
     generation: &AtomicU64,
-    failures: &AtomicU64,
+    checkpoints: &std::sync::Mutex<CheckpointState>,
     deadline: std::time::Duration,
     operation: impl std::future::Future<Output = Result<T, sqlx::Error>>,
 ) -> Result<T, sqlx::Error> {
-    let (previous, observed_generation, observed_failures) = {
+    let (observed_generation, may_arm) = {
+        let state = state.read().await;
+        let current = generation.load(Ordering::Acquire);
+        let may_arm = match *state {
+            // Only a temporary Armed can become ready again during our grace
+            // period without a newer Ready publication.
+            GatewayState::Armed => {
+                let io = checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+                io.generation == current && io.restore.is_some()
+            }
+            GatewayState::Draining => false,
+            _ => true,
+        };
+        (current, may_arm)
+    };
+    let grace = tokio::time::sleep(CHECKPOINT_IO_GRACE);
+    let arm_after_grace = async {
+        grace.await;
         let mut state = state.write().await;
-        let previous = *state;
-        if previous != GatewayState::Draining {
+        if *state == GatewayState::Draining
+            || generation.load(Ordering::Acquire) != observed_generation
+        {
+            return false;
+        }
+        let mut io = checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if io.generation != observed_generation {
+            io.generation = observed_generation;
+            io.slow = 0;
+            io.restore = None;
+        }
+        if *state != GatewayState::Armed {
+            io.restore = Some(*state);
             *state = GatewayState::Armed;
         }
-        (
-            previous,
-            generation.load(Ordering::Acquire),
-            failures.load(Ordering::Acquire),
-        )
+        io.slow += 1;
+        true
     };
-    let result = match tokio::time::timeout(deadline, operation).await {
+    let (result, slow) = {
+        let save = tokio::time::timeout(deadline, operation);
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            result = &mut save => (result, false),
+            armed = arm_after_grace, if may_arm => (save.await, armed),
+        }
+    };
+    let result = match result {
         Ok(result) => result,
         Err(_) => Err(sqlx::Error::InvalidArgument(
             "gateway checkpoint deadline exceeded".into(),
         )),
     };
+    if !slow && result.is_ok() {
+        return result;
+    }
     let mut state = state.write().await;
-    if result.is_err() {
-        if *state != GatewayState::Draining
-            && generation.load(Ordering::Acquire) == observed_generation
-        {
-            failures.fetch_add(1, Ordering::AcqRel);
-            *state = GatewayState::Armed;
-        }
-    } else if *state == GatewayState::Armed
-        && generation.load(Ordering::Acquire) == observed_generation
-        && failures.load(Ordering::Acquire) == observed_failures
+    if *state == GatewayState::Draining || generation.load(Ordering::Acquire) != observed_generation
     {
-        *state = previous;
+        return result;
+    }
+    let mut io = checkpoints.lock().unwrap_or_else(|e| e.into_inner());
+    if slow {
+        io.slow -= 1;
+    }
+    if result.is_err() {
+        io.failures += 1;
+        io.restore = None;
+        *state = GatewayState::Armed;
+    } else if io.slow == 0 {
+        if let Some(previous) = io.restore.take() {
+            if *state == GatewayState::Armed {
+                *state = previous;
+            }
+        }
     }
     result
-}
-
-/// Drop guard for the bounded detached-ACK admission counter (`ACK_LIMIT`).
-///
-/// The permit releases when its acknowledgement task finishes — including by
-/// panic unwind — so a panicking `acknowledge` cannot leak capacity until
-/// every later interaction fails with "gateway ingress capacity exhausted".
-struct AckPermit {
-    in_flight: Arc<AtomicUsize>,
-}
-
-impl AckPermit {
-    /// Admit one detached acknowledgement, or `None` at capacity. A refused
-    /// admission rolls its optimistic increment back immediately.
-    fn try_acquire(in_flight: &Arc<AtomicUsize>) -> Option<Self> {
-        if in_flight.fetch_add(1, Ordering::AcqRel) >= ACK_LIMIT {
-            in_flight.fetch_sub(1, Ordering::AcqRel);
-            return None;
-        }
-        Some(Self {
-            in_flight: Arc::clone(in_flight),
-        })
-    }
-
-    #[cfg(test)]
-    fn in_flight(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for AckPermit {
-    fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 /// Cap on admitted in-flight RSVP work per shard runner: spawned-but-
@@ -505,7 +523,7 @@ impl Drop for AckPermit {
 const RSVP_IN_FLIGHT_LIMIT: usize = 32;
 
 /// Drop guard for the bounded RSVP admission counter
-/// (`RSVP_IN_FLIGHT_LIMIT`), in the [`AckPermit`] fail-closed shape. The
+/// (`RSVP_IN_FLIGHT_LIMIT`). The
 /// permit travels with its [`AcceptedRsvp`] and releases when the serial
 /// drain completes it — including by panic unwind — so a stalled drain
 /// refuses new interactions instead of buffering them forever.
@@ -637,12 +655,6 @@ pub(crate) fn onboarding_worker_failure(cause: OnboardingWorkerFailure) -> sqlx:
         }
     };
     sqlx::Error::InvalidArgument(message.into())
-}
-
-/// Bounded detached-ACK admission is full: reception refuses the interaction
-/// instead of queueing unbounded acknowledgement work.
-fn ingress_capacity_failure() -> sqlx::Error {
-    sqlx::Error::InvalidArgument("gateway ingress capacity exhausted".into())
 }
 
 /// Fatal-runner reason fence: at most 512 chars of the dispatch-supervisor
@@ -812,6 +824,7 @@ struct ReceivedDispatch {
     observed_at: String,
     received: tokio::time::Instant,
     completion: Option<tokio::sync::oneshot::Receiver<bool>>,
+    choice: Choice,
     voice_snapshot_generation: Option<u64>,
     capture_guild: Option<twilight_model::id::Id<twilight_model::id::marker::GuildMarker>>,
     lifecycle_guild: Option<Id<GuildMarker>>,
@@ -824,6 +837,7 @@ impl ReceivedDispatch {
             observed_at: two_bot_core::now_iso(),
             received: tokio::time::Instant::now(),
             completion: None,
+            choice: Choice::None,
             voice_snapshot_generation: None,
             capture_guild: None,
             lifecycle_guild: None,
@@ -1477,7 +1491,7 @@ fn apply_dispatch<I: InviteSource>(
     handle: &tokio::runtime::Handle,
     worker_state: &RwLock<GatewayState>,
     generation: &AtomicU64,
-    failures: &AtomicU64,
+    checkpoints: &std::sync::Mutex<CheckpointState>,
     pipeline: &GatewayPipeline<I>,
     store: &GatewaySessionStore,
     automod: Option<Arc<crate::automod_gateway::ProductionAutomod>>,
@@ -1527,6 +1541,7 @@ fn apply_dispatch<I: InviteSource>(
     let timer = crate::gateway_metrics::DispatchTimer::start();
     let mut connected: Option<&str> = None;
     let mut onboarding_job = None;
+    let mut place = None;
     let mut discord_join = None;
     let disposition = automod.as_ref().and_then(|automod| {
         let (delivery, at) = match (edit, dispatch.as_deref()) {
@@ -1582,7 +1597,11 @@ fn apply_dispatch<I: InviteSource>(
         }
         onboarding_job = writer_onboarding
             .as_ref()
+            .filter(|_| !matches!(dispatch.choice, Choice::Refused))
             .and_then(|runtime| runtime.capture(&dispatch.event, pipeline));
+        if let Choice::Open(open) = dispatch.choice {
+            place = Some(open);
+        }
         if let Event::MemberAdd(member) = &dispatch.event {
             discord_join = member
                 .joined_at
@@ -1629,7 +1648,7 @@ fn apply_dispatch<I: InviteSource>(
             let retention_result = handle.block_on(checkpoint_io(
                 worker_state,
                 generation,
-                failures,
+                checkpoints,
                 deadline,
                 async {
                     match retention_lifecycle(store, &dispatch.event).await {
@@ -1653,7 +1672,7 @@ fn apply_dispatch<I: InviteSource>(
             let drain_outcome = handle.block_on(checkpoint_io(
                 worker_state,
                 generation,
-                failures,
+                checkpoints,
                 deadline,
                 async {
                     match pipeline.drain(requests).await {
@@ -1825,7 +1844,7 @@ fn apply_dispatch<I: InviteSource>(
             handle.block_on(checkpoint_io(
                 worker_state,
                 generation,
-                failures,
+                checkpoints,
                 deadline,
                 store.commit_dispatch_with_music_departure(
                     &checkpoint,
@@ -1856,6 +1875,7 @@ fn apply_dispatch<I: InviteSource>(
                                     interaction,
                                     ticket,
                                     generation: observed_generation,
+                                    place,
                                 },
                             );
                         }
@@ -2071,13 +2091,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let _voice_connection = VoiceConnectionGuard(voice.clone());
     let generation = Arc::new(AtomicU64::new(0));
     let generation_wake = Arc::new(tokio::sync::Notify::new());
-    let checkpoint_failures = Arc::new(AtomicU64::new(0));
+    let checkpoints = Arc::new(std::sync::Mutex::new(CheckpointState::default()));
     let (saved, replay_limit) = crate::logging::time_startup(
         "checkpoint_runner_state",
         checkpoint_io(
             &state,
             &generation,
-            &checkpoint_failures,
+            &checkpoints,
             CHECKPOINT_IO_MAX,
             async { Ok((store.load().await?, store.limits_replay_to().await?)) },
         ),
@@ -2172,7 +2192,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let command_runtime = runtime.clone();
     let receive_state = Arc::clone(&state);
     let receive_onboarding = onboarding.clone();
-    let in_flight_acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let intake = Intake::default();
     let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
@@ -2235,7 +2255,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let rsvp_sender = receive_rsvp.clone();
             let ack_tracker = Arc::clone(&receive_acks);
             let onboarding = receive_onboarding.clone();
-            let in_flight_acks = Arc::clone(&in_flight_acks);
+            let intake = intake.clone();
             let in_flight_rsvp = Arc::clone(&in_flight_rsvp);
             let pipeline = Arc::clone(&receive_pipeline);
             let voice = receive_voice.clone();
@@ -2602,7 +2622,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
-                            Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, voice_snapshot_generation, capture_guild, lifecycle_guild })
+                            Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, capture_guild, lifecycle_guild })
                         });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
@@ -2678,22 +2698,31 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                         }
                         let acknowledgement = match (onboarding.as_ref(), dispatch.as_deref_mut()) {
-                            (Some(runtime), Some(ReceivedDispatch { event: Event::InteractionCreate(interaction), .. })) => {
+                            (Some(runtime), Some(ReceivedDispatch { event: Event::InteractionCreate(interaction), choice, .. })) => {
                                 match runtime.resolve_interaction(&interaction.0).map(|resolved| resolved.into_owned()) {
                                     Some(resolved) => {
                                         interaction.0 = resolved.clone();
-                                        let permit = match AckPermit::try_acquire(&in_flight_acks) {
-                                            Some(permit) => permit,
-                                            None => return Err(ingress_capacity_failure()),
-                                        };
-                                        let (send, receive) = tokio::sync::oneshot::channel();
                                         let runtime = Arc::clone(runtime);
-                                        tokio::spawn(async move {
-                                            let _permit = permit;
-                                            let confirmed = runtime.acknowledge(&resolved, received_at).await;
-                                            let _ = send.send(confirmed);
-                                        });
-                                        Some(receive)
+                                        let admission = intake.admit(resolved.author_id());
+                                        if let Admission::Open(place) = admission {
+                                            *choice = Choice::Open(place);
+                                            let (send, receive) = tokio::sync::oneshot::channel();
+                                            tokio::spawn(async move {
+                                                let confirmed = runtime.acknowledge(&resolved, received_at).await;
+                                                let _ = send.send(confirmed);
+                                            });
+                                            Some(receive)
+                                        } else {
+                                            *choice = Choice::Refused;
+                                            two_bot_core::metrics::global().gateway_choice_refused();
+                                            if let Admission::Tell(place) = admission {
+                                                tokio::spawn(async move {
+                                                    let _place = place;
+                                                    runtime.refuse(&resolved, received_at).await;
+                                                });
+                                            }
+                                            None
+                                        }
                                     }
                                     None => None,
                                 }
@@ -2769,7 +2798,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             store.clone(),
             Arc::clone(&state),
             Arc::clone(&generation),
-            Arc::clone(&checkpoint_failures),
+            Arc::clone(&checkpoints),
             Arc::clone(&live_interactions),
             OnboardingQueueSignals {
                 signal: Arc::clone(&queue_signal),
@@ -2805,7 +2834,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     let committed = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
-                        &checkpoint_failures,
+                        &checkpoints,
                         deadline,
                         async {
                             if unverified {
@@ -2835,7 +2864,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     let advanced = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
-                        &checkpoint_failures,
+                        &checkpoints,
                         deadline,
                         store.advance(&cursor),
                     ));
@@ -2854,7 +2883,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     let cleared = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
-                        &checkpoint_failures,
+                        &checkpoints,
                         deadline,
                         async {
                             if let Some(cursor) = cursor.filter(|_| !activity.is_empty()) {
@@ -2896,7 +2925,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         handle.block_on(checkpoint_io(
                             &worker_state,
                             &generation,
-                            &checkpoint_failures,
+                            &checkpoints,
                             deadline,
                             store.unverify(),
                         ))?;
@@ -2910,7 +2939,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             .block_on(checkpoint_io(
                                 &worker_state,
                                 &generation,
-                                &checkpoint_failures,
+                                &checkpoints,
                                 deadline,
                                 async {
                                     match retention_lifecycle(&store, &event).await {
@@ -2929,7 +2958,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         &handle,
                         &worker_state,
                         &generation,
-                        &checkpoint_failures,
+                        &checkpoints,
                         &pipeline,
                         &store,
                         automod.clone(),
@@ -3022,7 +3051,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 let committed = handle.block_on(checkpoint_io(
                     &worker_state,
                     &generation,
-                    &checkpoint_failures,
+                    &checkpoints,
                     deadline,
                     store.commit_funnel_group(writes),
                 ));
@@ -3061,12 +3090,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
             tokio::select! {
                 result = dispatch => {
                     let result = result.map_err(bounded_runner_reason);
-                    let queue_full = {
-                        let failure = error.lock().expect("gateway error lock");
-                        writer_drained_cleanly = result.is_ok() && failure.is_none();
-                        failure.as_ref().is_some_and(is_onboarding_queue_full)
-                    };
-                    if writer_drained_cleanly || queue_full {
+                    writer_drained_cleanly =
+                        result.is_ok() && error.lock().expect("gateway error lock").is_none();
+                    if writer_drained_cleanly {
                         let _ = drain_began.set(tokio::time::Instant::now());
                         drain_signal.notify_one();
                         let drained = tokio::time::timeout(
@@ -3075,12 +3101,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         )
                         .await;
                         match drained {
-                            // A full queue already failed this start. The drain only
-                            // makes room, so the next one can accept the refused event.
-                            Ok(Err(worker_error)) if queue_full => {
-                                warn!(error = %worker_error, "onboarding queue drain stopped early");
-                                result
-                            }
                             Ok(Err(worker_error)) => {
                                 *state.write().await = GatewayState::Draining;
                                 Err(worker_error)
@@ -3176,7 +3196,7 @@ async fn onboarding_queue(
     store: GatewaySessionStore,
     state: Arc<RwLock<GatewayState>>,
     generation: Arc<AtomicU64>,
-    failures: Arc<AtomicU64>,
+    checkpoints: Arc<std::sync::Mutex<CheckpointState>>,
     live_interactions: LiveInteractions,
     mut signals: OnboardingQueueSignals,
 ) -> Result<(), sqlx::Error> {
@@ -3229,7 +3249,7 @@ async fn onboarding_queue(
     checkpoint_io(
         &state,
         &generation,
-        &failures,
+        &checkpoints,
         deadline,
         store.recover_onboarding_jobs(),
     )
@@ -3243,7 +3263,7 @@ async fn onboarding_queue(
             }
         }
         if queue_dirty && feature_jobs.len() < ONBOARDING_WORKER_LIMIT {
-            if let Some(saved) = checkpoint_io(&state, &generation, &failures, deadline, async {
+            if let Some(saved) = checkpoint_io(&state, &generation, &checkpoints, deadline, async {
                 if delivery.is_some() {
                     store.claim_onboarding_interaction().await
                 } else {
@@ -3276,6 +3296,7 @@ async fn onboarding_queue(
                                         biased;
                                         _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
                                         result = async {
+                                            let _place = live.place;
                                             if live.ticket.await.unwrap_or(false) {
                                                 runtime.handle_acknowledged(&live.interaction, saved.occurred_at_ms).await.map(|()| true)
                                             } else {
@@ -3300,7 +3321,7 @@ async fn onboarding_queue(
                     checkpoint_io(
                         &state,
                         &generation,
-                        &failures,
+                        &checkpoints,
                         deadline,
                         store.finish_onboarding_job(saved.id, true),
                     )
@@ -3331,7 +3352,7 @@ async fn onboarding_queue(
                             checkpoint_io(
                                 &state,
                                 &generation,
-                                &failures,
+                                &checkpoints,
                                 deadline,
                                 store.release_onboarding_job(id),
                             )
@@ -3345,7 +3366,7 @@ async fn onboarding_queue(
                 checkpoint_io(
                     &state,
                     &generation,
-                    &failures,
+                    &checkpoints,
                     deadline,
                     store.finish_onboarding_job(id, interrupted),
                 )
@@ -3810,19 +3831,151 @@ mod tests {
 
     mod readiness_acceptance {
         use super::*;
+        use tokio::time::{sleep, Instant};
+
+        #[tokio::test(start_paused = true)]
+        async fn checkpoint_io_quick_save_stays_connected() {
+            let state = RwLock::new(GatewayState::Connected);
+            checkpoint_io(
+                &state,
+                &AtomicU64::new(0),
+                &Default::default(),
+                CHECKPOINT_IO_MAX,
+                async {
+                    sleep(std::time::Duration::from_millis(10)).await;
+                    assert_eq!(*state.read().await, GatewayState::Connected);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(*state.read().await, GatewayState::Connected);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn checkpoint_io_slow_save_arms_only_after_grace() {
+            let state = RwLock::new(GatewayState::Connected);
+            let generation = AtomicU64::new(0);
+            let saves = Default::default();
+            checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
+                sleep(CHECKPOINT_IO_GRACE / 2).await;
+                assert_eq!(*state.read().await, GatewayState::Connected);
+                sleep(CHECKPOINT_IO_GRACE).await;
+                assert_eq!(*state.read().await, GatewayState::Armed);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(*state.read().await, GatewayState::Connected);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn checkpoint_io_timeout_keeps_original_deadline_and_arms() {
+            let state = RwLock::new(GatewayState::Connected);
+            let saves = Default::default();
+            let start = Instant::now();
+            let result = checkpoint_io::<()>(
+                &state,
+                &AtomicU64::new(0),
+                &saves,
+                CHECKPOINT_IO_MAX,
+                std::future::pending(),
+            )
+            .await;
+            assert!(matches!(result, Err(sqlx::Error::InvalidArgument(_))));
+            assert_eq!(start.elapsed(), CHECKPOINT_IO_MAX);
+            assert_eq!(saves.lock().unwrap().failures, 1);
+            assert_eq!(*state.read().await, GatewayState::Armed);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn checkpoint_io_last_slow_success_restores_readiness() {
+            let state = RwLock::new(GatewayState::Connected);
+            let generation = AtomicU64::new(0);
+            let saves = Default::default();
+            let save = |duration| {
+                checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async move {
+                    sleep(duration).await;
+                    Ok(())
+                })
+            };
+            let first = async {
+                save(CHECKPOINT_IO_GRACE * 4).await.unwrap();
+                assert_eq!(*state.read().await, GatewayState::Armed);
+            };
+            let second = async {
+                sleep(CHECKPOINT_IO_GRACE * 2).await;
+                assert_eq!(*state.read().await, GatewayState::Armed);
+                save(CHECKPOINT_IO_GRACE * 3).await.unwrap();
+            };
+            tokio::join!(first, second);
+            assert_eq!(*state.read().await, GatewayState::Connected);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn checkpoint_io_slow_success_cannot_undo_a_quick_failure() {
+            let state = RwLock::new(GatewayState::Connected);
+            let generation = AtomicU64::new(0);
+            let saves = Default::default();
+            checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
+                sleep(CHECKPOINT_IO_GRACE * 2).await;
+                assert_eq!(*state.read().await, GatewayState::Armed);
+                let failed = checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
+                    Err::<(), _>(sqlx::Error::Protocol("test failure".into()))
+                })
+                .await;
+                assert!(failed.is_err());
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(saves.lock().unwrap().failures, 1);
+            assert_eq!(*state.read().await, GatewayState::Armed);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn checkpoint_io_slow_success_cannot_undo_disconnect() {
+            let state = RwLock::new(GatewayState::Connected);
+            let generation = AtomicU64::new(0);
+            let saves = Default::default();
+            checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
+                sleep(CHECKPOINT_IO_GRACE * 2).await;
+                transport_disconnected(&state, &generation, &tokio::sync::Notify::new()).await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(*state.read().await, GatewayState::Armed);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn checkpoint_io_preserves_newer_ready_in_same_generation() {
+            let state = RwLock::new(GatewayState::Armed);
+            let generation = AtomicU64::new(0);
+            let saves = Default::default();
+            checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
+                *state.write().await = GatewayState::Connected;
+                sleep(CHECKPOINT_IO_GRACE * 2).await;
+                assert_eq!(*state.read().await, GatewayState::Connected);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(*state.read().await, GatewayState::Connected);
+        }
 
         #[tokio::test]
         async fn checkpoint_io_failure_after_overlapping_success_rearms_readiness() {
             let state = RwLock::new(GatewayState::Connected);
             let generation = AtomicU64::new(0);
-            let failures = AtomicU64::new(0);
+            let saves = Default::default();
             let (first_entered, first_entering) = tokio::sync::oneshot::channel();
             let (second_entered, second_entering) = tokio::sync::oneshot::channel();
             let (release_first, first_released) = tokio::sync::oneshot::channel();
             let (first_finished, first_finishing) = tokio::sync::oneshot::channel();
             let (fail_second, second_failed) = tokio::sync::oneshot::channel();
             let first = async {
-                checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
+                checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
                     first_entered.send(()).unwrap();
                     first_released.await.unwrap();
                     Ok(())
@@ -3833,13 +3986,12 @@ mod tests {
             };
             let second = async {
                 first_entering.await.unwrap();
-                let result =
-                    checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                        second_entered.send(()).unwrap();
-                        second_failed.await.unwrap();
-                        Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
-                    })
-                    .await;
+                let result = checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
+                    second_entered.send(()).unwrap();
+                    second_failed.await.unwrap();
+                    Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
+                })
+                .await;
                 assert!(result.is_err());
             };
             let release = async {
@@ -3854,28 +4006,29 @@ mod tests {
             .await
             .expect("bounded overlapping checkpoint failure coordination");
             assert_eq!(generation.load(Ordering::Acquire), 0);
-            assert_eq!(failures.load(Ordering::Acquire), 1);
+            assert_eq!(saves.lock().unwrap().failures, 1);
             assert_eq!(*state.read().await, GatewayState::Armed);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn checkpoint_io_stale_failure_cannot_clobber_newer_ready() {
             let state = RwLock::new(GatewayState::Connected);
             let generation = AtomicU64::new(0);
-            let failures = AtomicU64::new(0);
+            let saves = Default::default();
             let (entered, entering) = tokio::sync::oneshot::channel();
             let (fail, failed) = tokio::sync::oneshot::channel();
-            let operation =
-                checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                    entered.send(()).unwrap();
-                    failed.await.unwrap();
-                    Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
-                });
+            let operation = checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
+                entered.send(()).unwrap();
+                failed.await.unwrap();
+                Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
+            });
             let reconnect = async {
                 entering.await.unwrap();
                 let wake = tokio::sync::Notify::new();
                 transport_disconnected(&state, &generation, &wake).await;
                 *state.write().await = GatewayState::Connected;
+                sleep(CHECKPOINT_IO_GRACE * 2).await;
+                assert_eq!(*state.read().await, GatewayState::Connected);
                 fail.send(()).unwrap();
             };
             let (result, ()) = tokio::time::timeout(CHECKPOINT_IO_MAX, async {
@@ -3885,26 +4038,27 @@ mod tests {
             .expect("bounded stale checkpoint failure coordination");
             assert!(result.is_err());
             assert_eq!(generation.load(Ordering::Acquire), 1);
-            assert_eq!(failures.load(Ordering::Acquire), 0);
+            assert_eq!(saves.lock().unwrap().failures, 0);
             assert_eq!(*state.read().await, GatewayState::Connected);
             assert_eq!(state.read().await.status(), ComponentStatus::Ready);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn checkpoint_io_pending_failure_never_restores_ready() {
             let state = RwLock::new(GatewayState::Connected);
             let generation = AtomicU64::new(0);
-            let failures = AtomicU64::new(0);
+            let saves = Default::default();
             let (entered, entering) = tokio::sync::oneshot::channel();
             let (fail, failed) = tokio::sync::oneshot::channel();
-            let operation =
-                checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                    entered.send(()).unwrap();
-                    failed.await.unwrap();
-                    Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
-                });
+            let operation = checkpoint_io(&state, &generation, &saves, CHECKPOINT_IO_MAX, async {
+                entered.send(()).unwrap();
+                failed.await.unwrap();
+                Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
+            });
             let observe = async {
                 entering.await.unwrap();
+                assert_eq!(state.read().await.status(), ComponentStatus::Ready);
+                sleep(CHECKPOINT_IO_GRACE * 2).await;
                 assert_eq!(state.read().await.status(), ComponentStatus::Starting);
                 fail.send(()).unwrap();
             };
@@ -3915,7 +4069,7 @@ mod tests {
             .expect("bounded pending checkpoint failure coordination");
             assert!(result.is_err());
             assert_eq!(generation.load(Ordering::Acquire), 0);
-            assert_eq!(failures.load(Ordering::Acquire), 1);
+            assert_eq!(saves.lock().unwrap().failures, 1);
             assert_eq!(*state.read().await, GatewayState::Armed);
             assert_eq!(state.read().await.status(), ComponentStatus::Starting);
         }
@@ -3951,16 +4105,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn checkpoint_completion_cannot_restore_readiness_after_reception_stops() {
         let state = RwLock::new(GatewayState::Connected);
         checkpoint_io(
             &state,
             &AtomicU64::new(0),
-            &AtomicU64::new(0),
+            &Default::default(),
             CHECKPOINT_IO_MAX,
             async {
                 *state.write().await = GatewayState::Draining;
+                tokio::time::sleep(CHECKPOINT_IO_GRACE * 2).await;
+                assert_eq!(*state.read().await, GatewayState::Draining);
                 Ok(())
             },
         )
@@ -4140,7 +4296,7 @@ mod tests {
         let pipeline = build_pipeline(vec![], None);
         let state = RwLock::new(GatewayState::Armed);
         let generation = AtomicU64::new(0);
-        let failures = AtomicU64::new(0);
+        let saves = Default::default();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
@@ -4160,7 +4316,7 @@ mod tests {
                 &tokio::runtime::Handle::current(),
                 &state,
                 &generation,
-                &failures,
+                &saves,
                 &pipeline,
                 &store,
                 None,
@@ -4223,7 +4379,7 @@ mod tests {
         let pipeline = build_pipeline(vec![], None);
         let state = RwLock::new(GatewayState::Armed);
         let generation = AtomicU64::new(0);
-        let failures = AtomicU64::new(0);
+        let saves = Default::default();
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
@@ -4245,7 +4401,7 @@ mod tests {
                     &tokio::runtime::Handle::current(),
                     &state,
                     &generation,
-                    &failures,
+                    &saves,
                     &pipeline,
                     &store,
                     None,
@@ -4727,7 +4883,7 @@ mod tests {
         let failures_before = community_facts_drain_failures("error");
         let state = RwLock::new(GatewayState::Armed);
         let generation = AtomicU64::new(0);
-        let failures = AtomicU64::new(0);
+        let saves = Default::default();
         let store = GatewaySessionStore::new(pool, "22".to_owned(), 1);
         let checkpoint = GatewaySession {
             session_id: "test-session".to_owned(),
@@ -4740,7 +4896,7 @@ mod tests {
                 &tokio::runtime::Handle::current(),
                 &state,
                 &generation,
-                &failures,
+                &saves,
                 &pipeline,
                 &store,
                 None,
@@ -4779,27 +4935,6 @@ mod tests {
             store.load().await.expect("load").expect("session").sequence,
             7,
             "failed facts drain must still commit the cursor"
-        );
-    }
-
-    /// The ACK permit is a drop guard: a panicking acknowledgement releases its
-    /// slot during unwind, so repeated panics never trip ingress capacity.
-    #[tokio::test]
-    async fn gateway_ack_permit_releases_on_panicking_acknowledge() {
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        for _ in 0..ACK_LIMIT + 1 {
-            let permit = AckPermit::try_acquire(&in_flight).expect("permit must release on panic");
-            assert_eq!(permit.in_flight(), 1);
-            let waiter = tokio::spawn(async move {
-                let _permit = permit;
-                unreachable!("fixture ack panic");
-            });
-            assert!(waiter.await.unwrap_err().is_panic());
-            assert_eq!(in_flight.load(Ordering::Acquire), 0);
-        }
-        assert!(
-            AckPermit::try_acquire(&in_flight).is_some(),
-            "33 panicking acknowledgements must not exhaust ingress capacity"
         );
     }
 }

@@ -208,7 +208,17 @@ impl Work {
             .bind(ERASED_UNBAN_REASON)
             .fetch_one(restored.pool())
             .await?;
-            if staff_words || rows.iter().any(|table| table.rows > 0) {
+            if staff_words
+                || rows.iter().any(|table| table.rows > 0)
+                || sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM giveaway_draws
+                     WHERE guild_id = $1 AND (winner_ids ? $2 OR reroll_kind = 'single:' || $2))",
+                )
+                .bind(&pair.0)
+                .bind(&pair.1)
+                .fetch_one(restored.pool())
+                .await?
+            {
                 work.deletions.push(pair.clone());
             }
         }

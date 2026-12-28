@@ -24,6 +24,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_gateway_resumes_total` | Received RESUMED dispatches |
 | `two_bot_gateway_disconnects_total` | Observed transport losses funnelled through the shard supervisor (reconnect failures, close frames, invalid sessions, cold-resume IDENTIFY). Every disconnect must pair with a later RESUME or fresh READY in the same window; an unpaired disconnect means the gateway never came back |
 | `two_bot_gateway_missed_events_total` | Dispatches Discord assigned but this process never received (sequence gaps inside one session). Any nonzero increase over the watch window fails the zero-missed-events acceptance |
+| `two_bot_gateway_choices_refused_total` | Choices and menus of the onboarding pickers refused at reception: the member had 3 open, or all members together had 32. The member gets one answer for each rush. No job comes from a refused choice |
 | `two_bot_gateway_rsvp_refused_total` | RSVP interactions refused at reception because the in-flight RSVP bound (32) was exhausted: no prepare task spawned and nothing entered the serial drain. The dispatch advances with no RSVP completion instead of wedging the funnel, checkpoint or dispatch worker |
 | `two_bot_gateway_dispatch_waits_total` | Times the 64-event gateway dispatch queue was full, so reading from Discord paused until a slot freed. The queue keeps the events it has read, in order. A press can still be too late to answer (Discord allows 3 seconds). The counter shows neither how long a pause lasted nor whether events were lost; see [restart semantics](runbook.md#restart-semantics-durable-resume-not-full-state-recovery) |
 | `two_bot_onboarding_start_opens_total` | Private onboarding pickers successfully delivered from `#start-here`. Label-free process counter |
@@ -642,6 +643,15 @@ confirmed after 3 seconds, so a command that succeeded but acknowledged late rea
 `missed_3s_deadline`, never `errored`. A flow whose callback task could not be admitted never
 ran, so it counts `errored` and `missed_3s_deadline`. Silent Help refusals for a different guild
 or application are excluded.
+
+After a crash or a reconnect Discord can repeat a `/help` that the bot already answered. The bot
+answers again, because the first reply may be lost. If Discord refuses that callback because the
+member already has a reply, the attempt counts in none of the three. The first attempt keeps its own
+count, unless the process died before recording it or before a scrape, so such a use can go
+uncounted. Two kinds of repeat still count `errored` and `missed_3s_deadline`: one that never
+reaches Discord, and a `/help command:…` above the member's or the shared limit on running commands.
+That one gets the busy reply, and it counts even if Discord refuses the reply. The
+[logging contract](logging.md#member-visible-references) names the outcome of each case.
 
 The optloop reads authenticated `/ops/metrics` and reports `errored / (handled + errored)`
 when the denominator is nonzero. Ack p95 is the first histogram bucket's upper bound
