@@ -35,7 +35,7 @@ taken. The file also shows who was opted out in it and since when. See
 malformed, or future value exits 2 with no database connection attempt.
 `TWO_DATABASE_URL` is required; no migrations are applied. Exit **0** means a
 complete summary was written; **2** means refused arguments, a refused backup
-file or an export-cap refusal; **1** means the database could not be opened. Database errors and
+file or an export over a cap; **1** means the database could not be opened. Database errors and
 URLs are not printed.
 
 ## What the report proves
@@ -74,7 +74,8 @@ entry that appears in neither list.
   there count by `updated_at`.
 - The NDJSON export refuses rather than truncates when any table exceeds
   50,000 post-`T_f` rows, so a mis-set `--since` cannot silently spill a
-  partial window into a rollback decision.
+  partial window into a rollback decision. It also refuses when the file would be larger
+  than 64 MiB, because the import takes no larger one.
 - Some rows are in every export, whatever their time, and the report does not count
   them. They are all rows of the tables that show a removal or who is opted out:
   `steam_member_erasure_fences`, `member_erasure_audit`, `retention_deletion_requests`,
@@ -188,8 +189,16 @@ receipt of the newest removal in the file:
   member. The import leaves the member's rows out and counts them apart. It can also
   refuse the whole file, if a row belongs to a removed one.
 
-The draw of somebody else's giveaway stays for its other winners. In both directions, zeros
-take the place of a winner who was erased, as `erase-member` does it.
+An erasure keeps two kinds of rows and clears what they say of the member. The import does
+the same:
+
+- The draw of somebody else's giveaway stays for its other winners. In the draws that the
+  backup has, zeros take the place of a winner who was erased. A file has no draws, see
+  [Reconcile giveaway draws](#reconcile-giveaway-draws-before-starting-the-gateway).
+- The two rows that lift a [temporary ban](privacy.md#what-is-stored) stay until it ends,
+  without what staff wrote. This is also so if the member was erased in the target. The
+  restore has set an open unban aside, so staff lift that ban in Discord. The import does not
+  report this difference. If the ban has ended early on the live database, it does.
 
 An import of an earlier version could store an opt-out without its receipt. If the live
 database has such a one, the import takes the time of the opt-out for the receipt and
@@ -428,6 +437,7 @@ from this map, and the acceptance battery pins the JSON encoding):
 | `backfill_history_messages` | `manual-reconcile-required` | Catch-up inserts are invisible after the fact; no alternate measured evidence is named for the window |
 | `community_scorecard_attempts` | `accept-with-reason` | A completed week is visible via `community_scorecard_runs.generated_at` |
 | `gateway_onboarding_jobs` | `accept-with-reason` | Transient restart-recovery queue; rows hold no durable member state |
+| `giveaway_draws` | `manual-reconcile-required` | Erasure edits winners and rerolls without changing `drawn_at`. [Reconcile all rounds](#reconcile-giveaway-draws-before-starting-the-gateway). |
 | `guild_settings_revision` | `accept-with-reason` | Changes are visible via `guild_settings.updated_at` |
 | `level_role_rewards` | `manual-reconcile-required` | Wholesale-replaced configuration with no alternate evidence named |
 | `lfg_roles` | `accept-with-reason` | Child rows are created and updated with the parent `lfg_posts` row |
@@ -449,6 +459,31 @@ A new `unmeasurable` spec without a pinned disposition breaks the coverage
 test (`acceptance_every_unmeasurable_spec_has_a_pinned_disposition`): pin
 `accept-with-reason` only under the rule above, otherwise
 `manual-reconcile-required`.
+
+## Reconcile giveaway draws before starting the gateway
+
+Keep both databases offline to users and stop all writers. Keep the previous
+database available. A draw can change long after its original announcement.
+The export omits **all** draws, including new rounds. Import rejects older
+files that contain draws. Regenerate the export with the current tool.
+
+1. Follow the [order of a rollback](#order-of-a-rollback) up to step 5. The import
+   repeats every erasure since the backup, also in the draws that the backup has. Do
+   not repeat them by hand before it.
+2. After import, compare every round by guild, giveaway and draw number with
+   the frozen source. Include rounds before `--since`. Check the parent,
+   entries, pending announcements and rerolls. Account for removed giveaways
+   and missing rounds. Never redraw or reset announcement progress to fill a gap.
+3. Reconcile only verified, privacy-cleared state. Preserve `drawn_at`, winner
+   order, zero-filled slots and `single:0`. A draw can name a member whose
+   entry is gone if it committed after erasure. Check both winner IDs and
+   replaced winners against authorized requests, even when replay reports zero.
+   Repeat `erase-member` on the target for any remaining erased member who has not
+   come back since. It would delete what a member who came back has stored, so set
+   only the slot to zeros for them.
+4. Verify the result before reopening access. Record only counts and the
+   decision. Keep the database offline if evidence is missing, a round cannot
+   be reconciled or an erased ID remains.
 
 ## Reviewed disposition: unmeasurable voice tables (voice window)
 

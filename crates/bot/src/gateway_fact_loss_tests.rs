@@ -116,7 +116,7 @@ impl Bot {
                 &tokio::runtime::Handle::current(),
                 &RwLock::new(GatewayState::Armed),
                 &AtomicU64::new(0),
-                &AtomicU64::new(0),
+                &Default::default(),
                 &self.pipeline,
                 &self.store,
                 None,

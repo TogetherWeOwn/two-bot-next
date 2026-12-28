@@ -1541,7 +1541,8 @@ async fn draws(db: &TestDatabase) -> Vec<String> {
 }
 
 /// An erasure keeps the draws of giveaways that somebody else created, and takes the
-/// member out of them. An opt-out leaves them alone. Ann is in no other row at all.
+/// member out of them. An opt-out leaves them alone. Ann is in no other row at all. A file
+/// has no draws, so the ones from after the backup are not here.
 #[tokio::test]
 async fn an_erased_winner_does_not_come_back_in_the_draws_of_others() {
     let mut problems = Vec::new();
@@ -1553,7 +1554,6 @@ async fn an_erased_winner_does_not_come_back_in_the_draws_of_others() {
             draw(&run.live, "before", DAN, &[ANN, BEN, DAN], None).await;
             draw(&run.live, "reroll before", DAN, &[DAN], Some(ANN)).await;
             run.back_up().await;
-            draw(&run.live, "after", DAN, &[DAN, ANN], Some(BEN)).await;
             let stale = run.export().await;
             for member in [ANN, BEN] {
                 remove(&run.live, member, removal).await;
@@ -1581,37 +1581,6 @@ async fn an_erased_winner_does_not_come_back_in_the_draws_of_others() {
         }
     }
     assert!(problems.is_empty(), "{problems:#?}");
-}
-
-/// The other way round: she is erased here after the rollback, and an export from the
-/// live database still names her. What the bot draws here after that stays.
-#[tokio::test]
-async fn a_winner_who_is_erased_after_the_rollback_stays_out_of_the_draws() {
-    let mut run = Rollback::new().await;
-    draw(&run.live, "before", DAN, &[ANN, DAN], None).await;
-    run.back_up().await;
-    let first = run.export().await;
-    draw(&run.live, "after", DAN, &[ANN, DAN], None).await;
-    draw(&run.live, "reroll after", DAN, &[DAN], Some(ANN)).await;
-    let last = run.export().await;
-    run.import(&first).await;
-    erase(&run.target, ANN).await;
-    draw(&run.target, "here", DAN, &[ANN], None).await;
-    let zeros = "0".repeat(ANN.len());
-    for _ in 0..2 {
-        let outcome = run.import(&last).await;
-        assert_eq!(outcome.divergent, 0, "{:?}", outcome.divergent_keys);
-        assert_eq!(
-            draws(&run.target).await,
-            [
-                format!(r#"after ["{zeros}", "{DAN}"]"#),
-                format!(r#"before ["{zeros}", "{DAN}"]"#),
-                format!(r#"here ["{ANN}"]"#),
-                format!(r#"reroll after ["{DAN}"] single:0"#),
-            ]
-        );
-    }
-    run.close().await;
 }
 
 /// A ban for 300 days, with what staff wrote about it.

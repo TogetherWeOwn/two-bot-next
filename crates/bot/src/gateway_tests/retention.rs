@@ -7,6 +7,7 @@ use super::*;
 use crate::gateway::ShardState;
 use crate::membership::Membership;
 use tokio::sync::watch;
+use two_bot_cutover::gateway_session::GatewayCapture;
 use two_bot_cutover::retention::{
     handle_guild_delete, request_user_deletion, run_retention, run_retention_with_cutover,
     RetentionMode, V12Cutover,
@@ -747,6 +748,7 @@ mod returns {
     const SECOND_GUILD: &str = "555555555555555555";
     const GONE: &str = "666666666666666666";
     const BYSTANDER: &str = "777777777777777777";
+    const FORMER: &str = "888888888888888888";
     const CANCEL: &str = "UPDATE retention_guild_purge_queue";
     const DEQUEUE: &str = "WITH dequeued AS";
 
@@ -798,6 +800,15 @@ mod returns {
         a_full_list_after_an_overdue_alert_cancels_and_deletes_nothing
         a_slow_answer_does_not_stop_a_start
         slow_answers_hold_up_no_other_work
+        a_removal_that_never_arrived_is_counted_on_the_second_look
+        a_second_removal_that_never_arrived_is_counted_beside_the_note_of_the_first
+        a_replayed_removal_is_queued_and_not_counted
+        a_missed_removal_that_only_raw_captures_show_is_counted_until_it_is_queued
+        raw_captures_that_are_not_read_make_the_count_a_lower_bound
+        an_unqueued_removal_that_discord_denies_is_not_counted
+        an_unqueued_removal_is_not_counted_until_discord_confirms_it
+        a_return_that_only_the_api_saw_starts_the_count_again
+        a_return_that_only_the_api_saw_clears_no_other_suspicion
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
@@ -857,9 +868,24 @@ mod returns {
             assert!(looks.into_inner() > 1, "the run reached its last check");
         }
 
+        async fn count_missed(&self, pool: &PgPool) -> Option<u64> {
+            let job = crate::retention_unqueued::job(pool.clone(), Arc::clone(&self.0));
+            (job.action)().await.unwrap();
+            unqueued_servers()
+        }
+
         fn confirms(&self, guild: &str) -> bool {
             self.0.confirmed_absent(&[guild.to_owned()]).contains(guild)
         }
+    }
+
+    fn unqueued_servers() -> Option<u64> {
+        let metrics = two_bot_core::metrics::global().render(None);
+        let value = |line: &str| {
+            let value = line.strip_prefix("two_bot_retention_unqueued_servers ")?;
+            Some(value.parse().unwrap())
+        };
+        metrics.lines().find_map(value)
     }
 
     fn at(packet: Value, guild: &str) -> Value {
@@ -2144,5 +2170,372 @@ mod returns {
         let metrics = two_bot_core::metrics::global().render(None);
         assert!(metrics.contains("\ntwo_bot_retention_guild_purges_overdue 1\n"));
         stop(gateway, peer, db).await;
+    }
+
+    async fn in_two_servers(pool: &PgPool, guild: &str) -> (Process, RunningGateway, Peer) {
+        let process = Process::new();
+        let (gateway, peer) = join_two_servers(&process, pool, guild).await;
+        (process, gateway, peer)
+    }
+
+    async fn join_two_servers(
+        process: &Process,
+        pool: &PgPool,
+        guild: &str,
+    ) -> (RunningGateway, Peer) {
+        for joined in [guild, BYSTANDER] {
+            seed(pool, joined).await;
+        }
+        let mut peer = Peer::new().await;
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[guild, BYSTANDER]))
+            .await;
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        (gateway, peer)
+    }
+
+    async fn stop_bot(gateway: RunningGateway, peer: Peer) {
+        stop_runner(gateway.stop, gateway.task).await;
+        peer.close().await;
+    }
+
+    async fn a_removal_that_never_arrived_is_counted_on_the_second_look(guild: &str) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
+        let (process, gateway, peer) = in_two_servers(pool, guild).await;
+        assert_eq!(process.count_missed(pool).await, Some(0));
+        stop_bot(gateway, peer).await;
+
+        let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
+        assert_eq!(
+            process.count_missed(pool).await,
+            None,
+            "one look proves nothing"
+        );
+        for _ in 0..2 {
+            assert_eq!(process.count_missed(pool).await, Some(1));
+        }
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        assert_eq!(rows(pool, BYSTANDER).await, 3);
+
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        assert_eq!(process.count_missed(pool).await, Some(0), "it is back");
+        stop(gateway, peer, db).await;
+    }
+
+    async fn a_second_removal_that_never_arrived_is_counted_beside_the_note_of_the_first(
+        guild: &str,
+    ) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
+        let (process, gateway, peer) = in_two_servers(pool, guild).await;
+        peer.send(at(delete(3, None), guild)).await;
+        wait_sequence(&gateway.store, 3).await;
+        assert_eq!(queued_ids(pool).await, [guild]);
+        assert_eq!(process.0.absent_from(guild), Some(true));
+        peer.send(at(create(4, false), guild)).await;
+        wait_sequence(&gateway.store, 4).await;
+        stop_bot(gateway, peer).await;
+
+        let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
+        let notes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM retention_guild_purge_queue
+             WHERE starts_with(guild_id, 'returned:')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!((notes, queue(pool).await.len()), (1, 0));
+        assert_eq!(process.count_missed(pool).await, None);
+        assert_eq!(process.count_missed(pool).await, Some(1));
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        stop(gateway, peer, db).await;
+    }
+
+    async fn index_raw_captures_by_server(pool: &PgPool) {
+        sqlx::raw_sql(include_str!(
+            "../../../cutover/migration-candidates/event_store_guild_index.sql"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn capture(pool: &PgPool, guild: &str) {
+        let store = GatewaySessionStore::new(pool.clone(), guild.to_owned(), 0);
+        let session = GatewaySession {
+            session_id: format!("captured-{guild}"),
+            sequence: 1,
+            resume_url: String::new(),
+            updated_at_ms: time::OffsetDateTime::now_utc().unix_timestamp() * 1000,
+        };
+        let capture = GatewayCapture {
+            event_type: "VOICE_STATE_UPDATE",
+            user_id: Some(RETENTION_MEMBER.to_owned()),
+            ..GatewayCapture::default()
+        };
+        store
+            .commit_dispatch_with_capture(&session, FunnelBatch::default(), None, Some(capture))
+            .await
+            .unwrap();
+        assert_eq!(captures(pool, guild).await, 1);
+    }
+
+    async fn captures(pool: &PgPool, guild: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM event_store WHERE guild_id = $1")
+            .bind(guild)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn a_missed_removal_that_only_raw_captures_show_is_counted_until_it_is_queued(
+        guild: &str,
+    ) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
+        for captured in [FORMER, guild] {
+            capture(pool, captured).await;
+        }
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        let guilds = [guild, FORMER, BYSTANDER];
+        peer.send(ready_in(&peer, "session", &guilds)).await;
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        assert_eq!(process.count_missed(pool).await, Some(0));
+        stop_bot(gateway, peer).await;
+
+        let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
+        assert_eq!(process.count_missed(pool).await, None);
+        let log = crate::tracing_capture::global();
+        let before = log.text().len();
+        assert_eq!(process.count_missed(pool).await, Some(2));
+        let log = log.text()[before..].to_owned();
+        let line = log.lines().find(|line| line.contains("retention_unqueued"));
+        let line = line.expect("the runbook reads the count from the log");
+        assert!(line.contains("count=2"), "{line}");
+        assert!(!guilds.iter().any(|guild| line.contains(guild)), "{line}");
+        for (queued, left) in [(FORMER, 1), (guild, 0)] {
+            assert_eq!(captures(pool, queued).await, 1);
+            handle_guild_delete(pool, queued, None).await.unwrap();
+            assert_eq!(process.count_missed(pool).await, Some(left));
+        }
+        process.retention(pool).await;
+        assert_eq!(
+            captures(pool, guild).await + captures(pool, FORMER).await,
+            0
+        );
+        assert_eq!(process.count_missed(pool).await, Some(0));
+        stop(gateway, peer, db).await;
+    }
+
+    async fn raw_captures_that_are_not_read_make_the_count_a_lower_bound(guild: &str) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        capture(pool, FORMER).await;
+        let (process, gateway, peer) = in_two_servers(pool, guild).await;
+        for _ in 0..2 {
+            assert_eq!(process.count_missed(pool).await, None);
+        }
+        stop_bot(gateway, peer).await;
+        sqlx::raw_sql("CREATE INDEX idx_event_store_guild_id ON event_store (event_type)")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
+        assert_eq!(process.count_missed(pool).await, None);
+        assert_eq!(process.count_missed(pool).await, Some(1));
+        handle_guild_delete(pool, guild, None).await.unwrap();
+        assert_eq!(process.count_missed(pool).await, None);
+        stop(gateway, peer, db).await;
+    }
+
+    async fn a_replayed_removal_is_queued_and_not_counted(guild: &str) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
+        let (_, gateway, peer) = in_two_servers(pool, guild).await;
+        stop_bot(gateway, peer).await;
+
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        assert_eq!(peer.authentication().await["op"], 6);
+        peer.send(at(delete(3, None), guild)).await;
+        peer.send(json!({"op":0,"s":4,"t":"RESUMED","d":{}})).await;
+        assert_eq!(peer.authentication().await["op"], 2);
+        assert_eq!(queued_ids(pool).await, [guild]);
+        assert_eq!(process.count_missed(pool).await, None, "no READY yet");
+        peer.send(ready_in(&peer, "restarted", &[BYSTANDER])).await;
+        wait_sequence(&gateway.store, 1).await;
+        for _ in 0..2 {
+            assert_eq!(process.count_missed(pool).await, Some(0));
+        }
+        stop(gateway, peer, db).await;
+    }
+
+    /// The bot is removed and comes back, and then gets one more removal while the queue
+    /// takes no row. So the data has no purge, and the removal can be the first one again.
+    async fn unqueued_removal(
+        guild: &str,
+        rest: &MockRest,
+    ) -> Option<(TestDatabase, Process, RunningGateway, Peer)> {
+        let db = database().await?;
+        let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
+        let process = Process::asking(rest);
+        let (gateway, peer) = join_two_servers(&process, pool, guild).await;
+        peer.send(at(delete(3, None), guild)).await;
+        peer.send(at(create(4, false), guild)).await;
+        wait_sequence(&gateway.store, 4).await;
+
+        let _skips = replay_needed_serial().lock().await;
+        let rename = async |sql| sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        rename("ALTER TABLE retention_guild_purge_queue RENAME TO missing").await;
+        peer.send(at(delete(5, None), guild)).await;
+        wait_sequence(&gateway.store, 5).await;
+        rename("ALTER TABLE missing RENAME TO retention_guild_purge_queue").await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        Some((db, process, gateway, peer))
+    }
+
+    async fn an_unqueued_removal_that_discord_denies_is_not_counted(guild: &str) {
+        let list = json!([{"id": guild}, {"id": BYSTANDER}]);
+        let rest = discord(move |_| (200, list.clone())).await;
+        let Some((db, process, gateway, peer)) = unqueued_removal(guild, &rest).await else {
+            return;
+        };
+        let pool = db.pool();
+        process.settle();
+        process.retention(pool).await;
+        for _ in 0..3 {
+            assert_eq!(process.count_missed(pool).await, Some(0));
+        }
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        stop(gateway, peer, db).await;
+        rest.shutdown().await;
+    }
+
+    async fn an_unqueued_removal_is_not_counted_until_discord_confirms_it(guild: &str) {
+        let up = Arc::new(AtomicBool::new(false));
+        let answers = Arc::clone(&up);
+        let rest = discord(
+            move |full_list| match (answers.load(Ordering::SeqCst), full_list) {
+                (false, _) => (503, json!({})),
+                (true, true) => (200, json!([{"id": BYSTANDER}])),
+                (true, false) => out(false),
+            },
+        )
+        .await;
+        let Some((db, process, gateway, peer)) = unqueued_removal(guild, &rest).await else {
+            return;
+        };
+        let pool = db.pool();
+        process.settle();
+        for _ in 0..2 {
+            for _ in 0..2 {
+                assert_eq!(process.count_missed(pool).await, None, "nobody can tell");
+            }
+            process.retention(pool).await;
+        }
+        seed(pool, FORMER).await;
+        assert_eq!(process.count_missed(pool).await, None);
+        assert_eq!(process.count_missed(pool).await, Some(1), "the other one");
+
+        up.store(true, Ordering::SeqCst);
+        process.retention(pool).await;
+        assert_eq!(process.count_missed(pool).await, Some(1), "one look");
+        assert_eq!(process.count_missed(pool).await, Some(2));
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+
+        peer.send(at(create(6, false), guild)).await;
+        wait_sequence(&gateway.store, 6).await;
+        assert_eq!(process.count_missed(pool).await, Some(1), "it is back");
+        handle_guild_delete(pool, FORMER, None).await.unwrap();
+        assert_eq!(process.count_missed(pool).await, Some(0), "it is queued");
+        assert_eq!((rows(pool, guild).await, rows(pool, FORMER).await), (3, 3));
+        stop(gateway, peer, db).await;
+        rest.shutdown().await;
+    }
+
+    /// Every one of the `missed` servers is absent on one look. Then the connection drops, and
+    /// a retention run gets the servers in `listed` from Discord's API. The next READY lacks
+    /// them all again. Returns the two looks after it.
+    async fn looks_after_a_list(
+        missed: &[&str],
+        listed: &[&str],
+        look_while_down: bool,
+    ) -> Option<[Option<u64>; 2]> {
+        let db = database().await?;
+        let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
+        for left in missed.iter().chain(&[GONE]) {
+            seed(pool, left).await;
+        }
+        handle_guild_delete(pool, GONE, None).await.unwrap();
+        let removal = queue(pool).await;
+        let list: Value = listed.iter().map(|id| json!({"id": id})).collect();
+        let rest = discord(move |_| (200, list.clone())).await;
+        let (process, mut peer) = (Process::asking(&rest), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        assert_eq!(peer.authentication().await["op"], 2);
+        peer.send(ready_in(&peer, "session", &[BYSTANDER])).await;
+        wait_sequence(&gateway.store, 1).await;
+        assert_eq!(process.count_missed(pool).await, None, "the first look");
+
+        peer.send(json!({"op":7,"d":null})).await;
+        assert_eq!(peer.authentication().await["op"], 6);
+        assert!(!process.0.can_tell(), "the connection is down");
+        process.retention(pool).await;
+        let ids = missed.iter().map(|&id| id.to_owned()).collect::<Vec<_>>();
+        let inside = process.0.whereabouts(&ids).inside;
+        assert_eq!(inside, listed.iter().map(|&id| id.to_owned()).collect());
+        if look_while_down {
+            assert_eq!(process.count_missed(pool).await, None, "nobody can tell");
+        }
+        assert_eq!(queue(pool).await, removal, "the purge waits");
+
+        peer.send(json!({"op":9,"d":false})).await;
+        assert_eq!(peer.authentication().await["op"], 2);
+        peer.send(ready_in(&peer, "later", &[BYSTANDER])).await;
+        until("READY", async || process.0.can_tell()).await;
+        let looks = [
+            process.count_missed(pool).await,
+            process.count_missed(pool).await,
+        ];
+        process.retention(pool).await;
+        assert_eq!((rows(pool, GONE).await, queue(pool).await.len()), (0, 0));
+        for left in missed {
+            assert_eq!(rows(pool, left).await, 3, "nothing deletes it");
+        }
+        stop(gateway, peer, db).await;
+        rest.shutdown().await;
+        Some(looks)
+    }
+
+    async fn a_return_that_only_the_api_saw_starts_the_count_again(guild: &str) {
+        for look_while_down in [true, false] {
+            let Some(looks) = looks_after_a_list(&[guild], &[guild], look_while_down).await else {
+                return;
+            };
+            assert_eq!(looks, [None, Some(1)], "look while down {look_while_down}");
+        }
+    }
+
+    async fn a_return_that_only_the_api_saw_clears_no_other_suspicion(guild: &str) {
+        let Some(looks) = looks_after_a_list(&[guild], &[], false).await else {
+            return;
+        };
+        assert_eq!(looks, [Some(1); 2], "the list lacks it too");
+        let looks = looks_after_a_list(&[guild, FORMER], &[guild], false).await;
+        assert_eq!(looks, Some([Some(1), Some(2)]), "only one was back");
     }
 }

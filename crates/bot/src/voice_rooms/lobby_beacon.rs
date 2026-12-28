@@ -12,6 +12,7 @@ use sqlx::PgPool;
 use two_bot_core::{
     lobby_beacon::{Beacon, Dwell, BEACON_TTL},
     lobby_beacon_store::{self as store, BeaconSettings, Scope},
+    temporal::Moment,
     voice_alias::AliasTable,
     voice_seeding::{activation_enabled, P0_KEY},
 };
@@ -63,7 +64,10 @@ impl LobbyBeacons {
         let mut service = Self::new(guild, settings, pool, executor, aliases);
         service.name_policy = name_policy;
         let service = Arc::new(service);
-        service.restore().await.ok()?;
+        service
+            .restore(OffsetDateTime::now_utc().into())
+            .await
+            .ok()?;
         let weak = Arc::downgrade(&service);
         let wake = Arc::clone(&service.wake);
         tokio::spawn(async move {
@@ -102,19 +106,19 @@ impl LobbyBeacons {
         }
     }
 
-    pub async fn restore(&self) -> Result<(), sqlx::Error> {
+    /// `wall` is the time of the restart, so a card keeps the age that it really has.
+    pub async fn restore(&self, wall: Moment) -> Result<(), sqlx::Error> {
         let rows = store::load_open(&self.pool, self.guild).await?;
         let now = self.now();
         let mut state = self.state();
         for row in rows {
-            let age =
-                Duration::from_secs((wall_ms() / 1000).saturating_sub(row.created_unix_seconds));
+            let age = wall.elapsed_since(row.created_at).duration();
             let mut card = Beacon::new(
                 row.channel,
                 row.starter,
                 String::new(),
                 now.saturating_sub(age),
-                row.created_unix_seconds,
+                row.created_at.floor_discord_seconds(),
             );
             card.peak = row.peak;
             card.sparked = row.sparked;
@@ -373,7 +377,13 @@ impl LobbyBeacons {
                 .get(&starter)
                 .cloned()
                 .unwrap_or_else(|| "member".to_owned());
-            let mut card = Beacon::new(channel, starter, name, self.now(), wall_ms() / 1000);
+            let mut card = Beacon::new(
+                channel,
+                starter,
+                name,
+                self.now(),
+                Moment::from(OffsetDateTime::now_utc()).floor_discord_seconds(),
+            );
             card.observe(&[starter], state.game(starter, &self.aliases), self.now());
             (dwell, card)
         };
@@ -551,7 +561,10 @@ mod tests {
             .await
             .expect("restore an unclosed receipt");
         service.state().cards.clear();
-        service.restore().await.expect("restore receipt");
+        service
+            .restore(OffsetDateTime::now_utc().into())
+            .await
+            .expect("restore receipt");
         assert!(service.state().cards[&200].card.closed.is_some());
         service.observe(&ready, &cache, || None);
         assert!(!service.state().may_send);
@@ -568,7 +581,10 @@ mod tests {
             .execute(db.pool())
             .await
             .expect("open receipt");
-        service.restore().await.expect("restore receipt");
+        service
+            .restore(OffsetDateTime::now_utc().into())
+            .await
+            .expect("restore receipt");
         let mut card = Beacon::new(200, 20, "Starter".to_owned(), service.now(), 0);
         card.published(card.render());
         service.state().cards.get_mut(&200).expect("card").card = card;
@@ -613,3 +629,6 @@ mod tests {
         assert!(activation_enabled(Some("1"), Some("execute")));
     }
 }
+
+#[cfg(test)]
+mod bug_1a8a0a11;

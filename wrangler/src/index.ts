@@ -335,6 +335,9 @@ const NOTIFICATION_TIMEOUT_MS = 6000;
 const DELETION_REVIEWS_TIMEOUT_MS = 3000;
 const KEEPALIVE_FORWARDING_CUTOFF_MS = 24_000;
 
+// Leave seven seconds of the production client's 15-second request for storage, destroy and the response.
+const OWNERSHIP_DRAIN_MS = 8_000;
+
 const SINGLETON_NAME = "two-bot";
 const DEFAULT_KEEPALIVE_SECONDS = 60;
 const DEFAULT_UNREADY_SECONDS = 120;
@@ -761,6 +764,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     // A deployment can reattach to a running old process. Reconcile before
     // ingress or alarms are delivered, not just before the next cold start.
     this.initialization = ctx.blockConcurrencyWhile(async () => {
+      const production = env.TWO_DEPLOY_ENV !== "staging";
       let use: StagingUse | undefined;
       try {
         if (this.boundedStaging()) {
@@ -782,10 +786,20 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             return;
           }
         }
-        const owner = await this.ownership.require(this.id());
+        const id = this.id();
+        const owner = await this.ownership.read();
+        if (owner?.phase !== "active") throw new OwnershipRefused("not_owner");
+        if (owner.deploymentId !== id) {
+          if (!production || !ctx.container?.running) throw new OwnershipRefused("not_owner");
+          // Production status requires a stopped bot. The deploy takes over at the returned fence epoch.
+          await this.ownership.change(id, {
+            action: "fence", expectedEpoch: owner.epoch, actor: "production-reattach",
+          }, () => this.destroyInactive(true));
+          return;
+        }
         if (this.boundedStaging()) {
           await this.requireRecoveryDatabase();
-          const active = await this.stagingUse.require({ deploymentId: this.id(), sha: this.env.CONTAINER_RELEASE ?? "", owner });
+          const active = await this.stagingUse.require({ deploymentId: id, sha: this.env.CONTAINER_RELEASE ?? "", owner });
           await this.scheduleStagingExpiry(active.expiresAt);
         }
         await this.retainAttachedContainer();
@@ -798,6 +812,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         }
       } catch (error) {
         refused(error);
+        if (production && error instanceof OwnershipRefused && error.reason === "shutdown_unconfirmed") {
+          this.recoveryFailed = true;
+          return;
+        }
         if (this.boundedStaging() && await this.confirmedTeardownHold()) {
           this.recoveryFailed = true;
           await this.scheduleStagingExpiry(Date.now() + 15_000, true);
@@ -1244,12 +1262,28 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     }
   }
 
-  private async destroyInactive(): Promise<void> {
+  private async destroyInactive(drain = false): Promise<void> {
     if (this.boundedStaging() && this.ctx.container?.running) await super.destroy();
     this.deleteSchedules("keepalive");
     await this.ctx.storage.delete(TwoBotContainer.KEEPALIVE_KEY);
-    if (this.ctx.container?.running) await super.destroy();
-    if (this.ctx.container?.running) throw new OwnershipRefused("shutdown_unconfirmed");
+    const container = this.ctx.container;
+    if (!container?.running) return;
+    if (drain) {
+      const deadline = Date.now() + OWNERSHIP_DRAIN_MS;
+      const signaled = await super.stop().then(() => true, () => false);
+      while (signaled && container.running) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise<void>(resolve => setTimeout(resolve, Math.min(100, remaining)));
+      }
+      if (!container.running) return this.recordStopped();
+    }
+    try { await super.destroy(); }
+    catch (error) {
+      if (drain) throw new OwnershipRefused("shutdown_unconfirmed");
+      throw error;
+    }
+    if (container.running) throw new OwnershipRefused("shutdown_unconfirmed");
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -1880,7 +1914,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             await this.stopStagingUse();
           }
         });
-        const owner = await this.ownership.change(id, change, () => this.destroyInactive(), { force: this.recoveryFailed });
+        const drain = this.env.TWO_DEPLOY_ENV !== "staging";
+        const owner = await this.ownership.change(id, change, () => this.destroyInactive(drain), { force: this.recoveryFailed });
         if (change.action === "takeover" && owner.epoch === change.expectedEpoch) {
           console.log(`two-bot ownership takeover already applied at epoch ${owner.epoch}`);
         } else {

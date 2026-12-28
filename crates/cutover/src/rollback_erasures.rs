@@ -33,9 +33,7 @@ use two_bot_core::backup::dump::WAITING_FOR_ROW;
 use two_bot_core::backup::DUMP_TABLES;
 use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 
-use crate::member_erasure::{
-    is_identity_column, plan, redact_draw, redact_giveaway_draws, TablePlan,
-};
+use crate::member_erasure::{is_identity_column, plan, redact_giveaway_draws, TablePlan};
 use crate::privacy::restored::ACTOR_PREFIX;
 use crate::rollback_delta::{recency_predicate, BackupRows, TableMeasure, TableSpec, TABLE_SPECS};
 use crate::rollback_import::{ImportApplyError, ImportRow};
@@ -526,23 +524,16 @@ impl Erasures {
         Ok(mixed.into_iter().collect())
     }
 
-    /// Clear in the file what it says of members who were erased in the target since, where an
-    /// erasure keeps the row: the draws of other giveaways, and what lifts a temporary ban.
-    /// So [`Self::take_back`] does not delete these rows.
+    /// Clear what staff wrote in the saved unbans of the file, if the member was erased in the
+    /// target since. An erasure keeps such a row, so [`Self::take_back`] does not delete it.
+    /// The draws of giveaways are never in a file.
     pub(crate) fn redact(&self, rows: &mut [ImportRow]) {
-        for removed in &self.removed {
-            for ((guild, member), removed_at) in &removed.target_newer {
-                for ImportRow { table, row } in rows.iter_mut() {
-                    if table == DRAWS && removed.covers(DRAWS) {
-                        redact_draw(row, guild, member);
-                    } else if table == UNBANS
-                        && removed.covers(UNBANS)
-                        && row["guild_id"] == **guild
-                        && row["user_id"] == **member
-                    {
-                        row["reason"] = ERASED_UNBAN_REASON.into();
-                        row["created_at"] = removed_at.as_str().into();
-                    }
+        let erasures = self.removed.iter().filter(|removed| removed.covers(UNBANS));
+        for ((guild, member), removed_at) in erasures.flat_map(|removed| &removed.target_newer) {
+            for ImportRow { table, row } in rows.iter_mut() {
+                if table == UNBANS && row["guild_id"] == **guild && row["user_id"] == **member {
+                    row["reason"] = ERASED_UNBAN_REASON.into();
+                    row["created_at"] = removed_at.as_str().into();
                 }
             }
         }
