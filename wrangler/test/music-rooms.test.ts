@@ -18,6 +18,9 @@ const server = (voice: Discord["voice"]): Discord => ({
   guild: GUILD, voice, overwrites: { [RESTRICTED]: [deny(GUILD, 0), allow(REGULAR, 0)] }, elsewhere: { [OUTSIDE]: "100000000000000002" },
 });
 
+/** Lets the player finish shutting down after a refused start has been answered. */
+const settled = async () => { for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve)); };
+
 test("a start needs the member in the room and permission to use music there", async (t) => {
   for (const [name, room, at, discord, expected] of [
     ["present, permitted", LOUNGE, LOUNGE, {}, 204],
@@ -206,6 +209,52 @@ test("a start that expires or loses access while the old player stops takes no l
     assert.deepEqual(sim.leases(), []);
     assert.deepEqual(sim.launches, [TEMPORARY]);
   });
+});
+
+for (const fault of [403, 503]) {
+  test(`a start refused with ${fault} once its player is up frees the player for another room`, async (t) => {
+    const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY });
+    const sim = musicRooms(t, discord, SAMPLES, 1);
+    sim.hooks.starting = () => {
+      if (fault === 403) discord.overwrites![LOUNGE] = [deny(MEMBER, 1, 1n << 20n)];
+      else discord.down = true;
+    };
+    assert.equal(await sim.play(MEMBER, LOUNGE, ONE), fault);
+    sim.hooks.starting = undefined;
+    discord.down = false;
+    await settled();
+    assert.deepEqual([sim.launches, sim.leases(), sim.rooms()], [[LOUNGE], [], {}]);
+    assert.equal(await sim.play(OTHER, TEMPORARY, TWO), 204);
+    assert.deepEqual(sim.hears(OTHER), [TWO]);
+  });
+}
+
+test("a refused start leaves the player to another member starting in the same room, whichever answers first", async (t) => {
+  for (const order of [[MEMBER, OTHER], [OTHER, MEMBER]] as const) await t.test(order[0] === MEMBER ? "refused first" : "refused last", async (t) => {
+    const discord = server({ [MEMBER]: LOUNGE, [OTHER]: LOUNGE });
+    const sim = musicRooms(t, discord, SAMPLES, 1);
+    sim.hooks.starting = () => { discord.overwrites![LOUNGE] = [deny(MEMBER, 1, 1n << 20n)]; };
+    const slow = order[1], fixture = globalThis.fetch;
+    t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+      const answer = await fixture(input, init);
+      if (sim.launches.length && String(input).includes(slow)) await settled();
+      return answer;
+    });
+    const answers = await Promise.all(order.map((member) => sim.play(member, LOUNGE, member === MEMBER ? ONE : TWO)));
+    await settled();
+    assert.deepEqual(answers, order.map((member) => member === MEMBER ? 403 : 204));
+    assert.deepEqual([sim.launches, sim.leases(), sim.rooms()[LOUNGE]?.queue], [[LOUNGE], [LOUNGE], [TWO]]);
+  });
+});
+
+test("a refused start leaves a player that already has a song alone", async (t) => {
+  const discord = server({ [MEMBER]: LOUNGE });
+  const sim = musicRooms(t, discord, SAMPLES, 1);
+  assert.equal(await sim.play(MEMBER, LOUNGE, ONE), 204);
+  denied(discord);
+  assert.equal(await sim.play(MEMBER, LOUNGE, TWO), 403);
+  await settled();
+  assert.deepEqual([sim.leases(), sim.rooms()[LOUNGE]?.queue], [[LOUNGE], [ONE]]);
 });
 
 test("losing Connect during lookup leaves the only player free for another room", async (t) => {
