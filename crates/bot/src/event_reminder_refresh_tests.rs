@@ -29,8 +29,11 @@ use two_bot_testsupport::TestDatabase;
 use super::*;
 use crate::{
     discord_test_common::{MockRest, RestRequest, ScriptedResponse},
-    website_jobs::snapshot_events_once,
+    website_jobs::Kind,
 };
+
+#[path = "event_reminder_failed_step_tests.rs"]
+mod failed_steps;
 
 const GUILD: &str = "3333";
 const EVENT: &str = "1546451670500642999";
@@ -162,16 +165,13 @@ impl Server {
         *self.events.lock().expect("event list") = answer;
     }
 
+    async fn poll(&self) -> Result<(), ErrorClass> {
+        let shutdown = self.shutdown.subscribe();
+        self.context.run_tick(Kind::Events, &shutdown).await
+    }
+
     async fn poll_runs(&self) {
-        snapshot_events_once(
-            self.db.pool(),
-            &self.context.rest,
-            self.guild,
-            &self.shutdown.subscribe(),
-            &now_iso(),
-        )
-        .await
-        .expect("the poll stores the events");
+        self.poll().await.expect("the poll stores the events");
     }
 
     async fn scheduler_runs(&self) {

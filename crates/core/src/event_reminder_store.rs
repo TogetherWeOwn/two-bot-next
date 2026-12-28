@@ -137,16 +137,16 @@ pub async fn due_event_reminders_among(
     .await
 }
 
-/// Every event whose reminder is due, without the attendees. Discord allows 100
-/// scheduled events per server.
+/// Every event whose reminder is due, with the time when the stored event was read from
+/// Discord. Discord allows 100 scheduled events per server.
 pub async fn due_event_starts(
     pool: &PgPool,
     guild: &str,
     now: u64,
-) -> Result<Vec<EventStart>, sqlx::Error> {
+) -> Result<Vec<(EventStart, String)>, sqlx::Error> {
     let lead_ms = reminder_lead_ms(pool, guild).await?;
-    sqlx::query_as(concat!(
-        "SELECT e.event_id, e.starts_at",
+    let due: Vec<(String, String, String)> = sqlx::query_as(concat!(
+        "SELECT e.event_id, e.starts_at, e.updated_at",
         due_events!(),
         " ORDER BY e.starts_at, e.event_id LIMIT 100"
     ))
@@ -154,7 +154,11 @@ pub async fn due_event_starts(
     .bind(format_iso_ms(now))
     .bind(format_iso_ms(now.saturating_add(lead_ms)))
     .fetch_all(pool)
-    .await
+    .await?;
+    let due = due.into_iter();
+    Ok(due
+        .map(|(id, start, read_at)| ((id, start), read_at))
+        .collect())
 }
 
 pub async fn configured_lead_minutes<'e>(

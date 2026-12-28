@@ -17,9 +17,9 @@ use two_bot_core::{
     event_reminder_store::EventStart,
     match_rank_roles, normalize_events, now_iso, read_raid_windows, replace_events,
     website_store::write_rank_snapshot_at,
-    write_counter, Config, JobGate, RankKey, RankRole, RankRungProblem, RawScheduledEvent,
-    RosterMember, ScheduledEvent, ScheduledEventsSkip, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS,
-    RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
+    write_counter, Config, EventStatus, JobGate, RankKey, RankRole, RankRungProblem,
+    RawScheduledEvent, RosterMember, ScheduledEvent, ScheduledEventsSkip, WebsiteStoreError,
+    LIVE_COUNTER_INTERVAL_MS, RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS,
 };
 use two_bot_discord::executor::{ActionExecutor, DiscordError};
 use two_bot_discord::internal_events::canonical_snowflake;
@@ -210,10 +210,55 @@ impl CounterRoster {
     }
 }
 
-/// The shared counter/rank lane and the watch that says if its roster is current.
+/// The newest event list that Discord gave, to the poll or for a reminder. The stored events
+/// can be older, because saving a list can fail.
+#[derive(Default)]
+pub(crate) struct NewestEvents(std::sync::Mutex<EventList>);
+
+#[derive(Default)]
+struct EventList {
+    read_at: String,
+    scheduled: Vec<EventStart>,
+}
+
+impl NewestEvents {
+    fn list(&self) -> std::sync::MutexGuard<'_, EventList> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn learn(&self, read_at: &str, events: &[ScheduledEvent]) {
+        let mut list = self.list();
+        if *read_at < *list.read_at {
+            return;
+        }
+        read_at.clone_into(&mut list.read_at);
+        list.scheduled = events
+            .iter()
+            .filter(|event| event.status == EventStatus::Scheduled)
+            .map(|event| (event.id.clone(), event.starts_at.clone()))
+            .collect();
+    }
+
+    /// Whether an event that was read at `read_at` still counts: either this list is not newer,
+    /// or it has the event at the same start.
+    pub(crate) fn agrees_with(&self, event: &EventStart, read_at: &str) -> bool {
+        let list = self.list();
+        *read_at >= *list.read_at || list.scheduled.contains(event)
+    }
+
+    pub(crate) fn scheduled(&self) -> Vec<EventStart> {
+        self.list().scheduled.clone()
+    }
+}
+
+/// The shared counter/rank lane and the watch that says if its roster is current, and the
+/// newest event list.
 pub(crate) struct ObservationLane {
     roster: Mutex<Option<CounterRoster>>,
     watch: &'static RosterWatch,
+    pub(crate) events: NewestEvents,
 }
 
 impl ObservationLane {
@@ -221,6 +266,7 @@ impl ObservationLane {
         Self {
             roster: Mutex::new(initial),
             watch,
+            events: NewestEvents::default(),
         }
     }
 
@@ -290,20 +336,11 @@ pub(crate) struct Context {
     pub(crate) pool: OnceCell<PgPool>,
     pub(crate) rest: ActionExecutor,
     pub(crate) guild: String,
-    observation: ObservationLane,
+    pub(crate) observation: ObservationLane,
     events_gate: JobGate,
-    pub(crate) due_events: tokio::sync::Mutex<DueEvents>,
-}
-
-/// What the last read of the event list means for the events whose reminder is due.
-#[derive(Default)]
-pub(crate) struct DueEvents {
-    /// They were due when the list could not be read, so no other read is made for them. Their
-    /// reminder uses the stored event.
-    pub(crate) unread: Vec<EventStart>,
-    /// Discord did not list them at this start. They get no reminder, also when the stored
-    /// event could not be replaced yet.
-    pub(crate) gone: Vec<EventStart>,
+    /// Events whose reminder was due when the event list could not be read. No other read is
+    /// made for them.
+    pub(crate) unread_events: Mutex<Vec<EventStart>>,
 }
 
 impl Context {
@@ -329,7 +366,7 @@ impl Context {
     /// never touches the gate. The scheduler closure calls this instead of
     /// branching itself, so the routing stays unit-testable next to the tick
     /// it guards.
-    async fn run_tick(
+    pub(crate) async fn run_tick(
         &self,
         kind: Kind,
         shutdown: &watch::Receiver<bool>,
@@ -378,7 +415,7 @@ impl Context {
             guild,
             observation: ObservationLane::default(),
             events_gate: JobGate::default(),
-            due_events: Default::default(),
+            unread_events: Default::default(),
         }
     }
 }
@@ -484,7 +521,7 @@ pub async fn serve(
                     guild: guild.to_string(),
                     observation: ObservationLane::with_watch(None, RosterWatch::global()),
                     events_gate: JobGate::default(),
-                    due_events: Default::default(),
+                    unread_events: Default::default(),
                 });
                 for (name, (kind, cadence, startup_jitter)) in NAMES
                     .into_iter()
@@ -1107,6 +1144,20 @@ fn snapshot_age_exceeded(observed: time::OffsetDateTime, now: time::OffsetDateTi
 /// age before storage. Older-than-five-minute observations skip the whole
 /// replacement, including empty snapshots, with `StaleSnapshot`. The store's
 /// independent epoch claim still rejects older-than-committed observations.
+pub(crate) async fn snapshot_events(
+    pool: &PgPool,
+    rest: &ActionExecutor,
+    guild: &str,
+    newest: &NewestEvents,
+    shutdown: &watch::Receiver<bool>,
+    observed_at: &str,
+) -> Result<(), ErrorClass> {
+    let events = read_events(rest, guild, newest, observed_at).await?;
+    save_events(pool, guild, shutdown, observed_at, &events).await
+}
+
+/// [`snapshot_events`] for a test that has no reminders.
+#[cfg(test)]
 pub(crate) async fn snapshot_events_once(
     pool: &PgPool,
     rest: &ActionExecutor,
@@ -1114,14 +1165,17 @@ pub(crate) async fn snapshot_events_once(
     shutdown: &watch::Receiver<bool>,
     observed_at: &str,
 ) -> Result<(), ErrorClass> {
-    let events = read_events(rest, guild).await?;
-    save_events(pool, guild, shutdown, observed_at, &events).await
+    let newest = NewestEvents::default();
+    snapshot_events(pool, rest, guild, &newest, shutdown, observed_at).await
 }
 
-/// Discord's current event list. An error means that there is no usable answer.
+/// Discord's current event list, which is also kept in `newest`. An error means that there is
+/// no usable answer.
 pub(crate) async fn read_events(
     rest: &ActionExecutor,
     guild: &str,
+    newest: &NewestEvents,
+    read_at: &str,
 ) -> Result<Vec<ScheduledEvent>, ErrorClass> {
     let path = format!("/guilds/{guild}/scheduled-events?with_user_count=true");
     let (response, body_len) =
@@ -1135,7 +1189,9 @@ pub(crate) async fn read_events(
         .iter()
         .map(|value| raw_event(value, guild))
         .collect::<Result<Vec<_>, _>>()?;
-    normalize_events(&raw).ok_or(ErrorClass::Rest)
+    let events = normalize_events(&raw).ok_or(ErrorClass::Rest)?;
+    newest.learn(read_at, &events);
+    Ok(events)
 }
 
 /// Replace the stored events with a list that was read at `observed_at`.
@@ -1185,7 +1241,8 @@ async fn snapshot_once(
 ) -> Result<(), ErrorClass> {
     if matches!(kind, Kind::Events) {
         let fetched_at = now_iso();
-        return snapshot_events_once(pool, rest, guild, shutdown, &fetched_at).await;
+        let newest = &observation.events;
+        return snapshot_events(pool, rest, guild, newest, shutdown, &fetched_at).await;
     }
     let mut lane = observation.lock().await;
     if publication_stopped(shutdown) {

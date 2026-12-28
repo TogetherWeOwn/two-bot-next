@@ -111,65 +111,59 @@ async fn run(context: &Context, shutdown: &watch::Receiver<bool>) -> Result<(), 
     tick_with(pool, &context.rest, &context.guild, now_ms, ready).await
 }
 
-/// Which of the due reminders may go out in this run.
-enum Ready {
-    All,
-    /// Only those of these events. The others wait for a later run.
-    Only(Vec<EventStart>),
-}
-
-/// Find out which reminders may go out in this run, and read Discord's event list for them.
+/// The events that may be reminded in this run. The others wait for a later one, and so do all
+/// of them after an error.
 ///
-/// The stored events are as old as the last poll, or older after downtime. If Discord
-/// answers, its answer decides: only an event that it lists at the stored start is reminded,
-/// also when the answer can't be saved.
+/// The stored events are as old as the last poll, or older after downtime. So this first reads
+/// Discord's event list. The newest list decides, also when it can't be saved: only an event
+/// that it has at the stored start is reminded.
 ///
-/// Without an answer, the events that were due for this read are reminded from the stored
-/// event. Each read can block the send lane again, so the next one, for events that became
-/// due since, waits until those are done. An event that is about to start does not wait for
-/// a read either.
+/// If Discord does not answer, the events that were due for this read are reminded from the
+/// stored event, unless an earlier answer that is newer than the stored event did not have
+/// them. Each read can block the send lane again, so the next one, for events that became due
+/// since, waits until those are done. An event that is about to start does not wait for a read
+/// either.
 async fn reminders_ready(
     pool: &PgPool,
     context: &Context,
     shutdown: &watch::Receiver<bool>,
-) -> Ready {
-    use two_bot_core::{event_reminder_store::due_event_starts, now_iso, EventStatus};
+) -> Result<Vec<EventStart>, ErrorClass> {
+    use two_bot_core::{event_reminder_store::due_event_starts, now_iso};
 
     let guild = &context.guild;
+    let newest = &context.observation.events;
     let now = now_ms();
-    let Ok(due) = due_event_starts(pool, guild, now).await else {
-        return Ready::All; // The reminder phase reports the failing database.
+    let due = due_event_starts(pool, guild, now)
+        .await
+        .map_err(reminder_database)?;
+    let is_due = |event: &EventStart| due.iter().any(|(due, _)| due == event);
+    let open = || -> Vec<EventStart> {
+        let open = due
+            .iter()
+            .filter(|(event, read_at)| newest.agrees_with(event, read_at));
+        open.map(|(event, _)| event.clone()).collect()
     };
-    let mut last = context.due_events.lock().await;
-    last.unread.retain(|event| due.contains(event));
-    last.gone.retain(|event| due.contains(event));
-    let mut open = due.clone();
-    open.retain(|event| !last.gone.contains(event));
+    let mut unread = context.unread_events.lock().await;
+    unread.retain(is_due);
     let soon = format_iso_ms(now + EVENT_REFRESH_MIN_LEAD_MS);
-    let mut stored = open.clone();
-    stored.retain(|event| event.1 <= soon || last.unread.contains(event));
-    if !stored.is_empty() || due.iter().all(|event| last.unread.contains(event)) {
-        return Ready::Only(stored);
+    let mut stored = open();
+    stored.retain(|event| event.1 <= soon || unread.contains(event));
+    if !stored.is_empty() || due.iter().all(|(event, _)| unread.contains(event)) {
+        return Ok(stored);
     }
     if !context.rest.send_lane_is_free().await {
         tracing::warn!("event reminder waits for the send lane");
-        return Ready::Only(Vec::new());
+        return Ok(Vec::new());
     }
     // Set before the read, so a run that is cancelled during the read counts as failed.
-    last.unread = due;
+    *unread = due.iter().map(|(event, _)| event.clone()).collect();
     let read_at = now_iso();
-    let read = read_events(&context.rest, guild);
+    let read = read_events(&context.rest, guild, newest, &read_at);
     let Ok(Ok(events)) = tokio::time::timeout(EVENT_REFRESH_TIMEOUT, read).await else {
         tracing::warn!("events not refreshed; the reminder uses the stored event");
-        return Ready::Only(open);
+        return Ok(open());
     };
-    let listed: Vec<EventStart> = events
-        .iter()
-        .filter(|event| event.status == EventStatus::Scheduled)
-        .map(|event| (event.id.clone(), event.starts_at.clone()))
-        .collect();
-    last.gone = std::mem::take(&mut last.unread);
-    last.gone.retain(|event| !listed.contains(event));
+    unread.clear();
     let save = save_events(pool, guild, shutdown, &read_at, &events);
     if !matches!(
         tokio::time::timeout(EVENT_REFRESH_TIMEOUT, save).await,
@@ -177,7 +171,7 @@ async fn reminders_ready(
     ) {
         tracing::warn!("events not saved; the reminder still follows Discord's answer");
     }
-    Ready::Only(listed)
+    Ok(newest.scheduled())
 }
 
 /// Identity can only narrow the env gate: the ticker posts under the token's
@@ -260,13 +254,16 @@ async fn tick_with(
     rest: &ActionExecutor,
     guild: &str,
     clock: impl Fn() -> u64 + Send + Sync,
-    reminders_ready: impl Future<Output = Ready> + Send,
+    reminders_ready: impl Future<Output = Result<Vec<EventStart>, ErrorClass>> + Send,
 ) -> Result<(), ErrorClass> {
     let started = tokio::time::Instant::now();
     let schedule_error = run_schedule_phase(pool, rest, guild, &clock).await;
-    let reminder_error = remind_event_attendees(pool, rest, guild, &clock, reminders_ready.await)
-        .await
-        .err();
+    let reminder_error = match reminders_ready.await {
+        Ok(ready) => remind_event_attendees(pool, rest, guild, &clock, &ready)
+            .await
+            .err(),
+        Err(error) => Some(error),
+    };
     let sticky_error = crate::scheduled_sticky::repost_buried(pool, rest, guild, &clock, started)
         .await
         .map_err(sticky_database)
@@ -283,7 +280,14 @@ pub(crate) async fn tick(
     guild: &str,
     clock: impl Fn() -> u64 + Send + Sync,
 ) -> Result<(), ErrorClass> {
-    tick_with(pool, rest, guild, clock, async { Ready::All }).await
+    let all_due = async {
+        let due = two_bot_core::event_reminder_store::due_event_starts(pool, guild, clock())
+            .await
+            .map_err(reminder_database)?;
+        let due = due.into_iter().map(|(event, _)| event);
+        Ok::<_, ErrorClass>(due.collect::<Vec<EventStart>>())
+    };
+    tick_with(pool, rest, guild, &clock, all_due).await
 }
 
 /// Claim and run due scheduled occurrences, stopping the batch on the first
@@ -343,18 +347,14 @@ async fn remind_event_attendees(
     rest: &ActionExecutor,
     guild: &str,
     clock: &impl Fn() -> u64,
-    ready: Ready,
+    ready: &[EventStart],
 ) -> Result<(), ErrorClass> {
     use two_bot_core::event_reminder_store::{
         begin_event_reminder_delivery_with_clock, delete_passed_reminder_starts,
         due_event_reminders_among,
     };
 
-    let only = match &ready {
-        Ready::All => None,
-        Ready::Only(events) => Some(events.as_slice()),
-    };
-    let due = due_event_reminders_among(pool, guild, clock(), only)
+    let due = due_event_reminders_among(pool, guild, clock(), Some(ready))
         .await
         .map_err(reminder_database)?;
     for event in due {
