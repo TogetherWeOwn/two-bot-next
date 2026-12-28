@@ -30,7 +30,7 @@ use crate::{
     DiscordError,
 };
 
-type Sent = Result<(RawResponse, bool), DiscordError>;
+type Sent<T = bool> = Result<(RawResponse, T), DiscordError>;
 
 /// Ends when it is dropped.
 pub(crate) type Turn = OwnedMutexGuard<()>;
@@ -57,6 +57,9 @@ pub(crate) struct LookupTurns {
     turn: Arc<tokio::sync::Mutex<()>>,
     /// How many lookups have ended.
     ended: AtomicU64,
+    /// Each gateway startup call holds a read guard even between admission
+    /// polls. A website job only probes the lock and never joins the queue.
+    bootstrap: tokio::sync::RwLock<()>,
 }
 
 impl LookupTurns {
@@ -66,6 +69,14 @@ impl LookupTurns {
             LazyLock::new(Mutex::default);
         let mut hosts = HOSTS.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(hosts.entry(host.to_owned()).or_default())
+    }
+
+    pub(crate) async fn bootstrap(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.bootstrap.read().await
+    }
+
+    pub(crate) fn bootstrap_pending(&self) -> bool {
+        self.bootstrap.try_write().is_err()
     }
 
     /// Wait up to `wait` for a turn. A call that may not wait once it is authorized takes it
@@ -96,9 +107,9 @@ impl LookupTurns {
     }
 
     /// Any other call. If a lookup kept it from the lane, it waits up to `wait` for its turn.
-    pub(crate) async fn call<F>(&self, wait: Duration, attempt: impl Fn() -> F) -> Sent
+    pub(crate) async fn call<F, T>(&self, wait: Duration, attempt: impl Fn() -> F) -> Sent<T>
     where
-        F: Future<Output = Sent>,
+        F: Future<Output = Sent<T>>,
     {
         let ended = self.ended.load(Ordering::SeqCst);
         let sent = attempt().await;
@@ -165,12 +176,12 @@ impl LookupTurns {
     }
 }
 
-fn refused(sent: &Sent) -> bool {
+fn refused<T>(sent: &Sent<T>) -> bool {
     matches!(sent, Err(error) if error.is_admission_blocked())
 }
 
 /// Keep the turn until the answer has given the lane back.
-fn in_turn(mut sent: Sent, turn: Turn) -> Sent {
+fn in_turn<T>(mut sent: Sent<T>, turn: Turn) -> Sent<T> {
     if let Ok((response, _)) = &mut sent {
         let permit = response.completion.take();
         response.completion =

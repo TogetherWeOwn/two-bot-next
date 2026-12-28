@@ -30,6 +30,7 @@ mod lost_session;
 mod redelivery;
 mod restart;
 mod round_trips;
+mod rush;
 mod safety;
 mod stays;
 mod two_leaves;
@@ -37,7 +38,8 @@ mod two_leaves;
 const MEMBER: u64 = 300_000_000_000_000_000;
 const JOINED_AT: i64 = RECEIPT_AT;
 const REJOINED_AT: i64 = JOINED_AT + 60_000;
-const QUEUE_LIMIT: u64 = 32;
+/// Welcomes that take longer than one drain.
+const BACKLOG: u64 = 32;
 const WELCOMES: &str = "/api/v10/channels/12/messages";
 const GOODBYES: &str = "/api/v10/channels/13/messages";
 /// May ban.
@@ -314,6 +316,14 @@ impl Bench {
     }
 
     async fn start_with(&self, runtime: OnboardingRuntime) -> (GatewayFixture, Runner) {
+        self.start_until(runtime, std::future::pending()).await
+    }
+
+    async fn start_until(
+        &self,
+        runtime: OnboardingRuntime,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> (GatewayFixture, Runner) {
         let mut ws = gateway(true).await;
         sqlx::query("UPDATE gateway_sessions SET resume_url = $1 WHERE shard_id = 0")
             .bind(&ws.mock.url)
@@ -335,7 +345,7 @@ impl Bench {
             None,
             None,
             None,
-            std::future::pending(),
+            shutdown,
         ));
         let auth = ws.mock.authentication().await;
         assert_eq!(auth["op"], 6);
@@ -471,77 +481,28 @@ async fn failure(mut runner: Runner) -> String {
         .to_string()
 }
 
-/// 32 welcomes are open and Discord sends one more event. The refused event
-/// must stay with Discord, and the start must still work the queue down: a
-/// start that leaves it full can only be refused again.
-async fn full_queue_accepts_the_replayed_event(leaves: bool) {
-    let bench = Bench::new().await;
-    // Five paced reads for each of 32 welcomes take about 18 seconds.
-    let result = bounded_by(Duration::from_secs(60), async {
-        for n in 0..QUEUE_LIMIT {
-            bench
-                .store_join(n + 2, MEMBER + n, JOINED_AT, RECEIPT_AT)
-                .await;
-            bench.world().here.insert(MEMBER + n, JOINED_AT);
-        }
-        let next = QUEUE_LIMIT + 2;
-        let (kind, member, refused) = if leaves {
-            let member = MEMBER + QUEUE_LIMIT - 1;
-            bench.world().here.remove(&member);
-            ("member_leave", member, left(next, member))
-        } else {
-            let member = MEMBER + QUEUE_LIMIT;
-            bench.world().here.insert(member, JOINED_AT);
-            ("member_join", member, join(next, member, JOINED_AT))
-        };
-
-        let (ws, runner) = bench.start().await;
-        ws.send(refused.clone()).await;
-        let reason = failure(runner).await;
-        assert!(reason.contains("queue capacity exceeded"), "{reason}");
-        assert_eq!(
-            bench.sequence().await,
-            next - 1,
-            "nothing refused is acknowledged"
-        );
-        assert!(!bench.recorded(kind).await.contains(&member));
-        assert_eq!(
-            bench.open_jobs().await,
-            0,
-            "accepted jobs make room before the exit"
-        );
-        drop(ws);
-
-        let (ws, runner) = bench.start().await;
-        ws.send(refused).await;
-        ws.send(resumed(next + 1)).await;
-        assert_eq!(bench.settled(next).await, ("completed".into(), 1));
-        assert!(!runner.task.is_finished());
-        runner.stop().await;
-
-        let mut here: Vec<u64> = bench.world().here.keys().copied().collect();
-        here.sort_unstable();
-        let mut welcomed = bench.welcomed();
-        welcomed.sort_unstable();
-        assert_eq!(welcomed, here, "one welcome for everybody who is here");
-        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, here);
-        let mut recorded = bench.recorded(kind).await;
-        recorded.retain(|id| *id == member);
-        assert_eq!(recorded, [member]);
-        assert_eq!(bench.goodbyes(), usize::from(leaves));
-    })
-    .await;
-    bench.finish(result).await;
+/// Resume at `seq`, then ask for a shutdown, which begins the drain.
+async fn shut_down_at(
+    bench: &Bench,
+    runtime: OnboardingRuntime,
+    seq: u64,
+) -> (GatewayFixture, Runner) {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let shutdown = async {
+        let _ = stopped.await;
+    };
+    let (ws, runner) = bench.start_until(runtime, shutdown).await;
+    ws.send(resumed(seq)).await;
+    wait_sequence(&bench.store(), seq).await;
+    stop.send(()).unwrap();
+    (ws, runner)
 }
 
-#[tokio::test]
-async fn onboarding_queue_full_queue_accepts_the_replayed_join() {
-    full_queue_accepts_the_replayed_event(false).await;
-}
-
-#[tokio::test]
-async fn onboarding_queue_full_queue_accepts_the_replayed_leave() {
-    full_queue_accepts_the_replayed_event(true).await;
+async fn drained(mut runner: Runner) {
+    (&mut runner.task)
+        .await
+        .expect("shard must not panic")
+        .expect("a drain that runs out of time is no failure");
 }
 
 /// The backlog is longer than one drain. The start must end in time, and not in
@@ -550,19 +511,17 @@ async fn onboarding_queue_full_queue_accepts_the_replayed_leave() {
 async fn onboarding_queue_drain_that_runs_out_of_time_cuts_no_message() {
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(60), async {
-        for n in 0..QUEUE_LIMIT {
+        for n in 0..BACKLOG {
             bench
                 .store_join(n + 2, MEMBER + n, JOINED_AT, RECEIPT_AT)
                 .await;
             bench.world().here.insert(MEMBER + n, JOINED_AT);
         }
         bench.world().post_delay = Duration::from_secs(4);
-        let next = QUEUE_LIMIT + 2;
-        let (ws, runner) = bench.start().await;
-        ws.send(join(next, MEMBER + QUEUE_LIMIT, JOINED_AT)).await;
+        let (runtime, _) = shared_lane(&bench, 0..0);
+        let (ws, runner) = shut_down_at(&bench, runtime, BACKLOG + 2).await;
         let began = std::time::Instant::now();
-        let reason = failure(runner).await;
-        assert!(reason.contains("queue capacity exceeded"), "{reason}");
+        drained(runner).await;
         assert!(began.elapsed() < Duration::from_secs(35));
         drop(ws);
 
@@ -576,10 +535,7 @@ async fn onboarding_queue_drain_that_runs_out_of_time_cuts_no_message() {
         let sent = bench.welcomed();
         assert!(!sent.is_empty());
         assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, sent);
-        assert_eq!(
-            bench.open_jobs().await,
-            QUEUE_LIMIT as i64 - sent.len() as i64
-        );
+        assert_eq!(bench.open_jobs().await, BACKLOG as i64 - sent.len() as i64);
     })
     .await;
     bench.finish(result).await;
@@ -591,7 +547,7 @@ async fn onboarding_queue_drain_that_runs_out_of_time_cuts_no_message() {
 async fn late_message_waits_for_a_later_start(starts: u64, lane_free_at: u64, row_free_at: u64) {
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(120), async {
-        for n in 0..QUEUE_LIMIT {
+        for n in 0..BACKLOG {
             bench
                 .store_join(n + 2, MEMBER + n, JOINED_AT, RECEIPT_AT)
                 .await;
@@ -602,12 +558,12 @@ async fn late_message_waits_for_a_later_start(starts: u64, lane_free_at: u64, ro
             .await
             .unwrap();
         bench.world().post_delay = Duration::from_secs(4);
-        let next = QUEUE_LIMIT + 2;
-        for start in 1..=starts {
+        let mut next = BACKLOG + 2;
+        for _ in 1..=starts {
             let (runtime, lane) = shared_lane(&bench, 0..0);
             lane.held.store(true, Ordering::SeqCst);
-            let (ws, runner) = bench.start_with(runtime).await;
-            ws.send(join(next, MEMBER + QUEUE_LIMIT, JOINED_AT)).await;
+            let (ws, runner) = shut_down_at(&bench, runtime, next).await;
+            next += 1;
             let began = tokio::time::Instant::now();
             tokio::time::sleep_until(began + Duration::from_secs(5)).await;
             let mut row = bench.db.pool().begin().await.unwrap();
@@ -619,13 +575,9 @@ async fn late_message_waits_for_a_later_start(starts: u64, lane_free_at: u64, ro
             lane.held.store(false, Ordering::SeqCst);
             tokio::time::sleep_until(began + Duration::from_secs(row_free_at)).await;
             row.commit().await.unwrap();
-            let reason = failure(runner).await;
-            assert!(
-                reason.contains("queue capacity exceeded"),
-                "start {start}: {reason}"
-            );
+            drained(runner).await;
             assert!(bench.welcomed().is_empty(), "too late to see it through");
-            assert_eq!(bench.open_jobs().await, QUEUE_LIMIT as i64);
+            assert_eq!(bench.open_jobs().await, BACKLOG as i64);
             drop(ws);
         }
 

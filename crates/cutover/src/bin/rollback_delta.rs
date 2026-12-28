@@ -3,8 +3,11 @@
 use two_bot_cutover::{
     cli::{open_db, Args, DB_POOL_HELP},
     legacy_copy::options::guarded_target,
-    over_cap_message, read_string_capped,
-    rollback_delta::{export_delta, file_writer, parse_since, report, BackupRows, Baseline},
+    read_string_within,
+    rollback_delta::{
+        export_delta, file_writer, parse_since, report, BackupRows, Baseline, MAX_EXPORT_BYTES,
+        MAX_EXPORT_LABEL,
+    },
     rollback_import::{apply_import, import_plan, parse_import},
     IntakeReadError,
 };
@@ -44,8 +47,8 @@ entries and exits 3 unless `--acknowledge-divergent` is passed. The check is
 primary-keyed inside a UTC-pinned transaction. A failed insert names its
 table and constraint for integrity violations; other server errors stay
 redacted. No migrations are applied. Intake caps: the file must not exceed
-8 MiB and no single line may exceed 1 MiB (both refuse with exit 2 before
-any parse).";
+64 MiB, which the export observes too, and no single line may exceed 1 MiB
+(both refuse with exit 2 before any parse).";
 
 #[tokio::main]
 async fn main() {
@@ -168,12 +171,11 @@ async fn run_import(args: Args) -> i32 {
             return 2;
         }
     };
-    let contents = match read_string_capped(&file) {
+    let contents = match read_string_within(file.as_ref(), MAX_EXPORT_BYTES) {
         Ok(contents) => contents,
         Err(IntakeReadError::OverCap) => {
             eprintln!(
-                "rollback-delta import: {}",
-                over_cap_message("rollback delta import file")
+                "rollback-delta import: rollback delta import file exceeds {MAX_EXPORT_LABEL}"
             );
             return 2;
         }

@@ -44,6 +44,14 @@ pub const REPORT_VERSION: u32 = 1;
 /// spill the whole database into a file.
 pub const MAX_EXPORT_ROWS_PER_TABLE: u64 = 50_000;
 
+/// The size limit of an export file, for the export and for the import. So the import takes
+/// every file that the export writes. Each export has all opt-outs with their receipts, and
+/// this has room for [`MAX_EXPORT_ROWS_PER_TABLE`] of both.
+pub const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+
+/// How that limit renders in refusals.
+pub const MAX_EXPORT_LABEL: &str = "64 MiB";
+
 /// Rollback disposition for an `unmeasurable` table, recorded in the delta
 /// report so a rollback decision never meets an unmeasurable table with no
 /// named handling. See `docs/rollback-delta.md` for the semantics.
@@ -127,7 +135,10 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "gateway_sessions", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "giveaways", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "giveaway_entries", measure: TableMeasure::Columns(&["entered_at"]) },
-    TableSpec { table: "giveaway_draws", measure: TableMeasure::Columns(&["drawn_at"]) },
+    TableSpec {
+        table: "giveaway_draws",
+        measure: TableMeasure::Unmeasurable("drawn_at records the draw only. Reconcile all rounds and later winner erasures before reopening access", DISPOSITION_MANUAL_RECONCILE_REQUIRED),
+    },
     TableSpec { table: "guild_analytics_settings", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "guild_counters", measure: TableMeasure::Columns(&["human_member_count_at", "online_count_at"]) },
     TableSpec { table: "guild_settings", measure: TableMeasure::Columns(&["updated_at"]) },
@@ -352,6 +363,10 @@ pub enum DeltaError {
     Usage(String),
     #[error("export row cap exceeded for table {0}")]
     ExportCap(String),
+    #[error(
+        "the export exceeds {MAX_EXPORT_LABEL} at table {0}, and no import takes a larger file"
+    )]
+    ExportSize(String),
     #[error("cannot write export file")]
     ExportIo(#[from] std::io::Error),
     #[error("cannot use the backup file: {0}")]
@@ -726,7 +741,9 @@ async fn report_at(
         })?;
     let mut tables = Vec::with_capacity(TABLE_SPECS.len());
     for spec in TABLE_SPECS {
-        if spec.table == "voice_heat_hours" && !table_exists(&mut tx, spec.table).await? {
+        if matches!(spec.table, "voice_heat_hours" | "giveaway_draws")
+            && !table_exists(&mut tx, spec.table).await?
+        {
             tables.push(missing_table(spec.table));
             continue;
         }
@@ -757,7 +774,8 @@ async fn report_at(
 /// predicate). Whatever their time, it also has the rows that show the removal of
 /// a member, and what is left of the members who were removed since `T_f` (see
 /// `rollback_erasures`). Refuses when any table exceeds
-/// [`MAX_EXPORT_ROWS_PER_TABLE`] rather than silently truncating.
+/// [`MAX_EXPORT_ROWS_PER_TABLE`] or the lines exceed [`MAX_EXPORT_BYTES`], rather than
+/// silently truncating.
 pub async fn export_delta(
     pool: &PgPool,
     base: impl Into<Baseline<'_>>,
@@ -772,6 +790,14 @@ pub async fn export_delta(
             other => DeltaError::Usage(other.to_string()),
         })?;
     let mut exported: u64 = 0;
+    let mut bytes: usize = 0;
+    let mut write = |table: &str, line: String| {
+        bytes += line.len() + 1;
+        if bytes > MAX_EXPORT_BYTES {
+            return Err(DeltaError::ExportSize(table.to_owned()));
+        }
+        writer(line).map_err(DeltaError::from)
+    };
     let mut exported_post_ids: Vec<String> = Vec::new();
     let of_removed = rows_of_removed_members(&mut tx, base.since).await?;
     for spec in TABLE_SPECS {
@@ -837,7 +863,8 @@ pub async fn export_delta(
                     exported_post_ids.push(id.to_owned());
                 }
             }
-            writer(serde_json::json!({"table": spec.table, "row": row}).to_string())?;
+            let line = serde_json::json!({"table": spec.table, "row": row});
+            write(spec.table, line.to_string())?;
             exported += 1;
         }
     }
@@ -864,8 +891,8 @@ pub async fn export_delta(
                 for row in rows {
                     let value: serde_json::Value =
                         serde_json::from_str(&row).unwrap_or(serde_json::Value::Null);
-                    let line = serde_json::json!({"table": "lfg_roles", "row": value}).to_string();
-                    writer(line)?;
+                    let line = serde_json::json!({"table": "lfg_roles", "row": value});
+                    write("lfg_roles", line.to_string())?;
                     exported += 1;
                 }
             }

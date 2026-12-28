@@ -17,7 +17,6 @@ use serde_json::Value;
 use sqlx::PgPool;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
-use tokio::task::JoinSet;
 use two_bot_core::backup::dump::{dump, restore};
 use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
 use two_bot_core::gateway_session::GatewaySession;
@@ -673,14 +672,13 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
 /// Both commit paths, all orders, splits, and backup points.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rollback_at_any_point_keeps_the_first_three_messages() {
-    let mut tasks = JoinSet::new();
+    let mut results = Vec::new();
+    // Two at a time. Each can open 18 connections, and PostgreSQL takes 100 by default.
     for cut in 0..=4 {
-        for next_day in [false, true] {
-            tasks.spawn(every_schedule(cut, next_day));
+        for run in [false, true].map(|next_day| tokio::spawn(every_schedule(cut, next_day))) {
+            results.push(run.await.unwrap());
         }
     }
-    let mut results = tasks.join_all().await;
-    results.sort();
     for (line, wrong) in &results {
         println!("{line} | wrong {wrong:?}");
     }

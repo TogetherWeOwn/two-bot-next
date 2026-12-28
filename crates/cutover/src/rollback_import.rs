@@ -57,6 +57,7 @@ use two_bot_core::backup::dump_file::{
     is_canonical_tombstone_timestamp, DESTINATION_OWNED_COLUMNS,
 };
 use two_bot_core::backup::DUMP_TABLES;
+use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 
 use crate::member_erasure::plan;
 use crate::privacy::{lock_tables, CHOICE_TABLES};
@@ -71,8 +72,9 @@ use crate::rollback_erasures::{
 /// Plan format version, bumped only for breaking JSON changes.
 pub const IMPORT_PLAN_VERSION: u32 = 1;
 
-/// Maximum bytes for one NDJSON import line: 1 MiB. The 8 MiB file cap
-/// bounds the whole file but cannot refuse one huge line in an otherwise
+/// Maximum bytes for one NDJSON import line: 1 MiB. The file cap
+/// ([`crate::rollback_delta::MAX_EXPORT_BYTES`]) bounds the whole file but
+/// cannot refuse one huge line in an otherwise
 /// small file, so the row path enforces this per-line bound first; real
 /// export lines are hundreds of bytes.
 pub const MAX_IMPORT_LINE_BYTES: usize = 1024 * 1024;
@@ -743,7 +745,7 @@ pub async fn apply_import(
     erasures.redact(&mut rows);
     let rows = &rows;
     let ordered = ordered_rows(rows);
-    let erased = erasures.repeat(&mut tx).await?;
+    let erased = erasures.repeat(&mut tx, rows).await?;
     let opted_in = erasures.let_back_in(&mut tx).await?;
     let mut inserted: u64 = 0;
     let mut skipped_rows: Vec<&ImportRow> = Vec::new();
@@ -850,6 +852,14 @@ pub async fn apply_import(
         let mut ignored = match row.table.as_str() {
             "privacy_opt_out_audit" => vec!["id"],
             "privacy_opt_outs" => vec!["opted_out_at"],
+            // An erasure kept it, and each database cleared it at its own time. If it is open,
+            // the restore has set it aside for staff, as it does with every open one.
+            "moderation_scheduled_unbans" if row.row["reason"] == ERASED_UNBAN_REASON => {
+                match row.row["state"].as_str() {
+                    Some("staged" | "pending") => vec!["created_at", "state"],
+                    _ => vec!["created_at"],
+                }
+            }
             _ => Vec::new(),
         };
         if receipt_row(&row.table).is_some() {

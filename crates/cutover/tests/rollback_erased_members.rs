@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use two_bot_core::backup::dump::{dump, restore};
+use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 use two_bot_cutover::db::CutoverDb;
 use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
@@ -14,7 +15,9 @@ use two_bot_cutover::privacy::restored::{repeat_after_restore, Repeated};
 use two_bot_cutover::privacy::{
     is_opted_out, opt_back_in, opt_out_member, opt_out_member_with_cooldown, OptOutOutcome,
 };
-use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
+use two_bot_cutover::retention::{
+    fulfill_user_deletion, request_user_deletion, run_retention, RetentionMode,
+};
 use two_bot_cutover::rollback_import::{apply_import, parse_import, ApplyOutcome};
 use two_bot_cutover::{record_event, FunnelWrite};
 use two_bot_testsupport::TestDatabase;
@@ -1394,6 +1397,59 @@ async fn a_backup_without_a_saved_position_is_no_sign_of_a_bot() {
     run.close().await;
 }
 
+/// Two live bots overlapped after the backup, so the live database keeps a second position. A
+/// part of the file can bring that here. It is in the whole file too, so it does not show that
+/// a bot ran here, and Ann stays opted in. A position that has moved since does show it.
+#[tokio::test]
+async fn a_position_from_a_part_of_the_file_is_no_sign_of_a_bot() {
+    let (run, _) = opted_out_during_the_backup(false).await;
+    for session in ["first", "second"] {
+        let bot = GatewaySessionStore::new(run.live.pool().clone(), GUILD.into(), 0);
+        let mut saved = bot.load_for_boot().await.unwrap().0.unwrap();
+        bot.session_ended().await.unwrap();
+        saved.session_id = session.into();
+        saved.updated_at_ms = two_bot_core::funnel::now_millis_for_test();
+        bot.commit_dispatch(&saved, Default::default())
+            .await
+            .unwrap();
+    }
+    let file = run.export().await;
+    let whole = parse_import(&file).unwrap();
+    let lines: Vec<&str> = file.lines().collect();
+    let positions = "SELECT count(*) FROM gateway_sessions";
+    let (mut problems, mut brought) = (Vec::new(), 0);
+    for cut in 0..=lines.len() {
+        let case = format!("{cut} of {} lines", lines.len());
+        for bot_ran in [false, true] {
+            run.restore().await;
+            run.import(&lines[..cut].join("\n")).await;
+            let there: i64 = sqlx::query_scalar(positions)
+                .fetch_one(run.target.pool())
+                .await
+                .unwrap();
+            brought += i32::from(there > 1);
+            if bot_ran {
+                sqlx::query("UPDATE gateway_sessions SET updated_at = clock_timestamp()")
+                    .execute(run.target.pool())
+                    .await
+                    .unwrap();
+            }
+            // A part with the receipts has ended her opt-out already.
+            let target = CutoverDb::from_pool(run.target.pool().clone());
+            let still_out = is_opted_out(&target, GUILD, ANN).await.unwrap();
+            match apply_import(run.target.pool(), &whole).await {
+                Ok(_) if !bot_ran => problems.extend(as_on_live(&run, &case).await),
+                Ok(_) if still_out => problems.push(format!("{case}: the bot was not seen")),
+                Err(error) if !bot_ran => problems.push(format!("{case}: {error}")),
+                _ => {}
+            }
+        }
+    }
+    assert!(brought > 0, "no part has brought a position");
+    assert!(problems.is_empty(), "{}: {problems:#?}", problems.len());
+    run.close().await;
+}
+
 /// Ben and Eve have no row of their own in the backup. Only the texts of other members'
 /// rows name Ben, and Eve once started a vote about Dan.
 #[tokio::test]
@@ -1485,7 +1541,8 @@ async fn draws(db: &TestDatabase) -> Vec<String> {
 }
 
 /// An erasure keeps the draws of giveaways that somebody else created, and takes the
-/// member out of them. An opt-out leaves them alone. Ann is in no other row at all.
+/// member out of them. An opt-out leaves them alone. Ann is in no other row at all. A file
+/// has no draws, so the ones from after the backup are not here.
 #[tokio::test]
 async fn an_erased_winner_does_not_come_back_in_the_draws_of_others() {
     let mut problems = Vec::new();
@@ -1497,7 +1554,6 @@ async fn an_erased_winner_does_not_come_back_in_the_draws_of_others() {
             draw(&run.live, "before", DAN, &[ANN, BEN, DAN], None).await;
             draw(&run.live, "reroll before", DAN, &[DAN], Some(ANN)).await;
             run.back_up().await;
-            draw(&run.live, "after", DAN, &[DAN, ANN], Some(BEN)).await;
             let stale = run.export().await;
             for member in [ANN, BEN] {
                 remove(&run.live, member, removal).await;
@@ -1527,34 +1583,224 @@ async fn an_erased_winner_does_not_come_back_in_the_draws_of_others() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// The other way round: she is erased here after the rollback, and an export from the
-/// live database still names her. What the bot draws here after that stays.
+/// A ban for 300 days, with what staff wrote about it.
+async fn temporary_ban(db: &TestDatabase, member: &str, request: &str) {
+    sqlx::query(
+        "WITH ban AS (
+             INSERT INTO moderation_member_bans (request_id, guild_id, user_id, state, created_at, completed_at)
+             VALUES ($1, $2, $3, 'accepted', clock_timestamp(), clock_timestamp()) RETURNING *)
+         INSERT INTO moderation_scheduled_unbans (request_id, guild_id, user_id, execute_at, reason, state, created_at)
+         SELECT request_id, guild_id, user_id, created_at + interval '300 days', 'staff text', 'pending', created_at
+         FROM ban",
+    )
+    .bind(request)
+    .bind(GUILD)
+    .bind(member)
+    .execute(db.pool())
+    .await
+    .unwrap();
+}
+
+/// The bans, and the saved unbans with their reason.
+async fn bans(db: &TestDatabase) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT concat_ws(' ', request_id, 'ban', state) FROM moderation_member_bans
+         UNION ALL
+         SELECT concat_ws(' ', request_id, 'unban', state, reason) FROM moderation_scheduled_unbans
+         ORDER BY 1",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap()
+}
+
+/// Only these two rows lift a temporary ban, so an erasure keeps them and clears what staff
+/// wrote. The restore sets the unban of Ann aside for staff. An earlier one did that with the
+/// unban of Cat. Dan is not erased.
 #[tokio::test]
-async fn a_winner_who_is_erased_after_the_rollback_stays_out_of_the_draws() {
+async fn what_staff_wrote_about_a_temporary_ban_does_not_come_back() {
+    let mut problems = Vec::new();
+    for removal in [Removal::Operator, Removal::OwnRequest] {
+        // A database with moderation history does not take a second restore.
+        for order in ORDERS.iter().filter(|order| !order.contains(&"restore")) {
+            let mut run = Rollback::new().await;
+            temporary_ban(&run.live, ANN, "before").await;
+            temporary_ban(&run.live, CAT, "aside").await;
+            sqlx::query(
+                "UPDATE moderation_scheduled_unbans SET state = 'quarantined' WHERE user_id = $1",
+            )
+            .bind(CAT)
+            .execute(run.live.pool())
+            .await
+            .unwrap();
+            temporary_ban(&run.live, DAN, "dan").await;
+            run.back_up().await;
+            temporary_ban(&run.live, BEN, "after").await;
+            let stale = run.export().await;
+            for member in [ANN, BEN, CAT] {
+                remove(&run.live, member, removal).await;
+            }
+            let last = run.export().await;
+            let mut known = false;
+            for (n, step) in order.iter().enumerate() {
+                let is_last = *step == "last";
+                known |= is_last;
+                let outcome = run.import(if is_last { &last } else { &stale }).await;
+                let there = bans(&run.target).await;
+                let wanted = [
+                    "after ban accepted".to_owned(),
+                    format!("after unban pending {ERASED_UNBAN_REASON}"),
+                    "aside ban accepted".to_owned(),
+                    format!("aside unban quarantined {ERASED_UNBAN_REASON}"),
+                    "before ban accepted".to_owned(),
+                    format!("before unban quarantined {ERASED_UNBAN_REASON}"),
+                    "dan ban accepted".to_owned(),
+                    "dan unban quarantined staff text".to_owned(),
+                ];
+                if known && (there != wanted || outcome.divergent > 0) {
+                    problems.push(format!(
+                        "{removal:?}, {order:?}, step {}: {there:?}, divergent {:?}",
+                        n + 1,
+                        outcome.divergent_keys
+                    ));
+                }
+            }
+            run.close().await;
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The other way round: they are erased here, and the live database still has the text.
+#[tokio::test]
+async fn what_staff_wrote_stays_away_after_an_erasure_in_the_restored_database() {
+    let mut problems = Vec::new();
+    for imported_before in [false, true] {
+        let mut run = Rollback::new().await;
+        temporary_ban(&run.live, ANN, "before").await;
+        run.back_up().await;
+        temporary_ban(&run.live, BEN, "after").await;
+        let file = run.export().await;
+        if imported_before {
+            run.import(&file).await;
+        }
+        for member in [ANN, BEN] {
+            erase(&run.target, member).await;
+        }
+        for n in 1..=2 {
+            let outcome = run.import(&file).await;
+            let there = bans(&run.target).await;
+            let wanted = [
+                "after ban accepted".to_owned(),
+                format!("after unban pending {ERASED_UNBAN_REASON}"),
+                "before ban accepted".to_owned(),
+                format!("before unban quarantined {ERASED_UNBAN_REASON}"),
+            ];
+            if there != wanted || outcome.divergent > 0 {
+                problems.push(format!(
+                    "imported before {imported_before}, import {n}: {there:?}, divergent {:?}",
+                    outcome.divergent_keys
+                ));
+            }
+        }
+        run.close().await;
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// What an erasure kept goes when that ban is over, with the bans from before the erasure. A
+/// ban from after it stays, with its text, also if a part of the file came first.
+#[tokio::test]
+async fn a_ban_from_after_the_erasure_outlasts_what_the_erasure_kept() {
     let mut run = Rollback::new().await;
-    draw(&run.live, "before", DAN, &[ANN, DAN], None).await;
+    temporary_ban(&run.live, ANN, "old").await;
     run.back_up().await;
-    let first = run.export().await;
-    draw(&run.live, "after", DAN, &[ANN, DAN], None).await;
-    draw(&run.live, "reroll after", DAN, &[DAN], Some(ANN)).await;
-    let last = run.export().await;
-    run.import(&first).await;
-    erase(&run.target, ANN).await;
-    draw(&run.target, "here", DAN, &[ANN], None).await;
-    let zeros = "0".repeat(ANN.len());
+    erase(&run.live, ANN).await;
+    let over = "UPDATE moderation_scheduled_unbans SET state = 'superseded', completed_at = now()";
+    sqlx::query(over).execute(run.live.pool()).await.unwrap();
+    temporary_ban(&run.live, ANN, "new").await;
+    let file = run.export().await;
+    let part: Vec<&str> = file
+        .lines()
+        .filter(|line| line.contains(r#""new""#))
+        .collect();
+    assert_eq!(part.len(), 2);
+    for file in [&part.join("\n"), &file, &file] {
+        run.import(file).await;
+    }
+    sqlx::query(
+        "UPDATE moderation_scheduled_unbans SET execute_at = now() WHERE request_id = 'old'",
+    )
+    .execute(run.target.pool())
+    .await
+    .unwrap();
+    run_retention(run.target.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(
+        bans(&run.target).await,
+        ["new ban accepted", "new unban pending staff text"]
+    );
+    run.close().await;
+}
+
+/// Nothing has changed since the backup. But the export has every opt-out, whatever its
+/// time, and the import has to take what the export writes.
+#[tokio::test]
+async fn an_export_with_many_opt_outs_can_be_imported() {
+    let mut run = Rollback::new().await;
+    sqlx::query(
+        "WITH held AS (
+             INSERT INTO privacy_opt_outs
+             SELECT $1, 300000000000000000 + n, now() - interval '2 days' FROM generate_series(1, 12000) AS n
+             RETURNING *)
+         INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor, opted_out_at)
+         SELECT guild_id, member_id, 'member:self-serve', opted_out_at FROM held",
+    )
+    .bind(GUILD)
+    .execute(run.live.pool())
+    .await
+    .unwrap();
+    run.back_up().await;
+    let file = run.export().await;
+    assert_eq!(file.lines().count(), 24_000);
     for _ in 0..2 {
-        let outcome = run.import(&last).await;
-        assert_eq!(outcome.divergent, 0, "{:?}", outcome.divergent_keys);
+        let output = run.program_import(&file).await;
+        let said = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
-            draws(&run.target).await,
-            [
-                format!(r#"after ["{zeros}", "{DAN}"]"#),
-                format!(r#"before ["{zeros}", "{DAN}"]"#),
-                format!(r#"here ["{ANN}"]"#),
-                format!(r#"reroll after ["{DAN}"] single:0"#),
-            ]
+            output.status.code(),
+            Some(0),
+            "{} bytes: {said}",
+            file.len()
         );
     }
+    run.close().await;
+}
+
+/// It is refused before the rollback, and not when the restored database already waits
+/// for it.
+#[tokio::test]
+async fn an_export_that_no_import_would_take_is_refused() {
+    let mut run = Rollback::new().await;
+    run.back_up().await;
+    sqlx::query(
+        "INSERT INTO events (guild_id, member_id, event_type, occurred_at, source, idempotency_key, metadata)
+         SELECT $1, 300000000000000000 + n, 'first_message', '2026-01-01T00:00:00.000Z', 'test',
+             'first_message:' || n, repeat('x', 1500)
+         FROM generate_series(1, 45000) AS n",
+    )
+    .bind(GUILD)
+    .execute(run.live.pool())
+    .await
+    .unwrap();
+    let path = run.backup.with_extension("export");
+    let args = ["--since", &run.cut, "--export", path.to_str().unwrap()];
+    let output = program(&run.live, &args).await;
+    let size = std::fs::metadata(&path).unwrap().len();
+    std::fs::remove_file(&path).unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{size} bytes: {said}");
+    assert!(said.contains("64 MiB"), "{said}");
     run.close().await;
 }
 
