@@ -35,7 +35,7 @@ impl Choices {
 }
 
 /// The choice that a request is about. Its token is `token-` and its ID.
-fn choice_in<'a>(path: &'a str, end: &str) -> Option<&'a str> {
+pub(super) fn choice_in<'a>(path: &'a str, end: &str) -> Option<&'a str> {
     path.strip_suffix(end)?
         .rsplit_once("/token-")
         .map(|it| it.1)
@@ -98,7 +98,7 @@ impl Table {
     }
 }
 
-fn choice(seq: u64, id: &str, member: u64) -> Value {
+pub(super) fn choice(seq: u64, id: &str, member: u64) -> Value {
     let mut choice = component(seq, id, &format!("token-{id}"));
     choice["d"]["guild_id"] = json!(server().to_string());
     choice["d"]["authorizing_integration_owners"] = json!({"0":server().to_string()});
