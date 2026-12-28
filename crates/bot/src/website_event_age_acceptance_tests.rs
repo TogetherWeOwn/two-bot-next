@@ -39,15 +39,14 @@ async fn age_attempt(body: Value, age_seconds: i64) -> (Result<(), ErrorClass>, 
     let pool = unconnected_pool();
     pool.close().await;
     let (_stop, shutdown) = watch::channel(false);
-    let capture = tracing_capture::global();
-    let start = capture.text().len();
+    let mark = tracing_capture::global().mark();
     let observed_at = (OffsetDateTime::now_utc() - time::Duration::seconds(age_seconds))
         .format(&Rfc3339)
         .unwrap();
     let began = std::time::Instant::now();
     let outcome = snapshot_events_once(&pool, &rest, "2222", &shutdown, &observed_at).await;
     let elapsed = began.elapsed();
-    let logs = capture.text()[start..].to_owned();
+    let logs = mark.text();
     let requests = mock.requests();
     mock.shutdown().await;
     assert!(

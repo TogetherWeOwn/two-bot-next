@@ -120,8 +120,7 @@ async fn tick_with_cutover(
 }
 
 async fn tick_job(mut registered: crate::jobs::Job) -> (Result<(), ErrorClass>, String) {
-    let capture = crate::tracing_capture::global();
-    let offset = capture.text().len();
+    let mark = crate::tracing_capture::global().mark();
     registered.startup_jitter = Duration::ZERO;
     let actual = registered.action.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -148,7 +147,7 @@ async fn tick_job(mut registered: crate::jobs::Job) -> (Result<(), ErrorClass>, 
     .expect("retention attempt must complete within fixture deadline")
     .unwrap();
     let result = outcome.lock().await.take().unwrap();
-    (result, capture.text()[offset..].to_owned())
+    (result, mark.text())
 }
 
 fn report_line(logs: &str) -> &str {
