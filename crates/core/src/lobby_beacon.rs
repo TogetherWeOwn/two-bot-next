@@ -205,7 +205,8 @@ impl Beacon {
 
     pub fn render(&self) -> String {
         if let Some(closed) = self.closed {
-            let minutes = closed.saturating_sub(self.started).as_secs() / 60;
+            let minutes =
+                crate::temporal::Span::from(closed.saturating_sub(self.started)).floor_minutes();
             let badge = if self.sparked { " · Room Sparked" } else { "" };
             return format!(
                 "**Closed{badge}** · <#{}>\nDuration: {minutes} min · Peak: {} in voice",

@@ -2,6 +2,7 @@
 
 use crate::lobby_beacon::{Timing, BEACON_MEMBER_COOLDOWN_SECONDS};
 use crate::privacy::lock_member_change;
+use crate::temporal::Moment;
 use sqlx::PgPool;
 
 pub struct BeaconSettings {
@@ -46,14 +47,23 @@ pub struct StoredBeacon {
     pub message: Option<u64>,
     pub peak: usize,
     pub sparked: bool,
-    pub created_unix_seconds: u64,
+    pub created_at: Moment,
 }
 
 pub async fn load_open(pool: &PgPool, guild: u64) -> Result<Vec<StoredBeacon>, sqlx::Error> {
-    type BeaconRow = (String, String, String, String, String, i32, bool, i64);
+    type BeaconRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        i32,
+        bool,
+        time::OffsetDateTime,
+    );
     let rows: Vec<BeaconRow> = sqlx::query_as(
         "SELECT id, voice_channel_id, starter_id, text_channel_id, message_id,
-                peak_humans, sparked, EXTRACT(EPOCH FROM created_at)::bigint
+                peak_humans, sparked, created_at
          FROM lobby_beacons WHERE guild_id=$1 AND status='open'",
     )
     .bind(guild.to_string())
@@ -72,7 +82,7 @@ pub async fn load_open(pool: &PgPool, guild: u64) -> Result<Vec<StoredBeacon>, s
                     message: snowflake(&message).filter(|&message| message != id),
                     peak: peak.max(1) as usize,
                     sparked,
-                    created_unix_seconds: created.max(0) as u64,
+                    created_at: created.into(),
                 })
             },
         )
@@ -346,7 +356,7 @@ mod tests {
             (Some(71), 10, 20, 2)
         );
         assert_eq!((card.peak, card.sparked), (3, true));
-        assert!(card.created_unix_seconds > 0);
+        assert!(card.created_at > time::OffsetDateTime::UNIX_EPOCH.into());
         assert!(load_open(pool, 2).await.expect("other guild").is_empty());
         record_progress(pool, 1, 4, 3, true, true)
             .await
