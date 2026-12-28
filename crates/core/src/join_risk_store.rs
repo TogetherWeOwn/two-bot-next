@@ -11,17 +11,17 @@
 //! The advisory-lock key uses the legacy derivation (first two big-endian
 //! `int4`s of SHA-256 over `joins:{guild}`), so a legacy process on the same
 //! database serializes against this store. Timestamps are canonical
-//! `YYYY-MM-DDTHH:MM:SS.sssZ` TEXT, compared lexicographically like legacy.
+//! `YYYY-MM-DDTHH:MM:SS.sssZ` TEXT in storage only.
 
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 
-use crate::funnel::format_iso_millis;
 use crate::raid::{JoinRiskEvidence, JoinRiskObservation};
+use crate::temporal::Moment;
 
 /// `0000-01-01T00:00:00.000Z`: the earliest four-digit-year ISO instant.
 const MIN_ISO_MS: i64 = -62_167_219_200_000;
-/// `9999-12-31T23:59:59.999Z`: later instants lose lexicographic ordering.
+/// Last four-digit-year ISO instant.
 const MAX_ISO_MS: i64 = 253_402_300_799_999;
 
 #[derive(Debug, thiserror::Error)]
@@ -79,9 +79,10 @@ impl JoinRiskStore {
         observation: JoinRiskObservation,
         now_ms: i64,
     ) -> Result<JoinRiskClaim, JoinRiskStoreError> {
-        let now = iso_in_range(now_ms).ok_or(JoinRiskStoreError::Invalid("processing time"))?;
-        let cutoff_ms = (now_ms as f64 - observation.window_seconds() * 1000.0) as i64;
-        let cutoff = iso_in_range(cutoff_ms.max(MIN_ISO_MS))
+        let now = instant_in_range(now_ms).ok_or(JoinRiskStoreError::Invalid("processing time"))?;
+        let first = observation
+            .first_in_window_ms(now_ms)
+            .and_then(|ms| instant_in_range(ms.max(MIN_ISO_MS)))
             .ok_or(JoinRiskStoreError::Invalid("window cutoff"))?;
         let mut tx = self.pool.begin().await?;
         advisory_lock(
@@ -98,13 +99,17 @@ impl JoinRiskStore {
             tx.commit().await?;
             return Ok(JoinRiskClaim::Duplicate);
         }
+        // PostgreSQL spells ISO year zero as 1 BC.
         let recent: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM join_risk_flags \
-             WHERE guild_id = $1 AND created_at > $2 AND created_at <= $3",
+            "SELECT COUNT(*) FROM join_risk_flags
+             WHERE guild_id = $1 AND
+               (CASE WHEN starts_with(created_at, '0000-')
+                     THEN '0001' || substr(created_at, 5) || ' BC'
+                     ELSE created_at END)::timestamptz BETWEEN $2 AND $3",
         )
         .bind(&observation.guild_id)
-        .bind(&cutoff)
-        .bind(&now)
+        .bind(first)
+        .bind(now)
         .fetch_one(&mut *tx)
         .await?;
         let evidence = observation.score(recent.max(0) as u64);
@@ -126,7 +131,7 @@ impl JoinRiskStore {
         .bind(&reasons)
         .bind(evidence.observation.bulk_join_window)
         .bind(evidence.flagged)
-        .bind(&now)
+        .bind(Moment::from(now).floor_iso_millis())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -156,8 +161,9 @@ fn legacy_lock_key(scope: &str) -> (i32, i32) {
     )
 }
 
-fn iso_in_range(ms: i64) -> Option<String> {
-    (MIN_ISO_MS..=MAX_ISO_MS)
-        .contains(&ms)
-        .then(|| format_iso_millis(ms))
+fn instant_in_range(ms: i64) -> Option<time::OffsetDateTime> {
+    if !(MIN_ISO_MS..=MAX_ISO_MS).contains(&ms) {
+        return None;
+    }
+    Moment::from_unix_millis(ms)?.ceil_postgres()
 }

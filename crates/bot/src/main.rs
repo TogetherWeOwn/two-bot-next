@@ -96,6 +96,7 @@ mod live_feed;
 mod logging;
 mod member_cli;
 mod member_count;
+mod member_list;
 mod member_runtime;
 mod membership;
 mod metrics_http;
@@ -136,6 +137,7 @@ mod retention_error_chain_acceptance_tests;
 mod retention_jobs;
 #[cfg(test)]
 mod retention_runtime_tests;
+mod retention_unqueued;
 mod roster_watch;
 mod schedule_runtime;
 mod scheduled_jobs;

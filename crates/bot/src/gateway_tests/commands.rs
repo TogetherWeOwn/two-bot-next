@@ -2,6 +2,8 @@
 //! the parent's guarded, isolated TestDb. All database tests are opt-in.
 #[path = "feed_list_pages_acceptance.rs"]
 mod feed_list_pages_acceptance;
+#[path = "help_replay.rs"]
+mod help_replay;
 
 use super::*;
 
@@ -319,7 +321,8 @@ async fn stalled_settings_poll_leaves_rank_and_readiness_working() {
         Arc::new(RwLock::new(GatewayState::Connected)),
         Some(db.pool.clone()),
     ));
-    let poll = crate::settings_jobs::job_on("", Some(db.pool.clone()));
+    let (tick, reader) = crate::settings_jobs::isolated_tick(db.pool.clone());
+    bot.set_live_settings(reader);
     let blocker = db.independent_pool(1).await;
     let mut tx = blocker.begin().await.unwrap();
     sqlx::query("LOCK guild_settings_revision IN ACCESS EXCLUSIVE MODE")
@@ -331,7 +334,7 @@ async fn stalled_settings_poll_leaves_rank_and_readiness_working() {
     )
     .await
     .unwrap();
-    let task = tokio::spawn((poll.action)());
+    let task = tokio::spawn(tick);
     tokio::time::timeout(BOUND, async {
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
