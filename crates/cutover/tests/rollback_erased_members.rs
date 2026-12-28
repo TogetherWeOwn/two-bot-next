@@ -904,7 +904,7 @@ async fn an_old_row_alone_does_not_show_a_second_restore() {
 
 /// The bot ran on the restored database before the import. Then some rows of a
 /// removed member are old and some are new, and nothing tells which. The import
-/// must change nothing, and both ways out must work.
+/// must change nothing. The message names the only way back to a bot that may start.
 #[tokio::test]
 async fn an_import_after_the_bot_ran_is_refused_as_a_whole() {
     for removal in REMOVALS {
@@ -944,14 +944,15 @@ async fn an_import_after_the_bot_ran_is_refused_as_a_whole() {
             let refused = apply_import(run.target.pool(), &rows).await;
             let refused = refused.expect_err(&case).to_string();
             assert!(refused.contains(ANN) && !refused.contains(BEN), "{refused}");
-            assert!(refused.contains("erase-member"), "{refused}");
+            assert!(refused.contains("into an empty database"), "{refused}");
+            assert!(!refused.contains("erase-member"), "{refused}");
             let program = run.program_import(&file).await;
             assert_eq!(program.status.code(), Some(1), "{case}");
             let said = String::from_utf8(program.stderr).unwrap();
             assert!(said.contains(&refused), "{said}");
             assert_eq!(everything(&run.target).await, before, "{case}");
 
-            // Give up what this member has on both sides, and keep the others.
+            // After an erasure here, the import keeps this member out and the others in.
             erase(&run.target, ANN).await;
             let outcome = run.import(&file).await;
             assert!(outcome.left_out > 0, "{case}");
@@ -962,7 +963,7 @@ async fn an_import_after_the_bot_ran_is_refused_as_a_whole() {
             assert_eq!(messages, 2, "{case}");
             assert_eq!(about(&run.target, DAN).await, about(&run.live, DAN).await);
 
-            // Or start again, and give up what the bot stored there.
+            // Start again, and give up what the bot stored there.
             run.restore().await;
             sqlx::query("TRUNCATE steam_member_erasure_fences")
                 .execute(run.target.pool())
@@ -1388,7 +1389,7 @@ async fn a_file_that_does_not_show_the_opt_in_ends_no_opt_out() {
 /// The bot ran on the restored database first. If Ann asked it there to opt her out and
 /// it was an older version, it told her that she is, and stored nothing of that. So
 /// nothing shows which choice is the newer one. The import must change nothing, and the
-/// ways out must work.
+/// message names the only way back to a bot that may start.
 #[tokio::test]
 async fn an_opt_in_is_not_taken_over_after_the_bot_ran() {
     let (run, stale) = opted_out_during_the_backup(false).await;
@@ -1406,7 +1407,8 @@ async fn an_opt_in_is_not_taken_over_after_the_bot_ran() {
     for member in [BEN, CAT, DAN, OTHER_GUILD] {
         assert!(!refused.contains(member), "{refused}");
     }
-    assert!(refused.contains("/privacy opt-in"), "{refused}");
+    assert!(refused.contains("into an empty database"), "{refused}");
+    assert!(!refused.contains("/privacy"), "{refused}");
     let program = run.program_import(&last).await;
     assert_eq!(program.status.code(), Some(1));
     let said = String::from_utf8(program.stderr).unwrap();
@@ -1435,7 +1437,7 @@ async fn an_opt_in_is_not_taken_over_after_the_bot_ran() {
     run.import(&last).await;
     assert_eq!(about(&run.target, ANN).await["privacy_opt_outs"].len(), 2);
 
-    // Or start again. The program says what it did.
+    // Start again. The program says what it did.
     run.restore().await;
     let program = run.program_import(&last).await;
     let said = String::from_utf8(program.stderr).unwrap();
