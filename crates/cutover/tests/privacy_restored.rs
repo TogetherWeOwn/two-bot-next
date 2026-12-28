@@ -414,11 +414,13 @@ const LEFT_OUT_OF_ARCHIVES: &str = r#"
     INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
     VALUES ('1773000000000000001', 0, 's', 1, 'wss://example.test', '2026-08-01');
     UPDATE gateway_sessions SET verified_checkpoint = 1;
+    INSERT INTO guild_settings (guild_id, key, value, updated_by, updated_at)
+    VALUES ('1773000000000000001', 'k', '1', '5', '2026-08-01');
     INSERT INTO moderation_scheduled_unbans (request_id, guild_id, user_id, execute_at, reason, state, created_at)
     VALUES ('open', '1773000000000000001', '123456789012345611', '2027-08-01', 'x', 'pending', '2026-08-01');"#;
 
-/// What the guide's `copy_table` does.
-async fn copy_table(source: &PgPool, restored: &PgPool, table: &str) {
+/// Settle every named row of a table that holds nothing of the recovery itself.
+async fn settle(source: &PgPool, restored: &PgPool, table: &str) {
     let rows: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]') FROM {table} t"
     )))
@@ -438,6 +440,8 @@ async fn copy_table(source: &PgPool, restored: &PgPool, table: &str) {
     }
     tx.commit().await.unwrap();
 }
+
+const GUIDE: &str = include_str!("../../../docs/rollback-delta.md");
 
 async fn compared(source: &Database, restored: &Database) -> (Vec<String>, Comparison) {
     let mut lines = Vec::new();
@@ -468,6 +472,23 @@ async fn a_reconciled_database_compares_equal_after_the_whole_guide() {
         .await
         .unwrap();
     source.after_the_backup().await;
+    let by_hand = ErasureMode::Execute { actor: "by hand" };
+    // Saved again with the same values. Only the tokens tell.
+    sqlx::raw_sql(
+        "UPDATE guild_settings SET guild_id = guild_id;
+         UPDATE guild_settings SET guild_id = guild_id;
+         UPDATE guild_settings SET guild_id = guild_id;",
+    )
+    .execute(source.pool())
+    .await
+    .unwrap();
+    // Nobody waits for a deletion when the source is frozen.
+    let waiting = [NOT_DELETED_YET.member, SETTLED[3].member];
+    for member in waiting {
+        erase_member(source.pool(), GUILD, member, by_hand)
+            .await
+            .unwrap();
+    }
     let mut export = String::new();
     let mut keep = |line: String| {
         export.push_str(&line);
@@ -481,10 +502,11 @@ async fn a_reconciled_database_compares_equal_after_the_whole_guide() {
     repeat_after_restore(&restored.db, &source.db, EXECUTE)
         .await
         .unwrap();
-    let by_hand = ErasureMode::Execute { actor: "by hand" };
-    erase_member(restored.pool(), GUILD, ERASED, by_hand)
-        .await
-        .unwrap();
+    for member in [&waiting[..], &[ERASED]].concat() {
+        erase_member(restored.pool(), GUILD, member, by_hand)
+            .await
+            .unwrap();
+    }
     apply_import(restored.pool(), &parse_import(&export).unwrap())
         .await
         .unwrap();
@@ -497,20 +519,21 @@ async fn a_reconciled_database_compares_equal_after_the_whole_guide() {
     let to_copy = [
         "event_social_deliveries",
         "gateway_onboarding_jobs",
+        "guild_settings",
+        "guild_settings_revision",
         "live_sequence_watermarks",
         "xp_cooldowns",
     ];
-    assert_eq!(tables, [&to_copy[..], &["sequence"]].concat(), "{lines:?}");
-    // The member who waits for deletion is already gone here.
-    for table in ["events", "members"] {
-        let (count, _) = result.explained[&(table.to_owned(), Kind::Missing)];
-        assert_eq!(count, 1, "{table}");
-    }
+    let sequences = ["sequence", "sequence"];
+    assert_eq!(tables, [&to_copy[..], &sequences].concat(), "{lines:?}");
     let quarantined = ("moderation_scheduled_unbans".to_owned(), Kind::Different);
     assert_eq!(result.explained[&quarantined].0, 1);
 
-    for table in to_copy {
-        copy_table(source.pool(), restored.pool(), table).await;
+    for table in to_copy
+        .into_iter()
+        .filter(|table| !table.starts_with("guild_settings"))
+    {
+        settle(source.pool(), restored.pool(), table).await;
     }
     sqlx::query(
         "SELECT setval('gateway_onboarding_jobs_id_seq', (SELECT last_value FROM gateway_onboarding_jobs_id_seq) + 40)",
@@ -518,6 +541,23 @@ async fn a_reconciled_database_compares_equal_after_the_whole_guide() {
     .execute(restored.pool())
     .await
     .unwrap();
+    let (revision, token): (i64, i64) = sqlx::query_as(
+        "SELECT revision, last_value FROM guild_settings_revision, guild_settings_cas_seq",
+    )
+    .fetch_one(source.pool())
+    .await
+    .unwrap();
+    let (_, guide) = GUIDE
+        .split_once("```sql\n   SELECT setval('public.guild_settings_cas_seq'")
+        .unwrap();
+    let (tokens, _) = guide.split_once("```").unwrap();
+    let tokens = format!("SELECT setval('public.guild_settings_cas_seq'{tokens}")
+        .replace("TOKEN_MARK", &token.to_string())
+        .replace("REVISION", &revision.to_string());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(tokens))
+        .execute(restored.pool())
+        .await
+        .unwrap();
     // The copied queue still trusts its proof.
     let (lines, _) = compared(&source, &restored).await;
     assert_eq!(lines.len(), 1, "{lines:?}");

@@ -45,7 +45,19 @@ backup position if the archive records it. With v21 and v22 archives,
 `rollback_journal.id` starts at 1. If the bot reuses an ID, the importer
 skips the exported row.
 
-1. Stop the bot on the source database and let nobody write to it.
+1. Stop the bot on the source database. Then finish the deletions that
+   members still wait for:
+
+   ```sql
+   SELECT guild_id, user_id FROM public.retention_deletion_requests WHERE status = 'pending';
+   ```
+
+   Erase each of these members on the source with
+   [`erase-member`](privacy.md#procedure), and write down who they are. In step 5
+   you erase them on the restored database too. If `erase-member` refuses, leave
+   that request open. The bot then finishes it after its next start.
+
+   From here on, let nobody write to the source.
    Record both sequence positions on the frozen source, even without
    an export. An opt-out can remove a post-backup event while its ID
    remains in `rollback_journal`. The next gateway event could reuse
@@ -104,7 +116,8 @@ skips the exported row.
    [Restored databases](onboarding-operator-guide.md#restored-databases).
    This ends stay proofs and clears `gateway_sessions.verified_checkpoint`.
    For every restore, complete that guide's privacy steps 3 to 5 before
-   importing any export. If you cannot read the source, keep the bot off.
+   importing any export. The members whom you erased in step 1 are operator
+   erasures too. If you cannot read the source, keep the bot off.
 
    `rollback-delta import` does not check opt-outs, deletion requests, or
    erasure fences. An older export can bring back rows removed by a later
@@ -163,33 +176,54 @@ skips the exported row.
 
    Each line names one row or sequence. Settle every line, with the bot off:
 
-   - `missing`, `extra` and `different` rows: make the restored row equal to
-     the source row. Add it, delete it or replace it. For a whole table, use
-     `copy_table` below. Never change the source.
-   - `moderation_scheduled_unbans`: change only the rows that are named. The
-     command accepts open unbans that the restore quarantined.
+   - `extra` row: delete it from the restored database by its key.
+   - `missing` or `different` row: copy this one row from the source, as below.
+     Never change the source.
+   - `moderation_scheduled_unbans`: the command accepts open unbans that the
+     restore quarantined.
+   - `steam_member_games`, `steam_member_links`, `music_play_history` and
+     `voice_heat_hours`: settle the named rows, or delete all rows of that table
+     as a logical restore does.
+   - `gateway_starts`: a gateway already ran on the restored database. Restore
+     again.
+   - Rows of a member whose deletion is still open in the source: copy them back.
+     The bot deletes them after its start.
    - `behind sequence NAME: the source is at N`: run
      `SELECT setval('public.NAME', N, true);` on the restored database.
-   - A missing or extra table, or other columns: the two databases have
-     different migrations. Restore again into a database of the same version.
+   - `other settings of sequence`, a missing or extra table, or other columns: the
+     two databases have different migrations. Restore again into a database of the
+     same version.
+
+   Settle only what is named, one row at a time. Never replace a whole table. It can
+   hold what this recovery wrote, such as the receipts and cutoffs of the erasures in
+   step 5. The source does not have those, so the comparison would not notice that
+   they are gone.
 
    ```sh
-   copy_table() {
-     rows=$(mktemp) &&
-       psql "$TWO_PREVIOUS_DATABASE_URL" -Xq -v ON_ERROR_STOP=1 \
-         -c "\copy public.$1 TO '$rows'" &&
-       psql "$TWO_DATABASE_URL" -Xq1 -v ON_ERROR_STOP=1 \
-         -c "TRUNCATE public.$1" -c "\copy public.$1 FROM '$rows'"
-     copied=$?
-     rm -f "$rows"
-     return "$copied"
-   }
-   copy_table sticky_messages
+   key="guild_id = '1' AND channel_id = '10'"
+   psql "$TWO_PREVIOUS_DATABASE_URL" -Xqw -v ON_ERROR_STOP=1 \
+     -c "\copy (SELECT * FROM public.sticky_messages WHERE $key) TO 'row.tsv'"
+   psql "$TWO_DATABASE_URL" -Xqw1 -v ON_ERROR_STOP=1 \
+     -c "DELETE FROM public.sticky_messages WHERE $key" \
+     -c "\copy public.sticky_messages FROM 'row.tsv'"
+   rm row.tsv
    ```
 
-   PostgreSQL refuses this for a table that others refer to, such as
-   `tickets`, and for the append-only `guild_settings_audit`. Nothing changes
-   then. Settle the named rows one by one.
+   Deleting a row can also delete rows that belong to it. The next comparison names
+   those.
+
+   `guild_settings` gets a new token on every write, and an old token must not fit
+   again. Settle its values first. If its rows or `guild_settings_cas_seq` are still
+   named, run this on the restored database. `TOKEN_MARK` is the position that the
+   line for the sequence shows, or else the `last_value` of that sequence in the
+   source. `REVISION` is `revision` in `guild_settings_revision` of the source.
+
+   ```sql
+   SELECT setval('public.guild_settings_cas_seq', LEAST(TOKEN_MARK, last_value), true)
+   FROM public.guild_settings_cas_seq;
+   UPDATE public.guild_settings SET guild_id = guild_id;
+   UPDATE public.guild_settings_revision SET revision = REVISION;
+   ```
 
    If you changed `members`, `gateway_sessions` or `gateway_onboarding_jobs`,
    end the copied proofs with an empty import:
@@ -224,11 +258,16 @@ It writes to neither.
   columns appear as the first 16 digits of their SHA-256. To find such a row, use
   `WHERE encode(sha256(convert_to(COLUMN, 'UTF8')), 'hex') LIKE 'DIGITS%'`.
   Member IDs are personal data, so delete `differences.txt` afterwards.
-- What may differ is listed in `RULES` in the code, with the reason and only in
-  the safe direction. Examples are stay proofs, which must be gone, erasure
-  cutoffs, which may only be later, and rows of a member whose requested deletion
-  the source has not done yet. stderr counts each of them. A missing rule stops
-  the start. It cannot hide a row.
+- What may differ is listed in `RULES` in the code, with the reason. Each rule stands
+  for something that the restore or steps 4 to 6 do, and accepts no more than that:
+  - Stay proofs have to be gone.
+  - Open unbans may be quarantined.
+  - Receipts and cutoffs of erasures may be extra or later, if they are from after the
+    last write of the source.
+  - Tables that a restore clears may be empty.
+  - Settings may have newer tokens.
+
+  stderr counts what was accepted. A missing rule stops the start. It cannot hide a row.
 - Exit **0**: no difference without a reason. Exit **3**: at least one. Exit **1**:
   a database could not be read, or both URLs name the same one. Exit **2**: wrong
   arguments or a missing URL.
