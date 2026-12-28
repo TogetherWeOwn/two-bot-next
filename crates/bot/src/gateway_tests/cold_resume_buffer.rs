@@ -95,8 +95,10 @@ struct World {
     /// Discord got a RESUME, and does not answer it for as long as it hesitates.
     asked: bool,
     hesitates: bool,
-    /// Heartbeats that Discord answered.
-    heartbeats: usize,
+    /// Discord asks for a heartbeat behind the next events that it sends.
+    asks: bool,
+    /// The event up to which the bot had read, and when, by each of its heartbeats.
+    heartbeats: Vec<(Option<u64>, tokio::time::Instant)>,
     /// What Discord sends on the first session does not reach the bot for as long
     /// as this lasts.
     in_transit: bool,
@@ -271,7 +273,12 @@ impl Discord {
             }
             if let Some((session, next)) = stream {
                 // Everything on offer goes out in one write.
-                let packets = self.see(|world| world.sessions[session][next..].to_vec());
+                let (packets, asks) = {
+                    let mut world = self.world.lock().unwrap();
+                    let packets = world.sessions[session][next..].to_vec();
+                    let asks = !packets.is_empty() && std::mem::take(&mut world.asks);
+                    (packets, asks)
+                };
                 let mut heartbeats = 0;
                 while session == 0 && !packets.is_empty() && self.see(|world| world.in_transit) {
                     tokio::select! {
@@ -287,6 +294,10 @@ impl Discord {
                     if ws.feed(Message::text(packet.to_string())).await.is_err() {
                         return;
                     }
+                }
+                if asks {
+                    let ask = Message::text("{\"op\":1,\"d\":null}".to_owned());
+                    let _ = ws.feed(ask).await;
                 }
                 for _ in 0..heartbeats {
                     let ack = Message::text("{\"op\":11,\"d\":null}".to_owned());
@@ -307,7 +318,8 @@ impl Discord {
                     let packet: Value = serde_json::from_str(text).unwrap();
                     if packet["op"] == 1 {
                         self.change(|world| {
-                            world.heartbeats += 1;
+                            let now = tokio::time::Instant::now();
+                            world.heartbeats.push((packet["d"].as_u64(), now));
                             if std::mem::take(&mut world.behind_answer) {
                                 world.say(0, 616);
                                 world.press(0, 301..=301);
@@ -409,6 +421,25 @@ impl Discord {
                 world.choose(session, id);
             }
             choice
+        })
+    }
+
+    /// Send events in one write, and ask how far the bot has read behind them. Returns
+    /// the last of them.
+    fn send_all(&self, session: usize, offer: impl FnOnce(&mut World)) -> u64 {
+        self.change(|world| {
+            offer(world);
+            world.asks = true;
+            world.sessions[session].len() as u64
+        })
+    }
+
+    /// When the bot had read everything up to this event of [`Self::send_all`].
+    fn read(&self, last: u64) -> Option<tokio::time::Instant> {
+        self.see(|world| {
+            let mut heartbeats = world.heartbeats.iter();
+            let found = heartbeats.find(|(read, _)| *read == Some(last));
+            found.map(|(_, at)| *at)
         })
     }
 
@@ -1580,6 +1611,35 @@ async fn a_crash_before_the_new_session_is_saved_abandons_no_acknowledged_press(
     );
     bot.stop().await;
     down.close().await;
+}
+
+/// The save is slow, and much more comes in behind a choice. The bot reads all of that in
+/// one go, and still lets the acknowledgement go out first. On one thread nothing else
+/// runs while it reads.
+#[tokio::test]
+async fn a_choice_is_acknowledged_while_the_bot_reads_on() {
+    let down = Down::alone().await;
+    down.only_these_presses();
+    let memory = Memory::cold(&down.db);
+    let (bot, hold) = down.start_with_saves_held(&memory).await;
+    let last = down.discord.send_all(0, |world| {
+        world.choose(0, CHOICE);
+        // As many as the bot reads past the full queue.
+        world.idle(0, crate::dispatch::DISPATCH_READ_AHEAD);
+    });
+    until("the bot has read everything", || {
+        down.discord.read(last).is_some()
+    })
+    .await;
+    down.acknowledged(CHOICE).await;
+    let (_, acknowledged) = answering(&down.rest).swap_remove(0);
+    assert!(
+        acknowledged.received_at < down.discord.read(last).unwrap(),
+        "the acknowledgement waited until there was nothing more to read"
+    );
+    hold.rollback().await.unwrap();
+    down.finish(bot, &memory, 0..=0, Choice::Routed, "reads on")
+        .await;
 }
 
 /// More dispatches than the bot can keep up with do not hold up the new session.

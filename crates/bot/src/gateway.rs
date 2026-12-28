@@ -2445,6 +2445,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 let work: Result<Option<ReceivedWork>, sqlx::Error> = async {
                     let mut reconnect_failures = 0u32;
                     loop {
+                        // While there is more to read, this never waits. Without a break the
+                        // acknowledgement of the last press would wait until the end.
+                        tokio::task::coop::consume_budget().await;
                         // A steady stream of dispatches must not hide the save.
                         if let Some(resume) = bootstrap.as_mut() {
                             if resume.saved().now_or_never() == Some(false) {
