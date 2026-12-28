@@ -239,12 +239,19 @@ Cloudflare which commit serves, takes the applied and pending migrations from th
 plan of this run, and runs them in a throwaway PostgreSQL
 ([how it works](https://github.com/TogetherWeOwn/mausbot-tools/tree/main/checks/live-base)).
 
-When it stops the deploy, remove the pending migration that drops or renames, with its
-entry in `migrations.lock`. Deploy code that no longer uses the name. After that, merge
-the drop again as a new migration. Replace a rename: add the new name, move the code,
-then drop the old one. The `Check` workflow only warns about a removed migration, because
-it can't know whether production applied it. The deploy does know, and stops when an
-applied one changed or is missing: put its text back.
+When it stops the deploy because the serving code still uses a dropped name, postpone
+the drop in the pending migration. Update its `sha256` and `justification` in
+`migrations.lock`:
+
+- Replace `DROP COLUMN legacy` with `ALTER COLUMN legacy DROP NOT NULL`. The new code no
+  longer fills that column, so a `NOT NULL` left on it would refuse new rows.
+- Take a `DROP TABLE` out. Check first that no foreign key or trigger of that table stops
+  what the new code writes.
+- Leave everything else as it is. The new code can need any of it.
+
+Deploy that, then merge the drop again as a new migration. The `Check` workflow refuses a
+removed migration. It can't know whether production applied a changed one. The deploy does
+know, and stops when an applied one changed: put its text back.
 
 After a failed migration job use **Re-run all jobs**, or start a new run. **Re-run
 failed jobs** stops there, because it would skip the checks in `changes`.

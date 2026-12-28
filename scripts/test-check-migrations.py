@@ -134,50 +134,33 @@ class MigrationTests(unittest.TestCase):
                 self.lock()
                 self.assertIn("fresh justification", self.cli("--base-ref", ref, success=False))
 
-    def test_removing_file_and_lock_entry_warns_because_only_production_knows(self):
+    def test_removing_file_and_lock_entry_fails_against_baseline(self):
         ref = self.commit_baseline()
         (self.root / FIRST).unlink()
         self.entries.clear()
         self.lock()
-        self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
+        self.assertIn(f"{FIRST}: existing migrations cannot be removed or renamed", self.cli("--base-ref", ref, success=False))
 
-    def test_a_replacement_under_a_new_name_needs_its_own_justification(self):
-        ref = self.commit_baseline()
-        changed = SQL.replace(b"id bigint", b"id int")
-        reason = self.entries.pop(FIRST)["justification"]
-        (self.root / FIRST).unlink()
-        for path in ("crates/cutover/migrations/0001_revised.sql", "crates/cutover/migrations/0002_first.sql",
-                     "crates/store/migrations/0001_first.sql"):
-            for contents in (changed, SQL):
-                with self.subTest(path=path, changed=contents != SQL):
-                    self.write(path, contents)
-                    for copied in (reason, f"  {reason.replace(' ', '  ')} "):
-                        self.entries[path] = {"sha256": checker.digest(contents), "justification": copied}
-                        self.lock()
-                        self.assertIn(f"{path}: added or changed migration needs a fresh justification", self.cli("--base-ref", ref, success=False))
-                    self.entries[path]["justification"] = "Replace the first table before any database applied it."
-                    self.lock()
-                    self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
-                    del self.entries[path]
-                    (self.root / path).unlink()
-
-    def test_a_removed_migration_cannot_lend_its_justification_to_an_existing_path(self):
+    def test_a_migration_cannot_move_to_another_path_whatever_its_justification(self):
         self.write(SECOND, SQL.replace(b"first", b"second"))
         self.entries[SECOND] = {"sha256": checker.digest((self.root / SECOND).read_bytes()), "justification": "Add second table."}
         self.lock()
         ref = self.commit_baseline()
-        moved = SQL.replace(b"id bigint", b"id int")
         reason = self.entries.pop(FIRST)["justification"]
         (self.root / FIRST).unlink()
-        self.write(SECOND, moved)
-        for copied in (reason, f"  {reason.replace(' ', '  ')} ", "Add second table."):
-            with self.subTest(reason=copied):
-                self.entries[SECOND] = {"sha256": checker.digest(moved), "justification": copied}
-                self.lock()
-                self.assertIn(f"{SECOND}: added or changed migration needs a fresh justification", self.cli("--base-ref", ref, success=False))
-        self.entries[SECOND]["justification"] = "Merge both tables into one before any database applied them."
-        self.lock()
-        self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
+        for path in ("crates/cutover/migrations/0001_revised.sql", "crates/store/migrations/0001_first.sql", SECOND):
+            for contents in (SQL, SQL.replace(b"id bigint", b"id int")):
+                for given in (reason, "Move the first table before any database applied it."):
+                    with self.subTest(path=path, changed=contents != SQL, reason=given):
+                        second = (self.root / SECOND).read_bytes()
+                        entries = dict(self.entries)
+                        self.write(path, contents)
+                        self.entries[path] = {"sha256": checker.digest(contents), "justification": given}
+                        self.lock()
+                        self.assertIn(f"{FIRST}: existing migrations cannot be removed", self.cli("--base-ref", ref, success=False))
+                        (self.root / path).unlink()
+                        self.write(SECOND, second)
+                        self.entries = entries
 
     def test_two_migrations_cannot_swap_justifications(self):
         self.write(SECOND, SQL.replace(b"first", b"second"))
