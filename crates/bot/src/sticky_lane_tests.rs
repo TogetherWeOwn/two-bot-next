@@ -108,7 +108,7 @@ fn sticky_posts(rest: &MockRest) -> usize {
     posts_in(rest, CHANNEL)
 }
 
-async fn put_sticky(pool: &PgPool, body: &str) {
+pub(super) async fn put_sticky(pool: &PgPool, body: &str) {
     let input = PutSticky {
         guild_id: GUILD_S,
         channel_id: CHANNEL_S,
@@ -122,7 +122,7 @@ async fn put_sticky(pool: &PgPool, body: &str) {
 }
 
 /// A bot with a sticky that was last posted two minutes ago.
-async fn database() -> TestDatabase {
+pub(super) async fn database() -> TestDatabase {
     let url = std::env::var("TWO_TEST_DATABASE_URL")
         .expect("TWO_TEST_DATABASE_URL must name the disposable test bootstrap; never skip");
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
@@ -142,7 +142,7 @@ async fn old_copy_again(pool: &PgPool) {
     due_again(pool).await;
 }
 
-async fn due_again(pool: &PgPool) {
+pub(super) async fn due_again(pool: &PgPool) {
     sqlx::query(
         "UPDATE sticky_messages SET last_message_id = COALESCE(last_message_id, '8000'),
                 last_posted_at = clock_timestamp() - interval '2 minutes'",
@@ -163,7 +163,7 @@ fn lane(pool: &PgPool) -> PgSendAdmission {
     PgSendAdmission::new(pool.clone(), TOKEN).unwrap()
 }
 
-fn bot(pool: &PgPool, rest: &MockRest) -> Arc<CommandRuntime> {
+pub(super) fn bot(pool: &PgPool, rest: &MockRest) -> Arc<CommandRuntime> {
     bot_with(pool, rest, Arc::new(lane(pool)))
 }
 

@@ -6,6 +6,10 @@ use std::sync::Mutex as StdMutex;
 use serde_json::json;
 use twilight_gateway::Event;
 use two_bot_core::apply_web_contract;
+use two_bot_core::send_admission::{
+    AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, SendCompletion, SendCooldown,
+    TokenKey, IN_FLIGHT_LEASE_MS,
+};
 use two_bot_testsupport::TestDatabase;
 
 use super::*;
@@ -107,6 +111,74 @@ async fn age(lane: &ObservationLane, by: Duration) {
     }
 }
 
+#[derive(Debug)]
+struct Predecessor {
+    key: TokenKey,
+    until: std::sync::OnceLock<Instant>,
+    resume: std::sync::Once,
+}
+
+struct Released;
+
+impl SendCompletion for Released {
+    fn complete(
+        self: Box<Self>,
+        _: Option<SendCooldown>,
+    ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl SendAdmission for Predecessor {
+    fn token_key(&self) -> &TokenKey {
+        &self.key
+    }
+
+    fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        Box::pin(async move {
+            // Only the lease wait uses paused time. Database and loopback I/O use real time.
+            let until = self.until.get_or_init(|| {
+                tokio::time::pause();
+                Instant::now() + Duration::from_millis(IN_FLIGHT_LEASE_MS as u64)
+            });
+            if Instant::now() < *until {
+                return Err(AdmissionError::Blocked);
+            }
+            self.resume.call_once(tokio::time::resume);
+            Ok(AdmissionPermit::new(Box::new(Released)))
+        })
+    }
+}
+
+fn held_executor(mock: &MockRest) -> ActionExecutor {
+    crate::gateway::ensure_crypto_provider();
+    let token = "synthetic-lease-token";
+    let predecessor = Arc::new(Predecessor {
+        key: TokenKey::for_bot_token(token).unwrap(),
+        until: Default::default(),
+        resume: std::sync::Once::new(),
+    });
+    ActionExecutor::with_admission(token.to_owned(), Some(mock.origin()), predecessor).unwrap()
+}
+
+#[tokio::test]
+async fn counter_outlasts_a_dead_holder_and_rank_shares_its_first_scan() {
+    let Some(db) = database().await else { return };
+    let mock = discord(&truth()).await;
+    let rest = held_executor(&mock);
+    let lane = ObservationLane::default();
+    lane.watch.disconnected();
+    let began = Instant::now();
+    tokio::time::timeout(WEBSITE_JOB_TIMEOUT, tick(Kind::Counter, &db, &rest, &lane))
+        .await
+        .expect("counter must finish within its registered timeout");
+    assert!(began.elapsed() >= Duration::from_millis(IN_FLIGHT_LEASE_MS as u64));
+    assert_eq!(scans(&mock), 1);
+    tick(Kind::Rank, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 1, "the wait did not age the roster");
+    db.close().await.unwrap();
+}
+
 /// Hold the guild roles response after the bot has seen the promotion.
 async fn gated_promotion() -> (MockRest, Arc<ResponseGate>) {
     let page = json!([{"user": {"id": "1", "bot": false}, "roles": ["11", "12"]}]);
@@ -151,6 +223,50 @@ async fn rank_keeps_the_promotion_when_an_older_counter_roster_publishes_first()
     old.shutdown().await;
     new.shutdown().await;
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn job_read_logs_the_cause_on_timeout_or_failure_but_not_for_missing_access() {
+    use tracing::Instrument as _;
+
+    let capture = crate::tracing_capture::global();
+    let case = "website-read-failures";
+    let mock = MockRest::start(
+        vec![ScriptedResponse::status(403), ScriptedResponse::status(404)],
+        ScriptedResponse::status(503),
+    )
+    .await;
+    let lane = ObservationLane::default();
+    async {
+        let held = held_executor(&mock);
+        let pending = scan_roster(Kind::Counter, now_iso(), &held, GUILD, &lane);
+        assert!(tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .is_err());
+        tokio::time::resume();
+        assert_eq!(scans(&mock), 0);
+
+        let ordinary = rest(&mock);
+        for _ in 0..3 {
+            assert!(matches!(
+                scan_roster(Kind::Rank, now_iso(), &ordinary, GUILD, &lane).await,
+                Err(ErrorClass::Rest)
+            ));
+        }
+    }
+    .instrument(tracing::info_span!("website_reads", capture_case = case))
+    .await;
+    let log = capture.text_for_case(Some(case));
+    let warnings: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("WARN") && line.contains("cause="))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{log}");
+    assert!(warnings[0].contains("admission_blocked"));
+    assert!(warnings[1].contains("unavailable") && warnings[1].contains("rank"));
+    for line in warnings {
+        assert!(!line.contains(GUILD) && !line.contains("/guilds") && !line.contains("token"));
+    }
 }
 
 #[tokio::test]
