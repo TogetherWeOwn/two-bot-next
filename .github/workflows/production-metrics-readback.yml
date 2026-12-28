@@ -12,6 +12,7 @@ concurrency:
 
 jobs:
   readback:
+    if: startsWith(github.ref, 'refs/tags/production-')
     environment:
       name: production
       deployment: false
@@ -26,7 +27,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: scripts
-      - name: Require current main and a main-only Environment
+      - name: Require a tag on current main and a tags-only Environment
         env:
           GH_TOKEN: ${{ github.token }}
           AUTO_APPROVE: ${{ vars.PRODUCTION_AUTO_APPROVE }}
