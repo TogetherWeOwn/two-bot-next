@@ -5,14 +5,12 @@
 //! export held. Neither sees a deleted row, or a change that left the time alone. So
 //! this looks at the rows themselves. The tables and sequences come from the catalogs
 //! of both databases, not from a list: a table that nobody classified is compared like
-//! every other one. The only list here is `RULES`, what may differ and why. A gap in
-//! it keeps the bot off. It can never hide a row.
+//! every other one.
 //!
-//! A rule stands for something that a restore does, and it accepts no more than that code
-//! does. What the recovery wrote afterwards is no reason by itself: the bot reads the time
-//! of a cutoff or of an opt-out receipt, so a later one changes what it does. The only
-//! exception is a receipt that says itself that the recovery wrote it, and that the bot
-//! never reads. Whatever the operator can settle has no rule.
+//! The source is the only truth, so a row has to be as it is there. `RULES` holds the one
+//! difference that has to be: the import ends every proof of a stay, and no gateway has
+//! run yet. Whatever else a restore changes is named. A gap in `RULES` keeps the bot off.
+//! It can never hide a row.
 //!
 //! Both databases are only read, each in one snapshot. Rows are compared by a digest of
 //! every column as PostgreSQL writes it, and only keys are printed.
@@ -25,51 +23,28 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use thiserror::Error;
 
-use two_bot_core::backup::dump::{PAYLOAD_WITHOUT_PROOF, UNBAN_IS_OPEN, UNBAN_MAY_HAVE_RUN};
-
 use crate::legacy_verify::{read_only_transaction, VerifyError};
 
-/// What may differ in one table. Everything else has to be equal. Each condition is that
-/// of the code which makes the difference, and shares its SQL where it has any.
+/// What has to differ in one table. Every other table has to be equal.
 struct Rule {
     table: &'static str,
-    /// Columns with the SQL for the value that a restore gives the source row.
-    becomes: &'static [(&'static str, &'static str)],
-    /// Column, value and condition. The unchanged row is accepted too, and one that
-    /// changed like this counts as explained.
-    may_become: &'static [(&'static str, &'static str, &'static str)],
-    /// Columns that are not compared as they are.
-    apart: &'static [&'static str],
-    /// A number made of the columns in `apart`. It may be higher in the restored
-    /// database, but never lower.
-    rises: Option<&'static str>,
-    /// When a receipt was written, and what says that the recovery wrote it. It may be
-    /// extra if it is also newer than every receipt of the source.
-    recovery: Option<(&'static str, &'static str)>,
-    /// All rows may be missing, as after a restore, but not some of them.
-    cleared: bool,
+    /// A column with the SQL for the value that the import gives the source row.
+    becomes: Option<(&'static str, &'static str)>,
     /// Has to be true of every restored row, also of one that is equal.
     holds: &'static str,
-    reason: &'static str,
+    /// The restored database must have no row, whatever the source has.
+    empty: bool,
 }
 
 const EQUAL: Rule = Rule {
     table: "",
-    becomes: &[],
-    may_become: &[],
-    apart: &[],
-    rises: None,
-    recovery: None,
-    cleared: false,
+    becomes: None,
     holds: "TRUE",
-    reason: "",
+    empty: false,
 };
 
-const CLEARED: Rule = Rule {
-    cleared: true,
-    reason: "a restore clears this table, and the bot does not need its rows back",
-    ..EQUAL
-};
+/// What `end_stay_proofs` leaves of a payload. If the two ever differ, the row is named.
+const WITHOUT_QUEUED_PROOF: &str = r#"regexp_replace(payload, ',"proven_join_ms":[0-9]+', '')"#;
 
 /// True of a payload without a proof, however JSON writes it. A payload can be cut off, so
 /// this reads text. Quotes in a value are escaped, so only a name has a colon after its
@@ -82,80 +57,25 @@ const RULES: &[Rule] = &[
     // The proofs must be gone, whatever the source says. See `end_stay_proofs`.
     Rule {
         table: "members",
-        becomes: &[("stay_proven", "NULL")],
+        becomes: Some(("stay_proven", "NULL")),
         ..EQUAL
     },
     Rule {
         table: "gateway_sessions",
-        becomes: &[("verified_checkpoint", "NULL")],
+        becomes: Some(("verified_checkpoint", "NULL")),
         ..EQUAL
     },
     Rule {
         table: "gateway_onboarding_jobs",
-        becomes: &[("payload", PAYLOAD_WITHOUT_PROOF)],
+        becomes: Some(("payload", WITHOUT_QUEUED_PROOF)),
         holds: NO_QUEUED_PROOF,
         ..EQUAL
     },
     // From #3770. A row there says that the gateway already ran on this database.
     Rule {
         table: "gateway_starts",
-        cleared: true,
-        holds: "FALSE",
-        reason: "a restore clears this mark, and the bot sets it again when it starts",
+        empty: true,
         ..EQUAL
-    },
-    // A trigger gives a new token on every write, and tokens count down. A lower one was
-    // never given out for the row in the source, so no old token fits it.
-    Rule {
-        table: "guild_settings",
-        apart: &["cas_version"],
-        rises: Some("-cas_version"),
-        reason: "the restored database gave new tokens for these settings",
-        ..EQUAL
-    },
-    // When a migration ran. Which ones ran, and their checksums, has to be equal.
-    Rule {
-        table: "_sqlx_migrations",
-        apart: &["installed_on", "execution_time"],
-        ..EQUAL
-    },
-    Rule {
-        table: "_two_bot_migrations",
-        apart: &["installed_on", "execution_time"],
-        ..EQUAL
-    },
-    // An unban that the source has finished is not open, so it is named: it would run twice.
-    Rule {
-        table: "moderation_scheduled_unbans",
-        may_become: &[
-            ("state", "'quarantined'", UNBAN_IS_OPEN),
-            ("dispatch_uncertain", "TRUE", UNBAN_MAY_HAVE_RUN),
-        ],
-        reason: "the restore quarantined these open unbans, so they cannot run. Settle them with docs/moderation-disable-preflight.md",
-        ..EQUAL
-    },
-    // It names no member, and nothing in the bot reads it.
-    Rule {
-        table: "member_erasure_audit",
-        recovery: Some(("erased_at", "starts_with(actor, 'restore:')")),
-        reason: "receipts of the erasures that the recovery repeated",
-        ..EQUAL
-    },
-    Rule {
-        table: "steam_member_games",
-        ..CLEARED
-    },
-    Rule {
-        table: "steam_member_links",
-        ..CLEARED
-    },
-    Rule {
-        table: "music_play_history",
-        ..CLEARED
-    },
-    Rule {
-        table: "voice_heat_hours",
-        ..CLEARED
     },
 ];
 
@@ -182,25 +102,6 @@ impl From<VerifyError> for CompareError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Kind {
-    /// Only the source has it.
-    Missing,
-    /// Only the restored database has it.
-    Extra,
-    Different,
-}
-
-impl Kind {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Extra => "extra",
-            Self::Different => "different",
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct Comparison {
     pub tables: usize,
@@ -208,9 +109,7 @@ pub struct Comparison {
     /// Rows of the source.
     pub rows: u64,
     /// Zero is the only value with which the bot may start.
-    pub unexplained: u64,
-    /// By table and kind: how many, and why that is no loss.
-    pub explained: BTreeMap<(String, Kind), (u64, &'static str)>,
+    pub differences: u64,
 }
 
 struct Relation {
@@ -314,12 +213,6 @@ fn key_sql(key: &[String]) -> String {
 struct Row {
     row_key: String,
     digest: Vec<u8>,
-    /// Of the row as `Rule::may_become` changes it.
-    changed: Option<Vec<u8>>,
-    /// `Rule::rises`.
-    height: Option<i64>,
-    /// Whether the recovery wrote it, by `Rule::recovery`.
-    recovered: bool,
     holds: bool,
 }
 
@@ -328,53 +221,23 @@ struct Row {
 ///
 /// A digest covers the whole row as text, column by column. PostgreSQL writes NULL there
 /// as nothing and every value as something, so no two different rows look the same.
-fn rows_sql(
-    table: &str,
-    relation: &Relation,
-    rule: &Rule,
-    after_restore: bool,
-    last_receipt: Option<i64>,
-) -> String {
-    let digest = |change: &dyn Fn(&str) -> Option<String>| {
-        let columns: Vec<String> = relation
-            .names
-            .iter()
-            .filter(|name| !rule.apart.contains(&name.as_str()))
-            .map(|name| change(name).unwrap_or_else(|| format!("t.{}", quoted(name))))
-            .collect();
-        format!(
-            "sha256(convert_to(ROW({})::text, 'UTF8'))",
-            columns.join(", ")
-        )
-    };
-    let becomes = |name: &str| {
-        let (_, value) = rule.becomes.iter().find(|(column, _)| *column == name)?;
-        after_restore.then(|| (*value).to_owned())
-    };
-    let may_become = |name: &str| {
-        let (column, value, when) = rule.may_become.iter().find(|entry| entry.0 == name)?;
-        Some(format!("CASE WHEN {when} THEN {value} ELSE {column} END"))
-    };
-    let row = digest(&becomes);
-    let changed = if rule.may_become.is_empty() {
-        "NULL::bytea".to_owned()
-    } else {
-        digest(&may_become)
-    };
-    let key = key_sql(relation.row_key());
-    let recovered = match rule.recovery {
-        Some((at, wrote)) => format!(
-            "({wrote}) AND {at} <= now() AND extract(epoch FROM {at}) * 1000000 > {}",
-            last_receipt.unwrap_or(i64::MIN)
-        ),
-        None => "FALSE".to_owned(),
-    };
+fn rows_sql(table: &str, relation: &Relation, rule: &Rule, after_import: bool) -> String {
+    let columns: Vec<String> = relation
+        .names
+        .iter()
+        .map(|name| match rule.becomes {
+            Some((column, value)) if after_import && column == name => value.to_owned(),
+            _ => format!("t.{}", quoted(name)),
+        })
+        .collect();
     format!(
-        "SELECT * FROM (SELECT {key} AS row_key, {row} AS digest, {changed} AS changed,
-                               {} AS height, {recovered} AS recovered, {} AS holds
+        "SELECT * FROM (SELECT {} AS row_key,
+                               sha256(convert_to(ROW({})::text, 'UTF8')) AS digest,
+                               {} AS holds
                         FROM public.{} t) rows
          ORDER BY row_key COLLATE \"C\"",
-        rule.rises.unwrap_or("NULL::bigint"),
+        key_sql(relation.row_key()),
+        columns.join(", "),
         rule.holds,
         quoted(table)
     )
@@ -424,7 +287,7 @@ async fn sequence_position(
 }
 
 /// Compare every table and sequence in `public`. `write` gets one line for each
-/// difference that no rule explains.
+/// difference.
 pub async fn compare(
     source: &PgPool,
     restored: &PgPool,
@@ -473,7 +336,7 @@ pub async fn compare(
             (Some(_), None) => "missing",
             _ => "extra",
         };
-        result.unexplained += 1;
+        result.differences += 1;
         write(format!("{problem} table {table}"))?;
     }
 
@@ -496,7 +359,7 @@ pub async fn compare(
                 continue;
             }
         };
-        result.unexplained += 1;
+        result.differences += 1;
         write(line)?;
     }
     source.rollback().await?;
@@ -508,28 +371,17 @@ async fn compare_table(
     source: &mut Transaction<'_, Postgres>,
     restored: &mut Transaction<'_, Postgres>,
     (table, relation): (&str, &Relation),
-    rule: &'static Rule,
+    rule: &Rule,
     result: &mut Comparison,
     write: &mut dyn FnMut(String) -> std::io::Result<()>,
 ) -> Result<(), CompareError> {
     let read = |_| CompareError::Read(table.to_owned());
-    let last_receipt: Option<i64> = match rule.recovery {
-        Some((at, _)) => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT (extract(epoch FROM max({at})) * 1000000)::bigint FROM public.{}",
-            quoted(table)
-        )))
-        .fetch_one(&mut **source)
-        .await
-        .map_err(read)?,
-        None => None,
-    };
-    let ours = rows_sql(table, relation, rule, true, last_receipt);
-    let theirs = rows_sql(table, relation, rule, false, last_receipt);
+    let ours = rows_sql(table, relation, rule, true);
+    let theirs = rows_sql(table, relation, rule, false);
     let mut ours = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(ours)).fetch(&mut **source);
     let mut theirs = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(theirs)).fetch(&mut **restored);
     let mut a = ours.try_next().await.map_err(read)?;
     let mut b = theirs.try_next().await.map_err(read)?;
-    let cleared = rule.cleared && b.is_none();
     loop {
         let order = match (&a, &b) {
             (None, None) => return Ok(()),
@@ -537,75 +389,55 @@ async fn compare_table(
             (None, Some(_)) => Ordering::Greater,
             (Some(x), Some(y)) => x.row_key.cmp(&y.row_key),
         };
-        let (row, kind, explained) = match (order, &a, &b) {
-            (Ordering::Less, Some(x), _) => (x, Kind::Missing, cleared),
-            (Ordering::Greater, _, Some(y)) => (y, Kind::Extra, y.recovered && y.holds),
-            (_, Some(x), Some(y)) => {
-                let same = x.digest == y.digest;
-                if same && x.height == y.height && y.holds {
-                    result.rows += 1;
-                    a = ours.try_next().await.map_err(read)?;
-                    b = theirs.try_next().await.map_err(read)?;
-                    continue;
-                }
-                let risen = same && y.height > x.height;
-                let changed = x.changed.as_ref() == Some(&y.digest);
-                (x, Kind::Different, (risen || changed) && y.holds)
+        let difference = match (&a, &b) {
+            (Some(x), _) if order.is_lt() => (!rule.empty).then_some(("missing", x)),
+            (_, Some(y)) if order.is_gt() => Some(("extra", y)),
+            (Some(x), Some(y)) => {
+                let same = x.digest == y.digest && y.holds && !rule.empty;
+                (!same).then_some(("different", x))
             }
-            _ => return Ok(()),
+            _ => None,
         };
-        if explained {
-            let entry = (table.to_owned(), kind);
-            result.explained.entry(entry).or_insert((0, rule.reason)).0 += 1;
-        } else {
-            result.unexplained += 1;
-            write(format!(
-                "{} {table} {}",
-                kind.name(),
-                shown_key(relation.row_key(), &row.row_key)
-            ))?;
+        if let Some((kind, row)) = difference {
+            result.differences += 1;
+            let key = shown_key(relation.row_key(), &row.row_key);
+            write(format!("{kind} {table} {key}"))?;
         }
-        if kind != Kind::Extra {
+        if order.is_le() {
             result.rows += 1;
             a = ours.try_next().await.map_err(read)?;
         }
-        if kind != Kind::Missing {
+        if order.is_ge() {
             b = theirs.try_next().await.map_err(read)?;
         }
     }
 }
 
 impl Comparison {
-    /// The totals, one line each, without any key.
+    /// The totals, without any key.
     #[must_use]
-    pub fn summary(&self) -> Vec<String> {
-        let mut lines = vec![format!(
-            "compared {} tables with {} rows, and {} sequences",
-            self.tables, self.rows, self.sequences
-        )];
-        for ((table, kind), (count, reason)) in &self.explained {
-            lines.push(format!(
-                "explained: {count} {} in {table}: {reason}",
-                kind.name()
-            ));
-        }
-        lines.push(if self.unexplained == 0 {
+    pub fn summary(&self) -> [String; 2] {
+        let result = if self.differences == 0 {
             "EQUAL: no row went back to an earlier state".to_owned()
         } else {
             format!(
-                "NOT EQUAL: {} differences without a reason. Keep the bot off",
-                self.unexplained
+                "NOT EQUAL: {} differences. Keep the bot off",
+                self.differences
             )
-        });
-        lines
+        };
+        [
+            format!(
+                "compared {} tables with {} rows, and {} sequences",
+                self.tables, self.rows, self.sequences
+            ),
+            result,
+        ]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::privacy::restored::ACTOR_PREFIX;
-    use two_bot_core::backup::dump::CLEARED_EXCLUDED_TABLES;
     use two_bot_core::backup::dump_file::is_destination_owned;
 
     #[test]
@@ -621,37 +453,15 @@ mod tests {
         assert!(!line.contains('\n'), "{line}");
     }
 
+    /// A proof column that no rule names would keep the bot off for good.
     #[test]
-    fn a_table_has_one_rule_and_every_exception_a_reason() {
-        let tables: BTreeSet<&str> = RULES.iter().map(|rule| rule.table).collect();
-        assert_eq!(tables.len(), RULES.len());
+    fn every_rule_stands_for_a_proof_that_the_import_ends() {
         for rule in RULES {
-            let excuses = !rule.may_become.is_empty()
-                || rule.rises.is_some()
-                || rule.recovery.is_some()
-                || rule.cleared;
-            assert_eq!(excuses, !rule.reason.is_empty(), "{}", rule.table);
-        }
-    }
-
-    /// The rules name what other code does. Here they have to agree with it.
-    #[test]
-    fn every_rule_stands_for_the_code_that_makes_the_difference() {
-        for rule in RULES {
-            for column in rule.becomes.iter().map(|(column, _)| column) {
-                let owned = is_destination_owned(rule.table, column);
-                assert!(owned || rule.table == "gateway_onboarding_jobs", "{column}");
-            }
-            if rule.cleared && rule.table != "gateway_starts" {
-                assert!(
-                    CLEARED_EXCLUDED_TABLES.contains(&rule.table),
-                    "{}",
-                    rule.table
-                );
-            }
-            if let Some((_, wrote)) = rule.recovery {
-                assert_eq!(wrote, format!("starts_with(actor, '{ACTOR_PREFIX}')"));
-            }
+            let Some((column, _)) = rule.becomes else {
+                continue;
+            };
+            let owned = is_destination_owned(rule.table, column);
+            assert!(owned || rule.table == "gateway_onboarding_jobs", "{column}");
         }
     }
 }

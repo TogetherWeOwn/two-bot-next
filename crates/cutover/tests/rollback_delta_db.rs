@@ -20,15 +20,13 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const GUIDE: &str = include_str!("../../../docs/rollback-delta.md");
 
 #[test]
-fn guide_checks_export_size_offline_before_restore() {
-    let (before_restore, _) = GUIDE
-        .split_once("two-bot restore ")
-        .expect("restore command");
-    let check = before_restore
+fn guide_checks_export_size_offline_before_import() {
+    let (before_apply, _) = GUIDE.split_once(" --apply --").expect("import command");
+    let check = before_apply
         .lines()
         .find_map(|line| line.trim().strip_prefix("rollback-delta import "))
-        .expect("the guide must check the export offline before restore");
-    assert!(before_restore.contains("8 MiB") && before_restore.contains("1 MiB"));
+        .expect("the guide must check the export offline before the import");
+    assert!(before_apply.contains("8 MiB") && before_apply.contains("1 MiB"));
 
     let dir = std::env::temp_dir().join(format!("rollback-guide-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -83,27 +81,6 @@ fn compare_command(
         text(output.stdout),
         text(output.stderr),
     )
-}
-
-/// Settle every named row of a table that holds nothing of the recovery itself.
-async fn settle(source: &TestDatabase, restored: &TestDatabase, table: &str) -> TestResult {
-    let rows: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT jsonb_agg(to_jsonb(t)) FROM {table} t"
-    )))
-    .fetch_one(source.pool())
-    .await?;
-    let mut tx = restored.pool().begin().await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("TRUNCATE {table}")))
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table}, $1)"
-    )))
-    .bind(rows)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 /// Every row here can act again after a restore, and none of the later changes has a
@@ -174,17 +151,6 @@ async fn compare_names_every_row_that_a_restore_took_back() -> TestResult {
     }
     assert!(!format!("{lines}{summary}").contains("words"), "{lines}");
 
-    for table in [
-        "event_social_deliveries",
-        "moderation_scheduled_unbans",
-        "scheduled_messages",
-        "sticky_messages",
-    ] {
-        assert_eq!(compare_command(&source, &restored).0, Some(3), "{table}");
-        settle(&source, &restored, table).await?;
-    }
-    let (code, lines, summary) = compare_command(&source, &restored);
-    assert_eq!((code, lines.as_str()), (Some(0), ""), "{summary}");
     source.close().await?;
     restored.close().await?;
     Ok(())
@@ -271,14 +237,19 @@ async fn compare_expects_no_gateway_start_after_a_restore() -> TestResult {
     let (code, lines, summary) = compare_command(&source, &restored);
     assert_eq!((code, lines.as_str()), (Some(0), ""), "{summary}");
 
-    sqlx::raw_sql(start).execute(restored.pool()).await?;
-    let (code, lines, _) = compare_command(&source, &restored);
-    assert_eq!(code, Some(3), "{lines}");
-    assert!(lines.starts_with("different gateway_starts "), "{lines}");
-
-    settle(&source, &restored, "gateway_starts").await?;
-    let (code, lines, _) = compare_command(&source, &restored);
-    assert_eq!(code, Some(3), "also the same start: {lines}");
+    let same =
+        "TRUNCATE gateway_starts; INSERT INTO gateway_starts (started_at) VALUES ('2026-08-01')";
+    for (on_source, on_restored) in [(start, start), (same, same)] {
+        sqlx::raw_sql("DELETE FROM gateway_starts")
+            .execute(source.pool())
+            .await?;
+        for (db, sql) in [(&source, on_source), (&restored, on_restored)] {
+            sqlx::raw_sql(sql).execute(db.pool()).await?;
+        }
+        let (code, lines, _) = compare_command(&source, &restored);
+        assert_eq!(code, Some(3), "{lines}");
+        assert!(lines.starts_with("different gateway_starts "), "{lines}");
+    }
 
     sqlx::raw_sql("DELETE FROM gateway_starts")
         .execute(source.pool())
@@ -291,9 +262,9 @@ async fn compare_expects_no_gateway_start_after_a_restore() -> TestResult {
     Ok(())
 }
 
-/// What a restore and the recovery change on purpose is explained, and nothing more.
+/// Only the end of a proof is accepted. Everything else is as in the source, or named.
 #[tokio::test]
-async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
+async fn compare_accepts_only_the_end_of_a_proof() -> TestResult {
     let (source, restored) = (guide_database().await, guide_database().await);
     let run = |on_source: String, on_restored: String| {
         let (source, restored) = (&source, &restored);
@@ -390,7 +361,7 @@ async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
     let quoted = job(r#"{"Goodbye":{"username":"\"proven_join_ms\":\u0041\"","member_id":7}}"#);
     let cut_off = job(r#"{"Welcome":{"proven_join_ms":5,"username":"#);
     let mut wrong = Vec::new();
-    let (backup, gone, recovery) = ("2026-07-01", "2026-07-02", "2026-08-02");
+    let (backup, recovery) = ("2026-07-01", "2026-08-02");
     for (name, on_source, on_restored, safe) in [
         ("proof ended", member("TRUE"), member("NULL"), true),
         ("proof kept", member("TRUE"), member("TRUE"), false),
@@ -413,7 +384,7 @@ async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
             "quarantined",
             unban("pending", false),
             unban("quarantined", false),
-            true,
+            false,
         ),
         (
             "quarantine undone",
@@ -425,7 +396,7 @@ async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
             "running",
             unban("running", false),
             unban("quarantined", true),
-            true,
+            false,
         ),
         (
             "running, said sure",
@@ -450,32 +421,14 @@ async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
             "erasure, repeated",
             none(),
             erasure("restore:5", recovery),
-            true,
+            false,
         ),
         ("erasure, unmarked", none(), erasure("5", recovery), false),
-        (
-            "erasure, repeated again",
-            erasure("5", backup) + &erasure("restore:5", gone),
-            erasure("5", backup) + &erasure("restore:5", gone) + &erasure("restore:6", recovery),
-            true,
-        ),
-        (
-            "erasure, older than the source's",
-            erasure("5", gone),
-            erasure("5", gone) + &erasure("restore:5", backup),
-            false,
-        ),
-        (
-            "erasure, in the future",
-            none(),
-            erasure("restore:5", "2999-01-01"),
-            false,
-        ),
-        ("erasure, lost", erasure("restore:5", backup), none(), false),
-        ("cleared", link("7") + &link("8"), none(), true),
+        ("erasure, lost", erasure("5", backup), none(), false),
+        ("cleared", link("7") + &link("8"), none(), false),
         ("cleared in part", link("7") + &link("8"), link("7"), false),
         ("token, same", setting(-10), setting(-10), true),
-        ("token, new", setting(-10), setting(-20), true),
+        ("token, new", setting(-10), setting(-20), false),
         ("token, given out before", setting(-10), setting(-5), false),
         ("purge", purge(1), purge(1), true),
         ("purge, other name", purge(1), purge(2), false),
@@ -509,18 +462,6 @@ async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {
     source.close().await?;
     restored.close().await?;
     Ok(())
-}
-
-/// The bot must not start before the command has found nothing.
-#[test]
-fn guide_compares_every_table_right_before_startup() {
-    let (before_start, _) = GUIDE.split_once("Start the bot").unwrap();
-    let last_import = before_start.rfind("rollback-delta import").unwrap();
-    let last_compare = before_start
-        .rfind("rollback-delta compare")
-        .expect("compare");
-    assert!(last_compare > last_import, "nothing may change after it");
-    assert!(before_start[last_compare..].contains("exit **0**"));
 }
 
 #[test]

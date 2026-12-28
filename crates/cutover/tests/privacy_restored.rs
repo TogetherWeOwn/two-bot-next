@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use two_bot_core::backup::dump::{dump, restore};
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
@@ -16,10 +16,10 @@ use two_bot_cutover::rollback_delta::export_delta;
 use two_bot_cutover::rollback_import::{apply_import, parse_import};
 use two_bot_testsupport::TestDatabase;
 
-pub(super) const GUILD: &str = "1773000000000000001";
+const GUILD: &str = "1773000000000000001";
 const OTHER_GUILD: &str = "1773000000000000002";
 /// Erased by an operator after the backup.
-pub(super) const ERASED: &str = "123456789012345600";
+const ERASED: &str = "123456789012345600";
 const EXECUTE: ErasureMode = ErasureMode::Execute { actor: "test" };
 
 #[derive(Clone, Copy)]
@@ -32,8 +32,8 @@ enum Step {
 }
 use Step::*;
 
-pub(super) struct Story {
-    pub(super) member: &'static str,
+struct Story {
+    member: &'static str,
     before: &'static [Step],
     after: &'static [Step],
     /// Whether the rows from before the backup stay.
@@ -93,7 +93,7 @@ const ASKED_BEFORE: Story = story(
     false,
     false,
 );
-pub(super) const NOT_DELETED_YET: Story = story(
+const NOT_DELETED_YET: Story = story(
     "123456789012345607",
     &[Joins],
     &[AsksForDeletion],
@@ -101,7 +101,7 @@ pub(super) const NOT_DELETED_YET: Story = story(
     false,
 );
 /// Nothing to repeat for these.
-pub(super) const SETTLED: [Story; 5] = [
+const SETTLED: [Story; 5] = [
     story("123456789012345611", &[Joins], &[], true, false),
     story("123456789012345612", &[Joins, OptsOut], &[], false, true),
     story(
@@ -263,6 +263,25 @@ impl Database {
 
     async fn bring_back(&self, archive: &Archive) {
         assert!(restore(self.pool(), &archive.0).await.unwrap().ok);
+    }
+
+    /// As a native copy of all of it. No pool of either one works afterwards.
+    pub(super) async fn becomes_a_copy_of(&self, source: &Self) {
+        for database in [self, source] {
+            database.db.pool().close().await;
+            database.pool().close().await;
+        }
+        let url = std::env::var("TWO_TEST_DATABASE_URL").unwrap();
+        let mut admin = PgConnection::connect(&url).await.unwrap();
+        let (copy, source) = (self.test_db.name(), source.test_db.name());
+        for sql in [
+            format!("DROP DATABASE {copy}"),
+            format!("CREATE DATABASE {copy} TEMPLATE {source}"),
+        ] {
+            let sql = sqlx::AssertSqlSafe(sql);
+            sqlx::query(sql).execute(&mut admin).await.unwrap();
+        }
+        admin.close().await.unwrap();
     }
 
     pub(super) async fn close(self) {

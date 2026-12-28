@@ -47,7 +47,7 @@ pub enum DbDumpError {
 }
 
 /// Tables omitted from archives but cleared along with restored data.
-pub const CLEARED_EXCLUDED_TABLES: &[&str] = &[
+const CLEARED_EXCLUDED_TABLES: &[&str] = &[
     "voice_heat_hours",
     "backfill_metadata_daily_counts",
     "steam_member_games",
@@ -63,17 +63,6 @@ const ERASURE_FENCES: &[(&str, &str)] = &[
     ("steam_member_erasure_fences", "erased_at"),
     ("music_member_erasure_fences", "fenced_at"),
 ];
-
-/// Unbans that a restore quarantines, because an archive cannot say whether they ran since.
-pub const UNBAN_IS_OPEN: &str = "state IN ('staged', 'pending', 'running')";
-/// Those of them, or quarantined before, that may already have reached Discord.
-pub const UNBAN_MAY_HAVE_RUN: &str = "(state = 'running'
-    OR (state = 'quarantined' AND (claim_token IS NOT NULL OR claimed_at IS NOT NULL)))";
-
-/// The payload of a queued job without its proof. As text, because a payload that opens
-/// with a send marker has to keep it.
-pub const PAYLOAD_WITHOUT_PROOF: &str =
-    r#"regexp_replace(payload, ',"proven_join_ms":[0-9]+', '')"#;
 
 /// Total, locale-independent order even for composite keys or tables without
 /// a primary key. Text output is the archive's representation; equal sort keys
@@ -102,7 +91,7 @@ fn batch_size_for(column_count: usize) -> usize {
 /// Audit, in one place so every interpolation site shares it: each
 /// interpolated identifier is either an [`is_dump_table`] allowlist member
 /// (re-checked for file-supplied names), a fixed restore-only name from
-/// `CLEARED_EXCLUDED_TABLES` or a constant expression of this module, or came from the target database itself
+/// `CLEARED_EXCLUDED_TABLES`, or came from the target database itself
 /// (`information_schema` / `pg_attribute`) and is double-quote-escaped;
 /// limits/offsets are integers; row values travel only as bound parameters.
 /// File-supplied *values* never reach this function.
@@ -814,15 +803,17 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         }
     }
 
-    sqlx::query(audited(format!(
+    sqlx::query(
         "UPDATE moderation_scheduled_unbans SET dispatch_uncertain = TRUE
-         WHERE {UNBAN_MAY_HAVE_RUN}"
-    )))
+         WHERE state = 'running'
+            OR (state = 'quarantined' AND (claim_token IS NOT NULL OR claimed_at IS NOT NULL))",
+    )
     .execute(&mut *tx)
     .await?;
-    let quarantined_unbans = sqlx::query(audited(format!(
-        "UPDATE moderation_scheduled_unbans SET state = 'quarantined' WHERE {UNBAN_IS_OPEN}"
-    )))
+    let quarantined_unbans = sqlx::query(
+        "UPDATE moderation_scheduled_unbans AS job SET state = 'quarantined'
+         WHERE job.state IN ('staged', 'pending', 'running')",
+    )
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -1120,20 +1111,19 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
 /// opted out since, and nothing in the record says so. Discord may also send their
 /// join again into a session that is brought back, so no checkpoint stays trusted.
 pub async fn end_stay_proofs(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
-    let end_queued_proofs = format!(
-        r#"UPDATE gateway_onboarding_jobs SET payload = {PAYLOAD_WITHOUT_PROOF}
-           WHERE payload LIKE '%"proven_join_ms"%'"#
-    );
     for (table, column, statement) in [
         (
             "members",
             "stay_proven",
             "UPDATE members SET stay_proven = NULL WHERE stay_proven",
         ),
+        // As text, because a payload that opens with a send marker has to keep it.
         (
             "gateway_onboarding_jobs",
             "payload",
-            end_queued_proofs.as_str(),
+            r#"UPDATE gateway_onboarding_jobs
+               SET payload = regexp_replace(payload, ',"proven_join_ms":[0-9]+', '')
+               WHERE payload LIKE '%"proven_join_ms"%'"#,
         ),
         (
             "gateway_sessions",
@@ -1150,9 +1140,7 @@ pub async fn end_stay_proofs(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Er
         .fetch_one(&mut *tx)
         .await?;
         if exists {
-            sqlx::query(audited(statement.to_owned()))
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(statement).execute(&mut *tx).await?;
         }
     }
     Ok(())

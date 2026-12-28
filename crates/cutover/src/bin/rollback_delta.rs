@@ -41,9 +41,8 @@ const COMPARE_HELP: &str = "Usage: rollback-delta compare
 Compare every table and sequence of the restored database (TWO_DATABASE_URL)
 with the frozen source (TWO_PREVIOUS_DATABASE_URL). Reads both and writes to
 neither. stdout names each missing, extra or different row by its key, and each
-sequence that is behind. It never prints other columns. stderr has the totals
-and what may differ, with the reason.
-Exit 0: the bot may start. Exit 3: a difference has no reason, keep the bot off.
+sequence that is behind. It never prints other columns. stderr has the totals.
+Exit 0: the bot may start. Exit 3: something differs, keep the bot off.
 Exit 1: a database could not be read. Exit 2: wrong arguments or a missing URL.";
 
 #[tokio::main]
@@ -148,7 +147,7 @@ async fn run_compare(args: &Args) -> i32 {
             for line in comparison.summary() {
                 eprintln!("rollback-delta compare: {line}");
             }
-            if comparison.unexplained == 0 {
+            if comparison.differences == 0 {
                 0
             } else {
                 3
