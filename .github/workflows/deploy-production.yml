@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       checks: read
       contents: read
       statuses: read
@@ -43,8 +44,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          live=$(bash .github/scripts/live-release.sh)
-          python3 scripts/check_migration_rollback_safe.py --base "$live"
+          releases=$(bash .github/scripts/live-release.sh)
+          for live in $releases; do
+            python3 scripts/check_migration_rollback_safe.py --base "$live"
+          done
 
       - name: Compare migrations with the live revision
         id: detect
