@@ -158,12 +158,15 @@ async fn conflict_or_lost_ack_requires_a_new_covering_baseline() {
 #[tokio::test(start_paused = true)]
 async fn a_refused_member_list_keeps_the_baseline_open_until_the_second_answer() {
     let wait = Duration::from_secs(30);
+    let (mut other, _other_receiver) = LiveGateway::for_guild(GUILD, FakeWatermark::new(0));
+    receive(&mut other, READY);
+    let foreign = begin(&mut other);
     for (postponed, published) in [(None, false), (Some("other"), false), (Some("own"), true)] {
         let (mut live, _receiver) = LiveGateway::for_guild(GUILD, FakeWatermark::new(0));
         receive(&mut live, READY);
         let nonce = begin(&mut live);
         if let Some(whose) = postponed {
-            let refused = if whose == "own" { &nonce } else { whose };
+            let refused = if whose == "own" { &nonce } else { &foreign };
             live.postpone_member_list(refused, Instant::now() + wait);
         }
         tokio::time::advance(wait + Duration::from_secs(1)).await;
