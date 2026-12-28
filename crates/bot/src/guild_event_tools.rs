@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use twilight_model::{
     application::interaction::{
         application_command::{CommandDataOption, CommandOptionValue},
@@ -235,7 +236,10 @@ async fn schedule_event(
     .fetch_optional(tx.scheduling_connection())
     .await
     .map_err(store_error)?;
-    let Some(claim) = claim else {
+    let claim = if let Some(claim) = claim {
+        tx.commit().await.map_err(store_error)?;
+        claim
+    } else {
         let event: Option<Option<String>> =
             sqlx::query_scalar("SELECT target_key FROM automation_audit_log WHERE id = $1")
                 .bind(&attempt)
@@ -243,13 +247,17 @@ async fn schedule_event(
                 .await
                 .map_err(store_error)?;
         tx.commit().await.map_err(store_error)?;
-        return match event {
-            Some(Some(event)) => Ok(scheduled(&event)),
-            Some(None) => Err(UNCONFIRMED),
-            None => Err("This server has reached the event scheduling limit."),
+        let event = match event {
+            Some(Some(event)) => event,
+            Some(None) => return Err(UNCONFIRMED),
+            None => return Err("This server has reached the event scheduling limit."),
         };
+        match still_scheduled(rest, guild, &event, &input.starts_at).await {
+            Some(true) => return Ok(scheduled(&event)),
+            Some(false) => replace_receipt(pool, guild, interaction, &attempt, &event).await?,
+            None => return Err(UNCONFIRMED),
+        }
     };
-    tx.commit().await.map_err(store_error)?;
     let call = EventCall::Upsert {
         event_id: None,
         input,
@@ -291,6 +299,51 @@ async fn schedule_event(
         store_error(error);
     }
     Ok(scheduled(event))
+}
+
+/// Whether the event in a receipt still runs at the requested time. `None` when Discord did
+/// not give a clear answer.
+async fn still_scheduled(
+    rest: &ActionExecutor,
+    guild: &str,
+    event: &str,
+    starts_at: &str,
+) -> Option<bool> {
+    let Some(live) = rest.get_scheduled_event(guild, event).await.ok()? else {
+        return Some(false);
+    };
+    let start = |at: &str| OffsetDateTime::parse(at, &Rfc3339).ok();
+    match live["status"].as_u64()? {
+        1 => Some(start(live["scheduled_start_time"].as_str()?)? == start(starts_at)?),
+        2 => Some(true),
+        3 | 4 => Some(false),
+        _ => None,
+    }
+}
+
+/// Take over the receipt of an event that is gone, so this request can create the event
+/// again. Only one of several requests gets it.
+async fn replace_receipt(
+    pool: &PgPool,
+    guild: &str,
+    interaction: &Interaction,
+    attempt: &str,
+    gone: &str,
+) -> Result<String, &'static str> {
+    let mut tx = host_write(pool, guild, interaction).await?;
+    let claim: Option<String> = sqlx::query_scalar(
+        "UPDATE automation_audit_log
+         SET target_key = NULL, outcome = 'unknown', created_at = clock_timestamp()
+         WHERE id = $1 AND target_key = $2
+         RETURNING created_at::text",
+    )
+    .bind(attempt)
+    .bind(gone)
+    .fetch_optional(tx.scheduling_connection())
+    .await
+    .map_err(store_error)?;
+    tx.commit().await.map_err(store_error)?;
+    claim.ok_or(UNCONFIRMED)
 }
 
 fn clean_text(value: &CommandOptionValue, max: usize) -> Result<String, &'static str> {

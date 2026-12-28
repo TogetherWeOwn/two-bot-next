@@ -292,7 +292,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 live.channels.get(&channel_id),
             ) {
                 (true, Some(channel)) => Some((
-                    channel.user_limit.unwrap_or(0),
+                    channel.user_limit,
                     can_manage_room(live.permissions(self.live.guild_id, channel_id)),
                     live.generation,
                     live.channel_revisions.get(&channel_id).copied(),
@@ -310,7 +310,7 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             tell(ack, LimitAck::Refused(RoomHttpError::AccessDenied));
             return;
         }
-        if current == user_limit {
+        if current == Some(user_limit) {
             self.queue.mark_succeeded(&action);
             tell(ack, LimitAck::Applied);
             return;

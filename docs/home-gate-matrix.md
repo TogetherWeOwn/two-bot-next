@@ -58,6 +58,7 @@ two jobs are conditional and absent from `/readyz` until their gate is set.
 | `event_social` | `TWO_EVENT_SOCIAL_WEBHOOK_URL`, `TWO_EVENT_SOCIAL_WEBHOOK_SECRET` | none | running | Event promotion webhook delivery. |
 | `retention_alerts` | `TWO_RETENTION_ALERT_WEBHOOK_URL`, `TWO_RETENTION_ALERT_WEBHOOK_SECRET` | none | not registered (gate unset) | Private delivery of retention alerts. No member-facing effect. |
 | `member_count` | `TWO_MEMBER_COUNT` | none | not registered (gate unset); home guild only | Private count of who would be a Member by shared voice time. Changes no role. |
+| `retention_unqueued` | `TWO_RETENTION_MODE` | none | running (needs `execute`) | Count of servers whose removal was missed. No member-facing effect. |
 | `automod_expiry` | `TWO_AUTOMOD` | automod | not registered (gate unset); idle on live while `automod` is refused | Repeat-offence history expires. |
 | `steam_import` | `TWO_BOT_STEAM_IMPORT_ENABLED` | none | not registered (gate unset) | Steam game snapshot for the website. |
 
