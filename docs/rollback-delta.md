@@ -4,9 +4,11 @@
 `T_f` in each measurable bot-owned table. The report and `--export` are
 read-only. `rollback-delta import` checks the file offline by default.
 With `--apply --allow-live-target`, it inserts rows that do not conflict.
+`rollback-delta compare` checks a restored database against the frozen source,
+row by row. Only its result says that the bot may start.
 
 See `crates/cutover/src/rollback_delta.rs`, `crates/cutover/src/rollback_import.rs`,
-and `crates/cutover/src/bin/rollback_delta.rs`.
+`crates/cutover/src/rollback_compare.rs`, and `crates/cutover/src/bin/rollback_delta.rs`.
 
 ## Invocation
 
@@ -144,39 +146,95 @@ skips the exported row.
      Examples include `members`, `member_levels`, `guild_settings`,
      `gateway_sessions`, `tickets`, `giveaways`, and `scheduled_events`.
 
-   Before startup, reconcile skipped updates and every
-   [`manual-reconcile-required` table](#dispositions-for-unmeasurable-tables)
-   by hand. On a rerun, `--acknowledge-divergent` changes exit **3** to
-   **0**. It still skips conflicting rows.
+   On a rerun, `--acknowledge-divergent` changes exit **3** to **0**. It
+   still skips conflicting rows.
+7. Run `two-bot repeat-privacy` again as a dry run. Confirm **0 opt-outs**
+   and **0 requested deletions**. This check alone does not prove that an
+   older export brought nobody back. Step 8 does.
+8. Compare the restored database with the frozen source. Do this after every
+   restore, also without an export and also if every import ended with exit
+   **0**. The export and the import can both miss a deleted row, or a change
+   that left the row's time alone. The bot could then send a message or lift
+   a ban for the second time.
 
-   Even on exit **0**, compare every `scheduled_messages` row on the
-   restored database with the frozen source. Cancellation deletes a row.
-   Delivery can change its state without changing `updated_at`. Both
-   changes can be absent from the export and the conflict report.
-   Run this on both databases to compare full rows without printing messages.
-
-   ```sql
-   SELECT id, sha256(convert_to(to_jsonb(s)::text, 'UTF8'))
-   FROM public.scheduled_messages AS s ORDER BY id;
+   ```sh
+   rollback-delta compare > differences.txt
    ```
 
-   Investigate every missing ID and differing row. Reconcile definitions
-   and delivery state before startup. Remove cancelled schedules, keep
-   completed one-shots disabled, and preserve the next run of recurring
-   schedules. Preserve claims, occurrence nonces and `delivery_uncertain`.
-   Keep the bot off if you cannot reconcile a difference or verify delivery.
+   Each line names one row or sequence. Settle every line, with the bot off:
 
-   After the last import and the reconciliation, run
-   `two-bot repeat-privacy` again as a dry run. Confirm **0 opt-outs** and
-   **0 requested deletions**. This check alone does not prove that an older
-   export brought nobody back. Keep the bot off unless you can verify that
-   no erased or opted-out member's data returned.
-7. Start the bot on the current version. After that, never import an
+   - `missing`, `extra` and `different` rows: make the restored row equal to
+     the source row. Add it, delete it or replace it. For a whole table, use
+     `copy_table` below. Never change the source.
+   - `moderation_scheduled_unbans`: change only the rows that are named. The
+     command accepts open unbans that the restore quarantined.
+   - `behind sequence NAME: the source is at N`: run
+     `SELECT setval('public.NAME', N, true);` on the restored database.
+   - A missing or extra table, or other columns: the two databases have
+     different migrations. Restore again into a database of the same version.
+
+   ```sh
+   copy_table() {
+     rows=$(mktemp) &&
+       psql "$TWO_PREVIOUS_DATABASE_URL" -Xq -v ON_ERROR_STOP=1 \
+         -c "\copy public.$1 TO '$rows'" &&
+       psql "$TWO_DATABASE_URL" -Xq1 -v ON_ERROR_STOP=1 \
+         -c "TRUNCATE public.$1" -c "\copy public.$1 FROM '$rows'"
+     copied=$?
+     rm -f "$rows"
+     return "$copied"
+   }
+   copy_table sticky_messages
+   ```
+
+   PostgreSQL refuses this for a table that others refer to, such as
+   `tickets`, and for the append-only `guild_settings_audit`. Nothing changes
+   then. Settle the named rows one by one.
+
+   If you changed `members`, `gateway_sessions` or `gateway_onboarding_jobs`,
+   end the copied proofs with an empty import:
+
+   ```sh
+   : > empty.ndjson
+   rollback-delta import --file empty.ndjson --apply --allow-live-target
+   ```
+
+   Then run `rollback-delta compare` again. Go on only with exit **0**, and
+   change nothing in either database after that. If you cannot settle a line,
+   keep the bot off.
+9. Start the bot on the current version. After that, never import an
    export into this database.
-8. If you are rolling back to an older version, do it only now. Follow
-   [Rollback](onboarding-operator-guide.md#rollback). Let the current
-   version catch up on the onboarding queue, verify that no rows remain
-   open, then switch versions.
+10. If you are rolling back to an older version, do it only now. Follow
+    [Rollback](onboarding-operator-guide.md#rollback). Let the current
+    version catch up on the onboarding queue, verify that no rows remain
+    open, then switch versions.
+
+## What the comparison proves
+
+`rollback-delta compare` reads `TWO_PREVIOUS_DATABASE_URL` (the frozen source)
+and `TWO_DATABASE_URL` (the restored database), each in one read-only snapshot.
+It writes to neither.
+
+- It takes the tables and sequences of the `public` schema from both databases.
+  There is no list to maintain, so it also compares a table that no other part
+  of this guide names.
+- It compares every column of every row by SHA-256. A sequence may be ahead of
+  the source, but not behind.
+- stdout names rows by key only. IDs, numbers and dates are shown. Other key
+  columns appear as the first 16 digits of their SHA-256. To find such a row, use
+  `WHERE encode(sha256(convert_to(COLUMN, 'UTF8')), 'hex') LIKE 'DIGITS%'`.
+  Member IDs are personal data, so delete `differences.txt` afterwards.
+- What may differ is listed in `RULES` in the code, with the reason and only in
+  the safe direction. Examples are stay proofs, which must be gone, erasure
+  cutoffs, which may only be later, and rows of a member whose requested deletion
+  the source has not done yet. stderr counts each of them. A missing rule stops
+  the start. It cannot hide a row.
+- Exit **0**: no difference without a reason. Exit **3**: at least one. Exit **1**:
+  a database could not be read, or both URLs name the same one. Exit **2**: wrong
+  arguments or a missing URL.
+
+It cannot know what happened in Discord after the source stopped, or whether
+someone still writes to the source. Step 1 covers that.
 
 ## What the report proves
 
@@ -338,7 +396,10 @@ classification, predicate shape. Real-SQL acceptance:
 `crates/cutover/tests/rollback_delta_db.rs` seeds rows before and after `T_f`
 across `events`, `members`, `member_levels`, `tickets`, and
 `guild_settings`, asserts exact counts, unmeasurable/missing reporting, the
-25006 read-only proof, the export row total, and the usage-error exits:
+25006 read-only proof, the export row total, and the usage-error exits.
+It also runs `compare` on rows that a restore took back without a new time.
+`crates/cutover/tests/privacy_restored.rs` goes through this whole guide with a
+real archive until `compare` finds nothing:
 
 ```sh
 python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --test rollback_delta_db

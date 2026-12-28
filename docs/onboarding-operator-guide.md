@@ -520,6 +520,10 @@ Before the gateway starts on the restored database:
    database offline.
 6. Check that the queue has no open rows if you also go back to an older version. See
    [Rollback](#rollback).
+7. Run `rollback-delta compare`, as in step 8 of
+   [Importing an export after a restore](rollback-delta.md#importing-an-export-after-a-restore).
+   It names every row that the backup took back, such as a message or an unban that
+   the bot would carry out again. Go on only with exit code 0.
 
 Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
 the choices in the previous database for the latest.

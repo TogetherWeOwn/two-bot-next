@@ -12,6 +12,7 @@ use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::privacy::restored::{repeat_after_restore, RepeatError, Repeated};
 use two_bot_cutover::privacy::{is_opted_out, opt_back_in, opt_out_member};
 use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
+use two_bot_cutover::rollback_compare::{compare, Comparison, Kind};
 use two_bot_cutover::rollback_delta::export_delta;
 use two_bot_cutover::rollback_import::{apply_import, parse_import};
 use two_bot_testsupport::TestDatabase;
@@ -401,6 +402,132 @@ async fn an_older_database_gets_them_before_a_rollback_import() {
         older.close().await;
         newer.close().await;
     }
+}
+
+/// Rows that an archive does not hold, and what a restore changes on purpose.
+const LEFT_OUT_OF_ARCHIVES: &str = r#"
+    INSERT INTO event_social_deliveries VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV', NULL, '2026-08-01');
+    INSERT INTO live_sequence_watermarks VALUES ('1773000000000000001', 7);
+    INSERT INTO xp_cooldowns VALUES ('1773000000000000001', '123456789012345611', 'message', '2026-08-01');
+    INSERT INTO gateway_onboarding_jobs (guild_id, shard_id, session_id, seq, occurred_at_ms, payload)
+    VALUES ('1773000000000000001', 0, 's', 1, 1, '{"kind":"welcome","proven_join_ms":1}');
+    INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
+    VALUES ('1773000000000000001', 0, 's', 1, 'wss://example.test', '2026-08-01');
+    UPDATE gateway_sessions SET verified_checkpoint = 1;
+    INSERT INTO moderation_scheduled_unbans (request_id, guild_id, user_id, execute_at, reason, state, created_at)
+    VALUES ('open', '1773000000000000001', '123456789012345611', '2027-08-01', 'x', 'pending', '2026-08-01');"#;
+
+/// What the guide's `copy_table` does.
+async fn copy_table(source: &PgPool, restored: &PgPool, table: &str) {
+    let rows: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(jsonb_agg(to_jsonb(t)), '[]') FROM {table} t"
+    )))
+    .fetch_one(source)
+    .await
+    .unwrap();
+    let mut tx = restored.begin().await.unwrap();
+    for sql in [
+        format!("DELETE FROM {table} WHERE $1::jsonb IS NOT NULL"),
+        format!("INSERT INTO {table} SELECT * FROM jsonb_populate_recordset(NULL::{table}, $1)"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&rows)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn compared(source: &Database, restored: &Database) -> (Vec<String>, Comparison) {
+    let mut lines = Vec::new();
+    let mut keep = |line| {
+        lines.push(line);
+        Ok(())
+    };
+    let result = compare(source.pool(), restored.pool(), &mut keep)
+        .await
+        .unwrap();
+    assert_eq!(result.unexplained, lines.len() as u64);
+    (lines, result)
+}
+
+/// The whole way of the rollback guide, with an archive. The comparison has to become
+/// clean once every row is reconciled, or nobody could ever start the bot again.
+#[tokio::test]
+async fn a_reconciled_database_compares_equal_after_the_whole_guide() {
+    let (source, restored) = (Database::new().await, Database::new().await);
+    source.before_the_backup().await;
+    sqlx::raw_sql(LEFT_OUT_OF_ARCHIVES)
+        .execute(source.pool())
+        .await
+        .unwrap();
+    let archive = Archive::of(&source).await;
+    let since: String = sqlx::query_scalar("SELECT to_json(clock_timestamp()) #>> '{}'")
+        .fetch_one(source.pool())
+        .await
+        .unwrap();
+    source.after_the_backup().await;
+    let mut export = String::new();
+    let mut keep = |line: String| {
+        export.push_str(&line);
+        export.push('\n');
+        Ok(())
+    };
+    export_delta(source.pool(), &since, &mut keep)
+        .await
+        .unwrap();
+    restored.bring_back(&archive).await;
+    repeat_after_restore(&restored.db, &source.db, EXECUTE)
+        .await
+        .unwrap();
+    let by_hand = ErasureMode::Execute { actor: "by hand" };
+    erase_member(restored.pool(), GUILD, ERASED, by_hand)
+        .await
+        .unwrap();
+    apply_import(restored.pool(), &parse_import(&export).unwrap())
+        .await
+        .unwrap();
+
+    let (lines, result) = compared(&source, &restored).await;
+    let tables: Vec<&str> = lines
+        .iter()
+        .map(|line| line.split(' ').nth(1).unwrap())
+        .collect();
+    let to_copy = [
+        "event_social_deliveries",
+        "gateway_onboarding_jobs",
+        "live_sequence_watermarks",
+        "xp_cooldowns",
+    ];
+    assert_eq!(tables, [&to_copy[..], &["sequence"]].concat(), "{lines:?}");
+    // The member who waits for deletion is already gone here.
+    for table in ["events", "members"] {
+        let (count, _) = result.explained[&(table.to_owned(), Kind::Missing)];
+        assert_eq!(count, 1, "{table}");
+    }
+    let quarantined = ("moderation_scheduled_unbans".to_owned(), Kind::Different);
+    assert_eq!(result.explained[&quarantined].0, 1);
+
+    for table in to_copy {
+        copy_table(source.pool(), restored.pool(), table).await;
+    }
+    sqlx::query(
+        "SELECT setval('gateway_onboarding_jobs_id_seq', (SELECT last_value FROM gateway_onboarding_jobs_id_seq) + 40)",
+    )
+    .execute(restored.pool())
+    .await
+    .unwrap();
+    // The copied queue still trusts its proof.
+    let (lines, _) = compared(&source, &restored).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("different gateway_onboarding_jobs id="));
+    apply_import(restored.pool(), &[]).await.unwrap();
+    let (lines, result) = compared(&source, &restored).await;
+    assert!(lines.is_empty(), "{lines:?}");
+    assert!(result.rows > 0 && result.tables > 100 && result.sequences > 10);
+    source.close().await;
+    restored.close().await;
 }
 
 #[tokio::test]
