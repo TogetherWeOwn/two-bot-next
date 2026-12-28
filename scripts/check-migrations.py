@@ -138,20 +138,15 @@ def validate(migrations, lock, previous=None, previous_lock=None):
     for path, checksum in migrations.items():
         if checksum != lock[path]["sha256"]:
             raise MigrationError(f"{path}: checksum changed; use a new migration or intentionally update the lock with a justification")
-    def same_reason(path, old_path):
-        old_reason = (previous_lock or {}).get(old_path, {}).get("justification", "")
-        return lock[path]["justification"].split() == old_reason.split()
-
-    for path, checksum in (previous or {}).items():
-        if path not in migrations:
-            for new in sorted(set(migrations) - set(previous)):
-                if same_reason(new, path):
-                    raise MigrationError(f"{new}: replaces {path} and needs a fresh justification line")
-            # Main can be ahead of production. The deploy reads production's ledger and stops when it applied this one.
-            print(f"::warning::{path} is gone. If production applied it, the next deploy stops until it is back")
-            continue
-        if migrations[path] != checksum and same_reason(path, path):
-            raise MigrationError(f"{path}: changed migration needs a fresh justification line relative to the Git baseline")
+    # A path can't tell which file replaces which, so no added or changed migration may reuse a reason from the baseline.
+    used = {" ".join(entry["justification"].split()) for entry in (previous_lock or {}).values()}
+    for path, checksum in migrations.items():
+        changed = previous is not None and previous.get(path) != checksum
+        if changed and " ".join(lock[path]["justification"].split()) in used:
+            raise MigrationError(f"{path}: added or changed migration needs a fresh justification line; the Git baseline already has this one")
+    for path in sorted(set(previous or {}) - set(migrations)):
+        # Main can be ahead of production. The deploy reads production's ledger and stops when it applied this one.
+        print(f"::warning::{path} is gone. If production applied it, the next deploy stops until it is back")
 
 
 def main(argv=None):

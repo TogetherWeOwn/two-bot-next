@@ -154,20 +154,63 @@ class MigrationTests(unittest.TestCase):
                     for copied in (reason, f"  {reason.replace(' ', '  ')} "):
                         self.entries[path] = {"sha256": checker.digest(contents), "justification": copied}
                         self.lock()
-                        self.assertIn(f"{path}: replaces {FIRST} and needs a fresh justification", self.cli("--base-ref", ref, success=False))
+                        self.assertIn(f"{path}: added or changed migration needs a fresh justification", self.cli("--base-ref", ref, success=False))
                     self.entries[path]["justification"] = "Replace the first table before any database applied it."
                     self.lock()
                     self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
                     del self.entries[path]
                     (self.root / path).unlink()
 
-    def test_two_new_migrations_may_share_a_justification(self):
+    def test_a_removed_migration_cannot_lend_its_justification_to_an_existing_path(self):
+        self.write(SECOND, SQL.replace(b"first", b"second"))
+        self.entries[SECOND] = {"sha256": checker.digest((self.root / SECOND).read_bytes()), "justification": "Add second table."}
+        self.lock()
+        ref = self.commit_baseline()
+        moved = SQL.replace(b"id bigint", b"id int")
+        reason = self.entries.pop(FIRST)["justification"]
+        (self.root / FIRST).unlink()
+        self.write(SECOND, moved)
+        for copied in (reason, f"  {reason.replace(' ', '  ')} ", "Add second table."):
+            with self.subTest(reason=copied):
+                self.entries[SECOND] = {"sha256": checker.digest(moved), "justification": copied}
+                self.lock()
+                self.assertIn(f"{SECOND}: added or changed migration needs a fresh justification", self.cli("--base-ref", ref, success=False))
+        self.entries[SECOND]["justification"] = "Merge both tables into one before any database applied them."
+        self.lock()
+        self.assertIn(f"::warning::{FIRST} is gone", self.cli("--base-ref", ref))
+
+    def test_two_migrations_cannot_swap_justifications(self):
+        self.write(SECOND, SQL.replace(b"first", b"second"))
+        self.entries[SECOND] = {"sha256": checker.digest((self.root / SECOND).read_bytes()), "justification": "Add second table."}
+        self.lock()
+        ref = self.commit_baseline()
+        for path, reason in ((FIRST, "Add second table."), (SECOND, "Initial fixture baseline.")):
+            contents = (self.root / path).read_bytes() + b"-- edited\n"
+            self.write(path, contents)
+            self.entries[path] = {"sha256": checker.digest(contents), "justification": reason}
+        self.lock()
+        self.assertIn("fresh justification", self.cli("--base-ref", ref, success=False))
+
+    def test_a_new_migration_cannot_copy_a_justification_from_the_baseline(self):
+        ref = self.commit_baseline()
+        self.write(SECOND, SQL.replace(b"first", b"second"))
+        self.entries[SECOND] = {"sha256": checker.digest((self.root / SECOND).read_bytes()), "justification": self.entries[FIRST]["justification"]}
+        self.lock()
+        self.assertIn(f"{SECOND}: added or changed migration needs a fresh justification", self.cli("--base-ref", ref, success=False))
+
+    def test_two_new_migrations_may_share_a_fresh_justification(self):
         ref = self.commit_baseline()
         for path in (SECOND, "crates/cutover/migrations/0003_third.sql"):
             self.write(path, SQL.replace(b"first", path[-10:-4].strip("_").encode()))
-            self.entries[path] = {"sha256": checker.digest((self.root / path).read_bytes()), "justification": self.entries[FIRST]["justification"]}
+            self.entries[path] = {"sha256": checker.digest((self.root / path).read_bytes()), "justification": "Add two tables."}
         self.lock()
         self.cli("--base-ref", ref)
+
+    def test_unchanged_migrations_may_share_a_justification_in_the_baseline(self):
+        self.write(SECOND, SQL.replace(b"first", b"second"))
+        self.entries[SECOND] = {"sha256": checker.digest((self.root / SECOND).read_bytes()), "justification": self.entries[FIRST]["justification"]}
+        self.lock()
+        self.cli("--base-ref", self.commit_baseline())
 
     def test_stale_lock_entry(self):
         (self.root / FIRST).unlink()
