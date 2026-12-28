@@ -1210,16 +1210,48 @@ async fn repeated_deletion(refused: bool) {
 
 /// The bot came back after the backup, which ends that purge, and left again. The purge
 /// of the first time is long overdue by now, but the one of the second time is not. The
-/// first one is reported here only if no run there has counted it yet.
+/// two databases together report the first one once.
 #[tokio::test]
 async fn a_later_removal_replaces_the_one_in_the_backup() {
-    for counted in [true, false] {
-        later_removal(counted).await;
+    use Counted::*;
+    for native in [false, true] {
+        for counted in [Never, BeforeTheReturn, AfterTheReturn, DuringTheCommand] {
+            later_removal(counted, native).await;
+        }
     }
 }
 
-async fn later_removal(counted: bool) {
+/// When a run in the previous database counted the overdue purge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Counted {
+    Never,
+    BeforeTheReturn,
+    AfterTheReturn,
+    DuringTheCommand,
+}
+
+/// How many overdue purges the alerts of a database report.
+async fn overdue(database: &Database) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(sum(guild_purges_overdue), 0)::bigint FROM retention_alerts",
+    )
+    .fetch_one(database.pool())
+    .await
+    .unwrap()
+}
+
+/// A `native` restore keeps the ID of the removal. The queue does not take the return
+/// there, so only the checks tell of it.
+async fn later_removal(counted: Counted, native: bool) {
     let (previous, restored) = (Database::new().await, Database::new().await);
+    let run_without_an_answer = async || {
+        let (execute, cutover) = (RetentionMode::Execute, V12Cutover::default());
+        run_retention_with_membership(previous.pool(), execute, cutover, |_| {
+            Whereabouts::default()
+        })
+        .await
+        .unwrap();
+    };
     let since = async |database: &Database| -> String {
         sqlx::query_scalar(
             "SELECT enqueued_at::text FROM retention_guild_purge_queue WHERE guild_id = $1",
@@ -1245,6 +1277,18 @@ async fn later_removal(counted: bool) {
     restored.bring_back(&Archive::of(&previous).await).await;
     let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
     assert_eq!(repeated.unwrap(), Repeated::default(), "the same removal");
+    if native {
+        let id: String =
+            sqlx::query_scalar("SELECT removal_id::text FROM retention_guild_purge_queue")
+                .fetch_one(previous.pool())
+                .await
+                .unwrap();
+        sqlx::query("UPDATE retention_guild_purge_queue SET removal_id = $1::uuid")
+            .bind(id)
+            .execute(restored.pool())
+            .await
+            .unwrap();
+    }
     // A native restore also brings the note of a run that asked about the first removal.
     let cutover = V12Cutover::default();
     run_retention_with_membership(
@@ -1263,17 +1307,51 @@ async fn later_removal(counted: bool) {
         .await
         .unwrap();
 
+    if counted == Counted::BeforeTheReturn {
+        run_without_an_answer().await;
+    }
+    if native {
+        close_queue(&previous, true).await;
+    }
     assert!(cancel_guild_purge(previous.pool(), GUILD, None)
         .await
         .unwrap());
-    if counted {
-        run_retention(previous.pool(), RetentionMode::Execute)
-            .await
-            .unwrap();
+    if native {
+        close_queue(&previous, false).await;
+    }
+    if counted == Counted::AfterTheReturn {
+        run_without_an_answer().await;
     }
     leaves().await;
     for servers in [1, 0] {
-        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        let command = repeat_after_restore(&restored.db, &previous.db, EXECUTE);
+        let repeated = if counted == Counted::DuringTheCommand && servers == 1 {
+            // It has read the previous database when it comes to the restored queue.
+            let mut lock = restored.pool().begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE retention_guild_purge_queue")
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+            let run = async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                         AND relation = 'retention_guild_purge_queue'::regclass
+                         AND database = (SELECT oid FROM pg_database
+                                         WHERE datname = current_database()))",
+                )
+                .fetch_one(&mut *lock)
+                .await
+                .unwrap()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                run_without_an_answer().await;
+                lock.commit().await.unwrap();
+            };
+            tokio::join!(command, run).0
+        } else {
+            command.await
+        };
         assert_eq!(repeated.unwrap().servers, servers);
         assert_eq!(since(&restored).await, since(&previous).await);
     }
@@ -1292,11 +1370,13 @@ async fn later_removal(counted: bool) {
         .await
         .unwrap();
     assert!(restored.joined(GUILD, SETTLED[0].member).await.is_empty());
-    let alerts: i64 = sqlx::query_scalar("SELECT count(*) FROM retention_alerts")
-        .fetch_one(restored.pool())
-        .await
-        .unwrap();
-    assert_eq!(alerts, i64::from(!counted));
+    let reported = (overdue(&previous).await, overdue(&restored).await);
+    let expected = if counted == Counted::Never {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    assert_eq!(reported, expected, "{counted:?}, native: {native}");
     previous.close().await;
     restored.close().await;
 }
@@ -1363,7 +1443,8 @@ async fn a_server_that_is_not_in_the_queue_afterwards_is_reported() {
     restored.close().await;
 }
 
-/// Before migration 0513 a queued purge had no ID.
+/// Before migration 0513 a queued purge had no ID, and there were no checks. A later
+/// version still marks a late return there.
 #[tokio::test]
 async fn a_queue_without_removal_ids_works_on_either_side() {
     let member = SETTLED[0].member;
@@ -1383,15 +1464,29 @@ async fn a_queue_without_removal_ids_works_on_either_side() {
         } else {
             &previous
         };
-        sqlx::raw_sql("ALTER TABLE retention_guild_purge_queue DROP COLUMN removal_id CASCADE")
-            .execute(old.pool())
+        for (database, name) in [(&previous, "returned:late:1"), (&restored, OTHER_GUILD)] {
+            sqlx::query(
+                "INSERT INTO retention_guild_purge_queue VALUES ($1, date_trunc('day', now()) - interval '80 hours')",
+            )
+            .bind(name)
+            .execute(database.pool())
             .await
             .unwrap();
+        }
+        sqlx::raw_sql(
+            "ALTER TABLE retention_guild_purge_queue DROP COLUMN removal_id CASCADE;
+             DROP TABLE retention_purge_checks",
+        )
+        .execute(old.pool())
+        .await
+        .unwrap();
         let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
         let repeated = repeated.unwrap();
         assert_eq!((repeated.opt_outs, repeated.servers), (1, 2));
         assert!(restored.joined(GUILD, member).await.is_empty());
-        assert_eq!(queue(&restored).await, [GUILD, OTHER_GUILD]);
+        let queued = queue(&restored).await;
+        assert_eq!(queued[..2], [GUILD, OTHER_GUILD]);
+        assert!(queued[2].starts_with("returned:late:"), "{queued:?}");
         previous.close().await;
         restored.close().await;
     }

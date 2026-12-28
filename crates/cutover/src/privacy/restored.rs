@@ -258,16 +258,18 @@ impl Servers {
 
     /// Queue the purges that `restored` still has to know of, with the deadline that they
     /// had. Returns how many.
-    async fn queue_in(&self, restored: &CutoverDb) -> Result<usize, sqlx::Error> {
+    async fn queue_in(
+        &self,
+        restored: &CutoverDb,
+        previous: &CutoverDb,
+    ) -> Result<usize, sqlx::Error> {
         let left = self.left_in(restored).await?;
         for (guild, earlier) in &left {
             if earlier.is_some() {
                 // The previous database has settled whether that one was late, so say here
-                // that it was not, unless no run there has counted the late return yet. If
-                // this stops now, the next run queues the new one.
-                let uncounted = self.queued.iter().any(|(name, since)| {
-                    name.starts_with("returned:late:") && Some(*since) == *earlier
-                });
+                // that it was not, unless no alert there has counted it yet. If this stops
+                // now, the next run queues the new one.
+                let uncounted = late_and_uncounted(previous, restored, guild).await?;
                 let settled = earlier.filter(|_| !uncounted);
                 cancel_guild_purge(restored.pool(), guild, settled).await?;
             }
@@ -282,6 +284,52 @@ impl Servers {
         }
         Ok(left.len())
     }
+}
+
+/// Whether the purge of `guild` that `restored` has queued ended late in `previous`, and no
+/// alert there has counted it. This asks now, because a run there may have counted it since
+/// the work began. A native restore keeps the ID of a removal, and an archive only its time.
+async fn late_and_uncounted(
+    previous: &CutoverDb,
+    restored: &CutoverDb,
+    guild: &str,
+) -> Result<bool, sqlx::Error> {
+    // As JSON, because a database from before migration 0513 lacks the column.
+    let removal: Option<(Option<String>, OffsetDateTime)> = sqlx::query_as(
+        "SELECT to_jsonb(queue) ->> 'removal_id', enqueued_at
+         FROM retention_guild_purge_queue AS queue WHERE guild_id = $1",
+    )
+    .bind(guild)
+    .fetch_optional(restored.pool())
+    .await?;
+    let Some((id, since)) = removal else {
+        return Ok(false);
+    };
+    let has_checks: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.retention_purge_checks', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(previous.pool())
+    .await?;
+    let checks = if has_checks {
+        "SELECT removal_id::text AS id, due_at, overdue_alerted FROM retention_purge_checks"
+    } else {
+        "SELECT NULL AS id, NULL::timestamptz AS due_at, FALSE AS overdue_alerted WHERE FALSE"
+    };
+    // A return that the queue did not take is only in the checks, as one that ended late.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (
+             SELECT FROM ({checks}) AS checks
+             FULL JOIN (SELECT to_jsonb(queue) ->> 'removal_id' AS id, guild_id, enqueued_at
+                        FROM retention_guild_purge_queue AS queue) AS queue USING (id)
+             WHERE (id = $1 OR enqueued_at = $2)
+                 AND overdue_alerted IS NOT TRUE
+                 AND CASE WHEN guild_id IS NULL THEN due_at = '-infinity'
+                          ELSE starts_with(guild_id, 'returned:late:') END)"
+    )))
+    .bind(id)
+    .bind(since)
+    .fetch_one(previous.pool())
+    .await
 }
 
 struct OptOut {
@@ -532,7 +580,7 @@ async fn repeat(
         .await?;
         // The members' rows show which servers were left, so the servers come first. If one
         // cannot be queued, no member may go.
-        repeated.servers = servers.queue_in(restored).await?;
+        repeated.servers = servers.queue_in(restored, previous).await?;
         // One that fails is still there in the check below.
         for (guild, member) in &work.deletions {
             let mode = ErasureMode::Execute { actor: &actor };
@@ -546,7 +594,7 @@ async fn repeat(
         }
         // A repeated choice can be the first row about a server here. That row stays, so if
         // this fails, the next run finds the server again.
-        repeated.servers += servers.queue_in(restored).await?;
+        repeated.servers += servers.queue_in(restored, previous).await?;
         let left = Work::left_in(restored, &evidence).await?.len()
             + servers.left_in(restored).await?.len();
         if left > 0 {
