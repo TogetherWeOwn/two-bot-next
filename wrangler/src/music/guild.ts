@@ -41,8 +41,8 @@ export interface MusicEnv extends LyricsEnv {
 }
 
 type Slot = { identity: number; epoch: number; channel: string | null; expires: number | null; stopping: number };
-type Lease = { identity: number; epoch: number } | { busy: string[] };
-type Start = Pick<Press, "user" | "until">;
+export type Lease = { identity: number; epoch: number } | { busy: string[] };
+export type Start = Pick<Press, "user" | "until">;
 type AutoplayTurn = { identity: number; epoch: number; attempt: string; expires: number };
 type Resume = { identity: number; epoch: number; channel: string; state: string; ended: number };
 export const RESUME_SETTLE_MS = 3_000;

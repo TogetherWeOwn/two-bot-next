@@ -23,12 +23,16 @@ and the [README](../../README.md#architecture) has the crate map.
 
 ## Music starts
 
-For a new lease, GuildMusic checks the member's voice channel and room permissions
-with the selected player's token. It repeats the check after waiting for an expired
-player to stop. MusicBot checks presence and View Channel, Connect and Use Application
-Commands again before dispatch. If Discord cannot verify access, playback does not
+For a member-requested start, GuildMusic checks voice presence and room permissions
+with the selected player's token before taking a new lease. It repeats the check
+after waiting for an expired player to stop. MusicBot checks presence and View
+Channel, Connect and Use Application Commands again before dispatch. If Discord cannot verify access, playback does not
 start. A member can still move or lose access between Discord's last reply and
 dispatch. Pause, Skip and Stop remain available to members in the room.
+
+Automatic recovery checks for a listener in the room before leasing a player.
+It restores the saved session without checking an individual requester's permissions.
+An unpaused queue can resume playing as soon as the player restores it.
 
 ## Trust boundaries
 
