@@ -254,6 +254,40 @@ async fn compare_needs_no_list_of_tables_and_sequences() -> TestResult {
     Ok(())
 }
 
+/// The restored database has no mark that the gateway ran on it. One that has it is named.
+#[tokio::test]
+async fn compare_expects_no_gateway_start_after_a_restore() -> TestResult {
+    let (source, restored) = (guide_database().await, guide_database().await);
+    for db in [&source, &restored] {
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS gateway_starts (
+                 singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+                 started_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp())",
+        )
+        .execute(db.pool())
+        .await?;
+    }
+    let start = "INSERT INTO gateway_starts (started_at) VALUES (clock_timestamp())";
+    sqlx::raw_sql(start).execute(source.pool()).await?;
+    let (code, lines, summary) = compare_command(&source, &restored);
+    assert_eq!((code, lines.as_str()), (Some(0), ""), "{summary}");
+
+    sqlx::raw_sql(start).execute(restored.pool()).await?;
+    let (code, lines, _) = compare_command(&source, &restored);
+    assert_eq!(code, Some(3), "{lines}");
+    assert!(lines.starts_with("different gateway_starts "), "{lines}");
+
+    sqlx::raw_sql("DELETE FROM gateway_starts")
+        .execute(source.pool())
+        .await?;
+    let (code, lines, _) = compare_command(&source, &restored);
+    assert_eq!(code, Some(3), "{lines}");
+    assert!(lines.starts_with("extra gateway_starts "), "{lines}");
+    source.close().await?;
+    restored.close().await?;
+    Ok(())
+}
+
 /// What a restore changes on purpose is explained, and only in that direction.
 #[tokio::test]
 async fn compare_accepts_only_the_safe_side_of_an_exception() -> TestResult {

@@ -5,7 +5,7 @@
 //! export held. Neither sees a deleted row, or a change that left the time alone. So
 //! this looks at the rows themselves. The tables and sequences come from the catalogs
 //! of both databases, not from a list: a table that nobody classified is compared like
-//! every other one. The only list here is [`RULES`], what may differ and why. A gap in
+//! every other one. The only list here is `RULES`, what may differ and why. A gap in
 //! it keeps the bot off. It can never hide a row.
 //!
 //! Both databases are only read, each in one snapshot. Rows are compared by digest,
@@ -164,6 +164,13 @@ const RULES: &[Rule] = &[
         table: "voice_heat_hours",
         may_miss: true,
         reason: "a restore clears these derived counts",
+        ..EQUAL
+    },
+    // From #3770. Not `may_add`: then the gateway already ran on the restored database.
+    Rule {
+        table: "gateway_starts",
+        may_miss: true,
+        reason: "a restore clears this mark, and the bot sets it again when it starts",
         ..EQUAL
     },
 ];
