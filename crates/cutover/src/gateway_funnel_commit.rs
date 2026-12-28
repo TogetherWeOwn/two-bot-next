@@ -6,7 +6,7 @@ use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{idempotency_key, EventType};
 
-use super::{record_changed, GatewaySessionStore, Held};
+use super::{mark_gateway_started, record_changed, GatewaySessionStore, Held};
 
 pub struct FunnelDispatch {
     pub session: GatewaySession,
@@ -149,6 +149,7 @@ impl GatewaySessionStore {
             tx.rollback().await?;
             return Err(record_changed());
         }
+        mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *held = Some(next);
         for (row_identity, error_code) in reply.failures {

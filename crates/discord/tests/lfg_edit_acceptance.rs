@@ -229,8 +229,16 @@ fn assert_safe(requests: &[RestRequest]) {
     }
 }
 
-fn assert_metadata_only(before: &Value, after: &Value, title: &str, starts_at: &str) {
+/// `refresh_owed` is whether the visible message still has to show the edit.
+fn assert_metadata_only(
+    before: &Value,
+    after: &Value,
+    title: &str,
+    starts_at: &str,
+    refresh_owed: bool,
+) {
     let mut expected = before["domain"].clone();
+    expected["posts"][0]["close_refresh_pending"] = json!(refresh_owed);
     expected["posts"][0]["title"] = json!(title);
     expected["posts"][0]["starts_at"] = json!(starts_at);
     assert_eq!(after["domain"], expected, "edit changed non-metadata state");
@@ -286,7 +294,7 @@ async fn successful_edit(
     db.close().await.expect("fixture teardown");
 
     assert_edit_handled(handled);
-    assert_metadata_only(&before, &after, expected_title, expected_time);
+    assert_metadata_only(&before, &after, expected_title, expected_time, false);
     let edits = channel_requests(&requests);
     assert_eq!(
         edits.len(),
@@ -650,7 +658,7 @@ async fn hostile_title_is_stored_verbatim_but_the_existing_message_and_reply_can
     drop(rt);
     db.close().await.expect("fixture teardown");
     assert_edit_handled(handled);
-    assert_metadata_only(&before, &after, hostile, "2099-09-11T20:00:00+00:00");
+    assert_metadata_only(&before, &after, hostile, "2099-09-11T20:00:00+00:00", false);
     assert_eq!(channel_requests(&requests).len(), 1);
     assert_safe(&requests);
 }
@@ -716,7 +724,13 @@ async fn saved_edit_failure(audit_failure: bool) {
     fresh.close().await;
     db.close().await.expect("fixture teardown");
     assert_edit_handled(handled);
-    assert_metadata_only(&before, &after, "Saved rename", "2099-09-12T19:15:00+00:00");
+    assert_metadata_only(
+        &before,
+        &after,
+        "Saved rename",
+        "2099-09-12T19:15:00+00:00",
+        true,
+    );
     let text = reply(&requests).expect("honest degradation reply");
     let lower = text.to_lowercase();
     assert!(

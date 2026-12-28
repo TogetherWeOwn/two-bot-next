@@ -299,6 +299,14 @@ id. Interaction callbacks are never replayed after a process restart
 Discord gave up on before the bot could acknowledge it ends the same way, with the
 warning `onboarding interaction expired before its acknowledgement; member must
 reselect`. The bot applied nothing and keeps running.
+
+If Discord does not confirm an acknowledgement at all, or the bot loses its answer, the
+[send lane](discord-send-admission.md) stays held for up to a minute. That choice also
+ends as `interrupted`, with the warning `onboarding interaction not answered while the
+send lane is held; member must reselect`. Its member gets no message and has to choose
+again. A choice that was already acknowledged waits for the lane, for up to 62 seconds,
+and is then answered once. A queued welcome or goodbye waits as long. The bot keeps
+running.
 `completed` means worker handling ended, not that a message was sent.
 
 `queued onboarding message not sent` (warn) names a job that was completed
@@ -489,8 +497,9 @@ Before the gateway starts on the restored database:
 1. Stop the bot on the previous database, and let nobody write to it.
 2. After a native PostgreSQL restore, import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
-   import adds no rows, but it ends the proofs and the trust. Run it from an operator
-   checkout, with `TWO_DATABASE_URL` set to the restored database:
+   import adds no rows, but it ends the proofs and the trust. Without it,
+   `repeat-privacy` refuses to run. After `two-bot restore` you do not need it. Run it
+   from an operator checkout, with `TWO_DATABASE_URL` set to the restored database:
 
    ```sh
    : > empty.ndjson
@@ -522,7 +531,11 @@ Before the gateway starts on the restored database:
    [Rollback](#rollback).
 
 Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
-the choices in the previous database for the latest.
+the choices in the previous database for the latest. It refuses and changes nothing once
+the gateway has run on the restored database, also after an erasure or a cleared session.
+Do not import an empty file to get past that. If the gateway started before you repeated
+everything, stop it, restore the backup into another database and begin again at step 1.
+That loses what was stored since the start, also later choices.
 
 `repeat-privacy` does this:
 
@@ -544,11 +557,18 @@ the choices in the previous database for the latest.
   it and run the command again. A second run repeats only what is left.
 - It refuses to run if both URLs name one database, or if the restored database has
   later opt-outs than the previous one.
+- It also refuses if the restored database shows a gateway start that was not reset
+  since the restore, or one that is later than the previous database. Session clearing
+  (such as Discord close 4007 or 4009) and member erasure leave that marker in place.
+- It also refuses if a member opted in on the restored database after an opt-out that
+  both databases have on record, whatever the gateway state says.
 
-For a rollback to a database from before a cutover, run steps 3 to 5 **before**
-`rollback-delta import`. The import also brings the later receipts and completed
-requests, and then nothing shows that the older database still has the data. Import
-after that, and run step 3 again. It must show no opt-outs and no requested deletions.
+For a rollback to a database from before a cutover, run steps 2 to 5 **before** you
+import the rows since then with `rollback-delta import`. Step 2 is needed because the
+gateway ran on that database before. The import of the rows also brings the later
+receipts and completed requests, and then nothing shows that the older database still
+has the data. After that import, run step 3 again. It must show no opt-outs and no
+requested deletions.
 The import reports rows of `steam_member_erasure_fences` and
 `music_member_erasure_fences` as divergent. That is expected, because the database
 keeps its own later times.
