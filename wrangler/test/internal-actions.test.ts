@@ -11,7 +11,9 @@ import {
   ACTIONS_PATH,
   CONTAINER_MARKER,
   CONTAINER_MARKER_VALUE,
+  FORWARDING_DEADLINE_HEADER,
   LIVE_SNAPSHOT_DISPATCH_HEADER,
+  LIVE_SNAPSHOT_TIMEOUT_MS,
   MAX_BODY_BYTES,
   MAX_IN_FLIGHT,
   MAX_RESPONSE_BYTES,
@@ -679,6 +681,25 @@ test("snapshot intake uses the Web deadline for a stalled signed upload", async 
   timeout.abort();
   assert.equal((await pending).status, 408);
   assert.deepEqual(h.seen, []);
+});
+
+test("a snapshot deadline the relay reports first is still one logged 504", async (t) => {
+  resetIngressLimits();
+  t.after(resetIngressLimits);
+  const lines: string[] = [];
+  t.mock.method(console, "warn", (line: string) => { lines.push(line); });
+  for (const status of [408, 504]) {
+    const deadlines: number[] = [];
+    const reply = await handleActionsIngress(webSnapshotRequest(), "fixture-relay-first", async (sanitized) => {
+      deadlines.push(Number(sanitized.headers.get(FORWARDING_DEADLINE_HEADER)) - Date.now());
+      return new Response(null, { status });
+    }, undefined, scope.keyId);
+    assert.equal(reply.status, 504);
+    assert.equal((await reply.json()).error.code, "upstream_timeout");
+    assert.ok(deadlines[0]! > 0 && deadlines[0]! <= LIVE_SNAPSHOT_TIMEOUT_MS, String(deadlines));
+  }
+  assert.deepEqual(lines.map((line) => [JSON.parse(line).event, JSON.parse(line).status]),
+    Array(2).fill(["internal_actions_ingress", 504]));
 });
 
 test("snapshot relay requires the configured guild, key, owner and staging use", async (t) => {

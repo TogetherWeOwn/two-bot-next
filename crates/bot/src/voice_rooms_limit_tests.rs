@@ -403,6 +403,57 @@ fn open_access() -> Arc<Mutex<AccessControls>> {
 }
 
 #[tokio::test]
+async fn an_unknown_limit_requires_a_write_before_reporting_unlimited() {
+    use twilight_model::gateway::payload::incoming::ChannelUpdate;
+
+    for interaction in [
+        limit_interaction(MEMBER, vec![int_option("count", 0)]),
+        voice_interaction_as(Some(command_data("unlimit", Vec::new())), None, MEMBER),
+    ] {
+        let trace = Trace::default();
+        let runtime = limit_room_runtime(trace.clone(), open_access(), Vec::new()).await;
+        let mut room = channel(500, 2, Some(CATEGORY));
+        room.user_limit = None;
+        runtime.handle(
+            &Event::ChannelUpdate(Box::new(ChannelUpdate(room))),
+            &DefaultInMemoryCache::new(),
+        );
+
+        for _ in 0..2 {
+            let (_, response) = handle_capture(&runtime, &interaction).await;
+            let text = response_text(&response.expect("reply"));
+            assert!(text.contains("no longer has a user limit"), "{text}");
+            assert_eq!(limit_writes(&trace), ["limit:500:0"]);
+        }
+        let myroom = voice_interaction_as(Some(command_data("myroom", Vec::new())), None, MEMBER);
+        let (_, response) = handle_capture(&runtime, &myroom).await;
+        let text = response_text(&response.expect("room listing"));
+        assert!(text.contains("Unlimited seats"), "{text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_limit_does_not_cancel_a_rate_limited_unlimit() {
+    let (live, store, http, trace) = owned_room();
+    http.limit_errors
+        .lock()
+        .unwrap()
+        .push_back(RoomHttpError::RateLimited {
+            retry_after_ms: 1_500,
+            global: false,
+        });
+    let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
+    let (_, ack) = run_once(&mut worker, MEMBER, false, LimitCommand::Unlimit).await;
+    assert_eq!(ack, Some(LimitAck::Delayed));
+
+    let mut room = channel(500, 2, Some(CATEGORY));
+    room.user_limit = None;
+    worker.live.upsert_channel(room);
+    assert!(worker.dispatch_one(1_500).await);
+    assert_eq!(limit_writes(&trace), ["limit:500:0", "limit:500:0"]);
+}
+
+#[tokio::test]
 async fn the_per_command_role_gate_covers_limit_and_unlimit() {
     let trace = Trace::default();
     let access = open_access();

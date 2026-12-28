@@ -20,6 +20,8 @@ struct Table {
     roles: HashMap<u64, BTreeSet<String>>,
     slow: bool,
     callback_delay: Option<Duration>,
+    channel_delay: Option<Duration>,
+    reply_delay: Option<Duration>,
 }
 
 impl Table {
@@ -105,6 +107,14 @@ impl Picker {
                 table
                     .callback_delay
                     .or_else(|| table.slow.then_some(ANSWERS_IN))
+            } else if request.path.ends_with("/messages/@original") {
+                table
+                    .reply_delay
+                    .or_else(|| table.slow.then_some(ANSWERS_IN))
+            } else if request.path.contains("/channels/") {
+                table
+                    .channel_delay
+                    .or_else(|| table.slow.then_some(ANSWERS_IN))
             } else {
                 table.slow.then_some(ANSWERS_IN)
             };
@@ -132,6 +142,22 @@ impl Picker {
 
     fn table(&self) -> std::sync::MutexGuard<'_, Table> {
         self.table.lock().unwrap()
+    }
+
+    async fn running(&self, seq: i64) {
+        let state = "SELECT state FROM gateway_onboarding_jobs WHERE seq = $1";
+        loop {
+            let current: Option<String> = sqlx::query_scalar(state)
+                .bind(seq)
+                .fetch_optional(self.bench.db.pool())
+                .await
+                .unwrap();
+            match current.as_deref() {
+                Some("running") => return,
+                None | Some("pending") => tokio::time::sleep(Duration::from_millis(5)).await,
+                other => panic!("the choice has ended: {other:?}"),
+            }
+        }
     }
 
     async fn settled(&self, runner: &mut Runner, seq: u64) -> (String, i32) {
@@ -318,11 +344,11 @@ async fn onboarding_queue_unanswered_callback_is_never_retried() {
         ws.send(choice(3, "7701", MEMBER, &["shooters"])).await;
         wait_sequence(&bench.store(), 3).await;
 
-        let stopped = (&mut runner.task).await.expect("shard must not panic");
-        assert!(stopped.is_err(), "unanswered callback stops the gateway");
+        let settled = picker.settled(&mut runner, 3).await;
+        assert_eq!(settled, ("interrupted".into(), 1));
         assert!(
             started.elapsed() < Duration::from_secs(12),
-            "stopped in {:?}",
+            "settled in {:?}",
             started.elapsed()
         );
         {
@@ -333,6 +359,7 @@ async fn onboarding_queue_unanswered_callback_is_never_retried() {
         }
         assert!(bench.recorded(EVENT_GAME_ROLES_SELECTED).await.is_empty());
         assert!(matches!(lane.admit().await, Err(AdmissionError::Blocked)));
+        runner.stop().await;
     })
     .await;
     picker.bench.finish(result).await;
@@ -356,11 +383,18 @@ async fn onboarding_queue_unanswered_callback_does_not_hang_other_members() {
         ws.send(choice(4, "7702", MEMBER + 1, &["horror"])).await;
         wait_sequence(&bench.store(), 4).await;
 
-        let stopped = (&mut runner.task).await.expect("shard must not panic");
-        assert!(stopped.is_err(), "unanswered callback stops the gateway");
+        let other = picker.settled(&mut runner, 4).await;
+        assert_eq!(other, ("interrupted".into(), 1));
         assert!(
             started.elapsed() < Duration::from_secs(10),
-            "stopped in {:?}",
+            "other member settled in {:?}",
+            started.elapsed()
+        );
+        let first = picker.settled(&mut runner, 3).await;
+        assert_eq!(first, ("interrupted".into(), 1));
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "first member settled in {:?}",
             started.elapsed()
         );
         {
@@ -376,6 +410,135 @@ async fn onboarding_queue_unanswered_callback_does_not_hang_other_members() {
         }
         assert!(bench.recorded(EVENT_GAME_ROLES_SELECTED).await.is_empty());
         assert!(matches!(lane.admit().await, Err(AdmissionError::Blocked)));
+        runner.stop().await;
+    })
+    .await;
+    picker.bench.finish(result).await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_session_change_retracts_first_and_cancels_waiting_second_choice() {
+    let picker = Picker::new(1, false).await;
+    picker.table().channel_delay = Some(Duration::from_millis(400));
+    let bench = &picker.bench;
+    let result = bounded_by(DEADLINE, async {
+        let lane = Arc::new(PgSendAdmission::new(bench.db.pool().clone(), TOKEN).unwrap());
+        let (ws, mut runner) = bench.start_with(picker.runtime(lane.clone())).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+
+        ws.send(choice(3, "7801", MEMBER, &["shooters"])).await;
+        ws.send(choice(4, "7802", MEMBER, &["survival"])).await;
+        loop {
+            let acked = {
+                let table = picker.table();
+                table.acknowledged.len() == 2
+            };
+            let channel_reads = bench
+                .mock
+                .requests()
+                .iter()
+                .filter(|request| request.method == "GET" && request.path.contains("/channels/"))
+                .count();
+            if acked && channel_reads >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        lane.extend(SendCooldown::FiniteMs(6000)).await.unwrap();
+        while bench.recorded(EVENT_GAME_ROLES_SELECTED).await != [MEMBER] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        picker.running(4).await;
+
+        let changed = tokio::time::Instant::now();
+        ws.send(json!({"op": 9, "d": true})).await;
+        assert_eq!(
+            picker.settled(&mut runner, 3).await,
+            ("interrupted".into(), 1)
+        );
+        assert_eq!(
+            picker.settled(&mut runner, 4).await,
+            ("interrupted".into(), 1)
+        );
+        assert!(
+            changed.elapsed() < Duration::from_secs(4),
+            "settled in {:?}",
+            changed.elapsed()
+        );
+        assert!(
+            bench.recorded(EVENT_GAME_ROLES_SELECTED).await.is_empty(),
+            "committed picker rows must be retracted"
+        );
+        {
+            let table = picker.table();
+            assert!(table.answers.is_empty(), "{:?}", table.answers);
+            assert_eq!(table.roles[&MEMBER], games(&["shooters"]));
+            let mut acked = table.acknowledged.clone();
+            acked.sort();
+            assert_eq!(acked, ["7801", "7802"]);
+        }
+        runner.stop().await;
+    })
+    .await;
+    picker.bench.finish(result).await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_session_change_keeps_in_flight_first_and_cancels_waiting_second_choice() {
+    let picker = Picker::new(1, false).await;
+    picker.table().reply_delay = Some(Duration::from_secs(2));
+    let bench = &picker.bench;
+    let result = bounded_by(DEADLINE, async {
+        let lane = Arc::new(PgSendAdmission::new(bench.db.pool().clone(), TOKEN).unwrap());
+        let (ws, mut runner) = bench.start_with(picker.runtime(lane.clone())).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+
+        ws.send(choice(3, "7811", MEMBER, &["shooters"])).await;
+        ws.send(choice(4, "7812", MEMBER, &["survival"])).await;
+        while !bench
+            .mock
+            .requests()
+            .iter()
+            .any(|request| request.path.ends_with("/token-7811/messages/@original"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        picker.running(4).await;
+
+        let changed = tokio::time::Instant::now();
+        ws.send(json!({"op": 9, "d": true})).await;
+        assert_eq!(
+            picker.settled(&mut runner, 4).await,
+            ("interrupted".into(), 1)
+        );
+        assert!(
+            changed.elapsed() < Duration::from_millis(1500),
+            "waiting second choice cancelled in {:?}",
+            changed.elapsed()
+        );
+        assert_eq!(
+            picker.settled(&mut runner, 3).await,
+            ("completed".into(), 1)
+        );
+        assert_eq!(bench.recorded(EVENT_GAME_ROLES_SELECTED).await, [MEMBER]);
+        {
+            let table = picker.table();
+            assert_eq!(table.answers.len(), 1, "{:?}", table.answers);
+            assert!(
+                table.answers["7811"].starts_with("Done."),
+                "{:?}",
+                table.answers
+            );
+            assert_eq!(table.roles[&MEMBER], games(&["shooters"]));
+        }
+        let free = lane
+            .admit()
+            .await
+            .expect("send lane must be free after in-flight reply completes");
+        free.complete(None).await.unwrap();
+        runner.stop().await;
     })
     .await;
     picker.bench.finish(result).await;

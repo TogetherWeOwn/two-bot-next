@@ -1,6 +1,7 @@
 # Production Worker deploy
 
-Every merge to `main` deploys production automatically. There is no staging
+Every merge to `main` that changes more than the `paths-ignore` files in the
+deploy workflow, mainly tests, deploys production automatically. There is no staging
 soak, no required reviewer, and no SHA input: `.github/workflows/deploy-production.yml`
 runs on `push` to `main` and on `workflow_dispatch` (which redeploys `main`
 from whichever branch it is run on — only run it from `main`). It follows
@@ -112,7 +113,7 @@ dispatches (needed to go back or to resume after a drain) can be split by
 another run, and `production` then refuses. A hand rollback to an older commit
 lasts only until the next merge, which releases `main` again: to stay back,
 merge a revert, or disable `deploy-music-auto.yml` first. Both have
-[limits](#go-back-without-losing-queues). The inputs are `RELEASE_INPUTS` in `wrangler/scripts/music-deploy.py`.
+[limits](#go-back-without-losing-queues). The inputs are `RELEASE_INPUTS` without `RELEASE_TESTS` in `wrangler/scripts/music-deploy.py`.
 A commit is skipped when production already serves it or a newer one, when no
 input changed since production's last release, and after an operator `drain`
 (a hand `production` dispatch resumes). Music has no `/readyz`: a release is
@@ -128,6 +129,18 @@ released. A drain (pool 0) discards saves instead. A release whose old image
 cannot save (the first one with this feature) loses the queue, so members run
 `/play` again. Prefer a quiet moment for a hand release; the auto path does not
 wait for one.
+
+Two warnings say why a queue did not come back. Neither names a song or a member.
+
+- `music_save_refused`: the Worker did not store the player's save. The last one it
+  stored can be restored if it was less than 3 minutes old when the player was
+  interrupted, however recent the refusal. `reason` is `too_large` (over 256 KiB),
+  `unreadable` (the body broke off or took over 2 seconds) or `malformed`. Refusals in
+  a row with the same reason from the same player are logged once. A different reason
+  starts a new row. So does a Worker restart, or anything the Worker accepts from the
+  player: a save, "nothing queued", or its ended or replaced notice.
+- `music_restore_refused`: the new player refused the stored save, and the Worker
+  deleted it. `reason` is `malformed`, or `unsupported` when the image cannot restore.
 
 ### Go back without losing queues
 

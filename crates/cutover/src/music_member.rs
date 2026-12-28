@@ -45,16 +45,30 @@ pub enum WriteRefusal {
     NotMember,
 }
 
-/// Members whose requester tags may appear in this live session.
+/// Members whose requester tags may appear on an automatic card refresh.
+/// Opted-out members leave no departure fence, so a recheck cannot safely name them.
 pub async fn visible_requesters(
     pool: &PgPool,
     guild: &str,
     members: &[String],
     opened_ms: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
+    requester_tags(pool, guild, members, opened_ms, true).await
+}
+
+/// Only automatic refreshes need the additional opt-out check.
+pub async fn requester_tags(
+    pool: &PgPool,
+    guild: &str,
+    members: &[String],
+    opened_ms: i64,
+    refresh: bool,
+) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT member FROM unnest($2::text[]) AS ids(member)
-         WHERE NOT EXISTS (SELECT FROM public.retention_deletion_requests
+         WHERE NOT EXISTS (SELECT FROM public.privacy_opt_outs
+                           WHERE $4 AND guild_id = $1 AND member_id = member)
+           AND NOT EXISTS (SELECT FROM public.retention_deletion_requests
                            WHERE guild_id = $1 AND user_id = member AND status = 'pending')
            AND NOT EXISTS (SELECT FROM public.music_member_erasure_fences
                            WHERE guild_id = $1
@@ -64,6 +78,7 @@ pub async fn visible_requesters(
     .bind(guild)
     .bind(members)
     .bind(opened_ms)
+    .bind(refresh)
     .fetch_all(pool)
     .await
 }
