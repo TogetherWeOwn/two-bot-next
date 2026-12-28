@@ -664,6 +664,10 @@
     "crates/cutover/migrations/0517_sticky_old_messages.sql": {
       "sha256": "c8c97094db50c93881f88dc66755505517b7ad4e6ccc0229f73bc6a5f597217d",
       "justification": "Creates empty sticky_old_messages, which keeps each message of a replaced or removed sticky until Discord confirms that it is gone (#3657). Older builds ignore it. Grants it to the runtime role only, so the bot can use it before the role plan is applied again."
+    },
+    "crates/cutover/migrations/0519_gateway_starts.sql": {
+      "sha256": "fd12ea5c9cf84a17f95c49b8561bd4a10960019ca9a8eca04805a31cb1932c25",
+      "justification": "Record that a gateway ran on this database since restore or rollback import so session clearing cannot drop repeat-privacy refusal evidence (#3718); additive table ignored by older builds, granted to runtime and read-only roles."
     }
   }
 }
