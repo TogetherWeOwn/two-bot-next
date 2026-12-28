@@ -1165,6 +1165,12 @@ async fn a_server_of_which_nothing_is_left_is_queued() {
 /// the server, until a later one is repeated.
 #[tokio::test]
 async fn a_repeated_deletion_does_not_outlive_its_server() {
+    for refused in [false, true] {
+        repeated_deletion(refused).await;
+    }
+}
+
+async fn repeated_deletion(refused: bool) {
     let member = SETTLED[0].member;
     let (previous, restored) = (Database::new().await, Database::new().await);
     let visit = async || {
@@ -1183,22 +1189,36 @@ async fn a_repeated_deletion_does_not_outlive_its_server() {
     visit().await;
     let dry_run = repeat_after_restore(&restored.db, &previous.db, ErasureMode::DryRun).await;
     assert_eq!(dry_run.unwrap().deletions, 1);
-    // The deletion is done by the time that the server shows. The next run queues it.
-    close_queue(&restored, true).await;
-    let refused = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
-    assert!(refused.is_err());
-    close_queue(&restored, false).await;
+    if refused {
+        // The deletion is done by the time that the server shows. The next run queues it.
+        close_queue(&restored, true).await;
+        let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert!(result.is_err());
+        close_queue(&restored, false).await;
+    }
     let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
-    assert_eq!(repeated.unwrap().servers, 1);
+    let expected = Repeated {
+        deletions: usize::from(!refused),
+        servers: 1,
+        ..Default::default()
+    };
+    assert_eq!(repeated.unwrap(), expected);
     assert_eq!(queue(&restored).await, [GUILD]);
     previous.close().await;
     restored.close().await;
 }
 
 /// The bot came back after the backup, which ends that purge, and left again. The purge
-/// of the first time is long overdue by now, but the one of the second time is not.
+/// of the first time is long overdue by now, but the one of the second time is not. The
+/// first one is reported here only if no run there has counted it yet.
 #[tokio::test]
 async fn a_later_removal_replaces_the_one_in_the_backup() {
+    for counted in [true, false] {
+        later_removal(counted).await;
+    }
+}
+
+async fn later_removal(counted: bool) {
     let (previous, restored) = (Database::new().await, Database::new().await);
     let since = async |database: &Database| -> String {
         sqlx::query_scalar(
@@ -1225,16 +1245,49 @@ async fn a_later_removal_replaces_the_one_in_the_backup() {
     restored.bring_back(&Archive::of(&previous).await).await;
     let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
     assert_eq!(repeated.unwrap(), Repeated::default(), "the same removal");
+    // A native restore also brings the note of a run that asked about the first removal.
+    let cutover = V12Cutover::default();
+    run_retention_with_membership(
+        restored.pool(),
+        RetentionMode::Execute,
+        cutover,
+        |servers| Whereabouts {
+            out: HashSet::new(),
+            inside: servers.iter().cloned().collect(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql("DELETE FROM retention_alerts")
+        .execute(restored.pool())
+        .await
+        .unwrap();
 
     assert!(cancel_guild_purge(previous.pool(), GUILD, None)
         .await
         .unwrap());
+    if counted {
+        run_retention(previous.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+    }
     leaves().await;
     for servers in [1, 0] {
         let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
         assert_eq!(repeated.unwrap().servers, servers);
         assert_eq!(since(&restored).await, since(&previous).await);
     }
+    sqlx::raw_sql(
+        "UPDATE retention_guild_purge_queue SET enqueued_at = enqueued_at - interval '1 hour'
+         WHERE NOT starts_with(guild_id, 'returned:')",
+    )
+    .execute(previous.pool())
+    .await
+    .unwrap();
+    let kept = since(&restored).await;
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap().servers, 0, "an earlier removal");
+    assert_eq!(since(&restored).await, kept);
     run_retention(restored.pool(), RetentionMode::Execute)
         .await
         .unwrap();
@@ -1243,7 +1296,7 @@ async fn a_later_removal_replaces_the_one_in_the_backup() {
         .fetch_one(restored.pool())
         .await
         .unwrap();
-    assert_eq!(alerts, 0);
+    assert_eq!(alerts, i64::from(!counted));
     previous.close().await;
     restored.close().await;
 }

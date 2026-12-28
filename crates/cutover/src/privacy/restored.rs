@@ -262,9 +262,14 @@ impl Servers {
         let left = self.left_in(restored).await?;
         for (guild, earlier) in &left {
             if earlier.is_some() {
-                // The previous database has settled whether that one was late, so say
-                // here that it was not. If this stops now, the next run queues the new one.
-                cancel_guild_purge(restored.pool(), guild, *earlier).await?;
+                // The previous database has settled whether that one was late, so say here
+                // that it was not, unless no run there has counted the late return yet. If
+                // this stops now, the next run queues the new one.
+                let uncounted = self.queued.iter().any(|(name, since)| {
+                    name.starts_with("returned:late:") && Some(*since) == *earlier
+                });
+                let settled = earlier.filter(|_| !uncounted);
+                cancel_guild_purge(restored.pool(), guild, settled).await?;
             }
             sqlx::query(
                 "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
