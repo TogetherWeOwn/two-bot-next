@@ -139,7 +139,7 @@ They are HTTP observations, **not database probes or test authorization**.
 | `/readyz` 503; `gateway` ready but `database` down | Gateway state and database connectivity are separate components. The bounded database ping failed; inspect the affected persistence path without assuming a Discord outage. |
 | 503 `{"error":"ownership_fenced","reason":...}` | Worker/DO did not admit the probe. Read ownership state; never interpret this as the container's readiness breakdown or bypass it with a direct start. |
 | `/readyz` 503, gateway `down` | Missing gateway prerequisites; service is parked. Check binding **names**, not values. |
-| `/readyz` 503, gateway `starting` | Connecting/reconnecting or bounded checkpoint I/O. Compare duration with logs; persistent 503 is not healthy operation. |
+| `/readyz` 503, gateway `starting` | The gateway is connecting or reconnecting, or a checkpoint has failed or taken longer than 250 ms. Check the logs if the 503 persists. |
 | Neither route answers / 500 / HTTP 1101 | Inspect Worker bindings and container startup. Named environments must repeat all Container/DO/exports wiring; do not bypass readiness. |
 
 The same two routes are graded by the read-only cutover acceptance probes
@@ -3701,8 +3701,11 @@ that Discord will accept RESUME.
 Funnel effects, member projections/activity and checkpoint advancement commit
 in one transaction. Same-session sequences at/below the committed sequence are
 duplicates, not replayed effects. Checkpoint I/O is bounded by the smaller of
-5 seconds and one-quarter of the HELLO heartbeat interval, with readiness
-`starting` while it runs. Initialization/hydration has a different budget.
+5 seconds and one-quarter of the HELLO heartbeat interval. A successful save
+within 250 ms leaves gateway readiness unchanged. If a save takes longer,
+the gateway reports `starting` until the last slow save succeeds. A failure
+or timeout takes readiness away immediately, even during the grace period.
+Initialization/hydration has a different budget.
 
 A burst that fills the 64-event dispatch queue pauses reading
 (`gateway_backlog_full`). The full queue alone does not restart the bot. A
