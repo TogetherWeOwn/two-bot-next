@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPT_DIR.parent
@@ -63,6 +64,31 @@ def sha256(data):
 
 
 class PlantedRulesTests(unittest.TestCase):
+    def test_comment_text_is_not_concurrent_ddl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rel = "crates/cutover/migrations/0001_note.sql"
+            file = root / rel
+            file.parent.mkdir(parents=True)
+            note = "COMMENT ON TABLE events IS 'Use CREATE INDEX CONCURRENTLY';"
+            file.write_text(note)
+            self.assertEqual(linter.check_large_table_indexes([rel], root), [])
+            file.write_text(note + " CREATE INDEX CONCURRENTLY i ON events (id);")
+            self.assertTrue(linter.check_large_table_indexes([rel], root))
+
+    def test_unverified_local_squawk_is_never_executed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RUNNER_TEMP=tmp, SQUAWK_BIN=""):
+            binary = Path(tmp) / "local"
+            binary.write_text("wrong checksum")
+            with patch.object(shutil, "which", return_value=str(binary)), patch.object(subprocess, "run") as run:
+                run.return_value.returncode = 1
+                with self.assertRaises(linter.LintError):
+                    linter.resolve_squawk()
+                self.assertEqual([call.args[0][0] for call in run.call_args_list], ["curl"])
+                os.environ["SQUAWK_BIN"] = str(binary)
+                with self.assertRaises(linter.LintError):
+                    linter.resolve_squawk()
+
     def test_every_kept_squawk_rule_refuses_its_planted_case_under_five_seconds(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -406,6 +432,13 @@ class UnappliedDefinitionTests(unittest.TestCase):
         for sql in accepted:
             with self.subTest(accepted=sql):
                 self.assertEqual(self.gaps(before, after, sql), [])
+
+    def test_view_comments_follow_removal_and_retirement(self):
+        view = "CREATE VIEW web_v1.upcoming AS SELECT 1 AS id;"
+        before = view + "COMMENT ON VIEW web_v1.upcoming IS 'Current';"
+        self.check(before, view, refused=["SELECT 1;", "COMMENT ON VIEW web_v1.upcoming IS 'NULL';"],
+                   accepted=["COMMENT ON VIEW web_v1.upcoming IS NULL;"])
+        self.check(before, "", refused=["DROP VIEW web_v1.other;"], accepted=["DROP VIEW web_v1.upcoming;"])
 
     def test_a_replacement_that_may_not_run_is_refused(self):
         self.check(
@@ -1021,23 +1054,31 @@ class StagedCommitTests(unittest.TestCase):
     def test_a_drop_after_a_string_with_a_comment_marker_is_refused_at_commit_and_in_ci(self):
         rel = "crates/cutover/migrations/0002_drop.sql"
         drop = "ALTER TABLE members DROP COLUMN live_col;"
-        for sql in (f"SELECT '--'; {drop}\n", f"SELECT '/*'; {drop} SELECT '*/';\n"):
+        for sql in (
+            f"SELECT '--'; {drop}\n",
+            f"SELECT '/*'; {drop} SELECT '*/';\n",
+            f"SELECT $é$--$é$; {drop}\n",
+            f"SELECT E'hello'\n'it\\'s --'; {drop}\n",
+            "ALTER TABLE members ADD COLUMN delimiter text DEFAULT E'\\x3b', DROP COLUMN live_col;\n",
+            "ALTER TABLE members ADD COLUMN delimiter text DEFAULT E'\\073', DROP COLUMN live_col;\n",
+        ):
             self._add_migration(rel, sql)
             self._assert_refused("[production-read-incompatible] drops, renames or tightens 'live_col'")
         self._add_migration(rel, f"-- rollback-safe-drop: live_col\nSELECT '--'; {drop}\n")
         self._assert_accepted()
 
-    def test_a_clause_after_a_default_with_a_semicolon_is_refused_at_commit_and_in_ci(self):
+    def test_every_clause_after_a_separator_in_a_value_is_refused_at_commit_and_in_ci(self):
         rel = "crates/cutover/migrations/0002_drop.sql"
         dropped = "[production-read-incompatible] drops, renames or tightens 'live_col'"
-        for sql, problem in (
-            ("ALTER TABLE members ADD COLUMN sep text DEFAULT ';', DROP COLUMN live_col;\n", dropped),
-            ("ALTER TABLE members ALTER COLUMN sep SET DEFAULT ';', DROP COLUMN live_col;\n", dropped),
-            ("ALTER TABLE members ADD COLUMN sep text DEFAULT ';', ADD COLUMN n text NOT NULL;\n",
+        for clauses, problem in (
+            ("ADD COLUMN sep text DEFAULT ';', DROP COLUMN live_col", dropped),
+            ("ALTER COLUMN sep SET DEFAULT ';', DROP COLUMN live_col", dropped),
+            ("ADD COLUMN sep text DEFAULT ';', ADD COLUMN n text NOT NULL",
              "[production-read-incompatible] new NOT NULL column 'n' has no DEFAULT"),
+            ("ALTER COLUMN sep SET DEFAULT '(', DROP COLUMN unused_col, DROP COLUMN live_col", dropped),
         ):
-            with self.subTest(sql=sql):
-                self._add_migration(rel, sql)
+            with self.subTest(clauses=clauses):
+                self._add_migration(rel, f"ALTER TABLE members {clauses};\n")
                 self._assert_refused(problem)
 
     def test_a_drop_in_concatenated_execute_text_is_refused_at_commit_and_in_ci(self):
@@ -1047,6 +1088,7 @@ class StagedCommitTests(unittest.TestCase):
             "$q$ALTER TABLE members$q$ || ' DROP COLUMN live_col'",
             "'ALTER TABLE members' || ' DROP COLUMN live_col'",
             "'ALTER TABLE members ADD COLUMN z int DEFAULT ' || n + 1 || ', DROP COLUMN live_col'",
+            "'ALTER TABLE members ADD COLUMN z text DEFAULT ' || quote_literal(';') || ', DROP COLUMN live_col'",
             "'ALTER TABLE members ADD COLUMN z text DEFAULT ' || now() - interval '1 day' || ', DROP COLUMN live_col'",
         ):
             with self.subTest(text=text):

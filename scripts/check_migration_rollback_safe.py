@@ -32,21 +32,35 @@ GIT_TIMEOUT_SECONDS = 30
 
 IDENT = r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)'
 QUALIFIED = rf"{IDENT}(?:\s*\.\s*{IDENT})*"
+# PostgreSQL joins strings on separate lines, and an E'' string keeps its escapes on the next line.
+NEXT_LINE = r"[ \t\f\v]*(?:--[^\n\r]*)?[\n\r](?:\s|--[^\n\r]*[\n\r])*"
+# Any non-ASCII character can be part of a name, so also of a dollar tag.
+WORD = r"\w\x80-\U0010ffff"
 LITERAL = (
-    r"(?<![\w$])[eE]'(?:[^'\\]|\\.|'')*'"
+    rf"(?<![{WORD}$])[eE]'(?:[^'\\]|\\.|'')*'(?:{NEXT_LINE}'(?:[^'\\]|\\.|'')*')*"
     r"|'[^']*(?:''[^']*)*'"
     r'|"[^"]*(?:""[^"]*)*"'
-    r"|(?<![\w$])(\$(?:[A-Za-z_]\w*)?\$).*?\1"
+    rf"|(?<![{WORD}$])(\$(?:[A-Za-z_\x80-\U0010ffff][{WORD}]*)?\$).*?\1"
 )
 LITERAL_RE = re.compile(LITERAL, re.S)
-LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n]*|/\*", re.S)
-LITERAL_OR_ALTER_RE = re.compile(LITERAL + r"|;|\b(?i:ALTER\s+TABLE)\b", re.S)
+STRING_JOIN = re.compile(r"\s*(?:\|\|\s*(?:([A-Za-z_][\w$]*)\s*\|\|\s*)?|\n\s*)", re.I)
+ESCAPE_RE = re.compile(
+    r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[0-7]{1,3}|.)|''|'"
+    + NEXT_LINE + "'", re.S
+)
+SQL_CHANGE = re.compile(
+    r"\b(?:ALTER|DROP)\s+(?:TABLE|(?:MATERIALIZED\s+)?VIEW|FUNCTION|PROCEDURE|TYPE)\b", re.I
+)
+ALTER_TABLE_START = re.compile(r"\bALTER\s+TABLE\b", re.I)
+QUOTED_DATA = re.compile(r"\bquote_(?:literal|nullable)\s*\(\s*$", re.I)
+ENUM_LABEL = re.compile(r"\bRENAME\s+VALUE\s*$", re.I)
 CAST = rf"(?:\s*::\s*[\w.]+(?:\s*\([\d\s,]*\)|\s*\[\d*\])*|\s*\b(?i:COLLATE)\s+{QUALIFIED})*"
 CAST_RE = re.compile(CAST)
-CONCAT_RE = re.compile(CAST + r"\s*\|\|\s*")
+CONCAT_RE = re.compile(rf"{CAST}\s*\|\|\s*|[^\S\n]*\n\s*(?=')")
 VALUE_TOKEN_RE = re.compile(LITERAL + r"|\s*[(\[]|[\w$.]+|\|\||.", re.S)
 VALUE_ENDS = frozenset((",", ")", "]", "||", "USING", "INTO", "THEN", "LOOP", "WHEN", "ELSE", "END"))
 UNKNOWN_PART = "\nunresolved\n"
+LITERAL_OR_COMMENT_RE = re.compile(LITERAL + r"|--[^\n\r]*|/\*", re.S)
 DROP_TABLE = re.compile(rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I)
 DROP_VIEW = re.compile(
     rf"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
@@ -125,12 +139,24 @@ def unquote_literal(literal):
     return None
 
 
-def literal_text(literal):
-    """The text of any string literal, with the common E'' escapes decoded."""
-    if literal[0] in "eE":
-        escapes = {"n": "\n", "r": "\r", "t": "\t", "'": "''"}
-        literal = re.sub(r"\\(.)", lambda e: escapes.get(e.group(1), e.group(1)), literal[1:], flags=re.S)
-    return unquote_literal(literal)
+def _unescape(escape):
+    code = escape.group(1)
+    if code is None:
+        return "'" if escape.group() == "''" else ""
+    if len(code) > 1 or code in "01234567":
+        number = int(code, 8) if code[0] in "01234567" else int(code[1:], 16)
+        return chr(number) if number <= sys.maxunicode else " "
+    return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}.get(code, code)
+
+
+def _string_value(text, *, is_data=False):
+    if text[0] not in "eE":
+        return unquote_literal(text)
+    value = ESCAPE_RE.sub(_unescape, text[2:-1])
+    if SQL_CHANGE.search(value) and not is_data:
+        return value
+    # Data such as quote_literal(E'\x3b'): an escaped separator must not split the SQL around it.
+    return ESCAPE_RE.sub(lambda e: re.sub(r"[;,()]", " ", _unescape(e)), text[2:-1])
 
 
 def value_end(sql, start):
@@ -152,11 +178,13 @@ def value_end(sql, start):
 def read_concatenation(sql, literal):
     """Read 'a' || x || 'b', starting at its first literal. Returns every SQL text to check, and where it ends.
 
-    A part that is not a string can be anything: a name, nothing, or the newline that ends a comment. It is read as a
-    name on its own line, as the strings inside it (CASE ... THEN ', DROP COLUMN c' END), and alone.
+    A part that is not a string can be anything: a name, nothing, or the end of a comment. It is read as a name on its
+    own line, as the strings inside it (CASE ... THEN ', DROP COLUMN c' END), and alone. The strings between two such
+    parts are read alone too.
     """
-    named = [literal_text(literal.group())]
+    named = [_string_value(literal.group())]
     filled = named[:]
+    runs = named[:]
     alone = []
     pos = literal.end()
     while concat := CONCAT_RE.match(sql, pos):
@@ -165,52 +193,73 @@ def read_concatenation(sql, literal):
         if string and string.group().startswith('"'):
             string = None
         if string:
-            named.append(literal_text(string.group()))
+            named.append(_string_value(string.group()))
             filled.append(named[-1])
+            runs[-1] += named[-1]
             start = CAST_RE.match(sql, string.end()).end()
         pos = value_end(sql, start)
         unknown = sql[start:pos]
         if unknown.strip():
             alone.append(unknown)
-            strings = [literal_text(s.group()) for s in LITERAL_RE.finditer(unknown) if not s.group().startswith('"')]
+            strings = [_string_value(s.group()) for s in LITERAL_RE.finditer(unknown) if not s.group().startswith('"')]
             named.append(UNKNOWN_PART)
+            runs.append("")
             filled.append("\n".join(filter(None, strings)) or ("" if string else UNKNOWN_PART))
-    return dict.fromkeys(["".join(named), "".join(filled), *alone]), pos
+    return ["".join(named), "".join(filled), *alone, *runs], pos
 
 
-def readable_sql(sql, seen=None, *, join=True):
-    """Blank comments, and empty the strings of ALTER TABLE statements, so that ";", "," and "(" can be read as SQL.
+def strip_comments(sql, joined=None):
+    """Blank comments, also those inside strings: a DO body or EXECUTE text is SQL too.
 
-    A string in an ALTER TABLE statement is a value, such as DEFAULT ';'. Any other string can hold SQL (a DO body or
-    EXECUTE text), so its text stays and gets the same treatment, after joining it with the strings that || adds to it.
-    With join=False every string is read alone.
+    A comment marker inside a string never hides the SQL after that string. A string in an ALTER TABLE statement is a
+    value, such as DEFAULT E'\\x3b', so it is emptied: its ";", "," and "(" are not SQL.
 
-    The extra readings of joined text go in seen, because nested text would otherwise be read twice as often per level.
+    The result holds joined strings only up to a part that is not a string, such as quote_ident(t). The readings of the
+    whole expression are added to joined.
     """
-    seen = set() if seen is None else seen
-    sql = strip_sql_comments(sql)
-    out = []
-    pos = 0
+    cleaned = strip_sql_comments(sql)
     in_alter_table = False
-    while token := LITERAL_OR_ALTER_RE.search(sql, pos):
-        out.append(sql[pos : token.start()])
-        text = token.group()
-        pos = token.end()
-        if text == ";" or text[0] in "aA":
-            in_alter_table = text != ";"
-            out.append(text)
-        elif text.startswith('"'):
-            out.append(text)
-        elif in_alter_table:
+    out = []
+    pos = joined_to = 0
+    while literal := LITERAL_RE.search(cleaned, pos):
+        between = cleaned[pos:literal.start()]
+        out.append(between)
+        pos = literal.end()
+        if ";" in between:
+            in_alter_table = False
+        if ALTER_TABLE_START.search(between.rsplit(";", 1)[-1]):
+            in_alter_table = True
+        if literal.group().startswith('"'):
+            # A ";" in here never ends a statement, and findings() splits on it.
+            out.append(literal.group().replace(";", " "))
+            continue
+        if in_alter_table:
             out.append("''")
-        elif not join:
-            out.append("'" + readable_sql(literal_text(text), join=False) + "'")
-        else:
-            (text, *others), pos = read_concatenation(sql, token)
-            others = [other for other in others if other not in seen]
-            seen.update(others)
-            out.append("'" + "; ".join(readable_sql(t, seen) for t in [text, *others]) + "'")
-    return "".join(out) + sql[pos:]
+            continue
+        if ENUM_LABEL.search(cleaned, 0, literal.start()):
+            out.append("'" + _string_value(literal.group()) + "'")
+            continue
+
+        if joined is not None and literal.start() >= joined_to:
+            texts, joined_to = read_concatenation(cleaned, literal)
+            joined.extend(texts)
+
+        # Comment boundaries in EXECUTE belong to the assembled SQL string.
+        is_data = bool(QUOTED_DATA.search(between))
+        parts = [_string_value(literal.group(), is_data=is_data)]
+        while join := STRING_JOIN.match(cleaned, pos):
+            following = LITERAL_RE.match(cleaned, join.end())
+            if not following or following.group().startswith('"'):
+                break
+            if join.group(1):
+                # A nonliteral between the comment delimiters is not SQL to scan.
+                if "/*" not in parts[-1] or "*/" not in following.group():
+                    break
+                parts.append(" ")
+            parts.append(_string_value(following.group()))
+            pos = following.end()
+        out.append("'" + strip_comments("".join(parts), joined) + "'")
+    return "".join(out) + cleaned[pos:]
 
 
 def bare(name):
@@ -231,10 +280,21 @@ def split_clauses(body):
     return clauses
 
 
+def readable_statements(sql):
+    """The statements in sql, then those in every reading of its joined strings. Each text is read once."""
+    texts = {sql: None}
+    queue = [sql]
+    for text in queue:
+        joined = []
+        yield from strip_comments(text, joined).split(";")
+        new = [t for t in dict.fromkeys(joined) if t not in texts]
+        texts.update(dict.fromkeys(new))
+        queue.extend(new)
+
+
 def findings(sql):
     found = []
-    # A value unknown here can end a comment or a string that the joined text leaves open. Strings read alone cover that.
-    for statement in f"{readable_sql(sql)};{readable_sql(sql, join=False)}".split(";"):
+    for statement in readable_statements(sql):
         for pattern in (DROP_TABLE, DROP_VIEW, DROP_TYPE):
             for match in pattern.finditer(statement):
                 found += [("drop", bare(n)) for n in re.split(r"\s*,\s*", match.group(1).strip())]

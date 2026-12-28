@@ -911,7 +911,7 @@ mod tests {
         StreamOnline {
             broadcaster_user_id: "1337".to_owned(),
             broadcaster_login: "cool_user".to_owned(),
-            started_at: started_at.to_owned(),
+            started_at: crate::temporal::Moment::parse(started_at).unwrap(),
         }
     }
 
