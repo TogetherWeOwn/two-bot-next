@@ -63,6 +63,11 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def setUpModule():
+    # A cold cache downloads squawk here, so the download never counts against a test's time limit.
+    linter.resolve_squawk()
+
+
 class PlantedRulesTests(unittest.TestCase):
     def test_comment_text_is_not_concurrent_ddl(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -702,7 +707,7 @@ class StagedCommitTests(unittest.TestCase):
         (self.root / rel).write_text(sql, encoding="utf-8")
         self.lock_entries[rel] = {
             "sha256": sha256(sql.encode()),
-            "justification": "Test migration.",
+            "justification": f"Test migration {rel}.",
         }
         self._write_lock()
         if stage:
