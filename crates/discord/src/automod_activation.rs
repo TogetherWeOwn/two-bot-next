@@ -44,6 +44,11 @@ pub trait AutomodFacts: Send + Sync {
         message_id: &str,
     ) -> impl Future<Output = Option<FetchedMessage>> + Send;
 
+    /// Whether Discord confirms that a message it could not return is deleted.
+    fn is_gone(&self, _channel_id: &str, _message_id: &str) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
+
     fn target_facts(
         &self,
         subject: &MessageSubject,
@@ -51,13 +56,16 @@ pub trait AutomodFacts: Send + Sync {
 }
 
 /// Why a claim was kept unsettled. Each case needs recorded reconciliation;
-/// nothing here is retried, leased or resent automatically.
+/// nothing here is resent automatically. Before the fence commits, another
+/// delivery of the same message may still finish the claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetainReason {
     /// The claim store failed after this delivery may have been counted.
     Ledger,
     /// An enforcing match could not be preserved before target resolution.
     PreserveRefused,
+    /// The message of a recovered claim could not be read again.
+    RecheckUnavailable,
     /// The counted delivery planned no executable outcome.
     PlanUnavailable,
     /// `mark_mutation_started` did not commit: nothing was sent.
@@ -190,13 +198,16 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         let Some(key) = DeliveryKey::from_delivery(&delivery, dry_run) else {
             return unavailable;
         };
-        let claim = match ledger.ledger_claim(&key).await {
+        let repeated = self.runtime().would_repeat(&delivery);
+        let claim = match ledger.ledger_claim_with_repeat(&key, repeated).await {
             Ok(claim) => claim,
             Err(error) => {
                 tracing::warn!(%error, "automod claim unavailable");
                 return unavailable;
             }
         };
+        let recovered = matches!(claim, LedgerClaim::Recovered(..));
+        let repeated = matches!(claim, LedgerClaim::Recovered(_, None, true));
         let (claim, matched) = match claim {
             LedgerClaim::InFlight => {
                 return activation(FunnelDisposition::None, ActivationOutcome::Duplicate(None));
@@ -207,9 +218,10 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                     ActivationOutcome::Duplicate(Some(stored)),
                 );
             }
-            LedgerClaim::Preserved(claim, matched) => (claim, matched),
-            LedgerClaim::Acquired(claim) => {
-                let inspection = self.runtime().inspect(&delivery);
+            LedgerClaim::Preserved(claim, matched)
+            | LedgerClaim::Recovered(claim, Some(matched), _) => (claim, matched),
+            LedgerClaim::Acquired(claim) | LedgerClaim::Recovered(claim, None, _) => {
+                let inspection = self.runtime().inspect_with_history(&delivery, repeated);
                 match inspection {
                     Inspection::Accepted(funnel) => {
                         let receipt = receipt(false, false, CompletionKind::Accepted);
@@ -234,7 +246,18 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 }
             }
         };
-        self.enforce(ledger, &claim, &matched, at_iso).await
+        if recovered {
+            match self.still_matches(&delivery, &matched).await {
+                Some(true) => {}
+                Some(false) => {
+                    let receipt = receipt(true, false, CompletionKind::AlreadyProcessed);
+                    return self.settle(ledger, &claim, matched.funnel, receipt).await;
+                }
+                None => return retain(&matched, RetainReason::RecheckUnavailable),
+            }
+        }
+        self.enforce(ledger, &claim, &matched, at_iso, recovered)
+            .await
     }
 
     fn runtime(&self) -> MutexGuard<'_, AutomodRuntime> {
@@ -253,6 +276,32 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
             .fetch_message(guild_id, &delivery.channel_id, &delivery.message_id)
             .await?;
         with_fetched_message(&delivery, &fetched.message, &fetched.author_role_ids)
+    }
+
+    /// Whether a recovered match still stands: a moderator may have removed
+    /// the message, or its author may have cleaned it, since the owner died.
+    /// `None` when Discord cannot say.
+    async fn still_matches(
+        &self,
+        delivery: &MessageDelivery,
+        matched: &AutomodMatch,
+    ) -> Option<bool> {
+        let subject = &matched.subject;
+        let (channel_id, message_id) = (&subject.channel_id, &subject.message_id);
+        let Some(current) = self
+            .facts
+            .fetch_message(&subject.guild_id, channel_id, message_id)
+            .await
+        else {
+            let gone = self.facts.is_gone(channel_id, message_id).await;
+            return gone.then_some(false);
+        };
+        let revision = MessageDelivery {
+            kind: MessageDeliveryKind::Update,
+            ..delivery.clone()
+        };
+        let now = with_fetched_message(&revision, &current.message, &current.author_role_ids)?;
+        Some(self.runtime().still_matches(matched, delivery, &now))
     }
 
     /// Capture only: no preservation, target fetch, count or mutation.
@@ -285,12 +334,25 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
         claim: &T::Claim,
         matched: &AutomodMatch,
         at_iso: &str,
+        recovered: bool,
     ) -> Activation {
         let facts = self.facts.target_facts(&matched.subject).await;
         let gate = self.runtime().target_gate(matched, facts.as_ref());
         if !matches!(gate, TargetGate::Allowed | TargetGate::Protected(_)) {
+            // A released claim skips the message recheck on its next delivery.
+            if recovered {
+                return retain(matched, RetainReason::RecheckUnavailable);
+            }
             self.release(ledger, claim).await;
             return activation(matched.funnel, ActivationOutcome::Unavailable);
+        }
+        if recovered
+            && facts
+                .as_ref()
+                .is_some_and(|facts| self.runtime().bypasses_automod(facts))
+        {
+            let receipt = receipt(true, false, CompletionKind::AlreadyProcessed);
+            return self.settle(ledger, claim, matched.funnel, receipt).await;
         }
         let violation = match ledger
             .ledger_record(claim, &matched.subject, matched.filter, at_iso)
@@ -301,7 +363,7 @@ impl<L: AutomodClaimLedger, F: AutomodFacts> AutomodActivation<L, F> {
                 tracing::warn!(%error, "automod violation ledger failed");
                 // Release refuses a counted claim, so an ambiguous commit
                 // stays as reconciliation evidence.
-                if self.release(ledger, claim).await {
+                if !recovered && self.release(ledger, claim).await {
                     return activation(matched.funnel, ActivationOutcome::Unavailable);
                 }
                 return retain(matched, RetainReason::Ledger);
@@ -602,6 +664,13 @@ impl AutomodFacts for RestAutomodFacts {
             message,
             author_role_ids,
         })
+    }
+
+    async fn is_gone(&self, channel_id: &str, message_id: &str) -> bool {
+        let path = format!("/channels/{channel_id}/messages/{message_id}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let found = self.executor.get_json_strict_until(&path, deadline).await;
+        matches!(found, Ok(None))
     }
 
     fn target_facts(
