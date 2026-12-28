@@ -28,10 +28,7 @@ use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
-use twilight_model::{
-    application::interaction::InteractionType,
-    id::{marker::GuildMarker, Id},
-};
+use twilight_model::id::{marker::GuildMarker, Id};
 use two_bot::live_gateway::LiveGateway;
 use two_bot::voice_rooms::{build_production_runtime, VoiceEventSink};
 use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
@@ -2598,12 +2595,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if is_foreign_outage_or_presence(event) {
                                 return true;
                             }
-                            // A command registered in another guild can still need
-                            // the router's private refusal. Only the router sees it.
-                            if let (Some(runtime), Event::InteractionCreate(interaction)) = (&runtime, event) {
-                                if interaction.kind == InteractionType::ApplicationCommand {
-                                    runtime.dispatch_received(event, interactions.is_some(), received_at, &observed_at);
-                                }
+                            // A moderation command still gets its private refusal.
+                            if let Some(runtime) = &runtime {
+                                runtime.refuse_in_another_guild(event, received_at);
                             }
                             // Discord delivers every guild on the shard, and the
                             // checkpoint refuses another guild's effects. Keep this
