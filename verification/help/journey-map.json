@@ -80,9 +80,9 @@
   ],
   "forbidden_output": {
     "reused_secret_scanner": "scripts/check_run_record.py::SECRET_MARKERS",
+    "bot_token_detection": "Discord Authorization: Bot headers, Bot <20+ token chars>, and 3-segment Discord bot token shapes (without rejecting legitimate member names containing the word Bot).",
     "substrings": [
       "326474832151838730",
-      "Bot ",
       "TWO_VOICE_SYNTHETIC_BOT_TOKEN",
       "DISCORD_STAGING_BOT_TOKEN",
       "RAW_SECRET_SENTINEL",
@@ -98,7 +98,7 @@
       "Zero replies (missing response) on any journey step.",
       "More than one reply (duplicate response) on any journey step.",
       "Empty or whitespace-only reply body.",
-      "Unneutralized mass mentions or non-empty allowed_mentions.parse.",
+      "Unneutralized mass mentions or any enabled allowed_mentions target (parse, users, roles, or replied_user).",
       "Raw credentials, bot tokens, real member snowflakes, or live guild IDs in output or saved evidence."
     ]
   },
