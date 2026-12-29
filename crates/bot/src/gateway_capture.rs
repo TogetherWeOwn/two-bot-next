@@ -11,7 +11,6 @@ use twilight_model::id::{marker::GuildMarker, Id};
 use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
 use two_bot_core::self_roles::DISCORD_EPOCH_MS;
 use two_bot_cutover::gateway_session::GatewayCapture;
-use two_bot_cutover::guild_dispatch_capture::event_identity::EventIdentity;
 
 pub(crate) fn deployment_guild(
     guild: u64,
@@ -30,6 +29,7 @@ pub(crate) fn translate(
     event: &Event,
     cache: &InMemoryCache,
     snapshots: &GatewayFunnelBuffer,
+    ids: &mut crate::gateway_lifecycle_capture::Identities,
 ) -> Option<GatewayCapture> {
     if event.guild_id() != Some(guild) {
         return None;
@@ -89,9 +89,7 @@ pub(crate) fn translate(
         }
         _ => return None,
     }
-    if row.audit_log_entry_id.is_none() {
-        row.identity = EventIdentity::of_event(event);
-    }
+    row.identity = ids.single.take();
     Some(row)
 }
 

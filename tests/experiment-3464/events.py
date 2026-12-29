@@ -286,8 +286,11 @@ def build(now_ms: int) -> tuple[World, list[Case], dict[str, str]]:
     guild = guild_payload(members, s)
     add("server updated", lambda new: {
         "event": ("GUILD_UPDATE", update_payload(guild, new("icon1"))),
-        "again": [("GUILD_UPDATE", update_payload(guild, new("icon2"))), ("GUILD_UPDATE", update_payload(guild, new("icon1")))],
-        "note": "the id in the description marks the row; the bot stores no server text"})
+        # Guild rows have no case ID. Keep the original A/B/A and the three
+        # safety-channel changes together so a missing row is attributed correctly.
+        "again": [("GUILD_UPDATE", update_payload(guild, new("icon2"))), ("GUILD_UPDATE", update_payload(guild, new("icon1"))),
+                  *(("GUILD_UPDATE", {**update_payload(guild, new("icon1")), "safety_alerts_channel_id": s[key]})
+                    for key in ("audit", "general", "command"))]})
     def emojis(new: New, n: int) -> list[Payload]:
         return [{"id": new(f"emoji{i}"), "name": f"e{i}", "roles": [], "require_colons": True,
                              "managed": False, "animated": False, "available": True} for i in range(1, n + 1)]
@@ -463,6 +466,17 @@ def build(now_ms: int) -> tuple[World, list[Case], dict[str, str]]:
     add("ban after losing visibility", lambda new: {"event": ("GUILD_BAN_ADD", ban(new)),
         "again": [bot_role("0"), bot_role("8"), ("GUILD_BAN_ADD", ban(new)),
                   ("GUILD_BAN_REMOVE", ban(new)), ("GUILD_BAN_ADD", ban(new))]})
+
+    def appearance(new: New, field: str, values: list[object]) -> Scenario:
+        def update(value: object) -> Event:
+            return ("GUILD_MEMBER_UPDATE", {"guild_id": GUILD, **member(new("member", True)), field: value})
+        return {"event": update(values[0]), "again": [update(v) for v in values[1:]]}
+
+    add("member banner", lambda new: appearance(new, "banner", [v * 32 for v in "abc"]))
+    add("member decoration", lambda new: appearance(new, "avatar_decoration_data",
+        [{"asset": v * 32, "sku_id": new("sku")} for v in "ab"]))
+    add("member collectibles", lambda new: appearance(new, "collectibles",
+        [{"nameplate": {"asset": v, "sku_id": new("sku"), "label": "fixture", "palette": "blue"}} for v in "ab"]))
 
     usernames = {str(user(i)["username"]): f"@{name}" for i, name in ids.names.items()}
     names = {GUILD: "guild", **usernames, APP: "bot", **{v: k for k, v in s.items()}, **ids.names}

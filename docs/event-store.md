@@ -60,8 +60,11 @@ hashes: what the event is about, and what it says. No text from a message is in 
 and neither are inviters. The hash of a message edit covers only the edit time in
 microseconds, whether the message is pinned, its flags and its number of embeds. The
 hash of a new poll covers only the IDs of the message and its author, and that of an
-AutoMod action only its IDs and action type. Other events are hashed whole, because a
-new channel name, for example, is what tells two changes apart. The order of the JSON
+AutoMod action only its IDs and action type. For other compared events, the writer hashes
+the original dispatch payload before the Discord library can discard unfamiliar fields.
+For a thread membership batch, it hashes each added member's full entry or each removed
+member's ID separately. Changes to a neighbor in the batch do not affect that hash.
+The order of the JSON
 fields makes no difference. The hashes are deleted with the row. An invite whose inviter
 is unknown or opted out gets no hashes, because one would be made from its code.
 
@@ -80,6 +83,13 @@ counts again too, and so does the copy that a second connection gets. An event w
 ID or time of its own, such as a new channel, a deletion or an edit, is known after a
 break and from another connection as well. Nothing is compared with rows from before
 the last change of the server's analytics settings.
+
+A role or guild change or a bot member update can hide an unban, a reaction removal
+or a withdrawn vote. These events restart the comparison for bans, reactions and
+poll votes. Channel updates also restart reaction and vote comparisons across the
+guild because a category can affect other channels. This can let a late copy through
+even if access stayed the same. A thread update restarts the comparison for that
+thread’s membership updates because reopening it can repeat the original join time.
 
 Reaction clears are stored with the gateway commit, which can be later than the
 reactions around them. So the reaction writer notes a clear when it arrives, and a

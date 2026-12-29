@@ -465,3 +465,25 @@ These tests cover the same rule in the test suite:
 - `raw/stack-run/` has the full replay on #3720, with the same four files. `before` is #3720 alone. `before-earlier-run` is the run with the lost goodbyes.
 - `raw/missed-events-tests.txt` has the output of the tests before and after the rule for missed events, `raw/catch-up-tests.txt` of those for bot accounts and the catch-up, and `raw/unnamed-tests.txt` of those for invites and edits without an author.
 - `late-sticky-copy.patch` fixes [#3506](https://github.com/TogetherWeOwn/two-bot-next/issues/3506) and has its own test. It is not applied because #3451 changes the same file.
+
+### Fields the Discord library does not recognize
+
+The replay keeps the original 83 cases and adds three member cases for banners,
+avatar decorations and collectibles. The server update case also changes just
+`safety_alerts_channel_id` three times. Guild rows have no member or channel ID,
+so these changes share the original server case.
+
+Run the candidate with `--deliveries unknown-fields` as a separate check. For
+each kind compared by whole content, it sends A, a copy of A with reordered
+keys, B and a copy of B. Only an unfamiliar JSON field changes from A to B.
+It checks the actual sequences stored in PostgreSQL. In a thread membership
+batch it changes one member and keeps a neighbor unchanged. Removed members
+are scalar IDs, so it changes the ID itself. The test excludes message creation,
+message edits and AutoMod actions, whose identities deliberately omit message text.
+
+To measure the presence writer, run `bash tests/experiment-3464/presence-cost.sh`
+in a disposable checkout as an unprivileged user with PostgreSQL 18. It builds
+the release example, starts a local disposable database and times parsing and
+hashing separately from the prepared lookup. Each batch contains 50 users with
+40,000 matching updates in the last five minutes and 960,000 older ones. Each
+lookup must recognize all 50 copies.

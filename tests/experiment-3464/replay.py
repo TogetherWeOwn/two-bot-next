@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import events
+import whole_content
 from replay_data import Event, Effects, Payload, read_spec, fields, expect_object, parse_json
 from fake_discord import Connection, Discord, Gateway, serve_rest
 
@@ -285,6 +286,21 @@ class Replay:
             if not self.settle(timeout=15 if members else 0.5) and members:
                 raise RuntimeError(f"{event[0]} was not saved in 15 s")
             self.quiet(roles, members)
+
+        if kind == "unknown-fields":
+            def dispatch(event: Event) -> int:
+                send(event)
+                return self.owner.seq
+
+            def stored() -> str:
+                self.finish()
+                self.stop_bot(0)
+                if self.exits:
+                    raise RuntimeError(str(self.exits))
+                return self.db.psql("SELECT event_type, dedup_key FROM event_store", self.name)
+
+            whole_content.check(self.cases, dispatch, stored)
+            return
 
         held = [case for case in self.cases if case.hold]
         for case in held:

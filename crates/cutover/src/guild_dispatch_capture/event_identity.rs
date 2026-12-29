@@ -18,7 +18,7 @@ use std::sync::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
-use twilight_model::{gateway::event::Event, util::Timestamp};
+use twilight_model::util::Timestamp;
 
 /// Two equal events further apart than this both count, in case the one between them was missed.
 pub const REDELIVERY_WINDOW_SECONDS: f64 = 300.0;
@@ -134,6 +134,10 @@ fn edit_metadata(message: &Value) -> Option<Value> {
 
 impl EventIdentity {
     pub fn of(kind: &str, payload: &Value) -> Option<Self> {
+        Self::from_payload(kind, payload.clone())
+    }
+
+    fn from_payload(kind: &str, payload: Value) -> Option<Self> {
         let names = subject_fields(kind)?.iter().map(|choices| {
             choices
                 .split('|')
@@ -143,8 +147,8 @@ impl EventIdentity {
         });
         let names = names.collect::<Option<Vec<_>>>()?.join("/");
         // The hash is stored, so nothing a member wrote in a message may be in it.
-        let mut said = match kind {
-            "MESSAGE_UPDATE" => edit_metadata(payload)?,
+        let said = match kind {
+            "MESSAGE_UPDATE" => edit_metadata(&payload)?,
             // A message is created once, so its ID and author are enough.
             "MESSAGE_CREATE" => payload["author"]["id"].clone(),
             AUTOMOD_ACTION => json!([
@@ -152,51 +156,50 @@ impl EventIdentity {
                 payload["channel_id"],
                 payload["alert_system_message_id"]
             ]),
-            _ => payload.clone(),
+            _ => payload,
         };
+        Some(Self::hashed(kind, &names, said))
+    }
+
+    fn hashed(kind: &str, names: &str, mut said: Value) -> Self {
         if let Some(fields) = said.as_object_mut() {
             // Invites are told apart by their code.
             fields.remove("inviter");
         }
         // The same event can arrive with its fields in another order.
         said.sort_all_objects();
-        Some(Self {
+        Self {
             visible_since: 0,
             subject: short_hash(&format!("{}/{names}", history_of(kind).unwrap_or(kind))),
             content: short_hash(&format!("{kind}{said}")),
-        })
+        }
     }
 
-    /// Only the events whose captures start from the parsed event. Twilight's `DispatchEvent` would take them
-    /// all, but its serializer puts the release binary over its size budget.
-    pub fn of_event(event: &Event) -> Option<Self> {
-        let payload = match event {
-            Event::ChannelCreate(e) => serde_json::to_string(e),
-            Event::ChannelUpdate(e) => serde_json::to_string(e),
-            Event::ChannelDelete(e) => serde_json::to_string(e),
-            Event::GuildUpdate(e) => serde_json::to_string(e),
-            Event::GuildScheduledEventCreate(e) => serde_json::to_string(e),
-            Event::GuildScheduledEventUpdate(e) => serde_json::to_string(e),
-            Event::GuildScheduledEventDelete(e) => serde_json::to_string(e),
-            Event::GuildScheduledEventUserAdd(e) => serde_json::to_string(e),
-            Event::GuildScheduledEventUserRemove(e) => serde_json::to_string(e),
-            Event::InviteCreate(e) => serde_json::to_string(e),
-            Event::InviteDelete(e) => serde_json::to_string(e),
-            Event::MemberAdd(e) => serde_json::to_string(e),
-            Event::MemberUpdate(e) => serde_json::to_string(e),
-            Event::MemberRemove(e) => serde_json::to_string(e),
-            Event::PresenceUpdate(e) => serde_json::to_string(e),
-            Event::RoleCreate(e) => serde_json::to_string(e),
-            Event::RoleUpdate(e) => serde_json::to_string(e),
-            Event::RoleDelete(e) => serde_json::to_string(e),
-            Event::StageInstanceCreate(e) => serde_json::to_string(e),
-            Event::StageInstanceUpdate(e) => serde_json::to_string(e),
-            Event::StageInstanceDelete(e) => serde_json::to_string(e),
-            Event::VoiceStateUpdate(e) => serde_json::to_string(e),
-            _ => return None,
-        };
-        let payload = serde_json::from_str(&payload.ok()?).ok()?;
-        Self::of(event.kind().name()?, &payload)
+    /// The enclosing thread and user select the history. Only this member's entry
+    /// contributes to its content, even when Discord batches several members.
+    pub fn thread_entries(text: &str) -> Option<Vec<Option<Self>>> {
+        #[derive(serde::Deserialize)]
+        struct Delta {
+            id: Value,
+            #[serde(default)]
+            added_members: Vec<Value>,
+            #[serde(default)]
+            removed_member_ids: Vec<Value>,
+        }
+        let super::Envelope { d }: super::Envelope<Delta> = serde_json::from_str(text).ok()?;
+        let thread = d.id;
+        let added = d.added_members.into_iter().map(|member| {
+            let names = format!("{thread}/{}", member.get("user_id")?);
+            Some(Self::hashed("THREAD_MEMBER_ADD", &names, member))
+        });
+        let removed = d.removed_member_ids.into_iter().map(|user| {
+            Some(Self::hashed(
+                "THREAD_MEMBER_REMOVE",
+                &format!("{thread}/{user}"),
+                user,
+            ))
+        });
+        Some(added.chain(removed).collect())
     }
 
     /// Like [`Self::of`], from the dispatch text.
@@ -207,7 +210,7 @@ impl EventIdentity {
         }
         subject_fields(kind)?;
         let dispatch: Dispatch = serde_json::from_str(text).ok()?;
-        Self::of(kind, &dispatch.d)
+        Self::from_payload(kind, dispatch.d)
     }
 }
 

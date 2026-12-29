@@ -188,12 +188,30 @@ impl Capture {
         sequence: u64,
         at_ms: i64,
     ) -> bool {
+        self.observe_since(kind, text, session, sequence, at_ms, 0)
+    }
+
+    /// The receiver knows when a permission change could have hidden a removal.
+    pub fn observe_since(
+        &self,
+        kind: Kind,
+        text: &str,
+        session: &str,
+        sequence: u64,
+        at_ms: i64,
+        visible_since: u64,
+    ) -> bool {
         let Some(rows) = project(self, kind, text, session, sequence, at_ms) else {
             return false;
         };
         match self.sender.try_reserve_many(rows.len()) {
             Ok(permits) => {
-                for (row, permit) in rows.zip(permits) {
+                for (mut row, permit) in rows.zip(permits) {
+                    if matches!(kind, Kind::MessageReactionAdd | Kind::MessageReactionRemove) {
+                        if let Some((id, _)) = &mut row.known {
+                            id.visible_since = visible_since;
+                        }
+                    }
                     permit.send(row);
                 }
             }

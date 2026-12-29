@@ -256,6 +256,13 @@ pub struct ActivityRow {
 }
 
 impl ActivityRow {
+    /// A poll vote may have been withdrawn while the channel was hidden.
+    pub fn limit_history(&mut self, since: u64) {
+        if let Some(identity) = &mut self.identity {
+            identity.visible_since = since;
+        }
+    }
+
     pub fn project(guild: u64, kind: &str, text: &str, session: &GatewaySession) -> Option<Self> {
         if !is_activity(kind) {
             return None;

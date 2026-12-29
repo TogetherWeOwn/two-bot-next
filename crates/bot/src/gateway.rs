@@ -858,11 +858,17 @@ async fn join_rsvp_drain(
 #[derive(Default)]
 struct Visibility {
     bans: u64,
+    overwrites: u64,
     threads: std::collections::HashMap<Id<ChannelMarker>, u64>,
     forgotten: u64,
 }
 
 impl Visibility {
+    // Channel overwrites may also affect threads and children of a category.
+    fn channel_since(&self) -> u64 {
+        self.bans.max(self.overwrites)
+    }
+
     fn observe(&mut self, event: &Event, sequence: u64) -> u64 {
         match event {
             Event::RoleCreate(_)
@@ -872,6 +878,7 @@ impl Visibility {
                 self.bans = sequence;
             }
             Event::MemberUpdate(member) if member.user.bot => self.bans = sequence,
+            Event::ChannelUpdate(_) => self.overwrites = sequence,
             Event::ThreadUpdate(thread) => {
                 if self.threads.len() >= 1024 {
                     self.threads.clear();
@@ -892,6 +899,7 @@ impl Visibility {
 }
 
 struct ReceivedDispatch {
+    identities: crate::gateway_lifecycle_capture::Identities,
     thread_since: u64,
     event: Event,
     observed_at: String,
@@ -915,6 +923,7 @@ impl ReceivedDispatch {
             capture_guild: None,
             lifecycle_guild: None,
             thread_since: 0,
+            identities: Default::default(),
         }
     }
 }
@@ -1676,16 +1685,18 @@ fn apply_dispatch<I: InviteSource>(
             Event::Resumed if committed.is_none() => Some("gateway_resumed"),
             _ => None,
         };
+        let mut ids = dispatch.identities;
         event_capture = dispatch.capture_guild.and_then(|guild| {
             crate::gateway_capture::translate(
                 guild,
                 &dispatch.event,
                 pipeline.cache(),
                 pipeline.handlers().store(),
+                &mut ids,
             )
         });
         if let Some(guild) = dispatch.lifecycle_guild {
-            let mut rows = crate::gateway_lifecycle_capture::dispatch(guild, &dispatch.event);
+            let mut rows = crate::gateway_lifecycle_capture::dispatch(guild, &dispatch.event, ids);
             for row in &mut rows {
                 if let Some(identity) = &mut row.identity {
                     identity.visible_since = dispatch.thread_since;
@@ -2088,14 +2099,16 @@ impl DispatchCapture {
         text: &str,
         cursor: &GatewaySession,
         pending: &mut Vec<ActivityRow>,
+        visible_since: u64,
     ) -> bool {
         if !is_activity(kind) {
             return false;
         }
-        if let Some(row) = self
+        if let Some(mut row) = self
             .guild_for(kind)
             .and_then(|guild| ActivityRow::project(guild, kind, text, cursor))
         {
+            row.limit_history(visible_since);
             pending.push(row);
         }
         true
@@ -2612,7 +2625,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         let was_empty = activity.is_empty();
                         if header.t.as_deref().is_some_and(|kind|
-                            guild_dispatch_capture.collect_activity(kind, &text, &checkpoint, &mut activity)
+                            guild_dispatch_capture.collect_activity(kind, &text, &checkpoint, &mut activity, visibility.channel_since())
                         ) {
                             if was_empty { activity_tick.reset(); }
                             received = Some(checkpoint.clone());
@@ -2662,8 +2675,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let captured_edit = !duplicate_refused && activity_kind.is_some_and(|kind|
                             lifecycle_message.is_none()
                             && !(lifecycle_guild.is_some() && kind == two_bot::channel_activity::Kind::ThreadMemberUpdate)
-                            && channel_activity.is_some_and(|capture| capture.observe(
-                                kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms,
+                            && channel_activity.is_some_and(|capture| capture.observe_since(
+                                kind, &text, &checkpoint.session_id, sequence, checkpoint.updated_at_ms, visibility.channel_since(),
                             )));
                         let lifecycle_edit = lifecycle_message.is_some()
                             && activity_kind == Some(two_bot::channel_activity::Kind::MessageUpdate);
@@ -2672,6 +2685,11 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             row.limit_ban_history(visibility.bans);
                             Some(row)
                         });
+                        let identities = if capture.is_some() || capture_guild.is_some() || lifecycle_guild.is_some() {
+                            crate::gateway_lifecycle_capture::Identities::read(header.t.as_deref().unwrap_or_default(), &text)
+                        } else {
+                            Default::default()
+                        };
                         let parsed = if duplicate_refused {
                             None
                         } else {
@@ -2761,10 +2779,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             let thread_since = if event.guild_id().is_some_and(|guild| is_home(&refresh_store, guild)) {
                                 visibility.observe(&event, sequence)
                             } else { 0 };
-                            Box::new(ReceivedDispatch { thread_since, event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, capture_guild, lifecycle_guild })
+                            Box::new(ReceivedDispatch { identities, thread_since, event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, capture_guild, lifecycle_guild })
                         });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
-                            capture.gateway(&dispatch.event, &checkpoint);
+                            capture.gateway(&dispatch.event, &checkpoint, dispatch.identities.single.as_ref());
                         }
                         if let (Some(receipts), Some(dispatch)) = (receipts, &dispatch) {
                             receipts.observe(&dispatch.event, &dispatch.observed_at);

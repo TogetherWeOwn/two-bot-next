@@ -247,6 +247,53 @@ async fn reopening_and_flag_changes_keep_the_original_thread_join_time() {
     assert_eq!(stored_after(twice).await, each_once(&real));
 }
 
+#[tokio::test]
+async fn changes_in_unmodeled_member_fields_survive_immediate_copies() {
+    let real: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .map(|value| {
+            (
+                "GUILD_MEMBER_UPDATE",
+                json!({"guild_id":GUILD,"user":{"id":MEMBER,"username":"mock-member",
+            "discriminator":"0"},"roles":[],"joined_at":"2026-01-01T00:00:00.000000+00:00",
+            "banner":value.repeat(32),"flags":0,"pending":false}),
+            )
+        })
+        .collect();
+    let twice = real.iter().flat_map(|e| [e.clone(), e.clone()]).collect();
+    assert_eq!(stored_after(twice).await, each_once(&real));
+}
+
+#[tokio::test]
+async fn a_channel_or_role_change_can_hide_a_reaction_or_vote_removal() {
+    let events = history();
+    let reaction = events[11].clone();
+    let vote = events[14].clone();
+    let channel = |deny: &str| {
+        (
+            "CHANNEL_UPDATE",
+            json!({"guild_id":GUILD, "id":"43", "type":0,
+        "name":"general", "permission_overwrites":[{"id":"41","type":0,"allow":"0","deny":deny}]}),
+        )
+    };
+    let mut role = events[2].clone();
+    role.1["role"]["permissions"] = json!("8");
+    let real = vec![
+        reaction.clone(),
+        vote.clone(),
+        channel("1024"),
+        channel("0"),
+        reaction.clone(),
+        vote.clone(),
+        events[2].clone(),
+        role,
+        reaction,
+        vote,
+    ];
+    let twice = real.iter().flat_map(|e| [e.clone(), e.clone()]).collect();
+    assert_eq!(stored_after(twice).await, each_once(&real));
+}
+
 /// The bot may have missed that a member came back, or that a reaction or a ban was taken back. Discord sends
 /// nothing during an outage of the server, and then the sequence has no hole.
 #[tokio::test]

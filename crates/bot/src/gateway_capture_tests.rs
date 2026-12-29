@@ -228,13 +228,14 @@ async fn lifecycle_capture_persists_metadata_and_blanks_invites() {
     let write = async |sequence, kind: &str, mut payload: Value| {
         payload["guild_id"] = json!(guild.to_string());
         let packet = json!({"op": 0, "t":kind, "s":sequence, "d":payload}).to_string();
+        let mut ids = crate::gateway_lifecycle_capture::Identities::read(kind, &packet);
         let event = Event::from(
             twilight_gateway::parse(packet, EventTypeFlags::all())
                 .expect("Discord dispatch shape")
                 .expect("supported dispatch"),
         );
         let captured =
-            crate::gateway_capture::translate(guild, &event, pipeline.cache(), snapshots)
+            crate::gateway_capture::translate(guild, &event, pipeline.cache(), snapshots, &mut ids)
                 .expect("allowed event");
         store
             .commit_dispatch_with_capture(

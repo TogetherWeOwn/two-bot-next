@@ -249,7 +249,12 @@ impl Capture {
         let _ = self.gateway.set(store);
     }
 
-    pub fn gateway(&self, event: &Event, checkpoint: &GatewaySession) {
+    pub fn gateway(
+        &self,
+        event: &Event,
+        checkpoint: &GatewaySession,
+        identity: Option<&EventIdentity>,
+    ) {
         let (user, fields) = match event {
             Event::PresenceUpdate(presence) if presence.guild_id.get() == self.guild => {
                 let activity = presence
@@ -295,17 +300,17 @@ impl Capture {
             _ => return,
         };
         let session = hex::encode(Sha256::digest(checkpoint.session_id.as_bytes()));
-        let identity = EventIdentity::of_event(event);
+
         let delivery = format!(
             "voice-presence:{}:{session}:{}",
             self.guild, checkpoint.sequence
         );
         let row = Row {
             user_id: user.to_string(),
-            dedup_key: event_identity::dedup_key(delivery, identity.as_ref()),
+            dedup_key: event_identity::dedup_key(delivery, identity),
             observed_ms: checkpoint.updated_at_ms,
             fields,
-            known: identity.map(|identity| {
+            known: identity.cloned().map(|identity| {
                 let place = Place {
                     session,
                     sequence: checkpoint.sequence,
@@ -724,12 +729,12 @@ mod tests {
         let logs = tracing_capture::Capture::default();
         tracing::subscriber::with_default(logs.subscriber(), || {
             let (capture, receiver) = local(1);
-            capture.gateway(&presence(), &cursor());
+            capture.gateway(&presence(), &cursor(), None);
             assert!(capture.health().healthy());
-            capture.gateway(&presence(), &cursor());
+            capture.gateway(&presence(), &cursor(), None);
             assert!(!capture.health().healthy());
             drop(receiver);
-            capture.gateway(&presence(), &cursor());
+            capture.gateway(&presence(), &cursor(), None);
             assert_eq!(capture.dropped.load(Ordering::Relaxed), 2);
         });
         assert!(invalidation(&logs, MEMBER).contains(r#"reason="queue_full""#));
@@ -773,7 +778,7 @@ mod tests {
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .unwrap();
         let (capture, mut receiver) = local(1);
-        capture.gateway(&presence(), &cursor());
+        capture.gateway(&presence(), &cursor(), None);
         let mut batch = Vec::new();
         receiver.recv_many(&mut batch, 1).await;
         let mut stretch = Stretch::default();
@@ -852,23 +857,31 @@ mod tests {
             resume_url: String::new(),
             updated_at_ms: two_bot_core::funnel::now_millis_for_test() - 1000,
         };
-        let presence = Event::PresenceUpdate(Box::new(serde_json::from_value(json!({
+        let presence_payload = json!({
             "guild_id": guild, "user": {"id": MEMBER}, "status": "online", "client_status": {},
             "activities": [
                 {"name": "Custom Status", "type": 4, "state": "privacy-sentinel", "created_at": 0},
                 {"name": "activity-sentinel", "type": 0, "application_id": "44", "created_at": 0}
             ]
-        })).expect("presence")));
-        let voice = Event::VoiceStateUpdate(Box::new(serde_json::from_value(json!({
+        });
+        let voice_payload = json!({
             "guild_id": guild, "channel_id": "43", "user_id": MEMBER,
             "session_id": "voice-session-sentinel", "mute": true, "deaf": false, "self_mute": false,
             "self_deaf": true, "self_video": false, "self_stream": true, "suppress": false
-        })).expect("voice")));
-        capture.gateway(&presence, &cursor);
-        capture.gateway(&presence, &cursor);
+        });
+        let presence_id = EventIdentity::of("PRESENCE_UPDATE", &presence_payload);
+        let voice_id = EventIdentity::of("VOICE_STATE_UPDATE", &voice_payload);
+        let presence = Event::PresenceUpdate(Box::new(
+            serde_json::from_value(presence_payload).expect("presence"),
+        ));
+        let voice = Event::VoiceStateUpdate(Box::new(
+            serde_json::from_value(voice_payload).expect("voice"),
+        ));
+        capture.gateway(&presence, &cursor, presence_id.as_ref());
+        capture.gateway(&presence, &cursor, presence_id.as_ref());
         cursor.sequence += 1;
-        capture.gateway(&voice, &cursor);
-        capture.gateway(&voice, &cursor);
+        capture.gateway(&voice, &cursor, voice_id.as_ref());
+        capture.gateway(&voice, &cursor, voice_id.as_ref());
         assert_eq!(capture.dropped.load(Ordering::Relaxed), 1);
         let mut rows = Vec::new();
         assert_eq!(receiver.recv_many(&mut rows, 4).await, 3);
@@ -953,8 +966,8 @@ mod tests {
         })
         .await
         .expect("startup commit");
-        capture.gateway(&presence, &cursor);
-        capture.gateway(&voice, &cursor);
+        capture.gateway(&presence, &cursor, presence_id.as_ref());
+        capture.gateway(&voice, &cursor, voice_id.as_ref());
         close.send_replace(true);
         worker.await.expect("writer drained");
         let families: Vec<String> = sqlx::query_scalar("SELECT event_type FROM event_store")
@@ -977,7 +990,7 @@ mod tests {
             .await
             .expect("erasure");
         cursor.sequence += 1;
-        capture.gateway(&voice, &cursor);
+        capture.gateway(&voice, &cursor, voice_id.as_ref());
         close.send_replace(true);
         worker.await.expect("writer drained");
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store")
