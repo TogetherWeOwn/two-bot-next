@@ -2,6 +2,10 @@
 //! analytics writes. Moderation, safety and delivery records stay unchanged.
 //! Every test calls the real opt-out service on a migrated database.
 
+#[path = "support/hide_revision.rs"]
+mod hide_revision;
+use hide_revision::take_revision;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -157,7 +161,8 @@ async fn opt_out_deletes_all_member_analytics_and_no_other_row() {
     };
     let pool = fixture.pool();
     seed(pool).await;
-    let before = all_rows(pool).await;
+    let mut before = all_rows(pool).await;
+    let revision = take_revision(&mut before);
     for table in ANALYTICS {
         assert!(
             before[table].iter().any(|row| names_member(row)),
@@ -168,28 +173,13 @@ async fn opt_out_deletes_all_member_analytics_and_no_other_row() {
     let counts = opt_out_member(&db, GUILD, MEMBER, ACTOR)
         .await
         .expect("opt-out commits");
-    let after = all_rows(pool).await;
+    let mut after = all_rows(pool).await;
+    assert_eq!(take_revision(&mut after), revision + 1);
 
     let mut kept = Vec::new();
     for (table, rows) in &before {
         if matches!(table.as_str(), "privacy_opt_outs" | "privacy_opt_out_audit") {
             assert_eq!(after[table].len(), 1, "{table}");
-            continue;
-        }
-        if table.as_str() == "leaderboard_hide_revision" {
-            assert_eq!(rows.len(), 1, "{table} before");
-            assert_eq!(after[table].len(), 1, "{table} after");
-            let before_val: serde_json::Value =
-                serde_json::from_str(&rows[0]).expect("before revision json");
-            let after_val: serde_json::Value =
-                serde_json::from_str(&after[table][0]).expect("after revision json");
-            assert_eq!(before_val["singleton"], true, "{table} before singleton");
-            assert_eq!(after_val["singleton"], true, "{table} after singleton");
-            assert_eq!(
-                after_val["revision"].as_i64(),
-                Some(before_val["revision"].as_i64().unwrap() + 1),
-                "{table} must advance by exactly 1 on privacy opt-out"
-            );
             continue;
         }
         let mut expected = rows.clone();
@@ -332,7 +322,8 @@ async fn an_imported_opt_out_without_a_receipt_deletes_what_the_target_has() {
     };
     let pool = fixture.pool();
     seed(pool).await;
-    let before = all_rows(pool).await;
+    let mut before = all_rows(pool).await;
+    let revision = take_revision(&mut before);
     let at: serde_json::Value = sqlx::query_scalar("SELECT to_jsonb(clock_timestamp())")
         .fetch_one(pool)
         .await
@@ -344,7 +335,8 @@ async fn an_imported_opt_out_without_a_receipt_deletes_what_the_target_has() {
         let outcome = apply_import(pool, &file).await.expect("import");
         assert_eq!(outcome.erased > 0, run == 1, "{run}");
         assert_eq!((outcome.left_out, outcome.divergent), (0, 0), "{run}");
-        let after = all_rows(pool).await;
+        let mut after = all_rows(pool).await;
+        assert_eq!(take_revision(&mut after), revision + 1, "{run}");
         for (table, rows) in &before {
             if matches!(table.as_str(), "privacy_opt_outs" | "privacy_opt_out_audit") {
                 assert_eq!(after[table].len(), 1, "{run}: {table}");
