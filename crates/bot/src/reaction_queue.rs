@@ -74,18 +74,29 @@ pub(crate) struct ReactionQueue {
 }
 
 impl ReactionQueue {
-    /// Add a reaction. Returns the one that got no place, if any. At the limit a
-    /// newer action replaces the member's oldest waiting one on the same role, so
-    /// the last action still decides who holds it.
-    pub fn push(&mut self, reaction: Reaction) -> Option<Reaction> {
+    /// Reserve capacity before writing the new delivery. At the limit the
+    /// oldest waiting action on the same role can be replaced atomically.
+    pub fn replacement(&self, reaction: &Reaction) -> Result<Option<&str>, ()> {
         let own = self.waiting.iter().filter(|w| w.user == reaction.user);
-        let mut dropped = None;
-        if own.count() >= WAITING_PER_MEMBER || self.waiting.len() >= WAITING_TOTAL {
-            let Some(older) = self.waiting.iter().position(|w| w.same_role(&reaction)) else {
-                return Some(reaction);
-            };
-            dropped = self.waiting.remove(older);
+        if own.count() < WAITING_PER_MEMBER && self.waiting.len() < WAITING_TOTAL {
+            return Ok(None);
         }
+        self.waiting
+            .iter()
+            .find(|w| w.same_role(reaction))
+            .map(|w| Some(w.input.request.event_id.as_str()))
+            .ok_or(())
+    }
+
+    pub fn push(&mut self, reaction: Reaction) -> Option<Reaction> {
+        let dropped = match self.replacement(&reaction) {
+            Err(()) => return Some(reaction),
+            Ok(None) => None,
+            Ok(Some(_)) => {
+                let index = self.waiting.iter().position(|w| w.same_role(&reaction))?;
+                self.waiting.remove(index)
+            }
+        };
         self.waiting.push_back(reaction);
         dropped
     }
