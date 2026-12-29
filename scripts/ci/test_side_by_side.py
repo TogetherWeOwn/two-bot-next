@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 RUNNER = Path(__file__).with_name("side_by_side.py")
@@ -48,11 +49,6 @@ class SideBySideTests(unittest.TestCase):
         self.start("staging_migrate_db", ALONE, CARGO_PKG_NAME="two-bot-cutover")
         self.assertEqual(self.runner("finish").returncode, 0)
 
-    def test_the_busy_programs_of_the_cutover_crate_take_turns(self):
-        for name in ("gateway_milestone_rollback", "it", "rollback_erased_members"):
-            self.start(name, ALONE, CARGO_PKG_NAME="two-bot-cutover")
-        self.assertIn("3 programs passed, 0 failed", self.runner("finish").stdout)
-
     def test_a_program_that_holds_the_server_runs_alone(self):
         shares = '[ -e alone ] && exit 1; mkdir "$1"; sleep 0.3; [ ! -e alone ]; code=$?; rmdir "$1"; exit $code'
         self.start("other", shares, "sharing-1")
@@ -61,6 +57,21 @@ class SideBySideTests(unittest.TestCase):
         self.start("another", shares, "sharing-2")
         result = self.runner("finish")
         self.assertIn("3 programs passed, 0 failed", result.stdout)
+
+    def test_the_busy_rollback_programs_run_alone_after_the_others(self):
+        self.start("first", MEET, "first", "last")
+        for name in ("gateway_milestone_rollback", "rollback_erased_members"):
+            self.start(name, f"[ -e last.done ] || exit 1\n{ALONE}", CARGO_PKG_NAME="two-bot-cutover")
+        self.start("last", "touch last.here; sleep 0.5; touch last.done")
+        self.assertIn("4 programs passed, 0 failed", self.runner("finish").stdout)
+
+    def test_a_program_that_holds_the_server_needs_no_slot(self):
+        self.start("it", "touch server.done", CARGO_PKG_NAME="two-bot-testsupport", SIDE_BY_SIDE_SLOTS="0")
+        for _ in range(100):
+            if (self.folder / "server.done").exists():
+                return
+            time.sleep(0.1)
+        self.fail("waits for a slot that others can hold while they wait for the server")
 
     def test_waiting_for_a_turn_does_not_keep_a_slot(self):
         slots = {"SIDE_BY_SIDE_SLOTS": "2"}
