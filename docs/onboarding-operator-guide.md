@@ -526,7 +526,9 @@ Before the gateway starts on the restored database:
    ```
 
    It prints five totals and `DRY RUN: no changes`, but no IDs.
-4. Set `TWO_ERASURE_ACTOR` as for `erase-member`, and repeat them:
+4. Set `TWO_ERASURE_ACTOR` to a nonempty name of at most 120 characters with no
+   control characters. `repeat-privacy` adds the eight-character prefix `restore:`
+   before storing the name. Then run the command below.
 
    ```sh
    two-bot repeat-privacy --execute
@@ -629,10 +631,11 @@ changes than the previous one`, somebody stored an opt-out on the restored datab
 URLs are swapped. Steps 6 and 7 stay. If the previous database was in use since the backup,
 expect that such a database does not pass step 7.
 
-A restored session is resumed only if the backup is at most 15 minutes old. From an
-older one, or if Discord refuses to resume, the bot does not learn who left since, as
-after a long pause. If the bot started again between the backup and the restore, it
-does not learn who left since that start.
+The bot can resume a restored session only if the saved gateway position is at most
+15 minutes old at startup and Discord accepts the resume. Even a new backup can
+contain an older position. Without a resume, the bot misses departures since that
+position. If the bot restarted between backup and restore, it misses departures
+since that restart.
 
 ### Rollback
 

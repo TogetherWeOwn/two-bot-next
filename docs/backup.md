@@ -533,9 +533,11 @@ A restore ends every [proof of a stay](onboarding-operator-guide.md#a-message-ne
 `members.stay_proven` and `gateway_sessions.verified_checkpoint` are not archived, and
 the welcomes and goodbyes in the target's queue lose their proof. The archive can
 bring back the record of a member who was erased or opted out after it was written.
-It also holds the gateway session. If the archive is at most 15 minutes old, the next
-start resumes that session and processes who left since, but records nobody new from
-it. Before the gateway starts, repeat the later erasures and opt-outs, as
+It also holds the gateway session. The bot can resume it only if the saved gateway
+position is at most 15 minutes old at startup and Discord accepts the resume. Even a
+new archive can contain an older position. On resume, the bot processes departures
+but records nobody new. Without a resume, it misses those departures.
+Before the gateway starts, repeat the later erasures and opt-outs, as
 [the operator guide](onboarding-operator-guide.md#restored-databases) says. You need the
 database that was in use until the restore. The guide also has the extra step for a
 native PostgreSQL restore.
