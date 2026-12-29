@@ -4679,6 +4679,7 @@ mod tests {
         use two_bot_discord::automod_activation::{
             AutomodActivation, AutomodFacts, FetchedMessage,
         };
+        use two_bot_discord::automod_lane::LaneWait;
         use two_bot_discord::ActionExecutor;
 
         ensure_crypto_provider();
@@ -4749,10 +4750,21 @@ mod tests {
 
         struct NeverFacts;
         impl AutomodFacts for NeverFacts {
-            async fn fetch_message(&self, _: &str, _: &str, _: &str) -> Option<FetchedMessage> {
+            async fn fetch_message(
+                &self,
+                _: &LaneWait<'_>,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&[String]>,
+            ) -> Option<FetchedMessage> {
                 None
             }
-            async fn target_facts(&self, _: &MessageSubject) -> Option<TargetFacts> {
+            async fn target_facts(
+                &self,
+                _: &LaneWait<'_>,
+                _: &MessageSubject,
+            ) -> Option<TargetFacts> {
                 None
             }
         }
@@ -4822,10 +4834,21 @@ mod tests {
         };
         struct NeverFactsAgain;
         impl AutomodFacts for NeverFactsAgain {
-            async fn fetch_message(&self, _: &str, _: &str, _: &str) -> Option<FetchedMessage> {
+            async fn fetch_message(
+                &self,
+                _: &LaneWait<'_>,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<&[String]>,
+            ) -> Option<FetchedMessage> {
                 None
             }
-            async fn target_facts(&self, _: &MessageSubject) -> Option<TargetFacts> {
+            async fn target_facts(
+                &self,
+                _: &LaneWait<'_>,
+                _: &MessageSubject,
+            ) -> Option<TargetFacts> {
                 None
             }
         }
