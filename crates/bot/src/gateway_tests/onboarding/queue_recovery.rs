@@ -26,6 +26,7 @@ mod deletion;
 mod departures;
 mod erasure;
 mod gaps;
+mod handoff;
 mod held_slot;
 mod late_choice;
 mod lost_session;
@@ -624,6 +625,20 @@ struct SharedLane {
     resume: tokio::sync::Notify,
 }
 
+impl SharedLane {
+    fn new(busy: Range<usize>, pause_at: usize) -> Arc<Self> {
+        Arc::new(Self {
+            key: TokenKey::for_bot_token(TOKEN).unwrap(),
+            attempts: AtomicUsize::new(0),
+            busy,
+            held: AtomicBool::new(false),
+            pause_at,
+            reached: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        })
+    }
+}
+
 struct Released;
 
 impl SendCompletion for Released {
@@ -666,15 +681,7 @@ fn lane_with(
     busy: Range<usize>,
     pause_at: usize,
 ) -> (OnboardingRuntime, Arc<SharedLane>) {
-    let lane = Arc::new(SharedLane {
-        key: TokenKey::for_bot_token(TOKEN).unwrap(),
-        attempts: AtomicUsize::new(0),
-        busy,
-        held: AtomicBool::new(false),
-        pause_at,
-        reached: tokio::sync::Notify::new(),
-        resume: tokio::sync::Notify::new(),
-    });
+    let lane = SharedLane::new(busy, pause_at);
     ensure_crypto_provider();
     let executor =
         ActionExecutor::with_admission(TOKEN.into(), Some(bench.mock.origin()), lane.clone())

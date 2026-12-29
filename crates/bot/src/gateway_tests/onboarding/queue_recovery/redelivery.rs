@@ -73,11 +73,18 @@ async fn onboarding_queue_each_reaction_taken_back_in_the_pause_counts() {
         let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(bench.mock.origin())).unwrap();
         let runtime = bench.runtime(executor);
         let (resume, identify) = (&ws.mock.url, &next.mock.url);
-        let runner = run_with(&bench, runtime, resume, identify, |store, recording| {
-            let gaps = recording.fact_capture.gaps();
-            let writer = Capture::start(store.clone(), server(), Some("1"), gaps);
-            recording.channel_activity = writer.map(|(capture, _)| capture);
-        })
+        let runner = run_with(
+            &bench,
+            runtime,
+            None,
+            resume,
+            identify,
+            |store, recording| {
+                let gaps = recording.fact_capture.gaps();
+                let writer = Capture::start(store.clone(), server(), Some("1"), gaps);
+                recording.channel_activity = writer.map(|(capture, _)| capture);
+            },
+        )
         .await;
         assert_eq!(ws.mock.authentication().await["op"], 6);
         // The reaction writer is refused until the first save after the erasure.
