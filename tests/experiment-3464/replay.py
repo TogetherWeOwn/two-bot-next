@@ -25,7 +25,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import events
-from fake_discord import Discord, Gateway, serve_rest
+from replay_data import Event, Effects, Payload, read_spec, fields, expect_object, parse_json
+from fake_discord import Connection, Discord, Gateway, serve_rest
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -33,7 +34,7 @@ PG = Path(os.environ.get("PG_BIN", "/usr/lib/postgresql/18/bin"))
 TOKEN = "MTQ2OTEzNzYzNjY2Mzc1ODg4OA.mock.signature"  # the public fixture token; its first part is the fake app id
 
 # delivery -> (the delivery it must match, what it does)
-DELIVERIES = {
+DELIVERIES: dict[str, tuple[str | None, str]] = {
     "once": (None, "every event once"),
     "once again": ("once", "the same run a second time, to show the noise"),
     "resume": ("once", "same session, same sequence"),
@@ -62,27 +63,27 @@ VOLATILE = re.compile(r"(^id$|^event_order$|_at$|_at_ms$|_ms$|_time$|^seq$|sessi
                       r"^occurred|^received|cursor|generation|revision)")
 
 
-def run(*argv, **kwargs):
-    done = subprocess.run([str(a) for a in argv], capture_output=True, text=True, **kwargs)
+def run(*argv: str | Path, input: str | None = None, cwd: Path | None = None):
+    done = subprocess.run([str(a) for a in argv], capture_output=True, text=True, input=input, cwd=cwd)
     if done.returncode:
         raise RuntimeError(f"{argv[0]} failed ({done.returncode}): {done.stderr[-2000:]}")
     return done.stdout
 
 
 class Database:
-    def __init__(self, sockets):
+    def __init__(self, sockets: Path | str):
         self.sockets = str(sockets)
 
-    def psql(self, sql, db="postgres"):
+    def psql(self, sql: str, db="postgres"):
         return run(PG / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", self.sockets, "-U", "bot", "-d", db, input=sql)
 
-    def start(self, data):
+    def start(self, data: Path):
         run(PG / "initdb", "-D", data, "-U", "bot", "-A", "trust", "--no-sync", "-E", "UTF8", "--locale=C")
         run(PG / "pg_ctl", "-D", data, "-w", "-l", data / "log", "-o",
             f"-k {self.sockets} -c listen_addresses= -c fsync=off -c synchronous_commit=off -c full_page_writes=off "
             "-c max_connections=400 -c shared_buffers=256MB", "start")
 
-    def template(self, source):
+    def template(self, source: Path):
         self.psql("CREATE DATABASE base")
         for crate in ("store", "cutover"):
             for path in sorted((source / f"crates/{crate}/migrations").glob("*.sql")):
@@ -99,11 +100,11 @@ class Database:
         """, "base")
 
 
-def bot_env(port, database, work):
+def bot_env(port: int, database: str, work: Path) -> dict[str, str]:
     s = events.SHARED
-    def option(role):
+    def option(role: str):
         return [{"key": "one", "label": "One", "roleId": s[role], "permissions": "0", "emoji": "✅"}]
-    panels = [
+    panels: list[Payload] = [
         {"id": "menu", "channelId": s["panel"], "messageId": s["panel_message"], "mode": "reaction",
          "options": option("reaction_role")},
         {"id": "buttons", "channelId": s["general"], "messageId": s["button_message"], "mode": "button",
@@ -130,11 +131,11 @@ def bot_env(port, database, work):
     }
 
 
-def relay(sockets):
+def relay(sockets: str):
     """TCP inside the namespace to the Postgres socket outside it."""
     listener = socket.create_server(("127.0.0.1", 5432))
 
-    def pump(source, target):
+    def pump(source: socket.socket, target: socket.socket):
         try:
             while data := source.recv(65536):
                 target.sendall(data)
@@ -148,7 +149,7 @@ def relay(sockets):
 
     def accept():
         while True:
-            client, _ = listener.accept()
+            client = listener.accept()[0]
             server = socket.socket(socket.AF_UNIX)
             server.connect(f"{sockets}/.s.PGSQL.5432")
             threading.Thread(target=pump, args=(client, server), daemon=True).start()
@@ -160,7 +161,7 @@ def relay(sockets):
 class Replay:
     """One delivery, inside its own namespace."""
 
-    def __init__(self, spec):
+    def __init__(self, spec: dict[str, str]):
         self.spec, self.work = spec, Path(spec["work"])
         self.db, self.name = Database(spec["sockets"]), spec["database"]
         run("ip", "link", "set", "lo", "up")
@@ -174,9 +175,12 @@ class Replay:
         serve_rest(self.discord, 443, (self.work / "server.crt", self.work / "server.key"))
         relay(spec["sockets"])
         self.gateway = Gateway(8081, self.ready)
-        self.bots, self.connections, self.exits, self.starting = [], [], [], False
+        self.bots: list[subprocess.Popen[bytes]] = []
+        self.connections: list[tuple[subprocess.Popen[bytes], Connection]] = []
+        self.exits: list[str] = []
+        self.starting = False
 
-    def ready(self, connection):
+    def ready(self, connection: Connection):
         connection.dispatch("READY", {
             "v": 10, "user": events.BOT_USER, "guilds": [{"id": events.GUILD, "unavailable": True}],
             "session_id": connection.session, "resume_gateway_url": "ws://127.0.0.1:8081", "shard": [0, 1],
@@ -185,9 +189,9 @@ class Replay:
 
     def start_bot(self):
         number = len(self.bots) + 1
-        log = open(self.work / f"bot{number}.log", "w")
         env = bot_env(9000 + number, self.name, self.work)
-        self.bots.append(subprocess.Popen([self.spec["bot"]], env=env, stdout=log, stderr=log, cwd=self.work))
+        with open(self.work / f"bot{number}.log", "w") as log:
+            self.bots.append(subprocess.Popen([self.spec["bot"]], env=env, stdout=log, stderr=log, cwd=self.work))
         self.starting = True
         connection = self.gateway.wait(number)
         # A replacement takes ownership even when it replaces the first of two bots.
@@ -198,7 +202,7 @@ class Replay:
         time.sleep(1)
         return self.bots[-1], connection
 
-    def stop_bot(self, index):
+    def stop_bot(self, index: int):
         bot, _ = self.connections[index]
         if bot.poll() is None:
             bot.send_signal(signal.SIGTERM)
@@ -215,7 +219,7 @@ class Replay:
         row = self.db.psql("SELECT session_id, seq FROM gateway_sessions ORDER BY shard_id LIMIT 1", self.name).strip()
         return tuple(row.split("|")) if row else (None, "0")
 
-    def settle(self, timeout=15):
+    def settle(self, timeout: float = 15):
         """Wait for the newest bot. Older bots need not save membership events."""
         end = time.monotonic() + timeout
         while time.monotonic() < end:
@@ -226,7 +230,7 @@ class Replay:
             time.sleep(0.02)
         return False
 
-    def quiet(self, roles, members):
+    def quiet(self, roles: bool, members: bool):
         """Let the Discord calls an event started finish before the next event."""
         # Onboarding can wait 30 s for the send lane and 5 s for Discord. Allow time to commit.
         # Concurrent role reactions may wait for the next 30 s recovery sweep.
@@ -269,7 +273,7 @@ class Replay:
         for _ in range(2 if "two bots" in kind else 1):
             self.connections.append(self.start_bot())
 
-        def send(event, copies=1, roles=False):
+        def send(event: Event, copies=1, roles=False):
             self.discord.happened(*event)
             for _, connection in self.connections:
                 sequence = connection.dispatch(*event)
@@ -289,7 +293,7 @@ class Replay:
         held_at = time.monotonic()
         everything = 2 if double and "real" in kind else 1
 
-        def play(case):
+        def play(case: events.Case):
             roles = case.name.startswith("role ")
             for event in case.before:
                 send(event, everything, roles)
@@ -337,10 +341,10 @@ class Replay:
         tables = [t for t in self.db.psql("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1",
                                           self.name).split() if t not in IGNORED_TABLES]
         dump = self.db.psql("".join(f"SELECT '{t}' || chr(9) || to_jsonb(r)::text FROM \"{t}\" r;\n" for t in tables), self.name)
-        found = []
+        found: list[tuple[str, Payload]] = []
         for line in dump.splitlines():
             table, _, row = line.partition("\t")
-            found.append((table, json.loads(row)))
+            found.append((table, fields(expect_object(parse_json(row)))))
         # Every connection opens with its own server snapshot. That is a real event, not a repeat of the one under test.
         for _ in self.bots:
             found.remove(next(f for f in found if f[0] == "event_store" and f[1]["event_type"] == "GUILD_CREATE"))
@@ -349,14 +353,15 @@ class Replay:
                 found.append((f"Discord {call['method']}", {"path": call["path"], "body": call["body"]}))
         return self.by_case(found)
 
-    def by_case(self, found):
+    def by_case(self, found: list[tuple[str, Payload]]) -> Effects:
         """Group effects by the case whose made-up ids they carry, with ids named and clocks blanked."""
         pattern = re.compile(r"\bu\d{5}\b|\d{17,20}")
-        result = defaultdict(Counter)
+        result: defaultdict[str, Counter[str]] = defaultdict(Counter)
         for table, row in found:
             text = json.dumps(row, sort_keys=True)
-            owners = {self.names[i].lstrip("@")[:3] for i in pattern.findall(text)
-                      if self.names.get(i, "").lstrip("@")[:3].isdigit()}
+            owners = {self.names[i].lstrip("@")[:3] for match in pattern.finditer(text)
+                      if (i := match[0])
+                      and self.names.get(i, "").lstrip("@")[:3].isdigit()}
             kept = {k: v for k, v in row.items() if v is not None and not VOLATILE.search(k)}
             # Hashes first: a run of digits inside one can look like an id.
             shape = re.sub(r"[0-9a-f]{32,}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "<hash>", json.dumps(kept, sort_keys=True))
@@ -370,12 +375,12 @@ class Replay:
         return {case: dict(counts) for case, counts in result.items()}
 
 
-def inside(spec_path):
-    spec = json.loads(Path(spec_path).read_text())
+def inside(spec_path: str):
+    spec = read_spec(Path(spec_path))
     replay = Replay(spec)
     try:
         replay.deliver()
-        outcome = {"effects": replay.effects(), "exits": replay.exits, "unknown": sorted(replay.discord.unknown)}
+        outcome: Payload = {"effects": replay.effects(), "exits": replay.exits, "unknown": sorted(replay.discord.unknown)}
     except Exception as error:  # reported by the outer process with the log path
         outcome = {"error": f"{type(error).__name__}: {error}"}
     finally:
@@ -388,8 +393,8 @@ def inside(spec_path):
     os._exit(0)
 
 
-def certificates(work):
-    def openssl(*argv):
+def certificates(work: Path):
+    def openssl(*argv: str):
         run("openssl", *argv, cwd=work)
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Fixture CA",
             "-keyout", "ca.key", "-out", "ca.crt")
@@ -410,7 +415,18 @@ def main():
     parser.add_argument("--jobs", type=int, default=5)
     parser.add_argument("--deliveries", help="comma-free list separated by ;", default=";".join(DELIVERIES))
     parser.add_argument("--keep", action="store_true")
-    args = parser.parse_args()
+    class Args(argparse.Namespace):
+        bot: Path
+        label: str
+        source: Path
+        work: Path
+        out: Path
+        rounds: int
+        jobs: int
+        deliveries: str
+        keep: bool
+
+    args = parser.parse_args(namespace=Args())
 
     args.work.mkdir(parents=True, exist_ok=True)
     sockets = Path(tempfile.mkdtemp(prefix="x3464-"))  # socket paths have a 107 byte limit
@@ -421,7 +437,7 @@ def main():
         certificates(args.work)
         jobs = [(d, r) for r in range(1, args.rounds + 1) for d in args.deliveries.split(";")]
 
-        def one(job):
+        def one(job: tuple[str, int]) -> Payload:
             delivery, round_number = job
             slug = re.sub(r"\W+", "_", f"run {args.label} {delivery} {round_number}")
             work = args.work / slug
@@ -435,7 +451,7 @@ def main():
             done = subprocess.run(["unshare", "-Urnm", sys.executable, __file__, "--inside", str(work / "spec.json")],
                                   capture_output=True, text=True)
             result = work / "result.json"
-            outcome = json.loads(result.read_text()) if result.exists() else {"error": done.stderr[-2000:]}
+            outcome = fields(expect_object(parse_json(result.read_text()))) if result.exists() else {"error": done.stderr[-2000:]}
             print(f"{args.label}: {delivery} (round {round_number}): {outcome.get('error') or outcome.get('exits') or 'ok'}", flush=True)
             return {"delivery": delivery, "round": round_number, **outcome}
 
