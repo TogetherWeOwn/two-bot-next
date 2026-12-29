@@ -142,6 +142,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'member_badges', 'table'),
     ('public', 'lobby_beacons', 'table'),
     ('public', 'member_beacon_opt_outs', 'table'),
+    ('public', 'leaderboard_hide_revision', 'table'),
     ('public', 'leaderboard_hides', 'table'),
     ('public', 'member_leaderboard_opt_outs', 'legacy_view'),
     ('public', 'admin_api_tokens', 'table'),
@@ -175,6 +176,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'ticket_transcript_keep_promise()', 'function'),
     ('public', 'guild_settings_assign_version()', 'function'),
     ('public', 'guild_settings_advance_revision()', 'function'),
+    ('public', 'leaderboard_hides_advance_revision()', 'function'),
     ('public', 'guild_settings_audit_append_only()', 'function'),
     ('web_v1', 'contract_meta', 'view'),
     ('web_v1', 'live_counts', 'view'),
@@ -193,6 +195,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('web_v1', 'guild_game_activity', 'view'),
     ('web_v1', 'leaderboard_hidden_members', 'view'),
     ('web_v1', 'leaderboard_visibility', 'view'),
+    ('web_v1', 'leaderboard_hide_revision', 'view'),
     ('web_v1', '_ts(text)', 'function'),
     ('web_v1', '_iso(timestamp with time zone)', 'function'),
     ('web_v1', '_json(text)', 'function')

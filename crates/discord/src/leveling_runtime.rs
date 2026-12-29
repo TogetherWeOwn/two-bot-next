@@ -1018,6 +1018,86 @@ impl LevelingRuntime {
         }
     }
 
+    /// Maximum retries when leaderboard hide state changes while confirming
+    /// consistency between the bot snapshot and the website's live list.
+    const MAX_VISIBILITY_CONSISTENCY_ATTEMPTS: usize = 3;
+
+    async fn read_consistent_board(
+        &self,
+        guild: &str,
+        read: &PendingRead,
+        at_ms: i64,
+        seeding_visible: bool,
+    ) -> Result<String, LevelingStoreError> {
+        if matches!(read, PendingRead::Leaderboard { sparks: true, .. }) && !seeding_visible {
+            return Ok("The Rooms Sparked board is unavailable.".to_owned());
+        }
+        let Some(website) = &self.website else {
+            return Err(LevelingStoreError::VisibilityUnknown);
+        };
+        for _ in 0..Self::MAX_VISIBILITY_CONSISTENCY_ATTEMPTS {
+            let (rendered, stamp) = match read {
+                PendingRead::Rank {
+                    viewer_id,
+                    member_id,
+                    display_name,
+                } => {
+                    let (rank, stamp) = leveling_store::visible_rank_stamped(
+                        &self.pool, guild, viewer_id, member_id, at_ms,
+                    )
+                    .await?;
+                    let content = if let Some((xp, rank, count, progress)) = rank {
+                        let mut content =
+                            rank_text(display_name, level_for_xp(xp), rank, count, xp);
+                        if seeding_visible {
+                            progress.append_to(&mut content);
+                        }
+                        content
+                    } else {
+                        "This member's rank is private.".to_owned()
+                    };
+                    (content, stamp)
+                }
+                PendingRead::Leaderboard {
+                    season,
+                    sparks: true,
+                } => {
+                    let (entries, stamp) = leveling_store::seasonal_sparks_stamped(
+                        &self.pool,
+                        guild,
+                        season,
+                        LEADERBOARD_DEFAULT_LIMIT,
+                    )
+                    .await?;
+                    (sparks_leaderboard_reply(&entries, season).content, stamp)
+                }
+                PendingRead::Leaderboard {
+                    season,
+                    sparks: false,
+                } => {
+                    let (entries, stamp) = leveling_store::seasonal_leaderboard_stamped(
+                        &self.pool,
+                        guild,
+                        season,
+                        LEADERBOARD_DEFAULT_LIMIT,
+                    )
+                    .await?;
+                    (
+                        leaderboard_reply_for_season(&entries, season).content,
+                        stamp,
+                    )
+                }
+            };
+            let Some(confirmed) = website.confirmed_list().await else {
+                return Err(LevelingStoreError::VisibilityUnknown);
+            };
+            if leveling_store::visibility_unchanged(&self.pool, guild, &stamp, &confirmed).await? {
+                return Ok(rendered);
+            }
+        }
+        Err(LevelingStoreError::VisibilityUnknown)
+    }
+
     /// Execute only the shared router's accepted leveling handler. The guild
     /// fence is repeated here before any store read or Discord callback.
     pub async fn handle_interaction(
@@ -1128,60 +1208,12 @@ impl LevelingRuntime {
                     .as_deref(),
                 std::env::var("TWO_RETENTION_MODE").ok().as_deref(),
             );
-        // Ask first, then read. The read refuses unless it sees that same list,
-        // so every hide the website just vouched for is applied.
-        let confirmed = match &self.website {
-            Some(website) => website.confirmed_list().await,
-            None => None,
-        };
-        let confirmed = confirmed.as_deref();
-        let content = match read {
-            PendingRead::Rank {
-                viewer_id,
-                member_id,
-                display_name,
-            } => leveling_store::visible_rank(
-                &self.pool, &guild, &viewer_id, &member_id, at_ms, confirmed,
-            )
-            .await
-            .map(|rank| {
-                let Some((xp, rank, count, progress)) = rank else {
-                    return "This member's rank is private.".to_owned();
-                };
-                let mut content = rank_text(&display_name, level_for_xp(xp), rank, count, xp);
-                if seeding_visible {
-                    progress.append_to(&mut content);
-                }
-                content
-            }),
-            PendingRead::Leaderboard { sparks: true, .. } if !seeding_visible => {
-                Ok("The Rooms Sparked board is unavailable.".to_owned())
-            }
-            PendingRead::Leaderboard {
-                season,
-                sparks: true,
-            } => leveling_store::seasonal_sparks(
-                &self.pool,
-                &guild,
-                &season,
-                LEADERBOARD_DEFAULT_LIMIT,
-                confirmed,
-            )
-            .await
-            .map(|entries| sparks_leaderboard_reply(&entries, &season).content),
-            PendingRead::Leaderboard {
-                season,
-                sparks: false,
-            } => leveling_store::seasonal_leaderboard(
-                &self.pool,
-                &guild,
-                &season,
-                LEADERBOARD_DEFAULT_LIMIT,
-                confirmed,
-            )
-            .await
-            .map(|entries| leaderboard_reply_for_season(&entries, &season).content),
-        };
+        // Snapshot first, ask the website to vouch for its live choices, then
+        // verify the bot's hide revision and synced list did not move in between.
+        // Any concurrent hide switch triggers a retry; repeated drift fails closed.
+        let content = self
+            .read_consistent_board(&guild, &read, at_ms, seeding_visible)
+            .await;
         let application_id = interaction.application_id.get();
         match content {
             Ok(content) => {

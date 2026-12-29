@@ -523,5 +523,14 @@ SELECT cm.guild_id,
 FROM web_v1.contract_meta cm
 JOIN web_contract_meta meta ON meta.singleton;
 
+-- Monotonic hide revision fence (requires cutover migration 0520). Separate
+-- view so earlier migrations that replace leaderboard_visibility keep its
+-- four-column shape.
+CREATE OR REPLACE VIEW web_v1.leaderboard_hide_revision
+WITH (security_barrier = true) AS
+SELECT rev.revision AS hides_revision
+FROM leaderboard_hide_revision rev
+WHERE rev.singleton;
+
 UPDATE web_contract_meta SET contract_version = '1.4'
  WHERE singleton AND contract_version = '1.3';

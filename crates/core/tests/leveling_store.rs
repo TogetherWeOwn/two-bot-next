@@ -680,6 +680,117 @@ async fn an_outdated_list_landing_mid_read_shows_nobody_it_would_unhide(
 }
 
 #[tokio::test]
+async fn stamped_visibility_detects_every_hide_source_and_contract_change(
+) -> Result<(), two_bot_core::LevelingStoreError> {
+    let fixture = database().await;
+    let pool = fixture.pool();
+    let guild = GUILD.parse().unwrap();
+    let clock = OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let at_ms = clock;
+    for statement in [
+        "INSERT INTO member_levels (guild_id, member_id, xp, message_xp, voice_xp, imported_xp, updated_at)
+         VALUES ($1, $2, 900, 900, 0, 0, now()), ($1, $3, 400, 400, 0, 0, now())",
+        "INSERT INTO member_season_xp (guild_id, season_id, member_id, seasonal_xp, updated_at)
+         VALUES ($1, '2026-Q4', $2, 900, now()), ($1, '2026-Q4', $3, 400, now())",
+        "INSERT INTO voice_seeding_daily
+           (guild_id, member_id, utc_day, season_id, eligible_solo_seconds, qualified_starter_day, sparks_started)
+         VALUES ($1, $2, '2026-12-01', '2026-Q4', 900, true, 2),
+                ($1, $3, '2026-12-01', '2026-Q4', 900, true, 1)",
+    ] {
+        sqlx::query(statement)
+            .bind(GUILD)
+            .bind(A)
+            .bind(B)
+            .execute(pool)
+            .await?;
+    }
+    let synced_ms = clock - 5_000;
+    assert_eq!(
+        replace_web_hides(pool, guild, synced_ms, &[]).await?,
+        WebHides::Applied
+    );
+    let confirmed = two_bot_core::format_iso_millis(synced_ms);
+
+    let (board, s0) = store::seasonal_leaderboard_stamped(pool, GUILD, "2026-Q4", 10).await?;
+    assert_eq!(board.len(), 2);
+    assert!(store::visibility_unchanged(pool, GUILD, &s0, &confirmed).await?);
+    assert!(!store::visibility_unchanged(pool, GUILD, &s0, "").await?);
+    assert!(!store::visibility_unchanged(pool, GUILD, &s0, "not-a-timestamp").await?);
+
+    // Discord hide -> unchanged is false.
+    set_leaderboard_opt_out(pool, guild, A.parse().unwrap(), HideSource::Discord, true).await?;
+    assert!(!store::visibility_unchanged(pool, GUILD, &s0, &confirmed).await?);
+
+    // Repeated switch (Discord -> Web -> Discord) advances revision every time.
+    let (sparks, s1) = store::seasonal_sparks_stamped(pool, GUILD, "2026-Q4", 10).await?;
+    assert_eq!(sparks.len(), 1);
+    assert_eq!(sparks[0].0, B);
+    assert!(s1.hides_revision > s0.hides_revision);
+    assert!(store::visibility_unchanged(pool, GUILD, &s1, &confirmed).await?);
+
+    sqlx::query("DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2")
+        .bind(GUILD)
+        .bind(A)
+        .execute(pool)
+        .await?;
+    let (_, s2) = store::visible_rank_stamped(pool, GUILD, B, A, at_ms).await?;
+    assert!(s2.hides_revision > s1.hides_revision);
+    assert!(!store::visibility_unchanged(pool, GUILD, &s1, &confirmed).await?);
+
+    // privacy_opt_outs and member_exclusions also bump revision.
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD)
+        .bind(A)
+        .execute(pool)
+        .await?;
+    assert!(!store::visibility_unchanged(pool, GUILD, &s2, &confirmed).await?);
+    let (_, s3) = store::visible_rank_stamped(pool, GUILD, A, A, at_ms).await?;
+    assert!(s3.hides_revision > s2.hides_revision);
+    sqlx::query(
+        "INSERT INTO member_exclusions (guild_id, member_id, reason, updated_at)
+         VALUES ($1, $2, 'raid', '2026-12-01T00:00:00Z')",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .execute(pool)
+    .await?;
+    assert!(!store::visibility_unchanged(pool, GUILD, &s3, &confirmed).await?);
+
+    // Web sync timestamp change invalidates prior stamp even with identical confirmed timestamp.
+    let (_, s4) = store::seasonal_leaderboard_stamped(pool, GUILD, "2026-Q4", 10).await?;
+    assert_eq!(
+        replace_web_hides(pool, guild, synced_ms + 1_000, &[A.to_owned()]).await?,
+        WebHides::Applied
+    );
+    assert!(!store::visibility_unchanged(pool, GUILD, &s4, &confirmed).await?);
+
+    // Clearing support confirmation or purging guild fails closed.
+    let (_, s5) = store::seasonal_leaderboard_stamped(pool, GUILD, "2026-Q4", 10).await?;
+    let confirmed_new = two_bot_core::format_iso_millis(synced_ms + 1_000);
+    assert!(store::visibility_unchanged(pool, GUILD, &s5, &confirmed_new).await?);
+    sqlx::query("UPDATE web_contract_meta SET support_hides_confirmed_at = NULL WHERE singleton")
+        .execute(pool)
+        .await?;
+    assert!(!store::visibility_unchanged(pool, GUILD, &s5, &confirmed_new).await?);
+    assert!(matches!(
+        store::seasonal_leaderboard_stamped(pool, GUILD, "2026-Q4", 10).await,
+        Err(two_bot_core::LevelingStoreError::VisibilityUnknown)
+    ));
+    sqlx::query(
+        "UPDATE web_contract_meta
+         SET support_hides_confirmed_at = now(), purged_guild_ids = ARRAY[$1]
+         WHERE singleton",
+    )
+    .bind(GUILD)
+    .execute(pool)
+    .await?;
+    assert!(!store::visibility_unchanged(pool, GUILD, &s5, &confirmed_new).await?);
+
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+#[tokio::test]
 async fn awards_and_retention_cleanup_never_deadlock(
 ) -> Result<(), two_bot_core::LevelingStoreError> {
     let fixture = database().await;

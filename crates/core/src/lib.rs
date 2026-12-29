@@ -370,7 +370,8 @@ pub use leveling_store::{
     award_message as award_leveling_message, award_voice as award_leveling_voice,
     current_award as current_leveling_award, leaderboard as leveling_leaderboard,
     profile as leveling_profile, replace_role_rewards as replace_leveling_role_rewards,
-    role_rewards as leveling_role_rewards, LevelingStoreError,
+    role_rewards as leveling_role_rewards, seasonal_leaderboard_stamped, seasonal_sparks_stamped,
+    visibility_unchanged, visible_rank_stamped, LevelingStoreError, VisibilityStamp,
 };
 pub use lfg::{
     adjudicate_signup, close_reply, created_reply, iso_millis_utc, leave_reply, lfg_content,

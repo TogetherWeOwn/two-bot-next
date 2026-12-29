@@ -585,6 +585,10 @@
       "sha256": "fd12ea5c9cf84a17f95c49b8561bd4a10960019ca9a8eca04805a31cb1932c25",
       "justification": "Record that a gateway ran on this database since restore or rollback import so session clearing cannot drop repeat-privacy refusal evidence (#3718); additive table ignored by older builds, granted to runtime and read-only roles."
     },
+    "crates/cutover/migrations/0520_leaderboard_hide_revision.sql": {
+      "sha256": "54d0792a4e2b40e41a3146439adf459b716041c9dde8c1534c07cbb047677c1c",
+      "justification": "Add a singleton leaderboard_hide_revision counter maintained by deferred commit-time constraint triggers on all four hide/contract tables and exposed via web_v1.leaderboard_hide_revision so cross-database board and rank reads detect concurrent hide switches and retry or withhold."
+    },
     "crates/store/migrations/0400_initial.sql": {
       "sha256": "49c7136827484e0625cad889208a03e48026acb854282de3a0a9c5aa4d951b00",
       "justification": "Add unpublished S6 funnel foundation for TOG-9811 under an unused workspace number; preserve proposed SQL bytes."

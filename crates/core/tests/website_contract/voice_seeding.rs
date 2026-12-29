@@ -80,6 +80,44 @@ async fn both_member_projections_filter_bots_exclusions_and_opt_outs() {
     let state: (bool, Option<String>, bool) = sqlx::query_as(known).fetch_one(pool).await.unwrap();
     let list = "2026-12-20T00:00:00.000000Z".to_owned();
     assert_eq!(state, (true, Some(list), true));
+    let rev = "SELECT hides_revision FROM web_v1.leaderboard_hide_revision";
+    let r0: i64 = sqlx::query_scalar(rev).fetch_one(pool).await.unwrap();
+    assert!(r0 > 0);
+    // Changes through the legacy view and all four underlying tables advance hides_revision.
+    sqlx::query(
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source) VALUES ('1', '104', 'discord')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let r_discord: i64 = sqlx::query_scalar(rev).fetch_one(pool).await.unwrap();
+    assert!(r_discord > r0, "{r_discord} must exceed {r0}");
+    sqlx::query("DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2")
+        .bind("1")
+        .bind("104")
+        .execute(pool)
+        .await
+        .unwrap();
+    let r1: i64 = sqlx::query_scalar(rev).fetch_one(pool).await.unwrap();
+    assert!(r1 > r_discord, "{r1} must exceed {r_discord}");
+    sqlx::query("DELETE FROM privacy_opt_outs WHERE guild_id = '1' AND member_id = '103'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let r2: i64 = sqlx::query_scalar(rev).fetch_one(pool).await.unwrap();
+    assert!(r2 > r1, "{r2} must exceed {r1}");
+    sqlx::query("DELETE FROM member_exclusions WHERE guild_id = '1' AND member_id = '102'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let r3: i64 = sqlx::query_scalar(rev).fetch_one(pool).await.unwrap();
+    assert!(r3 > r2, "{r3} must exceed {r2}");
+    sqlx::query("UPDATE web_contract_meta SET web_hides_synced_at = now() WHERE singleton")
+        .execute(pool)
+        .await
+        .unwrap();
+    let r4: i64 = sqlx::query_scalar(rev).fetch_one(pool).await.unwrap();
+    assert!(r4 > r3, "{r4} must exceed {r3}");
     fixture.close().await.unwrap();
 }
 

@@ -1119,6 +1119,89 @@ macro_rules! shown_on_boards {
     };
 }
 
+/// Monotonic stamp captured with a board or rank snapshot so a caller can
+/// prove no hide source or web-sync contract row committed before the website
+/// confirmed its live list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibilityStamp {
+    pub web_list: String,
+    pub hides_revision: i64,
+}
+
+/// Open the one snapshot a board read runs in, or refuse unless every source of
+/// hides is known there, returning its `web_list` timestamp and monotonic
+/// `hides_revision`.
+async fn open_consistent_visibility(
+    pool: &PgPool,
+    guild_id: &str,
+) -> Result<(Transaction<'static, Postgres>, VisibilityStamp), LevelingStoreError> {
+    let mut snapshot = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT to_char(m.web_hides_synced_at AT TIME ZONE 'UTC',
+                        'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                r.revision
+         FROM web_contract_meta m
+         JOIN leaderboard_hide_revision r ON r.singleton
+         WHERE m.singleton AND COALESCE(m.guild_id, $1) = $1
+           AND m.hides_guild_id = $1 AND $1 <> ALL (m.purged_guild_ids)
+           AND m.web_hides_synced_at IS NOT NULL
+           AND m.support_hides_confirmed_at IS NOT NULL",
+    )
+    .bind(guild_id)
+    .fetch_optional(&mut *snapshot)
+    .await?;
+    let Some((web_list, hides_revision)) = row else {
+        return Err(LevelingStoreError::VisibilityUnknown);
+    };
+    Ok((
+        snapshot,
+        VisibilityStamp {
+            web_list,
+            hides_revision,
+        },
+    ))
+}
+
+/// True only when coverage is still confirmed, not purged, `revision` equals
+/// `stamp.hides_revision`, and `web_hides_synced_at` equals both
+/// `stamp.web_list` and `confirmed_list` (as PostgreSQL `timestamptz`, so
+/// `.000Z` and `.000000Z` match). Malformed timestamps return `Ok(false)`.
+pub async fn visibility_unchanged(
+    pool: &PgPool,
+    guild_id: &str,
+    stamp: &VisibilityStamp,
+    confirmed_list: &str,
+) -> Result<bool, LevelingStoreError> {
+    if confirmed_list.is_empty() {
+        return Ok(false);
+    }
+    let result: Result<bool, sqlx::Error> = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM web_contract_meta m
+             JOIN leaderboard_hide_revision r ON r.singleton
+             WHERE m.singleton AND COALESCE(m.guild_id, $1) = $1
+               AND m.hides_guild_id = $1 AND $1 <> ALL (m.purged_guild_ids)
+               AND m.support_hides_confirmed_at IS NOT NULL
+               AND m.web_hides_synced_at = $2::text::timestamptz
+               AND m.web_hides_synced_at = $3::text::timestamptz
+               AND r.revision = $4
+         )",
+    )
+    .bind(guild_id)
+    .bind(&stamp.web_list)
+    .bind(confirmed_list)
+    .bind(stamp.hides_revision)
+    .fetch_one(pool)
+    .await;
+    match result {
+        Ok(unchanged) => Ok(unchanged),
+        Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("22007") => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Open the one snapshot a board read runs in, or refuse unless every source of
 /// hides is known there. `confirmed_list` is the list the website just said
 /// matches its members' choices, and it must be the list stored here. Staff must
@@ -1153,22 +1236,13 @@ async fn known_visibility(
     }
 }
 
-/// Read the command's lifetime rank and seeding line. Anyone else gets `None`
-/// for a member hidden by any source. Members looking themselves up get their
-/// XP and the rank they would have under any of the four hides, and count
-/// themselves; hidden members disappear from everyone else's rank and count.
-/// An analytics opt-out still drops the member's seeding line, as its data is deleted.
-/// A point lookup supplies the target XP while one pass counts visible members
-/// and the subset that ranks ahead of the target.
-pub async fn visible_rank(
-    pool: &PgPool,
+async fn visible_rank_in(
+    snapshot: &mut Transaction<'static, Postgres>,
     guild_id: &str,
     viewer_id: &str,
     member_id: &str,
     at_ms: i64,
-    confirmed_list: Option<&str>,
 ) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
-    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
     let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(concat!(
         "WITH visibility AS (
              SELECT NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
@@ -1201,7 +1275,7 @@ pub async fn visible_rank(
     .bind(member_id)
     .bind(format_iso_millis(at_ms))
     .bind(viewer_id == member_id)
-    .fetch_optional(&mut *snapshot)
+    .fetch_optional(&mut **snapshot)
     .await?;
     Ok(row.map(|(xp, rank, count, sparks, streak, badge)| {
         (
@@ -1215,6 +1289,45 @@ pub async fn visible_rank(
             },
         )
     }))
+}
+
+/// Read the command's lifetime rank and seeding line. Anyone else gets `None`
+/// for a member hidden by any source. Members looking themselves up get their
+/// XP and the rank they would have under any of the four hides, and count
+/// themselves; hidden members disappear from everyone else's rank and count.
+/// An analytics opt-out still drops the member's seeding line, as its data is deleted.
+/// A point lookup supplies the target XP while one pass counts visible members
+/// and the subset that ranks ahead of the target.
+pub async fn visible_rank(
+    pool: &PgPool,
+    guild_id: &str,
+    viewer_id: &str,
+    member_id: &str,
+    at_ms: i64,
+    confirmed_list: Option<&str>,
+) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
+    visible_rank_in(&mut snapshot, guild_id, viewer_id, member_id, at_ms).await
+}
+
+/// Read lifetime rank and seeding line together with the snapshot's
+/// [`VisibilityStamp`] for cross-database confirmation checks.
+pub async fn visible_rank_stamped(
+    pool: &PgPool,
+    guild_id: &str,
+    viewer_id: &str,
+    member_id: &str,
+    at_ms: i64,
+) -> Result<
+    (
+        Option<(u64, Option<u64>, u64, VoiceSeedingRank)>,
+        VisibilityStamp,
+    ),
+    LevelingStoreError,
+> {
+    let (mut snapshot, stamp) = open_consistent_visibility(pool, guild_id).await?;
+    let rank = visible_rank_in(&mut snapshot, guild_id, viewer_id, member_id, at_ms).await?;
+    Ok((rank, stamp))
 }
 
 /// Leaderboard page (legacy `leaderboard`): XP descending, member id
@@ -1248,21 +1361,12 @@ pub async fn leaderboard(
         .collect())
 }
 
-/// Seasonal leaderboard page (AC3): `seasonal_xp` descending, member id
-/// ascending, 1-based page ranks, scoped to one `(guild_id, season_id)`.
-/// The limit clamps to 1–25 ([`clamp_leaderboard_limit`]), matching the
-/// legacy page shape. An empty season returns an empty page; callers must
-/// render the honest empty seasonal reply and never fall back to lifetime
-/// totals. Each entry's `xp` and `level` derive from `seasonal_xp`, exactly
-/// as [`leaderboard`] derives both from the XP column it reads.
-pub async fn seasonal_leaderboard(
-    pool: &PgPool,
+async fn seasonal_leaderboard_in(
+    snapshot: &mut Transaction<'static, Postgres>,
     guild_id: &str,
     season_id: &str,
     limit: u64,
-    confirmed_list: Option<&str>,
 ) -> Result<Vec<LeaderboardEntry>, LevelingStoreError> {
-    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
     let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
         "SELECT xp.member_id, xp.seasonal_xp FROM member_season_xp xp
          WHERE xp.guild_id = $1 AND xp.season_id = $2 AND ",
@@ -1272,7 +1376,7 @@ pub async fn seasonal_leaderboard(
     .bind(guild_id)
     .bind(season_id)
     .bind(clamp_leaderboard_limit(limit) as i64)
-    .fetch_all(&mut *snapshot)
+    .fetch_all(&mut **snapshot)
     .await?;
     Ok(rows
         .into_iter()
@@ -1289,15 +1393,42 @@ pub async fn seasonal_leaderboard(
         .collect())
 }
 
-/// Sum starter credits across the season before ranking visible members.
-pub async fn seasonal_sparks(
+/// Seasonal leaderboard page (AC3): `seasonal_xp` descending, member id
+/// ascending, 1-based page ranks, scoped to one `(guild_id, season_id)`.
+/// The limit clamps to 1–25 ([`clamp_leaderboard_limit`]), matching the
+/// legacy page shape. An empty season returns an empty page; callers must
+/// render the honest empty seasonal reply and never fall back to lifetime
+/// totals. Each entry's `xp` and `level` derive from `seasonal_xp`, exactly
+/// as [`leaderboard`] derives both from the XP column it reads.
+pub async fn seasonal_leaderboard(
     pool: &PgPool,
+    guild_id: &str,
+    season_id: &str,
+    limit: u64,
+    confirmed_list: Option<&str>,
+) -> Result<Vec<LeaderboardEntry>, LevelingStoreError> {
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
+    seasonal_leaderboard_in(&mut snapshot, guild_id, season_id, limit).await
+}
+
+/// Read a seasonal leaderboard page together with its [`VisibilityStamp`].
+pub async fn seasonal_leaderboard_stamped(
+    pool: &PgPool,
+    guild_id: &str,
+    season_id: &str,
+    limit: u64,
+) -> Result<(Vec<LeaderboardEntry>, VisibilityStamp), LevelingStoreError> {
+    let (mut snapshot, stamp) = open_consistent_visibility(pool, guild_id).await?;
+    let entries = seasonal_leaderboard_in(&mut snapshot, guild_id, season_id, limit).await?;
+    Ok((entries, stamp))
+}
+
+async fn seasonal_sparks_in(
+    snapshot: &mut Transaction<'static, Postgres>,
     guild_id: &str,
     season: &str,
     limit: u64,
-    confirmed_list: Option<&str>,
 ) -> Result<Vec<(String, i64)>, LevelingStoreError> {
-    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
     Ok(sqlx::query_as(concat!(
         "SELECT d.member_id, SUM(d.sparks_started) AS sparks FROM voice_seeding_daily d
          WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0 AND ",
@@ -1310,8 +1441,32 @@ pub async fn seasonal_sparks(
     .bind(guild_id)
     .bind(season)
     .bind(clamp_leaderboard_limit(limit) as i64)
-    .fetch_all(&mut *snapshot)
+    .fetch_all(&mut **snapshot)
     .await?)
+}
+
+/// Sum starter credits across the season before ranking visible members.
+pub async fn seasonal_sparks(
+    pool: &PgPool,
+    guild_id: &str,
+    season: &str,
+    limit: u64,
+    confirmed_list: Option<&str>,
+) -> Result<Vec<(String, i64)>, LevelingStoreError> {
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
+    seasonal_sparks_in(&mut snapshot, guild_id, season, limit).await
+}
+
+/// Read seasonal Rooms Sparked leaders together with their [`VisibilityStamp`].
+pub async fn seasonal_sparks_stamped(
+    pool: &PgPool,
+    guild_id: &str,
+    season: &str,
+    limit: u64,
+) -> Result<(Vec<(String, i64)>, VisibilityStamp), LevelingStoreError> {
+    let (mut snapshot, stamp) = open_consistent_visibility(pool, guild_id).await?;
+    let entries = seasonal_sparks_in(&mut snapshot, guild_id, season, limit).await?;
+    Ok((entries, stamp))
 }
 
 /// Stored reward ladder, ascending by level (legacy `roleRewards`).

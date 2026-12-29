@@ -57,6 +57,7 @@ public.internal_nonces r: burned_at timestamp with time zone not null, expires_a
 public.invite_campaigns r: created_at timestamp with time zone not null, disabled_at timestamp with time zone, invite_code text not null, label text not null, slug text not null
 public.invite_snapshots r: channel_id text, code text not null, guild_id text not null #1, inviter_id text, updated_at timestamp with time zone not null, uses integer not null
 public.join_risk_flags r: account_created_at text not null, bulk_join_window boolean not null, created_at text not null, event_id text not null #1, flagged boolean not null, guild_id text not null #2, joined_at text not null, member_id text not null, reasons_json text not null, score integer not null, source text not null
+public.leaderboard_hide_revision r: revision bigint not null, singleton boolean not null
 public.leaderboard_hides r: guild_id text not null #1, member_id text not null, opted_out_at timestamp with time zone not null, source text not null
 public.level_import_runs r: duplicate_rows integer not null, guild_id text not null #2, id bigint not null #1, imported_at timestamp with time zone not null, inserted integer not null, source text not null, source_rows integer not null, total_imported_xp bigint not null, unchanged integer not null, unique_members integer not null, updated integer not null
 public.level_role_rewards r: guild_id text not null #1, level integer not null, role_id text not null

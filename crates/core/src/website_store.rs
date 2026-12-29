@@ -37,7 +37,7 @@ pub const WEB_CONTRACT_VERSION: &str = "1.4";
 
 /// Every view in the contract, in `sql/web_v1.sql` order. The website reads
 /// exactly these; a view added here needs a `web_v1` edit, not a migration.
-pub const WEB_CONTRACT_VIEWS: [&str; 17] = [
+pub const WEB_CONTRACT_VIEWS: [&str; 18] = [
     "contract_meta",
     "live_counts",
     "rank_counts",
@@ -55,6 +55,7 @@ pub const WEB_CONTRACT_VIEWS: [&str; 17] = [
     "guild_game_activity",
     "leaderboard_hidden_members",
     "leaderboard_visibility",
+    "leaderboard_hide_revision",
 ];
 
 /// The `web_v1` contract DDL. `include_str!` (not a runtime file read) so the
