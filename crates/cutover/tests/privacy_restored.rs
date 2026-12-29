@@ -1,6 +1,7 @@
 //! What the operator repeats after a restore, with the real archive, export and
 //! import. Each story says what a member did before the backup and after it.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,7 +15,11 @@ use two_bot_cutover::gateway_session::GatewaySessionStore;
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_cutover::privacy::restored::{repeat_after_restore, RepeatError, Repeated};
 use two_bot_cutover::privacy::{is_opted_out, opt_back_in, opt_out_member};
-use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
+use two_bot_cutover::retention::{
+    cancel_guild_purge, fulfill_user_deletion, handle_guild_delete, request_user_deletion,
+    run_retention, run_retention_with_membership, RetentionMode, V12Cutover, Whereabouts,
+};
+use two_bot_cutover::retention_unqueued::tables_by_server;
 use two_bot_cutover::rollback_delta::export_delta;
 use two_bot_cutover::rollback_import::{apply_import, parse_import};
 use two_bot_testsupport::TestDatabase;
@@ -149,6 +154,7 @@ const TO_REPEAT: Repeated = Repeated {
     opt_outs: 3,
     opt_ins: 1,
     deletions: 3,
+    servers: 0,
     operator_erasures: 1,
 };
 
@@ -594,13 +600,15 @@ async fn a_repeated_opt_out_keeps_what_an_older_one_kept() {
     previous.does(TODAY, OptsOut).await;
     restored.bring_back(&archive).await;
 
-    let opt_outs = |opt_outs| Repeated {
-        opt_outs,
-        ..Default::default()
-    };
-    for due in [3, 0] {
+    // Nobody is left on record there, so the server counts as left until Discord names it.
+    for (opt_outs, servers) in [(3, 1), (0, 0)] {
         let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
-        assert_eq!(repeated.unwrap(), opt_outs(due));
+        let expected = Repeated {
+            opt_outs,
+            servers,
+            ..Default::default()
+        };
+        assert_eq!(repeated.unwrap(), expected);
         let earned: Vec<String> =
             sqlx::query_scalar("SELECT member_id FROM member_levels ORDER BY 1")
                 .fetch_all(restored.pool())
@@ -740,10 +748,11 @@ async fn a_choice_made_after_the_gateway_started_stays() {
         previous.does(member, OptsOut).await;
         restored.bring_back(&archive).await;
         // The gateway has not started yet, so a second run is fine.
-        for opt_outs in [1, 0] {
+        for due in [1, 0] {
             let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
             let expected = Repeated {
-                opt_outs,
+                opt_outs: due,
+                servers: due,
                 ..Default::default()
             };
             assert_eq!(repeated.unwrap(), expected);
@@ -911,5 +920,475 @@ async fn an_older_database_needs_the_empty_import_first() {
         }
         older.close().await;
         newer.close().await;
+    }
+}
+
+/// What is on record about each server, and since when its purge is queued.
+async fn servers(database: &Database) -> Vec<(String, bool)> {
+    sqlx::query_as(
+        "SELECT guild_id, EXISTS (SELECT FROM retention_guild_purge_queue AS queue
+                                  WHERE queue.guild_id = events.guild_id)
+         FROM events GROUP BY guild_id ORDER BY guild_id",
+    )
+    .fetch_all(database.pool())
+    .await
+    .unwrap()
+}
+
+/// The next retention run finishes the purge. A server that the bot is back in keeps its
+/// data, and so does one that never left.
+#[tokio::test]
+async fn a_restored_database_gets_the_purges_of_servers() {
+    const FINISHED: &str = "1773000000000000003";
+    const QUEUED: &str = "1773000000000000004";
+    const BACK: &str = "1773000000000000005";
+    let member = SETTLED[0].member;
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    for guild in [GUILD, FINISHED, QUEUED, BACK] {
+        previous.joins(guild, member).await;
+    }
+    let archive = Archive::of(&previous).await;
+    for guild in [FINISHED, BACK] {
+        handle_guild_delete(previous.pool(), guild, None)
+            .await
+            .unwrap();
+    }
+    run_retention(previous.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    previous.joins(BACK, member).await;
+    handle_guild_delete(previous.pool(), QUEUED, None)
+        .await
+        .unwrap();
+    restored.bring_back(&archive).await;
+
+    let repeat = |mode| repeat_after_restore(&restored.db, &previous.db, mode);
+    let queued = |guild: &str, purge| (guild.to_owned(), purge);
+    assert_eq!(repeat(ErasureMode::DryRun).await.unwrap().servers, 2);
+    assert!(servers(&restored).await.iter().all(|(_, purge)| !purge));
+    assert_eq!(repeat(EXECUTE).await.unwrap().servers, 2);
+    let expected = [
+        queued(GUILD, false),
+        queued(FINISHED, true),
+        queued(QUEUED, true),
+        queued(BACK, false),
+    ];
+    assert_eq!(servers(&restored).await, expected);
+    assert_eq!(repeat(EXECUTE).await.unwrap(), Repeated::default());
+    let purge = "SELECT enqueued_at::text FROM retention_guild_purge_queue
+                 WHERE guild_id = $1";
+    let mut purges = Vec::new();
+    for database in [&previous, &restored] {
+        let purge = sqlx::query_scalar::<_, String>(purge).bind(QUEUED);
+        purges.push(purge.fetch_one(database.pool()).await.unwrap());
+    }
+    assert_eq!(purges[0], purges[1], "the deadline stays");
+
+    run_retention(restored.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    let expected = [queued(GUILD, false), queued(BACK, false)];
+    assert_eq!(servers(&restored).await, expected);
+    previous.close().await;
+    restored.close().await;
+}
+
+/// Let the queue refuse every new entry, or take them again.
+async fn close_queue(database: &Database, closed: bool) {
+    sqlx::raw_sql(if closed {
+        "ALTER TABLE retention_guild_purge_queue ADD CONSTRAINT closed CHECK (false) NOT VALID"
+    } else {
+        "ALTER TABLE retention_guild_purge_queue DROP CONSTRAINT closed"
+    })
+    .execute(database.pool())
+    .await
+    .unwrap();
+}
+
+/// The servers whose purge is queued.
+async fn queue(database: &Database) -> Vec<String> {
+    sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue ORDER BY 1")
+        .fetch_all(database.pool())
+        .await
+        .unwrap()
+}
+
+async fn add_capture(database: &Database, guild: &str, key: &str) {
+    sqlx::query(
+        "INSERT INTO event_store (event_type, guild_id, event_time, dedup_key)
+         VALUES ('VOICE_STATE_UPDATE', $1, now(), $2)",
+    )
+    .bind(guild)
+    .bind(key)
+    .execute(database.pool())
+    .await
+    .unwrap();
+}
+
+/// The staff write these, and a purge of the server deletes them.
+async fn add_sticky_message(database: &Database, guild: &str) {
+    sqlx::query(
+        "INSERT INTO sticky_messages
+             (guild_id, channel_id, body, created_by, created_at, updated_by, updated_at)
+         VALUES ($1, '1', 'b', '5', now(), '5', now())",
+    )
+    .bind(guild)
+    .execute(database.pool())
+    .await
+    .unwrap();
+}
+
+/// Whatever an operator writes about a server after its purge says nothing about the bot.
+#[tokio::test]
+async fn a_row_from_after_a_purge_does_not_keep_the_server() {
+    let member = SETTLED[0].member;
+    for later in ["erasure", "capture", "sticky message"] {
+        let (previous, restored) = (Database::new().await, Database::new().await);
+        for database in [&previous, &restored] {
+            database.joins(GUILD, member).await;
+        }
+        handle_guild_delete(previous.pool(), GUILD, None)
+            .await
+            .unwrap();
+        run_retention(previous.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+        match later {
+            "capture" => add_capture(&previous, GUILD, "later").await,
+            "sticky message" => add_sticky_message(&previous, GUILD).await,
+            _ => {
+                erase_member(previous.pool(), GUILD, ERASED, EXECUTE)
+                    .await
+                    .unwrap();
+            }
+        }
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert_eq!(repeated.unwrap().servers, 1, "{later}");
+        run_retention(restored.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+        assert!(restored.joined(GUILD, member).await.is_empty(), "{later}");
+        previous.close().await;
+        restored.close().await;
+    }
+}
+
+/// Repeating what the members asked for deletes the rows that show that a server was left.
+#[tokio::test]
+async fn a_server_is_queued_before_its_members_go() {
+    let member = SETTLED[0].member;
+    for asked in [&[OptsOut][..], &[AsksForDeletion, IsDeleted]] {
+        let (previous, restored) = (Database::new().await, Database::new().await);
+        previous.joins(GUILD, member).await;
+        add_capture(&previous, GUILD, "before").await;
+        restored.bring_back(&Archive::of(&previous).await).await;
+        for step in asked {
+            previous.does(member, *step).await;
+        }
+        handle_guild_delete(previous.pool(), GUILD, None)
+            .await
+            .unwrap();
+        run_retention(previous.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+        add_capture(&previous, GUILD, "later").await;
+
+        // If a server cannot be queued, what shows that it was left has to stay.
+        close_queue(&restored, true).await;
+        let refused = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert!(refused.is_err());
+        assert_eq!(restored.joined(GUILD, member).await.len(), 1);
+        close_queue(&restored, false).await;
+
+        let dry_run = repeat_after_restore(&restored.db, &previous.db, ErasureMode::DryRun).await;
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        let repeated = repeated.unwrap();
+        assert_eq!(repeated.servers, 1);
+        assert_eq!(dry_run.unwrap(), repeated);
+        let again = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert_eq!(again.unwrap(), Repeated::default());
+        run_retention(restored.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+        let captures: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store")
+            .fetch_one(restored.pool())
+            .await
+            .unwrap();
+        assert_eq!(captures, 0);
+        previous.close().await;
+        restored.close().await;
+    }
+}
+
+/// The databases alone cannot tell such a server from one that the bot left.
+#[tokio::test]
+async fn a_server_where_everyone_opted_out_keeps_the_rest() {
+    let member = SETTLED[0].member;
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    previous.joins(GUILD, member).await;
+    add_capture(&previous, GUILD, "before").await;
+    restored.bring_back(&Archive::of(&previous).await).await;
+    previous.does(member, OptsOut).await;
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap().servers, 1);
+
+    let cutover = V12Cutover::default();
+    let execute = RetentionMode::Execute;
+    run_retention_with_membership(restored.pool(), execute, cutover, |servers| Whereabouts {
+        out: HashSet::new(),
+        inside: servers.iter().cloned().collect(),
+    })
+    .await
+    .unwrap();
+    assert!(cancel_guild_purge(restored.pool(), GUILD, None)
+        .await
+        .unwrap());
+    run_retention(restored.pool(), execute).await.unwrap();
+    let captures: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store")
+        .fetch_one(restored.pool())
+        .await
+        .unwrap();
+    assert_eq!(captures, 1);
+    previous.close().await;
+    restored.close().await;
+}
+
+/// Such a server has no members and no events that could show it.
+#[tokio::test]
+async fn a_server_of_which_nothing_is_left_is_queued() {
+    for erased_since in [false, true] {
+        let (previous, restored) = (Database::new().await, Database::new().await);
+        for database in [&previous, &restored] {
+            add_capture(database, GUILD, "before").await;
+        }
+        handle_guild_delete(previous.pool(), GUILD, None)
+            .await
+            .unwrap();
+        run_retention(previous.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+        if erased_since {
+            erase_member(previous.pool(), GUILD, ERASED, EXECUTE)
+                .await
+                .unwrap();
+        }
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert_eq!(repeated.unwrap().servers, 1, "erased since: {erased_since}");
+        assert_eq!(queue(&restored).await, [GUILD]);
+        previous.close().await;
+        restored.close().await;
+    }
+}
+
+/// A server purge keeps completed requests. So the backup has only such a request about
+/// the server, until a later one is repeated.
+#[tokio::test]
+async fn a_repeated_deletion_does_not_outlive_its_server() {
+    let member = SETTLED[0].member;
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    let visit = async || {
+        for step in [Joins, AsksForDeletion, IsDeleted] {
+            previous.does(member, step).await;
+        }
+        handle_guild_delete(previous.pool(), GUILD, None)
+            .await
+            .unwrap();
+        run_retention(previous.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+    };
+    visit().await;
+    restored.bring_back(&Archive::of(&previous).await).await;
+    visit().await;
+    let dry_run = repeat_after_restore(&restored.db, &previous.db, ErasureMode::DryRun).await;
+    assert_eq!(dry_run.unwrap().deletions, 1);
+    // The deletion is done by the time that the server shows. The next run queues it.
+    close_queue(&restored, true).await;
+    let refused = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert!(refused.is_err());
+    close_queue(&restored, false).await;
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap().servers, 1);
+    assert_eq!(queue(&restored).await, [GUILD]);
+    previous.close().await;
+    restored.close().await;
+}
+
+/// The bot came back after the backup, which ends that purge, and left again. The purge
+/// of the first time is long overdue by now, but the one of the second time is not.
+#[tokio::test]
+async fn a_later_removal_replaces_the_one_in_the_backup() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    let since = async |database: &Database| -> String {
+        sqlx::query_scalar(
+            "SELECT enqueued_at::text FROM retention_guild_purge_queue WHERE guild_id = $1",
+        )
+        .bind(GUILD)
+        .fetch_one(database.pool())
+        .await
+        .unwrap()
+    };
+    let leaves = async || {
+        handle_guild_delete(previous.pool(), GUILD, None)
+            .await
+            .unwrap();
+    };
+    previous.joins(GUILD, SETTLED[0].member).await;
+    leaves().await;
+    sqlx::raw_sql(
+        "UPDATE retention_guild_purge_queue SET enqueued_at = enqueued_at - interval '80 hours'",
+    )
+    .execute(previous.pool())
+    .await
+    .unwrap();
+    restored.bring_back(&Archive::of(&previous).await).await;
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap(), Repeated::default(), "the same removal");
+
+    assert!(cancel_guild_purge(previous.pool(), GUILD, None)
+        .await
+        .unwrap());
+    leaves().await;
+    for servers in [1, 0] {
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert_eq!(repeated.unwrap().servers, servers);
+        assert_eq!(since(&restored).await, since(&previous).await);
+    }
+    run_retention(restored.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert!(restored.joined(GUILD, SETTLED[0].member).await.is_empty());
+    let alerts: i64 = sqlx::query_scalar("SELECT count(*) FROM retention_alerts")
+        .fetch_one(restored.pool())
+        .await
+        .unwrap();
+    assert_eq!(alerts, 0);
+    previous.close().await;
+    restored.close().await;
+}
+
+/// Only the bot writes captures, so it was in that server. One in the previous database
+/// can be from after the purge. A sticky message says nothing
+/// about the bot, so that server is not touched.
+#[tokio::test]
+async fn captures_in_the_backup_show_that_the_bot_was_there() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    for database in [&previous, &restored] {
+        add_capture(database, GUILD, "one").await;
+        add_sticky_message(database, OTHER_GUILD).await;
+    }
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap().servers, 1);
+    assert_eq!(queue(&restored).await, [GUILD]);
+    previous.close().await;
+    restored.close().await;
+}
+
+#[tokio::test]
+async fn late_replacements_in_the_same_tables_do_not_hide_a_purge() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    for database in [&previous, &restored] {
+        add_capture(database, GUILD, "before").await;
+        erase_member(database.pool(), OTHER_GUILD, ERASED, EXECUTE)
+            .await
+            .unwrap();
+    }
+    for guild in [GUILD, OTHER_GUILD] {
+        handle_guild_delete(previous.pool(), guild, None)
+            .await
+            .unwrap();
+    }
+    run_retention(previous.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert!(queue(&previous).await.is_empty());
+    add_capture(&previous, GUILD, "later").await;
+    erase_member(previous.pool(), OTHER_GUILD, ERASED, EXECUTE)
+        .await
+        .unwrap();
+
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap().servers, 2);
+    assert_eq!(queue(&restored).await, [GUILD, OTHER_GUILD]);
+    previous.close().await;
+    restored.close().await;
+}
+
+/// Nothing of that server came back, so there is nothing to purge.
+#[tokio::test]
+async fn a_queued_purge_without_restored_rows_is_no_work() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    restored.bring_back(&Archive::of(&previous).await).await;
+    previous.joins(GUILD, SETTLED[0].member).await;
+    handle_guild_delete(previous.pool(), GUILD, None)
+        .await
+        .unwrap();
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap(), Repeated::default());
+    let held = tables_by_server(restored.pool()).await.unwrap();
+    assert!(held.is_empty());
+    previous.close().await;
+    restored.close().await;
+}
+
+/// The database can drop an entry without an error, as a trigger does here.
+#[tokio::test]
+async fn a_server_that_is_not_in_the_queue_afterwards_is_reported() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    for database in [&previous, &restored] {
+        database.joins(GUILD, SETTLED[0].member).await;
+    }
+    handle_guild_delete(previous.pool(), GUILD, None)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION no_entry() RETURNS trigger LANGUAGE plpgsql
+             AS 'BEGIN RETURN NULL; END';
+         CREATE TRIGGER no_entry BEFORE INSERT ON retention_guild_purge_queue
+             FOR EACH ROW EXECUTE FUNCTION no_entry()",
+    )
+    .execute(restored.pool())
+    .await
+    .unwrap();
+    let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert!(
+        matches!(result, Err(RepeatError::Unconfirmed(1))),
+        "{result:?}"
+    );
+    previous.close().await;
+    restored.close().await;
+}
+
+/// Before migration 0513 a queued purge had no ID.
+#[tokio::test]
+async fn a_queue_without_removal_ids_works_on_either_side() {
+    let member = SETTLED[0].member;
+    for old_is_restored in [true, false] {
+        let (previous, restored) = (Database::new().await, Database::new().await);
+        for guild in [GUILD, OTHER_GUILD] {
+            restored.joins(guild, member).await;
+        }
+        previous.joins(GUILD, member).await;
+        previous.does(member, OptsOut).await;
+        previous.joins(OTHER_GUILD, member).await;
+        handle_guild_delete(previous.pool(), OTHER_GUILD, None)
+            .await
+            .unwrap();
+        let old = if old_is_restored {
+            &restored
+        } else {
+            &previous
+        };
+        sqlx::raw_sql("ALTER TABLE retention_guild_purge_queue DROP COLUMN removal_id CASCADE")
+            .execute(old.pool())
+            .await
+            .unwrap();
+        let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        let repeated = repeated.unwrap();
+        assert_eq!((repeated.opt_outs, repeated.servers), (1, 2));
+        assert!(restored.joined(GUILD, member).await.is_empty());
+        assert_eq!(queue(&restored).await, [GUILD, OTHER_GUILD]);
+        previous.close().await;
+        restored.close().await;
     }
 }

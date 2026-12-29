@@ -213,6 +213,45 @@ async fn a_copy_of_the_whole_source_may_start_after_every_step() {
     copy.close().await;
 }
 
+#[tokio::test]
+async fn a_whole_copy_with_no_member_rows_needs_no_server_purges() {
+    let (source, copy) = (Database::new().await, Database::new().await);
+    run_sql(
+        &source,
+        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('101', '1');
+         INSERT INTO privacy_opt_out_audit (guild_id, member_id) VALUES ('101', '1');
+         INSERT INTO event_store (guild_id, event_type, event_time, dedup_key) VALUES
+             ('101', 'VOICE_STATE_UPDATE', now(), 'after-opt-out'),
+             ('102', 'VOICE_STATE_UPDATE', now(), 'capture-only');
+         INSERT INTO music_member_erasure_fences (guild_id, member_key, fenced_at)
+             VALUES ('103', decode(repeat('00', 32), 'hex'), now());",
+    )
+    .await;
+    let operator = Operator::new(&source, &copy);
+    copy.becomes_a_copy_of(&source).await;
+
+    let mut steps = Guide::section(ONBOARDING, "### Restored databases");
+    operator.run(&steps.next("sh", "empty.ndjson"), &[], 0);
+    let preview = steps.next("sh", "two-bot repeat-privacy");
+    let execute = steps.next("sh", "--execute");
+    let compare = steps.next("sh", "rollback-delta compare");
+    for _ in 0..2 {
+        let dry = operator.run(&preview, &[], 0);
+        let done = operator.run(&execute, &[("TWO_ERASURE_ACTOR", "5")], 0);
+        let differences = operator.differences(&compare);
+        assert!(differences.is_empty(), "{dry}{done}{differences:?}");
+        assert!(dry.contains("servers to purge\t0\n"), "{dry}");
+        assert!(done.contains("REPEATED AND VERIFIED"), "{done}");
+        let queued = operator.sql(
+            &operator.restored,
+            "SELECT count(*) FROM retention_guild_purge_queue",
+        );
+        assert_eq!(queued.trim(), "0");
+    }
+    source.close().await;
+    copy.close().await;
+}
+
 /// Each step says that it worked, and still the bot would do things again.
 #[tokio::test]
 async fn an_older_backup_is_refused_also_after_an_import() {
