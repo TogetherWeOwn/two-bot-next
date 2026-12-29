@@ -203,6 +203,50 @@ async fn real_repeats_in_one_burst_all_count() {
     assert_eq!(stored_after(events.clone()).await, each_once(&events));
 }
 
+#[tokio::test]
+async fn a_ban_after_a_permission_change_counts_without_a_sequence_gap() {
+    let events = history();
+    let mut role = events[2].clone();
+    let ban = events[5].clone();
+    let mut real = vec![ban.clone(), role.clone()];
+    role.1["role"]["permissions"] = json!("8");
+    real.extend([role, ban.clone(), events[6].clone(), ban]);
+    let twice = real.iter().flat_map(|e| [e.clone(), e.clone()]).collect();
+    assert_eq!(stored_after(twice).await, each_once(&real));
+}
+
+#[tokio::test]
+async fn reopening_and_flag_changes_keep_the_original_thread_join_time() {
+    let joined = "2026-01-01T00:00:00.000000+00:00";
+    let thread = |archived: bool| {
+        (
+            "THREAD_UPDATE",
+            json!({"guild_id":GUILD,"id":"48","type":11,"owner_id":MEMBER,
+            "parent_id":"43","name":"thread","thread_metadata":{"archived":archived,
+            "auto_archive_duration":1440,"locked":false,"archive_timestamp":joined}}),
+        )
+    };
+    let member = |flags: u64| {
+        (
+            "THREAD_MEMBER_UPDATE",
+            json!({"guild_id":GUILD,"id":"48","user_id":MEMBER,
+            "join_timestamp":joined,"flags":flags}),
+        )
+    };
+    let real = vec![
+        thread(true),
+        thread(false),
+        member(1),
+        thread(true),
+        thread(false),
+        member(1),
+        member(2),
+        member(1),
+    ];
+    let twice = real.iter().flat_map(|e| [e.clone(), e.clone()]).collect();
+    assert_eq!(stored_after(twice).await, each_once(&real));
+}
+
 /// The bot may have missed that a member came back, or that a reaction or a ban was taken back. Discord sends
 /// nothing during an outage of the server, and then the sequence has no hole.
 #[tokio::test]

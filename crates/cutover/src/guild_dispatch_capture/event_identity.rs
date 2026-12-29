@@ -30,6 +30,8 @@ const AUTOMOD_ACTION: &str = "AUTO_MODERATION_ACTION_EXECUTION";
 pub struct EventIdentity {
     subject: String,
     content: String,
+    /// A visibility change can hide an intervening event without a sequence gap.
+    pub visible_since: u64,
 }
 
 fn short_hash(text: &str) -> String {
@@ -159,6 +161,7 @@ impl EventIdentity {
         // The same event can arrive with its fields in another order.
         said.sort_all_objects();
         Some(Self {
+            visible_since: 0,
             subject: short_hash(&format!("{}/{names}", history_of(kind).unwrap_or(kind))),
             content: short_hash(&format!("{kind}{said}")),
         })
@@ -332,7 +335,7 @@ pub async fn repeats(
         known.push(json!({
             "position": index, "subject": identity.subject, "content": identity.content, "at_us": row.at_us,
             "session": stretch.map(|row| row.session), "sequence": stretch.map(|row| row.sequence),
-            "since": stretch.map(|row| row.since),
+            "since": stretch.map(|row| row.since.max(identity.visible_since)),
         }));
     }
     if known.is_empty() {

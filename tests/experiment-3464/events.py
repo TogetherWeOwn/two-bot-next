@@ -442,6 +442,28 @@ def build(now_ms: int) -> tuple[World, list[Case], dict[str, str]]:
     add("server unavailable and back", lambda new: {
         "event": ("GUILD_CREATE", guild), "note": "sent again after an outage; the roster is merged, not added"})
 
+    # Unarchiving sends another membership update without changing the original join time.
+    def own_membership(new: New, flags: int) -> Payload:
+        return {"id": new("thread1"), "guild_id": GUILD, "user_id": APP,
+                "join_timestamp": iso(now), "flags": flags}
+
+    def reopen(new: New) -> Scenario:
+        cycle: list[Event] = [("THREAD_UPDATE", thread(new, archived=True)), ("THREAD_UPDATE", thread(new))]
+        update: Event = ("THREAD_MEMBER_UPDATE", own_membership(new, 1))
+        return {"before": cycle, "event": update, "again": [*cycle, update]}
+
+    add("thread reopened with unchanged membership", reopen)
+    changed_back("thread membership flags", "THREAD_MEMBER_UPDATE",
+                 lambda new, v: own_membership(new, 1 if v == "A" else 2))
+
+    # An unban while neither moderation permission is present leaves no sequence gap.
+    def bot_role(permissions: str) -> Event:
+        return ("GUILD_ROLE_UPDATE", in_guild("role", role("1600000000000000999", "bot", permissions, 50)))
+
+    add("ban after losing visibility", lambda new: {"event": ("GUILD_BAN_ADD", ban(new)),
+        "again": [bot_role("0"), bot_role("8"), ("GUILD_BAN_ADD", ban(new)),
+                  ("GUILD_BAN_REMOVE", ban(new)), ("GUILD_BAN_ADD", ban(new))]})
+
     usernames = {str(user(i)["username"]): f"@{name}" for i, name in ids.names.items()}
     names = {GUILD: "guild", **usernames, APP: "bot", **{v: k for k, v in s.items()}, **ids.names}
     guild["members"] = members

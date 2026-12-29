@@ -144,6 +144,15 @@ impl GuildDispatchCapture {
         }))
     }
 
+    /// Discord can omit unbans while the bot lacks moderation permissions.
+    pub fn limit_ban_history(&mut self, since: u64) {
+        if matches!(self.kind.as_str(), "GUILD_BAN_ADD" | "GUILD_BAN_REMOVE") {
+            if let Some(identity) = &mut self.identity {
+                identity.visible_since = since;
+            }
+        }
+    }
+
     pub(crate) fn is_voice(&self) -> bool {
         CAPTURE_VOICE.contains(&self.kind.as_str())
     }

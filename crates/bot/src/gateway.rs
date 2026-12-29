@@ -851,6 +851,7 @@ async fn join_rsvp_drain(
 }
 
 struct ReceivedDispatch {
+    thread_since: u64,
     event: Event,
     observed_at: String,
     received: tokio::time::Instant,
@@ -872,6 +873,7 @@ impl ReceivedDispatch {
             voice_snapshot_generation: None,
             capture_guild: None,
             lifecycle_guild: None,
+            thread_since: 0,
         }
     }
 }
@@ -1642,10 +1644,13 @@ fn apply_dispatch<I: InviteSource>(
             )
         });
         if let Some(guild) = dispatch.lifecycle_guild {
-            lifecycle.extend(crate::gateway_lifecycle_capture::dispatch(
-                guild,
-                &dispatch.event,
-            ));
+            let mut rows = crate::gateway_lifecycle_capture::dispatch(guild, &dispatch.event);
+            for row in &mut rows {
+                if let Some(identity) = &mut row.identity {
+                    identity.visible_since = dispatch.thread_since;
+                }
+            }
+            lifecycle.extend(rows);
         }
         onboarding_job = writer_onboarding
             .as_ref()
@@ -2309,6 +2314,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             None::<crate::member_list::Retry>,
             Vec::new(),
             limited_replay,
+            crate::gateway_lifecycle_capture::Visibility::default(),
         ),
         move |(
             mut shard,
@@ -2323,6 +2329,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut member_list_retry,
             mut activity,
             mut limited_replay,
+            mut visibility,
         )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
@@ -2533,6 +2540,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                         }
                         let same_session = received.as_ref().is_some_and(|prev| prev.session_id == checkpoint.session_id);
+                        if !same_session {
+                            visibility = Default::default();
+                        }
                         let replayed = shard.state() != twilight_gateway::ShardState::Active;
                         liveness.fact_capture.received(checkpoint.updated_at_ms, missed > 0 || !same_session, replayed);
                         let restart_replay = restart.dispatch(
@@ -2617,7 +2627,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let lifecycle_edit = lifecycle_message.is_some()
                             && activity_kind == Some(two_bot::channel_activity::Kind::MessageUpdate);
                         let extra_capture = header.t.as_deref().and_then(|kind| {
-                            GuildDispatchCapture::project(guild_dispatch_capture.guild_for(kind)?, kind, &text)
+                            let mut row = GuildDispatchCapture::project(guild_dispatch_capture.guild_for(kind)?, kind, &text)?;
+                            row.limit_ban_history(visibility.bans);
+                            Some(row)
                         });
                         let parsed = if duplicate_refused {
                             None
@@ -2705,7 +2717,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let mut dispatch = event.map(|event| {
                             let voice_snapshot_generation = matches!(event, Event::GuildCreate(_))
                                 .then(|| pipeline.shared_cache().voice_generation());
-                            Box::new(ReceivedDispatch { event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, capture_guild, lifecycle_guild })
+                            let thread_since = if event.guild_id().is_some_and(|guild| is_home(&refresh_store, guild)) {
+                                visibility.observe(&event, sequence)
+                            } else { 0 };
+                            Box::new(ReceivedDispatch { thread_since, event, observed_at, received: received_at, completion: None, choice: Choice::None, voice_snapshot_generation, capture_guild, lifecycle_guild })
                         });
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
@@ -2854,6 +2869,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     member_list_retry,
                     activity,
                     limited_replay,
+                    visibility,
                 );
                 match work {
                     Ok(Some(work)) => Some((work, next)),
