@@ -103,6 +103,8 @@ struct Discord {
     post_replies: VecDeque<Reply>,
     edit_replies: VecDeque<u16>,
     honours_nonce: bool,
+    /// How long each membership check takes.
+    member_delay: Duration,
 }
 
 impl Discord {
@@ -110,7 +112,8 @@ impl Discord {
         let messages = format!("/api/v10/channels/{CHANNEL}/messages");
         if request.path.contains("/members/") {
             let user = request.path.rsplit('/').next().unwrap();
-            return ScriptedResponse::json(200, json!({"user": {"id": user}, "roles": []}));
+            return ScriptedResponse::json(200, json!({"user": {"id": user}, "roles": []}))
+                .delayed(self.member_delay);
         }
         if request.method == "PATCH" && request.path == format!("{messages}/{CARD}") {
             return match self.edit_replies.pop_front() {
@@ -182,6 +185,7 @@ impl World {
             post_replies: VecDeque::new(),
             edit_replies: VecDeque::new(),
             honours_nonce: true,
+            member_delay: Duration::ZERO,
         }));
         let double = Arc::clone(&discord);
         let rest =
@@ -239,6 +243,67 @@ impl World {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("{} posts instead of {count}", self.posts());
+    }
+
+    /// Drive the draw until Discord receives its first membership check.
+    async fn stop_at_lookup(&self, draw: impl std::future::Future<Output = ()>) {
+        let before = self.rest.requests().len();
+        self.discord.lock().unwrap().member_delay = Duration::from_secs(2);
+        tokio::select! {
+            _ = draw => panic!("draw finished before the lookup"),
+            _ = async {
+                while self.rest.requests().len() == before {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        self.discord.lock().unwrap().member_delay = Duration::ZERO;
+        assert!(self.rest.requests()[before].path.contains("/members/"));
+    }
+
+    async fn erase_first_member(&self) {
+        use two_bot_cutover::deletion_intake::{
+            deletion_receipt_for_requester, request_member_deletion,
+        };
+        let member = FIRST_MEMBER.to_string();
+        let ack = request_member_deletion(self.pool(), GUILD, &member, "1550102030405060888")
+            .await
+            .unwrap();
+        let report = run_retention(self.pool(), RetentionMode::Execute)
+            .await
+            .unwrap();
+        assert_eq!(report.deletions_completed, 1);
+        let receipt = deletion_receipt_for_requester(self.pool(), GUILD, &member, &ack.request_id)
+            .await
+            .unwrap();
+        assert_eq!(receipt.user_id, member);
+    }
+
+    async fn erase_during_lookup(&self, draw: impl std::future::Future<Output = ()>) {
+        let previous = self.draws("race").await.len();
+        tokio::pin!(draw);
+        self.stop_at_lookup(&mut draw).await;
+        self.erase_first_member().await;
+        assert_eq!(self.draws("race").await.len(), previous);
+        assert!(!self
+            .saved()
+            .await
+            .to_string()
+            .contains(&FIRST_MEMBER.to_string()));
+        draw.await;
+    }
+
+    /// Staff started ending the giveaway before its deadline. The bot stopped
+    /// during the lookup, and the deadline passed before the deletion receipt.
+    async fn interrupted_end_across_deadline(&self) -> OffsetDateTime {
+        self.two_entrants("trial").await;
+        self.stop_at_lookup(self.runtime().command(&staff_command("end", "trial")))
+            .await;
+        let clicked_at = OffsetDateTime::now_utc();
+        self.run("UPDATE giveaways SET ends_at = clock_timestamp()".into())
+            .await;
+        self.erase_first_member().await;
+        clicked_at
     }
 
     /// The row that the runbook shows staff for `id`, if it is held.
@@ -326,6 +391,18 @@ impl World {
         .execute(self.pool())
         .await
         .unwrap();
+    }
+
+    async fn two_entrants(&self, id: &str) {
+        self.giveaway(id).await;
+        self.run(
+            "UPDATE giveaways SET ends_at = now() + interval '1 hour', winners_count = 2".into(),
+        )
+        .await;
+        self.runtime()
+            .enter(&click(id, 1), &format!("gw:{id}"))
+            .await;
+        assert_eq!(store::entry_count(self.pool(), GUILD, id).await.unwrap(), 2);
     }
 
     /// A round that is drawn and saved, with its announcement still to come.
@@ -725,6 +802,260 @@ async fn one_tick_draws_edits_the_card_and_posts_the_winner() {
     assert!(!lane_taken, "other Discord calls must not have to wait");
     assert!(world.tick().await);
     assert_eq!(world.writes(), expected, "a finished giveaway stays quiet");
+    world.close().await;
+}
+
+/// A draw checks up to 1000 entrants one by one, so a deletion can finish meanwhile.
+#[tokio::test]
+async fn an_entrant_whose_data_is_deleted_during_the_draw_does_not_win() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let leaver = FIRST_MEMBER.to_string();
+    for (id, by_staff) in [("tick", false), ("end", true)] {
+        world.giveaway(id).await;
+        world.discord.lock().unwrap().member_delay = Duration::from_secs(3);
+        let before = world.rest.requests().len();
+        let draw = async {
+            if by_staff {
+                let end = staff_command("end", id);
+                world.runtime().command(&end).await;
+            } else {
+                world.tick().await;
+            }
+        };
+        let deletion = async {
+            while world.rest.requests().len() == before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            request_user_deletion(world.pool(), GUILD, &leaver)
+                .await
+                .unwrap();
+            run_retention(world.pool(), RetentionMode::Execute)
+                .await
+                .unwrap()
+        };
+        let ((), report) = tokio::join!(draw, deletion);
+        assert_eq!(report.deletions_completed, 1);
+        if by_staff {
+            let requests = world.rest.requests();
+            let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+            assert!(
+                reply.contains("Giveaway was not drawn; try again."),
+                "{reply}"
+            );
+        }
+
+        assert!(world.tick().await);
+        assert_eq!(world.named(1), [0], "{id}");
+        assert!(!world.saved().await.to_string().contains(&leaver), "{id}");
+        assert!(world.announced(id).await);
+    }
+    world.close().await;
+}
+
+#[tokio::test]
+async fn erasure_does_not_reopen_an_interrupted_end() {
+    for (state, erase) in [
+        ("open", false),
+        ("past", true),
+        ("open", true),
+        ("paused", true),
+    ] {
+        let Some(world) = World::start().await else {
+            return;
+        };
+        world.two_entrants("trial").await;
+        let runtime = world.runtime();
+        if state == "paused" {
+            runtime.command(&staff_command("pause", "trial")).await;
+            let row = store::get_giveaway(world.pool(), GUILD, "trial")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status, "paused");
+        } else if state == "past" {
+            world.pass(3_601).await;
+        }
+
+        let end = staff_command("end", "trial");
+        world.stop_at_lookup(runtime.command(&end)).await;
+        assert!(world.draws("trial").await.is_empty());
+        if erase {
+            world.erase_first_member().await;
+        }
+        runtime.enter(&click("trial", 2), "gw:trial").await;
+        let entries = store::entry_count(world.pool(), GUILD, "trial")
+            .await
+            .unwrap();
+        assert!(world.tick().await);
+        assert_eq!(
+            (entries, world.posts()),
+            if erase { (1, 1) } else { (2, 0) },
+            "{state}"
+        );
+        world.pass(601).await;
+        assert!(world.tick().await);
+        assert_eq!(world.posts(), 1);
+        let draws = world.draws("trial").await;
+        assert_eq!(draws.len(), 1);
+        assert!(world.announced("trial").await);
+        if erase {
+            assert_eq!(draws[0].winner_ids, json!([(FIRST_MEMBER + 1).to_string()]));
+            assert_eq!(world.named(3), [0, 1, 0]);
+        } else {
+            assert_eq!(world.named(3), [1, 1, 0]);
+        }
+        world.close().await;
+    }
+}
+
+#[tokio::test]
+async fn queued_clicks_cannot_enter_after_an_interrupted_end() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let clicked_at = world.interrupted_end_across_deadline().await;
+    for member in [0, 2] {
+        let button = click_at("trial", member, clicked_at, member);
+        world.runtime().enter(&button, "gw:trial").await;
+    }
+    assert_eq!(
+        store::entry_count(world.pool(), GUILD, "trial")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(world.tick().await);
+    assert_eq!(world.named(3), [0, 1, 0]);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn pause_cannot_prevent_recovery_of_an_interrupted_end() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.interrupted_end_across_deadline().await;
+    world
+        .runtime()
+        .command(&staff_command("pause", "trial"))
+        .await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(2), [0, 1]);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn erasure_during_a_reroll_keeps_the_member_out_of_the_new_round() {
+    for reroll in [false, true] {
+        let Some(world) = World::start().await else {
+            return;
+        };
+        world.two_entrants("race").await;
+        let runtime = world.runtime();
+        world.pass(3_601).await;
+        if reroll {
+            assert!(world.tick().await);
+            assert_eq!(world.named(2), [1, 1]);
+        }
+        let old_posts = world.posts();
+        world
+            .erase_during_lookup(async {
+                if reroll {
+                    runtime.command(&staff_command("reroll", "race")).await;
+                } else {
+                    assert!(world.tick().await);
+                }
+            })
+            .await;
+        assert!(world.tick().await);
+        let draws = world.draws("race").await;
+        assert_eq!(draws.len(), usize::from(reroll) + 1);
+        assert_eq!(world.posts(), old_posts + 1);
+        let latest = draws.last().unwrap();
+        let erased = FIRST_MEMBER.to_string();
+        let post = &world.contents()[old_posts];
+        let leaked = (
+            latest.winner_ids.to_string().contains(&erased),
+            post.contains(&erased),
+        );
+        assert_eq!(leaked, (false, false), "reroll={reroll} saved and posted");
+        assert_eq!(latest.winner_ids, json!([(FIRST_MEMBER + 1).to_string()]));
+        assert!(post.contains(&format!("<@{}>", FIRST_MEMBER + 1)));
+        world.close().await;
+    }
+}
+
+fn single_reroll(member: u64, interaction_id: u64) -> Interaction {
+    let mut command =
+        serde_json::to_value(staff_command_with_id("reroll", "race", interaction_id)).unwrap();
+    command["data"]["options"][0]["options"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "user", "type": 6, "value": (FIRST_MEMBER + member).to_string()}));
+    serde_json::from_value(command).unwrap()
+}
+
+#[tokio::test]
+async fn single_reroll_can_retry_after_another_winner_is_erased() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.two_entrants("race").await;
+    let runtime = world.runtime();
+    runtime.enter(&click("race", 2), "gw:race").await;
+    world.pass(3_601).await;
+    assert!(world.tick().await);
+    let named = world.named(3);
+    let mut winners = (0..3).filter(|&i| named[i] == 1);
+    let erased = winners.next().unwrap() as u64;
+    let target = winners.next().unwrap() as u64;
+    let command = single_reroll(target, 1550102030405060870);
+    let mut reroll = Box::pin(runtime.command(&command));
+    world.stop_at_lookup(&mut reroll).await;
+    world.erase(OnRequest, erased).await;
+    reroll.await;
+    assert_eq!(world.draws("race").await.len(), 1);
+    assert_eq!(world.posts(), 1);
+
+    runtime
+        .command(&single_reroll(target, 1550102030405060871))
+        .await;
+    assert_eq!(world.draws("race").await.len(), 2);
+    assert_eq!(world.posts(), 2);
+    assert_eq!(world.named(3), [1, 1, 1]);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn erasure_during_a_single_reroll_does_not_restore_the_replaced_member() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("race").await;
+    assert!(world.tick().await);
+    assert_eq!(world.named(1), [1]);
+    let command = single_reroll(0, 1550102030405060870);
+    world
+        .erase_during_lookup(world.runtime().command(&command))
+        .await;
+    let draws = world.draws("race").await;
+    assert_eq!(
+        draws.len(),
+        1,
+        "a reroll would save the erased id in reroll_kind"
+    );
+    assert_eq!(
+        draws[0].winner_ids,
+        json!(["0".repeat(FIRST_MEMBER.to_string().len())])
+    );
+    assert_eq!(draws[0].reroll_kind, None);
+    let requests = world.rest.requests();
+    let reply = String::from_utf8_lossy(&requests.last().unwrap().body);
+    assert!(reply.contains("try again"), "{reply}");
+    assert!(world.tick().await);
+    assert_eq!(world.posts(), 1);
     world.close().await;
 }
 

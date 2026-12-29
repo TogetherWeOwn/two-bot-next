@@ -155,6 +155,8 @@ pub struct EventClaim {
     pub token: Secret<String>,
     pub generation: i32,
     pub recovered: bool,
+    /// A queued observation must never turn into a live mutation on restart.
+    pub dry_run: bool,
     /// False only for admission before the authoritative REST snapshot. Once
     /// initialized, even an empty desired/pre-mutation set is immutable.
     pub intent_initialized: bool,
@@ -463,9 +465,40 @@ impl SelfRoleStore {
             .ok_or(StoreError::InvalidLease)
     }
 
+    /// Superseded multi-choice reactions have no panel repair lane. Fold late
+    /// receipts under the audit lock without reclaiming the obsolete intent.
+    pub async fn retire_superseded_reactions(
+        &self,
+        guild_id: &str,
+        panel_id: &str,
+        limit: usize,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let rows: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT event_id,claim_generation FROM self_role_audit a
+             WHERE guild_id=$1 AND panel_id=$2 AND outcome='rejected'
+             AND code='superseded_by_later_reaction'
+             AND EXISTS (SELECT FROM self_role_exchanges e WHERE e.event_id=a.event_id
+                         AND e.disposition <> 'pending' AND e.retired_at IS NULL)
+             ORDER BY event_id LIMIT $3 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(guild_id)
+        .bind(panel_id)
+        .bind(limit.min(32) as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (event_id, generation) in rows {
+            lock_exchange_receipts(&mut tx, &event_id).await?;
+            let now = self.now(&mut tx).await?;
+            retire_exchange_evidence(&mut tx, &event_id, generation, now).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Bounded, configured-source discovery. The result is a hint, never a claim;
     /// concurrent sweepers still arbitrate through `claim_pending_audit`.
-    /// Oldest lease expiry first lets a newly recovered row yield to others.
+    /// Recover gateway reactions in delivery order even when an earlier lease expired later.
     pub async fn recoverable_audits(
         &self,
         guild_id: &str,
@@ -484,7 +517,18 @@ impl SelfRoleStore {
              option_key,role_id,operation FROM self_role_audit
              WHERE outcome='processing' AND guild_id=$1 AND panel_id=$2
              AND source_id=$3 AND source=$4 AND processing_expires_at <= $5
-             ORDER BY processing_expires_at,event_id COLLATE \"C\" LIMIT $6",
+             AND (event_id NOT LIKE 'reaction:gateway:%' OR NOT EXISTS (
+                 SELECT 1 FROM self_role_audit prior
+                 WHERE prior.guild_id=$1 AND prior.member_id=self_role_audit.member_id
+                 AND prior.outcome='processing' AND prior.event_id LIKE 'reaction:gateway:%'
+                 AND prior.event_order COLLATE \"C\" < self_role_audit.event_order COLLATE \"C\"
+                 AND prior.processing_expires_at > $5
+                 AND NOT (prior.exchange_pending AND prior.claim_token IS NULL)
+                 AND (prior.role_id=self_role_audit.role_id OR
+                      (self_role_audit.code='queued_exclusive' AND prior.panel_id=$2))))
+             ORDER BY CASE WHEN event_id LIKE 'reaction:gateway:%' AND NOT exchange_pending
+                           THEN event_order END COLLATE \"C\",
+                      processing_expires_at,event_id COLLATE \"C\" LIMIT $6",
         )
         .bind(guild_id)
         .bind(panel_id)
@@ -645,6 +689,7 @@ impl SelfRoleStore {
                 token: Secret::new(token),
                 generation,
                 recovered: true,
+                dry_run: false,
                 intent_initialized: initialized,
                 compensating,
                 exchange_pending: pending,
@@ -807,6 +852,74 @@ impl SelfRoleStore {
         self.claim_audit_inner(row, true, None).await
     }
 
+    /// Store the delivery before the gateway advances. Generation zero has no
+    /// owner, so either the live queue or recovery can take the first lease.
+    pub async fn enqueue_reaction(
+        &self,
+        row: &SelfRoleAudit,
+        revision: i64,
+        exclusive: bool,
+        dry_run: bool,
+        replaced: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let current: i64 = sqlx::query_scalar(
+            "SELECT revision FROM guild_settings_revision WHERE singleton=TRUE FOR SHARE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if current != revision {
+            return Err(StoreError::CatalogueChanged);
+        }
+        let now = self.now(&mut tx).await?;
+        let created = now
+            .to_offset(time::UtcOffset::UTC)
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| StoreError::InvalidLease)?;
+        // The serial gateway writer can restart while its previous burst's
+        // logical clock is still ahead of the wall clock.
+        let order: Option<String> = sqlx::query_scalar(
+            "INSERT INTO self_role_audit
+             (event_id,event_order,guild_id,panel_id,member_id,source_id,option_key,role_id,
+              source,operation,outcome,added_role_ids,removed_role_ids,processing_expires_at,
+              created_at,intent_initialized,code,reason)
+             VALUES ($1, greatest($2::text COLLATE \"C\",
+                 (SELECT lpad((left(max(event_order COLLATE \"C\"),13)::bigint+1)::text,13,'0')
+                    || ':generated:' || $1 FROM self_role_audit
+                  WHERE guild_id=$3 AND member_id=$5 AND event_id LIKE 'reaction:gateway:%')),
+                 $3,$4,$5,$6,$7,$8,$9,$10,'processing','[]','[]',$11,$12,false,$13,$14)
+             ON CONFLICT (event_id) DO NOTHING RETURNING event_order",
+        )
+        .bind(&row.event_id)
+        .bind(&row.event_order)
+        .bind(&row.guild_id)
+        .bind(&row.panel_id)
+        .bind(&row.member_id)
+        .bind(&row.source_id)
+        .bind(&row.option_key)
+        .bind(&row.role_id)
+        .bind(row.source.as_str())
+        .bind(row.operation.as_str())
+        .bind(now)
+        .bind(created)
+        .bind(exclusive.then_some("queued_exclusive"))
+        .bind(dry_run.then_some("dry_run"))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = replaced.filter(|_| order.is_some()) {
+            sqlx::query(
+                "UPDATE self_role_audit SET outcome='rejected',code='queue_replaced',
+                 processing_expires_at=NULL WHERE event_id=$1 AND claim_generation=0
+                 AND outcome='processing'",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(order)
+    }
+
     /// Runtime admission before lane acquisition and authoritative REST reads.
     /// Supplied snapshot/effect fields must be empty; initialization is a
     /// separate fenced write and is required before the first mutation.
@@ -902,11 +1015,12 @@ impl SelfRoleStore {
             .fetch_optional(&mut *tx)
             .await?;
         let claim = if let Some((token,)) = inserted {
-            Some(EventClaim {
+            EventClaim {
                 event_id: row.event_id.clone(),
                 token: Secret::new(token),
                 generation: 1,
                 recovered: false,
+                dry_run: false,
                 intent_initialized: initialized,
                 compensating: false,
                 exchange_pending: false,
@@ -914,8 +1028,29 @@ impl SelfRoleStore {
                 desired_role_ids: row.desired_role_ids.clone(),
                 pre_mutation_role_ids: row.pre_mutation_role_ids.clone(),
                 renew_after_ms: self_role_renew_after_ms(self.lease_ms),
-            })
+            }
         } else {
+            // Nonexclusive reactions have no panel lane to supersede an old
+            // rollback. Fence it before granting the newer same-role claim.
+            // Keep the unresolved receipt and never report the old send as successful.
+            if row.event_id.starts_with("reaction:gateway:") {
+                sqlx::query(
+                    "UPDATE self_role_audit prior SET outcome='rejected',
+                     code='superseded_by_later_reaction',processing_expires_at=NULL
+                     FROM self_role_audit newer
+                     WHERE newer.event_id=$1 AND newer.outcome='processing'
+                     AND newer.code IS DISTINCT FROM 'queued_exclusive'
+                     AND prior.guild_id=newer.guild_id AND prior.member_id=newer.member_id
+                     AND prior.role_id=newer.role_id AND prior.event_id LIKE 'reaction:gateway:%'
+                     AND prior.event_order COLLATE \"C\" < newer.event_order COLLATE \"C\"
+                     AND prior.outcome='processing' AND prior.exchange_pending
+                     AND (prior.claim_token IS NULL OR prior.processing_expires_at <= $2)",
+                )
+                .bind(&row.event_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
             type RecoveryRow = (
                 i32,
                 String,
@@ -925,18 +1060,31 @@ impl SelfRoleStore {
                 bool,
                 bool,
                 bool,
+                bool,
             );
             let prior: Option<RecoveryRow> = sqlx::query_as(
                 "SELECT claim_generation, desired_role_ids, pre_mutation_role_ids,
                  processing_expires_at, ARRAY[added_role_ids,removed_role_ids,
                  attempted_added_role_ids,attempted_removed_role_ids,
                  compensated_added_role_ids,compensated_removed_role_ids,
-                 unresolved_added_role_ids,unresolved_removed_role_ids], intent_initialized, compensating, exchange_pending
+                 unresolved_added_role_ids,unresolved_removed_role_ids], intent_initialized, compensating, exchange_pending,
+                 reason IS NOT DISTINCT FROM 'dry_run'
                  FROM self_role_audit WHERE event_id=$1 AND outcome='processing'
                  AND guild_id=$2 AND member_id=$3 AND panel_id=$4 AND source_id=$5
                  AND source=$6 AND event_order IS NOT DISTINCT FROM $7
                  AND option_key IS NOT DISTINCT FROM $8 AND role_id IS NOT DISTINCT FROM $9
-                 AND operation=$10 FOR UPDATE",
+                 AND operation=$10
+                 AND (event_id NOT LIKE 'reaction:gateway:%' OR NOT EXISTS (
+                     SELECT 1 FROM self_role_audit prior
+                     WHERE prior.guild_id=$2 AND prior.member_id=$3 AND prior.outcome='processing'
+                     AND prior.event_id LIKE 'reaction:gateway:%'
+                     AND prior.event_order COLLATE \"C\" < $7 COLLATE \"C\"
+                     AND NOT (self_role_audit.code IS NOT DISTINCT FROM 'queued_exclusive'
+                          AND prior.panel_id=$4 AND prior.exchange_pending
+                          AND (prior.claim_token IS NULL OR prior.processing_expires_at <= $11))
+                     AND (prior.role_id=$9 OR (self_role_audit.code='queued_exclusive'
+                          AND prior.panel_id=$4))))
+                 FOR UPDATE",
             )
             .bind(&row.event_id)
             .bind(&row.guild_id)
@@ -948,6 +1096,7 @@ impl SelfRoleStore {
             .bind(&row.option_key)
             .bind(&row.role_id)
             .bind(row.operation.as_str())
+            .bind(now)
             .fetch_optional(&mut *tx)
             .await?;
             let now = self.now(&mut tx).await?;
@@ -960,6 +1109,7 @@ impl SelfRoleStore {
                 intent_initialized,
                 compensating,
                 exchange_pending,
+                dry_run,
             )) = prior.filter(|p| p.3 <= now)
             {
                 let effects = AuditEffects::decoded(&effects)?;
@@ -978,11 +1128,12 @@ impl SelfRoleStore {
                 .bind(self.expiry(now)?)
                 .fetch_one(&mut *tx)
                 .await?;
-                Some(EventClaim {
+                EventClaim {
                     event_id: row.event_id.clone(),
                     token: Secret::new(token),
                     generation: next,
                     recovered: true,
+                    dry_run,
                     intent_initialized,
                     compensating,
                     exchange_pending,
@@ -990,23 +1141,23 @@ impl SelfRoleStore {
                     desired_role_ids,
                     pre_mutation_role_ids,
                     renew_after_ms: self_role_renew_after_ms(self.lease_ms),
-                })
+                }
             } else {
-                None
+                // Supersession and admission must commit together.
+                tx.rollback().await?;
+                return Ok(None);
             }
         };
-        if let Some(claim) = &claim {
-            // INSERT may have waited on a conflicting uncommitted row. Grant a
-            // fresh lease only once this transaction owns the row.
-            let expires = self.expiry(self.now(&mut tx).await?)?;
-            sqlx::query("UPDATE self_role_audit SET processing_expires_at=$2 WHERE event_id=$1")
-                .bind(&claim.event_id)
-                .bind(expires)
-                .execute(&mut *tx)
-                .await?;
-        }
+        // INSERT may have waited on a conflicting uncommitted row. Grant a
+        // fresh lease only once this transaction owns the row.
+        let expires = self.expiry(self.now(&mut tx).await?)?;
+        sqlx::query("UPDATE self_role_audit SET processing_expires_at=$2 WHERE event_id=$1")
+            .bind(&claim.event_id)
+            .bind(expires)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(claim)
+        Ok(Some(claim))
     }
 
     /// Initialize exactly once under the live event fence. A recovered intent
@@ -1063,6 +1214,22 @@ impl SelfRoleStore {
         .await?;
         tx.commit().await?;
         Ok(owned)
+    }
+
+    /// Relinquish ownership without changing the retry deadline or the
+    /// unknown outcome. A later reaction may now supersede this rollback.
+    pub async fn park_pending_reaction(&self, claim: &EventClaim) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE self_role_audit SET claim_token=NULL WHERE event_id=$1
+             AND claim_token=$2 AND claim_generation=$3 AND outcome='processing'
+             AND exchange_pending",
+        )
+        .bind(&claim.event_id)
+        .bind(claim.token.expose())
+        .bind(claim.generation)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn renew_claim(&self, claim: &EventClaim) -> Result<bool, StoreError> {
@@ -1814,7 +1981,7 @@ impl SelfRoleStore {
         }
         lock_event(&mut tx, claim).await?;
         check_panel_scope(&mut tx, claim, panel).await?;
-        lock_exchange_receipts(&mut tx, claim).await?;
+        lock_exchange_receipts(&mut tx, &claim.event_id).await?;
         let now = self.now(&mut tx).await?;
         let (owned,): (bool,) = sqlx::query_as(
             "SELECT EXISTS(SELECT 1 FROM self_role_audit WHERE event_id=$1
@@ -1837,7 +2004,8 @@ impl SelfRoleStore {
                 return Ok(None);
             }
         }
-        let evidence = retire_exchange_evidence(&mut tx, claim, now).await?;
+        let evidence =
+            retire_exchange_evidence(&mut tx, &claim.event_id, claim.generation, now).await?;
         tx.commit().await?;
         Ok(Some(evidence))
     }
@@ -1854,7 +2022,7 @@ impl SelfRoleStore {
         let mut tx = self.pool.begin().await?;
         lock_panel(&mut tx, panel).await?;
         lock_event(&mut tx, &claim.event).await?;
-        lock_exchange_receipts(&mut tx, &claim.event).await?;
+        lock_exchange_receipts(&mut tx, &claim.event.event_id).await?;
         let now = self.now(&mut tx).await?;
         if !claim.intent_initialized()
             || !owns_terminal(&mut tx, claim, now).await?
@@ -1863,7 +2031,9 @@ impl SelfRoleStore {
             tx.rollback().await?;
             return Ok(None);
         }
-        let evidence = retire_exchange_evidence(&mut tx, &claim.event, now).await?;
+        let evidence =
+            retire_exchange_evidence(&mut tx, &claim.event.event_id, claim.event.generation, now)
+                .await?;
         tx.commit().await?;
         claim.event.effects = evidence.effects.clone();
         claim.event.exchange_pending = evidence.exchange_pending;
@@ -2187,7 +2357,7 @@ async fn check_panel_scope(
 // uncertainty into the legacy floor. Missing upgrade attribution fails closed.
 async fn ensure_exchange_baseline(
     conn: &mut PgConnection,
-    claim: &EventClaim,
+    event_id: &str,
 ) -> Result<(), StoreError> {
     sqlx::query(
         "INSERT INTO self_role_exchange_baselines
@@ -2196,7 +2366,7 @@ async fn ensure_exchange_baseline(
              OR unresolved_removed_role_ids <> '[]',unresolved_added_role_ids,unresolved_removed_role_ids
          FROM self_role_audit WHERE event_id=$1 ON CONFLICT (event_id) DO NOTHING",
     )
-    .bind(&claim.event_id)
+    .bind(event_id)
     .execute(conn)
     .await?;
     Ok(())
@@ -2223,15 +2393,12 @@ async fn pin_legacy_exchange(
     Ok(())
 }
 
-async fn lock_exchange_receipts(
-    conn: &mut PgConnection,
-    claim: &EventClaim,
-) -> Result<(), StoreError> {
+async fn lock_exchange_receipts(conn: &mut PgConnection, event_id: &str) -> Result<(), StoreError> {
     sqlx::query(
         "SELECT exchange_id FROM self_role_exchanges WHERE event_id=$1
          ORDER BY exchange_id FOR UPDATE",
     )
-    .bind(&claim.event_id)
+    .bind(event_id)
     .fetch_all(conn)
     .await?;
     Ok(())
@@ -2239,15 +2406,16 @@ async fn lock_exchange_receipts(
 
 async fn retire_exchange_evidence(
     conn: &mut PgConnection,
-    claim: &EventClaim,
+    event_id: &str,
+    generation: i32,
     now: OffsetDateTime,
 ) -> Result<ReceiptEvidence, StoreError> {
-    ensure_exchange_baseline(conn, claim).await?;
+    ensure_exchange_baseline(conn, event_id).await?;
     let (legacy_pending, added, removed): (bool, String, String) = sqlx::query_as(
         "SELECT legacy_pending,unresolved_added_role_ids,unresolved_removed_role_ids
          FROM self_role_exchange_baselines WHERE event_id=$1",
     )
-    .bind(&claim.event_id)
+    .bind(event_id)
     .fetch_one(&mut *conn)
     .await?;
     let legacy_added: Vec<String> = serde_json::from_str(&added)?;
@@ -2258,14 +2426,14 @@ async fn retire_exchange_evidence(
          unresolved_added_role_ids,unresolved_removed_role_ids]
          FROM self_role_audit WHERE event_id=$1",
     )
-    .bind(&claim.event_id)
+    .bind(event_id)
     .fetch_one(&mut *conn)
     .await?;
     let receipts: Vec<RetirementRow> = sqlx::query_as(
         "SELECT role_id,adding,compensating,disposition,response_status,retired_at IS NOT NULL
          FROM self_role_exchanges WHERE event_id=$1",
     )
-    .bind(&claim.event_id)
+    .bind(event_id)
     .fetch_all(&mut *conn)
     .await?;
     let evidence = retired_receipt_evidence(
@@ -2286,9 +2454,9 @@ async fn retire_exchange_evidence(
              THEN $4 ELSE settled_as END
          WHERE event_id=$1 AND retired_at IS NULL AND disposition <> 'pending'",
     )
-    .bind(&claim.event_id)
+    .bind(event_id)
     .bind(now)
-    .bind(claim.generation)
+    .bind(generation)
     .bind(SETTLED_EXPIRED_UNKNOWN)
     .execute(&mut *settlement)
     .await;
@@ -2301,9 +2469,9 @@ async fn retire_exchange_evidence(
                 "UPDATE self_role_exchanges SET retired_at=$2,retired_generation=$3
                  WHERE event_id=$1 AND retired_at IS NULL AND disposition <> 'pending'",
             )
-            .bind(&claim.event_id)
+            .bind(event_id)
             .bind(now)
-            .bind(claim.generation)
+            .bind(generation)
             .execute(&mut *conn)
             .await?;
         }
@@ -2320,7 +2488,7 @@ async fn retire_exchange_evidence(
     }
     query
         .bind(evidence.exchange_pending)
-        .bind(&claim.event_id)
+        .bind(event_id)
         .execute(conn)
         .await?;
     Ok(evidence)
@@ -2519,7 +2687,7 @@ async fn insert_role_exchange(
     claim: &EventClaim,
     intent: &ExchangeIntent,
 ) -> Result<ExchangeTicket, StoreError> {
-    ensure_exchange_baseline(&mut *conn, claim).await?;
+    ensure_exchange_baseline(&mut *conn, &claim.event_id).await?;
     let (exchange_id, receipt_token): (String, String) = sqlx::query_as(
         "INSERT INTO self_role_exchanges
          (event_id,origin_generation,role_id,adding,compensating)

@@ -7,7 +7,8 @@ import datetime
 import re
 import sys
 
-lines = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in open(sys.argv[1], errors="replace")]
+with open(sys.argv[1], errors="replace") as handle:
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in handle]
 at_least = float(sys.argv[2]) if len(sys.argv) > 2 else 3
 starts, results = {}, {}
 for line in lines:

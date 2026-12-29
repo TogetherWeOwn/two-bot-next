@@ -104,6 +104,10 @@ impl AutomodClaimLedger for HangingLedger {
     type Claim = ();
     type Error = String;
 
+    fn author_on_record(&self, _author_id: &str) -> bool {
+        true
+    }
+
     fn ledger_claim(
         &self,
         _: &DeliveryKey,
