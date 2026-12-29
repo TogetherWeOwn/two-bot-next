@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-twobot-3901-lfg-repair-limit-a1-25b2b51eae19",
+  "mode": "patch",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-twobot-3901-lfg-repair-limits-r1",
+  "repo": "TogetherWeOwn/two-bot-next",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "731bfefb9edf0a111a9e84f5a4f0b4a8b3ea03a2",
+  "setup": "full",
+  "start_by": 1798534176,
+  "task": "job-twobot-3901-lfg-repair-limits-r1",
+  "timeout_seconds": 3600
+}
