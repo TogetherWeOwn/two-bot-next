@@ -73,6 +73,7 @@ mod guild_event_tools;
 mod gateway_backoff;
 mod gateway_commands;
 mod gateway_failure;
+mod gateway_intake;
 mod gateway_metrics;
 mod gateway_replay;
 mod gateway_restart;
@@ -116,7 +117,12 @@ mod live_feed;
 mod logging;
 mod member_cli;
 mod member_count;
+mod member_list;
 mod member_runtime;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3664 edits this module; audited 0 outside-data panics"
+)]
 mod membership;
 mod metrics_http;
 mod moderation_cli;
@@ -147,6 +153,7 @@ mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
+mod reaction_queue;
 mod repeat_privacy_cli;
 mod restore_drill;
 mod retention_alerts;
@@ -155,6 +162,7 @@ mod retention_error_chain_acceptance_tests;
 mod retention_jobs;
 #[cfg(test)]
 mod retention_runtime_tests;
+mod retention_unqueued;
 mod roster_watch;
 #[expect(
     clippy::expect_used,
@@ -162,6 +170,7 @@ mod roster_watch;
 )]
 mod schedule_runtime;
 mod scheduled_jobs;
+mod scheduled_sticky;
 mod server;
 mod settings_jobs;
 #[cfg(test)]
@@ -444,6 +453,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
         match logging::time_startup("feature_pool", connect).await {
             Ok(Ok(store)) => {
                 metrics_http::register_pool(store.pool().clone());
+                two_bot_core::database_pool::release_idle(store.pool(), 2);
                 Some(store)
             }
             _ => {
@@ -1073,6 +1083,7 @@ async fn run(cli_args: &[String], row_staging: bool) {
                         guild_dispatch_capture: gateway::DispatchCapture::from_env(guild_id),
                         membership: Some(gateway_membership),
                         fact_capture: community_jobs::CaptureSpan::global(),
+                        roster_watch: roster_watch::RosterWatch::global(),
                     };
                     let intents = shard_state.intents(intents_from_env(&activation));
                     if let Some(writers) = server::statbot_capture_writers(&shard_state, intents) {

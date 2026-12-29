@@ -4,11 +4,16 @@
 use std::sync::Mutex as StdMutex;
 
 use serde_json::json;
+use twilight_gateway::Event;
 use two_bot_core::apply_web_contract;
+use two_bot_core::send_admission::{
+    AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, SendCompletion, SendCooldown,
+    TokenKey, IN_FLIGHT_LEASE_MS,
+};
 use two_bot_testsupport::TestDatabase;
 
 use super::*;
-use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
+use crate::discord_test_common::{MockRest, ResponseGate, RestRequest, ScriptedResponse};
 
 const GUILD: &str = "2222";
 const PAGE: &str = "/api/v10/guilds/2222/members?";
@@ -23,12 +28,21 @@ fn truth() -> Truth {
 }
 
 async fn discord(truth: &Truth) -> MockRest {
+    discord_with(truth, |_| {}).await
+}
+
+/// `after_page` runs once Discord has read a member page, before it answers.
+async fn discord_with(
+    truth: &Truth,
+    after_page: impl Fn(&Truth) + Send + Sync + 'static,
+) -> MockRest {
     let truth = Arc::clone(truth);
     MockRest::with_responder(move |request: &RestRequest| {
         if request.path.starts_with(PAGE) {
             let page: Vec<_> = truth.lock().unwrap().iter().map(|(id, bot, roles)| {
                 json!({"user": {"id": id.to_string(), "bot": bot}, "roles": roles})
             }).collect();
+            after_page(&truth);
             return ScriptedResponse::json(200, json!(page));
         }
         if request.path.ends_with("/guilds/2222") {
@@ -97,6 +111,218 @@ async fn age(lane: &ObservationLane, by: Duration) {
     }
 }
 
+#[derive(Debug)]
+struct Predecessor {
+    key: TokenKey,
+    until: std::sync::OnceLock<Instant>,
+    resume: std::sync::Once,
+}
+
+struct Released;
+
+impl SendCompletion for Released {
+    fn complete(
+        self: Box<Self>,
+        _: Option<SendCooldown>,
+    ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl SendAdmission for Predecessor {
+    fn token_key(&self) -> &TokenKey {
+        &self.key
+    }
+
+    fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
+        Box::pin(async move {
+            // Only the lease wait uses paused time. Database and loopback I/O use real time.
+            let until = self.until.get_or_init(|| {
+                tokio::time::pause();
+                Instant::now() + Duration::from_millis(IN_FLIGHT_LEASE_MS as u64)
+            });
+            if Instant::now() < *until {
+                return Err(AdmissionError::Blocked);
+            }
+            self.resume.call_once(tokio::time::resume);
+            Ok(AdmissionPermit::new(Box::new(Released)))
+        })
+    }
+}
+
+fn held_executor(mock: &MockRest) -> ActionExecutor {
+    crate::gateway::ensure_crypto_provider();
+    let token = "synthetic-lease-token";
+    let predecessor = Arc::new(Predecessor {
+        key: TokenKey::for_bot_token(token).unwrap(),
+        until: Default::default(),
+        resume: std::sync::Once::new(),
+    });
+    ActionExecutor::with_admission(token.to_owned(), Some(mock.origin()), predecessor).unwrap()
+}
+
+#[tokio::test]
+async fn counter_outlasts_a_dead_holder_and_rank_shares_its_first_scan() {
+    let Some(db) = database().await else { return };
+    let mock = discord(&truth()).await;
+    let rest = held_executor(&mock);
+    let lane = ObservationLane::default();
+    lane.watch.disconnected();
+    let began = Instant::now();
+    tokio::time::timeout(WEBSITE_JOB_TIMEOUT, tick(Kind::Counter, &db, &rest, &lane))
+        .await
+        .expect("counter must finish within its registered timeout");
+    assert!(began.elapsed() >= Duration::from_millis(IN_FLIGHT_LEASE_MS as u64));
+    assert_eq!(scans(&mock), 1);
+    tick(Kind::Rank, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 1, "the wait did not age the roster");
+    db.close().await.unwrap();
+}
+
+/// Hold the guild roles response after the bot has seen the promotion.
+async fn gated_promotion() -> (MockRest, Arc<ResponseGate>) {
+    let page = json!([{"user": {"id": "1", "bot": false}, "roles": ["11", "12"]}]);
+    let roles = json!([{"id": "11", "name": "Prospect"}, {"id": "12", "name": "Member"}]);
+    MockRest::start_gated(
+        vec![
+            ScriptedResponse::json(200, page),
+            ScriptedResponse::json(200, json!({"roles": roles})),
+        ],
+        ScriptedResponse::status(500),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rank_keeps_the_promotion_when_an_older_counter_roster_publishes_first() {
+    let Some(db) = database().await else { return };
+    let people = truth();
+    *people.lock().unwrap() = vec![(1, false, vec!["11"])];
+    let old = discord(&people).await;
+    let (new, gate) = gated_promotion().await;
+    let (a, b) = (ObservationLane::default(), ObservationLane::default());
+    let (old_rest, new_rest) = (rest(&old), rest(&new));
+    tick(Kind::Counter, &db, &old_rest, &a).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    people.lock().unwrap()[0].2.push("12");
+    tick(Kind::Counter, &db, &new_rest, &b).await;
+    let publish_old = async {
+        gate.wait_for_request().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // The gateway notification has not reached the old bot yet.
+        tick(Kind::Rank, &db, &old_rest, &a).await;
+        gate.release();
+    };
+    tokio::join!(tick(Kind::Rank, &db, &new_rest, &b), publish_old);
+    let members: i32 =
+        sqlx::query_scalar("SELECT member_count FROM web_v1.rank_counts WHERE rank_key = 'member'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(members, 1);
+    old.shutdown().await;
+    new.shutdown().await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn job_read_logs_the_cause_on_timeout_or_failure_but_not_for_missing_access() {
+    use tracing::Instrument as _;
+
+    let capture = crate::tracing_capture::global();
+    let case = "website-read-failures";
+    let mock = MockRest::start(
+        vec![ScriptedResponse::status(403), ScriptedResponse::status(404)],
+        ScriptedResponse::status(503),
+    )
+    .await;
+    let lane = ObservationLane::default();
+    async {
+        let held = held_executor(&mock);
+        let pending = scan_roster(Kind::Counter, now_iso(), &held, GUILD, &lane);
+        assert!(tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .is_err());
+        tokio::time::resume();
+        assert_eq!(scans(&mock), 0);
+
+        let ordinary = rest(&mock);
+        for _ in 0..3 {
+            assert!(matches!(
+                scan_roster(Kind::Rank, now_iso(), &ordinary, GUILD, &lane).await,
+                Err(ErrorClass::Rest)
+            ));
+        }
+    }
+    .instrument(tracing::info_span!("website_reads", capture_case = case))
+    .await;
+    let log = capture.text_for_case(case);
+    let warnings: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("WARN") && line.contains("cause="))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{log}");
+    assert!(warnings[0].contains("admission_blocked"));
+    assert!(warnings[1].contains("unavailable") && warnings[1].contains("rank"));
+    for line in warnings {
+        assert!(!line.contains(GUILD) && !line.contains("/guilds") && !line.contains("token"));
+    }
+}
+
+#[tokio::test]
+async fn rank_writes_after_a_mid_scan_cutoff_appear_in_rollback_delta() {
+    use two_bot_cutover::rollback_delta::{export_delta, report};
+
+    let Some(db) = database().await else { return };
+    let (mock, gate) = gated_promotion().await;
+    let lane = ObservationLane::default();
+    let client = rest(&mock);
+    let during_scan = async {
+        gate.wait_for_request().await;
+        let cutoff = now_iso();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        gate.release();
+        cutoff
+    };
+    let (_, cutoff) = tokio::join!(tick(Kind::Rank, &db, &client, &lane), during_scan);
+    let delta = report(db.pool(), &cutoff).await.unwrap();
+    let counts = [
+        "rank_snapshots",
+        "member_ranks",
+        "guild_counters",
+        "counter_snapshots",
+        "member_exclusions",
+    ]
+    .map(|name| {
+        delta
+            .tables
+            .iter()
+            .find(|t| t.table == name)
+            .unwrap()
+            .count
+            .unwrap()
+    });
+    assert_eq!(counts, [2, 1, 1, 1, 3]);
+
+    // A later counter tick must neither hide the rank write nor count as one.
+    let after = now_iso();
+    tick(Kind::Counter, &db, &client, &lane).await;
+    for (since, expected) in [(cutoff, 2), (after, 0)] {
+        let mut ranks = 0;
+        export_delta(db.pool(), &since, &mut |line| {
+            if serde_json::from_str::<Value>(&line).unwrap()["table"] == "rank_snapshots" {
+                ranks += 1;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(ranks, expected);
+    }
+    mock.shutdown().await;
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn idle_counter_replay_matches_a_scan_every_tick() {
     let Some(db) = database().await else { return };
@@ -132,6 +358,67 @@ async fn idle_counter_replay_matches_a_scan_every_tick() {
         let full_lane = ObservationLane::default();
         tick(Kind::Counter, &db, &full_rest, &full_lane).await;
         assert_eq!(reused, count(&db).await, "step {index}");
+    }
+    db.close().await.unwrap();
+}
+
+/// No event reports a member who leaves during an outage, so every counter tick
+/// has to look. One stale mark at the disconnect would miss the second leaver.
+#[tokio::test]
+async fn an_outage_scans_every_counter_tick_and_a_resume_restores_reuse() {
+    let Some(db) = database().await else { return };
+    let truth = truth();
+    let mock = discord(&truth).await;
+    let rest = rest(&mock);
+    let lane = ObservationLane::default();
+    let minute = Duration::from_secs(60);
+    let leave = |id: u64| truth.lock().unwrap().retain(|member| member.0 != id);
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    let humans = count(&db).await;
+
+    lane.watch.disconnected();
+    for (left, id) in [(1, 3), (2, 4)] {
+        leave(id);
+        age(&lane, minute).await;
+        tick(Kind::Counter, &db, &rest, &lane).await;
+        assert_eq!(count(&db).await, humans - left);
+        assert_eq!(scans(&mock) as i32, 1 + left);
+        tick(Kind::Rank, &db, &rest, &lane).await;
+        assert_eq!(scans(&mock) as i32, 1 + left, "rank shares the fresh scan");
+    }
+
+    lane.watch.observe(&Event::Resumed, GUILD);
+    age(&lane, minute).await;
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    assert_eq!(scans(&mock), 3, "the idle fast path is back");
+    db.close().await.unwrap();
+}
+
+/// The generation is read before the first page request: a member who leaves
+/// after Discord read the page is gone from the next tick, not in 15 minutes.
+#[tokio::test]
+async fn a_change_during_a_scan_makes_the_next_tick_scan_again() {
+    let Some(db) = database().await else { return };
+    let truth = truth();
+    let lane = ObservationLane::default();
+    let watch = lane.watch;
+    let mock = discord_with(&truth, move |truth| {
+        let mut members = truth.lock().unwrap();
+        let before = members.len();
+        members.retain(|member| member.0 != 3);
+        if members.len() != before {
+            watch.mark_dirty();
+        }
+    })
+    .await;
+    let rest = rest(&mock);
+    tick(Kind::Counter, &db, &rest, &lane).await;
+    let humans = count(&db).await;
+    for (scanned, left) in [(2, 1), (2, 1)] {
+        age(&lane, Duration::from_secs(60)).await;
+        tick(Kind::Counter, &db, &rest, &lane).await;
+        assert_eq!(scans(&mock), scanned);
+        assert_eq!(count(&db).await, humans - left);
     }
     db.close().await.unwrap();
 }

@@ -15,7 +15,8 @@ from worker_container_rollback import (APPLICATIONS, SHA, WORKERS, app_rollouts,
 from worker_container_rollback import VERSION_ID as UUID
 
 REPO = "TogetherWeOwn/two-bot-next"
-REF = "refs/heads/main"
+MAIN = re.compile(r"refs/heads/main")
+PRODUCTION_TAG = re.compile(r"refs/tags/production-.+")
 WORKER, APPLICATION = WORKERS["production"], APPLICATIONS["production"]
 PRODUCTION_URL = f"https://{WORKER}.5150.workers.dev"
 NAMESPACE = re.compile(r"[0-9a-f]{32}")
@@ -70,13 +71,14 @@ def github_get(path):
     return read_json(["gh", "api", "--hostname", "github.com", "--method", "GET", f"repos/{REPO}/{path}"], 10)
 
 
-def verify_dispatch(env, event, api=github_get):
+def verify_dispatch(env, event, api=github_get, *, ref=MAIN):
     sha = env.get("GITHUB_SHA")
-    require(env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_REF") == REF
+    require(env.get("GITHUB_REPOSITORY") == REPO and matches(ref, env.get("GITHUB_REF"))
             and matches(SHA, sha) and env.get("GITHUB_WORKFLOW_SHA") == sha,
             "invalid_dispatch_context")
     event = mapping(event)
-    require(event.get("ref") in ("main", REF) and event.get("inputs") in (None, {}), "invalid_dispatch_payload")
+    require(event.get("ref") in (env["GITHUB_REF"], env["GITHUB_REF"].split("/", 2)[2])
+            and event.get("inputs") in (None, {}), "invalid_dispatch_payload")
     commit = mapping(api("git/ref/heads/main").get("object"))
     require(commit.get("type") == "commit" and commit.get("sha") == sha, "dispatch_is_not_current_main")
 
@@ -88,7 +90,7 @@ def environment_policy(auto_approve, api=github_get):
     require(settings.get("name") == "production" and policy.get("custom_branch_policies") is True
             and policy.get("protected_branches") is False and number(branches.get("total_count")) == 1
             and [(mapping(row).get("type", "branch"), row.get("name")) for row in sequence(branches.get("branch_policies"))]
-            == [("branch", "main")], "production_environment_not_main_only")
+            == [("tag", "production-*")], "production_environment_not_tags_only")
     rules = [mapping(rule) for rule in sequence(settings.get("protection_rules"))]
     require(sum(rule.get("type") == "branch_policy" for rule in rules) == 1, "branch_rule_missing")
     reviewers = [sequence(rule.get("reviewers")) for rule in rules if rule.get("type") == "required_reviewers"]
@@ -192,7 +194,7 @@ def main(argv, env):
             return 0
         require(argv in (["guard"], ["recheck"]), "invalid_operation")
         event = decode(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
-        verify_dispatch(env, event)
+        verify_dispatch(env, event, ref=PRODUCTION_TAG)
         policy = environment_policy(env.get("AUTO_APPROVE"))
         if argv == ["guard"]:
             with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:

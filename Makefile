@@ -8,16 +8,21 @@ export RUSTC_WRAPPER ?= $(shell command -v sccache 2>/dev/null)
 
 setup:
 	cargo fetch --locked
-	bash .githooks/install.sh
+	git config --get core.hooksPath >/dev/null || git config core.hooksPath .githooks
 
 fmt:
 	cargo fmt --all
 
 fmt-check:
-	bash .config/rust-checks.sh fmt
+	cargo fmt --all --check
 
 lint:
-	bash .config/rust-checks.sh lint
+	cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings
+	cargo clippy --workspace --tests --examples --benches --all-features --locked -- \
+	  -D warnings \
+	  -A clippy::unwrap_used \
+	  -A clippy::expect_used \
+	  -A unfulfilled_lint_expectations
 
 typecheck:
 	cargo check --workspace --all-targets --locked
@@ -36,8 +41,7 @@ check: fmt-check lint typecheck test deny
 check-changed:
 	bash scripts/check-changed.sh
 
-staged: staged-migrations
-	bash .config/rust-checks.sh all
+staged: staged-migrations fmt-check lint
 
 # Checks a copy of the tree Git is about to commit, not the working files. `write-tree`
 # follows `git commit <path>` and leaves out files marked with `git add -N`.
@@ -47,4 +51,4 @@ staged-migrations:
 	GIT_DIR="$$(git rev-parse --absolute-git-dir)" GIT_INDEX_FILE="$(CURDIR)/target/staged.index" \
 		GIT_WORK_TREE="$(CURDIR)/target/staged" git read-tree --reset -u "$$tree"
 	@PYTHONDONTWRITEBYTECODE=1 python3 target/staged/scripts/check-migrations.py || \
-		{ echo "Fix the SQL or migrations.lock (see docs/migrations.md), then git add both." >&2; exit 1; }
+		{ echo "Fix the reported migration or time conversion errors, then stage the changes." >&2; exit 1; }

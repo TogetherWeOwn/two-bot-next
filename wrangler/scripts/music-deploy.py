@@ -8,12 +8,12 @@ local claim:
             (with --run, uploaded with that message; with --pool, serving that
             MUSIC_POOL_SIZE or the committed one)
   promote   one staging snapshot: staging serves SHA, uploaded by a successful
-            staging run of the workflow on main (the staging-first rule), and a
+            staging run of the workflow (the staging-first rule), and a
             committed production pool above zero needs that staging pool at
             zero with no staging player still running (the three Discord apps
             are shared)
   drain     production serves SHA, uploaded by a first-attempt production or
-            drain run of the workflow on main, so drain never ships new code
+            drain run of the workflow, so drain never ships new code
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
             structured 404/10007 for two-music-production (never uploaded), and
             main commits production pool 0; with --production-holds N, production
@@ -23,7 +23,6 @@ local claim:
             must belong to its own Discord app, none of them production's
   deploy-followups  upload and verify the private Discord delivery Worker
   catalogue    compare intended, account and published search fingerprints
-  needed    deploy-music-auto: does production still lack a main commit's Music inputs
   forward   a release run: refuse a SHA older than production, or any after a drain
 
 Run from wrangler/ with Cloudflare credentials in the environment.
@@ -62,15 +61,6 @@ UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 DISCORD_ID = re.compile(r"[1-9][0-9]{16,19}")
 CATALOGUE_ROUTE = "/release/catalogue"
 MAX_CATALOGUE_IDS = 1_000_000
-RELEASE_INPUTS = (
-    "wrangler/src/music/", "wrangler/src/request-id.ts", "wrangler/src/worker-request-id.ts",
-    "wrangler/src/security-headers.ts", "wrangler/src/stream-read.ts", "wrangler/src/music-bridge.ts",
-    "wrangler/music.wrangler.toml", "wrangler/music-followups.wrangler.toml",
-    "wrangler/package.json", "wrangler/package-lock.json",
-    "crates/music-worker/", "crates/music-core/", "crates/music-nntune/", "crates/music-worker-dave/",
-    "crates/music-audio/", "crates/core/", "crates/voice-probe/",
-    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
-)
 PRODUCTION_TITLE = re.compile(r"music (release|production|drain) ([0-9a-f]{40})")
 # A staging player that never started has no VM to stop: its record reads inactive
 # with no start time and no location, and the staging rollout that follows every
@@ -124,7 +114,7 @@ def uploader(message: str, actions: set[str]) -> tuple[str, str]:
 
 
 def require_run(run: dict, action: str, run_id: str, sha: str, repo: str, current: bool = False) -> None:
-    """The uploading run: this workflow, from main, the named action on `sha`, finished.
+    """The uploading run: this workflow, from main or a production- tag, the named action on `sha`, finished.
 
     Staging qualification needs success. A production or drain upload passed
     every pre-upload gate, so a later failure or cancellation must not block a drain.
@@ -137,12 +127,13 @@ def require_run(run: dict, action: str, run_id: str, sha: str, repo: str, curren
         titles.add(f"music {action} {sha}")
     done = current or (run.get("status") == "completed" and run.get("conclusion") in finished)
     if (str(run.get("id")) != run_id or run.get("path", "").split("@")[0] != WORKFLOW
-            or run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main"
+            or run.get("event") != "workflow_dispatch"
+            or not re.fullmatch(r"main|production-.+", str(run.get("head_branch")))
             or (run.get("repository") or {}).get("full_name") != repo
             or (run.get("head_repository") or {}).get("full_name") != repo
             or run.get("display_title") not in titles
             or run.get("run_attempt") != 1 or not done):
-        raise Refused(f"run {run_id} attempt 1 is not a finished {action} deploy of {sha} from main")
+        raise Refused(f"run {run_id} attempt 1 is not a finished {action} deploy of {sha} from main or a production- tag")
 
 
 def live_pool(version: dict) -> int | None:
@@ -757,20 +748,6 @@ def backwards(base: tuple[str, str] | None, sha: str, is_ancestor) -> str | None
     return None
 
 
-def release_needed(base: tuple[str, str] | None, sha: str, is_ancestor, changed) -> tuple[bool, str]:
-    """Whether `sha` should reach production by itself, and why not if it should not."""
-    if base is None:
-        return True, "no earlier production release"
-    if reason := backwards(base, sha, is_ancestor):
-        return False, reason
-    live = base[1]
-    if live == sha:
-        return False, "production already serves this commit"
-    if not changed(live, sha):
-        return False, f"no Music input changed since {live}"
-    return True, f"Music inputs changed since {live}"
-
-
 def last_release(repo: str) -> tuple[str, str] | None:
     runs = json.loads(subprocess.run(
         ["gh", "api", "--method", "GET", f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs",
@@ -795,7 +772,7 @@ def is_ancestor(old: str, new: str) -> bool:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue", "needed", "forward"])
+    parser.add_argument("check", choices=["live", "promote", "drain", "qualify", "deploy-followups", "catalogue", "forward"])
     parser.add_argument("--env", choices=["staging", "production"], default="production")
     parser.add_argument("--sha", default="")
     parser.add_argument("--repo", default="")
@@ -813,14 +790,7 @@ def main(argv: list[str]) -> int:
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
-        if args.check == "needed":
-            deploy, reason = release_needed(
-                last_release(args.repo), args.sha, is_ancestor,
-                lambda old, new: git_says("diff", "--quiet", old, new, "--", *RELEASE_INPUTS) != 0)
-            print(f"{'releasing' if deploy else 'skipping'} {args.sha}: {reason}")
-            with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-                out.write(f"deploy={str(deploy).lower()}\n")
-        elif args.check == "forward":
+        if args.check == "forward":
             if reason := backwards(last_release(args.repo), args.sha, is_ancestor):
                 raise Refused(reason)
             print(f"releasing {args.sha} does not go backwards")

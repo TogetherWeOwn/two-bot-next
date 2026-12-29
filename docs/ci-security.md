@@ -59,7 +59,7 @@ is the live negative test (production Workers must answer 403, staging 200);
 run it after any re-scope.
 
 Previews run the PR's own code with the `staging` Environment's secrets, so
-that Environment allows `main` and `refs/pull/*/merge`. Anyone who can push a
+that Environment allows `main`, `refs/pull/*/merge` and, for a Music release, `production-*` tags. Anyone who can push a
 branch can therefore use `STAGING_CLOUDFLARE_API_TOKEN` and the other staging
 secrets, and the Containers/Cloudchamber grant is account-wide: this token can
 still list (and, by the same grant, change) the production container
@@ -75,12 +75,13 @@ that plan, since staging deploys now come from `deploy-preview.yml` and
 
 ## Production route
 
-`deploy-production.yml` is the one live deployment workflow, and every merge
-to `main` runs it (`push` on `main`, plus `workflow_dispatch` to redeploy
-`main`) — there is no staging-run gate, no reviewer and no SHA input. Its
-`deploy` job runs in GitHub environment `production`, needs `changes` and
-`migrate_apply` (or its skip), and is scoped to this repository on
-`refs/heads/main`. `migrate_plan`/`migrate_apply` run in the
+`deploy-production.yml` is the one live deployment workflow. It starts only by
+`workflow_dispatch`, and `.github/scripts/release-gate.sh` stops it unless its
+commit is the head of `main` with a green `Check`. There is no staging-run gate
+and no SHA input. Its
+`deploy` job runs in GitHub environment `production`, needs `changes`,
+`live_check` and `migrate_apply` (or its skip), and is scoped to this repository on
+a `production-*` tag, the only ref that its environment admits. `migrate_plan`/`migrate_apply` run in the
 `production-migrate-plan`/`production-migrate-apply` environments with no
 approval step. See [production-deploy.md](production-deploy.md) for the full
 job breakdown and the automatic rollback on a failed readiness check.
@@ -108,8 +109,8 @@ enforcement; those offline configuration fixtures are not a replacement for it.
 
 ## Static audit exceptions
 
-`deploy-production.yml` triggers only on `push` to `main` and
-`workflow_dispatch` — no `workflow_run` trigger, so there is no
+`deploy-production.yml` triggers only on `workflow_dispatch` — no
+`workflow_run` trigger, so there is no
 `dangerous-triggers` suppression to carry. It has two `github-env`
 suppressions in the `deploy` job: the deploy-ID computation step (the script
 prints only a shape-enforced `DEPLOY_ID=<id>` line) and the config-render
@@ -125,7 +126,7 @@ are preserved until those callers migrate.
 Every `ci.yml` job runs on `ubuntu-latest` unless the repository variable
 `CI_HEAVY_RUNNER` is `boat` and the run is a first attempt on protected `main`
 or a same-repository PR into `main`, started by `Rick7C2`,
-`togetherweown[bot]` or `two-ops-two-bot-next[bot]` (both the original and the
+`togetherweown[bot]` or `two-ops-agent-2[bot]` (both the original and the
 triggering actor). Reruns, forks, other refs and other actors fall back to
 `ubuntu-latest`. The `worker` job also has a fallback: a same-repository PR
 (including reruns and any actor) uses `blacksmith-2vcpu-ubuntu-2404` when

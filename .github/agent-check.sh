@@ -6,7 +6,14 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 case "$*" in
   fmt) cargo fmt --all -- --check ;;
-  clippy) bash .config/rust-checks.sh clippy-workspace ;;
+  clippy)
+    cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings
+    cargo clippy --workspace --tests --examples --benches --all-features --locked -- \
+      -D warnings \
+      -A clippy::unwrap_used \
+      -A clippy::expect_used \
+      -A unfulfilled_lint_expectations
+    ;;
   worker)
     cd wrangler
     npm ci

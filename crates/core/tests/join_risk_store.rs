@@ -436,3 +436,18 @@ async fn upgrading_from_legacy_0015_loses_nothing() -> TestResult {
     );
     legacy.finish().await
 }
+
+#[tokio::test]
+async fn the_first_representable_join_counts_until_the_strict_cutoff() -> TestResult {
+    let db = TestDb::new(&[MIGRATION]).await?;
+    let guild = db.guild("earliest");
+    let tuning = policy(&guild, None);
+    let earliest = -62_167_219_200_000_i64; // 0000-01-01T00:00:00.000Z
+    for (member, age, expected) in [("first", 0, 1), ("second", 1, 2), ("third", WINDOW_MS, 2)] {
+        let now = earliest + age;
+        let join = observation(&tuning, &guild, member, now, 0);
+        let (count, _) = persisted(&db.store(), join, now).await?;
+        assert_eq!(count, expected);
+    }
+    db.finish().await
+}

@@ -38,3 +38,9 @@ mod tuning_test_support;
 
 #[cfg(test)]
 mod drop_poison_test_serial;
+
+#[cfg(test)]
+mod bug_66d8bbb6;
+
+#[cfg(test)]
+mod bug_4182f8fd;

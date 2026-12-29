@@ -8,7 +8,7 @@ from http.client import BadStatusLine, HTTPResponse, IncompleteRead
 import importlib.util
 import io
 import json
-import re
+import os
 import tomllib
 import unittest
 import urllib.error
@@ -554,7 +554,7 @@ class MusicDeployTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(music.Refused):
                 music.require_tag(bad, SHA)
 
-    def test_uploader_must_be_a_successful_dispatch_of_the_named_action_on_main(self):
+    def test_uploader_must_be_a_successful_dispatch_of_the_named_action_on_main_or_a_production_tag(self):
         self.assertEqual(music.uploader("music staging run 42", {"staging"}), ("staging", "42"))
         self.assertEqual(music.uploader("music drain run 42", {"production", "drain"}), ("drain", "42"))
         for message in ("", "music production run 42", "music staging run 0", "music staging run 42 x"):
@@ -563,12 +563,13 @@ class MusicDeployTest(unittest.TestCase):
         with self.assertRaises(music.Refused):
             music.uploader("music staging run 42", {"production", "drain"})
         music.require_run(run(), "staging", "42", SHA, REPO)
+        music.require_run(run(head_branch="production-20261228-180000"), "staging", "42", SHA, REPO)
         music.require_run(run(display_title=f"music drain {SHA}"), "drain", "42", SHA, REPO)
         music.require_run(run(display_title=f"music production {SHA}", conclusion="failure"), "production", "42", SHA, REPO)
         with self.assertRaises(music.Refused):
             music.require_run(run(display_title=f"music production {SHA}", conclusion="skipped"), "production", "42", SHA, REPO)
         for change in ({"id": 43}, {"path": ".github/workflows/other.yml"}, {"event": "push"},
-                       {"head_branch": "feat/x"}, {"head_repository": {"full_name": "fork/two-bot-next"}},
+                       {"head_branch": "feat/x"}, {"head_branch": "main-2"}, {"head_branch": "preproduction-1"}, {"head_branch": None}, {"head_repository": {"full_name": "fork/two-bot-next"}},
                        {"display_title": f"music production {SHA}"}, {"display_title": f"music staging {'b' * 40}"},
                        {"run_attempt": 2}, {"status": "in_progress"}, {"conclusion": "failure"}):
             with self.subTest(change=change), self.assertRaises(music.Refused):
@@ -927,19 +928,19 @@ class MusicDeployTest(unittest.TestCase):
         for key in ("durable_objects", "migrations"):
             self.assertEqual(production[key], staging[key])
 
-    def test_release_needed_ships_changed_inputs_and_never_regresses(self):
+    def test_a_release_never_goes_backwards_or_ends_a_drain(self):
         old, newer = "b" * 40, "c" * 40
         cases = [
-            ("first release", None, lambda a, b: False, lambda a, b: True, True),
-            ("changed inputs", ("production", old), lambda a, b: False, lambda a, b: True, True),
-            ("unrelated merge", ("production", old), lambda a, b: False, lambda a, b: False, False),
-            ("already live", ("production", SHA), lambda a, b: True, lambda a, b: True, False),
-            ("production is newer", ("production", newer), lambda a, b: True, lambda a, b: True, False),
-            ("operator drained", ("drain", old), lambda a, b: False, lambda a, b: True, False),
+            ("first release", None, False, None),
+            ("a newer commit", ("production", old), False, None),
+            ("the live commit again", ("production", SHA), True, None),
+            ("production is newer", ("production", newer), True, "which is newer"),
+            ("operator drained", ("drain", old), False, "dispatch a production run to resume"),
         ]
-        for name, base, ancestor, changed, expected in cases:
+        for name, base, ancestor, refusal in cases:
             with self.subTest(name):
-                self.assertEqual(music.release_needed(base, SHA, ancestor, changed)[0], expected)
+                reason = music.backwards(base, SHA, lambda a, b: ancestor)
+                self.assertIn(refusal, reason) if refusal else self.assertIsNone(reason)
 
     def test_a_release_run_proves_its_own_staging_upload_and_later_ones(self):
         release = run(display_title=f"music release {SHA}", status="in_progress", conclusion=None)
@@ -966,36 +967,6 @@ class MusicDeployTest(unittest.TestCase):
             self.assertEqual(music.last_release(REPO), ("drain", "2" * 40))
         with mock.patch.object(music.subprocess, "run", return_value=runs((f"music staging {SHA}", "2026-12-08T05:00:00Z", 1))):
             self.assertIsNone(music.last_release(REPO))
-
-    def test_release_inputs_cover_what_the_worker_and_image_build_from(self):
-        root = HERE.parents[1]
-
-        def covered(path):
-            relative = path.relative_to(root).as_posix()
-            return any(relative == item or (item.endswith("/") and relative.startswith(item)) for item in music.RELEASE_INPUTS)
-
-        pending = [*(root / "wrangler/src/music").glob("*.ts"), root / "wrangler/src/music/index.ts"]
-        seen = set()
-        while pending:
-            source = pending.pop()
-            if source in seen:
-                continue
-            seen.add(source)
-            self.assertTrue(covered(source), f"{source} is imported by the Music Worker but is not a release input")
-            for target in re.findall(r'from "(\.[^"]+)"', source.read_text()):
-                pending.append((source.parent / target).resolve())
-        pending, crates = [root / "crates/music-worker"], set()
-        while pending:
-            crate = pending.pop()
-            if crate in crates:
-                continue
-            crates.add(crate)
-            self.assertTrue(covered(crate / "Cargo.toml"), f"{crate} builds into the Music image but is not a release input")
-            manifest = tomllib.loads((crate / "Cargo.toml").read_text())
-            for table in ("dependencies", "build-dependencies"):
-                for dependency in manifest.get(table, {}).values():
-                    if isinstance(dependency, dict) and "path" in dependency:
-                        pending.append((crate / dependency["path"]).resolve())
 
 
 if __name__ == "__main__":

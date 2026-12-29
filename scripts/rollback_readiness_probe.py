@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "wrangler/wrangler.toml"
 ARCHIVE_PREFIX = "two-funnel-"
 ARCHIVE_SUFFIX = ".ndjson.gz"
-DUMP_VERSIONS = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21)
+DUMP_VERSIONS = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23)
 COMPRESSED_CAP = 1 << 30
 DECOMPRESSED_CAP = 1 << 30
 LINE_CAP = 8 << 20
@@ -53,27 +53,36 @@ READYZ_STATES = ("ready", "starting", "down")
 READYZ_REQUIRED = ("process", "gateway", "database", "token_invalid")
 READYZ_ALLOWED = frozenset({"process", "gateway", "database", "token_invalid"})
 READYZ_PARKED = {"gateway": ("down", "starting")}
-# Sequences of tables that backups exclude. A fresh restore target restarts them.
+ROWLESS_MARK_REQUIRED_SINCE = {
+    ("music_favorites", "id"): 22,
+    ("music_playlists", "id"): 22,
+    ("rollback_journal", "id"): 23,
+}
 EXCLUDED_ID_USED_OUTSIDE_DATABASE = {
     ("gateway_onboarding_jobs", "id"): False,
-    ("music_favorites", "id"): True,
-    ("music_playlists", "id"): True,
+    **dict.fromkeys(ROWLESS_MARK_REQUIRED_SINCE, True),
 }
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
 # allocators that exist, mirroring STANDALONE_SEQUENCES of the restore
-# (crates/core/src/backup/dump.rs). Also reports whether last_value is readable:
-# pg_sequences reports NULL both for "never called" and "no privilege".
+# (crates/core/src/backup/dump.rs). `last_value` is the last id that counts as
+# issued, or NULL while the sequence still stands at its start. Tag direct reads
+# because older pg_sequences results also show NULL after a rollback import or a
+# restore, which set the next id with is_called = false. information_schema would
+# leave out every table the login may not read.
 SEQUENCES_QUERY = """\
 SELECT coalesce(json_agg(json_build_object(
          'table', t.table_name, 'column', t.column_name, 'sequence', t.seq,
-         'last_value', s.last_value,
-         'readable', has_sequence_privilege(t.seq, 'SELECT,USAGE'))
+         'position_kind', 'last_issued',
+         'last_value', CASE WHEN p.is_called THEN p.last_value
+                            WHEN p.last_value <> s.start_value THEN p.last_value - s.increment_by END,
+         'readable', has_sequence_privilege(t.seq, 'SELECT'))
        ORDER BY t.table_name, t.column_name), '[]'::json)
-FROM (SELECT table_name, column_name,
-             pg_get_serial_sequence(
-               quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) AS seq
-      FROM information_schema.columns
-      WHERE table_schema = current_schema()
+FROM (SELECT relname AS table_name, attname AS column_name,
+             pg_get_serial_sequence(quote_ident(nspname) || '.' || quote_ident(relname), attname) AS seq
+      FROM pg_attribute
+      JOIN pg_class c ON c.oid = attrelid
+      JOIN pg_namespace n ON n.oid = relnamespace
+      WHERE nspname = current_schema() AND relkind IN ('r', 'p') AND attnum > 0 AND NOT attisdropped
       UNION ALL
       SELECT table_name, column_name, format('%I.%I', current_schema(), seq)
       FROM (VALUES ('guild_settings', 'version', 'guild_settings_version_seq'),
@@ -81,6 +90,12 @@ FROM (SELECT table_name, column_name,
            AS standalone (table_name, column_name, seq)
       WHERE to_regclass(seq) IS NOT NULL) t
 JOIN pg_sequences s ON format('%I.%I', s.schemaname, s.sequencename) = t.seq
+CROSS JOIN LATERAL (
+  SELECT (xpath('/row/last_value/text()', position))[1]::text::bigint AS last_value,
+         (xpath('/row/is_called/text()', position))[1]::text::boolean AS is_called
+  FROM (SELECT CASE WHEN has_sequence_privilege(t.seq, 'SELECT') THEN
+                 query_to_xml(format('SELECT last_value, is_called FROM %s', t.seq), false, true, '')
+               END AS position) AS state) p
 WHERE t.seq IS NOT NULL;
 """
 
@@ -212,8 +227,11 @@ def validate_manifest(obj):
             raise ProbeError(f"manifest table {name} has an invalid column list")
         if not is_int(table.get("count"), high=(1 << 64) - 1):
             raise ProbeError(f"manifest table {name} has an invalid row count")
-    if "sequenceMarks" in obj:
-        sequence_positions(obj["sequenceMarks"], names)
+    marks = sequence_positions(obj["sequenceMarks"], names) if "sequenceMarks" in obj else {}
+    missing = [".".join(key) for key, since in ROWLESS_MARK_REQUIRED_SINCE.items()
+               if obj["version"] >= since and key not in marks]
+    if missing:
+        raise ProbeError(f"manifest has no sequence mark for {', '.join(missing)}")
     return obj
 
 
@@ -287,6 +305,9 @@ def load_live_sequences(path):
                 or "last_value" not in row
                 or not (row["last_value"] is None or is_int(row["last_value"], low=-I64_MAX - 1))):
             raise ProbeError(f"{path} row {row!r:.80} does not match the SEQUENCES_QUERY shape")
+        if row.get("position_kind") != "last_issued":
+            raise ProbeError(f"{path} uses an incompatible sequence format. "
+                             "Run the SQL from --print-sequences-query again and replace the --sequences file.")
     if not rows:
         raise ProbeError("live query returned no sequences: wrong database, schema or role")
     return rows
@@ -298,8 +319,10 @@ def sequence_positions(marks, tables):
     positions = {}
     for mark in marks:
         if (not isinstance(mark, dict) or not isinstance(mark.get("table"), str)
-                or mark["table"] not in tables or not isinstance(mark.get("column"), str)
-                or not mark["column"] or not is_int(mark.get("lastValue"), low=-I64_MAX - 1)
+                or not isinstance(mark.get("column"), str) or not mark["column"]
+                or not (mark["table"] in tables
+                        or EXCLUDED_ID_USED_OUTSIDE_DATABASE.get((mark["table"], mark["column"])))
+                or not is_int(mark.get("lastValue"), low=-I64_MAX - 1)
                 or not isinstance(mark.get("isCalled"), bool)
                 or not is_int(mark.get("increment"), low=-I64_MAX - 1) or mark["increment"] == 0):
             raise ProbeError("manifest has an invalid sequence mark")
@@ -323,13 +346,15 @@ def check_sequences(manifest, rows):
         # Legacy marks never go below zero, and the CAS allocator counts down from -1.
         if not modern and key != ("guild_settings", "cas_version"):
             mark = legacy.get(key[0], manifest["eventsSequence"] if key == ("events", "id") else None)
-        excluded = row["table"] not in tables
+        used_outside = EXCLUDED_ID_USED_OUTSIDE_DATABASE.get(key)
+        excluded = row["table"] not in tables and not (used_outside and key in marks)
         if excluded and key not in EXCLUDED_ID_USED_OUTSIDE_DATABASE:
             problems.append(f"{where} (table not in the backup)")
         elif not row["readable"]:
-            problems.append(f"{where} (no SELECT/USAGE on {row['sequence']})")
-        elif excluded and EXCLUDED_ID_USED_OUTSIDE_DATABASE[key] and row["last_value"] is not None:
-            problems.append(f"{where} (live {row['last_value']}, not in the backup, a fresh target would reuse ids)")
+            problems.append(f"{where} (no SELECT on {row['sequence']})")
+        elif excluded and used_outside and row["last_value"] is not None:
+            problems.append(f"{where} (live {row['last_value']}, not in the backup, "
+                            "a fresh target would reuse ids, take a new backup)")
         elif excluded:
             exempt.append(where)
         elif mark is None:

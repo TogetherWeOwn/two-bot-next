@@ -33,7 +33,7 @@ fi
 
 # Install exactly what the lockfile says; a stale lockfile must fail, not be rewritten.
 cd "$worktree"
-bash "$worktree/.githooks/install.sh"
+git config --get core.hooksPath >/dev/null || git config core.hooksPath .githooks
 { cargo fetch --locked && npm ci --prefix wrangler; } 2>&1 | tee "$log"
 
 # Worktrees link main-checkout env files; replace only symlinks so real files always survive.

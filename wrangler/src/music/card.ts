@@ -8,7 +8,7 @@ const COMPONENTS_V2 = 1 << 15;
 const CARD_BYTES = 32 * 1024;
 type CardBody = { components: unknown[] };
 export type Restore = [string, number][];
-export type CardUpdate = { marker: string; create: boolean; opened_ms?: number; body: CardBody; fallback: CardBody | null; restore?: Restore };
+export type CardUpdate = { marker: string; create: boolean; opened_ms?: number; refresh?: boolean; body: CardBody; fallback: CardBody | null; restore?: Restore };
 const RESTORABLE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 function restorable(value: unknown): value is Restore {
@@ -40,13 +40,14 @@ export async function cardUpdate(request: Request): Promise<CardUpdate | undefin
     if (typeof update?.marker === "string" && MARKER.test(update.marker) && typeof update.create === "boolean"
       && Array.isArray(update.body?.components) && (update.fallback === null || Array.isArray(update.fallback?.components))) {
       return { marker: update.marker, create: update.create, opened_ms: update.opened_ms, body: { components: update.body.components },
+        refresh: update.refresh === true,
         fallback: update.fallback && { components: update.fallback.components },
         ...(restorable(update.restore) ? { restore: update.restore } : {}) };
     }
   } catch { }
 }
 
-export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_ms: unknown, ids: string[], expires = Date.now() + 3_000) {
+export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_ms: unknown, ids: string[], expires = Date.now() + 3_000, refresh = false) {
   const user_ids = [...new Set(ids)];
   if (!user_ids.length) return new Set<string>();
   const unavailable = () => {
@@ -57,7 +58,7 @@ export async function visibleRequesters(env: MusicEnv, guild_id: string, opened_
     || !Number.isSafeInteger(opened_ms) || !env.TWO_BOT || !env.MUSIC_CONTROL_HMAC || expires <= Date.now()) return unavailable();
   try {
     const signal = AbortSignal.timeout(expires - Date.now());
-    const request = await callbackRequest(env.MUSIC_CONTROL_HMAC, "requesters", { guild_id, opened_ms, user_ids }, signal);
+    const request = await callbackRequest(env.MUSIC_CONTROL_HMAC, "requesters", { guild_id, opened_ms, user_ids, ...(refresh && { refresh }) }, signal);
     if (!request) return unavailable();
     const response = await relayControl((forward) => env.TWO_BOT!.fetch(forward), request, signal);
     const allowed = response.ok ? await response.json<unknown>() : null;
@@ -73,7 +74,7 @@ export async function scrubCard(env: MusicEnv, guild: string, update: CardUpdate
   const text = [update.body, update.fallback].flatMap((body) => body?.components.flatMap((container: any) =>
     Array.isArray(container?.components) ? texts(container.components) : []) ?? []);
   const ids = text.flatMap(({ content }) => Array.from((content as string).matchAll(TAG), (match) => match[2]!));
-  const visible = await visibleRequesters(env, guild, update.opened_ms, ids);
+  const visible = await visibleRequesters(env, guild, update.opened_ms, ids, undefined, update.refresh);
   for (const part of text) {
     part.content = part.content.replace(TAG, (tag: string, prefix: string, id: string) =>
       visible.has(id) ? tag : prefix === "・" ? "" : "from a member");

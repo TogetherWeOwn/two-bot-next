@@ -64,7 +64,13 @@ pub mod reengagement;
 pub mod rest;
 pub mod retention;
 pub mod retention_alerts;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3925 edits this module; audited 0 outside-data panics"
+)]
+pub mod retention_unqueued;
 pub mod rollback_candidate;
+pub mod rollback_compare;
 pub mod rollback_delta;
 #[expect(
     clippy::expect_used,
