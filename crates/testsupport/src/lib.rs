@@ -256,7 +256,7 @@ fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
 /// Cluster roles that grant migrations check for, and some tests create. The
 /// template key includes which exist, so a template never freezes the grants
 /// of an earlier role state.
-const TEMPLATE_ROLE_GATES: [&str; 2] = ["two_bot_migrator_ro", "two_bot_runtime"];
+const TEMPLATE_ROLE_GATES: [&str; 3] = ["two_bot_migrator_ro", "two_bot_runtime", "two_web_reader"];
 
 /// Fingerprint everything that decides what `Migrator::run` applies, plus the
 /// gating roles that exist. Fields are length-prefixed so they cannot shift.
@@ -1219,7 +1219,15 @@ mod tests {
             let roles: Vec<String> = roles.iter().map(|r| r.to_string()).collect();
             template_name_for(template_fingerprint(&m, &roles))
         };
-        assert_eq!(key(&TEMPLATE_ROLE_GATES), "two_bot_tpl_ded642b5b32f6d37");
+        assert_eq!(
+            key(&["two_bot_migrator_ro", "two_bot_runtime"]),
+            "two_bot_tpl_ded642b5b32f6d37"
+        );
+        assert_ne!(
+            key(&["two_bot_migrator_ro", "two_bot_runtime"]),
+            key(&TEMPLATE_ROLE_GATES)
+        );
+        assert_eq!(key(&TEMPLATE_ROLE_GATES), "two_bot_tpl_426ca7ac7127d66f");
         assert_ne!(key(&["two_bot_runtime"]), key(&TEMPLATE_ROLE_GATES));
         assert_ne!(key(&["two_bot_runtime"]), tpl_name(&m));
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");

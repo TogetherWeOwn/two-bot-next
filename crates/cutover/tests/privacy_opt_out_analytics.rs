@@ -175,6 +175,22 @@ async fn opt_out_deletes_all_member_analytics_and_no_other_row() {
             assert_eq!(after[table].len(), 1, "{table}");
             continue;
         }
+        if table.as_str() == "leaderboard_hide_revision" {
+            assert_eq!(rows.len(), 1, "{table} before");
+            assert_eq!(after[table].len(), 1, "{table} after");
+            let before_val: serde_json::Value =
+                serde_json::from_str(&rows[0]).expect("before revision json");
+            let after_val: serde_json::Value =
+                serde_json::from_str(&after[table][0]).expect("after revision json");
+            assert_eq!(before_val["singleton"], true, "{table} before singleton");
+            assert_eq!(after_val["singleton"], true, "{table} after singleton");
+            assert_eq!(
+                after_val["revision"].as_i64(),
+                Some(before_val["revision"].as_i64().unwrap() + 1),
+                "{table} must advance by exactly 1 on privacy opt-out"
+            );
+            continue;
+        }
         let mut expected = rows.clone();
         if ANALYTICS.contains(&table.as_str()) {
             expected.retain(|row| !names_member(row));
