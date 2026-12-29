@@ -9,6 +9,8 @@ This check covers one member journey:
 1. An ordinary guild member (`permissions_bitmask: 0`) runs `/help` with no options.
 2. The member follows one listed member command (`/rank`) advertised in the `/help` reply.
 
+The replay accepts the three lines from [`rank_text`](../../crates/core/src/leveling.rs) with no embeds or extra lines. It checks the escaped display name, a position within the member count or `Unranked` with zero XP, and the XP breakdown against the level curve. A stored zero-XP row can still have a numeric rank. The optional Rooms Sparked line added by the Discord adapter falls outside this check.
+
 The offline replay reads the hand-written fixture in [fixtures/member_help_journey.json](fixtures/member_help_journey.json). A change in the bot's real `/help` or `/rank` runtime output does not make this offline replay fail unless a caller passes a fresh Rust bundle with `--rust-payloads`, and that bundle (`help_embed_smoke_payloads`) covers `/help` embeds only, not `/rank`. The live member check in TWO Staging has not been run yet.
 
 All other TWO Bot features remain uncovered by this check. The full uncovered list lives in [journey-map.json](journey-map.json).
@@ -58,7 +60,7 @@ To complete the live portion in the private TWO Staging guild (`1545644954272137
 The replay verifier writes redacted JSON receipts under schema `two_bot_help_journey_replay.v1`. Every offline receipt sets `mock: true` and lists the live gaps under `unverified`.
 
 - Exit `0` (`VERDICT PASS`): every step produced one usable reply, passed brand and permission checks, and contained no forbidden output.
-- Exit `1` (`VERDICT FAIL`): a step had a missing reply, duplicate reply, empty reply, unavailable or unlisted command, brand mismatch, or forbidden output.
+- Exit `1` (`VERDICT FAIL`): a step had a missing reply, duplicate reply, empty reply, unavailable or unlisted command, brand mismatch, malformed or inconsistent rank result, or forbidden output.
 - Exit `2` (`VERDICT REFUSED`): a fence or input check refused before verification ran (live guild ID, wrong application ID, malformed SHA, duplicate JSON keys, or non-offline mode claim).
 
 ## Undo

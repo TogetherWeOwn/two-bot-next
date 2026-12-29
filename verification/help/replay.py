@@ -75,6 +75,16 @@ CANONICAL_COMMAND_ITEM_RE = re.compile(r"^/(?P<name>(?:[a-z0-9-]|\\_)+)$", re.AS
 HELP_EMBED_ALLOWED_KEYS = frozenset({"type", "title", "description", "color", "footer", "fields"})
 HELP_FOOTER_ALLOWED_KEYS = frozenset({"text", "icon_url"})
 HELP_FIELD_ALLOWED_KEYS = frozenset({"name", "value", "inline"})
+MAX_STORED_XP = 9_007_199_254_740_991
+RANK_DISPLAY_NAME_LIMIT = 512
+RANK_NAME_RE = re.compile(
+    r"\*\*(?P<name>(?:[^\x00-\x1f\x7f\\`*_~|\[\]]|\\[\\`*_~|\[\]])+)\*\*"
+)
+RANK_LEVEL_RE = re.compile(
+    r"Level \*\*(?P<level>0|[1-9][0-9]{0,5})\*\* · Rank \*\*"
+    r"(?:#(?P<rank>[1-9][0-9]{0,19})\*\* of \*\*(?P<count>[1-9][0-9]{0,19})\*\*"
+    r"|Unranked\*\* \(no XP recorded\))"
+)
 
 
 @dataclass(frozen=True)
@@ -1199,6 +1209,40 @@ def _contains_forbidden(reply: RecordedReply, forbidden_substrings: Sequence[str
     return _text_has_forbidden(combined, forbidden_substrings)
 
 
+def _total_xp_for_level(level: int) -> int:
+    return 5 * level * (2 * level * level + 27 * level + 91) // 6
+
+
+def _valid_rank_reply(reply: RecordedReply) -> bool:
+    lines = reply.content.split("\n", 3)
+    if reply.embeds or len(lines) != 3 or len(lines[0]) > RANK_DISPLAY_NAME_LIMIT + 4:
+        return False
+    name = RANK_NAME_RE.fullmatch(lines[0])
+    if not name or not name["name"].strip() or re.search(r"<(?:[@#:/]|a:|t:|id:)", lines[0]):
+        return False
+
+    result = RANK_LEVEL_RE.fullmatch(lines[1])
+    total = re.match(r"XP \*\*([0-9][0-9,]{0,20})\*\*", lines[2])
+    if not result or not total:
+        return False
+    level = int(result["level"])
+    xp = int(total[1].replace(",", ""))
+    if result["rank"] is None:
+        if xp != 0:
+            return False
+    elif not int(result["rank"]) <= int(result["count"]) < 2**64:
+        return False
+
+    floor = _total_xp_for_level(level)
+    next_floor = _total_xp_for_level(level + 1)
+    if xp > MAX_STORED_XP or not floor <= xp < next_floor:
+        return False
+    return lines[2] == (
+        f"XP **{xp:,}** · {xp - floor:,}/{next_floor - floor:,} this level · "
+        f"**{next_floor - xp:,}** to level {level + 1}"
+    )
+
+
 def _valid_help_footer(footer_text: str | None, footer_base: str) -> str | None:
     if footer_text == footer_base:
         return footer_base
@@ -1716,9 +1760,11 @@ def verify_journey(
     follow_violations.extend(follow_env_violations)
 
     if follow_reply is not None and ViolationCode.EMPTY_RESPONSE not in follow_violations:
-        for snippet in followup_contract.required_content_substrings:
-            if snippet not in follow_reply.content:
-                follow_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        if not _valid_rank_reply(follow_reply) or any(
+            snippet not in follow_reply.content
+            for snippet in followup_contract.required_content_substrings
+        ):
+            follow_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
 
     follow_codes = _dedupe_codes(follow_violations)
     follow_cmd_label = _safe_command_label(followup_step.command, inventory)

@@ -6,6 +6,7 @@ import copy
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -852,6 +853,52 @@ class HelpJourneyReplayTests(unittest.TestCase):
         code, _, evidence = self.run_cli(canonical_live_count)
         self.assertEqual(0, code)
         self.assertEqual("PASS", evidence["verdict"])
+
+    def test_rank_accepts_rendered_member_results(self) -> None:
+        for content in (
+            "**New Member**\nLevel **0** · Rank **Unranked** (no XP recorded)\n"
+            "XP **0** · 0/100 this level · **100** to level 1",
+            "**Zero XP**\nLevel **0** · Rank **#2** of **3**\n"
+            "XP **0** · 0/100 this level · **100** to level 1",
+            "**Test\\_Member**\nLevel **20** · Rank **#2** of **1500**\n"
+            "XP **24,950** · 1,100/3,100 this level · **2,000** to level 21",
+        ):
+            with self.subTest(content=content):
+                data = copy.deepcopy(self.base_transcript)
+                self._reply(data, 1)["content"] = content
+                code, _, evidence = self.run_cli(data)
+                self.assertEqual(0, code)
+                self.assertEqual("PASS", evidence["verdict"])
+
+    def test_rank_requires_one_complete_consistent_result(self) -> None:
+        ranked = (
+            "**Member**\nLevel **5** · Rank **#1** of **1**\n"
+            "XP **1,500** · 350/475 this level · **125** to level 6"
+        )
+        missing_values = (
+            ranked[:match.start()] + ranked[match.end():]
+            for match in re.finditer(r"[0-9,]+", ranked)
+        )
+        for content in (
+            "Level **unavailable** · Rank **unavailable** · XP **unavailable** · Unable to level up",
+            *missing_values,
+            ranked.partition("\n")[2],
+            ranked + "\n",
+            ranked.replace("**#1** of **1**", "**Unranked** (no XP recorded)"),
+            ranked.replace("#1", "#2"),
+            ranked.replace("1,500", "1500"),
+            ranked.replace("125", "126"),
+        ):
+            with self.subTest(content=content):
+                data = copy.deepcopy(self.base_transcript)
+                self._reply(data, 1)["content"] = content
+                code, _, evidence = self.run_cli(data)
+                self.assertEqual(1, code)
+                self.assertEqual("FAIL", evidence["verdict"])
+                self.assertIn(
+                    replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
+                    self._step_violations(evidence, 1),
+                )
 
     def test_negative_wrong_rank_result_and_reply_envelope_fail(self) -> None:
         data = copy.deepcopy(self.base_transcript)
