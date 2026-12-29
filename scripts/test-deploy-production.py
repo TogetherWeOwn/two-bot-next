@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import Callable, TypedDict, cast
 
 import yaml
 
@@ -363,7 +363,7 @@ class MigrationStepsRun(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
         return done.returncode, outputs
 
-    def plan(self):
+    def plan(self) -> tuple[Path, dict[str, str]]:
         work = self.tmp / "plan"
         (work / "target/debug").mkdir(parents=True)
         runner = work / "target/debug/staging-migrate"
@@ -373,7 +373,7 @@ class MigrationStepsRun(unittest.TestCase):
         self.assertEqual(code, 0)
         return work, outputs
 
-    def apply(self, plan_work, outputs, change=None):
+    def apply(self, plan_work: Path, outputs: dict[str, str], change: Callable[[Path], None] | None = None) -> int:
         work = self.tmp / "apply"
         (work / "plan/target/debug").mkdir(parents=True)
         shutil.copyfile(plan_work / "production-migrate-manifest.json", work / "plan/production-migrate-manifest.json")

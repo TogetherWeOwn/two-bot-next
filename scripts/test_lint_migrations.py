@@ -488,7 +488,7 @@ def _has_comment_rollback_ack(sql: str, name: str) -> bool:
 
 
 def _expand_view_privs(raw: str) -> set[str]:
-    privs = set()
+    privs: set[str] = set()
     for part in raw.split(","):
         token = " ".join(part.strip().lower().split())
         if token in ("all", "all privileges"):
