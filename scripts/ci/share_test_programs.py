@@ -7,6 +7,7 @@ The repository keeps one program per file, so `cargo test --test <file>` still w
 
 A file stays separate when it, or a module it loads, could behave differently beside others:
 it changes process-wide state, starts itself again by test name, or names its crate root.
+A file with a lock in side_by_side.py stays separate too, and so has a time limit of its own.
 """
 
 from pathlib import Path

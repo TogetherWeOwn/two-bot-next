@@ -80,7 +80,8 @@ pub trait FunnelStore: Send + Sync {
     );
     /// Lowest empty message rung for a message arriving at `at`, or `None`
     /// when the ladder is full — including the redelivery guard (a rung is
-    /// filled only strictly after the rung below).
+    /// filled only strictly after the rung below). The gateway buffer also
+    /// returns a filled rung, for a message that arrives after a later one.
     fn next_message_rung(
         &self,
         guild_id: Snowflake,

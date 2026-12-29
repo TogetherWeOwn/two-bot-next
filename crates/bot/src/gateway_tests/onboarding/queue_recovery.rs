@@ -327,7 +327,7 @@ impl Bench {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> (GatewayFixture, Runner) {
         let mut ws = gateway(true).await;
-        sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
+        sqlx::query("UPDATE gateway_sessions SET resume_url = $1 WHERE shard_id = 0")
             .bind(&ws.mock.url)
             .execute(self.db.pool())
             .await
