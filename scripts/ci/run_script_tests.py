@@ -59,6 +59,7 @@ def run(path):
         done = subprocess.run(
             command(path), cwd=working_directory(path), capture_output=True, text=True,
             timeout=TIMEOUT_SECONDS, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            check=False,
         )
         return path, done.returncode, done.stdout + done.stderr, time.monotonic() - start
     except subprocess.TimeoutExpired:
@@ -71,7 +72,7 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="print what would run and exit")
     args = parser.parse_args(argv)
 
-    today = datetime.date.today()
+    today = datetime.datetime.now(datetime.timezone.utc).date()
     runnable, failures = [], []
     for path in discover():
         skip = SKIP.search((ROOT / path).read_text())

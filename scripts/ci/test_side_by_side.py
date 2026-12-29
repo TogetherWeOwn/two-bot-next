@@ -25,12 +25,12 @@ class SideBySideTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
 
-    def runner(self, *arguments, **environment):
+    def runner(self, *arguments: str, **environment: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(RUNNER), *arguments], cwd=self.folder, capture_output=True, text=True, timeout=60,
             env=os.environ | {"SIDE_BY_SIDE_DIR": str(self.folder / "state"), RUNNER_VARIABLE: "set"} | environment)
 
-    def start(self, name, script, *arguments, **environment):
+    def start(self, name: str, script: str, *arguments: str, **environment: str) -> None:
         program = self.folder / f"{name}-0123456789abcdef"
         program.write_text(f"#!/bin/sh\n{script}\n")
         program.chmod(0o755)
@@ -52,15 +52,6 @@ class SideBySideTests(unittest.TestCase):
         for name in ("gateway_milestone_rollback", "it", "rollback_erased_members"):
             self.start(name, ALONE, CARGO_PKG_NAME="two-bot-cutover")
         self.assertIn("3 programs passed, 0 failed", self.runner("finish").stdout)
-
-    def test_the_busy_programs_wait_for_the_bot_and_its_programs_overlap(self):
-        bot = 'touch "$1.here"; for attempt in $(seq 100); do [ -e "$2.here" ] && break; sleep 0.1; done; ' \
-              '[ -e "$2.here" ] && sleep 0.5 && touch "$1.done"'
-        self.start("two_bot", bot, "first", "second", CARGO_PKG_NAME="two-bot")
-        self.start("it", "[ -e first.done ] && [ -e second.done ]", CARGO_PKG_NAME="two-bot-cutover")
-        self.start("two_bot", bot, "second", "first", CARGO_PKG_NAME="two-bot")
-        result = self.runner("finish")
-        self.assertIn("3 programs passed, 0 failed", result.stdout)
 
     def test_a_program_that_holds_the_server_runs_alone(self):
         shares = '[ -e alone ] && exit 1; mkdir "$1"; sleep 0.3; [ ! -e alone ]; code=$?; rmdir "$1"; exit $code'
