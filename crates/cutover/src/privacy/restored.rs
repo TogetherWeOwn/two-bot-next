@@ -26,6 +26,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures_util::TryStreamExt;
+use sha2::{Digest, Sha256};
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Executor, PgConnection};
 use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
@@ -211,6 +212,42 @@ struct Servers {
     queued: HashMap<String, OffsetDateTime>,
 }
 
+enum Departure {
+    Left,
+    Kept,
+    Compare,
+}
+
+/// Read all ambiguous servers together. Even without a guild index this needs
+/// one scan of the table. Row digests have a fixed width and arrive in key
+/// order within each server, so memory grows only with the number of servers.
+async fn fingerprints(
+    db: &CutoverDb,
+    table: &'static str,
+    sql: &'static str,
+    guilds: &[String],
+) -> Result<HashMap<String, [u8; 32]>, ScanError> {
+    let mut tx = db.pool().begin_with("BEGIN READ ONLY").await?;
+    sqlx::raw_sql(RESTORE_SCAN).execute(&mut *tx).await?;
+    let mut hashes: HashMap<String, Sha256> = HashMap::new();
+    let mut rows = sqlx::query_as::<_, (String, Vec<u8>)>(sql)
+        .bind(guilds)
+        .fetch(&mut *tx);
+    while let Some((guild, digest)) = rows
+        .try_next()
+        .await
+        .map_err(|e| ScanError::reading(table, e))?
+    {
+        hashes.entry(guild).or_default().update(digest);
+    }
+    drop(rows);
+    tx.commit().await?;
+    Ok(hashes
+        .into_iter()
+        .map(|(guild, hash)| (guild, hash.finalize().into()))
+        .collect())
+}
+
 impl Servers {
     async fn read(db: &CutoverDb) -> Result<Self, RepeatError> {
         let queued: Vec<(String, OffsetDateTime)> =
@@ -224,28 +261,21 @@ impl Servers {
         })
     }
 
-    /// A capture or fence can be written after a purge. Compare the rows themselves
-    /// when the same tables remain, so a late replacement cannot hide a departure.
-    async fn left(
-        &self,
-        guild: &str,
-        restored: &HashSet<String>,
-        copy: &CutoverDb,
-    ) -> Result<bool, RepeatError> {
+    fn departure(&self, guild: &str, restored: &HashSet<String>) -> Departure {
         if self.queued.contains_key(guild) {
-            return Ok(true);
+            return Departure::Left;
         }
         let Some(kept) = self.held.get(guild) else {
-            return Ok(true);
+            return Departure::Left;
         };
         let has_bot_rows =
             |tables: &HashSet<String>| WRITTEN_BY_THE_BOT.iter().any(|t| tables.contains(*t));
         if has_bot_rows(kept) {
-            return Ok(false);
+            return Departure::Kept;
         }
         let only_fences = kept.iter().all(|t| t == WRITTEN_BY_ERASURES);
         if !only_fences && !has_bot_rows(restored) && !restored.contains(CAPTURES) {
-            return Ok(false);
+            return Departure::Kept;
         }
         // A staff setting can appear or disappear without the bot leaving.
         if has_bot_rows(restored)
@@ -253,48 +283,10 @@ impl Servers {
                 .iter()
                 .any(|table| kept.contains(*table) != restored.contains(*table))
         {
-            return Ok(true);
+            return Departure::Left;
         }
 
-        // Only ambiguous servers need a row comparison. Stream digests in key
-        // order so neither the captures nor the member keys leave PostgreSQL.
-        let mut source = self.db.pool().begin_with("BEGIN READ ONLY").await?;
-        let mut target = copy.pool().begin_with("BEGIN READ ONLY").await?;
-        for tx in [&mut source, &mut target] {
-            sqlx::raw_sql(RESTORE_SCAN).execute(&mut **tx).await?;
-        }
-        for (table, sql) in [
-            (
-                CAPTURES,
-                "SELECT sha256(record_send(c)) FROM event_store c
-                 WHERE guild_id = $1 ORDER BY id",
-            ),
-            (
-                WRITTEN_BY_ERASURES,
-                "SELECT sha256(record_send(f)) FROM music_member_erasure_fences f
-                 WHERE guild_id = $1 ORDER BY member_key",
-            ),
-        ] {
-            if !kept.contains(table) {
-                continue;
-            }
-            let rows = || sqlx::query_scalar::<_, Vec<u8>>(sql).bind(guild);
-            let mut before = rows().fetch(&mut *source);
-            let mut after = rows().fetch(&mut *target);
-            let failed = |e| ScanError::reading(table, e);
-            loop {
-                let row = before.try_next().await.map_err(failed)?;
-                if row != after.try_next().await.map_err(failed)? {
-                    return Ok(true);
-                }
-                if row.is_none() {
-                    break;
-                }
-            }
-        }
-        source.commit().await?;
-        target.commit().await?;
-        Ok(false)
+        Departure::Compare
     }
 
     /// The servers whose purge `restored` still has to know of, and since when it has an
@@ -310,11 +302,48 @@ impl Servers {
             .filter(|(guild, since)| self.queued.get(*guild) > Some(since))
             .map(|(guild, since)| (guild.clone(), Some(*since)))
             .collect();
+        let mut compare = Vec::new();
         for (guild, tables) in &here.held {
-            if !here.queued.contains_key(guild) && self.left(guild, tables, restored).await? {
-                left.push((guild.clone(), None));
+            if here.queued.contains_key(guild) {
+                continue;
+            }
+            match self.departure(guild, tables) {
+                Departure::Left => left.push((guild.clone(), None)),
+                Departure::Kept => {}
+                Departure::Compare => compare.push(guild),
             }
         }
+        let mut changed = HashSet::new();
+        for (table, sql) in [
+            (
+                CAPTURES,
+                "SELECT guild_id, sha256(record_send(c)) FROM event_store c
+                 WHERE guild_id = ANY($1) ORDER BY id",
+            ),
+            (
+                WRITTEN_BY_ERASURES,
+                "SELECT guild_id, sha256(record_send(f)) FROM music_member_erasure_fences f
+                 WHERE guild_id = ANY($1) ORDER BY guild_id, member_key",
+            ),
+        ] {
+            let guilds: Vec<_> = compare
+                .iter()
+                .copied()
+                .filter(|guild| here.held[*guild].contains(table))
+                .cloned()
+                .collect();
+            if guilds.is_empty() {
+                continue;
+            }
+            let source = fingerprints(&self.db, table, sql, &guilds).await?;
+            let copy = fingerprints(restored, table, sql, &guilds).await?;
+            changed.extend(
+                guilds
+                    .into_iter()
+                    .filter(|guild| source.get(guild) != copy.get(guild)),
+            );
+        }
+        left.extend(changed.into_iter().map(|guild| (guild, None)));
         Ok(left)
     }
 
