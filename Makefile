@@ -17,7 +17,12 @@ fmt-check:
 	cargo fmt --all --check
 
 lint:
-	cargo clippy --workspace --all-targets --locked -- -D warnings
+	cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings
+	cargo clippy --workspace --tests --examples --benches --all-features --locked -- \
+	  -D warnings \
+	  -A clippy::unwrap_used \
+	  -A clippy::expect_used \
+	  -A unfulfilled_lint_expectations
 
 typecheck:
 	cargo check --workspace --all-targets --locked

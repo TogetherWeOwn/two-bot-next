@@ -181,10 +181,22 @@ jobs:
           '
 
       - name: Check lints
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: |
+          cargo clippy --workspace --lib --bins --all-features --locked -- -D warnings
+          cargo clippy --workspace --tests --examples --benches --all-features --locked -- \
+            -D warnings \
+            -A clippy::unwrap_used \
+            -A clippy::expect_used \
+            -A unfulfilled_lint_expectations
 
       - name: Check lints (two-bot-core with db only)
-        run: cargo clippy -p two-bot-core --features db --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy -p two-bot-core --features db --lib --bins --locked -- -D warnings
+          cargo clippy -p two-bot-core --features db --tests --examples --benches --locked -- \
+            -D warnings \
+            -A clippy::unwrap_used \
+            -A clippy::expect_used \
+            -A unfulfilled_lint_expectations
 
       - name: Check rustdoc
         env:

@@ -84,6 +84,10 @@ pub mod game_activity;
 #[cfg(feature = "db")]
 pub mod game_activity_store;
 pub mod game_night;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PRs #3500, #3720, and #3802 edit this module; audited 0 outside-data panics"
+)]
 pub mod gateway_funnel;
 pub mod gateway_session;
 pub mod giveaway;
@@ -100,6 +104,10 @@ pub mod interaction_scope;
 pub mod internal_action_config;
 #[cfg(feature = "db")]
 pub mod internal_action_store;
+#[expect(
+    clippy::expect_used,
+    reason = "deferred while open PR #3451 edits this module; audited 0 outside-data panics"
+)]
 pub mod internal_actions;
 pub mod internal_settings;
 pub mod invites;
@@ -125,6 +133,10 @@ pub mod member_moderation;
 pub mod member_moderation_store;
 pub mod membership;
 pub mod message_safety;
+#[expect(
+    clippy::unwrap_used,
+    reason = "deferred while open PR #3696 edits this module; audited 0 outside-data panics"
+)]
 pub mod metrics;
 pub mod moderation;
 pub mod moderation_recent;
