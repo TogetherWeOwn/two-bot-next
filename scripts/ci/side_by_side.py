@@ -19,20 +19,18 @@ SLOTS = int(os.environ.get("SIDE_BY_SIDE_SLOTS", "4"))
 TIMEOUT_SECONDS = 900
 RUNNER_VARIABLE = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # Every database on the test server shares its roles and template1, so these programs take a
-# lock for themselves. Only one program with the same lock runs at a time.
+# lock for themselves. Only one program with the same lock runs at a time, and one with the
+# lock "server" runs while no other program does.
 EXCLUSIVE = {
     ("two-bot-core", "database_roles"): "roles",
     ("two-bot-cutover", "staging_migrate_db"): "roles",
-    # Busy on every core for minutes. Side by side, their statements ran into time limits.
-    ("two-bot-cutover", "it"): "cutover",
-    ("two-bot-cutover", "gateway_milestone_rollback"): "cutover",
-    ("two-bot-cutover", "rollback_erased_members"): "cutover",
     # Holds a session on template1, which stops every CREATE DATABASE meanwhile.
     ("two-bot-testsupport", "it"): "server",
+    # Busy on every core for minutes, which slows the programs next to them down until those
+    # run into their time limits. So these wait until the others are done.
+    ("two-bot-cutover", "gateway_milestone_rollback"): "server",
+    ("two-bot-cutover", "rollback_erased_members"): "server",
 }
-# The bot's tests need most of the time limit, so programs with this lock wait until they
-# are done. Next to the busy ones they were stopped on slow machines.
-SHARED = {("two-bot", "two_bot"): "cutover"}
 
 
 def state_folder():
@@ -42,7 +40,8 @@ def state_folder():
 
 
 def lock(path, mode=fcntl.LOCK_EX):
-    handle = open(path, "a")
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o666)
+    handle = os.fdopen(fd, "a")
     try:
         fcntl.flock(handle, mode)
     except BlockingIOError:
@@ -67,7 +66,7 @@ def run(command, log):
         try:
             code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output,
                                   stderr=subprocess.STDOUT, env=environment,
-                                  timeout=TIMEOUT_SECONDS).returncode
+                                  timeout=TIMEOUT_SECONDS, check=False).returncode
         except subprocess.TimeoutExpired:
             code = f"timed out after {TIMEOUT_SECONDS}s"
         except OSError as error:
@@ -79,12 +78,9 @@ def start(command):
     folder = state_folder()
     running = lock(folder / "running", fcntl.LOCK_SH)
     name = Path(command[0]).name.rpartition("-")[0]
-    program = (os.environ.get("CARGO_PKG_NAME"), name)
-    exclusive = EXCLUSIVE.get(program)
+    exclusive = EXCLUSIVE.get((os.environ.get("CARGO_PKG_NAME"), name))
     # A program that waits for its turn must not keep a slot from the others.
     slot = None if exclusive else free_slot(folder)
-    # Taken before this returns, so that every later program finds it.
-    shared = lock(folder / SHARED[program], fcntl.LOCK_SH) if program in SHARED else None
     number = len(list(folder.glob("*.log")))
     log = folder / f"{number:04}-{Path(command[0]).name}.log"
     log.touch()
@@ -97,12 +93,13 @@ def start(command):
     for stream in (0, 1, 2):
         os.dup2(quiet, stream)
     try:
-        held = [running, slot, shared]
+        held = [running, slot]
         if exclusive:
             held.append(lock(folder / exclusive))
         if exclusive != "server":
             held.append(lock(folder / "server", fcntl.LOCK_SH))
-        if exclusive:
+        # Alone it needs no slot. Programs that wait for the server can hold all of them.
+        if exclusive and exclusive != "server":
             held.append(free_slot(folder))
         run(command, log)
     finally:

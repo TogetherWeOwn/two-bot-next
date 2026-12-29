@@ -4709,6 +4709,9 @@ mod tests {
         impl AutomodClaimLedger for AcceptLedger {
             type Claim = UnitClaim;
             type Error = String;
+            fn author_on_record(&self, _author_id: &str) -> bool {
+                true
+            }
             async fn ledger_claim(
                 &self,
                 _: &DeliveryKey,

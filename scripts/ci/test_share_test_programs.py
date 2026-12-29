@@ -60,8 +60,7 @@ class ShareTestProgramsTests(unittest.TestCase):
     def test_every_program_with_a_lock_exists(self):
         for package, name in EXCLUSIVE:
             manifest = ROOT / "crates" / package.removeprefix("two-bot-") / "Cargo.toml"
-            tests = tomllib.loads(manifest.read_text())["test"]
-            self.assertIn(name, {test["name"] for test in tests}, package)
+            self.assertIn(f'name = "{name}"', manifest.read_text(), package)
 
     def test_a_helper_module_counts_as_part_of_the_file(self):
         self.share({

@@ -1,14 +1,11 @@
-import json
 import os
-import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from check_docs_index import DOC_LIMIT, INDEX_LIMIT, LARGE_DOCS, ROOT, check, dedupe, dedupe_text
+from check_docs_index import ROOT, dedupe_text
 
 
 class IndexFixtureTests(unittest.TestCase):

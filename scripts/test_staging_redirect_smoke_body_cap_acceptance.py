@@ -2,7 +2,6 @@ import argparse
 import contextlib
 import importlib
 import io
-import json
 import os
 from pathlib import Path
 import sys

@@ -10,6 +10,7 @@ pub(crate) const USAGE: &str = "\
   two-bot repeat-privacy [--execute]
       After a restore, before the gateway starts: repeat the opt-outs and the
       requested deletions that came after the backup, and keep the latest choices.
+      Queue the purge of each server that the previous database no longer keeps.
       Dry run by default: print totals, write nothing.
       Refuses once the gateway has started on the restored database.
       --execute repeats and verifies; requires TWO_ERASURE_ACTOR (max 120).
@@ -61,6 +62,7 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
             println!("opt-outs\t{}", repeated.opt_outs);
             println!("opt-ins\t{}", repeated.opt_ins);
             println!("requested deletions\t{}", repeated.deletions);
+            println!("servers to purge\t{}", repeated.servers);
             println!(
                 "operator erasures to repeat by hand\t{}",
                 repeated.operator_erasures

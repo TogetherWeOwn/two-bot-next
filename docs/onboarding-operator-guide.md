@@ -501,7 +501,12 @@ then, or leave the members' data out and start with an empty database.
 Before the gateway starts on the restored database:
 
 1. Stop the bot on the previous database, and let nobody write to it.
-2. After a native PostgreSQL restore, import an empty rollback file. Such a restore
+2. If the restored database lacks migrations, apply them first, whichever way it was
+   restored. Use `staging-migrate`, for production with `--target production`. Without
+   the migrations, `repeat-privacy` can stop with an error before it has repeated
+   everything. If it did, apply them and run it again.
+
+   After a native PostgreSQL restore, import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
    import adds no rows, but it ends the proofs and the trust. Without it,
    `repeat-privacy` refuses to run. After `two-bot restore` you do not need it. Run it
@@ -520,7 +525,7 @@ Before the gateway starts on the restored database:
    two-bot repeat-privacy
    ```
 
-   It prints four totals and `DRY RUN: no changes`, but no IDs.
+   It prints five totals and `DRY RUN: no changes`, but no IDs.
 4. Set `TWO_ERASURE_ACTOR` as for `erase-member`, and repeat them:
 
    ```sh
@@ -573,6 +578,24 @@ That loses what was stored since the start, also later choices.
 - It erases each member whose `/privacy delete` request came after the backup, or was
   completed after it. A request that was open then and is still open stays with the
   bot.
+- It repeats queued server purges. It also queues a purge if the previous database
+  lost all rows for the server, or lost its last member and event rows. A capture or
+  erasure fence can arrive after a purge. When the same tables remain and only these
+  rows suggest a departure, the command compares them. An unchanged copy adds no purge.
+  It queues servers before repeating member choices. If that fails, it leaves those
+  choices alone. A repeated choice can be the first row about a server. If the command
+  cannot queue it then, it fails and the next run queues it. The bot purges a
+  server only while Discord says that the bot is out of it, and drops the purge once
+  Discord names the server in a new session. So a server that is counted because all its
+  members opted out loses nothing else.
+- If the bot came back to a server after the backup and left it again, the purge gets the
+  deadline of the later removal.
+- It cannot see that the bot left a server in two cases: if the backup has no members, no
+  events and no captures (`event_store`) of that server and the previous database has
+  other rows of it, and if the bot came back since. The rows from before are then in the
+  restored database again. If you know of such a server, do not start the gateway on the
+  restored database, and do not delete single rows by hand. If the bot can still run on
+  the previous database, start it there again.
 - It checks everything again at the end. If something is left, it fails with the
   number. An unsettled moderation action can cause that, as for `erase-member`. Settle
   it and run the command again. A second run repeats only what is left.
@@ -598,10 +621,13 @@ to 5 are not needed. Skip them. Step 4 before the import can even keep a member 
 is in again: one who had repeated their opt-out right before the backup, and opted in, out
 and in again after it. Step 5, before or after the import, would also delete what a member
 who came back has stored since. After the import, step 3 shows if all of it is repeated: no
-opt-outs, no requested deletions and no operator erasures. If it refuses with `the restored
-database knows of later changes than the previous one`, somebody stored an opt-out on the
-restored database, or the URLs are swapped. Steps 6 and 7 stay. If the previous database was
-in use since the backup, expect that such a database does not pass step 7.
+opt-outs, no requested deletions and no operator erasures. The import does not know which
+server purges the previous database has finished. So if step 3 shows servers to purge, run
+step 4 after the import. With no opt-outs, no opt-ins and no requested deletions left, it
+only queues these purges. If step 3 refuses with `the restored database knows of later
+changes than the previous one`, somebody stored an opt-out on the restored database, or the
+URLs are swapped. Steps 6 and 7 stay. If the previous database was in use since the backup,
+expect that such a database does not pass step 7.
 
 Exit 0 or 3 from `rollback-delta import --apply` means the import committed. Exit 3
 means some rows were omitted. Review the [divergent rows](rollback-delta.md#what-an-import-changes)

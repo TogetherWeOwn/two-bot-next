@@ -91,7 +91,8 @@ rollback only. A row that the backup already has keeps its values, with a few
 [the comparison](#before-the-bot-starts-on-a-restored-database).
 
 - Follow the [order of a rollback](#order-of-a-rollback). Skip steps 2 to 5 of
-  [Restored databases](onboarding-operator-guide.md#restored-databases).
+  [Restored databases](onboarding-operator-guide.md#restored-databases). Only servers to
+  purge can still need step 4 there, after the import.
 - Import before the bot starts on that database, and never after. The bot would give
   new rows the IDs of exported ones, and the import then skips those.
 - Take one fresh export from the stopped source, after all privacy actions. An older one
@@ -342,6 +343,10 @@ What the import cannot see:
   without deleting the rows, and a later import then takes them for new ones. An older
   import of a part of a file can add the receipt of an opt-out without the opt-out, and
   a later import then takes that for an opt-in. Restore the backup again after one.
+- **Servers whose purge the live database has finished.** Their rows are back. After the
+  import, `two-bot repeat-privacy` counts them as `servers to purge`, see
+  [Restored databases](onboarding-operator-guide.md#restored-databases). A purge that is
+  still queued there comes with the export.
 - **Other rows that the live database deleted after the backup.** They are back, and
   nothing reports them. For example, a member who used `/privacy leaderboard-opt-in`
   after the backup is hidden on the leaderboards again until they repeat it.
