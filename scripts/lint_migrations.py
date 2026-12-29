@@ -1296,7 +1296,7 @@ class SchemaState:
     """
 
     def __init__(self, defs=None, *, trust_first_version=False):
-        self.defs: dict[tuple[str, ...], object] = dict(defs or {})
+        self.defs = dict(defs or {})
         self.statements = []
         self.notes = []
         self.built = {}

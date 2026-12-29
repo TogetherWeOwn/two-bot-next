@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+from collections.abc import Mapping
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Protocol
 import unittest
 from unittest.mock import patch
 
@@ -529,12 +531,12 @@ def _has_runtime_view_grants(sql: str) -> bool:
     return LEGACY_HIDE_PRIVS.issubset(granted)
 
 
-def _has_legacy_leaderboard_hide_view(sql: str) -> bool:
-    """True only when 0511 acknowledges the rename and installs the guarded replacement view with runtime ACLs."""
-    if not _has_comment_rollback_ack(sql, LEGACY_HIDE_TABLE):
-        return False
-    state = linter.SchemaState()
-    state.run_file(sql)
+class _SchemaSnapshot(Protocol):
+    @property
+    def defs(self) -> Mapping[tuple[str, ...], object]: ...
+
+
+def _has_guarded_hide_view(state: _SchemaSnapshot) -> bool:
     view = state.defs.get(("view", "public", LEGACY_HIDE_TABLE))
     if not isinstance(view, linter.ViewSpec):
         return False
@@ -561,7 +563,16 @@ def _has_legacy_leaderboard_hide_view(sql: str) -> bool:
         ):
             continue
         return False
-    return _has_runtime_view_grants(sql)
+    return True
+
+
+def _has_legacy_leaderboard_hide_view(sql: str) -> bool:
+    """True only when 0511 acknowledges the rename and installs the guarded replacement view with runtime ACLs."""
+    if not _has_comment_rollback_ack(sql, LEGACY_HIDE_TABLE):
+        return False
+    state = linter.SchemaState()
+    state.run_file(sql)
+    return _has_guarded_hide_view(state) and _has_runtime_view_grants(sql)
 
 
 def _rollback_findings_for_migration(rel: str, sql: str):

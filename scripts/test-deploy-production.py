@@ -405,13 +405,13 @@ class MigrationStepsRun(unittest.TestCase):
         self.assertEqual(self.destination(apply_call), self.destination(plan_call))
 
     def test_apply_refuses_a_changed_plan_or_runner_before_running_it(self):
-        def retarget(plan):
+        def retarget(plan: Path) -> None:
             manifest = plan / "production-migrate-manifest.json"
             document = json.loads(manifest.read_text())
             document["target"]["host"] = "db.elsewhere.test"
             manifest.write_text(json.dumps(document))
 
-        def swap_runner(plan):
+        def swap_runner(plan: Path) -> None:
             with (plan / "target/debug/staging-migrate").open("a") as runner:
                 runner.write("# changed\n")
 
