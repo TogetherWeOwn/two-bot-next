@@ -227,7 +227,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      snapshot: ${{ steps.snapshot_artifact.outputs.name }}
+      # Empty when the upload never started. Then another version that serves is a manual change, and `rollback` must keep it.
+      snapshot: ${{ steps.deploy.outcome != 'skipped' && steps.snapshot_artifact.outputs.name || '' }}
     permissions:
       checks: read
       contents: read

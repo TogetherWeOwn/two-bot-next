@@ -18,7 +18,7 @@ def run(*args, cwd):
 
 
 class Findings(unittest.TestCase):
-    def kinds(self, sql):
+    def kinds(self, sql: str) -> list[tuple[str, str]]:
         return check.findings(sql)
 
     def test_drop_rename_and_not_null(self):
@@ -294,7 +294,7 @@ class Repo(unittest.TestCase):
         run("git", "commit", "-qm", "base", cwd=self.dir)
         self.base = run("git", "rev-parse", "HEAD", cwd=self.dir)
 
-    def check(self, sql):
+    def check(self, sql: str) -> int:
         (Path(self.dir) / MIGRATIONS / "0002_change.sql").write_text(sql)
         run("git", "add", "-A", cwd=self.dir)
         run("git", "commit", "-qm", "change", cwd=self.dir)

@@ -109,9 +109,26 @@ until the durable hold allows it.
   again five seconds later, also when nobody writes in the channel. The lane refuses these
   tries until the delay that Discord asked for is over.
 
+  The scheduler gets one reminder attempt per event start. Before it uses that attempt,
+  it takes the lane and gives it back unused. If the lane is busy, the scheduler checks
+  again on the next run, 15 seconds later. That could be too late for an event that starts
+  within 20 seconds, so for such an event the scheduler waits for a lookup or cooldown to
+  finish and checks the lane until the event starts. It never claims the reminder while it
+  waits. If the lane stays busy until then, the next event still gets its own check. Once
+  the reminder has the lane, it gives it back unused if the event has started or Discord's
+  newest event list no longer has it at that time. A read of that list gives its answer to
+  the reminder before it gives the lane back. A reply can [take the lane from such a
+  read](#replies-and-reads). The reminder then waits until that read has its answer or has
+  failed, six seconds at most. It does not keep the lane during that time.
+
   Answers to text commands go one at a time and leave the lane free for 25 ms in between,
   so a slash command or a sticky does not have to wait for a whole burst of them. An
   answer that is still in line after 5 seconds is not sent and gets the same audit row.
+
+  When a member chooses games or a session, each read and each role change tries again for
+  up to ten seconds. The choices of one member run one after another, in the order in which
+  the bot received them. The 90 seconds that a choice may take begin when the earlier one
+  has ended. A session change or a shutdown also ends a choice that still waits.
 
   The attempt row of a text command says how far it got:
 

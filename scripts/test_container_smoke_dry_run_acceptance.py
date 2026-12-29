@@ -4,7 +4,6 @@ import contextlib
 import importlib.util
 import io
 import os
-import subprocess
 import sys
 import unittest
 from pathlib import Path

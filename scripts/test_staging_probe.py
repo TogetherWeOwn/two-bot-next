@@ -1,9 +1,5 @@
-import contextlib
-import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-import tempfile
 import threading
 import unittest
 from unittest import mock

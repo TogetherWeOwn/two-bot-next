@@ -1,13 +1,10 @@
-import http.server
 import io
 import json
 import sys
-import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qa_cutover_probes as probe  # noqa: E402

@@ -4,12 +4,9 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cutover_watch_checkpoint as checkpoint  # noqa: E402
-import production_deploy as deploy_gate  # noqa: E402
-import rollback_readiness_probe as probe  # noqa: E402
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER_SHA = "f" * 40
