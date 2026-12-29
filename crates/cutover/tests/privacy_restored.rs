@@ -1252,6 +1252,18 @@ async fn later_removal(counted: bool) {
     assert_eq!(repeated.unwrap(), Repeated::default(), "the same removal");
 
     if counted {
+        // A native copy keeps the ID. An unrelated unreported late return at
+        // exactly the same time must not make us count this removal twice.
+        let id: String =
+            sqlx::query_scalar("SELECT removal_id::text FROM retention_guild_purge_queue")
+                .fetch_one(previous.pool())
+                .await
+                .unwrap();
+        sqlx::query("UPDATE retention_guild_purge_queue SET removal_id = $1::uuid")
+            .bind(id)
+            .execute(restored.pool())
+            .await
+            .unwrap();
         run_retention_with_membership(
             previous.pool(),
             RetentionMode::Execute,
@@ -1264,6 +1276,15 @@ async fn later_removal(counted: bool) {
     assert!(cancel_guild_purge(previous.pool(), GUILD, None)
         .await
         .unwrap());
+    if counted {
+        sqlx::query(
+            "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+             SELECT 'returned:late:other', enqueued_at FROM retention_guild_purge_queue",
+        )
+        .execute(previous.pool())
+        .await
+        .unwrap();
+    }
     leaves().await;
     // A refused replacement must not detach the earlier purge from its server.
     let old = since(&restored).await;

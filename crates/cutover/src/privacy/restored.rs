@@ -399,16 +399,20 @@ async fn late_and_uncounted(
     } else {
         "SELECT NULL AS id, NULL::timestamptz AS due_at, FALSE AS overdue_alerted WHERE FALSE"
     };
-    // A return that the queue did not take is only in the checks, as one that ended late.
+    // A return refused by the queue can survive only in the checks. Prefer an
+    // exact ID match even when another server was removed at the same instant.
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (
-             SELECT FROM ({checks}) AS checks
+        "WITH returns AS (
+             SELECT id, overdue_alerted IS NOT TRUE AND
+                        CASE WHEN guild_id IS NULL THEN due_at = '-infinity'
+                             ELSE starts_with(guild_id, 'returned:late:') END AS late
+             FROM ({checks}) AS checks
              FULL JOIN (SELECT to_jsonb(queue) ->> 'removal_id' AS id, guild_id, enqueued_at
                         FROM retention_guild_purge_queue AS queue) AS queue USING (id)
-             WHERE (id = $1 OR enqueued_at = $2)
-                 AND overdue_alerted IS NOT TRUE
-                 AND CASE WHEN guild_id IS NULL THEN due_at = '-infinity'
-                          ELSE starts_with(guild_id, 'returned:late:') END)"
+             WHERE id = $1 OR enqueued_at = $2
+         )
+         SELECT COALESCE(bool_or(late) FILTER (WHERE id = $1), bool_or(late), FALSE)
+         FROM returns"
     )))
     .bind(id)
     .bind(since)
