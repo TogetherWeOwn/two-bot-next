@@ -469,6 +469,7 @@ class HelpJourneyReplayTests(unittest.TestCase):
             ("admin command", "/rank · /ban", replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE),
             ("colon admin command", "/rank · Tip:/ban", replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE),
             ("double-slash admin command", "/rank · //ban", replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE),
+            ("pseudo-scheme admin command", "/rank · Next://ban", replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE),
             (
                 "url-adjacent admin command",
                 "/rank · https://example.invalid/ok·/ban",
@@ -498,6 +499,7 @@ class HelpJourneyReplayTests(unittest.TestCase):
             ("trailing underscore", "/rank_ · /leaderboard"),
             ("escaped underscore", "/rank\\_foo · /leaderboard"),
             ("joined slash", "/rank/ban · /leaderboard"),
+            ("double slash replacing followup", "//rank · /leaderboard"),
         )
         for label, field_value in replacing_cases:
             with self.subTest(case=label):
@@ -514,6 +516,16 @@ class HelpJourneyReplayTests(unittest.TestCase):
                     replay.ViolationCode.FOLLOWUP_NOT_LISTED_IN_HELP.value,
                     self._step_violations(evidence, 1),
                 )
+
+        italic_followup = copy.deepcopy(self.base_transcript)
+        self._help_field(italic_followup)["value"] = "_/rank_ · /leaderboard"
+        code, _, evidence = self.run_cli(italic_followup)
+        self.assertEqual(1, code)
+        self.assertEqual("FAIL", evidence["verdict"])
+        self.assertIn(
+            replay.ViolationCode.FOLLOWUP_NOT_LISTED_IN_HELP.value,
+            self._step_violations(evidence, 1),
+        )
 
         alongside = copy.deepcopy(self.base_transcript)
         self._help_field(alongside)["value"] = "/rank · /rank-"
@@ -535,6 +547,38 @@ class HelpJourneyReplayTests(unittest.TestCase):
             self._step_violations(evidence, 0),
         )
 
+        fake_needs = copy.deepcopy(self.base_transcript)
+        _lst(self._help_embed(fake_needs)["fields"]).append(
+            {"name": "Open", "value": "Needs no special permissions\n/ban", "inline": False}
+        )
+        code, _, evidence = self.run_cli(fake_needs)
+        self.assertEqual(1, code)
+        self.assertEqual("FAIL", evidence["verdict"])
+        self.assertIn(
+            replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE.value,
+            self._step_violations(evidence, 0),
+        )
+
+        mismatched_needs = copy.deepcopy(self.base_transcript)
+        _lst(self._help_embed(mismatched_needs)["fields"]).append(
+            {"name": "Wrong gate", "value": "Needs Manage Server\n/ban", "inline": False}
+        )
+        code, _, evidence = self.run_cli(mismatched_needs)
+        self.assertEqual(1, code)
+        self.assertEqual("FAIL", evidence["verdict"])
+        self.assertIn(
+            replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
+            self._step_violations(evidence, 0),
+        )
+
+        valid_needs = copy.deepcopy(self.base_transcript)
+        _lst(self._help_embed(valid_needs)["fields"]).append(
+            {"name": "Bans", "value": "Needs Ban Members\n/ban", "inline": False}
+        )
+        code, _, evidence = self.run_cli(valid_needs)
+        self.assertEqual(0, code)
+        self.assertEqual("PASS", evidence["verdict"])
+
         url_note = copy.deepcopy(self.base_transcript)
         self._help_field(url_note)["value"] = (
             "/rank · /leaderboard\n"
@@ -549,6 +593,31 @@ class HelpJourneyReplayTests(unittest.TestCase):
             (
                 "admin command in description",
                 "\n**Moderation** · Run `/ban`.",
+                replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE,
+            ),
+            (
+                "italic admin command in description",
+                "\nRun _/ban_.",
+                replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE,
+            ),
+            (
+                "double-underscore admin command in description",
+                "\nRun __/ban__.",
+                replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE,
+            ),
+            (
+                "italic ghost command in description",
+                "\nRun _/ghost-cmd_.",
+                replay.ViolationCode.COMMAND_NOT_PUBLISHED,
+            ),
+            (
+                "italic unpublished command in description",
+                "\nRun _/templateassistant_.",
+                replay.ViolationCode.COMMAND_NOT_PUBLISHED,
+            ),
+            (
+                "pseudo-scheme admin command in description",
+                "\nNext://ban",
                 replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE,
             ),
             (
@@ -580,15 +649,51 @@ class HelpJourneyReplayTests(unittest.TestCase):
                 self.assertEqual("FAIL", evidence["verdict"])
                 self.assertIn(expected_code.value, self._step_violations(evidence, 0))
 
-        allowed_extra = copy.deepcopy(self.base_transcript)
-        embed = self._help_embed(allowed_extra)
-        existing_desc = embed["description"]
-        self.assertIsInstance(existing_desc, str)
-        if isinstance(existing_desc, str):
-            embed["description"] = existing_desc + "\n**Check standings** · Run `/leaderboard`."
-        code, _, evidence = self.run_cli(allowed_extra)
-        self.assertEqual(0, code)
-        self.assertEqual("PASS", evidence["verdict"])
+        for label, bad_name, expected_code in (
+            ("backticked admin in field name", "Run `/ban`.", replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE),
+            ("italic admin in field name", "Run _/ban_.", replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE),
+            ("ghost in field name", "Run `/ghost-cmd`.", replay.ViolationCode.COMMAND_NOT_PUBLISHED),
+        ):
+            with self.subTest(case=label):
+                data = copy.deepcopy(self.base_transcript)
+                self._help_field(data)["name"] = bad_name
+                code, _, evidence = self.run_cli(data)
+                self.assertEqual(1, code)
+                self.assertEqual("FAIL", evidence["verdict"])
+                self.assertIn(expected_code.value, self._step_violations(evidence, 0))
+
+        for label, extra_content, expected_code in (
+            ("backticked admin in help reply content", "\nRun `/ban`.", replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE),
+            ("italic admin in help reply content", "\nRun _/ban_.", replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE),
+            ("pseudo-scheme admin in help reply content", "\nNext://ban", replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE),
+            ("ghost in help reply content", "\nRun `/ghost-cmd`.", replay.ViolationCode.COMMAND_NOT_PUBLISHED),
+        ):
+            with self.subTest(case=label):
+                data = copy.deepcopy(self.base_transcript)
+                reply = self._reply(data, 0)
+                existing_content = reply["content"]
+                self.assertIsInstance(existing_content, str)
+                if isinstance(existing_content, str):
+                    reply["content"] = existing_content + extra_content
+                code, _, evidence = self.run_cli(data)
+                self.assertEqual(1, code)
+                self.assertEqual("FAIL", evidence["verdict"])
+                self.assertIn(expected_code.value, self._step_violations(evidence, 0))
+
+        for label, ok_line in (
+            ("backticked member command", "\n**Check standings** · Run `/leaderboard`."),
+            ("italic member command", "\nRun _/leaderboard_."),
+        ):
+            with self.subTest(case=label):
+                allowed_extra = copy.deepcopy(self.base_transcript)
+                embed = self._help_embed(allowed_extra)
+                existing_desc = embed["description"]
+                self.assertIsInstance(existing_desc, str)
+                if isinstance(existing_desc, str):
+                    embed["description"] = existing_desc + ok_line
+                code, _, evidence = self.run_cli(allowed_extra)
+                self.assertEqual(0, code)
+                self.assertEqual("PASS", evidence["verdict"])
 
     def test_negative_wrong_rank_result_and_reply_envelope_fail(self) -> None:
         data = copy.deepcopy(self.base_transcript)
@@ -967,6 +1072,16 @@ class HelpJourneyReplayTests(unittest.TestCase):
                 "/rank · /rank\\_foo",
                 "unpublished or unmapped command",
             ),
+            (
+                "double slash replacing followup",
+                "//rank · /leaderboard",
+                "unpublished or unmapped command",
+            ),
+            (
+                "pseudo-scheme admin command",
+                "/rank · Next://ban",
+                "unpublished or unmapped command",
+            ),
             ("mass mention", "/rank · @everyone", "contains forbidden output"),
             ("blocked sentinel", "/rank · RAW_SECRET_SENTINEL", "contains forbidden output"),
             ("member mention", "/rank · <@1555111222333444555>", "contains forbidden output"),
@@ -995,6 +1110,26 @@ class HelpJourneyReplayTests(unittest.TestCase):
                 "description admin command",
                 "\n**Moderation** · Run `/ban`.",
                 "command unavailable to mapped member",
+            ),
+            (
+                "description italic admin command",
+                "\nRun _/ban_.",
+                "command unavailable to mapped member",
+            ),
+            (
+                "description italic ghost command",
+                "\nRun _/ghost-cmd_.",
+                "unpublished or unmapped command",
+            ),
+            (
+                "description italic unpublished command",
+                "\nRun _/templateassistant_.",
+                "unpublished or unmapped command",
+            ),
+            (
+                "description pseudo-scheme admin",
+                "\nNext://ban",
+                "unpublished or unmapped command",
             ),
             (
                 "description ghost command",
@@ -1029,11 +1164,42 @@ class HelpJourneyReplayTests(unittest.TestCase):
                 self.assertEqual("REFUSED", evidence["verdict"])
                 self.assertIn(expected_refusal, evidence.get("refusal", ""))
 
+        for label, bad_name, expected_refusal in (
+            ("field name backticked admin", "Run `/ban`.", "command unavailable to mapped member"),
+            ("field name italic admin", "Run _/ban_.", "command unavailable to mapped member"),
+            ("field name ghost", "Run `/ghost-cmd`.", "unpublished or unmapped command"),
+        ):
+            with self.subTest(case=label):
+                bad_bundle = copy.deepcopy(bundle)
+                _obj(_lst(_obj(_obj(bad_bundle["embeds"])["help"])["fields"])[0])["name"] = bad_name
+                bad_path = self.write_json(
+                    f"rust-payloads-bad-{label.replace(' ', '_')}.json", bad_bundle
+                )
+                self.assert_embed_smoke_accepts(bad_path)
+                code, _, evidence = self.run_cli(rust_payloads=bad_path)
+                self.assertEqual(2, code)
+                self.assertEqual("REFUSED", evidence["verdict"])
+                self.assertIn(expected_refusal, evidence.get("refusal", ""))
+
         gated_cases = (
-            ("gated ghost", "Needs Manage Server\n/ghost-cmd"),
-            ("gated trailing hyphen", "Needs Manage Server\n/welcome-preview-"),
+            ("gated ghost", "Needs Manage Server\n/ghost-cmd", "unpublished or unmapped command"),
+            (
+                "gated trailing hyphen",
+                "Needs Manage Server\n/welcome-preview-",
+                "unpublished or unmapped command",
+            ),
+            (
+                "fake needs header",
+                "Needs no special permissions\n/ban",
+                "command unavailable to mapped member",
+            ),
+            (
+                "mismatched needs header",
+                "Needs Manage Server\n/ban",
+                "failed journey contract",
+            ),
         )
-        for label, gated_value in gated_cases:
+        for label, gated_value, expected_refusal in gated_cases:
             with self.subTest(case=label):
                 gated_bad = copy.deepcopy(bundle)
                 _lst(_obj(_obj(gated_bad["embeds"])["help"])["fields"]).append(
@@ -1046,7 +1212,17 @@ class HelpJourneyReplayTests(unittest.TestCase):
                 code, _, evidence = self.run_cli(rust_payloads=gated_bad_path)
                 self.assertEqual(2, code)
                 self.assertEqual("REFUSED", evidence["verdict"])
-                self.assertIn("unpublished or unmapped command", evidence.get("refusal", ""))
+                self.assertIn(expected_refusal, evidence.get("refusal", ""))
+
+        valid_gated_bundle = copy.deepcopy(bundle)
+        _lst(_obj(_obj(valid_gated_bundle["embeds"])["help"])["fields"]).append(
+            {"name": "Bans", "value": "Needs Ban Members\n/ban"}
+        )
+        valid_gated_path = self.write_json("rust-payloads-good-gated.json", valid_gated_bundle)
+        self.assert_embed_smoke_accepts(valid_gated_path)
+        code, _, evidence = self.run_cli(rust_payloads=valid_gated_path)
+        self.assertEqual(0, code)
+        self.assertEqual("PASS", evidence["verdict"])
 
         url_bundle = copy.deepcopy(bundle)
         _obj(_lst(_obj(_obj(url_bundle["embeds"])["help"])["fields"])[0])["value"] = (

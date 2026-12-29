@@ -42,9 +42,24 @@ SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 SAFE_COMMAND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 SNOWFLAKE_SUBSTRING_RE = re.compile(r"(?<!\d)[0-9]{16,20}(?!\d)")
 DISCORD_MENTION_RE = re.compile(r"<(?:@!?|@&|#)\d+>")
-COMMAND_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?<!:/)/(?P<name>(?:[A-Za-z0-9_-]|\\_)(?:[A-Za-z0-9_/-]|\\_)*\\?)"
+HTTP_URL_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])https?://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?"
+    r"(?:/(?:<[A-Za-z0-9_-]+>|[A-Za-z0-9_~%-]+(?:\.[A-Za-z0-9_~%-]+)*))*/?",
+    re.IGNORECASE,
 )
+COMMAND_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9/-])(?P<lead>_*)(?P<slashes>/+)"
+    r"(?P<name>(?:[A-Za-z0-9_-]|\\_)(?:[A-Za-z0-9_/-]|\\_)*\\?)"
+)
+GATED_FIELD_HEADERS: dict[str, int] = {
+    "Needs Kick Members, or a tracked voice room for a vote": 2,
+    "Needs Ban Members": 4,
+    "Needs Manage Channels": 16,
+    "Needs Manage Server": 32,
+    "Needs Manage Messages": 8192,
+    "Needs Manage Events": 8589934592,
+    "Needs Moderate Members": 1099511627776,
+}
 PAGED_FOOTER_RE = re.compile(r"^Together We Own · Help · Page ([1-9][0-9]*) of ([1-9][0-9]*)$")
 DISCORD_BOT_AUTH_RE = re.compile(
     r"(?:Authorization\s*:\s*Bot\s+\S+|\bBot\s+[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*)",
@@ -977,35 +992,111 @@ def _valid_help_footer(footer_text: str | None, footer_base: str) -> str | None:
 
 
 @dataclass(frozen=True)
+class ExtractedCommandToken:
+    name: str
+    malformed: bool
+    plain_slash_listing: bool
+
+
+@dataclass(frozen=True)
+class GatedFieldTokens:
+    required_permissions: int
+    tokens: tuple[ExtractedCommandToken, ...]
+
+
+@dataclass(frozen=True)
 class HelpEmbedCommands:
     listed_for_everyone: frozenset[str]
-    listed_gated: frozenset[str]
-    description_commands: frozenset[str]
+    member_tokens: tuple[ExtractedCommandToken, ...]
+    gated_fields: tuple[GatedFieldTokens, ...]
 
 
-def _extract_command_tokens(text: str) -> set[str]:
-    return {
-        match.group("name").replace("\\_", "_")
-        for match in COMMAND_TOKEN_RE.finditer(text)
-    }
+def _strip_balanced_markdown_underscores(raw_name: str, lead_count: int) -> str:
+    if lead_count <= 0:
+        return raw_name
+    trimmed = raw_name
+    stripped = 0
+    while stripped < lead_count and trimmed.endswith("_"):
+        backslashes = 0
+        idx = len(trimmed) - 2
+        while idx >= 0 and trimmed[idx] == "\\":
+            backslashes += 1
+            idx -= 1
+        if backslashes % 2 == 1:
+            break
+        trimmed = trimmed[:-1]
+        stripped += 1
+    return trimmed if trimmed else raw_name
+
+
+def _extract_command_tokens(text: str) -> tuple[ExtractedCommandToken, ...]:
+    scrubbed = HTTP_URL_RE.sub(" ", text)
+    tokens: list[ExtractedCommandToken] = []
+    for match in COMMAND_TOKEN_RE.finditer(scrubbed):
+        lead = match.group("lead")
+        slashes = match.group("slashes")
+        raw_name = match.group("name")
+        cleaned = _strip_balanced_markdown_underscores(raw_name, len(lead)).replace("\\_", "_")
+        tokens.append(
+            ExtractedCommandToken(
+                name=cleaned,
+                malformed=len(slashes) > 1,
+                plain_slash_listing=len(lead) == 0 and len(slashes) == 1,
+            )
+        )
+    return tuple(tokens)
 
 
 def _extract_help_commands(embed: EmbedData) -> HelpEmbedCommands:
-    everyone: set[str] = set()
-    gated: set[str] = set()
+    listed_for_everyone: set[str] = set()
+    member_tokens: list[ExtractedCommandToken] = []
+    gated_fields: list[GatedFieldTokens] = []
+
+    if embed.description is not None:
+        member_tokens.extend(_extract_command_tokens(embed.description))
+
     for field in embed.fields:
+        if field.name is not None:
+            member_tokens.extend(_extract_command_tokens(field.name))
         if field.value is None:
             continue
-        target = gated if field.value.startswith("Needs ") else everyone
-        target.update(_extract_command_tokens(field.value))
-    description_commands: set[str] = (
-        _extract_command_tokens(embed.description) if embed.description is not None else set()
-    )
+        first_line, has_newline, rest = field.value.partition("\n")
+        required_bits = GATED_FIELD_HEADERS.get(first_line) if has_newline else None
+        if required_bits is not None:
+            gated_fields.append(
+                GatedFieldTokens(
+                    required_permissions=required_bits,
+                    tokens=_extract_command_tokens(rest),
+                )
+            )
+        else:
+            tokens = _extract_command_tokens(field.value)
+            member_tokens.extend(tokens)
+            for token in tokens:
+                if token.plain_slash_listing:
+                    listed_for_everyone.add(token.name)
+
     return HelpEmbedCommands(
-        listed_for_everyone=frozenset(everyone),
-        listed_gated=frozenset(gated),
-        description_commands=frozenset(description_commands),
+        listed_for_everyone=frozenset(listed_for_everyone),
+        member_tokens=tuple(member_tokens),
+        gated_fields=tuple(gated_fields),
     )
+
+
+def _validate_member_command_tokens(
+    tokens: Sequence[ExtractedCommandToken],
+    inventory: dict[str, CommandSpec],
+    mapped_actor: ActorProfile,
+    violations: list[ViolationCode],
+) -> None:
+    for token in tokens:
+        if token.malformed:
+            violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+        spec = inventory.get(token.name)
+        if spec is None or not spec.published:
+            violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+        elif not actor_can_use(mapped_actor, spec):
+            violations.append(ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE)
 
 
 def _mapped_actor(journey_map: JourneyMap) -> ActorProfile:
@@ -1048,16 +1139,18 @@ def _validate_help_embed(
         violations.append(ViolationCode.FORBIDDEN_OUTPUT)
 
     commands = _extract_help_commands(embed)
-    for listed_cmd in commands.listed_for_everyone | commands.description_commands:
-        listed_spec = inventory.get(listed_cmd)
-        if listed_spec is None or not listed_spec.published:
-            violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
-        elif not actor_can_use(mapped_actor, listed_spec):
-            violations.append(ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE)
-    for gated_cmd in commands.listed_gated:
-        gated_spec = inventory.get(gated_cmd)
-        if gated_spec is None or not gated_spec.published:
-            violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+    _validate_member_command_tokens(commands.member_tokens, inventory, mapped_actor, violations)
+    for gated_field in commands.gated_fields:
+        for token in gated_field.tokens:
+            if token.malformed:
+                violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+            gated_spec = inventory.get(token.name)
+            if gated_spec is None or not gated_spec.published:
+                violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+            elif gated_spec.default_member_permissions != gated_field.required_permissions:
+                violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+            elif not token.plain_slash_listing:
+                violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
 
     return commands.listed_for_everyone, list(_dedupe_codes(violations))
 
@@ -1160,6 +1253,12 @@ def verify_journey(
         for snippet in help_contract.required_content_substrings:
             if snippet not in help_reply.content:
                 help_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        _validate_member_command_tokens(
+            _extract_command_tokens(help_reply.content),
+            inventory,
+            mapped_actor,
+            help_violations,
+        )
         if len(help_reply.embeds) != 1:
             help_violations.append(ViolationCode.HELP_BRAND_MISMATCH)
         else:
