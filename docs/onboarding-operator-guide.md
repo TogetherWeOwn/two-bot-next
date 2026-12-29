@@ -633,9 +633,11 @@ expect that such a database does not pass step 7.
 At startup, the bot can resume only if the saved session’s last refresh
 (`gateway_sessions.updated_at`) is at most 15 minutes old and Discord accepts the
 resume. Heartbeats can refresh that timestamp without advancing the saved sequence.
-Even a new backup can contain a stale session. On resume, the bot processes departures
-Discord replays after the saved sequence, including any from after an intervening
-restart. Without a resume, it misses those departures.
+Even a new backup can contain a stale session.
+On resume, the bot processes departures Discord replays after the saved sequence
+up to the first `RESUMED`. If the bot restarted between the backup and the restore,
+that first `RESUMED` marks the earlier restart. The bot misses departures after
+that point. Without a resume, it misses all departures since the backup.
 
 ### Rollback
 
