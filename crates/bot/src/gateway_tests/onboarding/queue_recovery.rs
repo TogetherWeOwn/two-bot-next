@@ -33,6 +33,7 @@ mod round_trips;
 mod rush;
 mod safety;
 mod stays;
+mod two_choices;
 mod two_leaves;
 
 const MEMBER: u64 = 300_000_000_000_000_000;
