@@ -1,5 +1,6 @@
 //! Framework-free feed commands, parsing and polling decisions.
 //! Side effects belong to the shared router/REST executor, not this module.
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
 use crate::feeds_http::{validate_source, FetchError, MAX_FEED_BYTES, MAX_FEED_SOURCE_BYTES};
 use crate::help::inert;
@@ -410,9 +411,12 @@ fn strip_embedded_links(segment: &str) -> (String, bool) {
     while index < bytes.len() {
         let rest = &segment[index..];
         let lower = rest.as_bytes();
-        let is_embedded = lower.len() >= 7
-            && (lower[..7].eq_ignore_ascii_case(b"http://")
-                || (lower.len() >= 8 && lower[..8].eq_ignore_ascii_case(b"https://")));
+        let is_embedded = lower
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+            || lower
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"));
         if !is_embedded {
             let ch = rest.chars().next().unwrap_or_default();
             out.push(ch);
@@ -789,14 +793,16 @@ pub fn feed_list_page(feeds: &[FeedRelay], page: i64) -> String {
             if page > total {
                 return feed_list_page_out_of_range_text(page, total);
             }
-            if bodies.len() == 1 {
-                return format!("{}\n{FEED_LIST_INSPECT_HINT}", bodies[0]);
+            if let [single] = bodies.as_slice() {
+                return format!("{single}\n{FEED_LIST_INSPECT_HINT}");
             }
-            return format!(
-                "{}\n{}",
-                bodies[(page - 1) as usize],
-                feed_list_page_footer(page, total)
-            );
+            let Some(body) = usize::try_from(page - 1)
+                .ok()
+                .and_then(|idx| bodies.get(idx))
+            else {
+                return feed_list_page_out_of_range_text(page, total);
+            };
+            return format!("{body}\n{}", feed_list_page_footer(page, total));
         }
         total_guess = bodies.len();
     }
@@ -1168,11 +1174,8 @@ fn inner_source<'a>(xml: &'a str, node: Node<'_, '_>) -> &'a str {
 /// Index just past the open tag's `>`, honouring quoted attribute values
 /// so a `>` inside `href="a>b"` does not end the tag early.
 fn open_tag_end(tag_and_rest: &str) -> usize {
-    let bytes = tag_and_rest.as_bytes();
-    let mut i = 0;
     let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
+    for (i, &b) in tag_and_rest.as_bytes().iter().enumerate() {
         if let Some(q) = quote {
             if b == q {
                 quote = None;
@@ -1182,9 +1185,8 @@ fn open_tag_end(tag_and_rest: &str) -> usize {
         } else if b == b'>' {
             return i + 1;
         }
-        i += 1;
     }
-    bytes.len()
+    tag_and_rest.len()
 }
 
 /// Scalar field the way the legacy record shape resolves it: an
@@ -1250,7 +1252,7 @@ fn raw_own_text_inner(source: &str) -> String {
             i = end;
         } else if source[i..].starts_with("</") {
             i = tag_end(source, i);
-        } else if bytes[i] == b'<' {
+        } else if bytes.get(i) == Some(&b'<') {
             flush_segment(&mut segment, &mut out);
             i = skip_element(source, i);
         } else {
@@ -1328,7 +1330,7 @@ fn skip_element(source: &str, start: usize) -> usize {
         } else if source[i..].starts_with("</") {
             depth -= 1;
             i = tag_end(source, i);
-        } else if source.as_bytes()[i] == b'<' {
+        } else if source.as_bytes().get(i) == Some(&b'<') {
             let end = tag_end(source, i);
             if !source[i..end].trim_end().ends_with("/>") {
                 depth += 1;
@@ -1449,11 +1451,11 @@ fn link_href_raw(xml: &str, node: Node<'_, '_>) -> String {
         .children()
         .filter(|child| named(xml, *child, "href"))
         .collect();
+    if let [only] = href_children.as_slice() {
+        return raw_own_text(xml, *only);
+    }
     if !href_children.is_empty() {
-        if href_children.len() > 1 {
-            return String::new();
-        }
-        return raw_own_text(xml, href_children[0]);
+        return String::new();
     }
     if node
         .children()
@@ -1535,15 +1537,16 @@ fn scan_attributes(tag: &str, visit: &mut dyn FnMut(&str, Option<&str>) -> bool)
     let bytes = tag.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/')
+        {
             i += 1;
         }
         let start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-            && bytes[i] != b'>'
+        while bytes
+            .get(i)
+            .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'=' && *b != b'/' && *b != b'>')
         {
             i += 1;
         }
@@ -1551,19 +1554,18 @@ fn scan_attributes(tag: &str, visit: &mut dyn FnMut(&str, Option<&str>) -> bool)
         if attr_name.is_empty() {
             break;
         }
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
-        if i < bytes.len() && bytes[i] == b'=' {
+        if bytes.get(i) == Some(&b'=') {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
                 i += 1;
             }
-            let value = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let quote = bytes[i];
+            let value = if let Some(&quote) = bytes.get(i).filter(|b| **b == b'"' || **b == b'\'') {
                 i += 1;
                 let start = i;
-                while i < bytes.len() && bytes[i] != quote {
+                while bytes.get(i).is_some_and(|b| *b != quote) {
                     i += 1;
                 }
                 let value = &tag[start..i];
@@ -1571,7 +1573,7 @@ fn scan_attributes(tag: &str, visit: &mut dyn FnMut(&str, Option<&str>) -> bool)
                 value
             } else {
                 let start = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                while bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace()) {
                     i += 1;
                 }
                 &tag[start..i]

@@ -80,18 +80,38 @@ pub async fn read(pool: &PgPool) -> Result<Unqueued, sqlx::Error> {
     Ok(Unqueued { servers, complete })
 }
 
+/// A restore must see every row, including captures without a guild index.
+/// Allow longer than the online check, but stop on a blocked or slow table.
+pub(crate) const RESTORE_SCAN: &str =
+    "SET LOCAL statement_timeout = '2min'; SET LOCAL lock_timeout = '1s';
+     SET LOCAL row_security = off; SET LOCAL jit = off";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScanError {
+    #[error("timed out reading {0} for server purges. Check for locks or a slow scan and retry")]
+    Timeout(String),
+    #[error("database error (details redacted)")]
+    Database(#[from] sqlx::Error),
+}
+
+impl ScanError {
+    pub(crate) fn reading(table: &str, error: sqlx::Error) -> Self {
+        let code = error.as_database_error().and_then(|e| e.code());
+        match code.as_deref() {
+            Some("55P03" | "57014") => Self::Timeout(table.to_owned()),
+            _ => Self::Database(error),
+        }
+    }
+}
+
 /// Which purgeable tables have rows of each server, whether its purge is queued or not.
-/// This reads whole tables and takes as long as it takes, so only a command may call it
-/// that runs while the bot is off.
 pub async fn tables_by_server(
     pool: &PgPool,
-) -> Result<HashMap<String, HashSet<String>>, sqlx::Error> {
+) -> Result<HashMap<String, HashSet<String>>, ScanError> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
-    sqlx::raw_sql("SET LOCAL statement_timeout = 0; SET LOCAL jit = off")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::raw_sql(RESTORE_SCAN).execute(&mut *tx).await?;
     let mut held: HashMap<String, HashSet<String>> = HashMap::new();
     let mut read = vec![("event_voice_presence".to_owned(), VOICE_PRESENCE.to_owned())];
     for table in guild_purge_tables() {
@@ -105,7 +125,8 @@ pub async fn tables_by_server(
     for (table, servers) in read {
         let servers: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(servers))
             .fetch_all(&mut *tx)
-            .await?;
+            .await
+            .map_err(|e| ScanError::reading(&table, e))?;
         for server in servers {
             held.entry(server).or_default().insert(table.clone());
         }

@@ -30,6 +30,8 @@
 //! ([`FeatureGates`](crate::feature_commands::FeatureGates)); the boot adapter
 //! enforces the guild fence, same posture as the other S4 slices.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 /// Slash `in-minutes` bounds (parity §1 #17).
 pub const IN_MINUTES_MIN: i64 = 1;
 /// Slash `in-minutes` upper bound: one year.
@@ -185,14 +187,12 @@ fn find_invite_host(text: &str) -> Option<(usize, usize, usize)> {
             return None;
         }
         HOSTS.iter().find_map(|(needle, len, dot)| {
-            if bytes.len() - pos < *len {
-                return None;
-            }
-            let matches = needle.iter().enumerate().all(|(i, b)| {
+            let window = bytes.get(pos..pos + *len)?;
+            let matches = needle.iter().zip(window).all(|(b, actual)| {
                 if *b == b'.' || *b == b'/' {
-                    bytes[pos + i] == *b
+                    *actual == *b
                 } else {
-                    bytes[pos + i].eq_ignore_ascii_case(b)
+                    actual.eq_ignore_ascii_case(b)
                 }
             });
             matches.then_some((pos, *len, *dot))
@@ -332,20 +332,25 @@ pub fn parse_iso_ms(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     let millis: u64 = match b.len() {
         20 => {
-            if b[19] != b'Z' {
+            if b.get(19) != Some(&b'Z') {
                 return None;
             }
             0
         }
         24 => {
-            if b[19] != b'.' || b[23] != b'Z' {
+            if b.get(19) != Some(&b'.') || b.get(23) != Some(&b'Z') {
                 return None;
             }
-            s[20..23].parse().ok()?
+            s.get(20..23)?.parse().ok()?
         }
         _ => return None,
     };
-    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+    if b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || b.get(10) != Some(&b'T')
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+    {
         return None;
     }
     let year: i64 = s[0..4].parse().ok()?;
@@ -583,8 +588,8 @@ pub fn schedule_list_pages(lines: &[String]) -> Vec<String> {
         let rows_budget = SCHEDULE_LIST_MESSAGE_LIMIT.saturating_sub(overhead);
         let packed = pack_schedule_rows(lines, rows_budget);
         if packed.len() == total_guess {
-            if packed.len() == 1 {
-                return vec![packed[0]
+            if let [single] = packed.as_slice() {
+                return vec![single
                     .iter()
                     .map(|s| (*s).as_str())
                     .collect::<Vec<_>>()
@@ -686,8 +691,8 @@ pub fn schedule_list_pages_global(lines: &[String], page_offset: i64) -> Vec<Str
         let rows_budget = SCHEDULE_LIST_MESSAGE_LIMIT.saturating_sub(overhead);
         let packed = pack_schedule_rows(lines, rows_budget);
         if packed.len() == total_guess {
-            if packed.len() == 1 {
-                return vec![packed[0]
+            if let [single] = packed.as_slice() {
+                return vec![single
                     .iter()
                     .map(|s| (*s).as_str())
                     .collect::<Vec<_>>()
@@ -726,30 +731,39 @@ pub fn schedule_list_page(lines: &[String], page: i64) -> String {
     if page > total {
         return schedule_list_page_out_of_range_text(page, total);
     }
-    pages[(page - 1) as usize].clone()
+    let Some(entry) = usize::try_from(page - 1)
+        .ok()
+        .and_then(|idx| pages.get(idx))
+    else {
+        return schedule_list_page_out_of_range_text(page, total);
+    };
+    entry.clone()
 }
 
 /// Greedily pack row lines into page buckets whose joined (`\n`) UTF-16
 /// length fits `rows_budget`. A single row always fits on its own page (rows
 /// are bounded far below the message ceiling); rows are never split.
 fn pack_schedule_rows(lines: &[String], rows_budget: usize) -> Vec<Vec<&String>> {
-    let mut pages: Vec<Vec<&String>> = vec![Vec::new()];
+    let mut pages: Vec<Vec<&String>> = Vec::new();
+    let mut current: Vec<&String> = Vec::new();
     let mut current_len: usize = 0;
     for line in lines {
         let line_len = crate::message_safety::text_len(line);
-        let add = if pages.last().expect("at least one page").is_empty() {
+        let add = if current.is_empty() {
             line_len
         } else {
             1 + line_len
         };
-        if current_len + add > rows_budget && !pages.last().expect("at least one page").is_empty() {
-            pages.push(vec![line]);
+        if current_len + add > rows_budget && !current.is_empty() {
+            pages.push(std::mem::take(&mut current));
+            current.push(line);
             current_len = line_len;
         } else {
-            pages.last_mut().expect("at least one page").push(line);
+            current.push(line);
             current_len += add;
         }
     }
+    pages.push(current);
     pages
 }
 
