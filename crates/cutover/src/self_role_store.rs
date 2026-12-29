@@ -1679,7 +1679,7 @@ impl SelfRoleStore {
             ExchangeReceipt::NoSend => ("no_send", None),
             ExchangeReceipt::Response { status } if (200..=599).contains(&status) => (
                 "response",
-                Some(i16::try_from(status).expect("bounded HTTP status")),
+                Some(i16::try_from(status).map_err(|_| StoreError::InvalidAudit)?),
             ),
             ExchangeReceipt::Response { .. } => return Err(StoreError::InvalidAudit),
         };
@@ -2244,6 +2244,10 @@ impl SelfRoleStore {
 }
 
 fn ids_json(ids: &Vec<String>) -> String {
+    #[expect(
+        clippy::expect_used,
+        reason = "Vec<String> serializes to a JSON array infallibly"
+    )]
     serde_json::to_string(ids).expect("role-id array serializes")
 }
 

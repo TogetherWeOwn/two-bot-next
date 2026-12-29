@@ -200,6 +200,10 @@ fn expected_signature(secret: &[u8], timestamp: &str, nonce: &str, raw: &[u8]) -
         "GET\n{BACKFILL_PATH}\n{timestamp}\n{nonce}\n{}",
         internal_actions::body_hash(raw)
     );
+    #[expect(
+        clippy::expect_used,
+        reason = "HMAC-SHA256 accepts keys of any length; InvalidLength is unreachable"
+    )]
     let mut mac =
         Hmac::<sha2::Sha256>::new_from_slice(secret).expect("HMAC accepts keys of any length");
     mac.update(canonical.as_bytes());

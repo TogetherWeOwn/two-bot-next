@@ -41,7 +41,13 @@ async fn run() -> i32 {
         "apply": options.apply,
         "batch_size": options.batch_size,
     });
-    println!("{}", serde_json::to_string_pretty(&plan).unwrap());
+    match serde_json::to_string_pretty(&plan) {
+        Ok(rendered) => println!("{rendered}"),
+        Err(error) => {
+            eprintln!("failed to serialize copy plan: {error}");
+            return 1;
+        }
+    }
     if options.plan {
         return 0;
     }
@@ -99,10 +105,16 @@ async fn run() -> i32 {
     source.close().await;
     target.close().await;
     match result {
-        Ok(receipts) => {
-            println!("{}", serde_json::to_string_pretty(&receipts).unwrap());
-            0
-        }
+        Ok(receipts) => match serde_json::to_string_pretty(&receipts) {
+            Ok(rendered) => {
+                println!("{rendered}");
+                0
+            }
+            Err(error) => {
+                eprintln!("failed to serialize copy receipts: {error}");
+                1
+            }
+        },
         Err(error) => {
             eprintln!("{error}");
             1
