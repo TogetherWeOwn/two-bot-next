@@ -312,6 +312,10 @@ the lease activates on its own once the migration lands. Fence the production
 0 otherwise reads as older than the 60 s lease and the next admit reclaims a
 live sender.
 
+Automod tries a refused call again for up to 2.5 s before it counts a message and for
+up to 2.5 s before it deletes it. See
+[While the send lane is busy](automod-operator-guide.md#while-the-send-lane-is-busy).
+
 <a id="boot-window"></a>
 **Boot window.** During the first 120 s after an executor starts
 (`BOOT_WINDOW_MS`), the gateway's `current_application_id`, `guild_name` and
