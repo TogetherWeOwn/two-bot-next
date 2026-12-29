@@ -290,6 +290,9 @@ class Replay:
         if kind == "unknown-fields":
             def dispatch(event: Event) -> int:
                 send(event)
+                if event[0] in ("MESSAGE_CREATE", "THREAD_CREATE"):
+                    # The independent activity writer can lag behind the checkpoint.
+                    self.finish()
                 return self.owner.seq
 
             def stored() -> str:

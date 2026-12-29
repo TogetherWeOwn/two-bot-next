@@ -28,6 +28,10 @@ def check(cases: list[Case], send: Callable[[Event], int], stored: Callable[[], 
     expected: Counter[tuple[str, int]] = Counter()
     for kind in WHOLE:
         case = next(c for c in cases if c.event[0] == kind)
+        if kind in ("MESSAGE_DELETE", "THREAD_DELETE"):
+            # A deletion has no author or owner. The store attributes it from
+            # the original creation, which has its own ID-based key.
+            send(next(event for event in case.before if event[1]["id"] == case.event[1]["id"]))
         if kind == "INVITE_DELETE":
             # Only known inviters permit comparison. Establish the witness.
             for event in case.before:
