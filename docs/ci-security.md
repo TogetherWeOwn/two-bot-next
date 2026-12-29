@@ -59,7 +59,7 @@ is the live negative test (production Workers must answer 403, staging 200);
 run it after any re-scope.
 
 Previews run the PR's own code with the `staging` Environment's secrets, so
-that Environment allows `main` and `refs/pull/*/merge`. Anyone who can push a
+that Environment allows `main`, `refs/pull/*/merge` and, for a Music release, `production-*` tags. Anyone who can push a
 branch can therefore use `STAGING_CLOUDFLARE_API_TOKEN` and the other staging
 secrets, and the Containers/Cloudchamber grant is account-wide: this token can
 still list (and, by the same grant, change) the production container
@@ -81,7 +81,7 @@ commit is the head of `main` with a green `Check`. There is no staging-run gate
 and no SHA input. Its
 `deploy` job runs in GitHub environment `production`, needs `changes`,
 `live_check` and `migrate_apply` (or its skip), and is scoped to this repository on
-`refs/heads/main`. `migrate_plan`/`migrate_apply` run in the
+a `production-*` tag, the only ref that its environment admits. `migrate_plan`/`migrate_apply` run in the
 `production-migrate-plan`/`production-migrate-apply` environments with no
 approval step. See [production-deploy.md](production-deploy.md) for the full
 job breakdown and the automatic rollback on a failed readiness check.

@@ -123,8 +123,7 @@ pub enum ImportApplyError {
     #[error(
         "nothing was imported: these members were erased or opted out on the live database, but this \
          one has older and newer rows of them, or the bot already ran here: {}. Restore the backup into \
-         an empty database and import before the bot starts. Or, to give up what both databases have of \
-         these members, run erase-member here for each and import again",
+         an empty database and import before the bot starts",
         named(members)
     )]
     MixedMembers { members: Vec<(String, String)> },
@@ -132,9 +131,7 @@ pub enum ImportApplyError {
     #[error(
         "nothing was imported: these members opted in again on the live database after the backup, but \
          they are opted out here, and the bot already ran here, so they may have asked for that again: {}. \
-         Restore the backup into an empty database and import before the bot starts. Or, to keep this \
-         database, ask each of them to use /privacy opt-in here, or /privacy opt-out once more to stay \
-         out, and import again",
+         Restore the backup into an empty database and import before the bot starts",
         named(members)
     )]
     OptInAfterBotRan { members: Vec<(String, String)> },

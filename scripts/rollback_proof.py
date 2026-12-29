@@ -152,10 +152,10 @@ def moment(raw):
         raise ProofError("invalid_timestamp") from None
 
 
-def run_identity(run, workflow, event):
+def run_identity(run, workflow, event, branch="main"):
     require(isinstance(run, dict), "invalid_run")
     require(run.get("path", "").split("@")[0] == workflow
-            and run.get("event") == event and run.get("head_branch") == "main"
+            and run.get("event") == event and run.get("head_branch") == branch
             and (run.get("repository") or {}).get("full_name") == REPO
             and (run.get("head_repository") or {}).get("full_name") == REPO
             and SHA.fullmatch(run.get("head_sha") or ""), "run_provenance_mismatch")

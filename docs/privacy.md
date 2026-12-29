@@ -678,7 +678,7 @@ restored data offline, or exclude it and start clean. The steps are in
 [Restored databases](onboarding-operator-guide.md#restored-databases). A
 [rollback import](rollback-delta.md#members-who-were-erased-or-opted-out) repeats all
 that the live database shows, also the operator erasures, so do not run them again. If
-that import is refused, follow [its ways out](rollback-delta.md#if-the-import-is-refused).
+that import is refused, [restore again](rollback-delta.md#if-the-import-is-refused).
 Backup destruction/rotation or a new retention policy is not authorized by this CLI.
 
 Logical bot archives exclude favorites, naming preferences, play history and private playlists. From v22 they
