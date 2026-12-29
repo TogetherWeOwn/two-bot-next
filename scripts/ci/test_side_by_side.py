@@ -53,6 +53,15 @@ class SideBySideTests(unittest.TestCase):
             self.start(name, ALONE, CARGO_PKG_NAME="two-bot-cutover")
         self.assertIn("3 programs passed, 0 failed", self.runner("finish").stdout)
 
+    def test_the_busy_programs_wait_for_the_bot_and_its_programs_overlap(self):
+        bot = 'touch "$1.here"; for attempt in $(seq 100); do [ -e "$2.here" ] && break; sleep 0.1; done; ' \
+              '[ -e "$2.here" ] && sleep 0.5 && touch "$1.done"'
+        self.start("two_bot", bot, "first", "second", CARGO_PKG_NAME="two-bot")
+        self.start("it", "[ -e first.done ] && [ -e second.done ]", CARGO_PKG_NAME="two-bot-cutover")
+        self.start("two_bot", bot, "second", "first", CARGO_PKG_NAME="two-bot")
+        result = self.runner("finish")
+        self.assertIn("3 programs passed, 0 failed", result.stdout)
+
     def test_a_program_that_holds_the_server_runs_alone(self):
         shares = '[ -e alone ] && exit 1; mkdir "$1"; sleep 0.3; [ ! -e alone ]; code=$?; rmdir "$1"; exit $code'
         self.start("other", shares, "sharing-1")

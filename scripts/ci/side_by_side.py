@@ -30,6 +30,9 @@ EXCLUSIVE = {
     # Holds a session on template1, which stops every CREATE DATABASE meanwhile.
     ("two-bot-testsupport", "it"): "server",
 }
+# The bot's tests need most of the time limit, so programs with this lock wait until they
+# are done. Next to the busy ones they were stopped on slow machines.
+SHARED = {("two-bot", "two_bot"): "cutover"}
 
 
 def state_folder():
@@ -76,9 +79,12 @@ def start(command):
     folder = state_folder()
     running = lock(folder / "running", fcntl.LOCK_SH)
     name = Path(command[0]).name.rpartition("-")[0]
-    exclusive = EXCLUSIVE.get((os.environ.get("CARGO_PKG_NAME"), name))
+    program = (os.environ.get("CARGO_PKG_NAME"), name)
+    exclusive = EXCLUSIVE.get(program)
     # A program that waits for its turn must not keep a slot from the others.
     slot = None if exclusive else free_slot(folder)
+    # Taken before this returns, so that every later program finds it.
+    shared = lock(folder / SHARED[program], fcntl.LOCK_SH) if program in SHARED else None
     number = len(list(folder.glob("*.log")))
     log = folder / f"{number:04}-{Path(command[0]).name}.log"
     log.touch()
@@ -91,7 +97,7 @@ def start(command):
     for stream in (0, 1, 2):
         os.dup2(quiet, stream)
     try:
-        held = [running, slot]
+        held = [running, slot, shared]
         if exclusive:
             held.append(lock(folder / exclusive))
         if exclusive != "server":
