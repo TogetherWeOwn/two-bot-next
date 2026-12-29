@@ -230,6 +230,10 @@ impl SelfRoleService {
 
     /// Effective live source: the test override when set, else the poller.
     fn live_source(&self) -> Option<LiveSettings> {
+        #[expect(
+            clippy::expect_used,
+            reason = "live_override critical sections only clone or replace Option<LiveSettings>"
+        )]
         self.live_override
             .lock()
             .expect("self-role live override")
@@ -402,6 +406,10 @@ impl SelfRoleService {
     /// have no ID from Discord, so two in one millisecond would sort by chance and
     /// a single-choice panel could refuse the later one as superseded.
     fn reaction_order_ms(&self, now: u64) -> u64 {
+        #[expect(
+            clippy::expect_used,
+            reason = "reaction order critical section performs only saturating integer max and assignment"
+        )]
         let mut last = self.last_reaction_ms.lock().expect("reaction order");
         *last = now.max(last.saturating_add(1));
         *last

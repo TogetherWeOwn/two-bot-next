@@ -97,6 +97,10 @@ pub fn canonical_string(
 /// `sha256=` + hex(HMAC-SHA256(key, canonical)).
 #[must_use]
 pub fn sign(key: &[u8], timestamp: &str, nonce: &str, request_id: &str, secret: &[u8]) -> String {
+    #[expect(
+        clippy::expect_used,
+        reason = "HMAC-SHA256 accepts keys of any length; InvalidLength is unreachable"
+    )]
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of any length");
     mac.update(canonical_string(timestamp, nonce, request_id, &secret_sha_hex(secret)).as_bytes());
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
