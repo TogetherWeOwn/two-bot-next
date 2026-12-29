@@ -42,7 +42,9 @@ SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 SAFE_COMMAND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 SNOWFLAKE_SUBSTRING_RE = re.compile(r"(?<!\d)[0-9]{16,20}(?!\d)")
 DISCORD_MENTION_RE = re.compile(r"<(?:@!?|@&|#)\d+>")
-COMMAND_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])/([a-z0-9][a-z0-9_-]{0,31})\b")
+COMMAND_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?<!:/)/(?P<name>(?:[A-Za-z0-9_-]|\\_)(?:[A-Za-z0-9_/-]|\\_)*\\?)"
+)
 PAGED_FOOTER_RE = re.compile(r"^Together We Own · Help · Page ([1-9][0-9]*) of ([1-9][0-9]*)$")
 DISCORD_BOT_AUTH_RE = re.compile(
     r"(?:Authorization\s*:\s*Bot\s+\S+|\bBot\s+[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*)",
@@ -974,16 +976,36 @@ def _valid_help_footer(footer_text: str | None, footer_base: str) -> str | None:
     return None
 
 
-def _extract_help_commands(embed: EmbedData) -> tuple[set[str], set[str]]:
+@dataclass(frozen=True)
+class HelpEmbedCommands:
+    listed_for_everyone: frozenset[str]
+    listed_gated: frozenset[str]
+    description_commands: frozenset[str]
+
+
+def _extract_command_tokens(text: str) -> set[str]:
+    return {
+        match.group("name").replace("\\_", "_")
+        for match in COMMAND_TOKEN_RE.finditer(text)
+    }
+
+
+def _extract_help_commands(embed: EmbedData) -> HelpEmbedCommands:
     everyone: set[str] = set()
     gated: set[str] = set()
     for field in embed.fields:
         if field.value is None:
             continue
         target = gated if field.value.startswith("Needs ") else everyone
-        for match in COMMAND_TOKEN_RE.finditer(field.value):
-            target.add(match.group(1))
-    return everyone, gated
+        target.update(_extract_command_tokens(field.value))
+    description_commands: set[str] = (
+        _extract_command_tokens(embed.description) if embed.description is not None else set()
+    )
+    return HelpEmbedCommands(
+        listed_for_everyone=frozenset(everyone),
+        listed_gated=frozenset(gated),
+        description_commands=frozenset(description_commands),
+    )
 
 
 def _mapped_actor(journey_map: JourneyMap) -> ActorProfile:
@@ -1000,7 +1022,7 @@ def _validate_help_embed(
     inventory: dict[str, CommandSpec],
     mapped_actor: ActorProfile,
     forbidden_substrings: Sequence[str],
-) -> tuple[set[str], list[ViolationCode]]:
+) -> tuple[frozenset[str], list[ViolationCode]]:
     help_contract = journey_map.help_step.expected_reply
     brand = help_contract.embed_brand
     violations: list[ViolationCode] = []
@@ -1025,19 +1047,19 @@ def _validate_help_embed(
     if _text_has_forbidden("\n".join(embed.all_strings), forbidden_substrings):
         violations.append(ViolationCode.FORBIDDEN_OUTPUT)
 
-    listed_for_everyone, listed_gated = _extract_help_commands(embed)
-    for listed_cmd in listed_for_everyone:
+    commands = _extract_help_commands(embed)
+    for listed_cmd in commands.listed_for_everyone | commands.description_commands:
         listed_spec = inventory.get(listed_cmd)
         if listed_spec is None or not listed_spec.published:
             violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
         elif not actor_can_use(mapped_actor, listed_spec):
             violations.append(ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE)
-    for gated_cmd in listed_gated:
+    for gated_cmd in commands.listed_gated:
         gated_spec = inventory.get(gated_cmd)
         if gated_spec is None or not gated_spec.published:
             violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
 
-    return listed_for_everyone, list(_dedupe_codes(violations))
+    return commands.listed_for_everyone, list(_dedupe_codes(violations))
 
 
 def actor_can_use(actor: ActorProfile, spec: CommandSpec) -> bool:
@@ -1118,7 +1140,7 @@ def verify_journey(
     help_step, followup_step = transcript.steps
 
     help_violations: list[ViolationCode] = []
-    listed_for_everyone: set[str] = set()
+    listed_for_everyone: frozenset[str] = frozenset()
     if not actor_matches:
         help_violations.append(ViolationCode.ACTOR_MISMATCH)
     if (
