@@ -20,6 +20,7 @@ reads needs the same expand/contract care, which this check cannot see.
 """
 
 import argparse
+from collections.abc import Iterator
 from pathlib import Path
 import re
 import subprocess
@@ -66,7 +67,7 @@ DROP_VIEW = re.compile(
     rf"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\s+(?:IF\s+EXISTS\s+)?({QUALIFIED}(?:\s*,\s*{QUALIFIED})*)", re.I
 )
 DROP_FUNCTION = re.compile(
-    rf"\bDROP\s+(?:FUNCTION|PROCEDURE)\s+(?:IF\s+EXISTS\s+)?(.*)", re.I | re.S
+    r"\bDROP\s+(?:FUNCTION|PROCEDURE)\s+(?:IF\s+EXISTS\s+)?(.*)", re.I | re.S
 )
 FUNC_ITEM = re.compile(rf"^\s*({QUALIFIED})(?=\s|\(|$|;)", re.I)
 DROP_TYPE = re.compile(
@@ -99,13 +100,13 @@ def git(*args, cwd=None, check=True):
     ).stdout
 
 
-def blank_lines(text):
+def blank_lines(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
 
 
-def strip_sql_comments(sql):
+def strip_sql_comments(sql: str) -> str:
     """Blank -- and nested /* ... */ comments without moving any other character. Literals stay intact."""
-    out = []
+    out: list[str] = []
     pos = 0
     while True:
         token = LITERAL_OR_COMMENT_RE.search(sql, pos)
@@ -129,7 +130,7 @@ def strip_sql_comments(sql):
             out.append(token.group())
 
 
-def unquote_literal(literal):
+def unquote_literal(literal: str) -> str | None:
     """The text of a '...' or $tag$...$tag$ literal, or None for other forms."""
     if literal.startswith("'"):
         return literal[1:-1].replace("''", "'")
@@ -139,7 +140,7 @@ def unquote_literal(literal):
     return None
 
 
-def _unescape(escape):
+def _unescape(escape: re.Match[str]) -> str:
     code = escape.group(1)
     if code is None:
         return "'" if escape.group() == "''" else ""
@@ -149,9 +150,12 @@ def _unescape(escape):
     return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}.get(code, code)
 
 
-def _string_value(text, *, is_data=False):
+def _string_value(text: str, *, is_data: bool = False) -> str:
     if text[0] not in "eE":
-        return unquote_literal(text)
+        value = unquote_literal(text)
+        if value is None:
+            raise ValueError("expected a single-quoted or dollar-quoted SQL string")
+        return value
     value = ESCAPE_RE.sub(_unescape, text[2:-1])
     if SQL_CHANGE.search(value) and not is_data:
         return value
@@ -159,7 +163,7 @@ def _string_value(text, *, is_data=False):
     return ESCAPE_RE.sub(lambda e: re.sub(r"[;,()]", " ", _unescape(e)), text[2:-1])
 
 
-def value_end(sql, start):
+def value_end(sql: str, start: int) -> int:
     """Where the value at start ends, with its operators: n + 1, now() - interval '1 day', f(x) or CASE ... END."""
     end = start
     depth = 0
@@ -175,7 +179,7 @@ def value_end(sql, start):
     return end
 
 
-def read_concatenation(sql, literal):
+def read_concatenation(sql: str, literal: re.Match[str]) -> tuple[list[str], int]:
     """Read 'a' || x || 'b', starting at its first literal. Returns every SQL text to check, and where it ends.
 
     A part that is not a string can be anything: a name, nothing, or the end of a comment. It is read as a name on its
@@ -185,7 +189,7 @@ def read_concatenation(sql, literal):
     named = [_string_value(literal.group())]
     filled = named[:]
     runs = named[:]
-    alone = []
+    alone: list[str] = []
     pos = literal.end()
     while concat := CONCAT_RE.match(sql, pos):
         start = concat.end()
@@ -196,7 +200,10 @@ def read_concatenation(sql, literal):
             named.append(_string_value(string.group()))
             filled.append(named[-1])
             runs[-1] += named[-1]
-            start = CAST_RE.match(sql, string.end()).end()
+            cast = CAST_RE.match(sql, string.end())
+            if cast is None:
+                raise ValueError("expected an optional SQL cast after the literal")
+            start = cast.end()
         pos = value_end(sql, start)
         unknown = sql[start:pos]
         if unknown.strip():
@@ -208,7 +215,7 @@ def read_concatenation(sql, literal):
     return ["".join(named), "".join(filled), *alone, *runs], pos
 
 
-def strip_comments(sql, joined=None):
+def strip_comments(sql: str, joined: list[str] | None = None) -> str:
     """Blank comments, also those inside strings: a DO body or EXECUTE text is SQL too.
 
     A comment marker inside a string never hides the SQL after that string. A string in an ALTER TABLE statement is a
@@ -219,7 +226,7 @@ def strip_comments(sql, joined=None):
     """
     cleaned = strip_sql_comments(sql)
     in_alter_table = False
-    out = []
+    out: list[str] = []
     pos = joined_to = 0
     while literal := LITERAL_RE.search(cleaned, pos):
         between = cleaned[pos:literal.start()]
@@ -262,12 +269,14 @@ def strip_comments(sql, joined=None):
     return "".join(out) + cleaned[pos:]
 
 
-def bare(name):
+def bare(name: str) -> str:
     return name.split(".")[-1].strip().strip('"').lower()
 
 
-def split_clauses(body):
-    clauses, depth, current = [], 0, []
+def split_clauses(body: str) -> list[str]:
+    clauses: list[str] = []
+    depth = 0
+    current: list[str] = []
     for char in body:
         depth += char == "("
         depth -= char == ")"
@@ -280,20 +289,20 @@ def split_clauses(body):
     return clauses
 
 
-def readable_statements(sql):
+def readable_statements(sql: str) -> Iterator[str]:
     """The statements in sql, then those in every reading of its joined strings. Each text is read once."""
     texts = {sql: None}
     queue = [sql]
     for text in queue:
-        joined = []
+        joined: list[str] = []
         yield from strip_comments(text, joined).split(";")
         new = [t for t in dict.fromkeys(joined) if t not in texts]
         texts.update(dict.fromkeys(new))
         queue.extend(new)
 
 
-def findings(sql):
-    found = []
+def findings(sql: str) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
     for statement in readable_statements(sql):
         for pattern in (DROP_TABLE, DROP_VIEW, DROP_TYPE):
             for match in pattern.finditer(statement):
