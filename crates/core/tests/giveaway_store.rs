@@ -738,6 +738,9 @@ async fn insert_reroll_draw_reopens_the_unannounced_marker_atomically() -> Resul
     };
     let pool = fixture.pool().clone();
     store::create_giveaway(&pool, &new_giveaway("gw_reroll_reopen_01", at(3_600))).await?;
+    for member in ["100000000000000009", "100000000000000002"] {
+        store::upsert_entry(&pool, GUILD, "gw_reroll_reopen_01", member, at(1)).await?;
+    }
     assert!(store::claim_specific(
         &pool,
         GUILD,

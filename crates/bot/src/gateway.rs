@@ -354,6 +354,20 @@ async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, 
     }
 }
 
+/// The session of a choice has changed, or a shutdown has no more time for it.
+async fn choice_cut_short(
+    generation: &AtomicU64,
+    generation_wake: &tokio::sync::Notify,
+    expected: u64,
+    drain_began: &DrainBegan,
+    drain_wake: &tokio::sync::Notify,
+) {
+    tokio::select! {
+        () = generation_changed(generation, generation_wake, expected) => {}
+        () = drain_over(drain_began, drain_wake) => {}
+    }
+}
+
 async fn drain_over(drain_began: &DrainBegan, wake: &tokio::sync::Notify) {
     loop {
         let notified = wake.notified();
@@ -1590,6 +1604,24 @@ fn apply_dispatch<I: InviteSource>(
         lifecycle.push(row);
     }
     if let Some(dispatch) = dispatch {
+        if let Some(runtime) = &command_runtime {
+            if matches!(
+                dispatch.event,
+                Event::ReactionAdd(_) | Event::ReactionRemove(_)
+            ) {
+                handle.block_on(checkpoint_io(
+                    worker_state,
+                    generation,
+                    checkpoints,
+                    deadline,
+                    runtime.dispatch_self_role_reaction(
+                        &dispatch.event,
+                        &checkpoint.session_id,
+                        checkpoint.sequence,
+                    ),
+                ))?;
+            }
+        }
         music_departure = music_departure_for(&dispatch.event, *MUSIC_LEAVE_FENCE);
         connected = match &dispatch.event {
             Event::Ready(_) if committed.is_none() => Some("ready"),
@@ -3227,6 +3259,8 @@ async fn onboarding_queue(
     live_interactions: LiveInteractions,
     mut signals: OnboardingQueueSignals,
 ) -> Result<(), sqlx::Error> {
+    use tokio::sync::oneshot::{self, error::TryRecvError};
+
     // Claim nothing until the opening is confirmed. A cooperative shutdown
     // before Hello leaves the durable jobs for the next boot instead of waiting
     // out the drain budget. A closed sender (reception ended) waits for the
@@ -3270,6 +3304,9 @@ async fn onboarding_queue(
     // One welcome or goodbye at a time, in order. Discord takes one request at a
     // time, so a second would only starve on the send lane.
     let mut delivery = None;
+    // The end of the last choice of each member. The next one waits for it: of two choices,
+    // the later one must count.
+    let mut choosing: HashMap<_, oneshot::Receiver<()>> = HashMap::new();
     let mut queue_dirty = true;
     let mut queue_tick = tokio::time::interval(std::time::Duration::from_millis(50));
     queue_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3311,12 +3348,34 @@ async fn onboarding_queue(
                     if live.is_none() {
                         delivery = Some(saved.id);
                     }
+                    let member = live.as_ref().and_then(|live| live.interaction.author_id());
+                    let turn = member.map(|member| {
+                        let (running, ended) = oneshot::channel();
+                        choosing.retain(|_, ended| ended.try_recv() == Err(TryRecvError::Empty));
+                        (running, choosing.insert(member, ended))
+                    });
                     let runtime = Arc::clone(&runtime);
                     let generation = Arc::clone(&generation);
                     let generation_wake = Arc::clone(&signals.generation_wake);
                     let drain_began = Arc::clone(&signals.drain_began);
                     let drain_wake = Arc::clone(&signals.drain_wake);
                     feature_jobs.spawn(async move {
+                        let (_running, earlier) = turn.unzip();
+                        // Not part of the 90 s below: the earlier choice can take most of
+                        // them, and running out of them stops the gateway.
+                        if let (Some(live), Some(earlier)) = (&live, earlier.flatten()) {
+                            tokio::select! {
+                                biased;
+                                () = choice_cut_short(
+                                    &generation,
+                                    &generation_wake,
+                                    live.generation,
+                                    &drain_began,
+                                    &drain_wake,
+                                ) => return Ok((saved.id, true)),
+                                _ = earlier => {}
+                            }
+                        }
                         let mut committed = None;
                         let reply_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let result =
@@ -3324,14 +3383,14 @@ async fn onboarding_queue(
                                 if let Some(live) = live {
                                     let _place = live.place;
                                     let cancelled = async {
-                                        tokio::select! {
-                                            () = generation_changed(
-                                                &generation,
-                                                &generation_wake,
-                                                live.generation,
-                                            ) => {}
-                                            () = drain_over(&drain_began, &drain_wake) => {}
-                                        }
+                                        choice_cut_short(
+                                            &generation,
+                                            &generation_wake,
+                                            live.generation,
+                                            &drain_began,
+                                            &drain_wake,
+                                        )
+                                        .await;
                                         if reply_dispatched.load(Ordering::Acquire) {
                                             std::future::pending::<()>().await;
                                         }

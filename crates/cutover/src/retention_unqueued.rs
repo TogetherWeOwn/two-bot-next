@@ -1,5 +1,6 @@
 //! Finds servers that have purgeable data and no queued purge (#3534).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use sqlx::PgPool;
@@ -77,4 +78,38 @@ pub async fn read(pool: &PgPool) -> Result<Unqueued, sqlx::Error> {
         .await?;
     tx.commit().await?;
     Ok(Unqueued { servers, complete })
+}
+
+/// Which purgeable tables have rows of each server, whether its purge is queued or not.
+/// This reads whole tables and takes as long as it takes, so only a command may call it
+/// that runs while the bot is off.
+pub async fn tables_by_server(
+    pool: &PgPool,
+) -> Result<HashMap<String, HashSet<String>>, sqlx::Error> {
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    sqlx::raw_sql("SET LOCAL statement_timeout = 0; SET LOCAL jit = off")
+        .execute(&mut *tx)
+        .await?;
+    let mut held: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut read = vec![("event_voice_presence".to_owned(), VOICE_PRESENCE.to_owned())];
+    for table in guild_purge_tables() {
+        let rows = guild_purge_predicate(&table);
+        if rows.starts_with("guild_id = $1") {
+            let rows = rows.replace("$1", &format!("{table}.guild_id"));
+            let servers = format!("SELECT DISTINCT guild_id::text FROM {table} WHERE {rows}");
+            read.push((table, servers));
+        }
+    }
+    for (table, servers) in read {
+        let servers: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(servers))
+            .fetch_all(&mut *tx)
+            .await?;
+        for server in servers {
+            held.entry(server).or_default().insert(table.clone());
+        }
+    }
+    tx.commit().await?;
+    Ok(held)
 }
