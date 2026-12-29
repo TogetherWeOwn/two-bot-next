@@ -258,8 +258,13 @@ count the claim is `Retained(UncertainDelete)`. A timeout that follows a delete 
 wait.
 
 The gateway processes events in order, so the events behind a bad message wait as long
-as it does. Slash commands and buttons do not, unless the gateway's queue is full. A
-lane whose holder died stays busy for 60 s. After one wait in which no call got through,
+as it does. That includes everything the voice service answers: room commands such as
+`/ping` and `/name`, the room buttons and forms, `/quiet`, `/lobby-note` and the lobby
+card. The waits of several bad messages add up, so these answers can come after the 3 s
+that Discord allows. Other slash commands and buttons do not wait, unless the gateway's
+queue is full.
+
+A lane whose holder died stays busy for 60 s. After one wait in which no call got through,
 automod does not wait for the next 10 s, or until a call gets through.
 
 ## Guarded staging rehearsal checklist
