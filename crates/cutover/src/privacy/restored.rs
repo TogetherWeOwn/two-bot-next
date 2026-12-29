@@ -26,6 +26,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures_util::TryStreamExt;
+use sha2::{Digest, Sha256};
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Executor, PgConnection};
 use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
@@ -33,8 +34,7 @@ use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 use super::{begin_member_change, purge, purge_predicates, write_receipt};
 use crate::db::CutoverDb;
 use crate::member_erasure::{erase_member, ErasureMode};
-use crate::retention::cancel_guild_purge;
-use crate::retention_unqueued;
+use crate::retention_unqueued::{self, ScanError, RESTORE_SCAN};
 
 /// Begins the actor of every receipt that [`repeat_after_restore`] writes.
 pub const ACTOR_PREFIX: &str = "restore:";
@@ -73,6 +73,8 @@ pub enum RepeatError {
     Unconfirmed(usize),
     #[error("database error (details redacted)")]
     Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Scan(#[from] ScanError),
 }
 
 /// How much there was to do. Never says about whom.
@@ -210,8 +212,44 @@ struct Servers {
     queued: HashMap<String, OffsetDateTime>,
 }
 
+enum Departure {
+    Left,
+    Kept,
+    Compare,
+}
+
+/// Read all ambiguous servers together. Even without a guild index this needs
+/// one scan of the table. Row digests have a fixed width and arrive in key
+/// order within each server, so memory grows only with the number of servers.
+async fn fingerprints(
+    db: &CutoverDb,
+    table: &'static str,
+    sql: &'static str,
+    guilds: &[String],
+) -> Result<HashMap<String, [u8; 32]>, ScanError> {
+    let mut tx = db.pool().begin_with("BEGIN READ ONLY").await?;
+    sqlx::raw_sql(RESTORE_SCAN).execute(&mut *tx).await?;
+    let mut hashes: HashMap<String, Sha256> = HashMap::new();
+    let mut rows = sqlx::query_as::<_, (String, Vec<u8>)>(sql)
+        .bind(guilds)
+        .fetch(&mut *tx);
+    while let Some((guild, digest)) = rows
+        .try_next()
+        .await
+        .map_err(|e| ScanError::reading(table, e))?
+    {
+        hashes.entry(guild).or_default().update(digest);
+    }
+    drop(rows);
+    tx.commit().await?;
+    Ok(hashes
+        .into_iter()
+        .map(|(guild, hash)| (guild, hash.finalize().into()))
+        .collect())
+}
+
 impl Servers {
-    async fn read(db: &CutoverDb) -> Result<Self, sqlx::Error> {
+    async fn read(db: &CutoverDb) -> Result<Self, RepeatError> {
         let queued: Vec<(String, OffsetDateTime)> =
             sqlx::query_as("SELECT guild_id, enqueued_at FROM retention_guild_purge_queue")
                 .fetch_all(db.pool())
@@ -223,72 +261,32 @@ impl Servers {
         })
     }
 
-    /// A capture or fence can be written after a purge. Compare the rows themselves
-    /// when the same tables remain, so a late replacement cannot hide a departure.
-    async fn left(
-        &self,
-        guild: &str,
-        restored: &HashSet<String>,
-        copy: &CutoverDb,
-    ) -> Result<bool, sqlx::Error> {
+    fn departure(&self, guild: &str, restored: &HashSet<String>) -> Departure {
         if self.queued.contains_key(guild) {
-            return Ok(true);
+            return Departure::Left;
         }
         let Some(kept) = self.held.get(guild) else {
-            return Ok(true);
+            return Departure::Left;
         };
         let has_bot_rows =
             |tables: &HashSet<String>| WRITTEN_BY_THE_BOT.iter().any(|t| tables.contains(*t));
         if has_bot_rows(kept) {
-            return Ok(false);
+            return Departure::Kept;
         }
         let only_fences = kept.iter().all(|t| t == WRITTEN_BY_ERASURES);
         if !only_fences && !has_bot_rows(restored) && !restored.contains(CAPTURES) {
-            return Ok(false);
+            return Departure::Kept;
         }
-        if kept != restored {
-            return Ok(true);
+        // A staff setting can appear or disappear without the bot leaving.
+        if has_bot_rows(restored)
+            || [CAPTURES, WRITTEN_BY_ERASURES]
+                .iter()
+                .any(|table| kept.contains(*table) != restored.contains(*table))
+        {
+            return Departure::Left;
         }
 
-        // Only ambiguous servers need a row comparison. Stream digests in key
-        // order so neither the captures nor the member keys leave PostgreSQL.
-        let mut source = self.db.pool().begin_with("BEGIN READ ONLY").await?;
-        let mut target = copy.pool().begin_with("BEGIN READ ONLY").await?;
-        for tx in [&mut source, &mut target] {
-            tx.execute("SET LOCAL statement_timeout = 0").await?;
-            tx.execute("SET LOCAL row_security = off").await?;
-        }
-        for (table, sql) in [
-            (
-                CAPTURES,
-                "SELECT sha256(record_send(c)) FROM event_store c
-                 WHERE guild_id = $1 ORDER BY id",
-            ),
-            (
-                WRITTEN_BY_ERASURES,
-                "SELECT sha256(record_send(f)) FROM music_member_erasure_fences f
-                 WHERE guild_id = $1 ORDER BY member_key",
-            ),
-        ] {
-            if !kept.contains(table) {
-                continue;
-            }
-            let rows = || sqlx::query_scalar::<_, Vec<u8>>(sql).bind(guild);
-            let mut before = rows().fetch(&mut *source);
-            let mut after = rows().fetch(&mut *target);
-            loop {
-                let row = before.try_next().await?;
-                if row != after.try_next().await? {
-                    return Ok(true);
-                }
-                if row.is_none() {
-                    break;
-                }
-            }
-        }
-        source.commit().await?;
-        target.commit().await?;
-        Ok(false)
+        Departure::Compare
     }
 
     /// The servers whose purge `restored` still has to know of, and since when it has an
@@ -296,7 +294,7 @@ impl Servers {
     async fn left_in(
         &self,
         restored: &CutoverDb,
-    ) -> Result<Vec<(String, Option<OffsetDateTime>)>, sqlx::Error> {
+    ) -> Result<Vec<(String, Option<OffsetDateTime>)>, RepeatError> {
         let here = Self::read(restored).await?;
         let mut left: Vec<_> = here
             .queued
@@ -304,35 +302,151 @@ impl Servers {
             .filter(|(guild, since)| self.queued.get(*guild) > Some(since))
             .map(|(guild, since)| (guild.clone(), Some(*since)))
             .collect();
+        let mut compare = Vec::new();
         for (guild, tables) in &here.held {
-            if !here.queued.contains_key(guild) && self.left(guild, tables, restored).await? {
-                left.push((guild.clone(), None));
+            if here.queued.contains_key(guild) {
+                continue;
+            }
+            match self.departure(guild, tables) {
+                Departure::Left => left.push((guild.clone(), None)),
+                Departure::Kept => {}
+                Departure::Compare => compare.push(guild),
             }
         }
+        let mut changed = HashSet::new();
+        for (table, sql) in [
+            (
+                CAPTURES,
+                "SELECT guild_id, sha256(record_send(c)) FROM event_store c
+                 WHERE guild_id = ANY($1) ORDER BY id",
+            ),
+            (
+                WRITTEN_BY_ERASURES,
+                "SELECT guild_id, sha256(record_send(f)) FROM music_member_erasure_fences f
+                 WHERE guild_id = ANY($1) ORDER BY guild_id, member_key",
+            ),
+        ] {
+            let guilds: Vec<_> = compare
+                .iter()
+                .copied()
+                .filter(|guild| here.held[*guild].contains(table))
+                .cloned()
+                .collect();
+            if guilds.is_empty() {
+                continue;
+            }
+            let source = fingerprints(&self.db, table, sql, &guilds).await?;
+            let copy = fingerprints(restored, table, sql, &guilds).await?;
+            changed.extend(
+                guilds
+                    .into_iter()
+                    .filter(|guild| source.get(guild) != copy.get(guild)),
+            );
+        }
+        left.extend(changed.into_iter().map(|guild| (guild, None)));
         Ok(left)
     }
 
     /// Queue the purges that `restored` still has to know of, with the deadline that they
     /// had. Returns how many.
-    async fn queue_in(&self, restored: &CutoverDb) -> Result<usize, sqlx::Error> {
+    async fn queue_in(&self, restored: &CutoverDb) -> Result<usize, RepeatError> {
         let left = self.left_in(restored).await?;
+        if left.is_empty() {
+            return Ok(0);
+        }
+        // Verify the stored rows after all triggers have run. Even a successful INSERT
+        // can leave no entry, or a deadline different from the one we supplied.
+        let mut tx = restored.pool().begin().await?;
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        let enqueued_at = |guild: &String| self.queued.get(guild).copied().unwrap_or(now);
         for (guild, earlier) in &left {
-            if earlier.is_some() {
-                // The previous database has settled whether that one was late, so say
-                // here that it was not. If this stops now, the next run queues the new one.
-                cancel_guild_purge(restored.pool(), guild, *earlier).await?;
+            if let Some(since) = earlier {
+                // Keep the return and the replacement atomic, even if a trigger refuses
+                // the new entry. A retry still needs the old server and removal ID.
+                let id: Option<String> = sqlx::query_scalar(
+                    "SELECT to_jsonb(q) ->> 'removal_id' FROM retention_guild_purge_queue q
+                     WHERE guild_id = $1 AND enqueued_at = $2 FOR UPDATE",
+                )
+                .bind(guild)
+                .bind(since)
+                .fetch_one(&mut *tx)
+                .await?;
+                let late = late_and_uncounted(&self.db, id, *since).await?;
+                sqlx::query(
+                    "UPDATE retention_guild_purge_queue
+                     SET guild_id = CASE WHEN $2 THEN 'returned:late:' ELSE 'returned:in-time:' END
+                         || gen_random_uuid() WHERE guild_id = $1",
+                )
+                .bind(guild)
+                .bind(late)
+                .execute(&mut *tx)
+                .await?;
             }
             sqlx::query(
                 "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
-                 VALUES ($1, COALESCE($2, clock_timestamp())) ON CONFLICT (guild_id) DO NOTHING",
+                 VALUES ($1, $2) ON CONFLICT (guild_id) DO NOTHING",
             )
             .bind(guild)
-            .bind(self.queued.get(guild))
-            .execute(restored.pool())
+            .bind(enqueued_at(guild))
+            .execute(&mut *tx)
             .await?;
         }
+        let queued: HashMap<String, OffsetDateTime> =
+            sqlx::query_as("SELECT guild_id, enqueued_at FROM retention_guild_purge_queue")
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+        let missing = left
+            .iter()
+            .filter(|(guild, _)| queued.get(guild) != Some(&enqueued_at(guild)))
+            .count();
+        if missing > 0 {
+            return Err(RepeatError::Unconfirmed(missing));
+        }
+        tx.commit().await?;
         Ok(left.len())
     }
+}
+
+/// A native copy keeps the removal ID. An archive keeps only the enqueue time.
+/// Ask the source at replacement time so a breach already counted there stays settled.
+async fn late_and_uncounted(
+    previous: &CutoverDb,
+    id: Option<String>,
+    since: OffsetDateTime,
+) -> Result<bool, sqlx::Error> {
+    let has_checks: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.retention_purge_checks', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(previous.pool())
+    .await?;
+    let checks = if has_checks {
+        "SELECT removal_id::text AS id, due_at, overdue_alerted FROM retention_purge_checks"
+    } else {
+        "SELECT NULL AS id, NULL::timestamptz AS due_at, FALSE AS overdue_alerted WHERE FALSE"
+    };
+    // A return refused by the queue can survive only in the checks. Prefer an
+    // exact ID match even when another server was removed at the same instant.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "WITH returns AS (
+             SELECT id, overdue_alerted IS NOT TRUE AND
+                        CASE WHEN guild_id IS NULL THEN due_at = '-infinity'
+                             ELSE starts_with(guild_id, 'returned:late:') END AS late
+             FROM ({checks}) AS checks
+             FULL JOIN (SELECT to_jsonb(queue) ->> 'removal_id' AS id, guild_id, enqueued_at
+                        FROM retention_guild_purge_queue AS queue) AS queue USING (id)
+             WHERE id = $1 OR enqueued_at = $2
+         )
+         SELECT COALESCE(bool_or(late) FILTER (WHERE id = $1), bool_or(late), FALSE)
+         FROM returns"
+    )))
+    .bind(id)
+    .bind(since)
+    .fetch_one(previous.pool())
+    .await
 }
 
 struct OptOut {
@@ -568,7 +682,7 @@ async fn repeat(
         opt_outs: work.opt_outs.len(),
         opt_ins: work.opt_ins.len(),
         deletions: work.deletions.len(),
-        servers: servers.left_in(restored).await?.len(),
+        servers: 0,
         operator_erasures: 0,
     };
     if let ErasureMode::Execute { actor } = mode {
@@ -597,12 +711,15 @@ async fn repeat(
         }
         // A repeated choice can be the first row about a server here. That row stays, so if
         // this fails, the next run finds the server again.
-        repeated.servers += servers.queue_in(restored).await?;
-        let left = Work::left_in(restored, &evidence).await?.len()
-            + servers.left_in(restored).await?.len();
+        if work.len() > 0 {
+            repeated.servers += servers.queue_in(restored).await?;
+        }
+        let left = Work::left_in(restored, &evidence).await?.len();
         if left > 0 {
             return Err(RepeatError::Unconfirmed(left));
         }
+    } else {
+        repeated.servers = servers.left_in(restored).await?.len();
     }
     let here = Evidence::read(restored).await?.erasures;
     repeated.operator_erasures = evidence
