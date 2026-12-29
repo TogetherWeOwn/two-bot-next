@@ -199,15 +199,22 @@ async fn a_deferred_slash_command_lets_the_next_call_go_out() {
             ..DispatchOptions::default()
         },
         |_, _| async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // Keep the command pending until Discord sees the defer, even on a stalled runner.
+            wait_for_path(&discord, "/callback").await;
             Ok::<_, &str>(InteractionReply::new("done", false))
         },
     )
     .await
     .expect("deferred, then answered");
     assert!(handled);
-    let methods: Vec<_> = discord.requests().into_iter().map(|r| r.method).collect();
+    let requests = discord.requests();
+    let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
     assert_eq!(methods, ["POST", "PATCH"]);
+    let callback: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        callback["type"],
+        json!(InteractionResponseType::DeferredChannelMessageWithSource)
+    );
 
     next_call(&process(&db, &discord, "slash"))
         .await
