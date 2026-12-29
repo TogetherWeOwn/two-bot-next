@@ -488,7 +488,10 @@ data is back until you erase it again.
 What members asked for since the backup is on record only in the database that was in
 use until the restore. So restore into another database. A restore in place replaces
 that evidence. Use the previous database only to read from, and only as long as you may
-keep it anyway. Do not copy or export it. If you no longer have it, or cannot read it,
+keep it anyway. Copy it only as a whole, to replace it. If the bot can still run on it,
+do that instead of the steps below. See
+[Before the bot starts on a restored database](rollback-delta.md#before-the-bot-starts-on-a-restored-database).
+If you no longer have the previous database, or cannot read it,
 you cannot know who was erased or opted out since. Keep the restored database offline
 then, or leave the members' data out and start with an empty database.
 
@@ -534,6 +537,16 @@ Before the gateway starts on the restored database:
    database offline.
 6. Check that the queue has no open rows if you also go back to an older version. See
    [Rollback](#rollback).
+7. Compare the two databases, with the same variables as in step 3:
+
+   ```sh
+   rollback-delta compare > differences.txt
+   ```
+
+   Go on only with exit code 0. On any other code keep the bot off, repair nothing by
+   hand, and do what
+   [Before the bot starts on a restored database](rollback-delta.md#before-the-bot-starts-on-a-restored-database)
+   says.
 
 Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
 the choices in the previous database for the latest. It refuses and changes nothing once
@@ -592,7 +605,8 @@ has the data. After that import, run step 3 again. It must show no opt-outs, no
 requested deletions and no servers to purge.
 The import reports rows of `steam_member_erasure_fences` and
 `music_member_erasure_fences` as divergent. That is expected, because the database
-keeps its own later times.
+keeps its own later times. The comparison in step 7 names these rows too, so such a
+database does not pass it.
 
 A restored session is resumed only if the backup is at most 15 minutes old. From an
 older one, or if Discord refuses to resume, the bot does not learn who left since, as

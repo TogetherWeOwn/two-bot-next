@@ -1,15 +1,22 @@
 # Production Worker deploy
 
-A merge to `main` changes nothing in production. Start a deploy of the head of
-`main` once its `Check` is green:
+A merge to `main` changes nothing in production. Once the `Check` of the head of
+`main` is green, tag that commit and start a deploy on the tag:
 
 ```sh
-gh workflow run deploy-production.yml --ref main
+tag=production-$(date -u +%Y%m%d-%H%M%S)
+gh api 'repos/{owner}/{repo}/git/refs' -f ref="refs/tags/$tag" -f sha="$(gh api 'repos/{owner}/{repo}/commits/main' --jq .sha)"
+gh workflow run deploy-production.yml --ref "$tag"
 ```
+
+The production environments give their secrets only to a run on a `production-*` tag, and
+only the release app and organization owners can make or move one. So a run on `main`,
+also an old one that starts late, gets none of them.
 
 Nothing else starts `.github/workflows/deploy-production.yml`. Before it migrates or
 deploys anything, `.github/scripts/release-gate.sh` stops the run when `main` has moved
-on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit.
+on or its `Check` has not passed. Tag the new head and start again then; a rerun keeps
+the old commit.
 There is no staging soak and no SHA input.
 
 Concurrency group `two-bot-production` never cancels an in-flight run
@@ -54,8 +61,8 @@ succeed. A failed plan stops `live_check`, so it blocks the deploy too.
 | `production-migrate-plan` | `TWO_BOT_PRODUCTION_PLAN_DATABASE_URL` (read-only `two_bot_migrator_ro`) | `TWO_BOT_PRODUCTION_HOST`, `TWO_BOT_PRODUCTION_DATABASE`, `TWO_BOT_PRODUCTION_BRANCH_ID` |
 | `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — (the target comes from the plan's verified manifest) |
 
-The `production` Environment's only protection is a main-only deployment
-branch policy — no required reviewers. `production-migrate-apply` has no
+The `production` Environment's only protection is a deployment policy that admits only
+`production-*` tags, as on both migration Environments — no required reviewers. `production-migrate-apply` has no
 approval step either; the apply job trusts the plan it just ran in the same
 workflow run.
 
@@ -87,7 +94,9 @@ before `deploy` ran, and re-verifies readiness on the restored build. The run
 still ends failed — the rollback restores service, it never certifies the
 failed build. No dispatch, input or reviewer is needed for this; the `rollback`
 job runs after `deploy` fails, times out or is cancelled, and does nothing when
-production still serves the pre-deploy version. If the rollback job itself
+production still serves the pre-deploy version. It also does nothing when `deploy`
+stopped before its `Deploy to production` step, so a manual change made meanwhile
+stays. If the rollback job itself
 fails, re-run it (it reads the snapshot its deploy attempt uploaded). It does not
 undo migrations. The release that adds migration `0514` therefore needs its
 [rollback checks](runbook.md#before-migration-0514-and-any-rollback-past-it) before that deploy.
@@ -98,19 +107,24 @@ a record that still fails warns instead of failing the job, so a GitHub outage
 never rolls back a healthy deploy.
 
 **Fix forward / redeploy.** There is no SHA or rollback input. To undo a bad
-change, merge a revert PR and start a deploy. To
+change, merge a revert PR, then tag `main` and start a deploy. To
 redeploy the current `main` (for example after a transient Cloudflare error),
-run `workflow_dispatch` on `deploy-production.yml` from `main`.
+make a new tag on it and start `deploy-production.yml` on that tag.
 
 ## TWO Music
 
 The Music Worker and its container deploy separately from the bot, through
 `deploy-music-production.yml` (actions: `release`, `staging`, `production`,
-`drain`, `catalogue-*`). Only a dispatch from `main` starts it:
+`drain`, `catalogue-*`). Whatever touches production starts on a `production-*` tag. The tag
+of the last deploy will do, because `sha` names the commit to release:
 
 ```sh
-gh workflow run deploy-music-production.yml --ref main -f action=release -f sha="$(git rev-parse origin/main)"
+tag=$(gh run list -w deploy-production.yml -s success -L 1 --json headBranch --jq '.[0].headBranch')
+gh workflow run deploy-music-production.yml --ref "$tag" -f action=release -f sha="$(git rev-parse origin/main)"
 ```
+
+`staging` and `catalogue-staging` start with `--ref main`. The `staging` Environment admits
+`production-*` tags as well, because `release` uploads there first.
 
 `release` uploads
 staging and then production in one run, which holds the workflow's queue

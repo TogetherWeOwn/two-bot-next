@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use two_bot_core::backup::dump::{dump, restore};
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::GatewaySession;
@@ -158,13 +158,13 @@ const TO_REPEAT: Repeated = Repeated {
     operator_erasures: 1,
 };
 
-struct Database {
-    test_db: TestDatabase,
+pub(super) struct Database {
+    pub(super) test_db: TestDatabase,
     db: CutoverDb,
 }
 
 impl Database {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let url =
             std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
         let test_db = TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
@@ -181,7 +181,7 @@ impl Database {
         Self { test_db, db }
     }
 
-    fn pool(&self) -> &PgPool {
+    pub(super) fn pool(&self) -> &PgPool {
         self.test_db.pool()
     }
 
@@ -231,7 +231,7 @@ impl Database {
         }
     }
 
-    async fn before_the_backup(&self) {
+    pub(super) async fn before_the_backup(&self) {
         self.joins(OTHER_GUILD, OPTED_OUT.member).await;
         self.joins(GUILD, ERASED).await;
         for story in stories() {
@@ -241,7 +241,7 @@ impl Database {
         }
     }
 
-    async fn after_the_backup(&self) {
+    pub(super) async fn after_the_backup(&self) {
         erase_member(
             self.pool(),
             GUILD,
@@ -302,7 +302,26 @@ impl Database {
         assert!(restore(self.pool(), &archive.0).await.unwrap().ok);
     }
 
-    async fn close(self) {
+    /// As a native copy of all of it. No pool of either one works afterwards.
+    pub(super) async fn becomes_a_copy_of(&self, source: &Self) {
+        for database in [self, source] {
+            database.db.pool().close().await;
+            database.pool().close().await;
+        }
+        let url = std::env::var("TWO_TEST_DATABASE_URL").unwrap();
+        let mut admin = PgConnection::connect(&url).await.unwrap();
+        let (copy, source) = (self.test_db.name(), source.test_db.name());
+        for sql in [
+            format!("DROP DATABASE {copy}"),
+            format!("CREATE DATABASE {copy} TEMPLATE {source}"),
+        ] {
+            let sql = sqlx::AssertSqlSafe(sql);
+            sqlx::query(sql).execute(&mut admin).await.unwrap();
+        }
+        admin.close().await.unwrap();
+    }
+
+    pub(super) async fn close(self) {
         self.db.close().await;
         self.test_db.close().await.expect("drop the database");
     }
