@@ -32,6 +32,19 @@ sys.path.pop(0)
 
 class ScriptIntakeTests(unittest.TestCase):
 
+    def test_depth_counts_containers_only_outside_strings(self):
+        for raw in (r'["[{}]"]', r'["\"[[["]', r'["\\"]', r'{"[":"]"}'):
+            with self.subTest(raw=raw):
+                parse_json(raw, max_depth=1)
+        for raw in (r'["\\", []]', r'["\"[", {}]', r'{"[":[]}'):
+            with self.subTest(raw=raw), self.assertRaises(RecursionError):
+                parse_json(raw, max_depth=1)
+
+    def test_unfinished_string_is_left_for_the_json_decoder(self):
+        for suffix in ("", "\\"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                parse_json('["' + r'\"[' * 4096 + suffix, max_depth=1)
+
     def test_metrics_readers_match_the_worker_body_limit(self):
         def limit(path, name):
             source = (Path(__file__).resolve().parents[2] / path).read_text()
