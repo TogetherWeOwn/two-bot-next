@@ -526,8 +526,8 @@ Before the gateway starts on the restored database:
    ```
 
    It prints five totals and `DRY RUN: no changes`, but no IDs.
-4. Set `TWO_ERASURE_ACTOR` to a nonempty name of at most 120 characters with no
-   control characters. `repeat-privacy` adds the eight-character prefix `restore:`
+4. Set `TWO_ERASURE_ACTOR` to a nonblank name of at most 120 UTF-8 bytes with no
+   control characters. `repeat-privacy` adds the eight-byte prefix `restore:`
    before storing the name. Then run the command below.
 
    ```sh
