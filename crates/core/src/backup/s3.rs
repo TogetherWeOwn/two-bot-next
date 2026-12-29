@@ -419,7 +419,7 @@ pub fn sign_put(
 ) -> SignedRequest {
     #[expect(
         clippy::expect_used,
-        reason = "S3Target endpoints are validated at load_s3_target; signature change deferred while backup_cli.rs has open PRs #3650/#3619/#3486/#3451"
+        reason = "S3Target endpoints are validated at load_s3_target; signature change deferred while backup_cli.rs has open PRs #3451/#3650"
     )]
     let parsed = parse_endpoint(target.endpoint.expose().trim_end_matches('/'))
         .expect("S3 endpoint was validated at configuration load");

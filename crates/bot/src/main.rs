@@ -22,7 +22,7 @@ mod backup_stable_error_codes_acceptance_tests;
 mod command_analytics;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3451, #3607, #3638, and #3650 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3451, #3650, and #3722 edit this module; audited 0 outside-data panics"
 )]
 mod command_runtime;
 #[cfg(test)]
@@ -61,7 +61,7 @@ mod feed_jobs;
 mod game_night;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3486, #3607, and #3633 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3500, #3664, and #3667 edit this module; audited 0 outside-data panics"
 )]
 mod gateway;
 mod gateway_capture;
@@ -83,10 +83,6 @@ mod giveaway_runtime;
 mod home_stats_command;
 #[cfg(test)]
 mod hotpath_settings_test_support;
-#[expect(
-    clippy::expect_used,
-    reason = "deferred while open PR #3623 edits this module; audited 0 outside-data panics"
-)]
 mod interaction_admission;
 #[cfg(test)]
 mod interaction_composition_tests;

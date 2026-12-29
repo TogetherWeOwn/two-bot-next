@@ -1,13 +1,42 @@
-import json
+from __future__ import annotations
+
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from typing import TypedDict
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from script_intake import expect_object, optional_str, parse_json, require_list, require_str
+
+
+class RunnerEvent(TypedDict):
+    stage: str
+    cwd: str
+    args: list[str]
+    reference_root: str
+    reference: str | None
+
+
+def _parse_event(line: str) -> RunnerEvent:
+    obj = expect_object(parse_json(line), label="runner event")
+    raw_args = require_list(obj, "args", label="runner event")
+    parsed_args: list[str] = []
+    for item in raw_args:
+        if not isinstance(item, str):
+            raise ValueError("runner event.args items must be strings")
+        parsed_args.append(item)
+    return {
+        "stage": require_str(obj, "stage", label="runner event"),
+        "cwd": require_str(obj, "cwd", label="runner event"),
+        "args": parsed_args,
+        "reference_root": require_str(obj, "reference_root", label="runner event"),
+        "reference": optional_str(obj, "reference", label="runner event"),
+    }
 RUNNER = "crates/discord/tests/run_community_facts_requeue.py"
 GENERATOR = "scripts/generate_command_reference.py"
 SOURCE = "crates/discord/src/leveling_runtime.rs"
@@ -68,22 +97,22 @@ elif "--workspace" in args:
 '''
 
 class CommunityFactsRunnerPrerequisites(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         scratch = os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR") or os.environ.get(
             "PAPERCLIP_SCRATCH_DIR")
         temporary = tempfile.TemporaryDirectory(prefix="facts-runner-fixture-", dir=scratch)
         self.addCleanup(temporary.cleanup)
-        self.fixture = Path(temporary.name).resolve()
-        self.checkout = self.fixture / "checkout"
+        self.fixture: Path = Path(temporary.name).resolve()
+        self.checkout: Path = self.fixture / "checkout"
         self.checkout.mkdir()
-        self.scratch = self.fixture / "snapshots"
+        self.scratch: Path = self.fixture / "snapshots"
         self.scratch.mkdir()
-        self.events = self.fixture / "events.jsonl"
+        self.events: Path = self.fixture / "events.jsonl"
         for path in (RUNNER, GENERATOR):
             destination = self.checkout / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / path, destination)
-        self.source = b"use fixture::{message_fact, record_fact, rules_accepted_fact,};\n"
+        self.source: bytes = b"use fixture::{message_fact, record_fact, rules_accepted_fact,};\n"
         for path, contents in (
             (SOURCE, self.source), (PROTECTED, b"// protected corpus sentinel\n"),
             ("docs/configuration.md", b"# Fixture configuration reference\n"),
@@ -100,25 +129,32 @@ class CommunityFactsRunnerPrerequisites(unittest.TestCase):
         for args in (("init", "--quiet"), ("add", ".")):
             subprocess.run(["git", *args], cwd=self.checkout, check=True,
                            capture_output=True, timeout=10)
-        self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
-                        PAPERCLIP_RUN_SCRATCH_DIR=str(self.scratch),
-                        FACTS_RUNNER_EVENTS=str(self.events))
+        self.env: dict[str, str] = dict(
+            os.environ,
+            PYTHONDONTWRITEBYTECODE="1",
+            PAPERCLIP_RUN_SCRATCH_DIR=str(self.scratch),
+            FACTS_RUNNER_EVENTS=str(self.events),
+        )
         self.env.pop("REFERENCE_DOCS_ROOT", None)
         self.env.pop("PAPERCLIP_RUN_ID", None)
         self.env["PATH"] = str(self.checkout / "bin") + os.pathsep + os.environ["PATH"]
 
-    def run_runner(self, *args, **environment):
+    def run_runner(
+        self,
+        *args: str,
+        **environment: str,
+    ) -> tuple[subprocess.CompletedProcess[str], list[RunnerEvent]]:
         result = subprocess.run(
             [sys.executable, str(self.checkout / RUNNER), *args],
             cwd=self.fixture, env=dict(self.env, **environment), capture_output=True,
             text=True, check=False, timeout=30)
-        events = [json.loads(line) for line in self.events.read_text().splitlines()]
+        events = [_parse_event(line) for line in self.events.read_text().splitlines()]
         self.events.unlink()
         self.assertEqual((self.checkout / SOURCE).read_bytes(), self.source)
         self.assertEqual(list(self.scratch.iterdir()), [], "temporary snapshot must be cleaned up")
         return result, events
 
-    def assert_snapshot_events(self, events, stages):
+    def assert_snapshot_events(self, events: list[RunnerEvent], stages: list[str]) -> None:
         self.assertEqual([event["stage"] for event in events], stages)
         workspace = Path(events[0]["cwd"])
         self.assertEqual(workspace.parent, self.scratch)
@@ -127,7 +163,11 @@ class CommunityFactsRunnerPrerequisites(unittest.TestCase):
         self.assertTrue(all(event["reference_root"] == str(workspace) for event in events),
                         "generation and verification must select the snapshot reference root")
 
-    def assert_workspace_success(self, result, events):
+    def assert_workspace_success(
+        self,
+        result: subprocess.CompletedProcess[str],
+        events: list[RunnerEvent],
+    ) -> None:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_snapshot_events(events, ["build", "generate", "compile"])
         self.assertIsNone(events[0]["reference"], "ignored source output must not be copied")
@@ -137,7 +177,7 @@ class CommunityFactsRunnerPrerequisites(unittest.TestCase):
             "run", "--", "test", "--workspace", "--features",
             "two-bot-discord/db", "--locked"])
 
-    def test_generator_execution_failure_propagates_without_workspace_compilation(self):
+    def test_generator_execution_failure_propagates_without_workspace_compilation(self) -> None:
         for status in (1, 75):
             with self.subTest(status=status):
                 result, events = self.run_runner("--workspace", FACTS_RUNNER_GENERATE_STATUS=str(status))
@@ -145,7 +185,7 @@ class CommunityFactsRunnerPrerequisites(unittest.TestCase):
                 self.assert_snapshot_events(events, ["build", "generate"])
                 self.assertFalse((self.checkout / REFERENCE).exists())
 
-    def test_clippy_checks_lib_strictly_before_test_targets_with_allowances(self):
+    def test_clippy_checks_lib_strictly_before_test_targets_with_allowances(self) -> None:
         result, events = self.run_runner("--clippy")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_snapshot_events(events, ["compile", "compile"])
@@ -164,7 +204,7 @@ class CommunityFactsRunnerPrerequisites(unittest.TestCase):
             ],
         )
 
-    def test_clippy_stops_after_strict_lib_failure(self):
+    def test_clippy_stops_after_strict_lib_failure(self) -> None:
         result, events = self.run_runner("--clippy", FACTS_RUNNER_COMPILE_STATUS="101")
         self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
         self.assert_snapshot_events(events, ["compile"])

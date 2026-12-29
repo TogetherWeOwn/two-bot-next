@@ -27,7 +27,7 @@ mod custom_command_prefix_render;
 #[cfg(feature = "db")]
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3650 and #3607 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
 )]
 pub mod custom_commands;
 #[cfg(test)]
@@ -35,7 +35,7 @@ mod drop_poison_test_serial;
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "deferred while open PRs #3650, #3630, #3607, #3486, and #3501 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3501, #3650, and #3664 edit this module; audited 0 outside-data panics"
 )]
 pub mod executor;
 mod executor_metrics;
@@ -53,7 +53,7 @@ pub mod help_navigation;
 pub mod intents;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PR #3650 edits this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3650 and #3664 edit this module; audited 0 outside-data panics"
 )]
 pub mod interactions;
 #[expect(
@@ -86,7 +86,7 @@ pub mod onboarding_messages;
 pub mod onboarding_permissions;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PR #3486 edits this module; audited 0 outside-data panics"
+    reason = "deferred while open PR #3667 edits this module; audited 0 outside-data panics"
 )]
 pub mod pipeline;
 #[expect(

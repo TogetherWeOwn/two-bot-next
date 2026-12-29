@@ -6,7 +6,7 @@ mod voice_room_plan;
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "deferred while open PRs #3623, #3630, and #3650 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3650, #3704, and #3816 edit this module; audited 0 outside-data panics"
 )]
 pub mod voice_rooms;
 

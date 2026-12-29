@@ -28,7 +28,7 @@ pub mod event_social_store;
 pub mod event_voice;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3486 and #3500 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3500, #3667, and #3720 edit this module; audited 0 outside-data panics"
 )]
 pub mod gateway_session;
 pub mod ghost_cleanup;
@@ -46,7 +46,7 @@ pub mod mee6_rewards;
 pub mod mee6_xp;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PR #3486 edits this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3500 and #3720 edit this module; audited 0 outside-data panics"
 )]
 pub mod member_erasure;
 pub mod member_evidence;
@@ -74,7 +74,7 @@ pub mod rollback_compare;
 pub mod rollback_delta;
 #[expect(
     clippy::expect_used,
-    reason = "deferred while open PRs #3486, #3451, and #3601 edit this module; audited 0 outside-data panics"
+    reason = "deferred while open PRs #3500 and #3720 edit this module; audited 0 outside-data panics"
 )]
 pub mod rollback_import;
 pub mod self_role_store;
