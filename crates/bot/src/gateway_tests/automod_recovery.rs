@@ -405,7 +405,8 @@ async fn run_while_another_call_has_the_lane(
 /// again to whoever resumes, as Discord does until a checkpoint covers it.
 async fn gateway(content: &str) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("ws://127.0.0.1:{port}");
     let ready = ready(&url, "automod-session").to_string();
     let create = json!({"op": 0, "s": 2, "t": "MESSAGE_CREATE", "d": message(content)}).to_string();
     let resumed = json!({"op": 0, "s": 3, "t": "RESUMED", "d": {}}).to_string();
