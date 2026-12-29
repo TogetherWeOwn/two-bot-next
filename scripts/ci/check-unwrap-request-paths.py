@@ -23,12 +23,26 @@ scanner output, or unreadable diff) fails closed instead of passing; only
 malformed arguments exit non-zero for another reason.
 """
 
+from __future__ import annotations
+
 import argparse
-import json
+from collections.abc import Iterator, Sequence
 import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Literal, overload
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from script_intake import (
+    expect_list,
+    expect_object,
+    has_field,
+    optional_value,
+    parse_json,
+    require_object,
+)
+sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 RULE_ID = "no-unwrap-request-paths"
@@ -49,7 +63,7 @@ SCHEMA_DDL = re.compile(
 )
 
 
-def schema_ddl_lines(literal, first_line):
+def schema_ddl_lines(literal: str, first_line: int) -> Iterator[int]:
     for match in SCHEMA_DDL.finditer(literal):
         start = first_line + literal.count("\n", 0, match.start(1))
         end = first_line + literal.count("\n", 0, match.start(2))
@@ -58,7 +72,21 @@ def schema_ddl_lines(literal, first_line):
             yield end
 
 
-def run_scan(ast_grep, all_rules=False):
+@overload
+def run_scan(
+    ast_grep: str, all_rules: Literal[False] = False
+) -> tuple[list[tuple[str, int]] | None, str]: ...
+
+
+@overload
+def run_scan(
+    ast_grep: str, all_rules: Literal[True]
+) -> tuple[list[tuple[str, str, int]] | None, str]: ...
+
+
+def run_scan(
+    ast_grep: str, all_rules: bool = False
+) -> tuple[list[tuple[str, str, int]] | list[tuple[str, int]] | None, str]:
     try:
         proc = subprocess.run(
             [ast_grep, "scan", "--json", "--warning"],
@@ -66,6 +94,7 @@ def run_scan(ast_grep, all_rules=False):
             capture_output=True,
             text=True,
             timeout=300,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"ast-grep scan did not run: {exc}"
@@ -74,54 +103,66 @@ def run_scan(ast_grep, all_rules=False):
     if not proc.stdout.strip():
         return None, "ast-grep scan output is empty"
     try:
-        findings = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        parsed = parse_json(proc.stdout)
+    except (ValueError, RecursionError) as exc:
         return None, f"ast-grep scan output is not JSON: {exc}"
-    if not isinstance(findings, list):
+    try:
+        findings = expect_list(parsed)
+    except ValueError:
         return None, "ast-grep scan output has an invalid shape"
-    hits = []
+    all_hits: list[tuple[str, str, int]] = []
+    enforced_hits: list[tuple[str, int]] = []
     for finding in findings:
-        if not isinstance(finding, dict):
+        try:
+            finding_obj = expect_object(finding)
+        except ValueError:
             return None, "ast-grep scan contains an invalid finding"
-        rule_id = finding.get("ruleId", RULE_ID)
-        if not isinstance(rule_id, str) or not rule_id:
+        rule_id_raw = optional_value(finding_obj, "ruleId") if has_field(finding_obj, "ruleId") else RULE_ID
+        if not isinstance(rule_id_raw, str) or not rule_id_raw:
             return None, "ast-grep scan contains an invalid finding"
-        location = finding.get("range")
-        if not isinstance(location, dict):
+        rule_id = rule_id_raw
+        try:
+            location = require_object(finding_obj, "range")
+            start = require_object(location, "start")
+        except ValueError:
             return None, "ast-grep scan contains an invalid finding location"
-        start = location.get("start")
-        if not isinstance(start, dict):
-            return None, "ast-grep scan contains an invalid finding location"
-        line = start.get("line")
-        path = finding.get("file")
+        line = optional_value(start, "line")
+        path = optional_value(finding_obj, "file")
         if (not isinstance(path, str) or not path
-                or type(line) is not int or line < 0):
+                or isinstance(line, bool) or not isinstance(line, int) or line < 0):
             return None, "ast-grep scan contains an invalid finding"
         if not all_rules and rule_id not in ENFORCED_RULE_IDS:
             continue
         if rule_id in ENFORCED_RULE_IDS:
-            end = location.get("end")
-            if not isinstance(end, dict):
+            try:
+                end = require_object(location, "end")
+            except ValueError:
                 return None, "ast-grep scan contains an invalid finding location"
-            end_line = end.get("line")
-            if type(end_line) is not int or end_line < line:
+            end_line = optional_value(end, "line")
+            if isinstance(end_line, bool) or not isinstance(end_line, int) or end_line < line:
                 return None, "ast-grep scan contains an invalid finding location"
             if rule_id in SCHEMA_RULE_IDS:
-                literal = finding.get("text")
+                literal = optional_value(finding_obj, "text")
                 if not isinstance(literal, str) or literal.count("\n") != end_line - line:
                     return None, "ast-grep scan contains an invalid schema literal"
                 ddl_lines = list(schema_ddl_lines(literal, line + 1))
                 if not ddl_lines:
                     return None, "ast-grep schema finding has no matching DDL"
-                hits.extend((rule_id, path, n) if all_rules else (path, n) for n in ddl_lines)
+                if all_rules:
+                    all_hits.extend((rule_id, path, n) for n in ddl_lines)
+                else:
+                    enforced_hits.extend((path, n) for n in ddl_lines)
                 continue
             line = end_line
         line += 1
-        hits.append((rule_id, path, line) if all_rules else (path, line))
-    return hits, ""
+        if all_rules:
+            all_hits.append((rule_id, path, line))
+        else:
+            enforced_hits.append((path, line))
+    return (all_hits if all_rules else enforced_hits), ""
 
 
-def added_lines(base_ref, head_ref):
+def added_lines(base_ref: str, head_ref: str) -> tuple[set[tuple[str, int]] | None, str]:
     try:
         proc = subprocess.run(
             ["git", "-C", str(ROOT), "-c", "core.quotepath=false", "diff",
@@ -129,13 +170,16 @@ def added_lines(base_ref, head_ref):
             capture_output=True,
             text=True,
             timeout=120,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"git diff did not run: {exc}"
     if proc.returncode != 0:
         return None, f"git diff exited {proc.returncode}: {proc.stderr.strip()[:200]}"
-    added = set()
-    path, new_line, in_hunk = None, 0, False
+    added: set[tuple[str, int]] = set()
+    path: str | None = None
+    new_line = 0
+    in_hunk = False
     for raw in proc.stdout.splitlines():
         if raw.startswith("diff --git "):
             path, in_hunk = None, False
@@ -175,20 +219,26 @@ def added_lines(base_ref, head_ref):
     return added, ""
 
 
-def warn(message):
+def warn(message: str) -> None:
     print(f"::warning::{message}", flush=True)
 
 
-def error(message):
+def error(message: str) -> None:
     print(f"::error::{message}", flush=True)
 
 
-def main(argv=None):
+class _CliArgs(argparse.Namespace):
+    base_ref: str = "origin/main"
+    head_ref: str = "HEAD"
+    ast_grep: str = "ast-grep"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-ref", default="origin/main")
     parser.add_argument("--head-ref", default="HEAD")
     parser.add_argument("--ast-grep", default="ast-grep")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv, namespace=_CliArgs())
 
     hits, scan_error = run_scan(args.ast_grep, all_rules=True)
     if hits is None:
@@ -205,7 +255,7 @@ def main(argv=None):
         error(f"ast-grep HARD gate could not read the diff ({diff_error}); failing closed")
         return 1
 
-    fresh = sorted(set(hit for hit in hits if (hit[1], hit[2]) in added))
+    fresh = sorted({hit for hit in hits if (hit[1], hit[2]) in added})
     if not fresh:
         print("ast-grep HARD gate: no added findings in scope")
         return 0

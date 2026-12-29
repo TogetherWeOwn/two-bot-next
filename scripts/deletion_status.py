@@ -25,7 +25,7 @@ import tomllib
 import zipfile
 
 from rollback_proof import REPO, ProofError, gh, moment, read, require, run_identity
-from script_intake import decode_json
+from script_intake import decode_json, expect_object, require_int, require_list, require_object, require_str
 
 WORKFLOW = ".github/workflows/deletion-status.yml"
 NAME = "deletion-status"
@@ -55,16 +55,21 @@ def openssl(*args, data=None):
     return done.stdout
 
 
-def dispatch_ref(target):
+def dispatch_ref(target: str) -> str:
     """Production's login opens only for a production- tag."""
     if target != "production":
         return "main"
     answer = gh("graphql", body={"query": NEWEST_TAG})
     try:
-        name = answer["data"]["repository"]["refs"]["nodes"][0]["name"]
-    except (KeyError, IndexError, TypeError):
+        data = require_object(expect_object(answer), "data")
+        refs = require_object(require_object(data, "repository"), "refs")
+        nodes = require_list(refs, "nodes")
+        if not nodes:
+            raise ProofError("no_production_tag")
+        name = require_str(expect_object(nodes[0]), "name")
+    except (ValueError, RecursionError):
         raise ProofError("no_production_tag") from None
-    require(isinstance(name, str) and name.startswith("production-"), "no_production_tag")
+    require(name.startswith("production-"), "no_production_tag")
     return name
 
 
@@ -170,8 +175,10 @@ def take(target, name=NAME, *, sleep=time.sleep, clock=time.monotonic):
             "ref": branch,
             "inputs": inputs,
         })
-        run_id = response.get("workflow_run_id")
-        require(type(run_id) is int and run_id > 0, "dispatch_missing_run_id")
+        try:
+            run_id = require_int(expect_object(response), "workflow_run_id", low=1)
+        except (ValueError, RecursionError):
+            raise ProofError("dispatch_missing_run_id") from None
         print(f"waiting for https://github.com/{REPO}/actions/runs/{run_id}", file=sys.stderr, flush=True)
         source_sha = wait(run_id, branch, sleep, clock)
         sealed.write_bytes(sealed_bytes(run_id, sleep))
