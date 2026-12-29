@@ -577,6 +577,14 @@ pub mod lfg_store {
     ) -> Result<(), Error> {
         panic!("close repair is outside this offline acceptance slice")
     }
+    pub async fn free_departed_lfg_seats(
+        _pool: &PgPool,
+        _guild_id: &str,
+        _id: &str,
+        _now: time::OffsetDateTime,
+    ) -> Result<u64, Error> {
+        panic!("the sweep is outside this offline acceptance slice")
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum LfgEditOutcome {
