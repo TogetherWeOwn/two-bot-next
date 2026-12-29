@@ -668,9 +668,10 @@ async fn onboarding_queue_automod_logs_only_on_record_message_ids_after_a_wait()
         }
 
         let retained = retain_lines(&logs, "UncertainDelete");
-        assert_eq!(retained.len(), 4, "one warning for each message:\n{logs}");
         assert_eq!(count_without_message_id(&retained), 3, "{logs}");
-        assert!(has_logged_message_id(&retained, from_stays), "{logs}");
+        // Other tests of this server write to the same log, with their own message IDs.
+        let named = retained.iter().filter(|line| line.contains(from_stays));
+        assert_eq!(named.count(), 1, "{logs}");
     })
     .await;
 
