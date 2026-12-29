@@ -579,14 +579,162 @@ class HelpJourneyReplayTests(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertEqual("PASS", evidence["verdict"])
 
-        url_note = copy.deepcopy(self.base_transcript)
-        self._help_field(url_note)["value"] = (
+        for label, rsvp_value in (
+            (
+                "rsvp full notes",
+                "/rsvp · /rsvp-attendance\n"
+                "Paste the event id or link, e.g. https://discord.com/events/<server-id>/<event-id>.\n"
+                "Totals include your saved response and saved time; live event availability is not checked.",
+            ),
+            (
+                "rsvp url note only",
+                "/rsvp · /rsvp-attendance\n"
+                "Paste the event id or link, e.g. https://discord.com/events/<server-id>/<event-id>.",
+            ),
+        ):
+            with self.subTest(case=label):
+                url_note = copy.deepcopy(self.base_transcript)
+                _lst(self._help_embed(url_note)["fields"]).append(
+                    {"name": "RSVPs", "value": rsvp_value, "inline": False}
+                )
+                code, _, evidence = self.run_cli(url_note)
+                self.assertEqual(0, code)
+                self.assertEqual("PASS", evidence["verdict"])
+
+        rsvp_note_on_leveling = copy.deepcopy(self.base_transcript)
+        self._help_field(rsvp_note_on_leveling)["value"] = (
             "/rank · /leaderboard\n"
             "Paste the event id or link, e.g. https://discord.com/events/<server-id>/<event-id>."
         )
-        code, _, evidence = self.run_cli(url_note)
-        self.assertEqual(0, code)
-        self.assertEqual("PASS", evidence["verdict"])
+        code, _, evidence = self.run_cli(rsvp_note_on_leveling)
+        self.assertEqual(1, code)
+        self.assertEqual("FAIL", evidence["verdict"])
+        self.assertIn(
+            replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
+            self._step_violations(evidence, 0),
+        )
+        self.assertIn(
+            replay.ViolationCode.FOLLOWUP_NOT_LISTED_IN_HELP.value,
+            self._step_violations(evidence, 1),
+        )
+
+    def test_negative_non_canonical_staff_headers_and_closed_grammar_violations_fail(self) -> None:
+        staff_gated_leveling_cases = (
+            ("colon header", "Needs Manage Server:\n/rank · /leaderboard"),
+            ("trailing space header", "Needs Manage Server \n/rank · /leaderboard"),
+            ("crlf header", "Needs Manage Server\r\n/rank · /leaderboard"),
+            ("needs administrator", "Needs Administrator\n/rank · /leaderboard"),
+            ("inline staff note", "Needs Manage Server to use /rank"),
+            ("bold header", "**Needs Manage Server**\n/rank · /leaderboard"),
+            ("canonical header on ungated group", "Needs Manage Server\n/rank · /leaderboard"),
+            ("owner trailing line", "/rank · /leaderboard\nOnly server owners may run these."),
+            ("zero-width slash command", "/rank · /\u200bban"),
+        )
+        for label, field_value in staff_gated_leveling_cases:
+            with self.subTest(case=label):
+                data = copy.deepcopy(self.base_transcript)
+                self._help_field(data)["value"] = field_value
+                code, _, evidence = self.run_cli(data)
+                self.assertEqual(1, code)
+                self.assertEqual("FAIL", evidence["verdict"])
+                self.assertIn(
+                    replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
+                    self._step_violations(evidence, 0),
+                )
+                self.assertIn(
+                    replay.ViolationCode.FOLLOWUP_NOT_LISTED_IN_HELP.value,
+                    self._step_violations(evidence, 1),
+                )
+
+        owner_field_name = copy.deepcopy(self.base_transcript)
+        self._help_field(owner_field_name)["name"] = "Owner commands"
+        code, _, evidence = self.run_cli(owner_field_name)
+        self.assertEqual(1, code)
+        self.assertEqual("FAIL", evidence["verdict"])
+        self.assertIn(
+            replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
+            self._step_violations(evidence, 0),
+        )
+        self.assertIn(
+            replay.ViolationCode.FOLLOWUP_NOT_LISTED_IN_HELP.value,
+            self._step_violations(evidence, 1),
+        )
+
+        for label, gated_value in (
+            ("gated colon header", "Needs Manage Server:\n/welcome-preview"),
+            ("gated crlf header", "Needs Manage Server\r\n/welcome-preview"),
+            ("gated trailing line", "Needs Manage Server\n/welcome-preview\nStaff only."),
+            ("gated wrong group command", "Needs Manage Server\n/game-mix"),
+        ):
+            with self.subTest(case=label):
+                data = copy.deepcopy(self.base_transcript)
+                self._help_field(data, 4)["value"] = gated_value
+                code, _, evidence = self.run_cli(data)
+                self.assertEqual(1, code)
+                self.assertEqual("FAIL", evidence["verdict"])
+                self.assertIn(
+                    replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
+                    self._step_violations(evidence, 0),
+                )
+
+        extra_field_cases: tuple[tuple[str, MutableJsonObject], ...] = (
+            ("unknown extra field", {"name": "Owner commands", "value": "Staff only", "inline": False}),
+            ("duplicate group field", {"name": "Leveling", "value": "/rank", "inline": False}),
+            ("builtin in custom", {"name": "Custom", "value": "/rank", "inline": False}),
+            (
+                "rsvp bogus trailing line",
+                {
+                    "name": "RSVPs",
+                    "value": "/rsvp · /rsvp-attendance\nOnly server owners may run these.",
+                    "inline": False,
+                },
+            ),
+            (
+                "rsvp note without anchor",
+                {
+                    "name": "RSVPs",
+                    "value": "/rsvp\nPaste the event id or link, e.g. https://discord.com/events/<server-id>/<event-id>.",
+                    "inline": False,
+                },
+            ),
+        )
+        for label, extra_field in extra_field_cases:
+            with self.subTest(case=label):
+                data = copy.deepcopy(self.base_transcript)
+                _lst(self._help_embed(data)["fields"]).append(extra_field)
+                code, _, evidence = self.run_cli(data)
+                self.assertEqual(1, code)
+                self.assertEqual("FAIL", evidence["verdict"])
+                self.assertIn(
+                    replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
+                    self._step_violations(evidence, 0),
+                )
+
+        extra_provider = copy.deepcopy(self.base_transcript)
+        self._help_embed(extra_provider)["provider"] = {
+            "name": "Only server owners may run /rank"
+        }
+        code, _, evidence = self.run_cli(extra_provider)
+        self.assertEqual(1, code)
+        self.assertEqual("FAIL", evidence["verdict"])
+        self.assertIn(
+            replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
+            self._step_violations(evidence, 0),
+        )
+
+        extra_content = copy.deepcopy(self.base_transcript)
+        reply = self._reply(extra_content, 0)
+        existing_content = reply["content"]
+        self.assertIsInstance(existing_content, str)
+        if isinstance(existing_content, str):
+            reply["content"] = existing_content + "\nOnly server owners can run `/rank`."
+        code, _, evidence = self.run_cli(extra_content)
+        self.assertEqual(1, code)
+        self.assertEqual("FAIL", evidence["verdict"])
+        self.assertIn(
+            replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
+            self._step_violations(evidence, 0),
+        )
 
     def test_negative_help_description_instructions_unavailable_or_unpublished_fail(self) -> None:
         cases = (
@@ -635,6 +783,21 @@ class HelpJourneyReplayTests(unittest.TestCase):
                 "\n**Progress** · Run `/rank-`.",
                 replay.ViolationCode.COMMAND_NOT_PUBLISHED,
             ),
+            (
+                "owner restriction note in description",
+                "\nOnly server owners can run `/rank`.",
+                replay.ViolationCode.REPLY_SHAPE_MISMATCH,
+            ),
+            (
+                "zero-width slash ban in description",
+                "\nRun /\u200bban.",
+                replay.ViolationCode.REPLY_SHAPE_MISMATCH,
+            ),
+            (
+                "arbitrary uncanonical member line in description",
+                "\n**Check standings** · Run `/leaderboard`.",
+                replay.ViolationCode.REPLY_SHAPE_MISMATCH,
+            ),
         )
         for label, extra_line, expected_code in cases:
             with self.subTest(case=label):
@@ -680,20 +843,15 @@ class HelpJourneyReplayTests(unittest.TestCase):
                 self.assertEqual("FAIL", evidence["verdict"])
                 self.assertIn(expected_code.value, self._step_violations(evidence, 0))
 
-        for label, ok_line in (
-            ("backticked member command", "\n**Check standings** · Run `/leaderboard`."),
-            ("italic member command", "\nRun _/leaderboard_."),
-        ):
-            with self.subTest(case=label):
-                allowed_extra = copy.deepcopy(self.base_transcript)
-                embed = self._help_embed(allowed_extra)
-                existing_desc = embed["description"]
-                self.assertIsInstance(existing_desc, str)
-                if isinstance(existing_desc, str):
-                    embed["description"] = existing_desc + ok_line
-                code, _, evidence = self.run_cli(allowed_extra)
-                self.assertEqual(0, code)
-                self.assertEqual("PASS", evidence["verdict"])
+        canonical_live_count = copy.deepcopy(self.base_transcript)
+        embed = self._help_embed(canonical_live_count)
+        existing_desc = embed["description"]
+        self.assertIsInstance(existing_desc, str)
+        if isinstance(existing_desc, str):
+            embed["description"] = existing_desc.replace("(7 live)", "(46 live)", 1)
+        code, _, evidence = self.run_cli(canonical_live_count)
+        self.assertEqual(0, code)
+        self.assertEqual("PASS", evidence["verdict"])
 
     def test_negative_wrong_rank_result_and_reply_envelope_fail(self) -> None:
         data = copy.deepcopy(self.base_transcript)
@@ -1085,6 +1243,46 @@ class HelpJourneyReplayTests(unittest.TestCase):
             ("mass mention", "/rank · @everyone", "contains forbidden output"),
             ("blocked sentinel", "/rank · RAW_SECRET_SENTINEL", "contains forbidden output"),
             ("member mention", "/rank · <@1555111222333444555>", "contains forbidden output"),
+            (
+                "staff colon header",
+                "Needs Manage Server:\n/rank · /leaderboard",
+                "does not list follow-up command",
+            ),
+            (
+                "staff trailing space header",
+                "Needs Manage Server \n/rank · /leaderboard",
+                "does not list follow-up command",
+            ),
+            (
+                "staff crlf header",
+                "Needs Manage Server\r\n/rank · /leaderboard",
+                "does not list follow-up command",
+            ),
+            (
+                "staff administrator header",
+                "Needs Administrator\n/rank · /leaderboard",
+                "does not list follow-up command",
+            ),
+            (
+                "staff inline note",
+                "Needs Manage Server to use /rank",
+                "does not list follow-up command",
+            ),
+            (
+                "staff bold header",
+                "**Needs Manage Server**\n/rank · /leaderboard",
+                "does not list follow-up command",
+            ),
+            (
+                "owner trailing line",
+                "/rank · /leaderboard\nOnly server owners may run these.",
+                "does not list follow-up command",
+            ),
+            (
+                "zero-width slash ban",
+                "/rank · /\u200bban",
+                "does not list follow-up command",
+            ),
         )
         for label, field_value, expected_refusal in bundle_cases:
             with self.subTest(case=label):
@@ -1146,6 +1344,16 @@ class HelpJourneyReplayTests(unittest.TestCase):
                 "\n**Progress** · Run `/rank-`.",
                 "unpublished or unmapped command",
             ),
+            (
+                "description owner restriction",
+                "\nOnly server owners can run `/rank`.",
+                "failed journey contract",
+            ),
+            (
+                "description zero-width ban",
+                "\nRun /\u200bban.",
+                "failed journey contract",
+            ),
         )
         for label, extra_line, expected_refusal in desc_cases:
             with self.subTest(case=label):
@@ -1168,6 +1376,7 @@ class HelpJourneyReplayTests(unittest.TestCase):
             ("field name backticked admin", "Run `/ban`.", "command unavailable to mapped member"),
             ("field name italic admin", "Run _/ban_.", "command unavailable to mapped member"),
             ("field name ghost", "Run `/ghost-cmd`.", "unpublished or unmapped command"),
+            ("field name owner commands", "Owner commands", "does not list follow-up command"),
         ):
             with self.subTest(case=label):
                 bad_bundle = copy.deepcopy(bundle)
@@ -1225,9 +1434,15 @@ class HelpJourneyReplayTests(unittest.TestCase):
         self.assertEqual("PASS", evidence["verdict"])
 
         url_bundle = copy.deepcopy(bundle)
-        _obj(_lst(_obj(_obj(url_bundle["embeds"])["help"])["fields"])[0])["value"] = (
-            "/rank · /leaderboard\n"
-            "Paste the event id or link, e.g. https://discord.com/events/<server-id>/<event-id>."
+        _lst(_obj(_obj(url_bundle["embeds"])["help"])["fields"]).append(
+            {
+                "name": "RSVPs",
+                "value": (
+                    "/rsvp · /rsvp-attendance\n"
+                    "Paste the event id or link, e.g. https://discord.com/events/<server-id>/<event-id>.\n"
+                    "Totals include your saved response and saved time; live event availability is not checked."
+                ),
+            }
         )
         url_bundle_path = self.write_json("rust-payloads-good-url-note.json", url_bundle)
         self.assert_embed_smoke_accepts(url_bundle_path)

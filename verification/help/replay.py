@@ -51,15 +51,206 @@ COMMAND_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9/-])(?P<lead>_*)(?P<slashes>/+)"
     r"(?P<name>(?:[A-Za-z0-9_-]|\\_)(?:[A-Za-z0-9_/-]|\\_)*\\?)"
 )
+MAX_GUILD_COMMANDS = 100
+MAX_EMBED_FIELDS = 25
+EXPECTED_HELP_REPLY_CONTENT = (
+    "[Terms of Use](<https://togetherweown.com/terms>) · "
+    "[Privacy Policy](<https://togetherweown.com/privacy>)"
+)
+HELP_HEADING_RE = re.compile(r"^\*\*Server commands\*\* \(([1-9][0-9]*) live\)$", re.ASCII)
+HELP_CLOSING_NOTE = (
+    "This is the last confirmed command list. Your picker hides gated commands you cannot use."
+)
+HELP_TASK_RANK_LINE = (
+    "**Check your progress** · Run `/rank` to see your XP, level, and server rank."
+)
+HELP_TASK_VOICE_NAME_LINE = (
+    "**Rename your voice room** · In your temporary room, run `/name` and choose **Custom name**."
+)
+RSVP_ATTENDANCE_NOTES: tuple[str, ...] = (
+    "Paste the event id or link, e.g. https://discord.com/events/<server-id>/<event-id>.",
+    "Totals include your saved response and saved time; live event availability is not checked.",
+)
+CANONICAL_COMMAND_ITEM_RE = re.compile(r"^/(?P<name>(?:[a-z0-9-]|\\_)+)$", re.ASCII)
+HELP_EMBED_ALLOWED_KEYS = frozenset({"type", "title", "description", "color", "footer", "fields"})
+HELP_FOOTER_ALLOWED_KEYS = frozenset({"text", "icon_url"})
+HELP_FIELD_ALLOWED_KEYS = frozenset({"name", "value", "inline"})
+
+
+@dataclass(frozen=True)
+class HelpGroupSpec:
+    title: str
+    required_header: str | None
+    required_permissions: int | None
+    commands: frozenset[str] | None
+    allowed_notes: tuple[str, ...] = ()
+    note_anchor_command: str | None = None
+    anchored: bool = False
+
+
+_HELP_GROUPS: tuple[HelpGroupSpec, ...] = (
+    HelpGroupSpec("Leveling", None, None, frozenset({"rank", "leaderboard"})),
+    HelpGroupSpec("Discovery", None, None, frozenset({"help", "next-event"})),
+    HelpGroupSpec("Privacy", None, None, frozenset({"privacy"})),
+    HelpGroupSpec("Pickers", None, None, frozenset({"reopen"})),
+    HelpGroupSpec("Welcome preview", "Needs Manage Server", 32, frozenset({"welcome-preview"})),
+    HelpGroupSpec(
+        "Community check-in", "Needs Manage Events", 8589934592, frozenset({"attendance"})
+    ),
+    HelpGroupSpec(
+        "Automations",
+        "Needs Manage Server",
+        32,
+        frozenset(
+            {
+                "command",
+                "command-remove",
+                "command-list",
+                "command-inspect",
+                "command-clone",
+                "command-disable",
+                "command-enable",
+                "command-edit",
+                "schedule",
+                "schedule-remove",
+                "schedule-list",
+                "sticky",
+                "sticky-remove",
+            }
+        ),
+    ),
+    HelpGroupSpec("Giveaways", "Needs Manage Server", 32, frozenset({"giveaway"})),
+    HelpGroupSpec(
+        "RSVPs",
+        None,
+        None,
+        frozenset({"rsvp", "rsvp-attendance"}),
+        allowed_notes=RSVP_ATTENDANCE_NOTES,
+        note_anchor_command="rsvp-attendance",
+    ),
+    HelpGroupSpec(
+        "Looking for group",
+        "Needs Manage Events",
+        8589934592,
+        frozenset({"lfg", "lfg-close", "lfg-edit", "lfg-list"}),
+    ),
+    HelpGroupSpec(
+        "Feed relays",
+        "Needs Manage Server",
+        32,
+        frozenset(
+            {
+                "feed-add",
+                "feed-remove",
+                "feed-pause",
+                "feed-resume",
+                "feed-list",
+                "feed-inspect",
+            }
+        ),
+    ),
+    HelpGroupSpec(
+        "Bans", "Needs Ban Members", 4, frozenset({"ban", "tempban", "tempban-list"})
+    ),
+    HelpGroupSpec(
+        "Kick",
+        "Needs Kick Members, or a tracked voice room for a vote",
+        2,
+        frozenset({"kick"}),
+    ),
+    HelpGroupSpec(
+        "Timeouts and warnings",
+        "Needs Moderate Members",
+        1099511627776,
+        frozenset({"timeout", "warn", "moderation-recent"}),
+    ),
+    HelpGroupSpec(
+        "Message cleanup",
+        "Needs Manage Messages",
+        8192,
+        frozenset({"purge", "purge-preview"}),
+    ),
+    HelpGroupSpec(
+        "Channel slowmode and locks",
+        "Needs Manage Channels",
+        16,
+        frozenset({"slowmode", "lockdown", "unlock", "channel-inspect"}),
+    ),
+    HelpGroupSpec(
+        "Staging AutoMod preview",
+        "Needs Manage Server",
+        32,
+        frozenset({"automod-preview"}),
+    ),
+    HelpGroupSpec(
+        "Game activity (private, live guild unavailable)",
+        "Needs Manage Server",
+        32,
+        frozenset({"game-mix"}),
+    ),
+    HelpGroupSpec("Server activity", "Needs Manage Server", 32, frozenset({"stats"})),
+    HelpGroupSpec(
+        "Voice rooms",
+        None,
+        None,
+        frozenset(
+            {
+                "setup",
+                "ping",
+                "invite",
+                "reclaim",
+                "transfer",
+                "name",
+                "private",
+                "public",
+                "limit",
+                "unlimit",
+                "myroom",
+                "room-access-inspect",
+            }
+        ),
+        anchored=True,
+    ),
+    HelpGroupSpec(
+        "Voice room admin",
+        "Needs Manage Channels",
+        16,
+        frozenset(
+            {
+                "create",
+                "textchannels",
+                "access",
+                "logging",
+                "position",
+                "group",
+                "inheritpermissions",
+                "defaultlimit",
+                "alwaysprivate",
+            }
+        ),
+        anchored=True,
+    ),
+    HelpGroupSpec(
+        "Voice room settings",
+        "Needs Manage Server",
+        32,
+        frozenset({"export", "import"}),
+        anchored=True,
+    ),
+    HelpGroupSpec("Custom", None, None, None),
+)
+HELP_GROUP_SPECS: dict[str, HelpGroupSpec] = {group.title: group for group in _HELP_GROUPS}
 GATED_FIELD_HEADERS: dict[str, int] = {
-    "Needs Kick Members, or a tracked voice room for a vote": 2,
-    "Needs Ban Members": 4,
-    "Needs Manage Channels": 16,
-    "Needs Manage Server": 32,
-    "Needs Manage Messages": 8192,
-    "Needs Manage Events": 8589934592,
-    "Needs Moderate Members": 1099511627776,
+    group.required_header: group.required_permissions
+    for group in _HELP_GROUPS
+    if group.required_header is not None and group.required_permissions is not None
 }
+UNANCHORED_BUILTIN_COMMANDS: frozenset[str] = frozenset(
+    cmd
+    for group in _HELP_GROUPS
+    if not group.anchored and group.commands is not None
+    for cmd in group.commands
+)
 PAGED_FOOTER_RE = re.compile(r"^Together We Own · Help · Page ([1-9][0-9]*) of ([1-9][0-9]*)$")
 DISCORD_BOT_AUTH_RE = re.compile(
     r"(?:Authorization\s*:\s*Bot\s+\S+|\bBot\s+[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*)",
@@ -227,6 +418,8 @@ class EmbedData:
     has_author: bool
     fields: tuple[EmbedField, ...]
     all_strings: tuple[str, ...]
+    has_extra_keys: bool = False
+    has_malformed_fields: bool = False
 
 
 @dataclass(frozen=True)
@@ -457,6 +650,7 @@ def _collect_json_strings(value: script_intake.JsonValue, out: list[str]) -> Non
 
 
 def _parse_embed(raw: script_intake.JsonObject) -> EmbedData:
+    raw_type = script_intake.optional_value(raw, "type")
     raw_title = script_intake.optional_value(raw, "title")
     title = raw_title if isinstance(raw_title, str) else None
 
@@ -466,6 +660,12 @@ def _parse_embed(raw: script_intake.JsonObject) -> EmbedData:
     raw_color = script_intake.optional_value(raw, "color")
     color = raw_color if isinstance(raw_color, int) and not isinstance(raw_color, bool) else None
 
+    has_extra_keys = (raw_type is not None and raw_type != "rich") or any(
+        script_intake.optional_value(raw, key) is not None
+        for key in script_intake.field_names(raw)
+        if key not in HELP_EMBED_ALLOWED_KEYS
+    )
+
     raw_footer = script_intake.optional_value(raw, "footer")
     footer: EmbedFooter | None = None
     if isinstance(raw_footer, script_intake.JsonObject):
@@ -474,22 +674,42 @@ def _parse_embed(raw: script_intake.JsonObject) -> EmbedData:
             text=raw_footer_text if isinstance(raw_footer_text, str) else None,
             icon_url=script_intake.optional_value(raw_footer, "icon_url"),
         )
+        if any(
+            script_intake.optional_value(raw_footer, key) is not None
+            for key in script_intake.field_names(raw_footer)
+            if key not in HELP_FOOTER_ALLOWED_KEYS
+        ):
+            has_extra_keys = True
+    elif raw_footer is not None:
+        has_extra_keys = True
 
     has_author = script_intake.optional_value(raw, "author") is not None
 
     fields: list[EmbedField] = []
+    has_malformed_fields = False
     raw_fields = script_intake.optional_value(raw, "fields")
     if isinstance(raw_fields, list):
         for raw_field in raw_fields:
             if isinstance(raw_field, script_intake.JsonObject):
                 raw_name = script_intake.optional_value(raw_field, "name")
                 raw_value = script_intake.optional_value(raw_field, "value")
+                raw_inline = script_intake.optional_value(raw_field, "inline")
+                if any(
+                    script_intake.optional_value(raw_field, key) is not None
+                    for key in script_intake.field_names(raw_field)
+                    if key not in HELP_FIELD_ALLOWED_KEYS
+                ) or (raw_inline is not None and not isinstance(raw_inline, bool)):
+                    has_malformed_fields = True
                 fields.append(
                     EmbedField(
                         name=raw_name if isinstance(raw_name, str) else None,
                         value=raw_value if isinstance(raw_value, str) else None,
                     )
                 )
+            else:
+                has_malformed_fields = True
+    elif raw_fields is not None:
+        has_malformed_fields = True
 
     all_strings: list[str] = []
     _collect_json_strings(raw, all_strings)
@@ -501,6 +721,8 @@ def _parse_embed(raw: script_intake.JsonObject) -> EmbedData:
         has_author=has_author,
         fields=tuple(fields),
         all_strings=tuple(all_strings),
+        has_extra_keys=has_extra_keys,
+        has_malformed_fields=has_malformed_fields,
     )
 
 
@@ -998,19 +1220,6 @@ class ExtractedCommandToken:
     plain_slash_listing: bool
 
 
-@dataclass(frozen=True)
-class GatedFieldTokens:
-    required_permissions: int
-    tokens: tuple[ExtractedCommandToken, ...]
-
-
-@dataclass(frozen=True)
-class HelpEmbedCommands:
-    listed_for_everyone: frozenset[str]
-    member_tokens: tuple[ExtractedCommandToken, ...]
-    gated_fields: tuple[GatedFieldTokens, ...]
-
-
 def _strip_balanced_markdown_underscores(raw_name: str, lead_count: int) -> str:
     if lead_count <= 0:
         return raw_name
@@ -1047,40 +1256,60 @@ def _extract_command_tokens(text: str) -> tuple[ExtractedCommandToken, ...]:
     return tuple(tokens)
 
 
-def _extract_help_commands(embed: EmbedData) -> HelpEmbedCommands:
-    listed_for_everyone: set[str] = set()
-    member_tokens: list[ExtractedCommandToken] = []
-    gated_fields: list[GatedFieldTokens] = []
+def _parse_canonical_command_line(line: str) -> tuple[str, ...] | None:
+    if not line:
+        return None
+    names: list[str] = []
+    for item in line.split(" · "):
+        match = CANONICAL_COMMAND_ITEM_RE.fullmatch(item)
+        if match is None:
+            return None
+        names.append(match.group("name").replace("\\_", "_"))
+    return tuple(names)
 
-    if embed.description is not None:
-        member_tokens.extend(_extract_command_tokens(embed.description))
 
-    for field in embed.fields:
-        if field.name is not None:
-            member_tokens.extend(_extract_command_tokens(field.name))
-        if field.value is None:
-            continue
-        first_line, has_newline, rest = field.value.partition("\n")
-        required_bits = GATED_FIELD_HEADERS.get(first_line) if has_newline else None
-        if required_bits is not None:
-            gated_fields.append(
-                GatedFieldTokens(
-                    required_permissions=required_bits,
-                    tokens=_extract_command_tokens(rest),
-                )
-            )
-        else:
-            tokens = _extract_command_tokens(field.value)
-            member_tokens.extend(tokens)
-            for token in tokens:
-                if token.plain_slash_listing:
-                    listed_for_everyone.add(token.name)
+def _resolve_help_group(field_name: str) -> tuple[HelpGroupSpec, bool] | None:
+    if field_name.endswith(" (continued)"):
+        base_title = field_name.removesuffix(" (continued)")
+        spec = HELP_GROUP_SPECS.get(base_title)
+        return (spec, True) if spec is not None else None
+    spec = HELP_GROUP_SPECS.get(field_name)
+    return (spec, False) if spec is not None else None
 
-    return HelpEmbedCommands(
-        listed_for_everyone=frozenset(listed_for_everyone),
-        member_tokens=tuple(member_tokens),
-        gated_fields=tuple(gated_fields),
-    )
+
+def _description_matches_page1_grammar(
+    description: str,
+    inventory: dict[str, CommandSpec],
+    mapped_actor: ActorProfile,
+) -> bool:
+    if "\r" in description:
+        return False
+    lines = description.split("\n")
+    if len(lines) not in (4, 5):
+        return False
+    heading_match = HELP_HEADING_RE.fullmatch(lines[0])
+    if heading_match is None:
+        return False
+    live_count = int(heading_match.group(1))
+    if not (1 <= live_count <= MAX_GUILD_COMMANDS):
+        return False
+    if lines[1] != HELP_CLOSING_NOTE or lines[2] != "" or lines[3] != HELP_TASK_RANK_LINE:
+        return False
+    if len(lines) == 5:
+        if lines[4] != HELP_TASK_VOICE_NAME_LINE:
+            return False
+        name_spec = inventory.get("name")
+        anchor_spec = inventory.get("textchannels")
+        if (
+            name_spec is None
+            or not name_spec.published
+            or not actor_can_use(mapped_actor, name_spec)
+            or anchor_spec is None
+            or not anchor_spec.published
+            or anchor_spec.default_member_permissions != 16
+        ):
+            return False
+    return True
 
 
 def _validate_member_command_tokens(
@@ -1097,6 +1326,168 @@ def _validate_member_command_tokens(
             violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
         elif not actor_can_use(mapped_actor, spec):
             violations.append(ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE)
+
+
+def _validate_gated_command_tokens(
+    tokens: Sequence[ExtractedCommandToken],
+    required_permissions: int,
+    inventory: dict[str, CommandSpec],
+    violations: list[ViolationCode],
+) -> None:
+    for token in tokens:
+        if token.malformed:
+            violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+        gated_spec = inventory.get(token.name)
+        if gated_spec is None or not gated_spec.published:
+            violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+        elif gated_spec.default_member_permissions != required_permissions:
+            violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        elif not token.plain_slash_listing:
+            violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+
+
+def _validate_help_field(
+    field: EmbedField,
+    seen_groups: set[str],
+    inventory: dict[str, CommandSpec],
+    mapped_actor: ActorProfile,
+    violations: list[ViolationCode],
+) -> tuple[str, ...]:
+    if not field.name or not field.value:
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        if field.name:
+            _validate_member_command_tokens(
+                _extract_command_tokens(field.name), inventory, mapped_actor, violations
+            )
+        if field.value:
+            _validate_member_command_tokens(
+                _extract_command_tokens(field.value), inventory, mapped_actor, violations
+            )
+        return ()
+
+    resolved = _resolve_help_group(field.name)
+    if resolved is None:
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        _validate_member_command_tokens(
+            _extract_command_tokens(field.name), inventory, mapped_actor, violations
+        )
+        first_line, has_newline, rest = field.value.partition("\n")
+        required_bits = (
+            GATED_FIELD_HEADERS.get(first_line)
+            if has_newline and "\r" not in field.value
+            else None
+        )
+        if required_bits is not None:
+            _validate_gated_command_tokens(
+                _extract_command_tokens(rest), required_bits, inventory, violations
+            )
+        else:
+            _validate_member_command_tokens(
+                _extract_command_tokens(field.value), inventory, mapped_actor, violations
+            )
+        return ()
+
+    group_spec, is_continued = resolved
+    field_ok = True
+    if is_continued:
+        if group_spec.title not in seen_groups:
+            violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+            field_ok = False
+    else:
+        if group_spec.title in seen_groups:
+            violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+            field_ok = False
+        seen_groups.add(group_spec.title)
+
+    if "\r" in field.value:
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        _validate_member_command_tokens(
+            _extract_command_tokens(field.value), inventory, mapped_actor, violations
+        )
+        return ()
+
+    lines = field.value.split("\n")
+    if group_spec.required_header is not None and group_spec.required_permissions is not None:
+        if len(lines) != 2 or lines[0] != group_spec.required_header:
+            violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+            fallback_bits = GATED_FIELD_HEADERS.get(lines[0]) if len(lines) >= 2 else None
+            if fallback_bits is not None:
+                _validate_gated_command_tokens(
+                    _extract_command_tokens("\n".join(lines[1:])),
+                    fallback_bits,
+                    inventory,
+                    violations,
+                )
+            else:
+                _validate_member_command_tokens(
+                    _extract_command_tokens(field.value), inventory, mapped_actor, violations
+                )
+            return ()
+        names = _parse_canonical_command_line(lines[1])
+        if names is None:
+            violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+            _validate_gated_command_tokens(
+                _extract_command_tokens(lines[1]),
+                group_spec.required_permissions,
+                inventory,
+                violations,
+            )
+            return ()
+        if len(set(names)) != len(names):
+            violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        for name in names:
+            cmd_spec = inventory.get(name)
+            if cmd_spec is None or not cmd_spec.published:
+                violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+            elif cmd_spec.default_member_permissions != group_spec.required_permissions:
+                violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+            elif group_spec.commands is not None and name not in group_spec.commands:
+                violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        return ()
+
+    names = _parse_canonical_command_line(lines[0])
+    if names is None:
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        _validate_member_command_tokens(
+            _extract_command_tokens(field.value), inventory, mapped_actor, violations
+        )
+        return ()
+
+    trailing = tuple(lines[1:])
+    trailing_ok = not trailing or (
+        bool(group_spec.allowed_notes)
+        and (
+            group_spec.note_anchor_command is None
+            or group_spec.note_anchor_command in names
+        )
+        and trailing in (group_spec.allowed_notes[:1], group_spec.allowed_notes)
+    )
+    if not trailing_ok:
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        _validate_member_command_tokens(
+            _extract_command_tokens("\n".join(trailing)), inventory, mapped_actor, violations
+        )
+
+    commands_ok = True
+    if len(set(names)) != len(names):
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+        commands_ok = False
+    for name in names:
+        cmd_spec = inventory.get(name)
+        if cmd_spec is None or not cmd_spec.published:
+            violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+            commands_ok = False
+        elif not actor_can_use(mapped_actor, cmd_spec):
+            violations.append(ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE)
+            commands_ok = False
+        elif group_spec.commands is not None and name not in group_spec.commands:
+            violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+            commands_ok = False
+        elif group_spec.commands is None and name in UNANCHORED_BUILTIN_COMMANDS:
+            violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+            commands_ok = False
+
+    return names if field_ok and trailing_ok and commands_ok else ()
 
 
 def _mapped_actor(journey_map: JourneyMap) -> ActorProfile:
@@ -1129,30 +1520,37 @@ def _validate_help_embed(
         violations.append(ViolationCode.HELP_BRAND_MISMATCH)
     if embed.title != brand.title:
         violations.append(ViolationCode.HELP_BRAND_MISMATCH)
+    if embed.has_extra_keys or embed.has_malformed_fields:
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
     if embed.description is None or any(
         snippet not in embed.description
         for snippet in help_contract.required_description_substrings
     ):
         violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+    elif not _description_matches_page1_grammar(embed.description, inventory, mapped_actor):
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+    if embed.description is not None:
+        _validate_member_command_tokens(
+            _extract_command_tokens(embed.description),
+            inventory,
+            mapped_actor,
+            violations,
+        )
 
     if _text_has_forbidden("\n".join(embed.all_strings), forbidden_substrings):
         violations.append(ViolationCode.FORBIDDEN_OUTPUT)
 
-    commands = _extract_help_commands(embed)
-    _validate_member_command_tokens(commands.member_tokens, inventory, mapped_actor, violations)
-    for gated_field in commands.gated_fields:
-        for token in gated_field.tokens:
-            if token.malformed:
-                violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
-            gated_spec = inventory.get(token.name)
-            if gated_spec is None or not gated_spec.published:
-                violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
-            elif gated_spec.default_member_permissions != gated_field.required_permissions:
-                violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
-            elif not token.plain_slash_listing:
-                violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+    if not (1 <= len(embed.fields) <= MAX_EMBED_FIELDS):
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
 
-    return commands.listed_for_everyone, list(_dedupe_codes(violations))
+    seen_groups: set[str] = set()
+    listed_for_everyone: set[str] = set()
+    for field in embed.fields:
+        listed_for_everyone.update(
+            _validate_help_field(field, seen_groups, inventory, mapped_actor, violations)
+        )
+
+    return frozenset(listed_for_everyone), list(_dedupe_codes(violations))
 
 
 def actor_can_use(actor: ActorProfile, spec: CommandSpec) -> bool:
@@ -1250,6 +1648,8 @@ def verify_journey(
     help_violations.extend(env_violations)
 
     if help_reply is not None and ViolationCode.EMPTY_RESPONSE not in help_violations:
+        if help_reply.content != EXPECTED_HELP_REPLY_CONTENT:
+            help_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
         for snippet in help_contract.required_content_substrings:
             if snippet not in help_reply.content:
                 help_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
