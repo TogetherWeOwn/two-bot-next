@@ -6319,11 +6319,11 @@ mod tests {
         }
     }
 
-    /// While a message gives way to a press, it becomes unwanted. It is not sent then, and
+    /// While an edit gives way to a press, it becomes unwanted. It is not sent then, and
     /// leaves neither the lane nor a gap behind that the next call for the press waits for.
     #[cfg(feature = "db")]
     #[tokio::test]
-    async fn an_unwanted_message_that_gave_way_does_not_hold_up_a_press() {
+    async fn an_unwanted_edit_that_gave_way_does_not_hold_up_a_press() {
         use crate::give_way::{GiveWay, Urgent};
         use crate::test_wire::{MockRest, ScriptedResponse};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -6342,8 +6342,8 @@ mod tests {
             .unwrap();
             // More than an attempt may take, so a call that waits for the gap fails.
             Arc::get_mut(&mut rest.inner).unwrap().pace_interval = Duration::from_secs(60);
-            let post = |rest: ActionExecutor, content: &'static str| async move {
-                rest.post_message_with_components("4444", content, &[], "nonce")
+            let edit = |rest: ActionExecutor, content: &'static str| async move {
+                rest.edit_message_with_components("4444", "9001", content, &[])
                     .await
             };
 
@@ -6362,7 +6362,7 @@ mod tests {
             };
             let old = tokio::spawn(async move {
                 old.way().expect("it gives way").clear().await;
-                post(old, "old").await
+                edit(old, "old").await
             });
 
             let ack = twilight_model::http::interaction::InteractionResponse {
@@ -6376,7 +6376,7 @@ mod tests {
             urgent.send_modify(|urgent| urgent.work = 0);
             let refused = old.await.unwrap().expect_err("nobody wants it");
             assert!(refused.is_admission_blocked(), "{refused:?}");
-            post(rest, "new")
+            edit(rest, "new")
                 .await
                 .expect("neither the lane nor a gap is in the way");
 
@@ -6389,7 +6389,10 @@ mod tests {
                 callback.ends_with("/interactions/301/fixture/callback"),
                 "{callback}"
             );
-            assert!(message.ends_with("/channels/4444/messages"), "{message}");
+            assert!(
+                message.ends_with("/channels/4444/messages/9001"),
+                "{message}"
+            );
             let message = String::from_utf8_lossy(&requests[1].body);
             assert!(message.contains("new"), "{message}");
             discord.shutdown().await;
