@@ -2,7 +2,7 @@
 //! backup brought back.
 //!
 //! The evidence is the previous database, the one in use until the restore. It is
-//! only read, in one read-only transaction, and nothing from it is stored or printed.
+//! only read, in read-only transactions, and no member from it is stored or printed.
 //! An opt-out purge needs repeating if the previous database has a later receipt for
 //! it, also if the member opted in again since. A suppression row alone does not say
 //! so: an import brings one without the purge, and
@@ -17,9 +17,15 @@
 //! position and `gateway_starts` (which survives session clearing and member erasure)
 //! show such a start, and then nothing is repeated. The same goes for an opt-in there
 //! after an opt-out that both databases know, whatever the gateway state says.
+//!
+//! A server is taken for left if the previous database has a queued purge for it, or no
+//! longer has what the bot itself records about it. That is no proof, so this only queues
+//! the purge. The retention job purges a server only while Discord says that the bot is
+//! out of it. A server that the bot left and joined again keeps the rows from before.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use futures_util::TryStreamExt;
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Executor, PgConnection};
 use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
@@ -27,6 +33,8 @@ use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 use super::{begin_member_change, purge, purge_predicates, write_receipt};
 use crate::db::CutoverDb;
 use crate::member_erasure::{erase_member, ErasureMode};
+use crate::retention::cancel_guild_purge;
+use crate::retention_unqueued;
 
 /// Begins the actor of every receipt that [`repeat_after_restore`] writes.
 pub const ACTOR_PREFIX: &str = "restore:";
@@ -73,6 +81,8 @@ pub struct Repeated {
     pub opt_outs: usize,
     pub opt_ins: usize,
     pub deletions: usize,
+    /// Servers whose purge the restored database did not know of.
+    pub servers: usize,
     /// Receipts of `erase-member` that only the previous database has. They do not
     /// name the member, so nothing here can repeat them.
     pub operator_erasures: usize,
@@ -178,6 +188,150 @@ impl Evidence {
                 .await?;
         tx.commit().await?;
         Ok(evidence)
+    }
+}
+
+/// The bot writes these for a server that it is in. What an operator does about a server
+/// that it has left, such as an erasure or a setting, writes to other tables.
+const WRITTEN_BY_THE_BOT: [&str; 2] = ["members", "events"];
+
+/// The bot writes these only for a server that it is in, but a late capture can come after
+/// the purge. So captures show that the bot was there, and not that it still is.
+const CAPTURES: &str = "event_store";
+
+/// `erase-member` writes these, also for a server that the bot has left.
+const WRITTEN_BY_ERASURES: &str = "music_member_erasure_fences";
+
+struct Servers {
+    db: CutoverDb,
+    /// Which tables have rows that a purge would delete.
+    held: HashMap<String, HashSet<String>>,
+    /// Since when a purge is queued.
+    queued: HashMap<String, OffsetDateTime>,
+}
+
+impl Servers {
+    async fn read(db: &CutoverDb) -> Result<Self, sqlx::Error> {
+        let queued: Vec<(String, OffsetDateTime)> =
+            sqlx::query_as("SELECT guild_id, enqueued_at FROM retention_guild_purge_queue")
+                .fetch_all(db.pool())
+                .await?;
+        Ok(Self {
+            db: db.clone(),
+            held: retention_unqueued::tables_by_server(db.pool()).await?,
+            queued: queued.into_iter().collect(),
+        })
+    }
+
+    /// A capture or fence can be written after a purge. Compare the rows themselves
+    /// when the same tables remain, so a late replacement cannot hide a departure.
+    async fn left(
+        &self,
+        guild: &str,
+        restored: &HashSet<String>,
+        copy: &CutoverDb,
+    ) -> Result<bool, sqlx::Error> {
+        if self.queued.contains_key(guild) {
+            return Ok(true);
+        }
+        let Some(kept) = self.held.get(guild) else {
+            return Ok(true);
+        };
+        let has_bot_rows =
+            |tables: &HashSet<String>| WRITTEN_BY_THE_BOT.iter().any(|t| tables.contains(*t));
+        if has_bot_rows(kept) {
+            return Ok(false);
+        }
+        let only_fences = kept.iter().all(|t| t == WRITTEN_BY_ERASURES);
+        if !only_fences && !has_bot_rows(restored) && !restored.contains(CAPTURES) {
+            return Ok(false);
+        }
+        if kept != restored {
+            return Ok(true);
+        }
+
+        // Only ambiguous servers need a row comparison. Stream digests in key
+        // order so neither the captures nor the member keys leave PostgreSQL.
+        let mut source = self.db.pool().begin_with("BEGIN READ ONLY").await?;
+        let mut target = copy.pool().begin_with("BEGIN READ ONLY").await?;
+        for tx in [&mut source, &mut target] {
+            tx.execute("SET LOCAL statement_timeout = 0").await?;
+            tx.execute("SET LOCAL row_security = off").await?;
+        }
+        for (table, sql) in [
+            (
+                CAPTURES,
+                "SELECT sha256(record_send(c)) FROM event_store c
+                 WHERE guild_id = $1 ORDER BY id",
+            ),
+            (
+                WRITTEN_BY_ERASURES,
+                "SELECT sha256(record_send(f)) FROM music_member_erasure_fences f
+                 WHERE guild_id = $1 ORDER BY member_key",
+            ),
+        ] {
+            if !kept.contains(table) {
+                continue;
+            }
+            let rows = || sqlx::query_scalar::<_, Vec<u8>>(sql).bind(guild);
+            let mut before = rows().fetch(&mut *source);
+            let mut after = rows().fetch(&mut *target);
+            loop {
+                let row = before.try_next().await?;
+                if row != after.try_next().await? {
+                    return Ok(true);
+                }
+                if row.is_none() {
+                    break;
+                }
+            }
+        }
+        source.commit().await?;
+        target.commit().await?;
+        Ok(false)
+    }
+
+    /// The servers whose purge `restored` still has to know of, and since when it has an
+    /// earlier one queued. The bot came back after that one, and left again.
+    async fn left_in(
+        &self,
+        restored: &CutoverDb,
+    ) -> Result<Vec<(String, Option<OffsetDateTime>)>, sqlx::Error> {
+        let here = Self::read(restored).await?;
+        let mut left: Vec<_> = here
+            .queued
+            .iter()
+            .filter(|(guild, since)| self.queued.get(*guild) > Some(since))
+            .map(|(guild, since)| (guild.clone(), Some(*since)))
+            .collect();
+        for (guild, tables) in &here.held {
+            if !here.queued.contains_key(guild) && self.left(guild, tables, restored).await? {
+                left.push((guild.clone(), None));
+            }
+        }
+        Ok(left)
+    }
+
+    /// Queue the purges that `restored` still has to know of, with the deadline that they
+    /// had. Returns how many.
+    async fn queue_in(&self, restored: &CutoverDb) -> Result<usize, sqlx::Error> {
+        let left = self.left_in(restored).await?;
+        for (guild, earlier) in &left {
+            if earlier.is_some() {
+                // The previous database has settled whether that one was late, so say
+                // here that it was not. If this stops now, the next run queues the new one.
+                cancel_guild_purge(restored.pool(), guild, *earlier).await?;
+            }
+            sqlx::query(
+                "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+                 VALUES ($1, COALESCE($2, clock_timestamp())) ON CONFLICT (guild_id) DO NOTHING",
+            )
+            .bind(guild)
+            .bind(self.queued.get(guild))
+            .execute(restored.pool())
+            .await?;
+        }
+        Ok(left.len())
     }
 }
 
@@ -408,11 +562,13 @@ async fn repeat(
     mode: ErasureMode<'_>,
 ) -> Result<Repeated, RepeatError> {
     let evidence = Evidence::read(previous).await?;
+    let servers = Servers::read(previous).await?;
     let work = Work::left_in(restored, &evidence).await?;
     let mut repeated = Repeated {
         opt_outs: work.opt_outs.len(),
         opt_ins: work.opt_ins.len(),
         deletions: work.deletions.len(),
+        servers: servers.left_in(restored).await?.len(),
         operator_erasures: 0,
     };
     if let ErasureMode::Execute { actor } = mode {
@@ -425,6 +581,9 @@ async fn repeat(
         .bind(evidence.last_receipt_id)
         .execute(restored.pool())
         .await?;
+        // The members' rows show which servers were left, so the servers come first. If one
+        // cannot be queued, no member may go.
+        repeated.servers = servers.queue_in(restored).await?;
         // One that fails is still there in the check below.
         for (guild, member) in &work.deletions {
             let mode = ErasureMode::Execute { actor: &actor };
@@ -436,7 +595,11 @@ async fn repeat(
         for (guild, member) in &work.opt_ins {
             let _ = super::opt_back_in(restored, guild, member).await;
         }
-        let left = Work::left_in(restored, &evidence).await?.len();
+        // A repeated choice can be the first row about a server here. That row stays, so if
+        // this fails, the next run finds the server again.
+        repeated.servers += servers.queue_in(restored).await?;
+        let left = Work::left_in(restored, &evidence).await?.len()
+            + servers.left_in(restored).await?.len();
         if left > 0 {
             return Err(RepeatError::Unconfirmed(left));
         }

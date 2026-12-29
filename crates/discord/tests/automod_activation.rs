@@ -136,6 +136,10 @@ impl AutomodClaimLedger for MemLedger {
     type Claim = MemClaim;
     type Error = String;
 
+    fn author_on_record(&self, _author_id: &str) -> bool {
+        true
+    }
+
     fn ledger_claim(
         &self,
         key: &DeliveryKey,
