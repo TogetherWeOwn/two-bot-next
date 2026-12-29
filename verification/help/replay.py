@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
+import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +15,7 @@ import re
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Literal, NotRequired, TypedDict, overload
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -80,6 +82,100 @@ class ViolationCode(str, Enum):
 
 
 @dataclass(frozen=True)
+class JourneyActor:
+    role: str
+    permissions_bitmask: int
+
+
+@dataclass(frozen=True)
+class JourneyFences:
+    staging_guild_id: str
+    staging_application_id: str
+    forbidden_live_guild_id: str
+
+    def __getitem__(self, key: str) -> str:
+        if key == "staging_guild_id":
+            return self.staging_guild_id
+        if key == "staging_application_id":
+            return self.staging_application_id
+        if key == "forbidden_live_guild_id":
+            return self.forbidden_live_guild_id
+        raise KeyError(key)
+
+
+@dataclass(frozen=True)
+class EmbedBrand:
+    color: int
+    title: str
+    footer_base: str
+    icon_url: str
+
+
+@dataclass(frozen=True)
+class ExpectedBrand:
+    color: int
+    footer_text: str
+    icon_url: str | None
+
+
+@dataclass(frozen=True)
+class HelpExpectedReply:
+    reply_count: int
+    ephemeral: bool
+    mentions_suppressed: bool
+    required_content_substrings: tuple[str, ...]
+    required_description_substrings: tuple[str, ...]
+    lists_followup_command: str
+    embed_brand: EmbedBrand
+
+
+@dataclass(frozen=True)
+class FollowupExpectedReply:
+    reply_count: int
+    ephemeral: bool
+    mentions_suppressed: bool
+    required_content_substrings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class HelpStepSpec:
+    step_id: str
+    command: str
+    expected_reply: HelpExpectedReply
+
+
+@dataclass(frozen=True)
+class FollowupStepSpec:
+    step_id: str
+    command: str
+    expected_reply: FollowupExpectedReply
+
+
+@dataclass(frozen=True)
+class JourneyMap:
+    schema_version: int
+    actor: JourneyActor
+    fences: JourneyFences
+    forbidden_substrings: tuple[str, ...]
+    help_step: HelpStepSpec
+    followup_step: FollowupStepSpec
+    reused_artifacts: tuple[str, ...]
+
+    @overload
+    def __getitem__(self, key: Literal["fences"]) -> JourneyFences: ...
+
+    @overload
+    def __getitem__(self, key: Literal["reused_artifacts"]) -> tuple[str, ...]: ...
+
+    def __getitem__(self, key: str) -> JourneyFences | tuple[str, ...]:
+        if key == "fences":
+            return self.fences
+        if key == "reused_artifacts":
+            return self.reused_artifacts
+        raise KeyError(key)
+
+
+@dataclass(frozen=True)
 class CommandSpec:
     name: str
     default_member_permissions: int | None
@@ -94,11 +190,40 @@ class ActorProfile:
 
 
 @dataclass(frozen=True)
+class EmbedFooter:
+    text: str | None
+    icon_url: script_intake.JsonValue
+
+
+@dataclass(frozen=True)
+class EmbedField:
+    name: str | None
+    value: str | None
+
+
+@dataclass(frozen=True)
+class EmbedData:
+    title: str | None
+    description: str | None
+    color: int | None
+    footer: EmbedFooter | None
+    has_author: bool
+    fields: tuple[EmbedField, ...]
+    all_strings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RustPayloadBundle:
+    expected: dict[str, ExpectedBrand]
+    embeds: dict[str, EmbedData]
+
+
+@dataclass(frozen=True)
 class RecordedReply:
     ephemeral: bool
     allowed_mentions_parse: tuple[str, ...]
     content: str
-    embeds: tuple[dict[str, Any], ...]
+    embeds: tuple[EmbedData, ...]
     allowed_mentions_users: tuple[str, ...] = ()
     allowed_mentions_roles: tuple[str, ...] = ()
     allowed_mentions_replied_user: bool = False
@@ -120,7 +245,38 @@ class JourneyTranscript:
     guild_id: str
     application_id: str
     actor: ActorProfile
-    steps: tuple[StepTrace, ...]
+    steps: tuple[StepTrace, StepTrace]
+
+
+class StepEvidenceRecord(TypedDict):
+    step_id: str
+    command: str
+    result: str
+    reply_count: int
+    duration_ms: int
+    detail: str
+    violations: NotRequired[list[str]]
+
+
+class ReplayEvidenceRecord(TypedDict):
+    schema: str
+    mode: str
+    mock: bool
+    build_sha: str
+    guild_scope: str
+    actor_role: str
+    verdict: str
+    steps: list[StepEvidenceRecord]
+    total_duration_ms: int
+    unverified: list[str]
+    refusal: NotRequired[str]
+
+
+class _CliArgs(argparse.Namespace):
+    transcript: Path = DEFAULT_TRANSCRIPT_PATH
+    map: Path = DEFAULT_MAP_PATH
+    rust_payloads: Path | None = None
+    evidence: Path | None = None
 
 
 def _sanitize_log_text(value: str) -> str:
@@ -143,8 +299,8 @@ class StepOutcome:
         safe_detail = _sanitize_log_text(self.detail)
         return f"{self.result.upper():7} {safe_step} (/{safe_cmd}): {safe_detail}"
 
-    def record(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+    def record(self) -> StepEvidenceRecord:
+        out: StepEvidenceRecord = {
             "step_id": self.step_id,
             "command": f"/{self.command}",
             "result": self.result,
@@ -173,8 +329,8 @@ class ReplayReport:
     def exit_code(self) -> int:
         return {"PASS": 0, "FAIL": 1, "REFUSED": 2}[self.verdict]
 
-    def evidence(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+    def evidence(self) -> ReplayEvidenceRecord:
+        out: ReplayEvidenceRecord = {
             "schema": EVIDENCE_SCHEMA,
             "mode": self.mode,
             "mock": self.mock,
@@ -195,113 +351,259 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
-def _require_safe_identifier(value: Any, label: str, forbidden: list[str] | None = None) -> str:
+def _require_safe_identifier(
+    value: object,
+    label: str,
+    forbidden: Sequence[str] | None = None,
+) -> str:
     if not isinstance(value, str) or _has_control_chars(value):
         raise Refused(f"refusing: {label} contains invalid or control characters")
     if SNOWFLAKE_SUBSTRING_RE.search(value):
         raise Refused(f"refusing: {label} must not contain numeric snowflake IDs")
     if not SAFE_IDENTIFIER_RE.fullmatch(value):
         raise Refused(f"refusing: {label} must be a synthetic ASCII identifier")
-    if _text_has_forbidden(value, forbidden or []):
+    if _text_has_forbidden(value, forbidden or ()):
         raise Refused(f"refusing: {label} failed public-safety scan")
     return value
 
 
-def _require_string_list(value: Any, label: str, *, allow_empty: bool = False) -> list[str]:
+def _require_string_list(
+    value: script_intake.JsonValue,
+    label: str,
+    *,
+    allow_empty: bool = False,
+) -> tuple[str, ...]:
     if not isinstance(value, list) or (not allow_empty and not value):
         raise Refused(f"refusing: {label} must be a non-empty list of strings")
-    if any(not isinstance(item, str) or not item for item in value):
-        raise Refused(f"refusing: {label} entries must be non-empty strings")
-    return value
+    items: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item:
+            raise Refused(f"refusing: {label} entries must be non-empty strings")
+        items.append(item)
+    return tuple(items)
 
 
-def _read_bounded_json(path: Path, label: str) -> Any:
+def _call_overflow_reader(
+    reader: Callable[[io.BufferedReader, int], object],
+    handle: io.BufferedReader,
+    limit: int,
+) -> bytes:
+    raw = reader(handle, limit)
+    if not isinstance(raw, bytes):
+        raise Refused("refusing: input stream did not return bytes")
+    return raw
+
+
+def _read_bounded_bytes(path: Path, cap: int, unreadable_msg: str, cap_msg: str) -> bytes:
     try:
         with path.open("rb") as handle:
-            raw = script_intake.read_with_overflow(handle, INPUT_CAP_BYTES)
+            raw = _call_overflow_reader(script_intake.read_with_overflow, handle, cap)
     except OSError:
-        raise Refused(f"refusing: {label} unreadable") from None
-    if len(raw) > INPUT_CAP_BYTES:
-        raise Refused(f"refusing: {label} exceeds byte cap")
+        raise Refused(unreadable_msg) from None
+    if len(raw) > cap:
+        raise Refused(cap_msg)
+    return raw
+
+
+def _read_bounded_json(path: Path, label: str, *, max_depth: int = 32) -> script_intake.JsonValue:
+    raw = _read_bounded_bytes(
+        path,
+        INPUT_CAP_BYTES,
+        f"refusing: {label} unreadable",
+        f"refusing: {label} exceeds byte cap",
+    )
     try:
-        return script_intake.decode_json(raw, max_depth=32)
+        return script_intake.parse_json(raw, max_depth=max_depth)
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise Refused(f"refusing: {label} is not valid bounded JSON") from None
 
 
-def load_journey_map(path: Path = DEFAULT_MAP_PATH) -> dict[str, Any]:
-    data = _read_bounded_json(path, "journey map")
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
+def _check_guild_fence(guild_id: object) -> str:
+    if not isinstance(guild_id, str) or not guild_id:
+        raise Refused("refusing: no staging guild id given ($DISCORD_STAGING_GUILD_ID)")
+    if guild_id == fenced.LIVE_GUILD_ID:
+        raise Refused("refusing: live guild id must never be smoked")
+    if guild_id != fenced.STAGING_GUILD_ID:
+        raise Refused("refusing: not the TWO Staging guild id")
+    return fenced.STAGING_GUILD_ID
+
+
+def _collect_json_strings(value: script_intake.JsonValue, out: list[str]) -> None:
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, script_intake.JsonObject):
+        for key in script_intake.field_names(value):
+            _collect_json_strings(script_intake.optional_value(value, key), out)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_json_strings(item, out)
+
+
+def _parse_embed(raw: script_intake.JsonObject) -> EmbedData:
+    raw_title = script_intake.optional_value(raw, "title")
+    title = raw_title if isinstance(raw_title, str) else None
+
+    raw_description = script_intake.optional_value(raw, "description")
+    description = raw_description if isinstance(raw_description, str) else None
+
+    raw_color = script_intake.optional_value(raw, "color")
+    color = raw_color if isinstance(raw_color, int) and not isinstance(raw_color, bool) else None
+
+    raw_footer = script_intake.optional_value(raw, "footer")
+    footer: EmbedFooter | None = None
+    if isinstance(raw_footer, script_intake.JsonObject):
+        raw_footer_text = script_intake.optional_value(raw_footer, "text")
+        footer = EmbedFooter(
+            text=raw_footer_text if isinstance(raw_footer_text, str) else None,
+            icon_url=script_intake.optional_value(raw_footer, "icon_url"),
+        )
+
+    has_author = script_intake.optional_value(raw, "author") is not None
+
+    fields: list[EmbedField] = []
+    raw_fields = script_intake.optional_value(raw, "fields")
+    if isinstance(raw_fields, list):
+        for raw_field in raw_fields:
+            if isinstance(raw_field, script_intake.JsonObject):
+                raw_name = script_intake.optional_value(raw_field, "name")
+                raw_value = script_intake.optional_value(raw_field, "value")
+                fields.append(
+                    EmbedField(
+                        name=raw_name if isinstance(raw_name, str) else None,
+                        value=raw_value if isinstance(raw_value, str) else None,
+                    )
+                )
+
+    all_strings: list[str] = []
+    _collect_json_strings(raw, all_strings)
+    return EmbedData(
+        title=title,
+        description=description,
+        color=color,
+        footer=footer,
+        has_author=has_author,
+        fields=tuple(fields),
+        all_strings=tuple(all_strings),
+    )
+
+
+def _brand_fault(embed: EmbedData, expected: ExpectedBrand) -> str | None:
+    if embed.color is None or not (0 <= embed.color <= 0xFFFFFF):
+        return "colour is missing or invalid"
+    if embed.color != expected.color:
+        return f"colour is {embed.color}, expected {expected.color}"
+    if embed.footer is None:
+        return "footer is missing"
+    if embed.footer.text != expected.footer_text:
+        return "footer text does not match"
+    if embed.footer.icon_url != expected.icon_url:
+        return "footer icon url does not match"
+    if embed.has_author:
+        return "embed has an unexpected author"
+    return None
+
+
+def load_journey_map(path: Path = DEFAULT_MAP_PATH) -> JourneyMap:
+    raw_data = _read_bounded_json(path, "journey map")
+    if not isinstance(raw_data, script_intake.JsonObject):
+        raise Refused("refusing: journey map schema_version must be 1")
+    schema_version = script_intake.optional_value(raw_data, "schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version != 1:
         raise Refused("refusing: journey map schema_version must be 1")
 
-    actor = data.get("actor")
-    if not isinstance(actor, dict):
+    actor_obj = script_intake.optional_value(raw_data, "actor")
+    if not isinstance(actor_obj, script_intake.JsonObject):
         raise Refused("refusing: journey map actor must be an object")
-    _require_safe_identifier(actor.get("role"), "journey map actor.role")
-    perms = actor.get("permissions_bitmask")
-    if type(perms) is not int or perms < 0:
+    actor_role = _require_safe_identifier(
+        script_intake.optional_value(actor_obj, "role"), "journey map actor.role"
+    )
+    perms = script_intake.optional_value(actor_obj, "permissions_bitmask")
+    if isinstance(perms, bool) or not isinstance(perms, int) or perms < 0:
         raise Refused("refusing: journey map actor.permissions_bitmask must be a non-negative integer")
+    actor = JourneyActor(role=actor_role, permissions_bitmask=perms)
 
-    fences_cfg = data.get("fences")
-    if not isinstance(fences_cfg, dict):
+    fences_cfg = script_intake.optional_value(raw_data, "fences")
+    if not isinstance(fences_cfg, script_intake.JsonObject):
         raise Refused("refusing: journey map fences must be an object")
+    staging_guild_id = script_intake.optional_value(fences_cfg, "staging_guild_id")
+    staging_application_id = script_intake.optional_value(fences_cfg, "staging_application_id")
+    forbidden_live_guild_id = script_intake.optional_value(fences_cfg, "forbidden_live_guild_id")
     if (
-        fences_cfg.get("staging_guild_id") != fenced.STAGING_GUILD_ID
-        or fences_cfg.get("staging_application_id") != fenced.STAGING_APPLICATION_ID
-        or fences_cfg.get("forbidden_live_guild_id") != fenced.LIVE_GUILD_ID
+        staging_guild_id != fenced.STAGING_GUILD_ID
+        or staging_application_id != fenced.STAGING_APPLICATION_ID
+        or forbidden_live_guild_id != fenced.LIVE_GUILD_ID
     ):
         raise Refused("refusing: journey map fences disagree with canonical staging constants")
+    fences = JourneyFences(
+        staging_guild_id=fenced.STAGING_GUILD_ID,
+        staging_application_id=fenced.STAGING_APPLICATION_ID,
+        forbidden_live_guild_id=fenced.LIVE_GUILD_ID,
+    )
 
-    forbidden = data.get("forbidden_output")
-    if not isinstance(forbidden, dict):
+    forbidden = script_intake.optional_value(raw_data, "forbidden_output")
+    if not isinstance(forbidden, script_intake.JsonObject):
         raise Refused("refusing: journey map forbidden_output must be an object")
-    _require_string_list(forbidden.get("substrings"), "journey map forbidden_output.substrings")
+    forbidden_substrings = _require_string_list(
+        script_intake.optional_value(forbidden, "substrings"),
+        "journey map forbidden_output.substrings",
+    )
 
-    steps = data.get("steps")
-    if not isinstance(steps, list) or len(steps) != 2:
+    steps_raw = script_intake.optional_value(raw_data, "steps")
+    if not isinstance(steps_raw, list) or len(steps_raw) != 2:
         raise Refused("refusing: journey map must define exactly two steps")
-    if any(not isinstance(step, dict) for step in steps):
+    help_step_raw, follow_step_raw = steps_raw[0], steps_raw[1]
+    if not isinstance(help_step_raw, script_intake.JsonObject) or not isinstance(
+        follow_step_raw, script_intake.JsonObject
+    ):
         raise Refused("refusing: journey map steps must be objects")
 
-    help_step, follow_step = steps
-    _require_safe_identifier(help_step.get("step_id"), "journey map steps[0].step_id")
-    _require_safe_identifier(follow_step.get("step_id"), "journey map steps[1].step_id")
-    help_cmd = help_step.get("command")
-    follow_cmd = follow_step.get("command")
+    help_step_id = _require_safe_identifier(
+        script_intake.optional_value(help_step_raw, "step_id"), "journey map steps[0].step_id"
+    )
+    follow_step_id = _require_safe_identifier(
+        script_intake.optional_value(follow_step_raw, "step_id"), "journey map steps[1].step_id"
+    )
+    help_cmd = script_intake.optional_value(help_step_raw, "command")
+    follow_cmd = script_intake.optional_value(follow_step_raw, "command")
     if not isinstance(help_cmd, str) or not SAFE_COMMAND_RE.fullmatch(help_cmd):
         raise Refused("refusing: journey map steps[0].command is invalid")
     if not isinstance(follow_cmd, str) or not SAFE_COMMAND_RE.fullmatch(follow_cmd):
         raise Refused("refusing: journey map steps[1].command is invalid")
 
-    help_reply = help_step.get("expected_reply")
-    if not isinstance(help_reply, dict):
+    help_reply_raw = script_intake.optional_value(help_step_raw, "expected_reply")
+    if not isinstance(help_reply_raw, script_intake.JsonObject):
         raise Refused("refusing: journey map steps[0].expected_reply must be an object")
+    help_reply_count = script_intake.optional_value(help_reply_raw, "reply_count")
+    help_ephemeral = script_intake.optional_value(help_reply_raw, "ephemeral")
+    help_mentions_suppressed = script_intake.optional_value(help_reply_raw, "mentions_suppressed")
     if (
-        type(help_reply.get("reply_count")) is not int
-        or help_reply["reply_count"] != 1
-        or type(help_reply.get("ephemeral")) is not bool
-        or type(help_reply.get("mentions_suppressed")) is not bool
+        isinstance(help_reply_count, bool)
+        or not isinstance(help_reply_count, int)
+        or help_reply_count != 1
+        or not isinstance(help_ephemeral, bool)
+        or not isinstance(help_mentions_suppressed, bool)
     ):
         raise Refused("refusing: journey map steps[0].expected_reply flags are invalid")
-    _require_string_list(
-        help_reply.get("required_content_substrings"),
+    help_req_content = _require_string_list(
+        script_intake.optional_value(help_reply_raw, "required_content_substrings"),
         "journey map steps[0].expected_reply.required_content_substrings",
     )
-    _require_string_list(
-        help_reply.get("required_description_substrings"),
+    help_req_desc = _require_string_list(
+        script_intake.optional_value(help_reply_raw, "required_description_substrings"),
         "journey map steps[0].expected_reply.required_description_substrings",
     )
-    if help_reply.get("lists_followup_command") != follow_cmd:
+    lists_followup = script_intake.optional_value(help_reply_raw, "lists_followup_command")
+    if lists_followup != follow_cmd:
         raise Refused("refusing: journey map lists_followup_command disagrees with steps[1].command")
 
-    brand = help_reply.get("embed_brand")
-    if not isinstance(brand, dict):
+    brand_raw = script_intake.optional_value(help_reply_raw, "embed_brand")
+    if not isinstance(brand_raw, script_intake.JsonObject):
         raise Refused("refusing: journey map embed_brand must be an object")
-    color = brand.get("color")
-    title = brand.get("title")
-    footer_base = brand.get("footer_base")
-    icon_url = brand.get("icon_url")
-    if type(color) is not int or not (0 <= color <= 0xFFFFFF):
+    color = script_intake.optional_value(brand_raw, "color")
+    title = script_intake.optional_value(brand_raw, "title")
+    footer_base = script_intake.optional_value(brand_raw, "footer_base")
+    icon_url = script_intake.optional_value(brand_raw, "icon_url")
+    if isinstance(color, bool) or not isinstance(color, int) or not (0 <= color <= 0xFFFFFF):
         raise Refused("refusing: journey map embed_brand.color is invalid")
     if not isinstance(title, str) or not title:
         raise Refused("refusing: journey map embed_brand.title is missing")
@@ -309,25 +611,75 @@ def load_journey_map(path: Path = DEFAULT_MAP_PATH) -> dict[str, Any]:
         raise Refused("refusing: journey map embed_brand.footer_base is missing")
     if not isinstance(icon_url, str) or not icon_url.startswith("https://"):
         raise Refused("refusing: journey map embed_brand.icon_url must be https")
+    embed_brand = EmbedBrand(
+        color=color,
+        title=title,
+        footer_base=footer_base,
+        icon_url=icon_url,
+    )
 
-    follow_reply = follow_step.get("expected_reply")
-    if not isinstance(follow_reply, dict):
+    follow_reply_raw = script_intake.optional_value(follow_step_raw, "expected_reply")
+    if not isinstance(follow_reply_raw, script_intake.JsonObject):
         raise Refused("refusing: journey map steps[1].expected_reply must be an object")
+    follow_reply_count = script_intake.optional_value(follow_reply_raw, "reply_count")
+    follow_ephemeral = script_intake.optional_value(follow_reply_raw, "ephemeral")
+    follow_mentions_suppressed = script_intake.optional_value(
+        follow_reply_raw, "mentions_suppressed"
+    )
     if (
-        type(follow_reply.get("reply_count")) is not int
-        or follow_reply["reply_count"] != 1
-        or type(follow_reply.get("ephemeral")) is not bool
-        or type(follow_reply.get("mentions_suppressed")) is not bool
+        isinstance(follow_reply_count, bool)
+        or not isinstance(follow_reply_count, int)
+        or follow_reply_count != 1
+        or not isinstance(follow_ephemeral, bool)
+        or not isinstance(follow_mentions_suppressed, bool)
     ):
         raise Refused("refusing: journey map steps[1].expected_reply flags are invalid")
-    _require_string_list(
-        follow_reply.get("required_content_substrings"),
+    follow_req_content = _require_string_list(
+        script_intake.optional_value(follow_reply_raw, "required_content_substrings"),
         "journey map steps[1].expected_reply.required_content_substrings",
     )
-    return data
+
+    reused_artifacts: tuple[str, ...] = ()
+    if script_intake.has_field(raw_data, "reused_artifacts"):
+        reused_artifacts = _require_string_list(
+            script_intake.optional_value(raw_data, "reused_artifacts"),
+            "journey map reused_artifacts",
+            allow_empty=True,
+        )
+
+    return JourneyMap(
+        schema_version=1,
+        actor=actor,
+        fences=fences,
+        forbidden_substrings=forbidden_substrings,
+        help_step=HelpStepSpec(
+            step_id=help_step_id,
+            command=help_cmd,
+            expected_reply=HelpExpectedReply(
+                reply_count=help_reply_count,
+                ephemeral=help_ephemeral,
+                mentions_suppressed=help_mentions_suppressed,
+                required_content_substrings=help_req_content,
+                required_description_substrings=help_req_desc,
+                lists_followup_command=follow_cmd,
+                embed_brand=embed_brand,
+            ),
+        ),
+        followup_step=FollowupStepSpec(
+            step_id=follow_step_id,
+            command=follow_cmd,
+            expected_reply=FollowupExpectedReply(
+                reply_count=follow_reply_count,
+                ephemeral=follow_ephemeral,
+                mentions_suppressed=follow_mentions_suppressed,
+                required_content_substrings=follow_req_content,
+            ),
+        ),
+        reused_artifacts=reused_artifacts,
+    )
 
 
-def _parse_permission_bits(raw: Any, label: str) -> int | None:
+def _parse_permission_bits(raw: object, label: str) -> int | None:
     if raw is None:
         return None
     if isinstance(raw, str) and raw.isdecimal():
@@ -341,109 +693,153 @@ def load_inventory(
 ) -> dict[str, CommandSpec]:
     inv_doc = _read_bounded_json(inventory_path, "surface inventory")
     pub_doc = _read_bounded_json(publish_set_path, "publish set")
-    if not isinstance(inv_doc, dict) or not isinstance(inv_doc.get("commands"), list):
+    if not isinstance(inv_doc, script_intake.JsonObject):
         raise Refused("refusing: surface inventory lacks command list")
-    if not isinstance(pub_doc, dict) or not isinstance(
-        pub_doc.get("builtins_in_publish_order"), list
-    ):
+    commands_raw = script_intake.optional_value(inv_doc, "commands")
+    if not isinstance(commands_raw, list):
+        raise Refused("refusing: surface inventory lacks command list")
+    if not isinstance(pub_doc, script_intake.JsonObject):
+        raise Refused("refusing: publish set lacks builtins_in_publish_order")
+    builtins_raw = script_intake.optional_value(pub_doc, "builtins_in_publish_order")
+    if not isinstance(builtins_raw, list):
         raise Refused("refusing: publish set lacks builtins_in_publish_order")
 
-    published_names = set(pub_doc["builtins_in_publish_order"])
+    published_names: set[str] = set()
+    for item in builtins_raw:
+        if not isinstance(item, str) or not item:
+            raise Refused("refusing: publish set builtins_in_publish_order entries must be strings")
+        published_names.add(item)
+
     specs: dict[str, CommandSpec] = {}
-    for row in inv_doc["commands"]:
-        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+    for row in commands_raw:
+        if not isinstance(row, script_intake.JsonObject):
             raise Refused("refusing: malformed command row in surface inventory")
-        name = row["name"]
-        perms = _parse_permission_bits(row.get("default_member_permissions"), name)
+        name = script_intake.optional_value(row, "name")
+        if not isinstance(name, str):
+            raise Refused("refusing: malformed command row in surface inventory")
+        perms = _parse_permission_bits(
+            script_intake.optional_value(row, "default_member_permissions"), name
+        )
         specs[name] = CommandSpec(
             name=name,
             default_member_permissions=perms,
             published=name in published_names,
         )
 
-    voice = pub_doc.get("voice")
-    if isinstance(voice, dict):
-        assistant = voice.get("assistant")
-        if isinstance(assistant, dict) and isinstance(assistant.get("name"), str):
-            name = assistant["name"]
-            if name not in specs:
+    voice = script_intake.optional_value(pub_doc, "voice")
+    if isinstance(voice, script_intake.JsonObject):
+        assistant = script_intake.optional_value(voice, "assistant")
+        if isinstance(assistant, script_intake.JsonObject):
+            name = script_intake.optional_value(assistant, "name")
+            if isinstance(name, str) and name not in specs:
                 specs[name] = CommandSpec(
                     name=name,
                     default_member_permissions=_parse_permission_bits(
-                        assistant.get("default_member_permissions"), name
+                        script_intake.optional_value(assistant, "default_member_permissions"),
+                        name,
                     ),
                     published=False,
                 )
     return specs
 
 
-def _parse_allowed_mentions(raw: Any) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]:
-    if not isinstance(raw, dict):
+def _parse_allowed_mentions(
+    raw: script_intake.JsonValue,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], bool]:
+    if not isinstance(raw, script_intake.JsonObject):
         raise Refused("refusing: reply allowed_mentions must be an object")
-    if not set(raw).issubset(ALLOWED_MENTIONS_KEYS):
+    if not set(script_intake.field_names(raw)).issubset(ALLOWED_MENTIONS_KEYS):
         raise Refused("refusing: reply allowed_mentions contains unsupported keys")
-    parse_raw = raw.get("parse")
-    if not isinstance(parse_raw, list) or any(not isinstance(item, str) for item in parse_raw):
+
+    parse_raw = script_intake.optional_value(raw, "parse")
+    if not isinstance(parse_raw, list):
         raise Refused("refusing: reply allowed_mentions.parse must be a list of strings")
-    users_raw = raw.get("users", [])
-    if not isinstance(users_raw, list) or any(not isinstance(item, str) for item in users_raw):
+    parse_items: list[str] = []
+    for item in parse_raw:
+        if not isinstance(item, str):
+            raise Refused("refusing: reply allowed_mentions.parse must be a list of strings")
+        parse_items.append(item)
+
+    users_raw: script_intake.JsonValue = (
+        script_intake.optional_value(raw, "users") if script_intake.has_field(raw, "users") else []
+    )
+    if not isinstance(users_raw, list):
         raise Refused("refusing: reply allowed_mentions.users must be a list of strings")
-    roles_raw = raw.get("roles", [])
-    if not isinstance(roles_raw, list) or any(not isinstance(item, str) for item in roles_raw):
+    users_items: list[str] = []
+    for item in users_raw:
+        if not isinstance(item, str):
+            raise Refused("refusing: reply allowed_mentions.users must be a list of strings")
+        users_items.append(item)
+
+    roles_raw: script_intake.JsonValue = (
+        script_intake.optional_value(raw, "roles") if script_intake.has_field(raw, "roles") else []
+    )
+    if not isinstance(roles_raw, list):
         raise Refused("refusing: reply allowed_mentions.roles must be a list of strings")
-    replied_user = raw.get("replied_user", False)
-    if type(replied_user) is not bool:
+    roles_items: list[str] = []
+    for item in roles_raw:
+        if not isinstance(item, str):
+            raise Refused("refusing: reply allowed_mentions.roles must be a list of strings")
+        roles_items.append(item)
+
+    replied_user: script_intake.JsonValue = (
+        script_intake.optional_value(raw, "replied_user")
+        if script_intake.has_field(raw, "replied_user")
+        else False
+    )
+    if not isinstance(replied_user, bool):
         raise Refused("refusing: reply allowed_mentions.replied_user must be a boolean")
-    return tuple(parse_raw), tuple(users_raw), tuple(roles_raw), replied_user
+    return tuple(parse_items), tuple(users_items), tuple(roles_items), replied_user
 
 
 def parse_transcript(
-    data: Any,
+    data: script_intake.JsonValue,
     *,
-    forbidden_substrings: list[str] | None = None,
+    forbidden_substrings: Sequence[str] | None = None,
 ) -> JourneyTranscript:
-    forbidden = forbidden_substrings or []
-    if not isinstance(data, dict):
+    forbidden = tuple(forbidden_substrings or ())
+    if not isinstance(data, script_intake.JsonObject):
         raise Refused("refusing: transcript must be a JSON object")
-    if data.get("schema_version") != 1:
+    schema_version = script_intake.optional_value(data, "schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version != 1:
         raise Refused("refusing: transcript schema_version must be 1")
-    mode = data.get("mode")
-    if mode != "offline-replay":
+    mode = script_intake.optional_value(data, "mode")
+    if not isinstance(mode, str) or mode != "offline-replay":
         raise Refused("refusing: replay runner accepts only mode='offline-replay'")
-    build_sha = data.get("build_sha")
+    build_sha = script_intake.optional_value(data, "build_sha")
     if not isinstance(build_sha, str) or not SHA_RE.fullmatch(build_sha):
         raise Refused("refusing: transcript build_sha must be 40 lowercase hex characters")
-    guild_id = data.get("guild_id")
-    try:
-        fenced.guild_fence(guild_id)
-    except fenced.SmokeError as error:
-        raise Refused(str(error)) from None
-    app_id = data.get("application_id")
+    guild_id = _check_guild_fence(script_intake.optional_value(data, "guild_id"))
+    app_id = script_intake.optional_value(data, "application_id")
     if app_id != fenced.STAGING_APPLICATION_ID:
         raise Refused("refusing: application_id is not the TWO Staging application")
 
-    actor_raw = data.get("actor")
-    if not isinstance(actor_raw, dict):
+    actor_raw = script_intake.optional_value(data, "actor")
+    if not isinstance(actor_raw, script_intake.JsonObject):
         raise Refused("refusing: transcript actor must be an object")
-    alias = _require_safe_identifier(actor_raw.get("alias"), "transcript actor alias", forbidden)
-    role = _require_safe_identifier(actor_raw.get("role"), "transcript actor role", forbidden)
-    perms = actor_raw.get("permissions_bitmask")
-    if type(perms) is not int or perms < 0:
+    alias = _require_safe_identifier(
+        script_intake.optional_value(actor_raw, "alias"), "transcript actor alias", forbidden
+    )
+    role = _require_safe_identifier(
+        script_intake.optional_value(actor_raw, "role"), "transcript actor role", forbidden
+    )
+    perms = script_intake.optional_value(actor_raw, "permissions_bitmask")
+    if isinstance(perms, bool) or not isinstance(perms, int) or perms < 0:
         raise Refused("refusing: transcript actor permissions_bitmask must be a non-negative integer")
     actor = ActorProfile(alias=alias, role=role, permissions_bitmask=perms)
 
-    steps_raw = data.get("steps")
+    steps_raw = script_intake.optional_value(data, "steps")
     if not isinstance(steps_raw, list) or len(steps_raw) != 2:
         raise Refused("refusing: transcript must contain exactly two steps")
 
     steps: list[StepTrace] = []
     for raw_step in steps_raw:
-        if not isinstance(raw_step, dict):
+        if not isinstance(raw_step, script_intake.JsonObject):
             raise Refused("refusing: transcript step must be an object")
         step_id = _require_safe_identifier(
-            raw_step.get("step_id"), "transcript step_id", forbidden
+            script_intake.optional_value(raw_step, "step_id"), "transcript step_id", forbidden
         )
-        raw_command = raw_step.get("command")
+        raw_command = script_intake.optional_value(raw_step, "command")
         if not isinstance(raw_command, str) or _has_control_chars(raw_command):
             raise Refused("refusing: transcript command contains invalid or control characters")
         if _text_has_forbidden(raw_command, forbidden):
@@ -454,29 +850,42 @@ def parse_transcript(
             normalized_cmd
         ):
             raise Refused("refusing: transcript command is not a valid slash command name")
-        duration_ms = raw_step.get("duration_ms")
-        replies_raw = raw_step.get("replies")
-        if type(duration_ms) is not int or duration_ms < 0:
+        duration_ms = script_intake.optional_value(raw_step, "duration_ms")
+        replies_raw = script_intake.optional_value(raw_step, "replies")
+        if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms < 0:
             raise Refused("refusing: transcript duration_ms must be a non-negative integer")
         if not isinstance(replies_raw, list):
             raise Refused("refusing: transcript replies must be a list")
 
         replies: list[RecordedReply] = []
         for raw_reply in replies_raw:
-            if not isinstance(raw_reply, dict):
+            if not isinstance(raw_reply, script_intake.JsonObject):
                 raise Refused("refusing: each reply must be a JSON object")
-            ephemeral = raw_reply.get("ephemeral")
-            if type(ephemeral) is not bool:
+            ephemeral = script_intake.optional_value(raw_reply, "ephemeral")
+            if not isinstance(ephemeral, bool):
                 raise Refused("refusing: reply ephemeral must be a boolean")
             parse_list, users_list, roles_list, replied_user = _parse_allowed_mentions(
-                raw_reply.get("allowed_mentions")
+                script_intake.optional_value(raw_reply, "allowed_mentions")
             )
-            content = raw_reply.get("content", "")
+            content: script_intake.JsonValue = (
+                script_intake.optional_value(raw_reply, "content")
+                if script_intake.has_field(raw_reply, "content")
+                else ""
+            )
             if not isinstance(content, str):
                 raise Refused("refusing: reply content must be a string")
-            embeds = raw_reply.get("embeds", [])
-            if not isinstance(embeds, list) or any(not isinstance(e, dict) for e in embeds):
+            embeds_raw: script_intake.JsonValue = (
+                script_intake.optional_value(raw_reply, "embeds")
+                if script_intake.has_field(raw_reply, "embeds")
+                else []
+            )
+            if not isinstance(embeds_raw, list):
                 raise Refused("refusing: reply embeds must be a list of objects")
+            embeds: list[EmbedData] = []
+            for raw_embed in embeds_raw:
+                if not isinstance(raw_embed, script_intake.JsonObject):
+                    raise Refused("refusing: reply embeds must be a list of objects")
+                embeds.append(_parse_embed(raw_embed))
             replies.append(
                 RecordedReply(
                     ephemeral=ephemeral,
@@ -502,50 +911,33 @@ def parse_transcript(
         mode=mode,
         build_sha=build_sha,
         guild_id=guild_id,
-        application_id=app_id,
+        application_id=fenced.STAGING_APPLICATION_ID,
         actor=actor,
-        steps=tuple(steps),
+        steps=(steps[0], steps[1]),
     )
-
-
-def _collect_strings(value: Any, out: list[str]) -> None:
-    if isinstance(value, str):
-        out.append(value)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _collect_strings(item, out)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _collect_strings(item, out)
 
 
 def _reply_visible_text(reply: RecordedReply) -> list[str]:
     parts = [reply.content]
     for embed in reply.embeds:
-        for key in ("title", "description"):
-            value = embed.get(key)
-            if isinstance(value, str):
-                parts.append(value)
-        footer = embed.get("footer")
-        if isinstance(footer, dict):
-            value = footer.get("text")
-            if isinstance(value, str):
-                parts.append(value)
-        fields = embed.get("fields", [])
-        if isinstance(fields, list):
-            for field in fields:
-                if isinstance(field, dict):
-                    for key in ("name", "value"):
-                        value = field.get(key)
-                        if isinstance(value, str):
-                            parts.append(value)
+        if embed.title is not None:
+            parts.append(embed.title)
+        if embed.description is not None:
+            parts.append(embed.description)
+        if embed.footer is not None and embed.footer.text is not None:
+            parts.append(embed.footer.text)
+        for field in embed.fields:
+            if field.name is not None:
+                parts.append(field.name)
+            if field.value is not None:
+                parts.append(field.value)
     return parts
 
 
 def _reply_text_segments(reply: RecordedReply) -> list[str]:
     parts = [reply.content]
     for embed in reply.embeds:
-        _collect_strings(embed, parts)
+        parts.extend(embed.all_strings)
     return parts
 
 
@@ -553,7 +945,7 @@ def _has_usable_body(reply: RecordedReply) -> bool:
     return any(part.strip() for part in _reply_visible_text(reply))
 
 
-def _text_has_forbidden(text: str, forbidden_substrings: list[str]) -> bool:
+def _text_has_forbidden(text: str, forbidden_substrings: Sequence[str]) -> bool:
     if any(needle in text for needle in forbidden_substrings):
         return True
     if DISCORD_MENTION_RE.search(text) or SNOWFLAKE_SUBSTRING_RE.search(text):
@@ -563,15 +955,15 @@ def _text_has_forbidden(text: str, forbidden_substrings: list[str]) -> bool:
     return any(marker.search(text) for marker in check_run_record.SECRET_MARKERS)
 
 
-def _contains_forbidden(reply: RecordedReply, forbidden_substrings: list[str]) -> bool:
+def _contains_forbidden(reply: RecordedReply, forbidden_substrings: Sequence[str]) -> bool:
     combined = "\n".join(_reply_text_segments(reply))
     return _text_has_forbidden(combined, forbidden_substrings)
 
 
-def _valid_help_footer(footer_text: Any, footer_base: str) -> str | None:
+def _valid_help_footer(footer_text: str | None, footer_base: str) -> str | None:
     if footer_text == footer_base:
         return footer_base
-    if not isinstance(footer_text, str):
+    if footer_text is None:
         return None
     match = PAGED_FOOTER_RE.fullmatch(footer_text)
     if match is None:
@@ -582,68 +974,55 @@ def _valid_help_footer(footer_text: Any, footer_base: str) -> str | None:
     return None
 
 
-def _extract_help_commands(embed: dict[str, Any]) -> tuple[set[str], set[str]]:
+def _extract_help_commands(embed: EmbedData) -> tuple[set[str], set[str]]:
     everyone: set[str] = set()
     gated: set[str] = set()
-    fields = embed.get("fields", [])
-    if not isinstance(fields, list):
-        return everyone, gated
-    for field in fields:
-        if not isinstance(field, dict):
+    for field in embed.fields:
+        if field.value is None:
             continue
-        value = field.get("value")
-        if not isinstance(value, str):
-            continue
-        target = gated if value.startswith("Needs ") else everyone
-        for match in COMMAND_TOKEN_RE.finditer(value):
+        target = gated if field.value.startswith("Needs ") else everyone
+        for match in COMMAND_TOKEN_RE.finditer(field.value):
             target.add(match.group(1))
     return everyone, gated
 
 
-def _mapped_actor(journey_map: dict[str, Any]) -> ActorProfile:
+def _mapped_actor(journey_map: JourneyMap) -> ActorProfile:
     return ActorProfile(
         alias="mapped-member",
-        role=journey_map["actor"]["role"],
-        permissions_bitmask=journey_map["actor"]["permissions_bitmask"],
+        role=journey_map.actor.role,
+        permissions_bitmask=journey_map.actor.permissions_bitmask,
     )
 
 
 def _validate_help_embed(
-    embed: dict[str, Any],
-    journey_map: dict[str, Any],
+    embed: EmbedData,
+    journey_map: JourneyMap,
     inventory: dict[str, CommandSpec],
     mapped_actor: ActorProfile,
-    forbidden_substrings: list[str],
+    forbidden_substrings: Sequence[str],
 ) -> tuple[set[str], list[ViolationCode]]:
-    help_contract = journey_map["steps"][0]["expected_reply"]
-    brand = help_contract["embed_brand"]
+    help_contract = journey_map.help_step.expected_reply
+    brand = help_contract.embed_brand
     violations: list[ViolationCode] = []
 
-    footer_text = (
-        embed.get("footer", {}).get("text")
-        if isinstance(embed.get("footer"), dict)
-        else None
+    footer_text = embed.footer.text if embed.footer is not None else None
+    valid_footer = _valid_help_footer(footer_text, brand.footer_base)
+    expected_brand = ExpectedBrand(
+        color=brand.color,
+        footer_text=valid_footer or brand.footer_base,
+        icon_url=brand.icon_url,
     )
-    valid_footer = _valid_help_footer(footer_text, brand["footer_base"])
-    expected_brand = {
-        "color": brand["color"],
-        "footer_text": valid_footer or brand["footer_base"],
-        "icon_url": brand["icon_url"],
-    }
-    if valid_footer is None or embed_smoke.brand_fault(embed, expected_brand) is not None:
+    if valid_footer is None or _brand_fault(embed, expected_brand) is not None:
         violations.append(ViolationCode.HELP_BRAND_MISMATCH)
-    if embed.get("title") != brand["title"]:
+    if embed.title != brand.title:
         violations.append(ViolationCode.HELP_BRAND_MISMATCH)
-    description = embed.get("description")
-    if not isinstance(description, str) or any(
-        snippet not in description
-        for snippet in help_contract["required_description_substrings"]
+    if embed.description is None or any(
+        snippet not in embed.description
+        for snippet in help_contract.required_description_substrings
     ):
         violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
 
-    embed_strings: list[str] = []
-    _collect_strings(embed, embed_strings)
-    if _text_has_forbidden("\n".join(embed_strings), forbidden_substrings):
+    if _text_has_forbidden("\n".join(embed.all_strings), forbidden_substrings):
         violations.append(ViolationCode.FORBIDDEN_OUTPUT)
 
     listed_for_everyone, listed_gated = _extract_help_commands(embed)
@@ -686,7 +1065,7 @@ def _check_reply_envelope(
     *,
     expect_ephemeral: bool,
     expect_mentions_suppressed: bool,
-    forbidden_substrings: list[str],
+    forbidden_substrings: Sequence[str],
 ) -> tuple[RecordedReply | None, list[ViolationCode]]:
     violations: list[ViolationCode] = []
     if len(replies) == 0:
@@ -718,12 +1097,12 @@ def _safe_command_label(command: str, inventory: dict[str, CommandSpec]) -> str:
 
 
 def verify_journey(
-    journey_map: dict[str, Any],
+    journey_map: JourneyMap,
     inventory: dict[str, CommandSpec],
     transcript: JourneyTranscript,
 ) -> ReplayReport:
     started = time.monotonic()
-    forbidden_substrings = list(journey_map["forbidden_output"]["substrings"])
+    forbidden_substrings = journey_map.forbidden_substrings
     mapped_actor = _mapped_actor(journey_map)
     mapped_role = mapped_actor.role
     mapped_perms = mapped_actor.permissions_bitmask
@@ -732,10 +1111,10 @@ def verify_journey(
         and transcript.actor.permissions_bitmask == mapped_perms
     )
 
-    mapped_help_step = journey_map["steps"][0]
-    mapped_follow_step = journey_map["steps"][1]
-    help_contract = mapped_help_step["expected_reply"]
-    followup_contract = mapped_follow_step["expected_reply"]
+    mapped_help_step = journey_map.help_step
+    mapped_follow_step = journey_map.followup_step
+    help_contract = mapped_help_step.expected_reply
+    followup_contract = mapped_follow_step.expected_reply
     help_step, followup_step = transcript.steps
 
     help_violations: list[ViolationCode] = []
@@ -743,20 +1122,20 @@ def verify_journey(
     if not actor_matches:
         help_violations.append(ViolationCode.ACTOR_MISMATCH)
     if (
-        help_step.step_id != mapped_help_step["step_id"]
-        or help_step.command != mapped_help_step["command"]
+        help_step.step_id != mapped_help_step.step_id
+        or help_step.command != mapped_help_step.command
     ):
         help_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
     help_reply, env_violations = _check_reply_envelope(
         help_step.replies,
-        expect_ephemeral=help_contract["ephemeral"],
-        expect_mentions_suppressed=help_contract["mentions_suppressed"],
+        expect_ephemeral=help_contract.ephemeral,
+        expect_mentions_suppressed=help_contract.mentions_suppressed,
         forbidden_substrings=forbidden_substrings,
     )
     help_violations.extend(env_violations)
 
     if help_reply is not None and ViolationCode.EMPTY_RESPONSE not in help_violations:
-        for snippet in help_contract["required_content_substrings"]:
+        for snippet in help_contract.required_content_substrings:
             if snippet not in help_reply.content:
                 help_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
         if len(help_reply.embeds) != 1:
@@ -774,7 +1153,7 @@ def verify_journey(
     help_codes = _dedupe_codes(help_violations)
     help_cmd_label = _safe_command_label(help_step.command, inventory)
     help_outcome = StepOutcome(
-        step_id=mapped_help_step["step_id"],
+        step_id=mapped_help_step.step_id,
         command=help_cmd_label,
         result="pass" if not help_codes else "fail",
         reply_count=len(help_step.replies),
@@ -791,8 +1170,8 @@ def verify_journey(
     if not actor_matches:
         follow_violations.append(ViolationCode.ACTOR_MISMATCH)
     if (
-        followup_step.step_id != mapped_follow_step["step_id"]
-        or followup_step.command != mapped_follow_step["command"]
+        followup_step.step_id != mapped_follow_step.step_id
+        or followup_step.command != mapped_follow_step.command
     ):
         follow_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
 
@@ -802,28 +1181,28 @@ def verify_journey(
     else:
         if not actor_can_use(mapped_actor, spec):
             follow_violations.append(ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE)
-        if followup_step.command == mapped_help_step["command"]:
+        if followup_step.command == mapped_help_step.command:
             follow_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
         elif followup_step.command not in listed_for_everyone:
             follow_violations.append(ViolationCode.FOLLOWUP_NOT_LISTED_IN_HELP)
 
     follow_reply, follow_env_violations = _check_reply_envelope(
         followup_step.replies,
-        expect_ephemeral=followup_contract["ephemeral"],
-        expect_mentions_suppressed=followup_contract["mentions_suppressed"],
+        expect_ephemeral=followup_contract.ephemeral,
+        expect_mentions_suppressed=followup_contract.mentions_suppressed,
         forbidden_substrings=forbidden_substrings,
     )
     follow_violations.extend(follow_env_violations)
 
     if follow_reply is not None and ViolationCode.EMPTY_RESPONSE not in follow_violations:
-        for snippet in followup_contract["required_content_substrings"]:
+        for snippet in followup_contract.required_content_substrings:
             if snippet not in follow_reply.content:
                 follow_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
 
     follow_codes = _dedupe_codes(follow_violations)
     follow_cmd_label = _safe_command_label(followup_step.command, inventory)
     follow_outcome = StepOutcome(
-        step_id=mapped_follow_step["step_id"],
+        step_id=mapped_follow_step.step_id,
         command=follow_cmd_label,
         result="pass" if not follow_codes else "fail",
         reply_count=len(followup_step.replies),
@@ -852,36 +1231,108 @@ def verify_journey(
     )
 
 
+def _load_rust_payload_bundle(path: Path) -> RustPayloadBundle:
+    raw = _read_bounded_bytes(
+        path,
+        embed_smoke.PAYLOAD_CAP,
+        "refusing: payload file unreadable",
+        "refusing: payload file over the size cap",
+    )
+    try:
+        payloads = script_intake.parse_json(raw, max_depth=64)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise Refused("refusing: payload file is not valid bounded JSON") from None
+    if (
+        not isinstance(payloads, script_intake.JsonObject)
+        or script_intake.optional_value(payloads, "schema") != embed_smoke.SCHEMA
+    ):
+        raise Refused("refusing: payload schema is not " + embed_smoke.SCHEMA)
+
+    expected_obj = script_intake.optional_value(payloads, "expected")
+    embeds_obj = script_intake.optional_value(payloads, "embeds")
+    if not isinstance(expected_obj, script_intake.JsonObject) or not isinstance(
+        embeds_obj, script_intake.JsonObject
+    ):
+        raise Refused("refusing: payload carries no expectations or embeds")
+
+    expected_keys = set(script_intake.field_names(expected_obj))
+    embed_keys = set(script_intake.field_names(embeds_obj))
+    if expected_keys != embed_keys or embed_keys != set(embed_smoke.EMBED_KEYS):
+        raise Refused("refusing: payload does not match the required embed inventory")
+
+    expected_out: dict[str, ExpectedBrand] = {}
+    embeds_out: dict[str, EmbedData] = {}
+    for key in embed_smoke.EMBED_KEYS:
+        brand_raw = script_intake.optional_value(expected_obj, key)
+        if not isinstance(brand_raw, script_intake.JsonObject) or not script_intake.has_field(
+            brand_raw, "icon_url"
+        ):
+            raise Refused(f"refusing: payload expectations for {key} are incomplete")
+        color = script_intake.optional_value(brand_raw, "color")
+        footer_text = script_intake.optional_value(brand_raw, "footer_text")
+        icon_url = script_intake.optional_value(brand_raw, "icon_url")
+        if isinstance(color, bool) or not isinstance(color, int) or not (0 <= color <= 0xFFFFFF):
+            raise Refused(f"refusing: payload expected colour for {key} is not a Discord colour")
+        if not isinstance(footer_text, str) or not footer_text:
+            raise Refused(f"refusing: payload expected footer text for {key} is missing")
+        parsed_icon: str | None
+        if key in embed_smoke.TEXT_ONLY_FOOTER_KEYS:
+            if icon_url is not None:
+                raise Refused(f"refusing: payload footer for {key} must be text-only")
+            parsed_icon = None
+        else:
+            if not isinstance(icon_url, str) or not icon_url.startswith("https://"):
+                raise Refused(f"refusing: payload expected icon url for {key} is not https")
+            parsed_icon = icon_url
+
+        expected_brand = ExpectedBrand(
+            color=color,
+            footer_text=footer_text,
+            icon_url=parsed_icon,
+        )
+        embed_raw = script_intake.optional_value(embeds_obj, key)
+        if not isinstance(embed_raw, script_intake.JsonObject):
+            raise Refused(f"refusing: payload embed {key} already misses the brand")
+        embed = _parse_embed(embed_raw)
+        if _brand_fault(embed, expected_brand) is not None:
+            raise Refused(f"refusing: payload embed {key} already misses the brand")
+        if not embed.description:
+            raise Refused(f"refusing: payload embed {key} has no description")
+        expected_out[key] = expected_brand
+        embeds_out[key] = embed
+    return RustPayloadBundle(expected=expected_out, embeds=embeds_out)
+
+
 def verify_rust_payload_bundle(
     payload_path: Path,
-    journey_map: dict[str, Any],
+    journey_map: JourneyMap,
     inventory: dict[str, CommandSpec] | None = None,
 ) -> None:
-    try:
-        expected, embeds = embed_smoke.load_payloads(payload_path)
-    except embed_smoke.Refused as error:
-        raise Refused(str(error)) from None
+    bundle = _load_rust_payload_bundle(payload_path)
     resolved_inventory = inventory if inventory is not None else load_inventory()
-    help_contract = journey_map["steps"][0]["expected_reply"]
-    brand = help_contract["embed_brand"]
-    help_embed = embeds["help"]
-    help_expected = expected["help"]
-    if help_expected["color"] != brand["color"] or help_expected["icon_url"] != brand["icon_url"]:
+    help_contract = journey_map.help_step.expected_reply
+    brand = help_contract.embed_brand
+    help_embed = bundle.embeds["help"]
+    help_expected = bundle.expected["help"]
+    if help_expected.color != brand.color or help_expected.icon_url != brand.icon_url:
         raise Refused("refusing: Rust payload bundle brand expectations disagree with journey map")
-    if _valid_help_footer(help_expected["footer_text"], brand["footer_base"]) is None:
+    if _valid_help_footer(help_expected.footer_text, brand.footer_base) is None:
         raise Refused("refusing: Rust payload bundle help footer disagrees with journey map")
-    if help_embed.get("title") != brand["title"]:
+    if help_embed.title != brand.title:
         raise Refused("refusing: Rust payload bundle help title disagrees with journey map")
-    description = help_embed.get("description")
-    if not isinstance(description, str) or any(
-        snippet not in description for snippet in help_contract["required_description_substrings"]
+    if help_embed.description is None or any(
+        snippet not in help_embed.description
+        for snippet in help_contract.required_description_substrings
     ):
         raise Refused("refusing: Rust payload bundle help description disagrees with journey map")
 
     mapped_actor = _mapped_actor(journey_map)
-    forbidden = list(journey_map["forbidden_output"]["substrings"])
     listed_for_everyone, violations = _validate_help_embed(
-        help_embed, journey_map, resolved_inventory, mapped_actor, forbidden
+        help_embed,
+        journey_map,
+        resolved_inventory,
+        mapped_actor,
+        journey_map.forbidden_substrings,
     )
     if ViolationCode.FORBIDDEN_OUTPUT in violations:
         raise Refused("refusing: Rust payload bundle help embed contains forbidden output")
@@ -893,15 +1344,19 @@ def verify_rust_payload_bundle(
         raise Refused(
             "refusing: Rust payload bundle help embed lists command unavailable to mapped member"
         )
-    if help_contract["lists_followup_command"] not in listed_for_everyone:
+    if help_contract.lists_followup_command not in listed_for_everyone:
         raise Refused("refusing: Rust payload bundle help embed does not list follow-up command")
     if violations:
         raise Refused("refusing: Rust payload bundle help embed failed journey contract")
 
 
-def _assert_redacted_evidence(evidence: dict[str, Any], forbidden_substrings: list[str]) -> None:
-    scrubbed = dict(evidence)
-    scrubbed.pop("build_sha", None)
+def _assert_redacted_evidence(
+    evidence: ReplayEvidenceRecord,
+    forbidden_substrings: Sequence[str],
+) -> None:
+    scrubbed: dict[str, object] = {
+        key: value for key, value in evidence.items() if key != "build_sha"
+    }
     serialized = json.dumps(scrubbed, sort_keys=True)
     if _text_has_forbidden(serialized, forbidden_substrings):
         raise Refused("refusing: redacted evidence failed public-safety scan")
@@ -937,12 +1392,12 @@ def _execute_replay(
     inventory_path: Path = INVENTORY_PATH,
     publish_set_path: Path = PUBLISH_SET_PATH,
     rust_payloads_path: Path | None = None,
-) -> tuple[ReplayReport, list[str]]:
+) -> tuple[ReplayReport, tuple[str, ...]]:
     started = time.monotonic()
-    forbidden: list[str] = []
+    forbidden: tuple[str, ...] = ()
     try:
         journey_map = load_journey_map(map_path)
-        forbidden = list(journey_map["forbidden_output"]["substrings"])
+        forbidden = journey_map.forbidden_substrings
         inventory = load_inventory(inventory_path, publish_set_path)
         raw_transcript = _read_bounded_json(transcript_path, "transcript")
         transcript = parse_transcript(raw_transcript, forbidden_substrings=forbidden)
@@ -1010,7 +1465,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="optional output path for the redacted evidence JSON",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv, namespace=_CliArgs())
 
     report, forbidden = _execute_replay(
         transcript_path=args.transcript,

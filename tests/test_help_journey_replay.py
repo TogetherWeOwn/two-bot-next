@@ -1,28 +1,139 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import io
 import json
+from pathlib import Path
+import subprocess
 import sys
 import tempfile
+from typing import TypeAlias
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
-from pathlib import Path
 from unittest import mock
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-HELP_VERIFICATION_DIR = ROOT / "verification" / "help"
-if str(HELP_VERIFICATION_DIR) not in sys.path:
-    sys.path.insert(0, str(HELP_VERIFICATION_DIR))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-import replay  # noqa: E402
+import script_intake  # noqa: E402
 import staging_automation_read_smoke as fenced  # noqa: E402
 import staging_help_embed_smoke as embed_smoke  # noqa: E402
-import test_staging_help_embed_smoke as embed_smoke_tests  # noqa: E402
+from verification.help import replay  # noqa: E402
+
+MutableJson: TypeAlias = (
+    None | bool | int | float | str | list["MutableJson"] | dict[str, "MutableJson"]
+)
+MutableJsonObject: TypeAlias = dict[str, MutableJson]
+
+EXPECTED_FOOTER_BASE = "Together We Own"
+EXPECTED_ICON_URL = (
+    "https://imagedelivery.net/cNVnKlHCCMxI9vqDkwBbUQ/"
+    "two-icon1-dark512-4469ca165f03/public"
+)
+RUST_ROW_CONTRACTS: dict[str, tuple[int, str, bool, str]] = {
+    "help": (0xFF9C36, "Help · Page 1 of 2", True, "Example discovery"),
+    "help_topic": (0xFF9C36, "Help", True, "Example topic"),
+    "help_warn": (0xF2C14E, "Help", True, "Example expired page"),
+    "help_error": (0xFF7A6B, "Help", True, "Example build failure"),
+    "announcement": (0xFF9C36, "Announcements", True, "Example announcement"),
+    "echo": (0x9D6AFF, "Echo", True, "Example Echo"),
+    "rsvp_ok": (0x5FD39A, "Events", False, "Example RSVP saved"),
+    "rsvp_error": (0xFF7A6B, "Events", False, "Example RSVP failed"),
+    "voice_ok": (0x5FD39A, "Voice", False, "Example room updated"),
+    "voice_warn": (0xF2C14E, "Voice", False, "Example room still updating"),
+    "voice_error": (0xFF7A6B, "Voice", False, "Example room update failed"),
+}
+
+
+def _to_mutable(value: script_intake.JsonValue) -> MutableJson:
+    if isinstance(value, script_intake.JsonObject):
+        return {
+            key: _to_mutable(script_intake.optional_value(value, key))
+            for key in script_intake.field_names(value)
+        }
+    if isinstance(value, list):
+        return [_to_mutable(item) for item in value]
+    return value
+
+
+def _obj(value: MutableJson) -> MutableJsonObject:
+    if not isinstance(value, dict):
+        raise AssertionError(f"expected JSON object, got {type(value).__name__}")
+    return value
+
+
+def _lst(value: MutableJson) -> list[MutableJson]:
+    if not isinstance(value, list):
+        raise AssertionError(f"expected JSON list, got {type(value).__name__}")
+    return value
+
+
+def _parse_evidence(raw_text: str) -> replay.ReplayEvidenceRecord:
+    root = script_intake.expect_object(script_intake.parse_json(raw_text), label="evidence")
+    steps_raw = script_intake.require_list(root, "steps", label="evidence")
+    steps: list[replay.StepEvidenceRecord] = []
+    for index, item in enumerate(steps_raw):
+        step_obj = script_intake.expect_object(item, label=f"evidence.steps[{index}]")
+        step: replay.StepEvidenceRecord = {
+            "step_id": script_intake.require_str(step_obj, "step_id", label=f"evidence.steps[{index}]"),
+            "command": script_intake.require_str(step_obj, "command", label=f"evidence.steps[{index}]"),
+            "result": script_intake.require_str(step_obj, "result", label=f"evidence.steps[{index}]"),
+            "reply_count": script_intake.require_int(
+                step_obj, "reply_count", label=f"evidence.steps[{index}]"
+            ),
+            "duration_ms": script_intake.require_int(
+                step_obj, "duration_ms", label=f"evidence.steps[{index}]"
+            ),
+            "detail": script_intake.require_str(step_obj, "detail", label=f"evidence.steps[{index}]"),
+        }
+        if script_intake.has_field(step_obj, "violations"):
+            raw_violations = script_intake.require_list(
+                step_obj, "violations", label=f"evidence.steps[{index}]"
+            )
+            violations: list[str] = []
+            for code in raw_violations:
+                if not isinstance(code, str):
+                    raise AssertionError("evidence violation code must be a string")
+                violations.append(code)
+            step["violations"] = violations
+        steps.append(step)
+
+    unverified_raw = script_intake.require_list(root, "unverified", label="evidence")
+    unverified: list[str] = []
+    for item in unverified_raw:
+        if not isinstance(item, str):
+            raise AssertionError("evidence unverified entry must be a string")
+        unverified.append(item)
+
+    evidence: replay.ReplayEvidenceRecord = {
+        "schema": script_intake.require_str(root, "schema", label="evidence"),
+        "mode": script_intake.require_str(root, "mode", label="evidence"),
+        "mock": script_intake.require_bool(root, "mock", label="evidence"),
+        "build_sha": script_intake.require_str(root, "build_sha", label="evidence"),
+        "guild_scope": script_intake.require_str(root, "guild_scope", label="evidence"),
+        "actor_role": script_intake.require_str(root, "actor_role", label="evidence"),
+        "verdict": script_intake.require_str(root, "verdict", label="evidence"),
+        "steps": steps,
+        "total_duration_ms": script_intake.require_int(root, "total_duration_ms", label="evidence"),
+        "unverified": unverified,
+    }
+    refusal = script_intake.optional_str(root, "refusal", label="evidence")
+    if refusal is not None:
+        evidence["refusal"] = refusal
+    return evidence
 
 
 class HelpJourneyReplayTests(unittest.TestCase):
+    dir: Path
+    evidence_path: Path
+    base_transcript: MutableJsonObject
+    base_map: MutableJsonObject
+
     def setUp(self) -> None:
         guard = mock.patch.object(
             urllib.request.OpenerDirector,
@@ -35,15 +146,64 @@ class HelpJourneyReplayTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.evidence_path = self.dir / "evidence.json"
-        self.base_transcript = json.loads(
-            replay.DEFAULT_TRANSCRIPT_PATH.read_text(encoding="utf-8")
+        self.base_transcript = _obj(
+            _to_mutable(
+                script_intake.parse_json(
+                    replay.DEFAULT_TRANSCRIPT_PATH.read_text(encoding="utf-8")
+                )
+            )
         )
-        self.base_map = json.loads(replay.DEFAULT_MAP_PATH.read_text(encoding="utf-8"))
+        self.base_map = _obj(
+            _to_mutable(
+                script_intake.parse_json(replay.DEFAULT_MAP_PATH.read_text(encoding="utf-8"))
+            )
+        )
+
+    def _actor(self, data: MutableJsonObject) -> MutableJsonObject:
+        return _obj(data["actor"])
+
+    def _step(self, data: MutableJsonObject, index: int) -> MutableJsonObject:
+        return _obj(_lst(data["steps"])[index])
+
+    def _reply(
+        self, data: MutableJsonObject, step_index: int, reply_index: int = 0
+    ) -> MutableJsonObject:
+        return _obj(_lst(self._step(data, step_index)["replies"])[reply_index])
+
+    def _help_embed(self, data: MutableJsonObject) -> MutableJsonObject:
+        return _obj(_lst(self._reply(data, 0)["embeds"])[0])
+
+    def _help_field(self, data: MutableJsonObject, index: int = 0) -> MutableJsonObject:
+        return _obj(_lst(self._help_embed(data)["fields"])[index])
+
+    def _step_violations(self, evidence: replay.ReplayEvidenceRecord, index: int) -> list[str]:
+        return evidence["steps"][index].get("violations", [])
 
     def write_json(self, name: str, payload: object) -> Path:
         path = self.dir / name
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
+
+    def assert_embed_smoke_accepts(self, payload_path: Path) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import sys; "
+                    "sys.path.insert(0, sys.argv[1]); "
+                    "import staging_help_embed_smoke as s; "
+                    "s.load_payloads(sys.argv[2])"
+                ),
+                str(ROOT / "scripts"),
+                str(payload_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
 
     def run_cli(
         self,
@@ -52,7 +212,7 @@ class HelpJourneyReplayTests(unittest.TestCase):
         raw_text: str | None = None,
         rust_payloads: Path | None = None,
         map_path: Path | None = None,
-    ) -> tuple[int, str, dict]:
+    ) -> tuple[int, str, replay.ReplayEvidenceRecord]:
         transcript_path = self.dir / "transcript.json"
         if raw_text is not None:
             transcript_path.write_text(raw_text, encoding="utf-8")
@@ -72,20 +232,37 @@ class HelpJourneyReplayTests(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(out):
             code = replay.main(argv)
-        evidence = json.loads(self.evidence_path.read_text(encoding="utf-8"))
+        evidence = _parse_evidence(self.evidence_path.read_text(encoding="utf-8"))
         return code, out.getvalue(), evidence
 
-    def valid_rust_bundle(self) -> dict:
-        bundle = embed_smoke_tests.payloads()
-        bundle["embeds"]["help"]["description"] = (
+    def valid_rust_bundle(self) -> MutableJsonObject:
+        expected: MutableJsonObject = {}
+        embeds: MutableJsonObject = {}
+        for key, (color, surface, has_icon, description) in RUST_ROW_CONTRACTS.items():
+            text = f"{EXPECTED_FOOTER_BASE} · {surface}"
+            icon: str | None = EXPECTED_ICON_URL if has_icon else None
+            expected[key] = {"color": color, "footer_text": text, "icon_url": icon}
+            footer: MutableJsonObject = {"text": text}
+            if has_icon:
+                footer["icon_url"] = EXPECTED_ICON_URL
+            embeds[key] = {
+                "type": "rich",
+                "description": description,
+                "color": color,
+                "footer": footer,
+            }
+        for key in ("help", "help_topic"):
+            _obj(embeds[key])["title"] = "Together We Own help"
+        help_embed = _obj(embeds["help"])
+        help_embed["description"] = (
             "**Server commands** (100 live)\n"
             "This is the last confirmed command list. Your picker hides gated commands you cannot use.\n\n"
             "**Check your progress** · Run `/rank` to see your XP, level, and server rank."
         )
-        bundle["embeds"]["help"]["fields"] = [
+        help_embed["fields"] = [
             {"name": "Leveling", "value": "/rank · /leaderboard"},
         ]
-        return bundle
+        return {"schema": embed_smoke.SCHEMA, "expected": expected, "embeds": embeds}
 
     def test_happy_path_member_help_and_rank_passes(self) -> None:
         code, out, evidence = self.run_cli()
@@ -104,7 +281,7 @@ class HelpJourneyReplayTests(unittest.TestCase):
 
     def test_legitimate_display_name_with_bot_word_passes(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["steps"][1]["replies"][0]["content"] = (
+        self._reply(data, 1)["content"] = (
             "**Bot Helper**\n"
             "Level **5** · Rank **#1** of **1**\n"
             "XP **1,500** · 350/475 this level · **125** to level 6"
@@ -115,9 +292,7 @@ class HelpJourneyReplayTests(unittest.TestCase):
 
     def test_multipage_help_footer_is_accepted(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["steps"][0]["replies"][0]["embeds"][0]["footer"]["text"] = (
-            "Together We Own · Help · Page 1 of 3"
-        )
+        _obj(self._help_embed(data)["footer"])["text"] = "Together We Own · Help · Page 1 of 3"
         code, _, evidence = self.run_cli(data)
         self.assertEqual(0, code)
         self.assertEqual("PASS", evidence["verdict"])
@@ -126,22 +301,22 @@ class HelpJourneyReplayTests(unittest.TestCase):
         for bits in (8, 32):
             with self.subTest(permissions_bitmask=bits):
                 data = copy.deepcopy(self.base_transcript)
-                data["actor"]["permissions_bitmask"] = bits
+                self._actor(data)["permissions_bitmask"] = bits
                 code, _, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertEqual("FAIL", evidence["verdict"])
                 self.assertIn(
                     replay.ViolationCode.ACTOR_MISMATCH.value,
-                    evidence["steps"][0]["violations"],
+                    self._step_violations(evidence, 0),
                 )
                 self.assertIn(
                     replay.ViolationCode.ACTOR_MISMATCH.value,
-                    evidence["steps"][1]["violations"],
+                    self._step_violations(evidence, 1),
                 )
 
     def test_negative_wrong_actor_role_fails_without_echoing_transcript_role(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["actor"]["role"] = "moderator"
+        self._actor(data)["role"] = "moderator"
         code, out, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertEqual("FAIL", evidence["verdict"])
@@ -150,129 +325,129 @@ class HelpJourneyReplayTests(unittest.TestCase):
         self.assertNotIn("moderator", json.dumps(evidence))
         self.assertIn(
             replay.ViolationCode.ACTOR_MISMATCH.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
 
     def test_negative_staff_command_with_admin_permissions_fails(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["actor"]["permissions_bitmask"] = 8
-        data["steps"][1]["command"] = "ban"
+        self._actor(data)["permissions_bitmask"] = 8
+        self._step(data, 1)["command"] = "ban"
         code, _, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertEqual("FAIL", evidence["verdict"])
         self.assertIn(
             replay.ViolationCode.ACTOR_MISMATCH.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
         self.assertIn(
             replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
         self.assertIn(
             replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
 
     def test_negative_wrong_listed_followup_command_only_fails(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["steps"][1]["command"] = "leaderboard"
+        self._step(data, 1)["command"] = "leaderboard"
         code, _, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertEqual("FAIL", evidence["verdict"])
         self.assertIn(
             replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
 
     def test_negative_wrong_mapped_step_ids_fail_without_echoing_transcript_ids(self) -> None:
         for index, bad_id in ((0, "wrong_help_step"), (1, "wrong_followup_step")):
             with self.subTest(index=index):
                 data = copy.deepcopy(self.base_transcript)
-                data["steps"][index]["step_id"] = bad_id
+                self._step(data, index)["step_id"] = bad_id
                 code, out, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertEqual("FAIL", evidence["verdict"])
                 self.assertIn(
                     replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
-                    evidence["steps"][index]["violations"],
+                    self._step_violations(evidence, index),
                 )
                 self.assertNotIn(bad_id, out)
                 self.assertNotIn(bad_id, json.dumps(evidence))
 
     def test_negative_missing_response_on_help_fails(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["steps"][0]["replies"] = []
+        self._step(data, 0)["replies"] = []
         code, _, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertEqual("FAIL", evidence["verdict"])
         self.assertEqual(0, evidence["steps"][0]["reply_count"])
         self.assertIn(
             replay.ViolationCode.MISSING_RESPONSE.value,
-            evidence["steps"][0]["violations"],
+            self._step_violations(evidence, 0),
         )
 
     def test_negative_missing_response_on_followup_fails(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["steps"][1]["replies"] = []
+        self._step(data, 1)["replies"] = []
         code, _, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertEqual("FAIL", evidence["verdict"])
         self.assertEqual(0, evidence["steps"][1]["reply_count"])
         self.assertIn(
             replay.ViolationCode.MISSING_RESPONSE.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
 
     def test_negative_duplicate_response_on_help_fails(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        first = data["steps"][0]["replies"][0]
-        data["steps"][0]["replies"] = [first, copy.deepcopy(first)]
+        first = self._reply(data, 0)
+        self._step(data, 0)["replies"] = [first, copy.deepcopy(first)]
         code, _, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertEqual("FAIL", evidence["verdict"])
         self.assertEqual(2, evidence["steps"][0]["reply_count"])
         self.assertIn(
             replay.ViolationCode.DUPLICATE_RESPONSE.value,
-            evidence["steps"][0]["violations"],
+            self._step_violations(evidence, 0),
         )
 
     def test_negative_duplicate_response_on_followup_fails(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        first = data["steps"][1]["replies"][0]
-        data["steps"][1]["replies"] = [first, copy.deepcopy(first)]
+        first = self._reply(data, 1)
+        self._step(data, 1)["replies"] = [first, copy.deepcopy(first)]
         code, _, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertEqual("FAIL", evidence["verdict"])
         self.assertEqual(2, evidence["steps"][1]["reply_count"])
         self.assertIn(
             replay.ViolationCode.DUPLICATE_RESPONSE.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
 
     def test_negative_admin_only_commands_unavailable_to_member_fail(self) -> None:
         for command in ("ban", "command", "welcome-preview", "attendance"):
             with self.subTest(command=command):
                 data = copy.deepcopy(self.base_transcript)
-                data["steps"][1]["command"] = command
+                self._step(data, 1)["command"] = command
                 code, _, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertEqual("FAIL", evidence["verdict"])
                 self.assertIn(
                     replay.ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE.value,
-                    evidence["steps"][1]["violations"],
+                    self._step_violations(evidence, 1),
                 )
 
     def test_negative_unpublished_or_unmapped_commands_fail(self) -> None:
         for command in ("templateassistant", "nonexistent-command"):
             with self.subTest(command=command):
                 data = copy.deepcopy(self.base_transcript)
-                data["steps"][1]["command"] = command
+                self._step(data, 1)["command"] = command
                 code, out, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertEqual("FAIL", evidence["verdict"])
                 self.assertIn(
                     replay.ViolationCode.COMMAND_NOT_PUBLISHED.value,
-                    evidence["steps"][1]["violations"],
+                    self._step_violations(evidence, 1),
                 )
                 if command == "nonexistent-command":
                     self.assertNotIn(command, out)
@@ -280,13 +455,13 @@ class HelpJourneyReplayTests(unittest.TestCase):
 
     def test_negative_followup_not_listed_in_help_fails(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["steps"][0]["replies"][0]["embeds"][0]["fields"][0]["value"] = "/leaderboard"
+        self._help_field(data)["value"] = "/leaderboard"
         code, _, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertEqual("FAIL", evidence["verdict"])
         self.assertIn(
             replay.ViolationCode.FOLLOWUP_NOT_LISTED_IN_HELP.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
 
     def test_negative_help_listing_unavailable_or_unpublished_command_fails(self) -> None:
@@ -302,33 +477,33 @@ class HelpJourneyReplayTests(unittest.TestCase):
         for label, field_value, expected_code in cases:
             with self.subTest(case=label):
                 data = copy.deepcopy(self.base_transcript)
-                data["steps"][0]["replies"][0]["embeds"][0]["fields"][0]["value"] = field_value
+                self._help_field(data)["value"] = field_value
                 code, _, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertEqual("FAIL", evidence["verdict"])
-                self.assertIn(expected_code.value, evidence["steps"][0]["violations"])
+                self.assertIn(expected_code.value, self._step_violations(evidence, 0))
 
     def test_negative_wrong_rank_result_and_reply_envelope_fail(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["steps"][1]["replies"][0]["content"] = "Unexpected non-rank reply"
+        self._reply(data, 1)["content"] = "Unexpected non-rank reply"
         code, _, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertIn(
             replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
 
         non_ephemeral = copy.deepcopy(self.base_transcript)
-        non_ephemeral["steps"][0]["replies"][0]["ephemeral"] = False
+        self._reply(non_ephemeral, 0)["ephemeral"] = False
         code, _, evidence = self.run_cli(non_ephemeral)
         self.assertEqual(1, code)
         self.assertIn(
             replay.ViolationCode.REPLY_SHAPE_MISMATCH.value,
-            evidence["steps"][0]["violations"],
+            self._step_violations(evidence, 0),
         )
 
     def test_negative_targeted_allowed_mentions_fail(self) -> None:
-        cases = {
+        cases: dict[str, MutableJsonObject] = {
             "parse users": {"parse": ["users"]},
             "explicit users": {"parse": [], "users": ["1555111222333444555"]},
             "explicit roles": {"parse": [], "roles": ["1555111222333444556"]},
@@ -337,44 +512,52 @@ class HelpJourneyReplayTests(unittest.TestCase):
         for label, mentions in cases.items():
             with self.subTest(case=label):
                 data = copy.deepcopy(self.base_transcript)
-                data["steps"][1]["replies"][0]["allowed_mentions"] = mentions
+                self._reply(data, 1)["allowed_mentions"] = mentions
                 code, _, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertIn(
                     replay.ViolationCode.FORBIDDEN_OUTPUT.value,
-                    evidence["steps"][1]["violations"],
+                    self._step_violations(evidence, 1),
                 )
 
     def test_negative_help_brand_mismatch_fails(self) -> None:
-        mutations = {
-            "wrong color": lambda e: e.__setitem__("color", 0x123456),
-            "wrong icon url": lambda e: e["footer"].__setitem__(
-                "icon_url", "https://example.invalid/wrong.png"
-            ),
-            "invalid page footer": lambda e: e["footer"].__setitem__(
-                "text", "Together We Own · Help · Page 2 of 2"
-            ),
-            "unexpected author": lambda e: e.__setitem__("author", {"name": "unexpected"}),
+        def wrong_color(embed: MutableJsonObject) -> None:
+            embed["color"] = 0x123456
+
+        def wrong_icon(embed: MutableJsonObject) -> None:
+            _obj(embed["footer"])["icon_url"] = "https://example.invalid/wrong.png"
+
+        def invalid_page_footer(embed: MutableJsonObject) -> None:
+            _obj(embed["footer"])["text"] = "Together We Own · Help · Page 2 of 2"
+
+        def unexpected_author(embed: MutableJsonObject) -> None:
+            embed["author"] = {"name": "unexpected"}
+
+        mutations: dict[str, Callable[[MutableJsonObject], None]] = {
+            "wrong color": wrong_color,
+            "wrong icon url": wrong_icon,
+            "invalid page footer": invalid_page_footer,
+            "unexpected author": unexpected_author,
         }
         for label, mutate in mutations.items():
             with self.subTest(case=label):
                 data = copy.deepcopy(self.base_transcript)
-                mutate(data["steps"][0]["replies"][0]["embeds"][0])
+                mutate(self._help_embed(data))
                 code, _, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertIn(
                     replay.ViolationCode.HELP_BRAND_MISMATCH.value,
-                    evidence["steps"][0]["violations"],
+                    self._step_violations(evidence, 0),
                 )
 
     def test_negative_empty_reply_fails(self) -> None:
         data = copy.deepcopy(self.base_transcript)
-        data["steps"][1]["replies"][0]["content"] = "   \n  "
+        self._reply(data, 1)["content"] = "   \n  "
         code, _, evidence = self.run_cli(data)
         self.assertEqual(1, code)
         self.assertIn(
             replay.ViolationCode.EMPTY_RESPONSE.value,
-            evidence["steps"][1]["violations"],
+            self._step_violations(evidence, 1),
         )
 
     def test_negative_forbidden_output_fails_without_echoing_sentinel(self) -> None:
@@ -398,12 +581,16 @@ class HelpJourneyReplayTests(unittest.TestCase):
         for label, bad_text in cases.items():
             with self.subTest(case=label):
                 data = copy.deepcopy(self.base_transcript)
-                data["steps"][1]["replies"][0]["content"] += "\n" + bad_text
+                reply = self._reply(data, 1)
+                existing_content = reply["content"]
+                self.assertIsInstance(existing_content, str)
+                if isinstance(existing_content, str):
+                    reply["content"] = existing_content + "\n" + bad_text
                 code, out, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertIn(
                     replay.ViolationCode.FORBIDDEN_OUTPUT.value,
-                    evidence["steps"][1]["violations"],
+                    self._step_violations(evidence, 1),
                 )
                 for sentinel in (
                     blocked_sentinel,
@@ -425,36 +612,47 @@ class HelpJourneyReplayTests(unittest.TestCase):
         ):
             with self.subTest(case=label):
                 data = copy.deepcopy(self.base_transcript)
-                data["steps"][0]["replies"][0]["embeds"][0]["fields"][0]["value"] = field_value
+                self._help_field(data)["value"] = field_value
                 code, out, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertEqual("FAIL", evidence["verdict"])
                 self.assertIn(
                     replay.ViolationCode.FORBIDDEN_OUTPUT.value,
-                    evidence["steps"][0]["violations"],
+                    self._step_violations(evidence, 0),
                 )
                 self.assertNotIn("1555111222333444555", out)
                 self.assertNotIn("1555111222333444555", json.dumps(evidence))
 
     def test_negative_forbidden_text_in_embed_metadata_is_detected(self) -> None:
         blocked_sentinel = "RAW_SECRET_SENTINEL_never_echo_42"
-        mutations = {
-            "embed url": lambda e: e.__setitem__("url", f"https://example.invalid/{blocked_sentinel}"),
-            "embed author": lambda e: e.__setitem__("author", {"name": blocked_sentinel}),
-            "embed image": lambda e: e.__setitem__(
-                "image", {"url": f"https://example.invalid/{blocked_sentinel}.png"}
-            ),
-            "embed provider": lambda e: e.__setitem__("provider", {"name": blocked_sentinel}),
+
+        def set_url(embed: MutableJsonObject) -> None:
+            embed["url"] = f"https://example.invalid/{blocked_sentinel}"
+
+        def set_author(embed: MutableJsonObject) -> None:
+            embed["author"] = {"name": blocked_sentinel}
+
+        def set_image(embed: MutableJsonObject) -> None:
+            embed["image"] = {"url": f"https://example.invalid/{blocked_sentinel}.png"}
+
+        def set_provider(embed: MutableJsonObject) -> None:
+            embed["provider"] = {"name": blocked_sentinel}
+
+        mutations: dict[str, Callable[[MutableJsonObject], None]] = {
+            "embed url": set_url,
+            "embed author": set_author,
+            "embed image": set_image,
+            "embed provider": set_provider,
         }
         for label, mutate in mutations.items():
             with self.subTest(case=label):
                 data = copy.deepcopy(self.base_transcript)
-                mutate(data["steps"][0]["replies"][0]["embeds"][0])
+                mutate(self._help_embed(data))
                 code, out, evidence = self.run_cli(data)
                 self.assertEqual(1, code)
                 self.assertIn(
                     replay.ViolationCode.FORBIDDEN_OUTPUT.value,
-                    evidence["steps"][0]["violations"],
+                    self._step_violations(evidence, 0),
                 )
                 self.assertNotIn(blocked_sentinel, out)
                 self.assertNotIn(blocked_sentinel, json.dumps(evidence))
@@ -462,26 +660,41 @@ class HelpJourneyReplayTests(unittest.TestCase):
     def test_fences_refuse_live_guild_snowflakes_control_chars_and_invalid_inputs(self) -> None:
         member_snowflake = "123456789012345678"
         prefix_sentinel = "gh" + "p_SyntheticPayloadNeverEcho42"
-        cases = {
-            "live guild": lambda d: d.__setitem__("guild_id", fenced.LIVE_GUILD_ID),
-            "other guild": lambda d: d.__setitem__("guild_id", "9999999999999999999"),
-            "wrong app": lambda d: d.__setitem__("application_id", "1111111111111111111"),
-            "bad sha": lambda d: d.__setitem__("build_sha", "not-a-sha"),
-            "non-offline mode": lambda d: d.__setitem__("mode", "live-staging"),
-            "numeric member id alias": lambda d: d["actor"].__setitem__("alias", member_snowflake),
-            "embedded snowflake alias": lambda d: d["actor"].__setitem__(
-                "alias", f"member-{member_snowflake}"
-            ),
-            "snowflake role": lambda d: d["actor"].__setitem__("role", member_snowflake),
-            "snowflake step_id": lambda d: d["steps"][0].__setitem__("step_id", member_snowflake),
-            "newline in step_id": lambda d: d["steps"][0].__setitem__(
-                "step_id", "invoke_help\nVERDICT PASS"
-            ),
-            "ansi control in command": lambda d: d["steps"][1].__setitem__(
-                "command", "rank\x1b[31m"
-            ),
-            "sentinel in step_id": lambda d: d["steps"][0].__setitem__("step_id", prefix_sentinel),
-            "sentinel in command": lambda d: d["steps"][1].__setitem__("command", prefix_sentinel),
+
+        def set_top(key: str, value: MutableJson) -> Callable[[MutableJsonObject], None]:
+            def mutate(d: MutableJsonObject) -> None:
+                d[key] = value
+
+            return mutate
+
+        def set_actor(key: str, value: MutableJson) -> Callable[[MutableJsonObject], None]:
+            def mutate(d: MutableJsonObject) -> None:
+                self._actor(d)[key] = value
+
+            return mutate
+
+        def set_step(
+            index: int, key: str, value: MutableJson
+        ) -> Callable[[MutableJsonObject], None]:
+            def mutate(d: MutableJsonObject) -> None:
+                self._step(d, index)[key] = value
+
+            return mutate
+
+        cases: dict[str, Callable[[MutableJsonObject], None]] = {
+            "live guild": set_top("guild_id", fenced.LIVE_GUILD_ID),
+            "other guild": set_top("guild_id", "9999999999999999999"),
+            "wrong app": set_top("application_id", "1111111111111111111"),
+            "bad sha": set_top("build_sha", "not-a-sha"),
+            "non-offline mode": set_top("mode", "live-staging"),
+            "numeric member id alias": set_actor("alias", member_snowflake),
+            "embedded snowflake alias": set_actor("alias", f"member-{member_snowflake}"),
+            "snowflake role": set_actor("role", member_snowflake),
+            "snowflake step_id": set_step(0, "step_id", member_snowflake),
+            "newline in step_id": set_step(0, "step_id", "invoke_help\nVERDICT PASS"),
+            "ansi control in command": set_step(1, "command", "rank\x1b[31m"),
+            "sentinel in step_id": set_step(0, "step_id", prefix_sentinel),
+            "sentinel in command": set_step(1, "command", prefix_sentinel),
         }
         for label, mutate in cases.items():
             with self.subTest(case=label):
@@ -513,18 +726,27 @@ class HelpJourneyReplayTests(unittest.TestCase):
         )
 
     def test_malformed_journey_map_refuses_without_traceback(self) -> None:
-        cases = {
-            "missing forbidden_output": lambda m: m.pop("forbidden_output"),
-            "missing actor": lambda m: m.pop("actor"),
-            "bad brand color": lambda m: m["steps"][0]["expected_reply"]["embed_brand"].__setitem__(
-                "color", "orange"
-            ),
-            "missing rank required strings": lambda m: m["steps"][1]["expected_reply"].pop(
-                "required_content_substrings"
-            ),
-            "mismatched followup command": lambda m: m["steps"][0]["expected_reply"].__setitem__(
-                "lists_followup_command", "leaderboard"
-            ),
+        def drop_forbidden(m: MutableJsonObject) -> None:
+            m.pop("forbidden_output")
+
+        def drop_actor(m: MutableJsonObject) -> None:
+            m.pop("actor")
+
+        def bad_brand_color(m: MutableJsonObject) -> None:
+            _obj(_obj(self._step(m, 0)["expected_reply"])["embed_brand"])["color"] = "orange"
+
+        def drop_rank_strings(m: MutableJsonObject) -> None:
+            _obj(self._step(m, 1)["expected_reply"]).pop("required_content_substrings")
+
+        def mismatch_followup(m: MutableJsonObject) -> None:
+            _obj(self._step(m, 0)["expected_reply"])["lists_followup_command"] = "leaderboard"
+
+        cases: dict[str, Callable[[MutableJsonObject], None]] = {
+            "missing forbidden_output": drop_forbidden,
+            "missing actor": drop_actor,
+            "bad brand color": bad_brand_color,
+            "missing rank required strings": drop_rank_strings,
+            "mismatched followup command": mismatch_followup,
         }
         for label, mutate in cases.items():
             with self.subTest(case=label):
@@ -562,15 +784,22 @@ class HelpJourneyReplayTests(unittest.TestCase):
         self.assertEqual(0, code_ok)
         self.assertEqual("PASS", evidence_ok["verdict"])
 
-        dup_raw = valid_raw.replace('"schema_version": 1', '"schema_version": 1, "schema_version": 1', 1)
+        dup_raw = valid_raw.replace(
+            '"schema_version": 1', '"schema_version": 1, "schema_version": 1', 1
+        )
         self.assertNotEqual(valid_raw, dup_raw)
-        self.assertEqual(self.base_transcript, json.loads(dup_raw))
+        restored_raw = dup_raw.replace(
+            '"schema_version": 1, "schema_version": 1', '"schema_version": 1', 1
+        )
+        self.assertEqual(self.base_transcript, _to_mutable(script_intake.parse_json(restored_raw)))
+        with self.assertRaisesRegex(ValueError, "duplicate JSON object key"):
+            script_intake.parse_json(dup_raw)
 
         code, out, evidence = self.run_cli(raw_text=dup_raw)
         self.assertEqual(2, code)
         self.assertIn("REFUSED", out)
         self.assertEqual("REFUSED", evidence["verdict"])
-        self.assertIn("not valid bounded JSON", evidence["refusal"])
+        self.assertIn("not valid bounded JSON", evidence.get("refusal", ""))
 
     def test_rust_payload_bundle_cross_check(self) -> None:
         bundle = self.valid_rust_bundle()
@@ -580,32 +809,32 @@ class HelpJourneyReplayTests(unittest.TestCase):
         self.assertEqual("PASS", evidence["verdict"])
 
         bad_color = copy.deepcopy(bundle)
-        bad_color["expected"]["help"]["color"] = 0x000001
-        bad_color["embeds"]["help"]["color"] = 0x000001
+        _obj(_obj(bad_color["expected"])["help"])["color"] = 0x000001
+        _obj(_obj(bad_color["embeds"])["help"])["color"] = 0x000001
         bad_color_path = self.write_json("rust-payloads-bad-color.json", bad_color)
-        embed_smoke.load_payloads(bad_color_path)
+        self.assert_embed_smoke_accepts(bad_color_path)
         code, _, evidence = self.run_cli(rust_payloads=bad_color_path)
         self.assertEqual(2, code)
         self.assertEqual("REFUSED", evidence["verdict"])
-        self.assertIn("brand expectations disagree with journey map", evidence["refusal"])
+        self.assertIn("brand expectations disagree with journey map", evidence.get("refusal", ""))
 
         bad_title = copy.deepcopy(bundle)
-        bad_title["embeds"]["help"]["title"] = "Changed title"
+        _obj(_obj(bad_title["embeds"])["help"])["title"] = "Changed title"
         bad_title_path = self.write_json("rust-payloads-bad-title.json", bad_title)
-        embed_smoke.load_payloads(bad_title_path)
+        self.assert_embed_smoke_accepts(bad_title_path)
         code, _, evidence = self.run_cli(rust_payloads=bad_title_path)
         self.assertEqual(2, code)
         self.assertEqual("REFUSED", evidence["verdict"])
-        self.assertIn("help title disagrees with journey map", evidence["refusal"])
+        self.assertIn("help title disagrees with journey map", evidence.get("refusal", ""))
 
         bad_desc = copy.deepcopy(bundle)
-        bad_desc["embeds"]["help"]["description"] = "Unrelated description"
+        _obj(_obj(bad_desc["embeds"])["help"])["description"] = "Unrelated description"
         bad_desc_path = self.write_json("rust-payloads-bad-desc.json", bad_desc)
-        embed_smoke.load_payloads(bad_desc_path)
+        self.assert_embed_smoke_accepts(bad_desc_path)
         code, _, evidence = self.run_cli(rust_payloads=bad_desc_path)
         self.assertEqual(2, code)
         self.assertEqual("REFUSED", evidence["verdict"])
-        self.assertIn("help description disagrees with journey map", evidence["refusal"])
+        self.assertIn("help description disagrees with journey map", evidence.get("refusal", ""))
 
         bundle_cases = (
             ("admin command", "/rank · /ban", "command unavailable to mapped member"),
@@ -618,30 +847,32 @@ class HelpJourneyReplayTests(unittest.TestCase):
         for label, field_value, expected_refusal in bundle_cases:
             with self.subTest(case=label):
                 bad_bundle = copy.deepcopy(bundle)
-                bad_bundle["embeds"]["help"]["fields"][0]["value"] = field_value
+                _obj(_lst(_obj(_obj(bad_bundle["embeds"])["help"])["fields"])[0])[
+                    "value"
+                ] = field_value
                 bad_path = self.write_json(
                     f"rust-payloads-bad-{label.replace(' ', '_')}.json", bad_bundle
                 )
-                embed_smoke.load_payloads(bad_path)
+                self.assert_embed_smoke_accepts(bad_path)
                 code, out, evidence = self.run_cli(rust_payloads=bad_path)
                 self.assertEqual(2, code)
                 self.assertEqual("REFUSED", evidence["verdict"])
-                self.assertIn(expected_refusal, evidence["refusal"])
+                self.assertIn(expected_refusal, evidence.get("refusal", ""))
                 self.assertNotIn("RAW_SECRET_SENTINEL", out)
                 self.assertNotIn("RAW_SECRET_SENTINEL", json.dumps(evidence))
                 self.assertNotIn("1555111222333444555", out)
                 self.assertNotIn("1555111222333444555", json.dumps(evidence))
 
         gated_ghost = copy.deepcopy(bundle)
-        gated_ghost["embeds"]["help"]["fields"].append(
+        _lst(_obj(_obj(gated_ghost["embeds"])["help"])["fields"]).append(
             {"name": "Admin", "value": "Needs Manage Server\n/ghost-cmd"}
         )
         gated_ghost_path = self.write_json("rust-payloads-bad-gated-ghost.json", gated_ghost)
-        embed_smoke.load_payloads(gated_ghost_path)
+        self.assert_embed_smoke_accepts(gated_ghost_path)
         code, _, evidence = self.run_cli(rust_payloads=gated_ghost_path)
         self.assertEqual(2, code)
         self.assertEqual("REFUSED", evidence["verdict"])
-        self.assertIn("unpublished or unmapped command", evidence["refusal"])
+        self.assertIn("unpublished or unmapped command", evidence.get("refusal", ""))
 
     def test_journey_map_stays_aligned_with_repo_inventory(self) -> None:
         journey_map = replay.load_journey_map()
