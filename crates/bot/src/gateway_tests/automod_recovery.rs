@@ -404,11 +404,6 @@ async fn run_while_another_call_has_the_lane(
 /// Sends the message as sequence 2 to every connection: once after READY, and
 /// again to whoever resumes, as Discord does until a checkpoint covers it.
 async fn gateway(content: &str) -> (String, JoinHandle<()>) {
-    gateway_and_then(content, vec![]).await
-}
-
-/// The same, with `more` frames after the first delivery of the message.
-async fn gateway_and_then(content: &str, more: Vec<Value>) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let ready = ready(&url, "automod-session").to_string();
@@ -419,7 +414,6 @@ async fn gateway_and_then(content: &str, more: Vec<Value>) -> (String, JoinHandl
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let (ready, create, resumed) = (ready.clone(), create.clone(), resumed.clone());
-            let more: Vec<_> = more.iter().map(Value::to_string).collect();
             connections.spawn(async move {
                 let (_, mut ws) = ServerBuilder::new().accept(stream).await.unwrap();
                 let hello = r#"{"op":10,"d":{"heartbeat_interval":45000}}"#;
@@ -431,7 +425,7 @@ async fn gateway_and_then(content: &str, more: Vec<Value>) -> (String, JoinHandl
                     let packet: Value = serde_json::from_str(text).unwrap();
                     let frames = match packet["op"].as_u64() {
                         Some(1) => vec![r#"{"op":11,"d":null}"#.to_owned()],
-                        Some(2) => [vec![ready.clone(), create.clone()], more.clone()].concat(),
+                        Some(2) => vec![ready.clone(), create.clone()],
                         Some(6) => vec![create.clone(), resumed.clone()],
                         _ => vec![],
                     };
@@ -979,21 +973,24 @@ async fn automod_deletes_once_while_another_call_has_the_send_lane() {
     bench.close().await;
 }
 
-/// While automod waits, more messages come than the worker's queue holds. The connection
-/// stays, and every message is processed.
+/// While automod waits, more messages come than the worker's queue holds. The gateway takes
+/// only one connection, so that one has to stay until every message is processed.
 #[tokio::test]
 async fn messages_that_come_while_automod_waits_for_the_lane_are_all_processed() {
     const CLEAN: u64 = 80;
     let bench = Bench::new("blocked").await;
-    let clean = (0..CLEAN).map(|n| {
+    // The gateway sends READY as sequence 1 and a leave as sequence 2 before these.
+    let create = |seq, message| json!({"op": 0, "s": seq, "t": "MESSAGE_CREATE", "d": message});
+    let mut messages = vec![create(3, message("blocked"))];
+    messages.extend((0..CLEAN).map(|n| {
         let mut clean = message(&format!("clean {n}"));
         clean["id"] = json!((666_666_666_666_660_000 - n).to_string());
-        json!({"op": 0, "s": 3 + n, "t": "MESSAGE_CREATE", "d": clean})
-    });
-    let (gateway, server) = gateway_and_then("blocked", clean.collect()).await;
+        create(4 + n, clean)
+    }));
+    let gateway = MockGateway::scripted_with_dispatches(false, false, None, false, messages).await;
     let long = Duration::from_millis(2_000);
-    let bot = run_while_another_call_has_the_lane(&bench, &gateway, long).await;
-    wait_sequence(&session_store(bench.db.pool()), 2 + CLEAN).await;
+    let bot = run_while_another_call_has_the_lane(&bench, &gateway.url, long).await;
+    wait_sequence(&session_store(bench.db.pool()), 3 + CLEAN).await;
 
     assert!(!bot.is_finished(), "the shard stopped");
     assert_eq!((bench.deletes(), bench.violations().await), (1, 1));
@@ -1008,6 +1005,6 @@ async fn messages_that_come_while_automod_waits_for_the_lane_are_all_processed()
     assert_eq!(kinds, expected);
     bot.abort();
     let _ = bot.await;
-    server.abort();
+    gateway.task.abort();
     bench.close().await;
 }
