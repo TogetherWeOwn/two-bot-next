@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-twobot-3357-disconnect-roste-a1-936a6813c283",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-twobot-3357-disconnect-roster-check2-r1",
+  "repo": "TogetherWeOwn/two-bot-next",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "245966e8e385c31b99d84ce5bdc14bbbd5a76f54",
+  "setup": "full",
+  "start_by": 1798536035,
+  "task": "job-twobot-3357-disconnect-roster-check2-r1",
+  "timeout_seconds": 3600
+}
