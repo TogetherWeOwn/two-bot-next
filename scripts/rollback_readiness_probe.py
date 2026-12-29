@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import sys
 import tomllib
+from typing import TypedDict, cast
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -191,7 +192,19 @@ def valid_created_at(value):
     return True
 
 
-def validate_manifest(obj):
+class ManifestTable(TypedDict):
+    name: str
+    count: int
+
+
+class ValidatedManifest(TypedDict):
+    tables: list[ManifestTable]
+    version: int
+    createdAt: str
+    eventsSequence: int
+
+
+def validate_manifest(obj: object) -> ValidatedManifest:
     if not isinstance(obj, dict) or obj.get("kind") != "manifest":
         raise ProbeError("first line is not a manifest")
     if not is_int(obj.get("version")) or obj["version"] not in DUMP_VERSIONS:
@@ -232,6 +245,8 @@ def validate_manifest(obj):
                if obj["version"] >= since and key not in marks]
     if missing:
         raise ProbeError(f"manifest has no sequence mark for {', '.join(missing)}")
+    # Narrow the original object only after checking its fields.
+    obj = cast(ValidatedManifest, obj)
     return obj
 
 
@@ -305,7 +320,7 @@ def load_live_sequences(path):
                 or "last_value" not in row
                 or not (row["last_value"] is None or is_int(row["last_value"], low=-I64_MAX - 1))):
             raise ProbeError(f"{path} row {row!r:.80} does not match the SEQUENCES_QUERY shape")
-        if row.get("position_kind") != "last_issued":
+        if cast(dict[str, object], row).get("position_kind") != "last_issued":
             raise ProbeError(f"{path} uses an incompatible sequence format. "
                              "Run the SQL from --print-sequences-query again and replace the --sequences file.")
     if not rows:

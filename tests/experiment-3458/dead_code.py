@@ -64,7 +64,7 @@ def roots(work):
     return found
 
 
-def rewrite(path, own_module):
+def rewrite(path, own_module, work):
     text = original = path.read_text()
     text = re.sub(r"\bcrate::", f"crate::{own_module}::", text)
     text = re.sub(r"\bcrate as\b", f"crate::{own_module} as", text)
@@ -75,7 +75,7 @@ def rewrite(path, own_module):
     # Report what the source currently silences.
     text = re.sub(r"#\[(allow|expect)\(dead_code\)\]", "", text)
     text = re.sub(r"#\[cfg_attr\([^\n]*?, allow\(dead_code\)\)\]", "", text)
-    text = re.sub(r'migrate!\("\./migrations"\)', lambda _: f'migrate!("../{path.relative_to(WORK / "crates").parts[0]}/migrations")', text)
+    text = re.sub(r'migrate!\("\./migrations"\)', lambda _: f'migrate!("../{path.relative_to(work / "crates").parts[0]}/migrations")', text)
     if text != original:
         path.write_text(text)
 
@@ -123,29 +123,28 @@ def manifest(work):
 
 
 def main():
-    global WORK
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("repo")
     parser.add_argument("work", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    WORK = args.work.resolve()
-    if any((WORK / name).exists() for name in ("crates", "Cargo.toml")):
-        raise SystemExit(f"{WORK} already holds a build; pass an empty folder")
-    WORK.mkdir(parents=True, exist_ok=True)
-    export(args.repo, WORK)
+    work = args.work.resolve()
+    if any((work / name).exists() for name in ("crates", "Cargo.toml")):
+        raise SystemExit(f"{work} already holds a build; pass an empty folder")
+    work.mkdir(parents=True, exist_ok=True)
+    export(args.repo, work)
 
-    mono = WORK / "crates/mono"
+    mono = work / "crates/mono"
     (mono / "src").mkdir(parents=True)
-    (mono / "Cargo.toml").write_text(manifest(WORK))
-    entries = roots(WORK)
+    (mono / "Cargo.toml").write_text(manifest(work))
+    entries = roots(work)
     main_files = {file: name for name, _, file in entries}
     for folder in LIBS.values():
-        base = WORK / "crates" / folder
+        base = work / "crates" / folder
         for top in ("src", "examples", "tests", BIN_COPY):  # examples include files from tests
             owner = main_files.get(base / BIN_COPY / "main.rs") if top == BIN_COPY else FOLDER_TO_LIB[folder]
             for file in (base / top).rglob("*.rs"):
-                rewrite(file, main_files.get(file) or owner)
+                rewrite(file, main_files.get(file) or owner, work)
 
     # The control proves the lint is on: the run fails unless it is reported.
     lines = ['#![recursion_limit = "512"]', "mod control { pub mod inner { pub fn planted_dead_item() {} } }"]
@@ -162,8 +161,8 @@ def main():
     (mono / "src/main.rs").write_text("\n".join(lines) + "\n")
 
     run = subprocess.run(["cargo", "check", "-p", "mono", "--message-format=json"],
-                         cwd=WORK, stdout=subprocess.PIPE, text=True,
-                         env={**os.environ, "CARGO_TARGET_DIR": str(WORK / "target"), "CARGO_BUILD_BUILD_DIR": str(WORK / "target")})
+                         cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                         env={**os.environ, "CARGO_TARGET_DIR": str(work / "target"), "CARGO_BUILD_BUILD_DIR": str(work / "target")})
     dead, errors = {}, []
     for line in run.stdout.splitlines():
         message = json.loads(line).get("message")
@@ -175,17 +174,19 @@ def main():
             continue
         for span in message["spans"]:
             if span["is_primary"]:
-                copy = os.path.relpath((WORK / span["file_name"]).resolve(), WORK)
+                copy = os.path.relpath((work / span["file_name"]).resolve(), work)
                 key = (copy.replace(f"/{BIN_COPY}/", "/src/"), span["line_start"], span["column_start"])
                 name = span["text"][0]["text"][span["column_start"] - 1:span["column_end"] - 1]
                 dead.setdefault(key, {"name": name, "message": message["message"], "copies": set()})["copies"].add(copy)
     if errors:
         print("\n".join(errors[:40]))
         raise SystemExit(f"{len(errors)} errors: the joined crate does not compile")
+    if run.returncode != 0:
+        raise SystemExit(f"cargo check failed (exit {run.returncode}): {run.stderr.strip()}")
     compiled = set()
-    for dep_info in (WORK / "target").rglob("mono-*.d"):
+    for dep_info in (work / "target").rglob("mono-*.d"):
         for file in re.findall(r"\S+\.rs(?=\s|:|$)", dep_info.read_text()):
-            compiled.add(os.path.relpath((WORK / file).resolve(), WORK))
+            compiled.add(os.path.relpath((work / file).resolve(), work))
     items = []
     for (file, line, column), item in sorted(dead.items()):
         copies = {file, file.replace("/src/", f"/{BIN_COPY}/")} & compiled

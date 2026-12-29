@@ -36,7 +36,6 @@ JUnit file is missing or not well-formed XML.
 import argparse
 import json
 import math
-import sys
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from pathlib import Path
