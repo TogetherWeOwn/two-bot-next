@@ -133,25 +133,22 @@ async fn admits_current_staff_with_discord_overwrite_precedence() {
 #[tokio::test]
 async fn wrong_scope_and_expired_budget_never_fetch_and_failed_reads_never_retry() {
     let rest = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let now = Instant::now();
-    let later = now + Duration::from_secs(5);
+    let fresh_deadline = || Instant::now() + Duration::from_secs(5);
     for (guild, target) in [(None, 88), (Some(Id::new(23)), 88), (Some(Id::new(22)), 44)] {
         assert_eq!(
-            refresh(&rest, guild, target, later).await,
+            refresh(&rest, guild, target, fresh_deadline()).await,
             Err(Refusal::Denied)
         );
     }
+    let expired = Instant::now();
     assert_eq!(
-        refresh(&rest, Some(Id::new(22)), 88, now).await,
+        refresh(&rest, Some(Id::new(22)), 88, expired).await,
         Err(Refusal::Unavailable)
     );
     assert_reads(&rest, &[]);
     for status in [403, 404, 429, 503] {
         let rest = MockRest::start(vec![], ScriptedResponse::status(status)).await;
-        // Each status models a separate interaction. An expired deadline would skip
-        // the first request and never exercise the no-retry path.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let decision = refresh(&rest, Some(Id::new(22)), 88, deadline).await;
+        let decision = refresh(&rest, Some(Id::new(22)), 88, fresh_deadline()).await;
         assert_eq!(decision, Err(Refusal::Unavailable));
         assert_reads(&rest, &[1]);
     }
