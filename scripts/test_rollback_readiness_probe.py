@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Callable, Required, TypedDict, cast
 from unittest import mock
 from urllib.request import HTTPSHandler
 from urllib.response import addinfourl
@@ -51,7 +52,14 @@ TWO_GUILD_NAME = "TogetherWeOwn"
 """
 
 
-def manifest(**overrides):
+class FixtureManifest(TypedDict, total=False):
+    tables: Required[list[dict[str, object]]]
+    note: object
+    sequenceMarks: list[dict[str, object]]
+    sequences: dict[str, int]
+
+
+def manifest(**overrides) -> FixtureManifest:
     obj = {
         "kind": "manifest", "version": 4, "createdAt": "2026-10-02T04:17:00Z",
         "tables": [
@@ -68,7 +76,7 @@ def manifest(**overrides):
             {"table": table, "column": "id", "lastValue": last, "isCalled": True, "increment": 1}
             for table, last in positions]
     obj.update(overrides)
-    return obj
+    return cast(FixtureManifest, obj)
 
 
 def archive_lines(head):
@@ -79,7 +87,7 @@ def archive_lines(head):
             json.dumps({"kind": "end", "rows": 3}).encode()]
 
 
-def live(table, last_value, *, column="id", readable=True):
+def live(table: str, last_value: int | None, *, column: str = "id", readable: bool = True) -> dict[str, object]:
     return {"table": table, "column": column, "sequence": f"public.{table}_{column}_seq",
             "position_kind": "last_issued", "last_value": last_value, "readable": readable}
 
@@ -88,7 +96,7 @@ LIVE = [live("events", 42), live("rsvp_events", None)]
 
 
 class Fixture:
-    def __init__(self, root):
+    def __init__(self, root: str):
         self.root = Path(root)
         self.backups = self.root / "backups"
         self.backups.mkdir()
@@ -98,13 +106,13 @@ class Fixture:
         self.write_live(LIVE)
         self.config.write_text(CONFIG)
 
-    def write_archive(self, name, lines, *, raw=None, mtime=2_000_000_000):
+    def write_archive(self, name: str, lines: list[bytes], *, raw: bytes | None = None, mtime: int = 2_000_000_000) -> Path:
         path = self.backups / name
         path.write_bytes(raw if raw is not None else gzip.compress(b"\n".join(lines) + b"\n"))
         os.utime(path, (mtime, mtime))
         return path
 
-    def write_live(self, rows):
+    def write_live(self, rows: list[dict[str, object]]) -> None:
         self.sequences.write_text(json.dumps(rows))
 
     def argv(self, *extra):
@@ -126,22 +134,22 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         self.fx = Fixture(tmp.name)
         self.requested = []
 
-    def fetch(self, response=READY):
-        def fake(url):
+    def fetch(self, response=READY) -> Callable[[str], tuple[int, bytes]]:
+        def fake(url: str) -> tuple[int, bytes]:
             self.requested.append(url)
             if isinstance(response, Exception):
                 raise response
             return response
         return fake
 
-    def probe(self, *extra, fetch=None, env=None):
+    def probe(self, *extra: str, fetch: Callable[[str], tuple[int, bytes]] | None = None, env: dict[str, str] | None = None):
         out = io.StringIO()
         with mock.patch.dict(os.environ, env or {}, clear=True), contextlib.redirect_stdout(out):
             code = probe.main(self.fx.argv(*extra), fetch_fn=fetch or self.fetch())
         lines = out.getvalue().splitlines()
         return code, {line.split(":", 1)[0]: line for line in lines[:-1]}, lines[-1]
 
-    def assert_only_failure(self, name, reason, code, results):
+    def assert_only_failure(self, name: str, reason: str, code: int, results: dict[str, str]) -> None:
         self.assertEqual(code, 1)
         self.assertEqual(set(results), {f"{'FAIL' if n == name else 'PASS'} {n}"
                                         for n in ("manifest", "sequences", "readyz", "deploy-config")})
@@ -492,6 +500,8 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         for table in ("music_favorites", "music_playlists", "rollback_journal"):
             with self.subTest(table=table):
                 head = manifest(version=23)
+                if "sequenceMarks" not in head or "sequences" not in head:
+                    self.fail("v23 fixture must contain both sequence formats")
                 head["sequenceMarks"] = [mark for mark in head["sequenceMarks"] if mark["table"] != table]
                 head["sequences"][table] = 3
                 with self.assertRaisesRegex(probe.ProbeError, f"no sequence mark for {table}.id$"):
@@ -669,7 +679,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
                                  code, results)
 
     def test_settings_cas_sequence_counts_down_and_needs_its_own_mark(self):
-        def live(last_value, readable=True):
+        def live(last_value: int | None, readable: bool = True) -> dict[str, object]:
             return {"table": "guild_settings", "column": "cas_version",
                     "sequence": "public.guild_settings_cas_seq",
                     "position_kind": "last_issued", "last_value": last_value, "readable": readable}
@@ -680,7 +690,7 @@ class RollbackReadinessProbeTests(unittest.TestCase):
 
         owned = [dict(table=row["table"], column="id", lastValue=value, isCalled=True, increment=1)
                  for row, value in zip(LIVE, [42, 7])]
-        settings = {"name": "guild_settings", "columns": ["version"], "count": 0}
+        settings: dict[str, object] = {"name": "guild_settings", "columns": ["version"], "count": 0}
         where = "1 of 3 live sequences not covered: guild_settings.cas_version "
         cases = {
             "matching mark": ([mark(-5)], live(-5), None),

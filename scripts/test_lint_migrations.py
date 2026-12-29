@@ -17,6 +17,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import check_migration_rollback_safe as rollback_safe  # noqa: E402
+import script_intake as intake
 import lint_migrations as linter  # noqa: E402
 
 
@@ -80,6 +81,12 @@ class PlantedRulesTests(unittest.TestCase):
             self.assertEqual(linter.check_large_table_indexes([rel], root), [])
             file.write_text(note + " CREATE INDEX CONCURRENTLY i ON events (id);")
             self.assertTrue(linter.check_large_table_indexes([rel], root))
+
+    def test_squawk_missing_line_names_the_finding(self) -> None:
+        result = subprocess.CompletedProcess(["squawk"], 1, stdout='[{"file":"migration.sql"}]', stderr="")
+        with patch.object(subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(linter.LintError, r"Squawk findings\[0\].*line"):
+                linter._run_squawk_batch("squawk", ROOT / ".squawk.toml", ["migration.sql"], ROOT, assume_in_tx=True)
 
     def test_unverified_local_squawk_is_never_executed(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RUNNER_TEMP=tmp, SQUAWK_BIN=""):
@@ -359,12 +366,17 @@ class PlantedRulesTests(unittest.TestCase):
             )
 
     def test_last_20_good_migrations_pass_all_rules(self):
-        lock = json.loads((ROOT / "migrations.lock").read_text(encoding="utf-8"))
+        raw = (ROOT / "migrations.lock").read_text(encoding="utf-8")
+        lock = intake.expect_object(intake.parse_json(raw), label="migrations.lock")
+        migrations = intake.require_object(lock, "migrations", label="migrations.lock")
 
-        def mig_num(path):
-            return int(re.search(r"/([0-9]{4})_", path).group(1))
+        def mig_num(path: str) -> int:
+            match = re.search(r"/([0-9]{4})_", path)
+            if match is None:
+                raise ValueError(f"migrations.lock has an invalid migration path: {path}")
+            return int(match.group(1))
 
-        last_20 = sorted(lock["migrations"].keys(), key=mig_num)[-20:]
+        last_20 = sorted(intake.field_names(migrations), key=mig_num)[-20:]
         self.assertEqual(len(last_20), 20)
         start = time.monotonic()
         squawk_problems = linter.run_squawk(last_20, ROOT)
@@ -919,7 +931,7 @@ class StagedCommitTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def _add_migration(self, rel, sql, *, stage=True):
+    def _add_migration(self, rel: str, sql: str, *, stage: bool = True) -> None:
         (self.root / rel).write_text(sql, encoding="utf-8")
         self.lock_entries[rel] = {
             "sha256": sha256(sql.encode()),
@@ -1238,7 +1250,7 @@ class StagedCommitTests(unittest.TestCase):
             (self.root / rel).write_text(text.replace(old, new), encoding="utf-8")
             run("git", "add", rel, cwd=self.root)
 
-    def _assert_refused(self, expected):
+    def _assert_refused(self, expected: str) -> None:
         res, _ = self._commit("refused")
         self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn(expected, res.stderr)

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 use two_bot_cutover::retention::{cancel_guild_purge, handle_guild_delete};
-use two_bot_cutover::retention_unqueued::read;
+use two_bot_cutover::retention_unqueued::{read, tables_by_server};
 use two_bot_testsupport::TestDatabase;
 
 const LEFT: &str = "555555555555555555";
@@ -134,6 +134,11 @@ async fn raw_captures_are_read_only_through_a_usable_index_on_their_server() {
         };
         assert_eq!(unqueued.complete, complete, "{build}");
         assert_eq!(unqueued.servers, servers, "{build}");
+        let all = tables_by_server(pool).await.unwrap();
+        assert!(
+            all[LEFT].contains("event_store") && all.len() == 2,
+            "{build}"
+        );
     }
     db.close().await.unwrap();
 }

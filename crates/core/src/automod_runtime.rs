@@ -170,6 +170,26 @@ pub struct MessageSubject {
     pub author_id: String,
 }
 
+/// Message ID allowed in logs, held only when the author is on record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoggedMessageId<'a>(Option<&'a str>);
+
+impl<'a> LoggedMessageId<'a> {
+    #[must_use]
+    pub fn from_ledger<T: AutomodClaimLedger>(ledger: &T, subject: &'a MessageSubject) -> Self {
+        Self(
+            ledger
+                .author_on_record(&subject.author_id)
+                .then_some(subject.message_id.as_str()),
+        )
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'a str> {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomodMatch {
     pub subject: MessageSubject,
@@ -452,25 +472,38 @@ impl AutomodRuntime {
             .any(|id| self.config.policy.bypass_role_ids.contains(id))
     }
 
+    fn resolve_target_gate<'a>(
+        &self,
+        matched: &AutomodMatch,
+        facts: Option<&'a TargetFacts>,
+    ) -> ResolvedTargetGate<'a> {
+        if !self.scope.permits(&matched.subject.guild_id) || !self.config.enabled {
+            return ResolvedTargetGate::Unavailable;
+        }
+        if self.config.dry_run {
+            return ResolvedTargetGate::DryRun;
+        }
+        let Some(facts) = facts else {
+            return ResolvedTargetGate::Unavailable;
+        };
+        if facts.target.user_id != matched.subject.author_id {
+            return ResolvedTargetGate::Unavailable;
+        }
+        match moderation_target_protection(&facts.target, &facts.policy) {
+            Some(reason) => ResolvedTargetGate::Protected(reason),
+            None => ResolvedTargetGate::Allowed(facts),
+        }
+    }
+
     /// Resolve protection BEFORE recording a violation or executing any effect.
     /// Dry run deliberately needs no target fetch and never increments the ledger.
     #[must_use]
     pub fn target_gate(&self, matched: &AutomodMatch, facts: Option<&TargetFacts>) -> TargetGate {
-        if !self.scope.permits(&matched.subject.guild_id) || !self.config.enabled {
-            return TargetGate::Unavailable;
-        }
-        if self.config.dry_run {
-            return TargetGate::DryRun;
-        }
-        let Some(facts) = facts else {
-            return TargetGate::Unavailable;
-        };
-        if facts.target.user_id != matched.subject.author_id {
-            return TargetGate::Unavailable;
-        }
-        match moderation_target_protection(&facts.target, &facts.policy) {
-            Some(reason) => TargetGate::Protected(reason),
-            None => TargetGate::Allowed,
+        match self.resolve_target_gate(matched, facts) {
+            ResolvedTargetGate::DryRun => TargetGate::DryRun,
+            ResolvedTargetGate::Unavailable => TargetGate::Unavailable,
+            ResolvedTargetGate::Protected(reason) => TargetGate::Protected(reason),
+            ResolvedTargetGate::Allowed(_) => TargetGate::Allowed,
         }
     }
 
@@ -486,35 +519,41 @@ impl AutomodRuntime {
         facts: Option<&TargetFacts>,
     ) -> EnforcementPlan {
         let violation_count = violation.count;
-        let gate = self.target_gate(matched, facts);
+        let gate = self.resolve_target_gate(matched, facts);
         let sanction = sanction_for(violation_count, &self.config.policy.sanctions);
         let mut plan = EnforcementPlan {
             subject: matched.subject.clone(),
             filter: matched.filter,
             funnel: matched.funnel,
             sanction,
-            violation_count: (!matches!(gate, TargetGate::DryRun | TargetGate::Unavailable))
-                .then_some(violation_count),
+            violation_count: (!matches!(
+                gate,
+                ResolvedTargetGate::DryRun | ResolvedTargetGate::Unavailable
+            ))
+            .then_some(violation_count),
             outcome: PlanOutcome::Ready,
             effects: Vec::new(),
         };
-        if matches!(gate, TargetGate::Allowed | TargetGate::Protected(_)) && !violation.inserted {
+        if matches!(
+            gate,
+            ResolvedTargetGate::Allowed(_) | ResolvedTargetGate::Protected(_)
+        ) && !violation.inserted
+        {
             plan.outcome = PlanOutcome::AlreadyProcessed;
             return plan;
         }
-        if gate == TargetGate::Allowed && violation_count == 0 {
+        if matches!(gate, ResolvedTargetGate::Allowed(_)) && violation_count == 0 {
             plan.outcome = PlanOutcome::Unavailable;
             plan.violation_count = None;
             return plan;
         }
         match gate {
-            TargetGate::DryRun => plan.outcome = PlanOutcome::DryRun,
-            TargetGate::Unavailable => plan.outcome = PlanOutcome::Unavailable,
-            TargetGate::Protected(reason) => plan.outcome = PlanOutcome::Protected(reason),
-            TargetGate::Allowed => {
+            ResolvedTargetGate::DryRun => plan.outcome = PlanOutcome::DryRun,
+            ResolvedTargetGate::Unavailable => plan.outcome = PlanOutcome::Unavailable,
+            ResolvedTargetGate::Protected(reason) => plan.outcome = PlanOutcome::Protected(reason),
+            ResolvedTargetGate::Allowed(facts) => {
                 plan.effects.push(AutomodEffect::DeleteMessage);
                 if sanction.action != SanctionAction::Delete {
-                    let facts = facts.expect("allowed gate has target facts");
                     if facts.bot_permissions & PERM_MODERATE_MEMBERS == 0
                         || facts.bot_highest_role_position <= facts.target.highest_role_position
                     {
@@ -535,6 +574,13 @@ impl AutomodRuntime {
         }
         plan
     }
+}
+
+enum ResolvedTargetGate<'a> {
+    DryRun,
+    Unavailable,
+    Protected(TargetProtection),
+    Allowed(&'a TargetFacts),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,4 +732,105 @@ pub trait AutomodClaimLedger: Send + Sync {
         filter: AutomodFilter,
         at_iso: &str,
     ) -> impl Future<Output = Result<ViolationRecord, Self::Error>> + Send;
+
+    /// Whether this author is on record and may be identified via their
+    /// message ID in stores or logs.
+    fn author_on_record(&self, author_id: &str) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{ready, Future};
+
+    use super::*;
+
+    struct StubLedger {
+        recorded_author: &'static str,
+    }
+
+    impl AutomodClaimLedger for StubLedger {
+        type Claim = ();
+        type Error = &'static str;
+
+        fn author_on_record(&self, author_id: &str) -> bool {
+            author_id == self.recorded_author
+        }
+
+        fn ledger_claim(
+            &self,
+            _: &DeliveryKey,
+        ) -> impl Future<Output = Result<LedgerClaim<()>, &'static str>> + Send {
+            ready(Ok(LedgerClaim::Acquired(())))
+        }
+
+        fn ledger_preserve(
+            &self,
+            _: &(),
+            _: &AutomodMatch,
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_mark_started(
+            &self,
+            _: &(),
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_complete(
+            &self,
+            _: &(),
+            _: &StoredOutcome,
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_release(
+            &self,
+            _: &(),
+        ) -> impl Future<Output = Result<bool, &'static str>> + Send {
+            ready(Ok(true))
+        }
+
+        fn ledger_record(
+            &self,
+            _: &(),
+            _: &MessageSubject,
+            _: AutomodFilter,
+            _: &str,
+        ) -> impl Future<Output = Result<ViolationRecord, &'static str>> + Send {
+            ready(Ok(ViolationRecord {
+                count: 1,
+                inserted: true,
+            }))
+        }
+    }
+
+    #[test]
+    fn logged_message_id_holds_id_only_for_on_record_authors() {
+        let ledger = StubLedger {
+            recorded_author: "1001",
+        };
+        let on_record = MessageSubject {
+            guild_id: "1".into(),
+            channel_id: "2".into(),
+            message_id: "5001".into(),
+            author_id: "1001".into(),
+        };
+        let unrecorded = MessageSubject {
+            guild_id: "1".into(),
+            channel_id: "2".into(),
+            message_id: "5002".into(),
+            author_id: "1002".into(),
+        };
+        let recorded_id = LoggedMessageId::from_ledger(&ledger, &on_record);
+        assert_eq!(recorded_id.as_str(), Some("5001"));
+
+        let omitted_id = LoggedMessageId::from_ledger(&ledger, &unrecorded);
+        assert_eq!(omitted_id.as_str(), None);
+        let debug = format!("{omitted_id:?}");
+        assert!(!debug.contains("5002"), "{debug}");
+        assert!(!debug.contains("1002"), "{debug}");
+    }
 }

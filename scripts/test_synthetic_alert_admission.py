@@ -116,7 +116,7 @@ class AdmissionBoundaryTests(unittest.TestCase):
         healthy = [("success", "skipped")] * 3
         outage = [("failure", "skipped"), ("failure", "success"), ("failure", "skipped")]
 
-        def decide(environment, stuck, newest_first, stuck_conclusion):
+        def decide(environment, stuck, newest_first: list[tuple[str, str]], stuck_conclusion):
             def job(name, probe, delivery, newest):
                 ended = {"status": "completed", "conclusion": probe}
                 if newest and name == stuck:
