@@ -1289,7 +1289,7 @@ impl GatewaySessionStore {
 
     /// Discord refused to resume the session, or ended it. If another bot saved it, that one
     /// may still run, and only its next start can get what it does not save. So the address
-    /// stays then.
+    /// stays then. It also stays if another bot resumed the session and has saved in it since.
     pub async fn session_ended(&self) -> Result<(), sqlx::Error> {
         self.leave_session(true).await
     }
@@ -1310,7 +1310,8 @@ impl GatewaySessionStore {
         // The new time shows a rollback import that a bot ran here.
         sqlx::query(
             "UPDATE gateway_sessions
-             SET resume_url = CASE WHEN $5 THEN resume_url ELSE '' END,
+             SET resume_url = CASE WHEN $5 AND (NOT $6 OR verified_checkpoint <> $7)
+                                   THEN resume_url ELSE '' END,
                  updated_at = GREATEST(updated_at, statement_timestamp())
              WHERE guild_id = $1 AND shard_id % $3 = $2 AND session_id = $4",
         )
@@ -1318,7 +1319,9 @@ impl GatewaySessionStore {
         .bind(self.shard_id)
         .bind(OLDER)
         .bind(&held.session_id)
-        .bind(by_discord && !held.own)
+        .bind(by_discord)
+        .bind(held.own)
+        .bind(&held.stored)
         .execute(&mut *tx)
         .await?;
         mark_gateway_started(&mut tx).await?;
