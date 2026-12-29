@@ -1,10 +1,16 @@
 #![allow(clippy::print_stdout)]
 
+use std::io::Write as _;
+
 use two_bot_cutover::{
     cli::{open_db, Args, DB_POOL_HELP},
     legacy_copy::options::guarded_target,
-    over_cap_message, read_string_capped,
-    rollback_delta::{export_delta, file_writer, parse_since, report, BackupRows, Baseline},
+    read_string_within,
+    rollback_compare::{compare, CompareError},
+    rollback_delta::{
+        export_delta, file_writer, parse_since, report, BackupRows, Baseline, MAX_EXPORT_BYTES,
+        MAX_EXPORT_LABEL,
+    },
     rollback_import::{apply_import, import_plan, parse_import},
     IntakeReadError,
 };
@@ -31,7 +37,8 @@ out, and the target was restored from before that, the member's older rows are
 deleted from the target. If the bot already ran there and has rows of such a
 member, nothing is imported, and the message (exit 1) says what to do. If the
 target shows a newer removal than the file, the member's rows of the file are
-left out and count as divergent. If the file shows that a member opted in again,
+left out. They have a count of their own for each table, without the member, and
+do not change the exit code. If the file shows that a member opted in again,
 the opt-out in the target ends, unless somebody asked for it again there. If the
 bot already ran there, nothing is imported (exit 1). An older version of the bot or
 of privacy-opt-out does not store that somebody asked again. So repeat such a request
@@ -43,8 +50,17 @@ entries and exits 3 unless `--acknowledge-divergent` is passed. The check is
 primary-keyed inside a UTC-pinned transaction. A failed insert names its
 table and constraint for integrity violations; other server errors stay
 redacted. No migrations are applied. Intake caps: the file must not exceed
-8 MiB and no single line may exceed 1 MiB (both refuse with exit 2 before
-any parse).";
+64 MiB, which the export observes too, and no single line may exceed 1 MiB
+(both refuse with exit 2 before any parse).";
+
+const COMPARE_HELP: &str = "Usage: rollback-delta compare
+
+Compare every table and sequence of the restored database (TWO_DATABASE_URL)
+with the frozen source (TWO_PREVIOUS_DATABASE_URL). Reads both and writes to
+neither. stdout names each missing, extra or different row by its key, and each
+sequence that is behind. It never prints other columns. stderr has the totals.
+Exit 0: the bot may start. Exit 3: something differs, keep the bot off.
+Exit 1: a database could not be read. Exit 2: wrong arguments or a missing URL.";
 
 #[tokio::main]
 async fn main() {
@@ -55,6 +71,13 @@ async fn main() {
             return;
         }
         std::process::exit(run_import(args).await);
+    }
+    if args.positionals.first().is_some_and(|p| p == "compare") {
+        if args.has("help") {
+            println!("{COMPARE_HELP}");
+            return;
+        }
+        std::process::exit(run_compare(&args).await);
     }
     if args.has("help") {
         println!(
@@ -128,6 +151,55 @@ async fn run(args: Args) -> Result<(), String> {
     Ok(())
 }
 
+/// See [`COMPARE_HELP`] for the exit codes.
+async fn run_compare(args: &Args) -> i32 {
+    if args.positionals.len() != 1 || !args.flags.is_empty() || !args.values.is_empty() {
+        eprintln!("rollback-delta compare: takes no arguments");
+        return 2;
+    }
+    let mut databases = Vec::new();
+    for name in ["TWO_PREVIOUS_DATABASE_URL", "TWO_DATABASE_URL"] {
+        let url = std::env::var(name).unwrap_or_default();
+        if url.trim().is_empty() {
+            eprintln!("rollback-delta compare: {name} is required");
+            return 2;
+        }
+        let Ok(db) = two_bot_cutover::connect(&url, 1, true).await else {
+            eprintln!("rollback-delta compare: cannot open {name} (details omitted)");
+            return 1;
+        };
+        databases.push(db);
+    }
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+    let result = compare(databases[0].pool(), databases[1].pool(), &mut |line| {
+        writeln!(out, "{line}")
+    })
+    .await
+    .and_then(|comparison| {
+        out.flush()?;
+        Ok::<_, CompareError>(comparison)
+    });
+    for db in databases {
+        db.close().await;
+    }
+    match result {
+        Ok(comparison) => {
+            for line in comparison.summary() {
+                eprintln!("rollback-delta compare: {line}");
+            }
+            if comparison.differences == 0 {
+                0
+            } else {
+                3
+            }
+        }
+        Err(error) => {
+            eprintln!("rollback-delta compare: {error}. Keep the bot off");
+            1
+        }
+    }
+}
+
 /// Replay an `--export` file. Exit 2 (refusal, empty stdout) for argument,
 /// file-validation and live-target-guard failures; exit 1 for connection or
 /// apply failures after the plan was printed; exit 3 when divergent rows were
@@ -167,12 +239,11 @@ async fn run_import(args: Args) -> i32 {
             return 2;
         }
     };
-    let contents = match read_string_capped(&file) {
+    let contents = match read_string_within(file.as_ref(), MAX_EXPORT_BYTES) {
         Ok(contents) => contents,
         Err(IntakeReadError::OverCap) => {
             eprintln!(
-                "rollback-delta import: {}",
-                over_cap_message("rollback delta import file")
+                "rollback-delta import: rollback delta import file exceeds {MAX_EXPORT_LABEL}"
             );
             return 2;
         }
@@ -223,16 +294,28 @@ async fn run_import(args: Args) -> i32 {
     let outcome = match apply_import(db.pool(), &rows).await {
         Ok(outcome) => {
             eprintln!(
-                "rollback-delta import: applied {} of {} rows ({} already present, {} divergent)",
+                "rollback-delta import: applied {} of {} rows ({} already present, {} left out, {} divergent)",
                 outcome.inserted,
                 outcome.total(),
                 outcome.skipped,
+                outcome.left_out,
                 outcome.divergent
             );
             for table in &outcome.per_table {
                 eprintln!(
-                    "rollback-delta import: table {}: inserted {} already present {} divergent {}",
-                    table.table, table.inserted, table.skipped, table.divergent
+                    "rollback-delta import: table {}: inserted {} already present {} left out {} divergent {}",
+                    table.table, table.inserted, table.skipped, table.left_out, table.divergent
+                );
+            }
+            if rows.is_empty() {
+                eprintln!(
+                    "rollback-delta import: the file is empty, so no rows were imported. That is right only for the step after a native restore. In a rollback, export again"
+                );
+            }
+            if outcome.left_out > 0 {
+                eprintln!(
+                    "rollback-delta import: left out {} rows of members who were erased or opted out here after the export, or took their opt-out back. Do not add them",
+                    outcome.left_out
                 );
             }
             if outcome.erased > 0 {

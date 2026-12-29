@@ -389,6 +389,10 @@ async fn run_rtt(
 
 /// Current UTC time as RFC 3339 (`2026-10-22T10:00:00Z`).
 fn now_rfc3339() -> String {
+    #[expect(
+        clippy::expect_used,
+        reason = "UTC wall-clock timestamps within 0000..=9999 always format as RFC 3339"
+    )]
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .expect("RFC 3339 formats")

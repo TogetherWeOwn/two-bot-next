@@ -529,6 +529,11 @@ pub async fn record_earliest(
     }
     let key = idempotency_key(e);
     let mut tx = db.pool.begin().await?;
+    // This holds the milestone and the member while it waits for the journal. The bot
+    // saves the member's next message within five seconds, or it stops.
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *tx)
+        .await?;
     let existing: Option<(i64, String)> =
         sqlx::query_as("SELECT id, to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM events WHERE idempotency_key = $1 FOR UPDATE")
             .bind(&key)

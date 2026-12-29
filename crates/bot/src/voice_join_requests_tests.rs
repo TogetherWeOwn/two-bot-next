@@ -1162,3 +1162,6 @@ async fn join_decision_wait_is_bounded_with_a_live_unanswered_inbox() {
             .is_none()
     );
 }
+
+#[path = "bug_7c391637.rs"]
+mod bug_7c391637;

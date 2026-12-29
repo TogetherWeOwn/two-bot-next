@@ -29,6 +29,8 @@ pub(super) fn is_message_milestone(event: &FunnelEvent) -> bool {
 #[derive(Default)]
 struct StoredLadder {
     rows: [Option<(i64, String)>; MESSAGE_RUNGS.len()],
+    /// Somebody else holds one of these rows, such as the message backfill.
+    held: bool,
     rungs: MessageLadder,
     sent: Vec<FunnelEvent>,
 }
@@ -45,11 +47,16 @@ async fn move_milestones(
 ) -> Result<Result<(), sqlx::Error>, sqlx::Error> {
     let mut attempt = tx.begin().await?;
     let moved = async {
+        // The caller can have a limit for the rest of its transaction.
+        let before: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+            .fetch_one(&mut *attempt)
+            .await?;
         sqlx::query(SHORT_WAIT).execute(&mut *attempt).await?;
         for (id, write) in moves {
             move_milestone_earlier(&mut attempt, *id, write).await?;
         }
-        sqlx::query("SET LOCAL lock_timeout TO DEFAULT")
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(before)
             .execute(&mut *attempt)
             .await
     }
@@ -117,8 +124,9 @@ impl GatewaySessionStore {
     /// arrived late, never to a later one, as in the message backfill. The
     /// batches keep only the milestones that need a new row.
     ///
-    /// A move that fails does not fail the commit. The member's rows stay as they
-    /// are, and the messages wait for [`Self::settle_late_messages`].
+    /// A move that fails does not fail the commit, and neither do milestones that
+    /// somebody else holds. The member's rows stay as they are, and the messages wait
+    /// for [`Self::settle_late_messages`].
     ///
     /// Call with the shard's checkpoint lock held, so that nobody else commits
     /// a milestone between the read and the insert.
@@ -151,23 +159,38 @@ impl GatewaySessionStore {
             })
             .collect();
         // Leave the rows of a guild that turned activity off alone, and those
-        // of a member who opted out. The insert below skips such messages.
-        let rows: Vec<(i64, String, String, OffsetDateTime, String, Option<String>)> =
-            sqlx::query_as(
-                "SELECT id, event_type, member_id, occurred_at, source, metadata FROM events
-                 WHERE idempotency_key = ANY($1)
-                   AND NOT EXISTS (SELECT FROM privacy_opt_outs AS choice
-                       WHERE choice.guild_id = $2 AND choice.member_id = events.member_id)
-                   AND NOT EXISTS (SELECT FROM guild_analytics_settings AS settings
-                       WHERE settings.guild_id = $2 AND NOT settings.activity_enabled)
-                 FOR UPDATE OF events",
-            )
-            .bind(&keys)
-            .bind(&self.guild_id)
-            .fetch_all(&mut **tx)
-            .await?;
+        // of a member who opted out. The insert below skips such messages. A row
+        // that somebody else holds comes as it was, without waiting for it.
+        type Stored = (
+            i64,
+            String,
+            String,
+            OffsetDateTime,
+            String,
+            Option<String>,
+            bool,
+        );
+        let rows: Vec<Stored> = sqlx::query_as(
+            "WITH free AS MATERIALIZED (
+                 SELECT * FROM events WHERE idempotency_key = ANY($1) FOR UPDATE SKIP LOCKED
+             ), stored AS (
+                 SELECT *, FALSE AS held FROM free
+                 UNION ALL
+                 SELECT *, TRUE FROM events
+                 WHERE idempotency_key = ANY($1) AND id NOT IN (SELECT id FROM free)
+             )
+             SELECT id, event_type, member_id, occurred_at, source, metadata, held FROM stored
+             WHERE NOT EXISTS (SELECT FROM privacy_opt_outs AS choice
+                     WHERE choice.guild_id = $2 AND choice.member_id = stored.member_id)
+                 AND NOT EXISTS (SELECT FROM guild_analytics_settings AS settings
+                     WHERE settings.guild_id = $2 AND NOT settings.activity_enabled)",
+        )
+        .bind(&keys)
+        .bind(&self.guild_id)
+        .fetch_all(&mut **tx)
+        .await?;
         let mut ladders: BTreeMap<Option<Snowflake>, StoredLadder> = BTreeMap::new();
-        for (id, kind, member, at, source, metadata) in rows {
+        for (id, kind, member, at, source, metadata, held) in rows {
             let event = milestone_event(guild, (kind, member, at, source, metadata))?;
             let Some(rung) = MESSAGE_RUNGS
                 .iter()
@@ -176,16 +199,26 @@ impl GatewaySessionStore {
                 continue;
             };
             let ladder = ladders.entry(event.member_id).or_default();
+            ladder.held |= held;
             ladder.rows[rung] = Some((id, event.occurred_at.clone()));
             ladder.rungs[rung] = Some(event);
         }
         for event in sent {
             let ladder = ladders.entry(event.member_id).or_default();
-            if place_message(&mut ladder.rungs, event.clone()) {
+            // Whoever holds a row may be giving it to an earlier message. Then the one that
+            // it has here is stored nowhere, and has to wait like a new one.
+            let may_go = ladder.held
+                && (ladder.rows.iter().flatten())
+                    .any(|(_, stored_at)| *stored_at == event.occurred_at);
+            if place_message(&mut ladder.rungs, event.clone()) || may_go {
                 ladder.sent.push(event);
             }
         }
         for ladder in ladders.into_values() {
+            if ladder.sent.is_empty() {
+                continue;
+            }
+            let any_row = ladder.rows.iter().flatten().map(|(id, _)| *id).next();
             let mut new = Vec::new();
             let mut moves = Vec::new();
             for (row, event) in ladder.rows.into_iter().zip(ladder.rungs) {
@@ -197,22 +230,29 @@ impl GatewaySessionStore {
                     _ => {}
                 }
             }
-            let Some(&(row, _)) = moves.first() else {
+            let failed = if ladder.held {
+                any_row.map(|row| (row, None))
+            } else if let Some(&(row, _)) = moves.first() {
+                let moved = move_milestones(tx, &moves).await?;
+                moved.err().map(|error| (row, Some(error)))
+            } else {
+                None
+            };
+            let Some((row, error)) = failed else {
                 batch.events.extend(new);
                 continue;
             };
-            match move_milestones(tx, &moves).await? {
-                Ok(()) => batch.events.extend(new),
-                Err(error) => {
-                    tracing::warn!(
-                        target: "two_bot_cutover::gateway_session",
-                        row_identity = row,
-                        error_code = error.as_database_error().and_then(|error| error.code()).as_deref(),
-                        "late message waits; its milestones could not move",
-                    );
-                    self.keep_waiting(tx, row, &ladder.sent).await?;
-                }
-            }
+            tracing::warn!(
+                target: "two_bot_cutover::gateway_session",
+                row_identity = row,
+                held = ladder.held,
+                error_code = error
+                    .as_ref()
+                    .and_then(|error| error.as_database_error()?.code())
+                    .as_deref(),
+                "late message waits; its milestones could not move",
+            );
+            self.keep_waiting(tx, row, &ladder.sent).await?;
         }
         Ok(())
     }

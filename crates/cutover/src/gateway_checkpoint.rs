@@ -504,26 +504,32 @@ impl CheckedSave {
                     "WITH gateway_funnel_input AS MATERIALIZED (
                         SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true),
                                set_config('two_bot.gateway_funnel_lock_mode', 'inline', true)
+                     ), saved AS (
+                         INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at, verified_checkpoint)
+                         SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000), $8 FROM gateway_funnel_input
+                         ON CONFLICT (guild_id, shard_id) DO UPDATE SET
+                            session_id = EXCLUDED.session_id,
+                            seq = EXCLUDED.seq,
+                            resume_url = EXCLUDED.resume_url,
+                            verified_checkpoint = EXCLUDED.verified_checkpoint,
+                            updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
+                                              THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
+                                              ELSE EXCLUDED.updated_at END
+                         WHERE $9
+                           AND gateway_sessions.session_id = $10
+                           AND gateway_sessions.seq = $11
+                           AND gateway_sessions.verified_checkpoint IS NOT DISTINCT FROM $12
+                         RETURNING coalesce(
+                            CASE WHEN current_setting('two_bot.gateway_funnel_lock_mode', true) = 'locked'
+                                 THEN nullif(current_setting('two_bot.gateway_funnel_reply', true), '') END,
+                            'missing gateway funnel lock or receipt'
+                         )::jsonb || jsonb_build_object('created', gateway_sessions.xmax = 0) AS reply
                      )
-                     INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at, verified_checkpoint)
-                     SELECT $1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000), $8 FROM gateway_funnel_input
-                     ON CONFLICT (guild_id, shard_id) DO UPDATE SET
-                        session_id = EXCLUDED.session_id,
-                        seq = EXCLUDED.seq,
-                        resume_url = EXCLUDED.resume_url,
-                        verified_checkpoint = EXCLUDED.verified_checkpoint,
-                        updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
-                                          THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
-                                          ELSE EXCLUDED.updated_at END
-                     WHERE $9
-                       AND gateway_sessions.session_id = $10
-                       AND gateway_sessions.seq = $11
-                       AND gateway_sessions.verified_checkpoint IS NOT DISTINCT FROM $12
-                     RETURNING coalesce(
-                        CASE WHEN current_setting('two_bot.gateway_funnel_lock_mode', true) = 'locked'
-                             THEN nullif(current_setting('two_bot.gateway_funnel_reply', true), '') END,
-                        'missing gateway funnel lock or receipt'
-                     )::jsonb || jsonb_build_object('created', gateway_sessions.xmax = 0)",
+                     INSERT INTO gateway_starts (singleton, started_at)
+                     SELECT TRUE, clock_timestamp() FROM saved
+                     ON CONFLICT (singleton) DO UPDATE
+                     SET started_at = GREATEST(gateway_starts.started_at, EXCLUDED.started_at)
+                     RETURNING (SELECT reply FROM saved)",
                 )
                 .bind(guild_id)
                 .bind(self.place)
@@ -557,13 +563,20 @@ impl CheckedSave {
                     return Ok(SaveOutcome::NotMatched);
                 }
                 let advanced = sqlx::query(
-                    "UPDATE gateway_sessions
-                     SET seq = $4,
-                         updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000)),
-                         verified_checkpoint = $6
-                     WHERE guild_id = $1 AND shard_id = $2
-                       AND session_id = $3 AND seq = $7 AND seq < $4
-                       AND verified_checkpoint IS NOT DISTINCT FROM $8",
+                    "WITH saved AS (
+                         UPDATE gateway_sessions
+                         SET seq = $4,
+                             updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000)),
+                             verified_checkpoint = $6
+                         WHERE guild_id = $1 AND shard_id = $2
+                           AND session_id = $3 AND seq = $7 AND seq < $4
+                           AND verified_checkpoint IS NOT DISTINCT FROM $8
+                         RETURNING 1
+                     )
+                     INSERT INTO gateway_starts (singleton, started_at)
+                     SELECT TRUE, clock_timestamp() FROM saved
+                     ON CONFLICT (singleton) DO UPDATE
+                     SET started_at = GREATEST(gateway_starts.started_at, EXCLUDED.started_at)",
                 )
                 .bind(guild_id)
                 .bind(self.place)
@@ -733,12 +746,17 @@ mod tests {
     }
 
     fn writes_checkpoint_position_or_mark(source: &str) -> bool {
+        let source = source.split_whitespace().collect::<Vec<_>>().join(" ");
         if source.contains("INSERT INTO gateway_sessions") {
             return true;
         }
         source.split("UPDATE gateway_sessions").skip(1).any(|tail| {
-            let set_clause = tail.split("WHERE").next().unwrap_or(tail);
-            set_clause.contains("seq =") || set_clause.contains("verified_checkpoint =")
+            let set_clause = tail
+                .split("WHERE")
+                .next()
+                .unwrap_or(tail)
+                .replace(" =", "=");
+            set_clause.contains("seq=") || set_clause.contains("verified_checkpoint=")
         })
     }
 
@@ -752,6 +770,9 @@ mod tests {
         ));
         assert!(writes_checkpoint_position_or_mark(
             "UPDATE gateway_sessions SET verified_checkpoint = $3 WHERE guild_id = $1"
+        ));
+        assert!(writes_checkpoint_position_or_mark(
+            "UPDATE\n gateway_sessions SET seq=2 WHERE shard_id = 0"
         ));
         assert!(!writes_checkpoint_position_or_mark(
             "UPDATE gateway_sessions SET updated_at = now() WHERE verified_checkpoint = $6"

@@ -242,6 +242,48 @@ async fn preview_hostile_unicode_labels_are_safe_and_maximum_inputs_are_bounded(
 }
 
 #[tokio::test]
+async fn preview_keeps_every_seat_count_when_long_role_names_hold_here() {
+    let roles = (0..20)
+        .map(|n| format!("r{n}:{n:02} {}:{}", "@here".repeat(15), n + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let title = "t".repeat(100);
+    let reply = offline_reply(command(9105, &title, START, &roles, &[flag(true)])).await;
+    let text = assert_preview(&reply, 9105);
+    assert!(!text.contains("@here"), "raw mention: {text}");
+    for n in 0..20 {
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with(&format!("**{n:02} "))
+                    && line.ends_with(&format!("** 0/{}", n + 1))
+            }),
+            "role {n:02} or its seat count is missing from {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn preview_names_each_role_when_long_names_differ_only_at_the_end() {
+    for (id, fill) in [(9106, "@here".repeat(15)), (9107, "<@".repeat(38))] {
+        let roles = (0..20)
+            .map(|n| format!("r{n}:{fill} {n:02}:{}", n + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let reply = offline_reply(command(id, "Friday raid", START, &roles, &[flag(true)])).await;
+        let text = assert_preview(&reply, id);
+        assert!(!text.contains("@here") && !text.contains("<@"), "{text}");
+        for n in 0..20 {
+            let line = format!(" {n:02}** 0/{}", n + 1);
+            assert_eq!(
+                text.lines().filter(|found| found.ends_with(&line)).count(),
+                1,
+                "role {n:02} in {text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn preview_refuses_invalid_title_time_and_roles_without_store_dependency() {
     let over_title = "😀".repeat(51);
     let over_label = "😀".repeat(41);
