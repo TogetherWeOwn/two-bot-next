@@ -382,11 +382,15 @@ class HelpJourneyReplayTests(unittest.TestCase):
         prefix_sentinel = "gh" + "p_SyntheticPayloadNeverEcho42"
         header_sentinel = "Authorization: " + "Bot " + "A" * 24 + "." + "B" * 6 + "." + "C" * 27
         dotted_sentinel = "M" + "A" * 23 + "." + "B" * 6 + "." + "C" * 27
+        member_mention = "<@1555111222333444555>"
+        bare_snowflake = "1555111222333444555"
         cases = {
             "blocked sentinel": blocked_sentinel,
             "prefix sentinel": prefix_sentinel,
             "bot header sentinel": header_sentinel,
             "dotted sentinel": dotted_sentinel,
+            "member mention": member_mention,
+            "bare member snowflake": bare_snowflake,
             "live guild id": fenced.LIVE_GUILD_ID,
             "mass mention": "Notice @everyone about rank",
             "panic text": "thread panicked at src/main.rs:1",
@@ -401,9 +405,36 @@ class HelpJourneyReplayTests(unittest.TestCase):
                     replay.ViolationCode.FORBIDDEN_OUTPUT.value,
                     evidence["steps"][1]["violations"],
                 )
-                for sentinel in (blocked_sentinel, prefix_sentinel, header_sentinel, dotted_sentinel):
+                for sentinel in (
+                    blocked_sentinel,
+                    prefix_sentinel,
+                    header_sentinel,
+                    dotted_sentinel,
+                    member_mention,
+                    bare_snowflake,
+                ):
                     self.assertNotIn(sentinel, out)
                     self.assertNotIn(sentinel, json.dumps(evidence))
+
+    def test_negative_member_mention_or_id_in_help_field_fails(self) -> None:
+        for label, field_value in (
+            ("member mention", "/rank · <@1555111222333444555>"),
+            ("nickname mention", "/rank · <@!1555111222333444555>"),
+            ("short mention", "/rank · <@42>"),
+            ("bare snowflake", "/rank · 1555111222333444555"),
+        ):
+            with self.subTest(case=label):
+                data = copy.deepcopy(self.base_transcript)
+                data["steps"][0]["replies"][0]["embeds"][0]["fields"][0]["value"] = field_value
+                code, out, evidence = self.run_cli(data)
+                self.assertEqual(1, code)
+                self.assertEqual("FAIL", evidence["verdict"])
+                self.assertIn(
+                    replay.ViolationCode.FORBIDDEN_OUTPUT.value,
+                    evidence["steps"][0]["violations"],
+                )
+                self.assertNotIn("1555111222333444555", out)
+                self.assertNotIn("1555111222333444555", json.dumps(evidence))
 
     def test_negative_forbidden_text_in_embed_metadata_is_detected(self) -> None:
         blocked_sentinel = "RAW_SECRET_SENTINEL_never_echo_42"
@@ -575,6 +606,42 @@ class HelpJourneyReplayTests(unittest.TestCase):
         self.assertEqual(2, code)
         self.assertEqual("REFUSED", evidence["verdict"])
         self.assertIn("help description disagrees with journey map", evidence["refusal"])
+
+        bundle_cases = (
+            ("admin command", "/rank · /ban", "command unavailable to mapped member"),
+            ("ghost command", "/rank · /ghost-cmd", "unpublished or unmapped command"),
+            ("unpublished command", "/rank · /templateassistant", "unpublished or unmapped command"),
+            ("mass mention", "/rank · @everyone", "contains forbidden output"),
+            ("blocked sentinel", "/rank · RAW_SECRET_SENTINEL", "contains forbidden output"),
+            ("member mention", "/rank · <@1555111222333444555>", "contains forbidden output"),
+        )
+        for label, field_value, expected_refusal in bundle_cases:
+            with self.subTest(case=label):
+                bad_bundle = copy.deepcopy(bundle)
+                bad_bundle["embeds"]["help"]["fields"][0]["value"] = field_value
+                bad_path = self.write_json(
+                    f"rust-payloads-bad-{label.replace(' ', '_')}.json", bad_bundle
+                )
+                embed_smoke.load_payloads(bad_path)
+                code, out, evidence = self.run_cli(rust_payloads=bad_path)
+                self.assertEqual(2, code)
+                self.assertEqual("REFUSED", evidence["verdict"])
+                self.assertIn(expected_refusal, evidence["refusal"])
+                self.assertNotIn("RAW_SECRET_SENTINEL", out)
+                self.assertNotIn("RAW_SECRET_SENTINEL", json.dumps(evidence))
+                self.assertNotIn("1555111222333444555", out)
+                self.assertNotIn("1555111222333444555", json.dumps(evidence))
+
+        gated_ghost = copy.deepcopy(bundle)
+        gated_ghost["embeds"]["help"]["fields"].append(
+            {"name": "Admin", "value": "Needs Manage Server\n/ghost-cmd"}
+        )
+        gated_ghost_path = self.write_json("rust-payloads-bad-gated-ghost.json", gated_ghost)
+        embed_smoke.load_payloads(gated_ghost_path)
+        code, _, evidence = self.run_cli(rust_payloads=gated_ghost_path)
+        self.assertEqual(2, code)
+        self.assertEqual("REFUSED", evidence["verdict"])
+        self.assertIn("unpublished or unmapped command", evidence["refusal"])
 
     def test_journey_map_stays_aligned_with_repo_inventory(self) -> None:
         journey_map = replay.load_journey_map()

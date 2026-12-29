@@ -39,6 +39,7 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 SAFE_COMMAND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 SNOWFLAKE_SUBSTRING_RE = re.compile(r"(?<!\d)[0-9]{16,20}(?!\d)")
+DISCORD_MENTION_RE = re.compile(r"<(?:@!?|@&|#)\d+>")
 COMMAND_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])/([a-z0-9][a-z0-9_-]{0,31})\b")
 PAGED_FOOTER_RE = re.compile(r"^Together We Own · Help · Page ([1-9][0-9]*) of ([1-9][0-9]*)$")
 DISCORD_BOT_AUTH_RE = re.compile(
@@ -555,6 +556,8 @@ def _has_usable_body(reply: RecordedReply) -> bool:
 def _text_has_forbidden(text: str, forbidden_substrings: list[str]) -> bool:
     if any(needle in text for needle in forbidden_substrings):
         return True
+    if DISCORD_MENTION_RE.search(text) or SNOWFLAKE_SUBSTRING_RE.search(text):
+        return True
     if DISCORD_BOT_AUTH_RE.search(text) or DISCORD_DOTTED_TOKEN_RE.search(text):
         return True
     return any(marker.search(text) for marker in check_run_record.SECRET_MARKERS)
@@ -579,22 +582,83 @@ def _valid_help_footer(footer_text: Any, footer_base: str) -> str | None:
     return None
 
 
-def _extract_everyone_commands(embed: dict[str, Any]) -> set[str]:
-    listed: set[str] = set()
+def _extract_help_commands(embed: dict[str, Any]) -> tuple[set[str], set[str]]:
+    everyone: set[str] = set()
+    gated: set[str] = set()
     fields = embed.get("fields", [])
     if not isinstance(fields, list):
-        return listed
+        return everyone, gated
     for field in fields:
         if not isinstance(field, dict):
             continue
         value = field.get("value")
         if not isinstance(value, str):
             continue
-        if value.startswith("Needs "):
-            continue
+        target = gated if value.startswith("Needs ") else everyone
         for match in COMMAND_TOKEN_RE.finditer(value):
-            listed.add(match.group(1))
-    return listed
+            target.add(match.group(1))
+    return everyone, gated
+
+
+def _mapped_actor(journey_map: dict[str, Any]) -> ActorProfile:
+    return ActorProfile(
+        alias="mapped-member",
+        role=journey_map["actor"]["role"],
+        permissions_bitmask=journey_map["actor"]["permissions_bitmask"],
+    )
+
+
+def _validate_help_embed(
+    embed: dict[str, Any],
+    journey_map: dict[str, Any],
+    inventory: dict[str, CommandSpec],
+    mapped_actor: ActorProfile,
+    forbidden_substrings: list[str],
+) -> tuple[set[str], list[ViolationCode]]:
+    help_contract = journey_map["steps"][0]["expected_reply"]
+    brand = help_contract["embed_brand"]
+    violations: list[ViolationCode] = []
+
+    footer_text = (
+        embed.get("footer", {}).get("text")
+        if isinstance(embed.get("footer"), dict)
+        else None
+    )
+    valid_footer = _valid_help_footer(footer_text, brand["footer_base"])
+    expected_brand = {
+        "color": brand["color"],
+        "footer_text": valid_footer or brand["footer_base"],
+        "icon_url": brand["icon_url"],
+    }
+    if valid_footer is None or embed_smoke.brand_fault(embed, expected_brand) is not None:
+        violations.append(ViolationCode.HELP_BRAND_MISMATCH)
+    if embed.get("title") != brand["title"]:
+        violations.append(ViolationCode.HELP_BRAND_MISMATCH)
+    description = embed.get("description")
+    if not isinstance(description, str) or any(
+        snippet not in description
+        for snippet in help_contract["required_description_substrings"]
+    ):
+        violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
+
+    embed_strings: list[str] = []
+    _collect_strings(embed, embed_strings)
+    if _text_has_forbidden("\n".join(embed_strings), forbidden_substrings):
+        violations.append(ViolationCode.FORBIDDEN_OUTPUT)
+
+    listed_for_everyone, listed_gated = _extract_help_commands(embed)
+    for listed_cmd in listed_for_everyone:
+        listed_spec = inventory.get(listed_cmd)
+        if listed_spec is None or not listed_spec.published:
+            violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+        elif not actor_can_use(mapped_actor, listed_spec):
+            violations.append(ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE)
+    for gated_cmd in listed_gated:
+        gated_spec = inventory.get(gated_cmd)
+        if gated_spec is None or not gated_spec.published:
+            violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
+
+    return listed_for_everyone, list(_dedupe_codes(violations))
 
 
 def actor_can_use(actor: ActorProfile, spec: CommandSpec) -> bool:
@@ -660,13 +724,9 @@ def verify_journey(
 ) -> ReplayReport:
     started = time.monotonic()
     forbidden_substrings = list(journey_map["forbidden_output"]["substrings"])
-    mapped_role = journey_map["actor"]["role"]
-    mapped_perms = journey_map["actor"]["permissions_bitmask"]
-    mapped_actor = ActorProfile(
-        alias="mapped-member",
-        role=mapped_role,
-        permissions_bitmask=mapped_perms,
-    )
+    mapped_actor = _mapped_actor(journey_map)
+    mapped_role = mapped_actor.role
+    mapped_perms = mapped_actor.permissions_bitmask
     actor_matches = (
         transcript.actor.role == mapped_role
         and transcript.actor.permissions_bitmask == mapped_perms
@@ -702,36 +762,14 @@ def verify_journey(
         if len(help_reply.embeds) != 1:
             help_violations.append(ViolationCode.HELP_BRAND_MISMATCH)
         else:
-            embed = help_reply.embeds[0]
-            brand = help_contract["embed_brand"]
-            footer_text = (
-                embed.get("footer", {}).get("text")
-                if isinstance(embed.get("footer"), dict)
-                else None
+            listed_for_everyone, embed_violations = _validate_help_embed(
+                help_reply.embeds[0],
+                journey_map,
+                inventory,
+                mapped_actor,
+                forbidden_substrings,
             )
-            valid_footer = _valid_help_footer(footer_text, brand["footer_base"])
-            expected_brand = {
-                "color": brand["color"],
-                "footer_text": valid_footer or brand["footer_base"],
-                "icon_url": brand["icon_url"],
-            }
-            if valid_footer is None or embed_smoke.brand_fault(embed, expected_brand) is not None:
-                help_violations.append(ViolationCode.HELP_BRAND_MISMATCH)
-            if embed.get("title") != brand["title"]:
-                help_violations.append(ViolationCode.HELP_BRAND_MISMATCH)
-            description = embed.get("description")
-            if not isinstance(description, str) or any(
-                snippet not in description
-                for snippet in help_contract["required_description_substrings"]
-            ):
-                help_violations.append(ViolationCode.REPLY_SHAPE_MISMATCH)
-            listed_for_everyone = _extract_everyone_commands(embed)
-            for listed_cmd in listed_for_everyone:
-                listed_spec = inventory.get(listed_cmd)
-                if listed_spec is None or not listed_spec.published:
-                    help_violations.append(ViolationCode.COMMAND_NOT_PUBLISHED)
-                elif not actor_can_use(mapped_actor, listed_spec):
-                    help_violations.append(ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE)
+            help_violations.extend(embed_violations)
 
     help_codes = _dedupe_codes(help_violations)
     help_cmd_label = _safe_command_label(help_step.command, inventory)
@@ -814,11 +852,16 @@ def verify_journey(
     )
 
 
-def verify_rust_payload_bundle(payload_path: Path, journey_map: dict[str, Any]) -> None:
+def verify_rust_payload_bundle(
+    payload_path: Path,
+    journey_map: dict[str, Any],
+    inventory: dict[str, CommandSpec] | None = None,
+) -> None:
     try:
         expected, embeds = embed_smoke.load_payloads(payload_path)
     except embed_smoke.Refused as error:
         raise Refused(str(error)) from None
+    resolved_inventory = inventory if inventory is not None else load_inventory()
     help_contract = journey_map["steps"][0]["expected_reply"]
     brand = help_contract["embed_brand"]
     help_embed = embeds["help"]
@@ -834,15 +877,34 @@ def verify_rust_payload_bundle(payload_path: Path, journey_map: dict[str, Any]) 
         snippet not in description for snippet in help_contract["required_description_substrings"]
     ):
         raise Refused("refusing: Rust payload bundle help description disagrees with journey map")
-    if help_contract["lists_followup_command"] not in _extract_everyone_commands(help_embed):
+
+    mapped_actor = _mapped_actor(journey_map)
+    forbidden = list(journey_map["forbidden_output"]["substrings"])
+    listed_for_everyone, violations = _validate_help_embed(
+        help_embed, journey_map, resolved_inventory, mapped_actor, forbidden
+    )
+    if ViolationCode.FORBIDDEN_OUTPUT in violations:
+        raise Refused("refusing: Rust payload bundle help embed contains forbidden output")
+    if ViolationCode.COMMAND_NOT_PUBLISHED in violations:
+        raise Refused(
+            "refusing: Rust payload bundle help embed lists unpublished or unmapped command"
+        )
+    if ViolationCode.COMMAND_UNAVAILABLE_TO_ROLE in violations:
+        raise Refused(
+            "refusing: Rust payload bundle help embed lists command unavailable to mapped member"
+        )
+    if help_contract["lists_followup_command"] not in listed_for_everyone:
         raise Refused("refusing: Rust payload bundle help embed does not list follow-up command")
+    if violations:
+        raise Refused("refusing: Rust payload bundle help embed failed journey contract")
 
 
-def _assert_redacted_evidence(serialized: str, forbidden_substrings: list[str]) -> None:
+def _assert_redacted_evidence(evidence: dict[str, Any], forbidden_substrings: list[str]) -> None:
+    scrubbed = dict(evidence)
+    scrubbed.pop("build_sha", None)
+    serialized = json.dumps(scrubbed, sort_keys=True)
     if _text_has_forbidden(serialized, forbidden_substrings):
         raise Refused("refusing: redacted evidence failed public-safety scan")
-    if SNOWFLAKE_SUBSTRING_RE.search(serialized):
-        raise Refused("refusing: redacted evidence contains a numeric snowflake")
 
 
 def _write_evidence_atomic(path: Path, serialized: str) -> None:
@@ -885,7 +947,7 @@ def _execute_replay(
         raw_transcript = _read_bounded_json(transcript_path, "transcript")
         transcript = parse_transcript(raw_transcript, forbidden_substrings=forbidden)
         if rust_payloads_path is not None:
-            verify_rust_payload_bundle(rust_payloads_path, journey_map)
+            verify_rust_payload_bundle(rust_payloads_path, journey_map, inventory)
     except Refused as error:
         return (
             ReplayReport(
@@ -962,8 +1024,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"VERDICT {report.verdict}")
 
     if args.evidence is not None:
-        serialized = json.dumps(report.evidence(), indent=2, sort_keys=True) + "\n"
-        _assert_redacted_evidence(serialized, forbidden)
+        evidence = report.evidence()
+        _assert_redacted_evidence(evidence, forbidden)
+        serialized = json.dumps(evidence, indent=2, sort_keys=True) + "\n"
         _write_evidence_atomic(args.evidence, serialized)
     return report.exit_code()
 
