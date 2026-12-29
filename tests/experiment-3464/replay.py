@@ -229,7 +229,9 @@ class Replay:
     def quiet(self, roles, members):
         """Let the Discord calls an event started finish before the next event."""
         # Onboarding can wait 30 s for the send lane and 5 s for Discord. Allow time to commit.
-        timeout = 40 if members else 15
+        # Concurrent role reactions may wait for the next 30 s recovery sweep.
+        # The sweep has a 25 s budget. Leave another 5 s for settlement.
+        timeout = 60 if roles else 40 if members else 15
         seen, changed, end = len(self.discord.log), time.monotonic(), time.monotonic() + timeout
         wait = 0.06
         while time.monotonic() - changed < wait and time.monotonic() < end:
@@ -242,7 +244,12 @@ class Replay:
                 "(SELECT count(*) FROM gateway_onboarding_jobs WHERE state IN ('pending', 'running'))")
         while (roles or members) and self.db.psql(busy, self.name).strip() != "0":
             if time.monotonic() >= end:
-                raise RuntimeError(f"role or onboarding work still pending after {timeout} s")
+                pending = self.db.psql(
+                    "SELECT source, operation, count(*) FROM self_role_audit "
+                    "WHERE outcome = 'processing' GROUP BY source, operation "
+                    "UNION ALL SELECT 'onboarding', state, count(*) FROM gateway_onboarding_jobs "
+                    "WHERE state IN ('pending', 'running') GROUP BY state", self.name).strip()
+                raise RuntimeError(f"work still pending after {timeout} s ({pending})")
             time.sleep(0.1)
 
     def alive(self):

@@ -97,9 +97,20 @@ class QuietTests(unittest.TestCase):
     def advance(self, seconds):
         self.now += seconds
 
-    def wait(self):
+    def wait(self, roles=False):
         with patch("replay.time.monotonic", lambda: self.now), patch("replay.time.sleep", self.advance):
-            self.state.quiet(roles=False, members=True)
+            self.state.quiet(roles=roles, members=not roles)
+
+    def test_role_reaction_can_finish_on_next_recovery_sweep(self):
+        self.state.db.psql.side_effect = lambda *_: "1" if self.now < 55 else "0"
+        self.wait(roles=True)
+        self.assertGreaterEqual(self.now, 55)
+
+    def test_stuck_role_still_fails_with_queue_details(self):
+        self.state.db.psql.side_effect = lambda sql, _: "reaction|add|1" if "GROUP BY" in sql else "1"
+        with self.assertRaisesRegex(RuntimeError, r"still pending after 60 s .*reaction\|add\|1"):
+            self.wait(roles=True)
+        self.assertLess(self.now, 61)
 
     def test_pending_onboarding_stops_replay(self):
         self.state.db.psql.return_value = "1"
