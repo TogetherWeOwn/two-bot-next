@@ -28,6 +28,10 @@ use crate::automod_runtime::{
 };
 pub use crate::automod_runtime::{CompletionKind, StoredOutcome};
 
+/// The longest that one bot waits while another one checks the same message. The check is
+/// one statement after the claim, so it usually takes a few milliseconds.
+const VERDICT_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Debug, Clone)]
 pub struct AutomodStore {
     pool: PgPool,
@@ -189,11 +193,32 @@ impl AutomodStore {
         self.claim_with_repeat(key, false).await
     }
 
+    /// Claim a delivery. Next to another bot, that one can be checking the same message at
+    /// this moment. It may not be able to save the message, so this bot has to count it too
+    /// and needs the verdict (#3507). An owner that died gives its claim up at once.
     async fn claim_with_repeat(
         &self,
         key: &DeliveryKey,
         repeated: bool,
     ) -> Result<ClaimResult, sqlx::Error> {
+        let started = tokio::time::Instant::now();
+        loop {
+            if let Some(result) = self.try_claim(key, repeated).await? {
+                return Ok(result);
+            }
+            if started.elapsed() >= VERDICT_MAX {
+                return Ok(ClaimResult::InFlight);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `None` while the bot that has the claim is still checking the message.
+    async fn try_claim(
+        &self,
+        key: &DeliveryKey,
+        repeated: bool,
+    ) -> Result<Option<ClaimResult>, sqlx::Error> {
         // Lock first: a row must never be visible before its owner's lock.
         let lock = rand::random::<i64>();
         let token = owner_token(lock, repeated);
@@ -217,11 +242,11 @@ impl AutomodStore {
         .rows_affected()
             == 1;
         if inserted {
-            return Ok(ClaimResult::Acquired(DeliveryClaim {
+            return Ok(Some(ClaimResult::Acquired(DeliveryClaim {
                 key: key.clone(),
                 token: token.into(),
                 hold: Mutex::new(Some(hold)),
-            }));
+            })));
         }
         let row: Option<ClaimRow> = sqlx::query_as(
             "SELECT result_json, matched_filter, matched_guild_id, matched_channel_id,
@@ -248,10 +273,10 @@ impl AutomodStore {
             previous,
         )) = row
         else {
-            return Ok(ClaimResult::InFlight);
+            return Ok(None);
         };
         if let Some(result) = result {
-            return Ok(ClaimResult::Replayed(result.0));
+            return Ok(Some(ClaimResult::Replayed(result.0)));
         }
         let matched = match (filter_name, guild_id, channel_id, message_id, author_id) {
             (
@@ -265,7 +290,7 @@ impl AutomodStore {
                     // An unrecognised stored name is replayable state
                     // corruption, never an invented match: block the retry
                     // for explicit reconciliation instead of accepting fresh.
-                    return Ok(ClaimResult::InFlight);
+                    return Ok(Some(ClaimResult::InFlight));
                 };
                 Some(AutomodMatch {
                     subject: MessageSubject {
@@ -306,17 +331,17 @@ impl AutomodStore {
         .rows_affected()
             == 1;
         if !rotated {
-            return Ok(ClaimResult::InFlight);
+            return Ok(matched.is_some().then_some(ClaimResult::InFlight));
         }
         let claim = DeliveryClaim {
             key: key.clone(),
             token: token.into(),
             hold: Mutex::new(Some(hold)),
         };
-        Ok(match matched {
+        Ok(Some(match matched {
             Some(matched) if released => ClaimResult::Preserved(claim, matched),
             matched => ClaimResult::Recovered(claim, matched),
-        })
+        }))
     }
 
     /// Run one write of a claim on the connection that holds it. True when it

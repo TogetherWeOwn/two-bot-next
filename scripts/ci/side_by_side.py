@@ -19,12 +19,17 @@ SLOTS = int(os.environ.get("SIDE_BY_SIDE_SLOTS", "4"))
 TIMEOUT_SECONDS = 900
 RUNNER_VARIABLE = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # Every database on the test server shares its roles and template1, so these programs take a
-# lock for themselves.
+# lock for themselves. Only one program with the same lock runs at a time, and one with the
+# lock "server" runs while no other program does.
 EXCLUSIVE = {
     ("two-bot-core", "database_roles"): "roles",
     ("two-bot-cutover", "staging_migrate_db"): "roles",
     # Holds a session on template1, which stops every CREATE DATABASE meanwhile.
     ("two-bot-testsupport", "it"): "server",
+    # Busy on every core for minutes, which slows the programs next to them down until those
+    # run into their time limits. So these wait until the others are done.
+    ("two-bot-cutover", "gateway_milestone_rollback"): "server",
+    ("two-bot-cutover", "rollback_erased_members"): "server",
 }
 
 
@@ -93,7 +98,8 @@ def start(command):
             held.append(lock(folder / exclusive))
         if exclusive != "server":
             held.append(lock(folder / "server", fcntl.LOCK_SH))
-        if exclusive:
+        # Alone it needs no slot. Programs that wait for the server can hold all of them.
+        if exclusive and exclusive != "server":
             held.append(free_slot(folder))
         run(command, log)
     finally:

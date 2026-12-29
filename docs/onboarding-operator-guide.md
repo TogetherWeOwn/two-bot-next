@@ -431,11 +431,14 @@ the bot does not resume its session, and what Discord held for it is lost.
 - If the bot runs during the erasure, its next save stops it with
   `record changed from outside; checkpoint unchanged`, and it saves nothing that it
   received since. `/readyz` reports the failure for 75 seconds, then the program exits
-  with code 1. The next start does the same as after a pause. Still stop the bot
-  first. One that has no saved session yet does not notice the erasure. Rows about
-  messages, threads, voice and presence in `event_store` do not wait for the saved
-  position, so they can go on until the program exits. If the bot ran during an
-  erasure, run `erase-member` again before the next start.
+  with code 1. The next start does the same as after a pause. Rows that do not wait
+  for the saved position are not written either: levels, activity, and what
+  `event_store` has about messages, threads, voice and presence. But automod violations,
+  Voice Seeding and what a command stores do not look at the saved position, so the bot
+  can still write those until the program exits (#3880). One that has never saved a
+  position does not notice the erasure, and a version from before #3507 writes all of
+  these. So stop the bot first. If one ran during an erasure, run `erase-member` again
+  before the next start.
 - If the pause was longer than 15 minutes, or Discord refuses to resume, the bot does
   not learn who left in it. They stay on record as here and their music data stays,
   until they join and leave again. The bot does not take a member's absence from a
@@ -562,7 +565,12 @@ That loses what was stored since the start, also later choices.
 - It also repeats the purge if a member is opted out and the restored database still
   has rows about them. Do not add a row to `privacy_opt_outs` by hand. The bot takes
   such a member for opted out already and deletes nothing.
-- It then leaves the member opted out or opted in, as in the previous database.
+- It then leaves the member opted out or opted in, as in the previous database. There is
+  one exception. If somebody asked for an opt-out again on the restored database, and the
+  previous one shows an opt-in, the opt-out stays. The command counts it as `opt-outs that
+  stay although the previous database does not have them`. It also counts an opt-out there
+  that was asked for again right before the backup, because the two look the same. If the
+  member wants to be in, they use `/privacy opt-in` once the bot runs.
 - An opt-out from before XP, streaks, badges, Sparks and lobby cards joined the purge
   [keeps those rows](privacy.md#member-opt-out-per-user-per-guild), and so does the
   command while the member stays opted out. If they opted in again since, it deletes
@@ -599,16 +607,27 @@ That loses what was stored since the start, also later choices.
 - It also refuses if a member opted in on the restored database after an opt-out that
   both databases have on record, whatever the gateway state says.
 
-For a rollback to a database from before a cutover, run steps 2 to 5 **before** you
-import the rows since then with `rollback-delta import`. Step 2 is needed because the
-gateway ran on that database before. The import of the rows also brings the later
-receipts and completed requests, and then nothing shows that the older database still
-has the data. After that import, run step 3 again. It must show no opt-outs, no
-requested deletions and no servers to purge.
-The import reports rows of `steam_member_erasure_fences` and
-`music_member_erasure_fences` as divergent. That is expected, because the database
-keeps its own later times. The comparison in step 7 names these rows too, so such a
-database does not pass it.
+If a member asks for an opt-out before the bot is back, store it on the previous database
+with [`privacy-opt-out --execute`](runbook.md#opt-out-requests) of this version, also if
+the member is opted out already, and make the copy after that. If you already have the
+copy, or can only read the previous database, store it right after the bot has started on
+the restored one. Step 7 allows no change before that.
+
+For a rollback to a database from before a cutover, follow the
+[order of a rollback](rollback-delta.md#order-of-a-rollback). The
+last export has every receipt, and `rollback-delta import` itself repeats the opt-outs,
+the requested deletions and the operator erasures that came after the backup. So steps 2
+to 5 are not needed. Skip them. Step 4 before the import can even keep a member out who
+is in again: one who had repeated their opt-out right before the backup, and opted in, out
+and in again after it. Step 5, before or after the import, would also delete what a member
+who came back has stored since. After the import, step 3 shows if all of it is repeated: no
+opt-outs, no requested deletions and no operator erasures. The import does not know which
+server purges the previous database has finished. So if step 3 shows servers to purge, run
+step 4 after the import. With no opt-outs, no opt-ins and no requested deletions left, it
+only queues these purges. If step 3 refuses with `the restored database knows of later
+changes than the previous one`, somebody stored an opt-out on the restored database, or the
+URLs are swapped. Steps 6 and 7 stay. If the previous database was in use since the backup,
+expect that such a database does not pass step 7.
 
 A restored session is resumed only if the backup is at most 15 minutes old. From an
 older one, or if Discord refuses to resume, the bot does not learn who left since, as

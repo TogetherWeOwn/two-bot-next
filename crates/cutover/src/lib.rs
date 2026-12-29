@@ -72,6 +72,7 @@ pub mod retention_unqueued;
 pub mod rollback_candidate;
 pub mod rollback_compare;
 pub mod rollback_delta;
+mod rollback_erasures;
 #[expect(
     clippy::expect_used,
     reason = "deferred while open PRs #3500 and #3720 edit this module; audited 0 outside-data panics"
@@ -99,8 +100,8 @@ pub use dedupe::{
     collapse_cross_source_duplicates, CollapseResult, DedupableEvent, DEFAULT_TOLERANCE_MS,
 };
 pub use intake_cap::{
-    over_cap_message, read_bytes_capped, read_string_capped, truncation_receipt, IntakeReadError,
-    INTAKE_CAP_BYTES, INTAKE_CAP_LABEL, MAX_KEPT_PROBLEMS,
+    over_cap_message, read_bytes_capped, read_string_capped, read_string_within,
+    truncation_receipt, IntakeReadError, INTAKE_CAP_BYTES, INTAKE_CAP_LABEL, MAX_KEPT_PROBLEMS,
 };
 pub use invite::{attribute_joins, attribute_single, invite_growth, InviteState, JoinAttribution};
 pub use mee6_names::{clean_mee6_name, translate_export, translate_mee6_template};
