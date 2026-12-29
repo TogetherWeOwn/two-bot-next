@@ -74,44 +74,6 @@ pub(crate) fn attribute_message(
     }
 }
 
-/// Read in dispatch order, before the independent thread activity writer can lag.
-/// On overflow, forget older comparisons rather than keeping an unbounded guild history.
-#[derive(Default)]
-pub(crate) struct Visibility {
-    pub bans: u64,
-    threads: std::collections::HashMap<Id<ChannelMarker>, u64>,
-    forgotten: u64,
-}
-
-impl Visibility {
-    pub fn observe(&mut self, event: &Event, sequence: u64) -> u64 {
-        match event {
-            Event::RoleCreate(_)
-            | Event::RoleDelete(_)
-            | Event::RoleUpdate(_)
-            | Event::GuildUpdate(_) => {
-                self.bans = sequence;
-            }
-            Event::MemberUpdate(member) if member.user.bot => self.bans = sequence,
-            Event::ThreadUpdate(thread) => {
-                if self.threads.len() >= 1024 {
-                    self.threads.clear();
-                    self.forgotten = sequence;
-                }
-                self.threads.insert(thread.id, sequence);
-            }
-            Event::ThreadMemberUpdate(member) => {
-                return member
-                    .id
-                    .and_then(|id| self.threads.get(&id).copied())
-                    .unwrap_or(self.forgotten);
-            }
-            _ => {}
-        }
-        0
-    }
-}
-
 pub(crate) fn dispatch(guild: Id<GuildMarker>, event: &Event) -> Vec<LifecycleCapture> {
     if event.guild_id() != Some(guild) {
         return Vec::new();

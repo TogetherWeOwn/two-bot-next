@@ -28,7 +28,10 @@ use futures_util::StreamExt as _;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, ShardId};
-use twilight_model::id::{marker::GuildMarker, Id};
+use twilight_model::id::{
+    marker::{ChannelMarker, GuildMarker},
+    Id,
+};
 use two_bot::live_gateway::LiveGateway;
 use two_bot::voice_rooms::{build_production_runtime, VoiceEventSink};
 use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
@@ -847,6 +850,44 @@ async fn join_rsvp_drain(
                 "interaction drain deadline exceeded".into(),
             ))
         }
+    }
+}
+
+/// Read in dispatch order, before the independent thread activity writer can lag.
+/// On overflow, forget older comparisons rather than keeping an unbounded guild history.
+#[derive(Default)]
+struct Visibility {
+    bans: u64,
+    threads: std::collections::HashMap<Id<ChannelMarker>, u64>,
+    forgotten: u64,
+}
+
+impl Visibility {
+    fn observe(&mut self, event: &Event, sequence: u64) -> u64 {
+        match event {
+            Event::RoleCreate(_)
+            | Event::RoleDelete(_)
+            | Event::RoleUpdate(_)
+            | Event::GuildUpdate(_) => {
+                self.bans = sequence;
+            }
+            Event::MemberUpdate(member) if member.user.bot => self.bans = sequence,
+            Event::ThreadUpdate(thread) => {
+                if self.threads.len() >= 1024 {
+                    self.threads.clear();
+                    self.forgotten = sequence;
+                }
+                self.threads.insert(thread.id, sequence);
+            }
+            Event::ThreadMemberUpdate(member) => {
+                return member
+                    .id
+                    .and_then(|id| self.threads.get(&id).copied())
+                    .unwrap_or(self.forgotten);
+            }
+            _ => {}
+        }
+        0
     }
 }
 
@@ -2314,7 +2355,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             None::<crate::member_list::Retry>,
             Vec::new(),
             limited_replay,
-            crate::gateway_lifecycle_capture::Visibility::default(),
+            Visibility::default(),
         ),
         move |(
             mut shard,
