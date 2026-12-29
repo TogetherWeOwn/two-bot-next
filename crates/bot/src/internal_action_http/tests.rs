@@ -931,17 +931,15 @@ async fn missing_nonce_or_claim_storage_prevents_any_effect() {
     db.close().await.unwrap();
 }
 
-fn unknown_persist_failures(start: usize) -> Vec<String> {
-    crate::tracing_capture::global().text()[start..]
-        .lines()
+fn unknown_persist_failures(logs: &str) -> Vec<String> {
+    logs.lines()
         .filter(|line| line.contains(r#"msg="internal_action_unknown_state_persist_failed""#))
         .map(str::to_owned)
         .collect()
 }
 
-fn terminal_persist_failures(start: usize) -> Vec<String> {
-    crate::tracing_capture::global().text()[start..]
-        .lines()
+fn terminal_persist_failures(logs: &str) -> Vec<String> {
+    logs.lines()
         .filter(|line| line.contains(r#"msg="internal_action_terminal_persist_failed""#))
         .map(str::to_owned)
         .collect()
@@ -954,7 +952,7 @@ async fn member_preclaim_malformed_emits_no_terminal_diagnostic() {
     let _tracing = TRACING_DIAGNOSTIC_LOCK.lock().await;
     let _flag = ADD_MEMBER_FLAG_LOCK.lock().await;
     set_add_member_flag(true);
-    let start = crate::tracing_capture::global().text().len();
+    let mark = crate::tracing_capture::global().mark();
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     let app = router(state(db.pool().clone(), effect.clone()));
     for (raw, intent) in [
@@ -973,8 +971,9 @@ async fn member_preclaim_malformed_emits_no_terminal_diagnostic() {
         assert!(!body.to_string().contains("fixture-oauth"));
     }
     assert_eq!(effect.calls(), 0);
-    assert_eq!(terminal_persist_failures(start).len(), 0);
-    assert_eq!(unknown_persist_failures(start).len(), 0);
+    let logs = mark.text();
+    assert_eq!(terminal_persist_failures(&logs).len(), 0);
+    assert_eq!(unknown_persist_failures(&logs).len(), 0);
     let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM internal_idempotency")
         .fetch_one(db.pool())
         .await

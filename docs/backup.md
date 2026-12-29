@@ -191,7 +191,7 @@ upload command; argv and child output never echoed):
 ## The format
 
 Gzipped NDJSON, one object per line: `manifest` / `row` / `end`. New dumps
-write **v21** (including guild event templates and reminder rules, Steam and music erasure cutoffs, durable voice-create reservations, the retention
+write **v23** (including guild event templates and reminder rules, Steam and music erasure cutoffs, durable voice-create reservations, the retention
 queues, the seasonal XP projection, the event store: voice capture plus
 presence capture plus member-capture deltas plus message/reaction capture
 plus thread lifecycle plus stage/interaction-observe/audit-log capture plus
@@ -204,7 +204,9 @@ pre-stream-ledger **v7**, pre-guild-counters **v8**, pre-epoch-claim **v9**,
 pre-tombstone **v10**, pre-registry **v11**, pre-event-voice **v12** and
 pre-starboard **v13**, pre-giveaways **v14**, pre-instance-windows **v15** and
 pre-attendance **v16**, pre-Voice Seeding **v17**, pre-Steam-cutoff **v18** and
-pre-music-cutoff **v19** and pre-event-tools **v20**.
+pre-music-cutoff **v19**, pre-event-tools **v20**, pre-music-positions **v21**
+and **v22** without the journal position. Databases with only the cutover
+migrations lack `rollback_journal` and still produce v22 archives.
 
 **0480 rollback:** A pre-0480 binary refuses v17 archives and cannot run member
 erasure or drain guild purges on the migrated schema, even with empty attendance
@@ -224,14 +226,26 @@ keeps the old leaderboard confirmation, which this archive leaves out. Close the
 before either service reads it: see
 [Close a copy of the whole database](runbook.md#close-a-copy-of-the-whole-database).
 
+**v23 rollback:** Older binaries refuse v23 archives. Keep a build that reads
+v23 to recover the journal position on a fresh target.
+
+**v22 rollback:** A binary that writes v21 refuses v22 archives. Before you
+roll back past v22, keep a v21 archive or a build that reads v22. A v21 archive
+does not protect favorite and playlist ids on a fresh target (see below).
+
 The manifest carries per-table `{name, columns, column_types, count}` taken
 inside one `REPEATABLE READ` transaction, the `events` high-water mark, the
 source's applied migrations and `sequenceMarks`: for every serial, identity and
 standalone settings allocator, `{table, column, lastValue, isCalled, increment}`
-read from the sequence itself. Rows cannot show values that were handed out
-and then deleted; the marks can. Sequences are not MVCC, so a mark is the
-position when the dump read it, at or beyond every value in the snapshot. The
-dump role needs `SELECT` on those sequences. It also needs `SELECT` on the
+read from the sequence itself. From v22, the manifest must include marks for
+`music_favorites.id` and `music_playlists.id`. From v23, it must also include
+`rollback_journal.id`. The rows of all three tables stay excluded.
+Rows cannot show values that were handed out and then deleted; the marks can.
+Sequences are not MVCC, so a mark is the position when the dump read it, at or
+beyond every value in the snapshot. The backup login in `TWO_DATABASE_URL`
+needs `SELECT` on all those sequences, including `music_favorites_id_seq`,
+`music_playlists_id_seq` and `rollback_journal_id_seq` when present. It needs
+no read access to the three excluded tables. It also needs `SELECT` on the
 cutover migration ledger (`_sqlx_migrations`) when that table exists: the
 manifest records the applied cutover migrations as restore's evidence for the
 0469/0470 replay gates, and an existing ledger the dump role cannot read refuses the
@@ -328,6 +342,8 @@ versioned additions introduced later:
 | v19 | Full inventory. Restore clears derived Steam links and games and keeps the latest erasure cutoff from the archive or destination. |
 | v20 | Adds music erasure cutoffs. Restore keeps the latest cutoff for each guild and member digest. Favorites and naming preferences are excluded from logical archives and cleared on restore. |
 | v21 | Adds guild event templates and reminder rules. Restoring a v20 or earlier archive clears these guild settings and returns reminders to their default timing. |
+| v22 | Full inventory. Adds the id positions of music favorites and playlists, without their rows. |
+| v23 | Adds the position of `rollback_journal.id`. Journal and watermark rows stay excluded. |
 
 These are narrow waivers, not permission to omit arbitrary tables. An
 incomplete new archive refuses at inspection. The frozen 85-table v4 fixture
@@ -514,14 +530,39 @@ to the dump: take a cutover or recovery dump with writers stopped.
 standalone sequences against those marks. It fails when a live position is past
 its mark or has none, which a new dump fixes.
 
-Sequences of excluded tables have no mark, and restore never moves them. An
-in-place restore keeps their positions. A fresh target counts from the start
-again. `scripts/rollback_readiness_probe.py` accepts that for
-`gateway_onboarding_jobs.id`, because the id is not used outside the bot. It
-accepts `music_favorites.id` and `music_playlists.id` only while the live
-sequence has never been used. The music Worker holds tokens made from favorite
-ids, and members type playlist ids into `/music playlist`, so a reused id could
-validate an old token or select a different playlist.
+The rows of `music_favorites` and `music_playlists` are never archived, but
+their ids outlive them. The music Worker holds tokens made from favorite ids, and
+members type playlist ids into `/music playlist`, so a reused id could validate
+an old token or select a different playlist. Archives from v22 carry both positions,
+and restore moves both sequences like any other allocator. A v21 or older archive
+cannot. An in-place restore from one keeps the target's positions, but a fresh
+target counts from 1 again. Restore and `--dry-run` then print a warning, and
+`scripts/rollback_readiness_probe.py` fails if either sequence was ever used. To
+fix that, take a new backup.
+
+Rollback deltas carry journal ids. If a fresh target reuses an id, the importer
+can skip a different row with the same id. A v23 restore resumes past the
+source's issued ids and keeps any higher target position. A v22 or older archive
+lacks that position. Restore and `--dry-run` name the missing `rollback_journal.id`
+in a warning. If the live journal has issued ids, the probe rejects such an
+archive. Take a new backup with the writers stopped.
+
+Restore never moves the sequences of other excluded tables. The probe accepts
+that for `gateway_onboarding_jobs.id`, because the id is not used outside the bot.
+
+The probe still reads every live sequence, including that one. A login that also runs
+the live query from `--print-sequences-query` needs `SELECT` on
+`gateway_onboarding_jobs_id_seq` in addition to the dump role's grants. `USAGE` is not
+enough. Without it, the `sequences` check fails and names the sequence. The backup
+itself does not need this grant.
+
+A restore or a rollback import sets the next id of a sequence without allocating
+it, and `pg_sequences` shows such a sequence as never used. The probe therefore
+reads each sequence itself and counts every id before the next one as issued.
+
+After upgrading, run the SQL from `--print-sequences-query` again and replace
+the JSON file you pass to `--sequences`. The probe rejects older results because
+they cannot distinguish an unused sequence from a restarted one.
 
 PostgreSQL behavior references:
 - [Serial/identity ownership discovery](https://www.postgresql.org/docs/16/functions-info.html)
@@ -922,8 +963,11 @@ cutover plan and gates separately; these examples are scratch-only.
 ## S6 hook (Founding Engineer)
 
 `cmd_restore` does **not** run migrations. Provision the target with the current
-`crates/cutover/migrations` schema through the separately authorized cutover path;
-backup/restore refuses a missing required table rather than migrating implicitly.
+`crates/cutover/migrations` schema through the separately authorized cutover path.
+Those migrations do not create `rollback_journal`, so also apply
+`crates/store/migrations/0406_rollback_journal.sql`, as the restore drill does.
+Backup/restore refuses a missing required table rather than migrating implicitly,
+and a v23 archive needs `rollback_journal`.
 The reader tolerates archived columns the target lacks (`dropped_columns` report,
 target types win), but it never silently drops nonempty archived legacy tables
 that have no target. Cutover execution and production restore remain separately

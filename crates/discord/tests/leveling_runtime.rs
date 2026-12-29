@@ -298,6 +298,8 @@ async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
         vec![
             ScriptedResponse::json(200, json!({"roles":[]})),
             ScriptedResponse::status(204),
+            // The message comes back, and its role is already there.
+            ScriptedResponse::json(200, json!({"roles":[ROLE]})),
         ],
         ScriptedResponse::status(500),
     )
@@ -356,10 +358,11 @@ async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
         .unwrap();
     assert_eq!(awards, 2);
     let requests = mock.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[1].method, "PUT");
     assert!(requests[1].path.ends_with(&format!("/roles/{ROLE}")));
+    assert_eq!(requests[2].method, "GET");
     let ladder = store::role_rewards(&db.pool, &GUILD.to_string())
         .await
         .unwrap();
@@ -373,6 +376,73 @@ async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
     .unwrap()
     .grant
     .is_empty());
+    mock.shutdown().await;
+    db.close().await;
+}
+
+/// The store would ignore it, so it neither waits for the member's award lock nor
+/// reports a saved award.
+#[tokio::test]
+async fn a_message_in_cooldown_skips_the_award_transaction() {
+    const LONG: &str = "a message that can earn";
+    let db = TestDb::new().await;
+    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
+    let start = || {
+        let bot = OrderedLevelingPipeline::new(
+            MemStore::new(),
+            Some(runtime(db.pool.clone(), &mock, OnboardingMode::Legacy)),
+        );
+        bot.set_message_content_delivered(true);
+        bot
+    };
+    let (bot, restarted) = (start(), start());
+    let lock = || async {
+        let mut other = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))")
+            .bind(GUILD.to_string())
+            .bind(MEMBER.to_string())
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        other
+    };
+    async fn send(
+        bot: &OrderedLevelingPipeline<MemStore>,
+        seconds: i64,
+        content: &str,
+    ) -> Vec<u64> {
+        let (mut event, at) = (message(seconds), at(seconds));
+        if let Event::MessageCreate(message) = &mut event {
+            message.content = content.into();
+        }
+        let sent = bot.handle_at(&event, &at, MessageEligibility::default());
+        let awards = tokio::time::timeout(std::time::Duration::from_secs(5), sent)
+            .await
+            .expect("a message in cooldown takes no award lock")
+            .unwrap();
+        awards.iter().map(|award| award.awarded).collect()
+    }
+
+    assert_eq!(send(&bot, 0, LONG).await, [15]);
+    // It can be the first message again, so the store decides.
+    assert_eq!(send(&bot, 0, LONG).await, [0]);
+    // A bot that has just started learns of the cooldown from the store.
+    assert_eq!(send(&restarted, 1, LONG).await, [0]);
+    let locked = lock().await;
+    for (bot, seconds) in [(&bot, 1), (&bot, 59), (&restarted, 2), (&restarted, 59)] {
+        assert!(send(bot, seconds, LONG).await.is_empty());
+    }
+    locked.rollback().await.unwrap();
+
+    // A short message earns nothing and starts the cooldown again.
+    assert_eq!(send(&bot, 60, "hi").await, [0]);
+    let locked = lock().await;
+    assert!(send(&bot, 61, LONG).await.is_empty());
+    assert!(send(&bot, 119, LONG).await.is_empty());
+    locked.rollback().await.unwrap();
+    assert_eq!(send(&bot, 120, LONG).await, [15]);
+
+    drop((bot, restarted));
     mock.shutdown().await;
     db.close().await;
 }

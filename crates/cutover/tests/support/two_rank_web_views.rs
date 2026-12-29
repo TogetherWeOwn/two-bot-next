@@ -153,7 +153,7 @@ async fn definitions(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     .await
 }
 
-/// A database on the release before 0515, with every reviewed owner and grant.
+/// A database without 0515 and 0516, with every reviewed owner and grant.
 async fn seed_five_ranks(
     fx: &Fixture,
     admin: &mut PgConnection,
@@ -164,7 +164,7 @@ async fn seed_five_ranks(
             chain
                 .migrator()?
                 .iter()
-                .filter(|m| m.version < VERSION)
+                .filter(|m| m.version != VERSION && m.version != 516)
                 .cloned()
                 .collect(),
         );

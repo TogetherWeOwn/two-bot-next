@@ -76,6 +76,15 @@ WHERE NOT m.is_bot
                 AND to_jsonb(known) ->> 'hides_guild_id' = m.guild_id
                 AND NOT ((to_jsonb(known) -> 'purged_guild_ids') ? m.guild_id))
 $view$;
+    hidden text := $view$
+SELECT h.member_id
+FROM web_v1.contract_meta cm
+JOIN leaderboard_hides h ON h.guild_id = cm.guild_id AND h.source <> 'web'
+UNION
+SELECT p.member_id
+FROM web_v1.contract_meta cm
+JOIN privacy_opt_outs p ON p.guild_id = cm.guild_id
+$view$;
     visibility text := $view$
 SELECT cm.guild_id,
        -- Read through JSON so this file still applies before migration 0516 adds
@@ -101,11 +110,14 @@ BEGIN
         EXECUTE format('CREATE OR REPLACE VIEW %I.member_voice_seeding WITH (security_barrier = true) AS ', web)
             || replace(definition, 'web_v1', quote_ident(web));
     END IF;
-    IF EXISTS (SELECT FROM pg_catalog.pg_class c
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-               WHERE n.nspname = web AND c.relname = 'leaderboard_visibility') THEN
+    IF EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname = web) THEN
+        EXECUTE format('CREATE OR REPLACE VIEW %I.leaderboard_hidden_members WITH (security_barrier = true) AS ', web)
+            || replace(hidden, 'web_v1', quote_ident(web));
         EXECUTE format('CREATE OR REPLACE VIEW %I.leaderboard_visibility WITH (security_barrier = true) AS ', web)
             || replace(visibility, 'web_v1', quote_ident(web));
     END IF;
 END
 $migration$;
+
+UPDATE web_contract_meta SET contract_version = '1.4'
+ WHERE singleton AND contract_version = '1.3';

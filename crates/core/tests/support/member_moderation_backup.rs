@@ -24,7 +24,8 @@ async fn backup_database() -> (PgPool, PgPool, String) {
     .execute(&pool)
     .await
     .unwrap();
-    for table in dump_file::DUMP_TABLES {
+    let rowless = dump_file::ROWLESS_ALLOCATORS.iter().map(|(table, _)| table);
+    for table in dump_file::DUMP_TABLES.iter().chain(rowless) {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(*table)
             .fetch_one(&pool)

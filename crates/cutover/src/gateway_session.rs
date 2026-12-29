@@ -16,7 +16,7 @@ use twilight_model::id::{
 use two_bot_core::analytics_family::{category_of_event, AnalyticsCategory};
 use two_bot_core::gateway_funnel::{FunnelBatch, SnapshotWrite};
 use two_bot_core::gateway_session::{BootDirective, DispatchAction, GatewaySession, ResumePolicy};
-use two_bot_core::onboarding_store::record_unconfirmed;
+use two_bot_core::onboarding_store::{record_unconfirmed, MarkedWelcome, MemberStayRecord};
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
@@ -34,8 +34,6 @@ pub struct GatewayJob {
     pub payload: String,
     pub occurred_at_ms: i64,
 }
-
-const QUEUE_FULL: &str = "onboarding durable queue capacity exceeded; checkpoint unchanged";
 
 /// An erasure, a restore or an import changed the record while the bot ran, or
 /// another process saved events. What this one has received may be older than that,
@@ -111,11 +109,6 @@ impl Held {
     }
 }
 
-/// The refused dispatch stays with Discord until accepted jobs make room.
-pub fn is_onboarding_queue_full(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::InvalidArgument(reason) if reason == QUEUE_FULL)
-}
-
 /// Opens the payload of a job whose message is on its way to Discord. Every
 /// version treats a payload with this key as interrupted and never runs it.
 const SENDING: &str = r#"{"interrupted_interaction":"send","#;
@@ -159,6 +152,16 @@ pub struct QueuedMember {
     pub leaves_later: bool,
     /// When the bot last carried out a deletion they requested.
     pub deleted_at_ms: Option<i64>,
+}
+
+impl QueuedMember {
+    #[must_use]
+    pub fn stay_record(&self) -> MemberStayRecord {
+        MemberStayRecord {
+            joined_at_ms: self.joined_at_ms,
+            deleted_at_ms: self.deleted_at_ms,
+        }
+    }
 }
 
 pub async fn queued_member(
@@ -482,6 +485,20 @@ impl Drop for DiscardUnlessReleased {
     }
 }
 
+/// Records that a gateway ran on this database since the last restore or import.
+/// Survives session clearing and member erasure; cleared only by `end_stay_proofs`.
+pub(crate) async fn mark_gateway_started(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO gateway_starts (singleton, started_at)
+         VALUES (TRUE, clock_timestamp())
+         ON CONFLICT (singleton) DO UPDATE
+         SET started_at = GREATEST(gateway_starts.started_at, EXCLUDED.started_at)",
+    )
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct GatewaySessionStore {
     pool: PgPool,
@@ -570,6 +587,9 @@ impl GatewaySessionStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        if advanced == 1 {
+            mark_gateway_started(&mut tx).await?;
+        }
         tx.commit().await?;
         if advanced == 1 {
             *held = Some(next);
@@ -603,6 +623,7 @@ impl GatewaySessionStore {
         .bind(&next.stored)
         .execute(&mut *tx)
         .await?;
+        mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *held = Some(next);
         Ok(())
@@ -798,6 +819,7 @@ impl GatewaySessionStore {
         } else {
             BootDirective::None
         };
+        mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *held = loaded;
         Ok((saved, directive))
@@ -873,11 +895,14 @@ impl GatewaySessionStore {
 
     pub async fn clear(&self) -> Result<(), sqlx::Error> {
         let mut held = self.writer.lock().await;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM gateway_sessions WHERE guild_id = $1 AND shard_id = $2")
             .bind(&self.guild_id)
             .bind(self.shard_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        mark_gateway_started(&mut tx).await?;
+        tx.commit().await?;
         *held = None;
         Ok(())
     }
@@ -956,6 +981,17 @@ impl GatewaySessionStore {
         lifecycle: &[LifecycleCapture],
         music_departure: Option<MusicDeparture>,
     ) -> Result<(DispatchAction, Option<i64>), sqlx::Error> {
+        // Only the batch writes a vote's answer. A direct row would lose it and
+        // could keep the batched row out by taking its delivery key.
+        let is_vote = crate::guild_dispatch_capture::is_activity;
+        if capture.as_ref().is_some_and(|row| {
+            is_vote(row.event_type) || row.extra.as_ref().is_some_and(|extra| extra.is_activity())
+        }) || lifecycle.iter().any(|row| is_vote(row.event_type))
+        {
+            return Err(sqlx::Error::InvalidArgument(
+                "gateway poll vote must use the activity batch; checkpoint unchanged".into(),
+            ));
+        }
         if job.is_none()
             && capture.is_none()
             && lifecycle.is_empty()
@@ -1297,18 +1333,6 @@ impl GatewaySessionStore {
             }
         }
         let job_id = if let Some(job) = job {
-            let queued: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM gateway_onboarding_jobs
-                 WHERE guild_id = $1 AND shard_id = $2
-                 AND state IN ('pending', 'running', 'failed')",
-            )
-            .bind(&self.guild_id)
-            .bind(self.shard_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if queued >= 32 {
-                return Err(sqlx::Error::InvalidArgument(QUEUE_FULL.into()));
-            }
             // An archive holds no jobs. Restored in place, it takes the checkpoint
             // back, and Discord sends events again whose jobs are still there.
             sqlx::query_scalar::<_, i64>(
@@ -1423,6 +1447,7 @@ impl GatewaySessionStore {
             tx.rollback().await?;
             return Err(record_changed());
         }
+        mark_gateway_started(&mut tx).await?;
         tx.commit().await?;
         *held = Some(next);
         Ok((DispatchAction::Apply, job_id))
@@ -1439,7 +1464,7 @@ impl GatewaySessionStore {
             .execute(&mut *tx)
             .await?;
         let uncertain: Vec<(i64, String, i64)> = sqlx::query_as(
-            "SELECT id, substring(payload FROM '\"member_id\":([0-9]+)'), occurred_at_ms
+            "SELECT id, payload, occurred_at_ms
              FROM gateway_onboarding_jobs
              WHERE guild_id = $1 AND shard_id = $2 AND state = 'running'
                AND starts_with(payload, $3 || '\"Welcome\":')",
@@ -1449,11 +1474,18 @@ impl GatewaySessionStore {
         .bind(SENDING)
         .fetch_all(&mut *tx)
         .await?;
-        for (job_id, member, at) in uncertain {
-            let known = queued_member(&mut *tx, job_id, &self.guild_id, &member).await?;
-            if let Some(joined) = known.joined_at_ms {
-                let at = format_iso_millis(at.max(joined));
-                record_unconfirmed(&mut tx, &self.guild_id, &member, joined, &at).await?;
+        for (job_id, payload, occurred_at_ms) in uncertain {
+            let Some(welcome) = MarkedWelcome::parse(&payload, occurred_at_ms) else {
+                tracing::warn!(
+                    job_id,
+                    "marked welcome payload unreadable; no receipt recorded"
+                );
+                continue;
+            };
+            let known =
+                queued_member(&mut *tx, job_id, &self.guild_id, welcome.member_id()).await?;
+            if let Some(receipt) = welcome.receipt_for(known.stay_record()) {
+                record_unconfirmed(&mut tx, &self.guild_id, receipt).await?;
             }
         }
         let recovered: Vec<(i64, String)> = sqlx::query_as(

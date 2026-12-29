@@ -79,10 +79,14 @@ both through `DUMP_TABLES` (`crates/core/src/backup/dump_file.rs`, via
 abort), and the go.two.gg `REDIRECT_DB` connector reads `invite_campaigns`
 (`wrangler/src/redirect-store.ts`, unbound today with a snapshot fallback).
 Each of those readers needs its own reviewed identity. The reviewed backup
-identity also needs `SELECT` on the SQLx ledger (`_sqlx_migrations`) when it
+identity needs `SELECT` on `music_favorites_id_seq` and `music_playlists_id_seq`
+from v22 and on `rollback_journal_id_seq` from v23. It needs no read access to
+the three tables. It also needs `SELECT` on the SQLx ledger (`_sqlx_migrations`) when it
 exists, because the dump records the applied cutover migrations in the
 manifest (see `docs/backup.md`); no group here gains that grant for backup —
-runtime stays unable to read the ledger. The plan transfers both
+runtime stays unable to read the ledger. A login that also runs the live query of
+`scripts/rollback_readiness_probe.py` needs `SELECT` on `gateway_onboarding_jobs_id_seq` too.
+The backup itself does not need that grant. The plan transfers both
 tables to the migrator and grants the migrator ALL with no runtime or reader
 grant; the verifier requires migrator ownership/privileges and rejects any
 runtime/reader access, including TOAST-storage ownership drift.

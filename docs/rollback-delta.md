@@ -1,11 +1,14 @@
 # Next-window delta report for rollback decisions
 
-`rollback-delta` measures the full captured Next delta from the `T_f`
-baseline, read-only. It answers the cutover rollback question: how many rows were inserted or updated after `T_f`, per
-bot-owned table. It never copies rows forward and never imports anything
-back: a reverse import stays out of scope. Code:
-`crates/cutover/src/rollback_delta.rs`, CLI:
-`crates/cutover/src/bin/rollback_delta.rs`.
+`rollback-delta` reports how many rows Next inserted or updated after
+`T_f` in each measurable bot-owned table. The report and `--export` are
+read-only. `rollback-delta import` checks the file offline by default.
+With `--apply --allow-live-target`, it inserts rows that do not conflict.
+`rollback-delta compare` checks a restored database against the previous one,
+row by row. Only its result says that the bot may start.
+
+See `crates/cutover/src/rollback_delta.rs`, `crates/cutover/src/rollback_import.rs`,
+`crates/cutover/src/rollback_compare.rs`, and `crates/cutover/src/bin/rollback_delta.rs`.
 
 ## Invocation
 
@@ -23,12 +26,113 @@ python3 scripts/cargo_cache.py run -- build -p two-bot-cutover --bin rollback-de
   > <run-scratch>/rollback-delta.json
 ```
 
-`--since` is required, RFC3339, and must not be in the future; a missing,
-malformed, or future value exits 2 with no database connection attempt.
-`TWO_DATABASE_URL` is required; no migrations are applied. Exit **0** means a
-complete summary was written; **2** means refused arguments or an export-cap
-refusal; **1** means the database could not be opened. Database errors and
-URLs are not printed.
+Reports and exports require `TWO_DATABASE_URL` and an RFC3339 timestamp
+for `--since`. A missing, malformed, or future timestamp causes exit **2**
+before the tool connects. Other invalid arguments and exports over the row
+limit also cause exit **2**. Exit **0** means success. A failed connection
+gives exit **1**. The tool runs no migrations and hides database errors and URLs.
+
+## Before the bot starts on a restored database
+
+A backup holds every row as it was then. If the bot starts on it, it can send a
+message, publish a post or lift a ban for the second time. While you can read the
+previous database, called the source here, it is the only one with the latest state
+of every row. So use the source, or a copy of all of it.
+
+1. Stop the bot, and let nobody write to the source.
+2. If the bot can still run on the source, start it there again. Nothing is lost,
+   and you need none of the following steps. Do this only while the bot has not
+   started on the restored database. After that, each of the two has changes that the
+   other one lacks.
+3. If you can only read the source, copy all of it into a new, empty database. Make a
+   native PostgreSQL copy after the bot has stopped, for example with `pg_dump` and
+   `pg_restore`, or with a tool of your provider. Do not use `two-bot backup` for
+   this. Its archives leave out some tables. If the new server lacks the
+   [roles](database-roles.md) of the source, create them there first. Delete the dump
+   file afterwards.
+4. Follow [Restored databases](onboarding-operator-guide.md#restored-databases) for
+   the copy. The last step there is this comparison. `TWO_PREVIOUS_DATABASE_URL`
+   names the source, and `TWO_DATABASE_URL` the copy:
+
+   ```sh
+   rollback-delta compare > differences.txt
+   ```
+
+   Start the bot only after exit **0**, and change nothing in either database in
+   between. After that start, use only the copy.
+
+On any other exit, keep the bot off. **Do not repair the named rows by hand**, and do
+not copy or delete single rows. Rows depend on each other, and no command fits every
+table. Go back to step 2 or step 3.
+
+A restored backup, with or without an import, has to pass the same comparison. After
+the source has been in use, expect that it does not. An archive leaves out tables such
+as `rollback_journal`, and an import adds rows but does nothing else.
+
+If the source itself holds wrong data, correct it there while the bot is off. A backup
+would also take back everything else that happened since. If you cannot read the source
+any more, no comparison is possible. Keep the bot off, as
+[Restored databases](onboarding-operator-guide.md#restored-databases) says.
+
+## Importing an export
+
+`rollback-delta import` adds the rows of an export to a restored database. It is for an
+authorized cutover rollback only. It updates and deletes no row, and it moves no
+sequence. So the bot still starts only after
+[the comparison](#before-the-bot-starts-on-a-restored-database).
+
+- Import before the bot starts on that database, and never after. The bot would give
+  new rows the IDs of exported ones, and the import then skips those.
+- First complete steps 3 to 5 of
+  [Restored databases](onboarding-operator-guide.md#restored-databases). The import
+  does not check opt-outs, deletion requests or erasures.
+- Take one fresh export from the stopped source, after all privacy actions. Never
+  import one from before a later opt-out or erasure. It can bring those rows back, and
+  `repeat-privacy` does not find all of them afterwards. Do not repeat an opt-out or
+  erasure after the import. It can delete new rows of a member who came back.
+- Keep the export only for that window, under the retention rules of the source.
+
+Check the file offline first. This writes nothing and needs no database:
+
+```sh
+rollback-delta import --file rollback-rows.ndjson
+```
+
+Both this check and `--apply` refuse a file over 8 MiB or a line over 1 MiB with exit
+**2**. You can split a file between lines, with parent rows before their children. Never
+cut a line. Then import it:
+
+```sh
+rollback-delta import --file rollback-rows.ndjson --apply --allow-live-target
+```
+
+Exit **3** means that rows with the same key differ. The import kept those of the
+restored database and committed the rest. `--acknowledge-divergent` only changes the
+exit code.
+
+## What the comparison proves
+
+`rollback-delta compare` reads `TWO_PREVIOUS_DATABASE_URL` (the source) and
+`TWO_DATABASE_URL` (the restored database), each in one read-only snapshot. It writes
+to neither.
+
+- It takes the tables and sequences of the `public` schema from both databases.
+  There is no list to maintain, so it also compares a table that no other part
+  of this guide names.
+- It compares every column of every row by SHA-256. A sequence may be ahead of
+  the source, but not behind.
+- stdout names rows by key only, or by all columns in a table without a key. IDs,
+  numbers and dates are shown. Other values appear as the first 16 digits of their
+  SHA-256. Member IDs are personal data, so delete `differences.txt` afterwards.
+- One difference is required. The proofs that the empty import ends have to be gone,
+  and `gateway_starts` has to be empty, because no gateway has run yet. Everything
+  else has to be equal, also what a restore changes on purpose.
+- Exit **0**: equal. Exit **3**: at least one difference. Exit **1**: a database could
+  not be read, or both URLs name the same one. Exit **2**: wrong arguments or a
+  missing URL.
+
+It cannot know what happened in Discord after the source stopped, or whether
+someone still writes to the source. Step 1 covers that.
 
 ## What the report proves
 
@@ -84,6 +188,8 @@ from this map, and the acceptance battery pins the JSON encoding):
 | `backfill_history_messages` | `manual-reconcile-required` | Catch-up inserts are invisible after the fact; no alternate measured evidence is named for the window |
 | `community_scorecard_attempts` | `accept-with-reason` | A completed week is visible via `community_scorecard_runs.generated_at` |
 | `gateway_onboarding_jobs` | `accept-with-reason` | Transient restart-recovery queue; rows hold no durable member state |
+| `gateway_starts` | `accept-with-reason` | Local gateway-start marker cleared on restore and import; holds no durable member state |
+| `giveaway_draws` | `manual-reconcile-required` | Erasure edits winners and rerolls without changing `drawn_at`. [Reconcile all rounds](#reconcile-giveaway-draws-before-starting-the-gateway). |
 | `guild_settings_revision` | `accept-with-reason` | Changes are visible via `guild_settings.updated_at` |
 | `level_role_rewards` | `manual-reconcile-required` | Wholesale-replaced configuration with no alternate evidence named |
 | `lfg_roles` | `accept-with-reason` | Child rows are created and updated with the parent `lfg_posts` row |
@@ -105,6 +211,28 @@ A new `unmeasurable` spec without a pinned disposition breaks the coverage
 test (`acceptance_every_unmeasurable_spec_has_a_pinned_disposition`): pin
 `accept-with-reason` only under the rule above, otherwise
 `manual-reconcile-required`.
+
+## Reconcile giveaway draws before starting the gateway
+
+Keep both databases offline to users and stop all writers. Keep the previous
+database available. A draw can change long after its original announcement.
+The export omits **all** draws, including new rounds. Import rejects older
+files that contain draws. Regenerate the export with the current tool.
+
+1. A draw can name a member whose entry is gone if it committed after erasure. Look
+   for that in the source, before you copy or export it. Check both winner IDs and
+   replaced winners against authorized requests. Run `erase-member` on the source for
+   any remaining erased member.
+2. Follow [Restored databases](onboarding-operator-guide.md#restored-databases).
+   Run `repeat-privacy` and repeat authorized operator erasures **before**
+   importing the delta. Import can bring back the receipts that replay uses
+   to detect missing work.
+3. The comparison at the end covers every round, its parent, entries, pending
+   announcements and rerolls, also from before `--since`. If it names one, do not
+   reconcile it by hand. Never redraw or reset announcement progress to fill a gap.
+   Use [the source or a copy of it](#before-the-bot-starts-on-a-restored-database).
+4. Record only counts and the decision. Keep the database offline if evidence is
+   missing or an erased ID remains.
 
 ## Reviewed disposition: unmeasurable voice tables (voice window)
 

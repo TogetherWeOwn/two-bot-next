@@ -19,8 +19,9 @@ ALTER TABLE leaderboard_hides
     ADD COLUMN source TEXT NOT NULL DEFAULT 'discord'
         CHECK (source IN ('discord', 'web', 'support'));
 ALTER TABLE leaderboard_hides DROP CONSTRAINT member_leaderboard_opt_outs_pkey;
+CREATE UNIQUE INDEX leaderboard_hides_pkey ON leaderboard_hides (guild_id, member_id, source);
 ALTER TABLE leaderboard_hides
-    ADD CONSTRAINT leaderboard_hides_pkey PRIMARY KEY (guild_id, member_id, source);
+    ADD CONSTRAINT leaderboard_hides_pkey PRIMARY KEY USING INDEX leaderboard_hides_pkey;
 
 -- Under the old name, older releases still save, clear and read a member's own
 -- Discord choice, with these exact statements. Any other read of it is refused,

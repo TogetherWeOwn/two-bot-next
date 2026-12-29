@@ -5,10 +5,18 @@
 //! Without that proof the message can appear twice (#1572, #1584). Only this module
 //! can make the proof.
 
+use std::time::Duration;
+
 use sqlx::{Pool, Postgres};
+use tokio::time::Instant;
 use two_bot_core::send_admission::AdmissionError;
 
-use crate::executor::{ActionExecutor, DiscordError};
+use crate::executor::{ActionExecutor, DiscordError, BLOCKED_RETRY_SLEEP_MS};
+use crate::ratelimit_guard::GuardError;
+
+/// How long a sticky that was refused before waits for the send lane, ms. Long enough to
+/// meet the pause between two calls of a busy bot.
+pub const REFUSED_STICKY_WAIT_MS: u64 = 500;
 
 /// Proof that the post made under one claim is not in the channel.
 ///
@@ -37,6 +45,19 @@ pub struct FailedPost {
     pub not_posted: Option<NotPosted>,
 }
 
+impl FailedPost {
+    /// Other calls of the bot had the send lane, or their rate limit was still on. The
+    /// post never left, and it can be made once they are done.
+    #[must_use]
+    pub fn had_no_turn(&self) -> bool {
+        let paused = matches!(
+            self.error,
+            DiscordError::Guard(GuardError::AdmissionTimeout | GuardError::GlobalPaused)
+        );
+        paused || self.error.is_admission_blocked()
+    }
+}
+
 impl ActionExecutor {
     /// Post a sticky under its claim, and wait for a busy send lane like
     /// [`Self::post_message_with_blocked_retry`]. The lane reports only refusals here,
@@ -50,13 +71,25 @@ impl ActionExecutor {
     ) -> Result<String, FailedPost> {
         self.post_message_with_blocked_retry(channel_id, content, Some(nonce))
             .await
-            .map_err(|error| {
-                let unsent = error.proves_no_effect() || refused_by_lane(&error);
-                FailedPost {
-                    not_posted: unsent.then(|| NotPosted::under(claim_token)),
-                    error,
-                }
-            })
+            .map_err(|error| failed_sticky(error, claim_token))
+    }
+
+    /// [`Self::post_sticky`] for a sticky that a busy send lane refused before. It waits
+    /// for the lane for up to [`REFUSED_STICKY_WAIT_MS`].
+    pub async fn post_refused_sticky(
+        &self,
+        channel_id: &str,
+        content: &str,
+        nonce: u64,
+        claim_token: &str,
+    ) -> Result<String, FailedPost> {
+        self.retry_admission_blocked_before(
+            Instant::now() + Duration::from_millis(REFUSED_STICKY_WAIT_MS),
+            Duration::from_millis(BLOCKED_RETRY_SLEEP_MS),
+            |_| self.post_message(channel_id, content, Some(nonce)),
+        )
+        .await
+        .map_err(|error| failed_sticky(error, claim_token))
     }
 
     /// Post a scheduled message under its claim. A lane storage failure counts as
@@ -118,6 +151,14 @@ impl ActionExecutor {
         self.delete_message_confirmed(channel_id, message_id, reason)
             .await?;
         Ok(NotPosted::under(claim_token))
+    }
+}
+
+fn failed_sticky(error: DiscordError, claim_token: &str) -> FailedPost {
+    let unsent = error.proves_no_effect() || refused_by_lane(&error);
+    FailedPost {
+        not_posted: unsent.then(|| NotPosted::under(claim_token)),
+        error,
     }
 }
 

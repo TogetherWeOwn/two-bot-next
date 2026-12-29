@@ -58,7 +58,10 @@
 mod moderation;
 mod windows;
 
-pub use moderation::{sweep as run_moderation_retention, ModerationSweep};
+pub use moderation::{
+    schema_violations as moderation_retention_schema_violations, sweep as run_moderation_retention,
+    sweep_at as run_moderation_retention_at, ModerationSweep,
+};
 pub use windows::V12Cutover;
 use windows::{AUDIT, DETAIL, RAW};
 
@@ -923,6 +926,7 @@ async fn run_retention_core(
                     "retention user deletions deferred by unresolved replay guard or schema coverage"
                 );
             }
+            crate::member_erasure::release_kept_unbans(&mut tx).await?;
             let mut guilds: Vec<QueuedPurge> = sqlx::query_as(
                 "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT AS waited_secs, removal_id::text
                  FROM retention_guild_purge_queue WHERE NOT starts_with(guild_id, 'returned:')
@@ -1840,6 +1844,7 @@ async fn complete_request(
             crate::member_erasure::REPLAY_GUARD_REFUSAL.into(),
         ));
     }
+    crate::member_erasure::restart_giveaway_draws(tx, guild_id, user_id).await?;
     let erasure = crate::member_erasure::plan();
     for entry in &erasure.tables {
         if entry.table == "retention_deletion_requests" {
@@ -1856,8 +1861,10 @@ async fn complete_request(
             .execute(&mut **tx)
             .await?;
     }
+    crate::member_erasure::redact_giveaway_draws(tx, guild_id, user_id).await?;
     crate::privacy::steam_import::fence_erased_link(tx, guild_id, user_id).await?;
     crate::music_member::fence_erased_member(tx, guild_id, user_id).await?;
+    crate::member_erasure::mark_kept_unbans(tx, guild_id, user_id).await?;
     let receipt_id = format!("rcpt-{request_id}");
     let row: Option<(i64, i64)> = sqlx::query_as(
         "UPDATE retention_deletion_requests SET status = 'completed', completed_at = clock_timestamp(), receipt_id = $2 \

@@ -49,6 +49,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'community_scorecard_attempts', 'table'),
     ('public', 'community_scorecard_alerts', 'table'),
     ('public', 'gateway_sessions', 'table'),
+    ('public', 'gateway_starts', 'table'),
     ('public', 'gateway_onboarding_jobs', 'table'),
     ('public', 'voice_creators', 'table'),
     ('public', 'voice_rooms', 'table'),
