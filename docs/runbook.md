@@ -2317,7 +2317,8 @@ with `pending_truncated` true. To see what is still waiting, a repository admin 
 python3 scripts/deletion_status.py production   # or staging
 ```
 
-It starts `deletion-status.yml` on `main`, which reads through the existing read-only plan login. Run logs and
+It starts `deletion-status.yml` on the newest `production-*` tag, or on `main` for staging, which reads through the existing
+read-only plan login. Without such a tag it answers `no_production_tag`; [make one](production-deploy.md) on `main`. Run logs and
 artifacts here are public, so the counts come back sealed to a key that exists only for that command. Keep the
 output private.
 
@@ -3249,7 +3250,7 @@ A server's return cancels its cleanup only once the bot has handled it. A build 
 
 #### 4. Roll forward and start history again
 
-1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [dispatch the production deploy](production-deploy.md#recovery) from `main`.
+1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [tag `main` and deploy it](production-deploy.md#recovery) again.
 2. Check that `/readyz` is ready and serves that build. Check that a `retention_run` line has followed, then take a new preflight. Go on only if `unresolved`, `undecided` and `overdue` are 0 and `ticket_channels_read` is still 0. History stays off until then. If a transcript is overdue, wait for the ticket cleanup, which runs at the start and then every hour.
 3. Only `backfill-metadata` may start again, and only from a reviewed commit on `main` where `grep -c protected_channel_id crates/cutover/src/backfill_history.rs` is not 0. Nobody runs an older build or checkout of it again. Leave those where they are, and note in the release record which ones exist.
 4. Run `gh workflow enable production-statbot-backfill.yml`. The workflow builds `backfill-metadata` from `main`.
@@ -3626,8 +3627,8 @@ there is no reviewed claim/apply step and no separate dispatch. See
 
 There is no SHA or rollback dispatch input and no manual "redeploy the
 approved revision" workflow for production: to undo a bad change, merge a
-revert PR and dispatch `deploy-production.yml` from `main`. The same dispatch
-redeploys the current head. A failed post-deploy readiness check rolls back the Worker
+revert PR, [tag `main` and start the deploy](production-deploy.md) on the tag. The same steps
+redeploy the current head. A failed post-deploy readiness check rolls back the Worker
 version and container image automatically in the `rollback` job
 ([production-deploy.md#recovery](production-deploy.md#recovery)); no dispatch,
 input or reviewer is needed for that.
