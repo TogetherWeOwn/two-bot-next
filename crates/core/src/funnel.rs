@@ -6,6 +6,8 @@
 //! replay test (`crates/core/tests/funnel_replay.rs`) pins this parity
 //! against rows produced by the real legacy handlers.
 
+#![cfg_attr(not(test), deny(clippy::indexing_slicing))]
+
 use serde::{Deserialize, Serialize};
 
 /// Discord snowflake IDs. Legacy stores them as text; the core keeps raw u64
@@ -302,7 +304,9 @@ fn parse_zone(s: &str) -> Option<i64> {
     let (hh, mm): (i64, i64) = match rest.len() {
         2 => (rest.parse().ok()?, 0),
         4 => (rest[..2].parse().ok()?, rest[2..].parse().ok()?),
-        5 if rest.as_bytes()[2] == b':' => (rest[..2].parse().ok()?, rest[3..].parse().ok()?),
+        5 if rest.as_bytes().get(2) == Some(&b':') => {
+            (rest[..2].parse().ok()?, rest[3..].parse().ok()?)
+        }
         _ => return None,
     };
     if hh > 23 || mm > 59 {

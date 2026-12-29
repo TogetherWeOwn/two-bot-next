@@ -435,18 +435,21 @@ impl RejectionTelemetry {
 
         let Rejection { class, key, action } = rejection;
         let bucket_key = (class, key, action);
-        let (bucket, key, action) = if self.tracked.contains_key(&bucket_key) {
-            let bucket = self.tracked.get_mut(&bucket_key).expect("checked above");
-            (bucket, bucket_key.1, bucket_key.2)
-        } else if self.tracked.len() < self.config.max_tracked {
-            let (key, action) = (bucket_key.1.clone(), bucket_key.2);
-            (self.tracked.entry(bucket_key).or_default(), key, action)
-        } else {
-            (
+        let at_capacity = self.tracked.len() >= self.config.max_tracked;
+        let (bucket, key, action) = match self.tracked.entry(bucket_key) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let (_, key, action) = entry.key().clone();
+                (entry.into_mut(), key, action)
+            }
+            std::collections::btree_map::Entry::Vacant(entry) if !at_capacity => {
+                let (_, key, action) = entry.key().clone();
+                (entry.insert(Bucket::default()), key, action)
+            }
+            std::collections::btree_map::Entry::Vacant(_) => (
                 &mut self.overflow[class.index()],
                 KeyLabel::Other,
                 ActionLabel::Other,
-            )
+            ),
         };
 
         bucket.seen = bucket.seen.saturating_add(1);
