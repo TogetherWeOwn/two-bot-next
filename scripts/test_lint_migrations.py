@@ -444,6 +444,13 @@ def view_loop(body, rows="('members', $v$SELECT 2 AS member_id$v$)"):
 LEGACY_HIDE_VIEW_MIGRATION = "crates/cutover/migrations/0511_leaderboard_hide_sources.sql"
 LEGACY_HIDE_TABLE = "member_leaderboard_opt_outs"
 LEGACY_HIDE_PRIVS = frozenset(("select", "insert", "delete"))
+LEGACY_HIDE_QUERY = (
+    "select guild_id, member_id, opted_out_at from leaderboard_hides "
+    "where source = 'discord' and (select case when current_query() in ("
+    "'SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2)', "
+    "'DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2') "
+    "then true else concat('this release cannot apply every leaderboard hide')::boolean end)"
+)
 _DO_BLOCK_RE = re.compile(r"^DO\s+(?:LANGUAGE\s+\w+\s+)?(\$(?:[A-Za-z_]\w*)?\$.*)\s*$", re.I | re.S)
 _IF_RUNTIME_ROLE_RE = re.compile(
     r"^BEGIN\s+IF\s+EXISTS\s*\(\s*SELECT\s+FROM\s+pg_roles\s+WHERE\s+rolname\s*=\s*'two_bot_runtime'\s*\)"
@@ -542,15 +549,7 @@ def _has_guarded_hide_view(state: _SchemaSnapshot) -> bool:
         return False
     if view.kind != "view" or ("security_barrier", "true") not in view.options:
         return False
-    query = view.query_norm
-    required_clauses = (
-        "from leaderboard_hides",
-        "source = 'discord'",
-        "current_query()",
-        "else",
-        "boolean",
-    )
-    if not all(clause in query for clause in required_clauses):
+    if view.query_norm != LEGACY_HIDE_QUERY:
         return False
     for priv in LEGACY_HIDE_PRIVS:
         acl = state.defs.get(("acl", f"table public.{LEGACY_HIDE_TABLE}", "two_bot_runtime", priv))
@@ -597,12 +596,7 @@ class LegacyLeaderboardHideViewGuardTests(unittest.TestCase):
             "-- rollback-safe-drop: member_leaderboard_opt_outs\n"
             "ALTER TABLE member_leaderboard_opt_outs RENAME TO leaderboard_hides;\n"
         )
-        view_sql = (
-            "CREATE VIEW member_leaderboard_opt_outs WITH (security_barrier = true) AS "
-            "SELECT guild_id, member_id, opted_out_at FROM leaderboard_hides "
-            "WHERE source = 'discord' AND (SELECT CASE WHEN current_query() = 'q' "
-            "THEN true ELSE concat('blocked')::boolean END);\n"
-        )
+        view_sql = f"CREATE VIEW member_leaderboard_opt_outs WITH (security_barrier = true) AS {LEGACY_HIDE_QUERY};\n"
         grant_sql = (
             "DO $$\nBEGIN\n"
             "  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime') THEN\n"
@@ -621,6 +615,10 @@ class LegacyLeaderboardHideViewGuardTests(unittest.TestCase):
             "missing security_barrier": self.real_0511.replace("WITH (security_barrier = true) ", ""),
             "missing current_query guard": self.real_0511.replace("current_query()", "'x'"),
             "missing source discord": self.real_0511.replace("source = 'discord'", "true"),
+            "legacy read allowed": self.real_0511.replace(
+                "concat('this release cannot apply every leaderboard hide')::boolean", "true::boolean"
+            ),
+            "extra allowed query": self.real_0511.replace("current_query() IN (", "current_query() IN ('SELECT 1', "),
             "missing grants": bare + view_sql,
             "revoke in do block": bare
             + view_sql
