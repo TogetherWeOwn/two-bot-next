@@ -777,6 +777,15 @@ impl CommandRuntime {
         let guild_id = gates
             .configured_guild
             .expect("boot supplies configured guild");
+        #[cfg(test)]
+        let website_origin = two_bot_testsupport::confirming_website();
+        #[cfg(not(test))]
+        let website_origin =
+            if std::env::var("TWO_DEPLOY_ENV").is_ok_and(|value| value == "staging") {
+                "https://next.togetherweown.com"
+            } else {
+                "https://togetherweown.com"
+            };
         let leveling = LevelingRuntime::new(
             pool.clone(),
             Arc::new(executor.clone()),
@@ -784,11 +793,7 @@ impl CommandRuntime {
             onboarding,
         )
         .with_website(two_bot_discord::website_hides::WebsiteHides::new(
-            if std::env::var("TWO_DEPLOY_ENV").is_ok_and(|value| value == "staging") {
-                "https://next.togetherweown.com"
-            } else {
-                "https://togetherweown.com"
-            },
+            website_origin,
         ));
         let mut router = router_with_commands(gates);
         if let Some(application_id) = activation.application_id() {

@@ -36,15 +36,17 @@ async fn database() -> Option<TestDatabase> {
     )
 }
 
-/// Wait until this many sessions are queued on the two shared tables.
+/// Wait until this many sessions are queued on a lock in this test database.
+/// Both jobs also serialize on `web_contract_meta`, so the second session can
+/// wait on that row lock while the first waits on the held table.
 async fn queued(pool: &PgPool, sessions: i64) {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_locks
-                 WHERE NOT granted
-                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-                   AND relation IN ('member_exclusions'::regclass, 'member_ranks'::regclass)",
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND pid <> pg_backend_pid()
+                   AND wait_event_type = 'Lock'",
             )
             .fetch_one(pool)
             .await
@@ -56,7 +58,7 @@ async fn queued(pool: &PgPool, sessions: i64) {
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("{sessions} sessions never queued on the shared tables"));
+    .unwrap_or_else(|_| panic!("{sessions} sessions never queued on the shared locks"));
 }
 
 #[tokio::test]
@@ -77,6 +79,7 @@ async fn the_rank_job_and_the_retention_pass_never_deadlock() {
     for hold in [
         "LOCK TABLE member_exclusions IN SHARE ROW EXCLUSIVE MODE",
         "LOCK TABLE member_ranks IN SHARE ROW EXCLUSIVE MODE",
+        "SELECT FROM web_contract_meta WHERE singleton FOR UPDATE",
     ] {
         for rank_first in [true, false] {
             let start_rank = || {
