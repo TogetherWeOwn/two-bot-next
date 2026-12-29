@@ -33,8 +33,7 @@ use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
 use super::{begin_member_change, purge, purge_predicates, write_receipt};
 use crate::db::CutoverDb;
 use crate::member_erasure::{erase_member, ErasureMode};
-use crate::retention::cancel_guild_purge;
-use crate::retention_unqueued;
+use crate::retention_unqueued::{self, ScanError, RESTORE_SCAN};
 
 /// Begins the actor of every receipt that [`repeat_after_restore`] writes.
 pub const ACTOR_PREFIX: &str = "restore:";
@@ -73,6 +72,8 @@ pub enum RepeatError {
     Unconfirmed(usize),
     #[error("database error (details redacted)")]
     Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Scan(#[from] ScanError),
 }
 
 /// How much there was to do. Never says about whom.
@@ -211,7 +212,7 @@ struct Servers {
 }
 
 impl Servers {
-    async fn read(db: &CutoverDb) -> Result<Self, sqlx::Error> {
+    async fn read(db: &CutoverDb) -> Result<Self, RepeatError> {
         let queued: Vec<(String, OffsetDateTime)> =
             sqlx::query_as("SELECT guild_id, enqueued_at FROM retention_guild_purge_queue")
                 .fetch_all(db.pool())
@@ -230,7 +231,7 @@ impl Servers {
         guild: &str,
         restored: &HashSet<String>,
         copy: &CutoverDb,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<bool, RepeatError> {
         if self.queued.contains_key(guild) {
             return Ok(true);
         }
@@ -246,7 +247,12 @@ impl Servers {
         if !only_fences && !has_bot_rows(restored) && !restored.contains(CAPTURES) {
             return Ok(false);
         }
-        if kept != restored {
+        // A staff setting can appear or disappear without the bot leaving.
+        if has_bot_rows(restored)
+            || [CAPTURES, WRITTEN_BY_ERASURES]
+                .iter()
+                .any(|table| kept.contains(*table) != restored.contains(*table))
+        {
             return Ok(true);
         }
 
@@ -255,8 +261,7 @@ impl Servers {
         let mut source = self.db.pool().begin_with("BEGIN READ ONLY").await?;
         let mut target = copy.pool().begin_with("BEGIN READ ONLY").await?;
         for tx in [&mut source, &mut target] {
-            tx.execute("SET LOCAL statement_timeout = 0").await?;
-            tx.execute("SET LOCAL row_security = off").await?;
+            sqlx::raw_sql(RESTORE_SCAN).execute(&mut **tx).await?;
         }
         for (table, sql) in [
             (
@@ -276,9 +281,10 @@ impl Servers {
             let rows = || sqlx::query_scalar::<_, Vec<u8>>(sql).bind(guild);
             let mut before = rows().fetch(&mut *source);
             let mut after = rows().fetch(&mut *target);
+            let failed = |e| ScanError::reading(table, e);
             loop {
-                let row = before.try_next().await?;
-                if row != after.try_next().await? {
+                let row = before.try_next().await.map_err(failed)?;
+                if row != after.try_next().await.map_err(failed)? {
                     return Ok(true);
                 }
                 if row.is_none() {
@@ -296,7 +302,7 @@ impl Servers {
     async fn left_in(
         &self,
         restored: &CutoverDb,
-    ) -> Result<Vec<(String, Option<OffsetDateTime>)>, sqlx::Error> {
+    ) -> Result<Vec<(String, Option<OffsetDateTime>)>, RepeatError> {
         let here = Self::read(restored).await?;
         let mut left: Vec<_> = here
             .queued
@@ -314,25 +320,100 @@ impl Servers {
 
     /// Queue the purges that `restored` still has to know of, with the deadline that they
     /// had. Returns how many.
-    async fn queue_in(&self, restored: &CutoverDb) -> Result<usize, sqlx::Error> {
+    async fn queue_in(&self, restored: &CutoverDb) -> Result<usize, RepeatError> {
         let left = self.left_in(restored).await?;
+        if left.is_empty() {
+            return Ok(0);
+        }
+        // Verify the stored rows after all triggers have run. Even a successful INSERT
+        // can leave no entry, or a deadline different from the one we supplied.
+        let mut tx = restored.pool().begin().await?;
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        let enqueued_at = |guild: &String| self.queued.get(guild).copied().unwrap_or(now);
         for (guild, earlier) in &left {
-            if earlier.is_some() {
-                // The previous database has settled whether that one was late, so say
-                // here that it was not. If this stops now, the next run queues the new one.
-                cancel_guild_purge(restored.pool(), guild, *earlier).await?;
+            if let Some(since) = earlier {
+                // Keep the return and the replacement atomic, even if a trigger refuses
+                // the new entry. A retry still needs the old server and removal ID.
+                let id: Option<String> = sqlx::query_scalar(
+                    "SELECT to_jsonb(q) ->> 'removal_id' FROM retention_guild_purge_queue q
+                     WHERE guild_id = $1 AND enqueued_at = $2 FOR UPDATE",
+                )
+                .bind(guild)
+                .bind(since)
+                .fetch_one(&mut *tx)
+                .await?;
+                let late = late_and_uncounted(&self.db, id, *since).await?;
+                sqlx::query(
+                    "UPDATE retention_guild_purge_queue
+                     SET guild_id = CASE WHEN $2 THEN 'returned:late:' ELSE 'returned:in-time:' END
+                         || gen_random_uuid() WHERE guild_id = $1",
+                )
+                .bind(guild)
+                .bind(late)
+                .execute(&mut *tx)
+                .await?;
             }
             sqlx::query(
                 "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
-                 VALUES ($1, COALESCE($2, clock_timestamp())) ON CONFLICT (guild_id) DO NOTHING",
+                 VALUES ($1, $2) ON CONFLICT (guild_id) DO NOTHING",
             )
             .bind(guild)
-            .bind(self.queued.get(guild))
-            .execute(restored.pool())
+            .bind(enqueued_at(guild))
+            .execute(&mut *tx)
             .await?;
         }
+        let queued: HashMap<String, OffsetDateTime> =
+            sqlx::query_as("SELECT guild_id, enqueued_at FROM retention_guild_purge_queue")
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+        let missing = left
+            .iter()
+            .filter(|(guild, _)| queued.get(guild) != Some(&enqueued_at(guild)))
+            .count();
+        if missing > 0 {
+            return Err(RepeatError::Unconfirmed(missing));
+        }
+        tx.commit().await?;
         Ok(left.len())
     }
+}
+
+/// A native copy keeps the removal ID. An archive keeps only the enqueue time.
+/// Ask the source at replacement time so a breach already counted there stays settled.
+async fn late_and_uncounted(
+    previous: &CutoverDb,
+    id: Option<String>,
+    since: OffsetDateTime,
+) -> Result<bool, sqlx::Error> {
+    let has_checks: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.retention_purge_checks', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(previous.pool())
+    .await?;
+    let checks = if has_checks {
+        "SELECT removal_id::text AS id, due_at, overdue_alerted FROM retention_purge_checks"
+    } else {
+        "SELECT NULL AS id, NULL::timestamptz AS due_at, FALSE AS overdue_alerted WHERE FALSE"
+    };
+    // A return that the queue did not take is only in the checks, as one that ended late.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (
+             SELECT FROM ({checks}) AS checks
+             FULL JOIN (SELECT to_jsonb(queue) ->> 'removal_id' AS id, guild_id, enqueued_at
+                        FROM retention_guild_purge_queue AS queue) AS queue USING (id)
+             WHERE (id = $1 OR enqueued_at = $2)
+                 AND overdue_alerted IS NOT TRUE
+                 AND CASE WHEN guild_id IS NULL THEN due_at = '-infinity'
+                          ELSE starts_with(guild_id, 'returned:late:') END)"
+    )))
+    .bind(id)
+    .bind(since)
+    .fetch_one(previous.pool())
+    .await
 }
 
 struct OptOut {
@@ -568,7 +649,7 @@ async fn repeat(
         opt_outs: work.opt_outs.len(),
         opt_ins: work.opt_ins.len(),
         deletions: work.deletions.len(),
-        servers: servers.left_in(restored).await?.len(),
+        servers: 0,
         operator_erasures: 0,
     };
     if let ErasureMode::Execute { actor } = mode {
@@ -597,12 +678,15 @@ async fn repeat(
         }
         // A repeated choice can be the first row about a server here. That row stays, so if
         // this fails, the next run finds the server again.
-        repeated.servers += servers.queue_in(restored).await?;
-        let left = Work::left_in(restored, &evidence).await?.len()
-            + servers.left_in(restored).await?.len();
+        if work.len() > 0 {
+            repeated.servers += servers.queue_in(restored).await?;
+        }
+        let left = Work::left_in(restored, &evidence).await?.len();
         if left > 0 {
             return Err(RepeatError::Unconfirmed(left));
         }
+    } else {
+        repeated.servers = servers.left_in(restored).await?.len();
     }
     let here = Evidence::read(restored).await?.erasures;
     repeated.operator_erasures = evidence

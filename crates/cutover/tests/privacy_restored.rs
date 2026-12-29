@@ -1218,6 +1218,12 @@ async fn a_repeated_deletion_does_not_outlive_its_server() {
 /// of the first time is long overdue by now, but the one of the second time is not.
 #[tokio::test]
 async fn a_later_removal_replaces_the_one_in_the_backup() {
+    for counted in [false, true] {
+        later_removal(counted).await;
+    }
+}
+
+async fn later_removal(counted: bool) {
     let (previous, restored) = (Database::new().await, Database::new().await);
     let since = async |database: &Database| -> String {
         sqlx::query_scalar(
@@ -1245,10 +1251,39 @@ async fn a_later_removal_replaces_the_one_in_the_backup() {
     let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
     assert_eq!(repeated.unwrap(), Repeated::default(), "the same removal");
 
+    if counted {
+        run_retention_with_membership(
+            previous.pool(),
+            RetentionMode::Execute,
+            V12Cutover::default(),
+            |_| Whereabouts::default(),
+        )
+        .await
+        .unwrap();
+    }
     assert!(cancel_guild_purge(previous.pool(), GUILD, None)
         .await
         .unwrap());
     leaves().await;
+    // A refused replacement must not detach the earlier purge from its server.
+    let old = since(&restored).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION skip_purge() RETURNS trigger LANGUAGE plpgsql
+             AS 'BEGIN RETURN NULL; END';
+         CREATE TRIGGER skip_purge BEFORE INSERT ON retention_guild_purge_queue
+             FOR EACH ROW EXECUTE FUNCTION skip_purge()",
+    )
+    .execute(restored.pool())
+    .await
+    .unwrap();
+    assert!(repeat_after_restore(&restored.db, &previous.db, EXECUTE)
+        .await
+        .is_err());
+    assert_eq!(since(&restored).await, old);
+    sqlx::raw_sql("DROP TRIGGER skip_purge ON retention_guild_purge_queue")
+        .execute(restored.pool())
+        .await
+        .unwrap();
     for servers in [1, 0] {
         let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
         assert_eq!(repeated.unwrap().servers, servers);
@@ -1258,11 +1293,13 @@ async fn a_later_removal_replaces_the_one_in_the_backup() {
         .await
         .unwrap();
     assert!(restored.joined(GUILD, SETTLED[0].member).await.is_empty());
-    let alerts: i64 = sqlx::query_scalar("SELECT count(*) FROM retention_alerts")
-        .fetch_one(restored.pool())
-        .await
-        .unwrap();
-    assert_eq!(alerts, 0);
+    let alerts: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(guild_purges_overdue), 0)::bigint FROM retention_alerts",
+    )
+    .fetch_one(restored.pool())
+    .await
+    .unwrap();
+    assert_eq!(alerts, i64::from(!counted));
     previous.close().await;
     restored.close().await;
 }
@@ -1331,32 +1368,40 @@ async fn a_queued_purge_without_restored_rows_is_no_work() {
     restored.close().await;
 }
 
-/// The database can drop an entry without an error, as a trigger does here.
+/// A trigger can silently drop a purge or change its deadline. The member must stay.
 #[tokio::test]
 async fn a_server_that_is_not_in_the_queue_afterwards_is_reported() {
-    let (previous, restored) = (Database::new().await, Database::new().await);
-    for database in [&previous, &restored] {
-        database.joins(GUILD, SETTLED[0].member).await;
-    }
-    handle_guild_delete(previous.pool(), GUILD, None)
-        .await
-        .unwrap();
-    sqlx::raw_sql(
-        "CREATE FUNCTION no_entry() RETURNS trigger LANGUAGE plpgsql
-             AS 'BEGIN RETURN NULL; END';
+    for action in [
+        "NEW.enqueued_at := NEW.enqueued_at + interval '1 day'; RETURN NEW;",
+        "RETURN NULL;",
+    ] {
+        let (previous, restored) = (Database::new().await, Database::new().await);
+        for database in [&previous, &restored] {
+            database.joins(GUILD, SETTLED[0].member).await;
+        }
+        previous.does(SETTLED[0].member, OptsOut).await;
+        handle_guild_delete(previous.pool(), GUILD, None)
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION no_entry() RETURNS trigger LANGUAGE plpgsql
+             AS $$BEGIN {action} END$$;
          CREATE TRIGGER no_entry BEFORE INSERT ON retention_guild_purge_queue
              FOR EACH ROW EXECUTE FUNCTION no_entry()",
-    )
-    .execute(restored.pool())
-    .await
-    .unwrap();
-    let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
-    assert!(
-        matches!(result, Err(RepeatError::Unconfirmed(1))),
-        "{result:?}"
-    );
-    previous.close().await;
-    restored.close().await;
+        )))
+        .execute(restored.pool())
+        .await
+        .unwrap();
+        let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+        assert!(
+            matches!(result, Err(RepeatError::Unconfirmed(1))),
+            "{result:?}"
+        );
+        assert_eq!(restored.joined(GUILD, SETTLED[0].member).await.len(), 1);
+        assert!(queue(&restored).await.is_empty());
+        previous.close().await;
+        restored.close().await;
+    }
 }
 
 /// Before migration 0513 a queued purge had no ID.
@@ -1391,4 +1436,118 @@ async fn a_queue_without_removal_ids_works_on_either_side() {
         previous.close().await;
         restored.close().await;
     }
+}
+
+#[tokio::test]
+async fn staff_changes_do_not_turn_copied_captures_into_departures() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    for database in [&previous, &restored] {
+        sqlx::raw_sql(
+            "INSERT INTO event_store (guild_id, event_type, event_time, received_at, dedup_key)
+             VALUES ('1773000000000000001', 'VOICE_STATE_UPDATE', '2026-01-01', '2026-01-01', 'a'),
+                    ('1773000000000000002', 'VOICE_STATE_UPDATE', '2026-01-01', '2026-01-01', 'b')",
+        )
+        .execute(database.pool())
+        .await
+        .unwrap();
+    }
+    add_sticky_message(&previous, GUILD).await;
+    add_sticky_message(&restored, OTHER_GUILD).await;
+    let repeat = || repeat_after_restore(&restored.db, &previous.db, EXECUTE);
+    assert_eq!(repeat().await.unwrap().servers, 0);
+    add_sticky_message(&restored, GUILD).await;
+    sqlx::query("UPDATE event_store SET event_time = '2026-01-02' WHERE guild_id = $1")
+        .bind(GUILD)
+        .execute(previous.pool())
+        .await
+        .unwrap();
+    assert_eq!(repeat().await.unwrap().servers, 1);
+    assert_eq!(queue(&restored).await, [GUILD]);
+    previous.close().await;
+    restored.close().await;
+}
+
+#[tokio::test]
+async fn a_blocked_inventory_releases_the_restore_locks() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    let mut migration = previous.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE event_store IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    let repeat = || repeat_after_restore(&restored.db, &previous.db, ErasureMode::DryRun);
+    let result = tokio::time::timeout(Duration::from_secs(5), repeat()).await;
+    migration.rollback().await.unwrap();
+    let error = result.expect("the command stops waiting").unwrap_err();
+    assert!(error.to_string().contains("event_store"), "{error}");
+    assert_eq!(repeat().await.unwrap(), Repeated::default());
+    previous.close().await;
+    restored.close().await;
+}
+
+#[tokio::test]
+async fn starboard_rows_are_purgeable_but_steam_fences_survive_a_server_purge() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    for db in [&previous, &restored] {
+        sqlx::raw_sql(
+            "INSERT INTO starboard_starrers VALUES (1773000000000000001, 1, 1, 1);
+             INSERT INTO steam_member_erasure_fences (guild_id, member_key, erased_at)
+             VALUES ('1773000000000000002', sha256('member'), now())",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let held = tables_by_server(db.pool()).await.unwrap();
+        assert!(held[GUILD].contains("starboard_starrers"));
+        assert!(!held.contains_key(OTHER_GUILD));
+    }
+    let repeat = || repeat_after_restore(&restored.db, &previous.db, EXECUTE);
+    assert_eq!(repeat().await.unwrap().servers, 0);
+    for guild in [GUILD, OTHER_GUILD] {
+        handle_guild_delete(previous.pool(), guild, None)
+            .await
+            .unwrap();
+    }
+    run_retention(previous.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM steam_member_erasure_fences")
+            .fetch_one(previous.pool())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(repeat().await.unwrap().servers, 1);
+    assert_eq!(queue(&restored).await, [GUILD]);
+    previous.close().await;
+    restored.close().await;
+}
+
+#[tokio::test]
+async fn an_idle_restore_reads_the_capture_inventory_once() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    let scans = async || {
+        sqlx::raw_sql("SELECT pg_stat_force_next_flush()")
+            .execute(restored.db.pool())
+            .await
+            .unwrap();
+        sqlx::query_scalar::<_, i64>(
+            "SELECT seq_scan + coalesce(idx_scan, 0) FROM pg_stat_user_tables
+             WHERE relname = 'event_store'",
+        )
+        .fetch_one(restored.db.pool())
+        .await
+        .unwrap()
+    };
+    let before = scans().await;
+    assert_eq!(
+        repeat_after_restore(&restored.db, &previous.db, EXECUTE)
+            .await
+            .unwrap(),
+        Repeated::default()
+    );
+    assert_eq!(scans().await - before, 1);
+    previous.close().await;
+    restored.close().await;
 }
