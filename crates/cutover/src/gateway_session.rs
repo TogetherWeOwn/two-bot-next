@@ -97,6 +97,8 @@ struct Held {
 struct Stretch {
     /// Sequence of the first one.
     since: u64,
+    /// A checkpoint can cover an uninterrupted run of votes ending at that sequence.
+    votes_since: u64,
     /// The last row in `events` before it.
     after_event: i64,
 }
@@ -1607,10 +1609,11 @@ impl GatewaySessionStore {
             .await?;
         }
         let mut kept = self.stretch.lock().await;
-        let stretch = match kept.take().filter(|_| trust == Trust::Whole) {
+        let mut stretch = match kept.take().filter(|_| trust == Trust::Whole) {
             Some(stretch) => stretch,
             None => Stretch {
                 since: session.sequence,
+                votes_since: session.sequence,
                 after_event: sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM events")
                     .fetch_one(&mut *tx)
                     .await?,
@@ -1662,7 +1665,7 @@ impl GatewaySessionStore {
                 &self.guild_id,
                 std::mem::take(&mut row.activity),
                 state.session_id.as_deref().zip(saved_sequence),
-                stretch.since,
+                &mut stretch.votes_since,
             )
             .await?;
         }

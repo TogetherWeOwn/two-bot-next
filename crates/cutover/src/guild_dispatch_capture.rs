@@ -294,7 +294,7 @@ pub(crate) async fn insert_activity(
     guild: &str,
     mut rows: Vec<ActivityRow>,
     saved: Option<(&str, u64)>,
-    since: u64,
+    since: &mut u64,
 ) -> Result<(), sqlx::Error> {
     let saved = saved.map(|(session_id, sequence)| (session_hash(session_id), sequence));
     let guild_number = guild.parse().ok();
@@ -306,17 +306,29 @@ pub(crate) async fn insert_activity(
                 .as_ref()
                 .is_none_or(|(hash, seq)| row.session != *hash || row.seq > *seq)
     });
-    let incoming: Vec<_> = rows
-        .iter()
-        .map(|row| Incoming {
+    // On the first commit or after a gap, the checkpoint can be the last vote
+    // of a batch. Consecutive sequences in that batch prove their own continuity.
+    // Keep the start of the final run for a copy arriving in the next batch.
+    let mut previous = None;
+    let mut start = 0;
+    let mut incoming = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if previous != Some((&row.session, row.seq)) {
+            start = row.seq;
+        }
+        previous = row.seq.checked_add(1).map(|next| (&row.session, next));
+        if row.seq == *since {
+            *since = start;
+        }
+        incoming.push(Incoming {
             event_type: &row.kind,
             identity: row.identity.as_ref(),
             at_us: row.at * 1_000,
             session: &row.session,
             sequence: row.seq,
-            since,
-        })
-        .collect();
+            since: start.min(*since),
+        });
+    }
     let mut repeated = event_identity::repeats(connection, guild, &incoming)
         .await?
         .into_iter();

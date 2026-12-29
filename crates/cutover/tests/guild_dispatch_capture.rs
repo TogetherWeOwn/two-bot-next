@@ -723,6 +723,27 @@ async fn stored_votes(pool: &PgPool) -> Vec<StoredVote> {
 }
 
 #[tokio::test]
+async fn the_first_vote_batch_compares_copies_only_across_contiguous_sequences() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let text = vote_text(GUILD_NUMBER, MEMBER, 3);
+        let cursor = |seq| session("first-votes", seq, now_ms());
+        let vote = |seq| ActivityRow::project(GUILD_NUMBER, VOTES[0], &text, &cursor(seq)).unwrap();
+        // Sequence 3 could have withdrawn the vote. The copy at 6 belongs to the run at 4.
+        store
+            .commit_activity(&cursor(5), vec![vote(1), vote(2), vote(4), vote(5)])
+            .await
+            .unwrap();
+        store
+            .commit_activity(&cursor(6), vec![vote(6)])
+            .await
+            .unwrap();
+        assert_eq!(stored_votes(&pool).await.len(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn direct_poll_votes_are_refused_and_the_batch_stores_them_once() {
     with_fixture(|pool| async move {
         let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
