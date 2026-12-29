@@ -259,10 +259,11 @@ wait.
 
 The gateway processes events in order, so the events behind a bad message wait as long
 as it does. That includes everything the voice service answers: room commands such as
-`/ping` and `/name`, the room buttons and forms, `/quiet`, `/lobby-note` and the lobby
-card. The waits of several bad messages add up, so these answers can come after the 3 s
-that Discord allows. Other slash commands and buttons do not wait, unless the gateway's
-queue is full.
+`/ping` and `/name`, the room buttons and forms, `/quiet`, `/lobby-note`, the lobby card
+and `/music`. The waits of several bad messages add up, so these answers can come after
+the 3 s that Discord allows. The welcome buttons and menus, `/reopen` and
+`/welcome-preview` are acknowledged at once, but their result waits too. Other slash
+commands and buttons do not wait, unless the gateway's queue is full.
 
 A lane whose holder died stays busy for 60 s. After one wait in which no call got through,
 automod does not wait for the next 10 s, or until a call gets through.
