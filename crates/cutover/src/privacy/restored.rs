@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use futures_util::TryStreamExt;
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Executor, PgConnection};
 use two_bot_core::member_moderation::ERASED_UNBAN_REASON;
@@ -202,6 +203,7 @@ const CAPTURES: &str = "event_store";
 const WRITTEN_BY_ERASURES: &str = "music_member_erasure_fences";
 
 struct Servers {
+    db: CutoverDb,
     /// Which tables have rows that a purge would delete.
     held: HashMap<String, HashSet<String>>,
     /// Since when a purge is queued.
@@ -215,25 +217,78 @@ impl Servers {
                 .fetch_all(db.pool())
                 .await?;
         Ok(Self {
+            db: db.clone(),
             held: retention_unqueued::tables_by_server(db.pool()).await?,
             queued: queued.into_iter().collect(),
         })
     }
 
-    /// Whether this database, the previous one, shows that the bot left a server whose
-    /// restored rows are in the tables `restored`. One row is not enough to say that the
-    /// server is still there, because somebody can have written it after the purge.
-    fn left(&self, guild: &str, restored: &HashSet<String>) -> bool {
-        let kept = self.held.get(guild);
-        let keeps = |table: &str| kept.is_some_and(|kept| kept.contains(table));
-        let nothing = kept.is_none_or(|kept| kept.iter().all(|t| t == WRITTEN_BY_ERASURES));
-        self.queued.contains_key(guild)
-            || nothing
-            || (WRITTEN_BY_THE_BOT
-                .iter()
-                .chain([&CAPTURES])
-                .any(|t| restored.contains(*t))
-                && !WRITTEN_BY_THE_BOT.iter().any(|t| keeps(t)))
+    /// A capture or fence can be written after a purge. Compare the rows themselves
+    /// when the same tables remain, so a late replacement cannot hide a departure.
+    async fn left(
+        &self,
+        guild: &str,
+        restored: &HashSet<String>,
+        copy: &CutoverDb,
+    ) -> Result<bool, sqlx::Error> {
+        if self.queued.contains_key(guild) {
+            return Ok(true);
+        }
+        let Some(kept) = self.held.get(guild) else {
+            return Ok(true);
+        };
+        let has_bot_rows =
+            |tables: &HashSet<String>| WRITTEN_BY_THE_BOT.iter().any(|t| tables.contains(*t));
+        if has_bot_rows(kept) {
+            return Ok(false);
+        }
+        let only_fences = kept.iter().all(|t| t == WRITTEN_BY_ERASURES);
+        if !only_fences && !has_bot_rows(restored) && !restored.contains(CAPTURES) {
+            return Ok(false);
+        }
+        if kept != restored {
+            return Ok(true);
+        }
+
+        // Only ambiguous servers need a row comparison. Stream digests in key
+        // order so neither the captures nor the member keys leave PostgreSQL.
+        let mut source = self.db.pool().begin_with("BEGIN READ ONLY").await?;
+        let mut target = copy.pool().begin_with("BEGIN READ ONLY").await?;
+        for tx in [&mut source, &mut target] {
+            tx.execute("SET LOCAL statement_timeout = 0").await?;
+            tx.execute("SET LOCAL row_security = off").await?;
+        }
+        for (table, sql) in [
+            (
+                CAPTURES,
+                "SELECT sha256(record_send(c)) FROM event_store c
+                 WHERE guild_id = $1 ORDER BY id",
+            ),
+            (
+                WRITTEN_BY_ERASURES,
+                "SELECT sha256(record_send(f)) FROM music_member_erasure_fences f
+                 WHERE guild_id = $1 ORDER BY member_key",
+            ),
+        ] {
+            if !kept.contains(table) {
+                continue;
+            }
+            let rows = || sqlx::query_scalar::<_, Vec<u8>>(sql).bind(guild);
+            let mut before = rows().fetch(&mut *source);
+            let mut after = rows().fetch(&mut *target);
+            loop {
+                let row = before.try_next().await?;
+                if row != after.try_next().await? {
+                    return Ok(true);
+                }
+                if row.is_none() {
+                    break;
+                }
+            }
+        }
+        source.commit().await?;
+        target.commit().await?;
+        Ok(false)
     }
 
     /// The servers whose purge `restored` still has to know of, and since when it has an
@@ -243,17 +298,18 @@ impl Servers {
         restored: &CutoverDb,
     ) -> Result<Vec<(String, Option<OffsetDateTime>)>, sqlx::Error> {
         let here = Self::read(restored).await?;
-        let earlier = here
+        let mut left: Vec<_> = here
             .queued
             .iter()
             .filter(|(guild, since)| self.queued.get(*guild) > Some(since))
-            .map(|(guild, since)| (guild.clone(), Some(*since)));
-        let unknown = here
-            .held
-            .iter()
-            .filter(|(guild, tables)| !here.queued.contains_key(*guild) && self.left(guild, tables))
-            .map(|(guild, _)| (guild.clone(), None));
-        Ok(earlier.chain(unknown).collect())
+            .map(|(guild, since)| (guild.clone(), Some(*since)))
+            .collect();
+        for (guild, tables) in &here.held {
+            if !here.queued.contains_key(guild) && self.left(guild, tables, restored).await? {
+                left.push((guild.clone(), None));
+            }
+        }
+        Ok(left)
     }
 
     /// Queue the purges that `restored` still has to know of, with the deadline that they

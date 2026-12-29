@@ -570,11 +570,13 @@ That loses what was stored since the start, also later choices.
 - It erases each member whose `/privacy delete` request came after the backup, or was
   completed after it. A request that was open then and is still open stays with the
   bot.
-- It queues the purge of each server that the previous database has a queued purge for,
-  or no longer has members and events of. It does so before it repeats anything about
-  members, and changes nothing about them if one of these servers cannot be queued. A
-  repeated choice can be the first row about a server. If that server cannot be queued,
-  the command fails after the change, and the next run queues it. The bot purges a
+- It repeats queued server purges. It also queues a purge if the previous database
+  lost all rows for the server, or lost its last member and event rows. A capture or
+  erasure fence can arrive after a purge. When the same tables remain and only these
+  rows suggest a departure, the command compares them. An unchanged copy adds no purge.
+  It queues servers before repeating member choices. If that fails, it leaves those
+  choices alone. A repeated choice can be the first row about a server. If the command
+  cannot queue it then, it fails and the next run queues it. The bot purges a
   server only while Discord says that the bot is out of it, and drops the purge once
   Discord names the server in a new session. So a server that is counted because all its
   members opted out loses nothing else.

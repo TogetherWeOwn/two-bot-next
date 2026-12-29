@@ -1284,6 +1284,36 @@ async fn captures_in_the_backup_show_that_the_bot_was_there() {
     restored.close().await;
 }
 
+#[tokio::test]
+async fn late_replacements_in_the_same_tables_do_not_hide_a_purge() {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    for database in [&previous, &restored] {
+        add_capture(database, GUILD, "before").await;
+        erase_member(database.pool(), OTHER_GUILD, ERASED, EXECUTE)
+            .await
+            .unwrap();
+    }
+    for guild in [GUILD, OTHER_GUILD] {
+        handle_guild_delete(previous.pool(), guild, None)
+            .await
+            .unwrap();
+    }
+    run_retention(previous.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert!(queue(&previous).await.is_empty());
+    add_capture(&previous, GUILD, "later").await;
+    erase_member(previous.pool(), OTHER_GUILD, ERASED, EXECUTE)
+        .await
+        .unwrap();
+
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap().servers, 2);
+    assert_eq!(queue(&restored).await, [GUILD, OTHER_GUILD]);
+    previous.close().await;
+    restored.close().await;
+}
+
 /// Nothing of that server came back, so there is nothing to purge.
 #[tokio::test]
 async fn a_queued_purge_without_restored_rows_is_no_work() {
