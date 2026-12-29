@@ -485,8 +485,7 @@ made. `two-bot restore` and `rollback-delta import` end the
 [proof](#a-message-needs-proof-of-the-stay) of every stay and of every message in the
 queue. They also set `gateway_sessions.verified_checkpoint` to `NULL`, as
 `erase-member` does. So a member who came back with the backup gets no welcome or
-goodbye for that stay, and the next start still processes who left since. Their other
-data is back until you erase it again.
+goodbye for that stay. Their other data is back until you erase it again.
 
 What members asked for since the backup is on record only in the database that was in
 use until the restore. So restore into another database. A restore in place replaces
@@ -631,11 +630,12 @@ changes than the previous one`, somebody stored an opt-out on the restored datab
 URLs are swapped. Steps 6 and 7 stay. If the previous database was in use since the backup,
 expect that such a database does not pass step 7.
 
-The bot can resume a restored session only if the saved gateway position is at most
-15 minutes old at startup and Discord accepts the resume. Even a new backup can
-contain an older position. Without a resume, the bot misses departures since that
-position. If the bot restarted between backup and restore, it misses departures
-since that restart.
+At startup, the bot can resume only if the saved session’s last refresh
+(`gateway_sessions.updated_at`) is at most 15 minutes old and Discord accepts the
+resume. Heartbeats can refresh that timestamp without advancing the saved sequence.
+Even a new backup can contain a stale session. On resume, the bot processes departures
+Discord replays after the saved sequence, including any from after an intervening
+restart. Without a resume, it misses those departures.
 
 ### Rollback
 
