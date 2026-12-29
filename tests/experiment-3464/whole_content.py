@@ -42,7 +42,7 @@ def check(cases: list[Case], send: Callable[[Event], int], stored: Callable[[], 
     delta = "THREAD_MEMBERS_UPDATE"
     first = "1660000000000000001"
     for index in range(2):
-        member = {"join_timestamp": "2026-01-01T00:00:00+00:00", "flags": 0}
+        member: Payload = {"join_timestamp": "2026-01-01T00:00:00+00:00", "flags": 0}
         batch: Payload = {"guild_id": GUILD, "id": "1660000000000000002", "member_count": 2,
                           "added_members": [{**member, "user_id": first, "future_field": index},
                                             {**member, "user_id": APP}],

@@ -487,3 +487,11 @@ the release example, starts a local disposable database and times parsing and
 hashing separately from the prepared lookup. Each batch contains 50 users with
 40,000 matching updates in the last five minutes and 960,000 older ones. Each
 lookup must recognize all 50 copies.
+
+[Release build at `895f3df34`](https://github.com/TogetherWeOwn/two-bot-next/actions/runs/52621762876)
+on PostgreSQL 18, after five warm-up batches, measured 50 batches of 50 updates.
+Parsing and hashing took 0.483 ms at the median and 0.533 ms at p95 per batch.
+The prepared lookup took 218.6 ms at the median and 221.8 ms at p95. All 50
+copies were recognized in each batch. This stress case concentrates all 40,000
+recent rows on the same 50 users. The earlier 4.8–6.7 ms measurement did not
+record the distribution of recent matches, so it cannot establish a speed change.
