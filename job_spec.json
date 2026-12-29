@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-twobot-3812-ban-wait-advice--a1-f2a3aba832fc",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-twobot-3812-ban-wait-advice-check2-r1",
+  "repo": "TogetherWeOwn/two-bot-next",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "245966e8e385c31b99d84ce5bdc14bbbd5a76f54",
+  "setup": "full",
+  "start_by": 1798535912,
+  "task": "job-twobot-3812-ban-wait-advice-check2-r1",
+  "timeout_seconds": 3600
+}
