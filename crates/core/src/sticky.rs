@@ -847,7 +847,8 @@ pub mod store {
         guild_id: &str,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "UPDATE sticky_old_messages SET state = 'pending', next_attempt_at = clock_timestamp()
+            "UPDATE sticky_old_messages SET state = 'pending', updated_at = clock_timestamp(),
+               next_attempt_at = clock_timestamp()
               WHERE guild_id = $1 AND state = 'refused'",
         )
         .bind(guild_id)
@@ -900,7 +901,7 @@ pub mod store {
                 WHERE channel_id = $1 AND message_id = $2 FOR UPDATE
              )
              UPDATE sticky_old_messages AS old SET
-               state = $3,
+               state = $3, updated_at = clock_timestamp(),
                failures = old.failures + $4::int,
                next_attempt_at = clock_timestamp() + CASE $4::int
                  WHEN 0 THEN interval '3 seconds'

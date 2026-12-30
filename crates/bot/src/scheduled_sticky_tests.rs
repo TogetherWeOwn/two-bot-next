@@ -856,3 +856,59 @@ async fn message_ids_compare_as_numbers() {
     }
     world.close().await;
 }
+
+#[tokio::test]
+async fn outage_recovery_after_the_scheduled_deadline_keeps_the_receipt() {
+    let world = world!(5);
+    let now = world.start + 10 * SECOND;
+    world.schedule(now, None).await;
+    let pool = world.db.pool();
+    sqlx::raw_sql(
+        "CREATE SEQUENCE unavailable;
+         CREATE FUNCTION unavailable() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM nextval('unavailable'); RAISE EXCEPTION 'offline'; END $$;
+         CREATE TRIGGER offline_save BEFORE UPDATE OF last_message_id ON sticky_messages
+           FOR EACH ROW EXECUTE FUNCTION unavailable();
+         CREATE TRIGGER offline_cleanup BEFORE INSERT ON sticky_old_messages
+           FOR EACH ROW EXECUTE FUNCTION unavailable();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Drop the tick just as the supervisor does, after both save attempts and settlement fail.
+    let outage = async {
+        while sqlx::query_scalar::<_, i64>("SELECT last_value FROM unavailable")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            < 3
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        result = tick(pool, &world.rest, GUILD_S, || now) => panic!("early exit: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(10), outage) => result.unwrap(),
+    }
+    assert_eq!(world.discord.sent(STICKY), 1);
+    assert_eq!(world.discord.live().len(), 3);
+    sqlx::raw_sql(
+        "DROP TRIGGER offline_save ON sticky_messages;
+         DROP TRIGGER offline_cleanup ON sticky_old_messages;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while world.sticky_audits().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("receipt settled after the deadline");
+    world.assert_sticky_is_last().await;
+    world.tick(now + 15 * SECOND).await;
+    assert_eq!(world.discord.sent(STICKY), 1);
+    world.close().await;
+}

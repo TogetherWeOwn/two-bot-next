@@ -192,11 +192,14 @@ impl StickyCleanup {
 
     pub(crate) async fn run(self: Arc<Self>, runtime: Weak<CommandRuntime>, bot_started: bool) {
         if bot_started {
-            if let Err(err) = store::retry_refused_cleanups(&self.pool, &self.guild_id).await {
+            let mut pause = SAVE_PAUSE.0;
+            while let Err(err) = store::retry_refused_cleanups(&self.pool, &self.guild_id).await {
                 warn!(
                     reason = db_class(&err),
-                    "refused sticky cleanups wait for another start"
+                    "refused sticky cleanups could not resume; retrying"
                 );
+                tokio::time::sleep(pause).await;
+                pause = DATABASE_PAUSE.min(pause * 2);
             }
         }
         loop {
