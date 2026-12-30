@@ -12,14 +12,13 @@
   channels, renamed categories, parent moves, editable `@everyone`, actual-target
   hierarchy checks, unchanged/reordered overwrite sets and zero-write dependency
   refusals, including public/mutated plans. Discord execution is loopback-only.
-- Writer/reader tests accept exact boundaries and refuse one-byte excess for all
-  four budgets using reduced caps on the same production accounting paths.
-  Full 1 GiB compressed/decoded and 256 MiB retained boundaries were not
-  materialized. Real database coverage separately accepts an exact 8 MiB
+- Reduced limits verified rejection of oversized lines and excessive retained
+  data. They did not establish exact retained-size acceptance or exercise the
+  compressed and decoded archive limits. Real database coverage separately accepts an exact 8 MiB
   complete decoded line (including envelope/newline) and refuses one byte more.
 - Separately built the integrated bot, set `TWO_BOT_TEST_BACKUP_BIN` to it, and
   ran the `backup_roundtrip` and `backup_dump_publication` tests with `db` on
-  dedicated agent-testdb `two_next_backup_publication_f2561193_final`: both pass.
+  a dedicated disposable database. Both passed.
   The actual CLI child alone receives `RLIMIT_FSIZE=500`; returned EFBIG cleans
   its temporary, while SIGXFSZ leaves only an ignored temporary. Previous valid
   archives survive; failure neither prunes nor uploads; the shipped drill

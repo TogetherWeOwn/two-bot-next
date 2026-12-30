@@ -18,6 +18,8 @@ CREATE TABLE sticky_old_messages (
     PRIMARY KEY (channel_id, message_id)
 );
 
+-- Retention also discovers guilds whose only remaining rows were refused.
+CREATE INDEX sticky_cleanup_guild ON sticky_old_messages (guild_id);
 CREATE INDEX sticky_cleanup_due ON sticky_old_messages (guild_id, next_attempt_at)
     WHERE state <> 'refused';
 

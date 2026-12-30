@@ -11,7 +11,6 @@ use std::sync::{
 
 use serde_json::{json, Value};
 use tokio::time::Instant;
-use twilight_model::gateway::event::Event;
 use two_bot_core::{
     put_scheduled,
     router::RouterGates,
@@ -712,7 +711,7 @@ async fn the_old_sticky_goes_although_the_lane_is_busy_at_first() {
 #[tokio::test]
 async fn an_old_sticky_that_could_not_be_deleted_goes_later() {
     let world = world!(5);
-    world.bot.dispatch_remaining(&Event::Resumed);
+    let guard = world.bot.dispatch_guard();
     let now = world.start + 10 * SECOND;
     world.schedule(now, None).await;
     world.discord.0.lock().unwrap().limited_deletes = 1;
@@ -730,7 +729,7 @@ async fn an_old_sticky_that_could_not_be_deleted_goes_later() {
     gone.expect("the old sticky goes");
     assert_eq!(world.discord.deleted(), [OLD]);
     world.assert_sticky_is_last().await;
-    drop(world.bot.dispatch_guard());
+    drop(guard);
     world.close().await;
 }
 
