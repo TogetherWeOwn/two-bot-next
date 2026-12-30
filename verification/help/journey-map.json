@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "journey_id": "two-bot-help-member-journey",
+  "title": "TWO Bot member /help discovery and follow-up command journey",
+  "last_verified_revision": "6832dbf97059518f6eda2142beb3502eea870f60",
+  "actor": {
+    "role": "member",
+    "permissions_bitmask": 0,
+    "description": "Ordinary guild member with no staff or administrator Discord permission bits."
+  },
+  "fences": {
+    "staging_guild_id": "1545644954272137297",
+    "staging_application_id": "1469137636663758888",
+    "forbidden_live_guild_id": "326474832151838730",
+    "live_slash_automation_allowed": false,
+    "user_token_allowed": false,
+    "notes": "Discord creates slash-command interactions only for real users. Automated runs stay offline or test-bot-only per docs/staging-slash-smoke.md and docs/staging-help-embed-smoke.md."
+  },
+  "reused_artifacts": [
+    "docs/staging-help-embed-smoke.md",
+    "scripts/staging_help_embed_smoke.py",
+    "docs/staging-slash-smoke.md",
+    "crates/discord/src/help_embed_smoke.rs",
+    "crates/core/tests/smoke_surface_inventory.rs",
+    "crates/core/tests/fixtures/smoke_surface_inventory.json",
+    "crates/core/tests/fixtures/staging_published_commands.json",
+    "scripts/staging_smoke_run.py",
+    "scripts/staging_automation_read_smoke.py",
+    "crates/discord/tests/fixtures/staging_slash_smoke.json"
+  ],
+  "steps": [
+    {
+      "step_id": "invoke_help",
+      "command": "help",
+      "user_action": "Invoke /help with no options in a private staging test channel as an ordinary guild member.",
+      "expected_reply": {
+        "reply_count": 1,
+        "ephemeral": true,
+        "mentions_suppressed": true,
+        "required_content_substrings": [
+          "https://togetherweown.com/terms",
+          "https://togetherweown.com/privacy"
+        ],
+        "embed_brand": {
+          "title": "Together We Own help",
+          "color": 16751670,
+          "footer_base": "Together We Own · Help",
+          "icon_url": "https://imagedelivery.net/cNVnKlHCCMxI9vqDkwBbUQ/two-icon1-dark512-4469ca165f03/public",
+          "author_forbidden": true
+        },
+        "required_description_substrings": [
+          "**Server commands** (",
+          "This is the last confirmed command list. Your picker hides gated commands you cannot use.",
+          "Run `/rank` to see your XP, level, and server rank."
+        ],
+        "lists_followup_command": "rank"
+      }
+    },
+    {
+      "step_id": "follow_listed_command",
+      "command": "rank",
+      "user_action": "Follow the /rank command advertised in /help as the same ordinary guild member.",
+      "availability_rules": {
+        "must_be_listed_in_help_for_everyone": true,
+        "must_be_published": true,
+        "must_be_permitted_for_actor": true
+      },
+      "expected_reply": {
+        "reply_count": 1,
+        "ephemeral": true,
+        "mentions_suppressed": true,
+        "required_content_substrings": [
+          "Level **",
+          "Rank **",
+          "XP **",
+          "to level "
+        ]
+      }
+    }
+  ],
+  "forbidden_output": {
+    "reused_secret_scanner": "scripts/check_run_record.py::SECRET_MARKERS",
+    "bot_token_detection": "Discord Authorization: Bot headers, Bot <20+ token chars>, and 3-segment Discord bot token shapes (without rejecting legitimate member names containing the word Bot).",
+    "substrings": [
+      "326474832151838730",
+      "TWO_VOICE_SYNTHETIC_BOT_TOKEN",
+      "DISCORD_STAGING_BOT_TOKEN",
+      "RAW_SECRET_SENTINEL",
+      "@everyone",
+      "@here",
+      "Help isn't available right now",
+      "Unknown command",
+      "Permission denied",
+      "Traceback (most recent call last)",
+      "panicked at"
+    ],
+    "rules": [
+      "Zero replies (missing response) on any journey step.",
+      "More than one reply (duplicate response) on any journey step.",
+      "Empty or whitespace-only reply body.",
+      "Unneutralized mass mentions or any enabled allowed_mentions target (parse, users, roles, or replied_user).",
+      "Raw credentials, bot tokens, real member snowflakes, or live guild IDs in output or saved evidence."
+    ]
+  },
+  "evidence_contract": {
+    "schema": "two_bot_help_journey_replay.v1",
+    "required_fields": [
+      "schema",
+      "mode",
+      "mock",
+      "build_sha",
+      "guild_scope",
+      "actor_role",
+      "verdict",
+      "steps",
+      "total_duration_ms",
+      "unverified"
+    ],
+    "redaction_rules": [
+      "Tie every receipt to an exact 40-hex build_sha.",
+      "Record only step IDs, command names, reply counts, pass/fail verdicts, machine violation codes, and durations.",
+      "Never store raw Discord message bodies, interaction tokens, credentials, or real member snowflakes.",
+      "Mark offline replay receipts mock=true with an explicit unverified list so they cannot masquerade as live staging PASS."
+    ]
+  },
+  "undo": "Remove this check from the reviewer procedure and revert the pull request that adds verification/help/ and tests/test_help_journey_replay.py. No runtime code, database schema, workflow, or existing test is modified.",
+  "coverage_boundary": {
+    "covered": [
+      "/help page-1 branded discovery reply contract and member-visible listing (replayed against hand-written fixture; optional --rust-payloads checks compiled Rust /help embeds only)",
+      "/rank follow-up member command availability against the published inventory and reply contract (replayed against hand-written fixture only; not covered by --rust-payloads)"
+    ],
+    "uncovered_features": [
+      "Runtime drift in real /help or /rank bot output when replaying only the hand-written fixture (without fresh --rust-payloads for /help, and never for /rank)",
+      "/help pagination button callbacks and HelpRecovery states (Stale, Expired, Invalid, Busy, CannotBuild)",
+      "/help command: detail replies and subcommand branch replies",
+      "/leaderboard, /privacy, /reopen, /rsvp, /rsvp-attendance",
+      "Staff and moderation commands (/welcome-preview, /game-mix, /attendance, /command*, /schedule*, /sticky*, /giveaway, /lfg*, /feed-*, /ban, /tempban*, /kick, /timeout, /warn, /purge*, /slowmode, /lockdown, /unlock, /channel-inspect, /moderation-recent, /automod-preview)",
+      "Voice rooms and music commands",
+      "Live Discord gateway slash-interaction delivery and Discord client visual rendering",
+      "Live staging PostgreSQL reads and worker readiness"
+    ]
+  }
+}

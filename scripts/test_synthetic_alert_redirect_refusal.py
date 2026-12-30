@@ -3,12 +3,10 @@ import http.client
 import importlib
 import io
 import json
-import os
 import sys
 import tempfile
 import unittest
 import urllib.request
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 

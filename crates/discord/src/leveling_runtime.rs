@@ -5,9 +5,13 @@
 //! tasks or std mutex held over an await. The single-shard runner thus preserves
 //! member order (including READY/RESUMED barriers) with bounded backpressure.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use sqlx::PgPool;
+use tokio::time::{sleep, timeout_at, Instant};
 use twilight_model::{
     application::interaction::{
         application_command::CommandOptionValue, Interaction, InteractionData,
@@ -22,7 +26,8 @@ use two_bot_core::{
     },
     leveling::{
         leaderboard_reply_for_season, level_for_xp, plan_reward_roles, rank_text, season_id_for_ms,
-        sparks_leaderboard_reply, RewardPlanError, XpAward, LEADERBOARD_DEFAULT_LIMIT,
+        sparks_leaderboard_reply, RewardPlanError, XpAward, AWARD_COOLDOWN_SECONDS,
+        LEADERBOARD_DEFAULT_LIMIT, MESSAGE_SHORT_MIN_LEN,
     },
     leveling_store::{self, LevelingStoreError},
     ClassifierConfig, ClassifyInput, FactsSink, FunnelHandlers, FunnelStore, HandlerId,
@@ -125,6 +130,17 @@ pub enum RoleApplicationError {
         applied: Vec<String>,
         skipped: Vec<String>,
     },
+}
+
+impl RoleApplicationError {
+    /// Another call had the send lane, so this one never reached Discord.
+    fn lane_was_busy(&self) -> bool {
+        match self {
+            Self::Discord(error) => error.is_admission_blocked(),
+            Self::Refused { reason, .. } => reason == "admission_blocked",
+            Self::Store(_) | Self::Plan(_) => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -753,6 +769,13 @@ impl FactsSink for DeferredCommunityFacts {
     }
 }
 
+/// All tries of [`LevelingRuntime::apply_replayed_level_roles`] together. The
+/// gateway stops the bot when one event takes 5 seconds.
+const REPLAYED_ROLES_MAX: Duration = Duration::from_secs(4);
+/// How long it tries again while another call has the send lane.
+const REPLAYED_LANE_WAIT: Duration = Duration::from_secs(2);
+const REPLAYED_LANE_RETRY: Duration = Duration::from_millis(100);
+
 /// Sanitized completion for an acknowledged `/rank` store failure: bounded,
 /// actionable, leaking no store detail. Mirrors the repo's "; try again."
 /// recovery convention; the store error still propagates for the caller's log.
@@ -774,11 +797,18 @@ enum PendingRead {
     },
 }
 
+const COOLDOWN_MS: i64 = AWARD_COOLDOWN_SECONDS as i64 * 1000;
+/// How long [`LevelingRuntime`] remembers when a cooldown began.
+const COOLDOWN_START_KEPT_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// Award/reply slice of the shared command runtime; no private router or client.
 #[derive(Clone)]
 pub struct LevelingRuntime {
     pool: PgPool,
     executor: Arc<ActionExecutor>,
+    /// When the message cooldown of each recent author began. The store ignores
+    /// their messages for the next minute, so those need no transaction.
+    cooldown_starts: Arc<Mutex<std::collections::HashMap<Snowflake, i64>>>,
     configured_guild: u64,
     onboarding: two_bot_core::OnboardingGates,
 }
@@ -793,6 +823,7 @@ impl LevelingRuntime {
         Self {
             pool,
             executor,
+            cooldown_starts: Arc::default(),
             configured_guild,
             onboarding,
         }
@@ -818,7 +849,15 @@ impl LevelingRuntime {
                 .await?
             }
             None => {
-                leveling_store::award_message(
+                let at_ms = two_bot_core::parse_iso_millis(&request.at)
+                    .ok_or_else(|| LevelingStoreError::InvalidTimestamp(request.at.clone()))?;
+                let known = self.cooldown_start(request.member_id);
+                // Not in its first second, where this can be the message that began
+                // the cooldown and came back.
+                if known.is_some_and(|start| (1000..COOLDOWN_MS).contains(&(at_ms - start))) {
+                    return Ok(None);
+                }
+                let award = leveling_store::award_message(
                     &self.pool,
                     &guild,
                     &member,
@@ -827,21 +866,79 @@ impl LevelingRuntime {
                     request.content_length,
                     request.has_embed_or_attachment,
                 )
-                .await?
+                .await?;
+                let short = request
+                    .content_length
+                    .is_some_and(|length| length < MESSAGE_SHORT_MIN_LEN);
+                if award.awarded > 0 {
+                    self.remember_cooldown(request.member_id, at_ms);
+                } else if short || known.is_none() {
+                    // The award is done, so a failed read only leaves this unknown.
+                    let start =
+                        leveling_store::message_cooldown_start(&self.pool, &guild, &member).await;
+                    if let Ok(start) = start {
+                        // No cooldown is the same as one that has just ended.
+                        let start = start.unwrap_or(at_ms - COOLDOWN_MS);
+                        self.remember_cooldown(request.member_id, start);
+                    }
+                }
+                award
             }
         };
         if result.leveled_up
             && !self.onboarding.dry_run
             && two_bot_core::onboarding::level_role_writes_allowed(self.onboarding.mode)
         {
-            self.apply_level_roles(&request, &guild, result.level)
-                .await
-                .map_err(|cause| LevelingRuntimeError::RoleApplication {
-                    cause,
-                    awards: vec![result],
-                })?;
+            // No new XP: the message came back after its level-up was saved.
+            let applied = if result.awarded == 0 {
+                self.apply_replayed_level_roles(&request, &guild, result.level)
+                    .await
+            } else {
+                self.apply_level_roles(&request, &guild, result.level, None)
+                    .await
+            };
+            applied.map_err(|cause| LevelingRuntimeError::RoleApplication {
+                cause,
+                awards: vec![result],
+            })?;
         }
         Ok(Some(result))
+    }
+
+    /// The roles of a level-up that was saved before the bot stopped. Its
+    /// message came back, and an error here stops the bot and brings it back
+    /// once more. So only a failure that ends by itself is an error: the
+    /// database, or a send lane that another call keeps busy. Anything else,
+    /// such as a role that Discord refuses, is logged and waits for the next
+    /// level.
+    async fn apply_replayed_level_roles(
+        &self,
+        request: &AwardRequest,
+        guild: &str,
+        level: u64,
+    ) -> Result<(), RoleApplicationError> {
+        let started = Instant::now();
+        let deadline = started + REPLAYED_ROLES_MAX;
+        while let Err(cause) = self
+            .apply_level_roles(request, guild, level, Some(deadline))
+            .await
+        {
+            let busy = cause.lane_was_busy();
+            if busy && started.elapsed() < REPLAYED_LANE_WAIT {
+                sleep(REPLAYED_LANE_RETRY).await;
+                continue;
+            }
+            if busy || matches!(cause, RoleApplicationError::Store(_)) {
+                return Err(cause);
+            }
+            tracing::warn!(
+                error = %cause,
+                level,
+                "level role not given after a restart; it waits for the next level"
+            );
+            break;
+        }
+        Ok(())
     }
 
     /// Plan and apply the level-up roles after the award committed.
@@ -850,19 +947,40 @@ impl LevelingRuntime {
         request: &AwardRequest,
         guild: &str,
         level: u64,
+        replay_deadline: Option<Instant>,
     ) -> Result<(), RoleApplicationError> {
-        let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
-        if rewards.is_empty() {
+        let read = async {
+            let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
+            if rewards.is_empty() {
+                return Ok::<_, RoleApplicationError>(None);
+            }
+            let held = self
+                .executor
+                .member_role_ids(request.guild_id, request.member_id)
+                .await?;
+            Ok(Some(plan_reward_roles(
+                level, &rewards, &held, true, false,
+            )?))
+        };
+        // A PUT must time out inside the transport so it can settle its permit.
+        let plan = match replay_deadline {
+            Some(at) => timeout_at(at, read)
+                .await
+                .map_err(|_| DiscordError::Timeout)??,
+            None => read.await?,
+        };
+        let Some(plan) = plan else {
             return Ok(());
-        }
-        let held = self
-            .executor
-            .member_role_ids(request.guild_id, request.member_id)
-            .await?;
-        let plan = plan_reward_roles(level, &rewards, &held, true, false)?;
+        };
         let (applied, failed, skipped) = self
             .executor
-            .execute_reward_roles(request.guild_id, request.member_id, &plan, None)
+            .execute_reward_roles_until(
+                request.guild_id,
+                request.member_id,
+                &plan,
+                None,
+                replay_deadline,
+            )
             .await?;
         match failed {
             None => Ok(()),
@@ -872,6 +990,17 @@ impl LevelingRuntime {
                 applied,
                 skipped,
             }),
+        }
+    }
+
+    fn cooldown_start(&self, member: Snowflake) -> Option<i64> {
+        self.cooldown_starts.lock().ok()?.get(&member).copied()
+    }
+
+    fn remember_cooldown(&self, member: Snowflake, start: i64) {
+        if let Ok(mut starts) = self.cooldown_starts.lock() {
+            starts.retain(|_, other| start - *other < COOLDOWN_START_KEPT_MS);
+            starts.insert(member, start);
         }
     }
 
@@ -1291,6 +1420,7 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
     }
 
     /// Drain deferred XP awards without holding the async dispatch lock.
+    /// An empty result means that nothing was saved.
     /// The caller owns ordering (the serial checkpoint writer); this only
     /// preserves the funnel-before-award sequence per dispatch. A fault
     /// after collection refuses before any store or Discord work, so even

@@ -31,7 +31,7 @@ use thiserror::Error;
 use super::dump_file::{
     cell_input, inspect, is_destination_owned, is_dump_table, DumpContents, DumpError,
     DumpManifest, DumpTableInfo, DumpWriter, SequenceMark, DUMP_TABLES, DUMP_VERSION,
-    OPTIONAL_LEGACY_TABLES,
+    OPTIONAL_LEGACY_TABLES, ROWLESS_ALLOCATORS,
 };
 use super::guild_config::unix_now_iso;
 
@@ -105,7 +105,7 @@ fn batch_size_for(column_count: usize) -> usize {
 /// Audit, in one place so every interpolation site shares it: each
 /// interpolated identifier is either an [`is_dump_table`] allowlist member
 /// (re-checked for file-supplied names), a fixed restore-only name from
-/// `CLEARED_EXCLUDED_TABLES`, or came from the target database itself
+/// `CLEARED_EXCLUDED_TABLES` or `ROWLESS_ALLOCATORS`, or came from the target database itself
 /// (`information_schema` / `pg_attribute`) and is double-quote-escaped;
 /// limits/offsets are integers; row values travel only as bound parameters.
 /// File-supplied *values* never reach this function.
@@ -166,13 +166,16 @@ async fn table_sequences(
     table: &str,
 ) -> Result<Vec<(String, String)>, DbDumpError> {
     let mut sequences: Vec<(String, String)> = sqlx::query_as(
-        "SELECT column_name::text, pg_get_serial_sequence(\
-         quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) \
-         FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND table_name = $1 \
-         AND pg_get_serial_sequence(\
-         quote_ident(table_schema) || '.' || quote_ident(table_name), column_name) IS NOT NULL \
-         ORDER BY ordinal_position",
+        // Not information_schema: it hides a table whose rows the login may not read,
+        // and the backup login has only the sequences of ROWLESS_ALLOCATORS.
+        "SELECT attname::text, \
+         pg_get_serial_sequence(quote_ident(nspname) || '.' || quote_ident(relname), attname) \
+         FROM pg_attribute JOIN pg_class c ON c.oid = attrelid \
+         JOIN pg_namespace n ON n.oid = relnamespace \
+         WHERE nspname = current_schema() AND relname = $1 AND relkind IN ('r', 'p') \
+         AND attnum > 0 AND NOT attisdropped AND pg_get_serial_sequence(\
+         quote_ident(nspname) || '.' || quote_ident(relname), attname) IS NOT NULL \
+         ORDER BY attnum",
     )
     .bind(table)
     .fetch_all(&mut **tx)
@@ -377,11 +380,15 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
     };
 
     let mut sequence_marks = Vec::new();
-    for table in &tables {
-        for (column, sequence) in table_sequences(&mut tx, &table.name).await? {
+    let marked = tables.iter().map(|table| table.name.as_str());
+    for table in marked.chain(ROWLESS_ALLOCATORS.iter().map(|(table, _)| *table)) {
+        for (column, sequence) in table_sequences(&mut tx, table).await? {
+            if !is_dump_table(table) && !ROWLESS_ALLOCATORS.contains(&(table, &column)) {
+                continue;
+            }
             let state = sequence_state(&mut tx, &sequence).await?;
             sequence_marks.push(SequenceMark {
-                table: table.name.clone(),
+                table: table.to_owned(),
                 column,
                 last_value: state.last_value,
                 is_called: state.is_called,
@@ -390,9 +397,14 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
         }
     }
 
+    let has_journal: bool = sqlx::query_scalar(
+        "SELECT to_regclass(format('%I.rollback_journal', current_schema())) IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     let manifest = DumpManifest {
         kind: "manifest".to_owned(),
-        version: DUMP_VERSION,
+        version: if has_journal { DUMP_VERSION } else { 22 },
         created_at: unix_now_iso(),
         tables,
         events_sequence: seq.0,
@@ -661,6 +673,36 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     }
     if manifest.sequence_marks.is_empty() {
         tracing::warn!(version = manifest.version, "archive carries no sequence marks; allocators resume past the restored rows and the target's own position only");
+    }
+    let unmarked = manifest.missing_rowless_allocators();
+    if !unmarked.is_empty() {
+        tracing::warn!(
+            version = manifest.version,
+            "archive has no position for {}. A fresh target may reuse these ids",
+            unmarked.join(", ")
+        );
+    }
+    for (table, column) in ROWLESS_ALLOCATORS {
+        let mark = manifest.sequence_mark(table, column);
+        let sequences = table_sequences(&mut tx, table).await?;
+        match sequences.iter().find(|(name, _)| name == column) {
+            Some((_, sequence)) => {
+                if !cleared_tables.contains(table) {
+                    // The journal survives restore. Block inserts while reading
+                    // its current position and restarting the sequence.
+                    sqlx::query(audited(format!("LOCK TABLE {table} IN SHARE MODE")))
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                restart_sequence(&mut tx, &[(table, column)], sequence, mark).await?;
+            }
+            None if mark.is_none() => {}
+            None => {
+                return Err(DbDumpError::Refused(format!(
+                    "{table}.{column} is absent from target; refusing to lose its archived position — provision the matching schema first"
+                )))
+            }
+        }
     }
     for &table in &target_tables {
         for (column, sequence) in table_sequences(&mut tx, table).await? {
@@ -1139,6 +1181,7 @@ pub async fn end_stay_proofs(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Er
             "verified_checkpoint",
             "UPDATE gateway_sessions SET verified_checkpoint = NULL",
         ),
+        ("gateway_starts", "singleton", "DELETE FROM gateway_starts"),
     ] {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM pg_attribute

@@ -193,13 +193,13 @@ async fn exercise(boundary: Boundary, inject: bool) {
     dispatch.observed_at = AT.into();
     let state = RwLock::new(GatewayState::Armed);
     let generation = AtomicU64::new(0);
-    let failures = AtomicU64::new(0);
+    let checkpoints = std::sync::Mutex::new(CheckpointState::default());
     let outcome = tokio::task::block_in_place(|| {
         apply_dispatch(
             &tokio::runtime::Handle::current(),
             &state,
             &generation,
-            &failures,
+            &checkpoints,
             &pipeline,
             &store,
             None,

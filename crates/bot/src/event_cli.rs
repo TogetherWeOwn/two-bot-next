@@ -49,9 +49,17 @@ pub(crate) const USAGE: &str = "\
 
 #[derive(Debug, PartialEq, Eq)]
 enum ResolveMode {
-    Created { event_key: String, event_id: String },
-    Updated { event_key: String, event_id: String },
-    Cancelled { event_id: String },
+    Created {
+        event_key: String,
+        event_id: DiscordId,
+    },
+    Updated {
+        event_key: String,
+        event_id: DiscordId,
+    },
+    Cancelled {
+        event_id: DiscordId,
+    },
     NoEffect,
 }
 
@@ -94,11 +102,8 @@ fn parse(args: &[String]) -> Result<Args, ()> {
                 event_key = Some(value);
             }
             "--event-id" if event_id.is_none() => {
-                let value = args.next().ok_or(())?.clone();
-                if !is_snowflake(&value) {
-                    return Err(());
-                }
-                event_id = Some(value);
+                let value = args.next().ok_or(())?;
+                event_id = Some(DiscordId::new(value).map_err(|_| ())?);
             }
             "--list" | "--created" | "--updated" | "--cancelled" | "--no-effect"
                 if mode.is_none() =>
@@ -175,9 +180,11 @@ fn parse(args: &[String]) -> Result<Args, ()> {
 }
 
 pub(crate) async fn dispatch(args: &[String]) -> i32 {
-    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
-        print!("{USAGE}");
-        return 0;
+    if let [arg] = args {
+        if matches!(arg.as_str(), "--help" | "-h") {
+            print!("{USAGE}");
+            return 0;
+        }
     }
     let Ok(args) = parse(args) else {
         eprintln!("reconcile-event: invalid arguments.\n{USAGE}");
@@ -219,7 +226,7 @@ fn resolution_of(
             event_id,
         } => (
             TerminalResponse::Success {
-                resource_id: Some(DiscordId::new(event_id).expect("event id validated")),
+                resource_id: Some(event_id.clone()),
                 affected: 1,
                 outcome: Some(EventOutcome::Created),
                 stop_reason: None,
@@ -232,7 +239,7 @@ fn resolution_of(
             event_id,
         } => (
             TerminalResponse::Success {
-                resource_id: Some(DiscordId::new(event_id).expect("event id validated")),
+                resource_id: Some(event_id.clone()),
                 affected: 1,
                 outcome: Some(EventOutcome::Updated),
                 stop_reason: None,
@@ -242,7 +249,7 @@ fn resolution_of(
         ),
         ResolveMode::Cancelled { event_id } => (
             TerminalResponse::Success {
-                resource_id: Some(DiscordId::new(event_id).expect("event id validated")),
+                resource_id: Some(event_id.clone()),
                 affected: 1,
                 outcome: Some(EventOutcome::Cancelled),
                 stop_reason: None,
@@ -264,15 +271,18 @@ fn describe(intent: i64, mode: &ResolveMode) -> String {
             event_key,
             event_id,
         } => {
+            let event_id = event_id.as_str();
             format!("record intent {intent} as created for key {event_key:?} at event {event_id}")
         }
         ResolveMode::Updated {
             event_key,
             event_id,
         } => {
+            let event_id = event_id.as_str();
             format!("record intent {intent} as updated for key {event_key:?} at event {event_id}")
         }
         ResolveMode::Cancelled { event_id } => {
+            let event_id = event_id.as_str();
             format!("record intent {intent} as cancelled at event {event_id}")
         }
         ResolveMode::NoEffect => format!("record intent {intent} as no-effect"),
@@ -440,7 +450,7 @@ mod tests {
     fn resolutions_build_matching_receipts() {
         let created = ResolveMode::Created {
             event_key: "launch".to_owned(),
-            event_id: "333333333333333333".to_owned(),
+            event_id: DiscordId::new("333333333333333333").unwrap(),
         };
         let (response, evidence, mapping) = resolution_of(&created);
         assert_eq!(
@@ -467,16 +477,16 @@ mod tests {
     fn expected_action_pins_effects_and_passes_through_no_effect() {
         let created = ResolveMode::Created {
             event_key: "launch".to_owned(),
-            event_id: "333333333333333333".to_owned(),
+            event_id: DiscordId::new("333333333333333333").unwrap(),
         };
         assert_eq!(expected_action(&created, None), Some("event.upsert"));
         let updated = ResolveMode::Updated {
             event_key: "launch".to_owned(),
-            event_id: "333333333333333333".to_owned(),
+            event_id: DiscordId::new("333333333333333333").unwrap(),
         };
         assert_eq!(expected_action(&updated, None), Some("event.upsert"));
         let cancelled = ResolveMode::Cancelled {
-            event_id: "333333333333333333".to_owned(),
+            event_id: DiscordId::new("333333333333333333").unwrap(),
         };
         assert_eq!(expected_action(&cancelled, None), Some("event.cancel"));
         assert_eq!(

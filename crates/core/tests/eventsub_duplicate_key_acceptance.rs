@@ -177,7 +177,7 @@ fn unique_bodies_classify_byte_identically() {
             Ok(Delivery::Notification(ref stream))
                 if stream.broadcaster_user_id == "1337"
                     && stream.broadcaster_login == "cool_user"
-                    && stream.started_at == "2025-10-09T08:50:00Z"
+                    && stream.started_at.canonical_utc() == "2025-10-09T08:50:00Z"
         ),
         "valid go-live classifies with exact fields"
     );

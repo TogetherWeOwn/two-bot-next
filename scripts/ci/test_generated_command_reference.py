@@ -14,10 +14,8 @@ silently skipped: supplying both binaries explicitly selects that suite.
 """
 
 import argparse
-import contextlib
 import errno
 import importlib.util
-import io
 import os
 from pathlib import Path
 import re

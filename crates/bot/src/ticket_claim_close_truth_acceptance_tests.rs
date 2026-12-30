@@ -175,8 +175,7 @@ async fn committed_claim_posts_named_marker_after_commit_and_replay_posts_nothin
 #[tokio::test]
 async fn failed_marker_is_counted_once_without_undoing_claim_or_retrying_on_replay() {
     let Some(db) = database().await else { return };
-    let capture = crate::tracing_capture::global();
-    let start = capture.text().len();
+    let mark = crate::tracing_capture::global().mark();
     let mock = MockRest::start(
         vec![],
         ScriptedResponse::json(
@@ -196,7 +195,7 @@ async fn failed_marker_is_counted_once_without_undoing_claim_or_retrying_on_repl
     let _replay = tickets.execute(&interaction, TicketAction::Claim).await;
     let stored = tickets.store.get("ticket").await.unwrap().unwrap();
     let requests = mock.requests();
-    let logs = capture.text()[start..].to_owned();
+    let logs = mark.text();
     db.close().await.unwrap();
     mock.shutdown().await;
 

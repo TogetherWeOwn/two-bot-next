@@ -37,7 +37,8 @@ impl Drop for Link {
 impl Discord {
     async fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}");
         Self { listener, url }
     }
 
@@ -351,6 +352,31 @@ async fn onboarding_queue_resumed_session_outlives_the_process_before() {
             [start(MEMBER), start(OLD_FRIEND), end(OLD_FRIEND)]
         );
         new.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// A start that must not resume clears the address, for example because an operator said
+/// so. The old process saves once more between the read and that.
+#[tokio::test]
+async fn onboarding_queue_start_that_may_not_resume_leaves_no_address() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        let url = "ws://127.0.0.1:1";
+        let (old, new) = (bench.store(), bench.store());
+        let save = async |seq| {
+            old.commit_dispatch(&checkpoint(SESSION, seq, url), FunnelBatch::default())
+                .await
+                .unwrap();
+        };
+        save(2).await;
+        let (saved, _) = new.load_for_boot().await.unwrap();
+        assert_eq!(saved.unwrap().resume_url, url);
+        save(3).await;
+        new.clear().await.unwrap();
+        let left = bench.store().load().await.unwrap().unwrap();
+        assert_eq!((left.sequence, &*left.resume_url), (3, ""));
     })
     .await;
     bench.finish(result).await;

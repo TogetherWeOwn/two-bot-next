@@ -17,7 +17,6 @@ use serde_json::Value;
 use sqlx::PgPool;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
-use tokio::task::JoinSet;
 use two_bot_core::backup::dump::{dump, restore};
 use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
 use two_bot_core::gateway_session::GatewaySession;
@@ -39,7 +38,7 @@ const BOT_MEMBER: u64 = 123_456_789_012_345_679;
 const RUNGS: [&str; 3] = ["first_message", "second_message", "third_message"];
 
 /// Both ways the gateway commits a message: alone, and with other writes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Path {
     Funnel,
     Full,
@@ -82,6 +81,11 @@ impl Process {
         sent: OffsetDateTime,
         path: Path,
     ) -> Result<(), sqlx::Error> {
+        self.receive(member, channel, sent);
+        self.commit(path).await
+    }
+
+    fn receive(&mut self, member: u64, channel: u64, sent: OffsetDateTime) {
         self.handlers.on_message(MessageInput {
             guild_id: GUILD.parse().unwrap(),
             member_id: member,
@@ -96,7 +100,25 @@ impl Process {
             content_length: None,
             has_embed_or_attachment: false,
         });
-        self.commit(path).await
+    }
+
+    /// One message of each of these members at most, all in one commit.
+    async fn deliver_batch(
+        &mut self,
+        batch: &[Case],
+        message: impl Fn(&Case) -> Option<(u64, OffsetDateTime)>,
+    ) {
+        let mut any = false;
+        for case in batch {
+            if let Some((message, sent)) = message(case) {
+                self.receive(case.member, message, sent);
+                any = true;
+            }
+        }
+        assert!(batch.iter().all(|case| case.path == batch[0].path));
+        if any {
+            self.commit(batch[0].path).await.unwrap();
+        }
     }
 
     /// Store what the handlers have recorded. Each save takes the checkpoint as it finds
@@ -204,8 +226,8 @@ async fn marked(pool: &PgPool) -> Vec<i64> {
 struct Imported {
     exit: i32,
     moved: u64,
-    /// Per table: inserted, already present, divergent.
-    tables: BTreeMap<String, [u64; 3]>,
+    /// Per table: inserted, already present, left out, divergent.
+    tables: BTreeMap<String, [u64; 4]>,
 }
 
 /// Run `action` whenever a move wants its entry in the journal.
@@ -323,6 +345,15 @@ impl Rollback {
     }
 
     async fn back_up_what_is_stored(&mut self) {
+        self.dump().await;
+        self.restore().await;
+    }
+
+    async fn restore(&self) {
+        restore(self.target.pool(), &self.backup).await.unwrap();
+    }
+
+    async fn dump(&mut self) {
         self.cut = sqlx::query_scalar(
             "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
         )
@@ -331,7 +362,6 @@ impl Rollback {
         .unwrap();
         let _ = std::fs::remove_file(&self.backup);
         dump(self.live.pool(), &self.backup).await.unwrap();
-        restore(self.target.pool(), &self.backup).await.unwrap();
     }
 
     /// Back up while `write` waits in the database at its `statement` on `events`,
@@ -359,18 +389,22 @@ impl Rollback {
         let backup = async {
             let waits = "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND locktype = 'advisory' AND objid = 3507
                  AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
+            let started = std::time::Instant::now();
             while !sqlx::query_scalar::<_, bool>(waits)
                 .fetch_one(&mut *hold)
                 .await
                 .unwrap()
             {
+                let waited = started.elapsed().as_secs();
+                assert!(waited < 30, "no {statement} on events to wait for");
                 tokio::task::yield_now().await;
             }
-            self.back_up_what_is_stored().await;
+            self.dump().await;
             hold.rollback().await.unwrap();
         };
         let (written, ()) = tokio::join!(write, backup);
         written.unwrap();
+        self.restore().await;
     }
 
     /// The export for a rollback to the backup, as `docs/rollback-delta.md` says.
@@ -467,6 +501,17 @@ impl Rollback {
     }
 }
 
+/// For a setup statement that fills a table. On a busy machine it takes longer than the
+/// limit of the fixture.
+async fn without_hurry(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL statement_timeout = '60s'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
 /// All 24 orders of four messages.
 fn orders() -> Vec<[u64; 4]> {
     let mut orders = Vec::new();
@@ -485,7 +530,12 @@ struct Case {
     order: [u64; 4],
     split: u64,
     path: Path,
+    /// When each of the four messages is sent.
+    times: [OffsetDateTime; 4],
 }
+
+/// How many members of [`every_schedule`] share a commit.
+const BATCH: usize = 32;
 
 /// What went wrong in one backup point, by kind.
 type Wrong = BTreeMap<&'static str, usize>;
@@ -493,6 +543,9 @@ type Wrong = BTreeMap<&'static str, usize>;
 /// Every order and split of four messages, backed up after `cut` of them.
 /// With `next_day`, both processes are replaced at the backup, and messages
 /// later than all stored ones are sent after it. Otherwise all are sent before.
+/// Each schedule has a member of its own. Every message of a member is in a commit of its
+/// own, with messages of other members. `gateway_shared_milestones` has all orders and
+/// splits with a commit for each message.
 async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
     let mut run = Rollback::new().await;
     let mut cases = Vec::new();
@@ -500,24 +553,22 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
         for order in orders() {
             for split in 0..8 {
                 let member = MEMBER + 1_000 + cases.len() as u64;
+                let stored = order[..cut].iter().max().copied().unwrap_or(0);
+                let times = [1, 2, 3, 4].map(|message| {
+                    let later = next_day && message > stored;
+                    run.sent(message) + Duration::seconds(if later { 180 } else { 0 })
+                });
                 cases.push(Case {
                     member,
                     order,
                     split,
                     path,
+                    times,
                 });
             }
         }
     }
-    let sent = |case: &Case, message: u64| {
-        let stored = case.order[..cut].iter().max().copied().unwrap_or(0);
-        let later = next_day && message > stored;
-        run.sent(message) + Duration::seconds(if later { 180 } else { 0 })
-    };
-    let times: Vec<[OffsetDateTime; 4]> = cases
-        .iter()
-        .map(|case| [1, 2, 3, 4].map(|message| sent(case, message)))
-        .collect();
+    let message = |case: &Case, message: u64| Some((message, case.times[message as usize - 1]));
 
     let mut processes = run.processes().await;
     for step in 0..=4 {
@@ -529,25 +580,21 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
                 }
             }
         }
-        for (case, times) in cases.iter().zip(&times) {
-            if let Some(message) = case.order.get(step) {
-                let to = &mut processes[(case.split >> step & 1) as usize];
-                let at = times[*message as usize - 1];
-                to.deliver(case.member, *message, at, case.path)
-                    .await
-                    .unwrap();
+        for batch in cases.chunks(BATCH) {
+            for (n, process) in processes.iter_mut().enumerate() {
+                let next = |case: &Case| {
+                    let mine = (case.split >> step & 1) as usize == n;
+                    message(case, *case.order.get(step).filter(|_| mine)?)
+                };
+                process.deliver_batch(batch, next).await;
             }
         }
     }
     // Everything again to both, newest first.
     for process in &mut processes {
-        for (case, times) in cases.iter().zip(&times) {
-            for message in (1..=4).rev() {
-                let at = times[message as usize - 1];
-                process
-                    .deliver(case.member, message, at, case.path)
-                    .await
-                    .unwrap();
+        for batch in cases.chunks(BATCH) {
+            for n in (1..=4).rev() {
+                process.deliver_batch(batch, |case| message(case, n)).await;
             }
         }
     }
@@ -632,15 +679,13 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
     // A bot on the restored database gets everything again and one more message.
     let before = rows(run.target.pool()).await;
     let mut bot = Process::start(run.target.pool(), "restored").await;
-    for (case, times) in cases.iter().zip(&times) {
-        for message in case.order {
-            let at = times[message as usize - 1];
-            bot.deliver(case.member, message, at, case.path)
-                .await
-                .unwrap();
+    let next = run.started + Duration::minutes(10);
+    for batch in cases.chunks(BATCH) {
+        for step in 0..4 {
+            bot.deliver_batch(batch, |case| message(case, case.order[step]))
+                .await;
         }
-        let next = run.started + Duration::minutes(10);
-        bot.deliver(case.member, 5, next, case.path).await.unwrap();
+        bot.deliver_batch(batch, |_| Some((5, next))).await;
     }
     let after = rows(run.target.pool()).await;
     let changed_again = after.iter().filter(|(id, row)| before.get(id) != Some(row));
@@ -656,8 +701,8 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
         first
             .tables
             .iter()
-            .filter(|(_, counts)| counts[2] > 0)
-            .map(|(table, counts)| format!("{table} {}", counts[2]))
+            .filter(|(_, counts)| counts[3] > 0)
+            .map(|(table, counts)| format!("{table} {}", counts[3]))
             .collect::<Vec<_>>(),
     );
     run.close().await;
@@ -667,14 +712,13 @@ async fn every_schedule(cut: usize, next_day: bool) -> (String, Wrong) {
 /// Both commit paths, all orders, splits, and backup points.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rollback_at_any_point_keeps_the_first_three_messages() {
-    let mut tasks = JoinSet::new();
+    let mut results = Vec::new();
+    // Two at a time. Each can open 18 connections, and PostgreSQL takes 100 by default.
     for cut in 0..=4 {
-        for next_day in [false, true] {
-            tasks.spawn(every_schedule(cut, next_day));
+        for run in [false, true].map(|next_day| tokio::spawn(every_schedule(cut, next_day))) {
+            results.push(run.await.unwrap());
         }
     }
-    let mut results = tasks.join_all().await;
-    results.sort();
     for (line, wrong) in &results {
         println!("{line} | wrong {wrong:?}");
     }
@@ -1189,8 +1233,8 @@ async fn a_waiting_message_goes_only_to_its_own_row() {
             let result = run.import(&file).await;
             let notes = noted(target).await.len();
             let counts = result.tables.get("backfill_cursors").copied();
-            if (result.exit, counts, notes) != (3, Some([0, 1, 1]), 0) {
-                wrong.push(format!("{case}, import {import}: exit {}, inserted/present/divergent {counts:?}, notes {notes}", result.exit));
+            if (result.exit, counts, notes) != (3, Some([0, 1, 0, 1]), 0) {
+                wrong.push(format!("{case}, import {import}: exit {}, inserted/present/left out/divergent {counts:?}, notes {notes}", result.exit));
             }
         }
         let restored = Process::start(target, "restored").await;
@@ -1306,16 +1350,17 @@ async fn a_restore_keeps_only_the_messages_that_wait_for_the_same_row() {
 #[tokio::test]
 async fn waiting_messages_keep_the_export_limit() {
     let (run, _, note) = waits_before_the_backup([1, 2, 4], 3, Path::Funnel).await;
-    let live = run.live.pool();
+    let mut fill = without_hurry(run.live.pool()).await;
     sqlx::query(
         "INSERT INTO backfill_cursors
          SELECT $1 || n, 'channel:3', $2::timestamptz - interval '1 minute' FROM generate_series(1, 50000) AS n",
     )
     .bind(note["family"].as_str().unwrap())
     .bind(&run.cut)
-    .execute(live)
+    .execute(&mut *fill)
     .await
     .unwrap();
+    fill.commit().await.unwrap();
     let since = ["--since", &run.cut].map(str::to_owned);
     let count = |output: &std::process::Output| {
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1335,7 +1380,7 @@ async fn waiting_messages_keep_the_export_limit() {
     let _ = std::fs::remove_file(file);
     sqlx::query("DELETE FROM backfill_cursors WHERE family = $1")
         .bind(note["family"].as_str().unwrap())
-        .execute(live)
+        .execute(run.live.pool())
         .await
         .unwrap();
     let lines = run.export(&run.cut).await;
@@ -1639,21 +1684,20 @@ async fn rows_about_member(pool: &PgPool, member: u64) -> BTreeMap<String, i64> 
             .fetch_all(pool)
             .await
             .unwrap();
-    let mut found = BTreeMap::new();
-    for table in tables {
-        let sql = format!(
-            "SELECT count(*) FROM \"{table}\" AS t WHERE strpos(to_jsonb(t)::text, $1) > 0"
-        );
-        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(member.to_string())
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        if count > 0 {
-            found.insert(table, count);
-        }
-    }
-    found
+    // One statement for all tables, because one for each of them takes much longer.
+    let selects = tables.iter().map(|table| {
+        format!(
+            "SELECT '{table}', count(*) FROM \"{table}\" AS t
+             WHERE strpos(to_jsonb(t)::text, $1) > 0 HAVING count(*) > 0"
+        )
+    });
+    let sql = selects.collect::<Vec<_>>().join(" UNION ALL ");
+    let found: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(member.to_string())
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    found.into_iter().collect()
 }
 
 /// The backup still has a member who was erased or opted out after it. An export from
@@ -1758,7 +1802,9 @@ async fn only_the_new_rows_of_a_returned_member_are_restored() {
                 let imported = run.import(&file).await;
                 assert_eq!(imported.moved, 0, "{case}");
                 if erased_there {
-                    assert_eq!(imported.exit, 3, "{case}");
+                    // Three events that nobody has to look at.
+                    let events = imported.tables["events"];
+                    assert_eq!((imported.exit, events), (0, [0, 0, 3, 0]), "{case}");
                     assert!(rows(target).await.is_empty(), "{case}");
                     assert!(member_rows(target).await.is_empty(), "{case}");
                     assert!(noted(target).await.is_empty(), "{case}");
