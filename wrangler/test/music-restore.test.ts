@@ -193,8 +193,8 @@ test("a part-restored card keeps the rest when a later player posts its card", a
   assert.deepEqual([await restore(), given()], [restored("3 songs"), SONGS.slice(1)]);
 });
 
-for (const timing of ["before play", "during metadata"] as const) {
-  test(`a refused play on an existing slot leaves a queue due ${timing} untouched`, async (t) => {
+for (const timing of ["already denied", "queue becomes due during metadata", "access revoked during metadata"] as const) {
+  test(`a refused play on an existing slot leaves the saved queue untouched: ${timing}`, async (t) => {
     const { sim, discord, interrupt, epoch } = await endedCard(t);
     await interrupt();
     await sim.music.saveResume(1, epoch(), JSON.stringify({ opened_ms: 1, queue: { current: { recording_mbid: SONGS[0] }, upcoming: [] } }));
@@ -204,7 +204,13 @@ for (const timing of ["before play", "during metadata"] as const) {
     const saved = () => sim.db.prepare("SELECT * FROM resume WHERE due IS NOT NULL").all();
     const before = saved();
     assert.equal(before.length, 1);
-    if (timing === "during metadata") {
+    const revoke = () => { discord.overwrites[ROOM] = [deny(OTHER, 1, 1n << 20n)]; };
+    if (timing === "access revoked during metadata") {
+      sim.hooks.reading = async () => { revoke(); };
+    } else {
+      revoke();
+    }
+    if (timing === "queue becomes due during metadata") {
       sim.db.prepare("UPDATE resume SET due = NULL").run();
       sim.hooks.reading = async () => { sim.db.prepare("UPDATE resume SET due = ?").run(before[0]!.due); };
     }
@@ -213,8 +219,9 @@ for (const timing of ["before play", "during metadata"] as const) {
       attempts++;
       return Response.json({ presence: "occupied" });
     } } });
-    discord.overwrites[ROOM] = [deny(OTHER, 1)];
+    const reads = sim.reads.length;
     assert.equal(await sim.play(OTHER, ROOM, SONGS[3]!), 403);
+    assert.equal(sim.reads.length - reads, timing === "already denied" ? 0 : 1);
     assert.equal(attempts, 0);
     assert.deepEqual(saved(), before);
   });

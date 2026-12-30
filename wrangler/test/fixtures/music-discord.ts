@@ -7,8 +7,9 @@ export type Discord = {
   /** The room each member is in. A member absent here is in no room. */
   voice: Record<string, string | null>;
   /** Each member's roles. Members absent here hold only @everyone. */
-  timeout?: Record<string, string>;
   roles?: Record<string, string[]>;
+  /** Discord communication_disabled_until timestamps by member. */
+  timeout?: Record<string, string>;
   overwrites?: Record<string, Overwrite[]>;
   /** Rooms that belong to another server. */
   elsewhere?: Record<string, string>;
