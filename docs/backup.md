@@ -372,7 +372,8 @@ version membership when checking for 0475.
 Older archives without attendance clear both tables in the restore transaction
 without backfill. The migration enables neither capture nor attendance reads.
 Version 18 archives preserve Voice Seeding stats, badges, preferences, Spark detail and beacons.
-Older archives clear these rows. Before reopening a restored service, reapply authorized erasures,
+Older archives clear these rows. Before reopening a restored service, reapply authorized erasures
+(not the ones that a [rollback import](rollback-delta.md#members-who-were-erased-or-opted-out) repeats),
 reconcile visibility preferences and run detail expiry. After Voice Seeding collects data, use a
 0483-compatible build and v18 archive. Tombstone `deleted_at` cells must be real dates in
 exact `YYYY-MM-DDTHH:MM:SS.sssZ` form: inspection refuses missing, null,
@@ -412,7 +413,43 @@ one of two paths:
 
 On both paths, a row that cannot be journaled is logged as a warning and its
 event is kept. [`rollback-delta`](rollback-delta.md) can still export that
-event, because it selects `events` rows by `recorded_at`, not by the journal.
+event, because it compares `events` with the backup file, or uses `recorded_at`,
+and not the journal.
+
+A stored milestone that moves to an earlier message has its own kind of entry,
+`JournalOp::MilestoneMove`: the `events` row id and nothing else. The gateway
+writes one for the first three messages. The message and log backfills write one
+for those and for the first voice visit. A rollback does not undo it. It restores
+the backup and then takes the row from the live database, with
+[`rollback-delta`](rollback-delta.md). The table has no name for a fourth kind, so
+the entry is stored as an `update` without a pre-image. Every other update or
+delete still needs a pre-image, for writing and for reading.
+
+The moves that one message causes and their entries commit together, or none of
+them does. If the database refuses one, somebody else holds one of the member's
+milestones, or another lock takes longer than half a second, the milestones stay as
+they are and the message waits. The gateway commits the rest, and with it a note in
+`backfill_cursors`: the row id of one of the member's milestones, the message time
+and the channel. The bot tries these messages again when it starts and every 30
+seconds, and stops at the first that fails again. The note goes in the transaction
+that moves the milestones. While messages wait, the bot logs `late_messages_waiting`
+with their number.
+
+A backfill that moves a milestone waits at most two seconds for each lock, because it
+can hold rows that the bot needs. If that is not enough, it prints `write failed` and
+stops. Run it again.
+
+A backup leaves these notes out. In a rollback, [`rollback-delta`](rollback-delta.md)
+takes them from the live database. If only the backup is left, they are lost with
+everything else since then, and those milestones stay on the later message. A restore
+keeps a note that is already in the target only if the backup has the same row for it.
+
+If the note can't be written either, somebody else holds the member's row in
+`members` for too long, or the connection is lost, the whole gateway commit fails, the
+saved position stays where it was, and the bot stops. The next process asks Discord to
+resume from that position. If Discord accepts, it sends that message and the later
+ones again. If Discord refuses, the bot starts a new session, and those messages are
+lost.
 
 Migration ledgers (`_sqlx_migrations`, `schema_migrations` and the store
 chain's `_two_bot_migrations`) describe target DDL and are never restored.
@@ -496,9 +533,16 @@ A restore ends every [proof of a stay](onboarding-operator-guide.md#a-message-ne
 `members.stay_proven` and `gateway_sessions.verified_checkpoint` are not archived, and
 the welcomes and goodbyes in the target's queue lose their proof. The archive can
 bring back the record of a member who was erased or opted out after it was written.
-It also holds the gateway session. If the archive is at most 15 minutes old, the next
-start resumes that session and processes who left since, but records nobody new from
-it. Before the gateway starts, repeat the later erasures and opt-outs, as
+It also holds the gateway session. At startup, the bot can resume only if the saved
+session’s last refresh (`gateway_sessions.updated_at`) is at most 15 minutes old and
+Discord accepts the resume. Heartbeats can refresh that timestamp without advancing
+the saved sequence. Even a new archive can contain a stale session. The bot records
+nobody new from the replay.
+On resume, the bot processes departures Discord replays after the saved sequence
+up to the first `RESUMED`. If the bot restarted between the backup and the restore,
+that first `RESUMED` marks the earlier restart. The bot misses departures after
+that point. Without a resume, it misses all departures since the backup.
+Before the gateway starts, repeat the later erasures and opt-outs, as
 [the operator guide](onboarding-operator-guide.md#restored-databases) says. You need the
 database that was in use until the restore. The guide also has the extra step for a
 native PostgreSQL restore.

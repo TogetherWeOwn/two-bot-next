@@ -431,11 +431,14 @@ the bot does not resume its session, and what Discord held for it is lost.
 - If the bot runs during the erasure, its next save stops it with
   `record changed from outside; checkpoint unchanged`, and it saves nothing that it
   received since. `/readyz` reports the failure for 75 seconds, then the program exits
-  with code 1. The next start does the same as after a pause. Still stop the bot
-  first. One that has no saved session yet does not notice the erasure. Rows about
-  messages, threads, voice and presence in `event_store` do not wait for the saved
-  position, so they can go on until the program exits. If the bot ran during an
-  erasure, run `erase-member` again before the next start.
+  with code 1. The next start does the same as after a pause. Rows that do not wait
+  for the saved position are not written either: levels, activity, and what
+  `event_store` has about messages, threads, voice and presence. But automod violations,
+  Voice Seeding and what a command stores do not look at the saved position, so the bot
+  can still write those until the program exits (#3880). One that has never saved a
+  position does not notice the erasure, and a version from before #3507 writes all of
+  these. So stop the bot first. If one ran during an erasure, run `erase-member` again
+  before the next start.
 - If the pause was longer than 15 minutes, or Discord refuses to resume, the bot does
   not learn who left in it. They stay on record as here and their music data stays,
   until they join and leave again. The bot does not take a member's absence from a
@@ -482,8 +485,7 @@ made. `two-bot restore` and `rollback-delta import` end the
 [proof](#a-message-needs-proof-of-the-stay) of every stay and of every message in the
 queue. They also set `gateway_sessions.verified_checkpoint` to `NULL`, as
 `erase-member` does. So a member who came back with the backup gets no welcome or
-goodbye for that stay, and the next start still processes who left since. Their other
-data is back until you erase it again.
+goodbye for that stay. Their other data is back until you erase it again.
 
 What members asked for since the backup is on record only in the database that was in
 use until the restore. So restore into another database. A restore in place replaces
@@ -498,7 +500,12 @@ then, or leave the members' data out and start with an empty database.
 Before the gateway starts on the restored database:
 
 1. Stop the bot on the previous database, and let nobody write to it.
-2. After a native PostgreSQL restore, import an empty rollback file. Such a restore
+2. If the restored database lacks migrations, apply them first, whichever way it was
+   restored. Use `staging-migrate`, for production with `--target production`. Without
+   the migrations, `repeat-privacy` can stop with an error before it has repeated
+   everything. If it did, apply them and run it again.
+
+   After a native PostgreSQL restore, import an empty rollback file. Such a restore
    brings back the queue, the proofs and a position that the bot would trust. The
    import adds no rows, but it ends the proofs and the trust. Without it,
    `repeat-privacy` refuses to run. After `two-bot restore` you do not need it. Run it
@@ -517,8 +524,10 @@ Before the gateway starts on the restored database:
    two-bot repeat-privacy
    ```
 
-   It prints four totals and `DRY RUN: no changes`, but no IDs.
-4. Set `TWO_ERASURE_ACTOR` as for `erase-member`, and repeat them:
+   It prints five totals and `DRY RUN: no changes`, but no IDs.
+4. Set `TWO_ERASURE_ACTOR` to a nonblank name of at most 120 UTF-8 bytes with no
+   control characters. `repeat-privacy` adds the eight-byte prefix `restore:`
+   before storing the name. Then run the command below.
 
    ```sh
    two-bot repeat-privacy --execute
@@ -557,7 +566,12 @@ That loses what was stored since the start, also later choices.
 - It also repeats the purge if a member is opted out and the restored database still
   has rows about them. Do not add a row to `privacy_opt_outs` by hand. The bot takes
   such a member for opted out already and deletes nothing.
-- It then leaves the member opted out or opted in, as in the previous database.
+- It then leaves the member opted out or opted in, as in the previous database. There is
+  one exception. If somebody asked for an opt-out again on the restored database, and the
+  previous one shows an opt-in, the opt-out stays. The command counts it as `opt-outs that
+  stay although the previous database does not have them`. It also counts an opt-out there
+  that was asked for again right before the backup, because the two look the same. If the
+  member wants to be in, they use `/privacy opt-in` once the bot runs.
 - An opt-out from before XP, streaks, badges, Sparks and lobby cards joined the purge
   [keeps those rows](privacy.md#member-opt-out-per-user-per-guild), and so does the
   command while the member stays opted out. If they opted in again since, it deletes
@@ -565,6 +579,24 @@ That loses what was stored since the start, also later choices.
 - It erases each member whose `/privacy delete` request came after the backup, or was
   completed after it. A request that was open then and is still open stays with the
   bot.
+- It repeats queued server purges. It also queues a purge if the previous database
+  lost all rows for the server, or lost its last member and event rows. A capture or
+  erasure fence can arrive after a purge. When the same tables remain and only these
+  rows suggest a departure, the command compares them. An unchanged copy adds no purge.
+  It queues servers before repeating member choices. If that fails, it leaves those
+  choices alone. A repeated choice can be the first row about a server. If the command
+  cannot queue it then, it fails and the next run queues it. The bot purges a
+  server only while Discord says that the bot is out of it, and drops the purge once
+  Discord names the server in a new session. So a server that is counted because all its
+  members opted out loses nothing else.
+- If the bot came back to a server after the backup and left it again, the purge gets the
+  deadline of the later removal.
+- It cannot see that the bot left a server in two cases: if the backup has no members, no
+  events and no captures (`event_store`) of that server and the previous database has
+  other rows of it, and if the bot came back since. The rows from before are then in the
+  restored database again. If you know of such a server, do not start the gateway on the
+  restored database, and do not delete single rows by hand. If the bot can still run on
+  the previous database, start it there again.
 - It checks everything again at the end. If something is left, it fails with the
   number. An unsettled moderation action can cause that, as for `erase-member`. Settle
   it and run the command again. A second run repeats only what is left.
@@ -576,21 +608,36 @@ That loses what was stored since the start, also later choices.
 - It also refuses if a member opted in on the restored database after an opt-out that
   both databases have on record, whatever the gateway state says.
 
-For a rollback to a database from before a cutover, run steps 2 to 5 **before** you
-import the rows since then with `rollback-delta import`. Step 2 is needed because the
-gateway ran on that database before. The import of the rows also brings the later
-receipts and completed requests, and then nothing shows that the older database still
-has the data. After that import, run step 3 again. It must show no opt-outs and no
-requested deletions.
-The import reports rows of `steam_member_erasure_fences` and
-`music_member_erasure_fences` as divergent. That is expected, because the database
-keeps its own later times. The comparison in step 7 names these rows too, so such a
-database does not pass it.
+If a member asks for an opt-out before the bot is back, store it on the previous database
+with [`privacy-opt-out --execute`](runbook.md#opt-out-requests) of this version, also if
+the member is opted out already, and make the copy after that. If you already have the
+copy, or can only read the previous database, store it right after the bot has started on
+the restored one. Step 7 allows no change before that.
 
-A restored session is resumed only if the backup is at most 15 minutes old. From an
-older one, or if Discord refuses to resume, the bot does not learn who left since, as
-after a long pause. If the bot started again between the backup and the restore, it
-does not learn who left since that start.
+For a rollback to a database from before a cutover, follow the
+[order of a rollback](rollback-delta.md#order-of-a-rollback). The
+last export has every receipt, and `rollback-delta import` itself repeats the opt-outs,
+the requested deletions and the operator erasures that came after the backup. So steps 2
+to 5 are not needed. Skip them. Step 4 before the import can even keep a member out who
+is in again: one who had repeated their opt-out right before the backup, and opted in, out
+and in again after it. Step 5, before or after the import, would also delete what a member
+who came back has stored since. After the import, step 3 shows if all of it is repeated: no
+opt-outs, no requested deletions and no operator erasures. The import does not know which
+server purges the previous database has finished. So if step 3 shows servers to purge, run
+step 4 after the import. With no opt-outs, no opt-ins and no requested deletions left, it
+only queues these purges. If step 3 refuses with `the restored database knows of later
+changes than the previous one`, somebody stored an opt-out on the restored database, or the
+URLs are swapped. Steps 6 and 7 stay. If the previous database was in use since the backup,
+expect that such a database does not pass step 7.
+
+At startup, the bot can resume only if the saved session’s last refresh
+(`gateway_sessions.updated_at`) is at most 15 minutes old and Discord accepts the
+resume. Heartbeats can refresh that timestamp without advancing the saved sequence.
+Even a new backup can contain a stale session.
+On resume, the bot processes departures Discord replays after the saved sequence
+up to the first `RESUMED`. If the bot restarted between the backup and the restore,
+that first `RESUMED` marks the earlier restart. The bot misses departures after
+that point. Without a resume, it misses all departures since the backup.
 
 ### Rollback
 

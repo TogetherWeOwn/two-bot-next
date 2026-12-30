@@ -138,8 +138,6 @@ const BEFORE_THE_BACKUP: &str = r#"
     INSERT INTO xp_cooldowns VALUES ('1773000000000000001', '123456789012345611', 'message', '2026-08-01');
     INSERT INTO gateway_onboarding_jobs (guild_id, shard_id, session_id, seq, occurred_at_ms, payload)
     VALUES ('1773000000000000001', 0, 's', 1, 1, '{"kind":"welcome","proven_join_ms":1}');
-    INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
-    VALUES ('1773000000000000001', 0, 's', 1, 'wss://example.test', '2026-08-01');
     INSERT INTO guild_settings (guild_id, key, value, updated_by, updated_at)
     VALUES ('1773000000000000001', 'k', '1', '5', '2026-08-01');
     INSERT INTO moderation_scheduled_unbans (request_id, guild_id, user_id, execute_at, reason, state, created_at)
@@ -147,13 +145,18 @@ const BEFORE_THE_BACKUP: &str = r#"
     INSERT INTO sticky_messages (guild_id, channel_id, body, created_by, created_at, updated_by, updated_at)
     VALUES ('1', '10', 'old', '5', '2026-08-01', '5', '2026-08-01');"#;
 
-/// None of these has a new time in the column that the export looks at.
+/// None of the changes has a new time in the column that the export looks at. The last two
+/// rows are the position of an older bot next to a newer one, and a message that waits.
 const AFTER_THE_BACKUP: &str = "
     UPDATE moderation_scheduled_unbans SET retry_generation = 2;
     UPDATE sticky_messages SET body = 'new';
     UPDATE gateway_sessions SET verified_checkpoint = 1;
     SELECT nextval('events_id_seq') FROM generate_series(1, 40);
-    ALTER SEQUENCE community_facts_id_seq RESTART WITH 42;";
+    ALTER SEQUENCE community_facts_id_seq RESTART WITH 42;
+    INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at, verified_checkpoint)
+    SELECT guild_id, shard_id + 1000000, 'older', seq, resume_url, updated_at, 'older' FROM gateway_sessions;
+    INSERT INTO backfill_cursors (family, cursor)
+    SELECT 'late-message:' || guild_id || ':' || id || ':1', 'channel:1' FROM events ORDER BY id LIMIT 1;";
 
 const UNBAN: &str = "SELECT state, retry_generation FROM moderation_scheduled_unbans";
 
@@ -213,6 +216,45 @@ async fn a_copy_of_the_whole_source_may_start_after_every_step() {
     copy.close().await;
 }
 
+#[tokio::test]
+async fn a_whole_copy_with_no_member_rows_needs_no_server_purges() {
+    let (source, copy) = (Database::new().await, Database::new().await);
+    run_sql(
+        &source,
+        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('101', '1');
+         INSERT INTO privacy_opt_out_audit (guild_id, member_id) VALUES ('101', '1');
+         INSERT INTO event_store (guild_id, event_type, event_time, dedup_key) VALUES
+             ('101', 'VOICE_STATE_UPDATE', now(), 'after-opt-out'),
+             ('102', 'VOICE_STATE_UPDATE', now(), 'capture-only');
+         INSERT INTO music_member_erasure_fences (guild_id, member_key, fenced_at)
+             VALUES ('103', decode(repeat('00', 32), 'hex'), now());",
+    )
+    .await;
+    let operator = Operator::new(&source, &copy);
+    copy.becomes_a_copy_of(&source).await;
+
+    let mut steps = Guide::section(ONBOARDING, "### Restored databases");
+    operator.run(&steps.next("sh", "empty.ndjson"), &[], 0);
+    let preview = steps.next("sh", "two-bot repeat-privacy");
+    let execute = steps.next("sh", "--execute");
+    let compare = steps.next("sh", "rollback-delta compare");
+    for _ in 0..2 {
+        let dry = operator.run(&preview, &[], 0);
+        let done = operator.run(&execute, &[("TWO_ERASURE_ACTOR", "5")], 0);
+        let differences = operator.differences(&compare);
+        assert!(differences.is_empty(), "{dry}{done}{differences:?}");
+        assert!(dry.contains("servers to purge\t0\n"), "{dry}");
+        assert!(done.contains("REPEATED AND VERIFIED"), "{done}");
+        let queued = operator.sql(
+            &operator.restored,
+            "SELECT count(*) FROM retention_guild_purge_queue",
+        );
+        assert_eq!(queued.trim(), "0");
+    }
+    source.close().await;
+    copy.close().await;
+}
+
 /// Each step says that it worked, and still the bot would do things again.
 #[tokio::test]
 async fn an_older_backup_is_refused_also_after_an_import() {
@@ -236,11 +278,11 @@ async fn an_older_backup_is_refused_also_after_an_import() {
         ("SINCE", since.trim()),
     ];
     operator.run("two-bot restore backup.ndjson.gz --force", &at_source, 0);
-    operator.run(&steps.next("sh", "empty.ndjson"), &[], 0);
-    operator.run(&steps.next("sh", "two-bot repeat-privacy"), &[], 0);
-    let actor = [("TWO_ERASURE_ACTOR", "5")];
-    operator.run(&steps.next("sh", "--execute"), &actor, 0);
-    let export = r#"rollback-delta --since "$SINCE" --export rollback-rows.ndjson"#;
+    // The guide skips these. The import of the rows does their work.
+    steps.next("sh", "empty.ndjson");
+    let what_is_left = steps.next("sh", "two-bot repeat-privacy");
+    steps.next("sh", "--execute");
+    let export = r#"rollback-delta --since "$SINCE" --backup backup.ndjson.gz --export rollback-rows.ndjson"#;
     operator.run(export, &at_source, 0);
     operator.run(&import.next("sh", "rollback-delta import"), &[], 0);
     let imported = operator.try_run(&import.next("sh", "--apply"), &[]);
@@ -249,6 +291,10 @@ async fn an_older_backup_is_refused_also_after_an_import() {
         "{imported:?}"
     );
     import.has_no_more();
+    let left = operator.run(&what_is_left, &[], 0);
+    for none in ["opt-outs\t0\n", "requested deletions\t0\n", "by hand\t0\n"] {
+        assert!(left.contains(none), "{left}");
+    }
 
     let lines = operator.differences(&steps.next("sh", "rollback-delta compare"));
     for expected in [

@@ -1,5 +1,6 @@
-//! A restore and a rollback import bring back what the bot recorded before an
-//! erasure or an opt-out. They must not bring back the proof of a stay.
+//! A restore brings back what the bot recorded before an erasure or an opt-out. So
+//! does a rollback import into another database. They must not bring back the proof of
+//! a stay. In the same database the import leaves such a member out.
 
 use std::path::PathBuf;
 
@@ -94,6 +95,11 @@ const ALL: [Meanwhile; 4] = [
 ];
 
 impl Meanwhile {
+    /// A rollback import leaves out who was erased or opted out after the export.
+    fn record_comes_back(self, kind: Kind) -> bool {
+        kind == Kind::Archive || matches!(self, Self::Nothing)
+    }
+
     async fn happens(self, bench: &Bench) {
         match self {
             Self::Nothing => {}
@@ -136,8 +142,9 @@ async fn stay_through_a_round_trip(kind: Kind, meanwhile: Meanwhile) {
                 .fetch_one(bench.db.pool())
                 .await
                 .unwrap();
-        assert_eq!(joins_on_record, 1, "the record is back");
-        assert_eq!(proven_stays(&bench).await, 0, "but not its proof");
+        let expected = i64::from(meanwhile.record_comes_back(kind));
+        assert_eq!(joins_on_record, expected, "{kind:?} {meanwhile:?}");
+        assert_eq!(proven_stays(&bench).await, 0, "the proof never is");
 
         let (ws, runner) = start_after(&bench, &[]).await;
         assert_eq!(leaves(&bench, &ws).await, 0);
@@ -273,15 +280,17 @@ async fn sent_in_the_same_stay(kind: Kind, due: Due, meanwhile: Meanwhile) -> (u
         let backup = Backup::take(kind, &bench).await;
         meanwhile.happens(&bench).await;
         backup.bring_back(&bench).await;
-        let on_record: i64 = sqlx::query_scalar(
+        let on_record: Option<i64> = sqlx::query_scalar(
             "SELECT (extract(epoch FROM joined_at) * 1000)::bigint FROM members
              WHERE member_id = $1",
         )
         .bind(MEMBER.to_string())
-        .fetch_one(bench.db.pool())
+        .fetch_optional(bench.db.pool())
         .await
         .unwrap();
-        assert_eq!(on_record, since, "exactly what Discord says");
+        // Exactly what Discord says.
+        let expected = meanwhile.record_comes_back(kind).then_some(since);
+        assert_eq!(on_record, expected, "{kind:?} {meanwhile:?}");
 
         // The bot notices the accepted rules only if this start describes the server.
         wait_too_long(&bench).await;

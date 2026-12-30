@@ -203,7 +203,9 @@ Source: `RestAutomodFacts::get` in `crates/discord/src/automod_activation.rs`.
 | `automod_facts_read_failed` | `crates/discord/src/automod_activation.rs` (`RestAutomodFacts::get`) | WARN | `step`: `guild`, `bot_member`, `target_member` or `message`; `cause`: the fixed vocabulary from `DiscordError::cause()` in `crates/discord/src/executor.rs` | A strict Discord facts read failed; the caller still returns unavailable facts and preserves the existing fail-closed decision. Enrichment's author-member read uses `target_member`. |
 
 Only `Err` emits: successful reads and 404 (`Ok(None)`) stay silent and do not
-consume the warning window. The first failure emits immediately, then at most
+consume the warning window. A read that the busy send lane refused emits only when
+its [wait](automod-operator-guide.md#while-the-send-lane-is-busy) is over, with the
+cause `admission_blocked`. The first failure emits immediately, then at most
 one warning per 60 seconds per facts resolver, shared across all steps and
 guilds. This constant-memory sampler also bounds each guild's warnings; a
 failure in one guild can suppress another guild's warning in the same window.

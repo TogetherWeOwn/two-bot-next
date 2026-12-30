@@ -49,13 +49,13 @@ def census(eligible=7, **changes):
 class Remote:
     """GitHub, with the workflow's own seal step run over a stub plan runner."""
 
-    def __init__(self, body, runner_exit=0, tags=(TAG,)):
+    def __init__(self, body, runner_exit=0, tags: tuple[str, ...] = (TAG,)):
         self.body, self.runner_exit, self.tags = body, runner_exit, tags
         self.ref = None
         self.public = b""
         self.sealed = None
 
-    def gh(self, path, *, body=None):
+    def gh(self, path, *, body):
         if path == "graphql":
             assert 'query: "production-"' in body["query"], body
             return {"data": {"repository": {"refs": {"nodes": [{"name": name} for name in self.tags]}}}}
@@ -136,6 +136,14 @@ class DeletionStatusTest(unittest.TestCase):
                 remote = Remote(report(), tags=tags)
                 self.assertEqual(run(remote)[1]["reason"], "no_production_tag")
                 self.assertIsNone(remote.ref, "a run started without a tag")
+
+    def test_malformed_production_tag_response_is_unavailable(self) -> None:
+        cases: tuple[object, ...] = (None, [dict[str, object]()], [{"name": 42}], ["production-wrong-shape"])
+        for nodes in cases:
+            answer = {"data": {"repository": {"refs": {"nodes": nodes}}}}
+            with self.subTest(nodes=nodes), patch.object(status, "gh", return_value=answer):
+                with self.assertRaisesRegex(status.ProofError, "^no_production_tag$"):
+                    status.dispatch_ref("production")
 
     def test_the_workflow_offers_only_the_two_fixed_reports(self):
         self.assertEqual((REPORT_INPUT["type"], REPORT_INPUT["options"], REPORT_INPUT["default"]),

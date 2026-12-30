@@ -144,8 +144,8 @@ silent, so not every unavailable result has a matching warning.
 | `automod_config_invalid` (`gateway_failure`) | Boot rejected the automod environment | Check `TWO_AUTOMOD_*` values and `TWO_OWEN_USER_ID`; fix config, restart. Never bypass the gate. |
 | `automod_executor_failed` (`gateway_failure`) | REST executor failed to build | Check executor/token/network configuration; no Discord mutation was attempted. |
 | Boot warning `TWO_AUTOMOD_ENFORCE is set to a value other than 0 or 1` | Deployment value is neither `0` nor `1`; dry-run in effect | Set the deployment value to exactly `0` or `1`. The "automod activation wired" line (`crates/bot/src/main.rs:643`) reports the boot-resolved `mode` (`dry_run`/`enforce`). |
-| WARN `automod_facts_read_failed` with fixed `step` and `cause` | A strict facts read failed; automod keeps the existing `Unavailable`/fail-closed behavior. `step` is `guild`, `bot_member`, `target_member` (also enrichment's author membership) or `message`. First failure then at most one line per 60 s per resolver across all steps/guilds; not a per-delivery count. | For `rejected`, check bot permissions/access; for `rate_limited`, inspect Discord limits; for `unavailable`/`timeout`, inspect upstream/network health; for guard causes, inspect shared executor guard state. No retry or live activation is authorized by this signal. See the [event catalog](observability-event-catalog.md#automod-facts-read-warnings) for fields and sampling limits. |
-| `Retained(UncertainDelete)` | Delete response uncertain; no follow-up sanction sent | Recorded reconciliation case. Do not resend the sanction by hand; reconcile through the claim ledger. |
+| WARN `automod_facts_read_failed` with fixed `step` and `cause` | A strict facts read failed; automod keeps the existing `Unavailable`/fail-closed behavior. `step` is `guild`, `bot_member`, `target_member` (also enrichment's author membership) or `message`. First failure then at most one line per 60 s per resolver across all steps/guilds; not a per-delivery count. | For `rejected`, check bot permissions/access; for `rate_limited`, inspect Discord limits; for `unavailable`/`timeout`, inspect upstream/network health; for guard causes, inspect shared executor guard state; for `admission_blocked`, [the send lane stayed busy](#while-the-send-lane-is-busy). No retry or live activation is authorized by this signal. See the [event catalog](observability-event-catalog.md#automod-facts-read-warnings) for fields and sampling limits. |
+| `Retained(UncertainDelete)` | Delete response uncertain, or [the send lane stayed busy](#while-the-send-lane-is-busy) and no delete was sent; no follow-up sanction sent | Recorded reconciliation case. Do not resend the sanction by hand; reconcile through the claim ledger. |
 | `Retained(UncertainTimeout)` | Delete confirmed, timeout uncertain | Same as above; the delete happened, the timeout is unknown. |
 | `Retained(Ledger)`, `Retained(CompletionRefused)` | Store write failed after possible counting | Inspect the claim ledger and DB health; duplicate suppression favors no repeated sanctions. |
 | `Retained(RecheckUnavailable)` | A recovered claim's message or author could not be read again | Nothing was sent. Another delivery of the message tries again; without one the message stays up. Check read access to the channel and the `automod_facts_read_failed` signal. |
@@ -184,6 +184,89 @@ Recovery needs a replay. If Discord cannot resume the session, unfinished claims
 stay as they are. If the database host does not notice that a worker's machine
 is gone, its lock stays until the connection times out, and the claim waits.
 Claims from before this lock existed are never taken over.
+
+### Crash recovery needs a direct connection
+
+The lock belongs to one Postgres session, so the bot's `DATABASE_URL` must connect
+directly to Postgres. A transaction pooler such as PgBouncer runs each
+transaction on any session it has free. PgBouncer with default settings refuses the
+bot's startup settings (`extra_float_digits` and `statement_timeout`), so the bot
+cannot connect through it at all. Behind a pooler that accepts or ignores them:
+
+- The lock of a dead worker can stay behind on the pooler's session. Its claim then
+  looks owned, so replays do nothing and the message stays up.
+- Another worker can take over a claim whose owner is still alive. The first
+  owner's later writes are refused, so only one of them gets permission to send.
+
+The bot does not detect a pooler, so check the URL before you turn on automod.
+Run this in a terminal with Python 3 and paste the URL at the prompt. The URL is
+not shown, stored or sent, and the only output is `direct` or `not direct`:
+
+```sh
+python3 - <<'PY'
+from getpass import getpass
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+try:
+    url = urlsplit(getpass("DATABASE_URL (hidden): ").strip())
+    options = {key for key, _ in parse_qsl(url.query, keep_blank_values=True)}
+    direct = (
+        url.scheme in ("postgres", "postgresql")
+        and bool(url.hostname)
+        and "-pooler" not in url.hostname
+        and url.port in (None, 5432)
+        and "|" not in unquote(url.username or "")
+        and options <= {"sslmode", "channel_binding"}
+    )
+except ValueError:
+    direct = False
+print("direct" if direct else "not direct")
+PY
+```
+
+It knows the pooled forms of PlanetScale (port 6432, or `|` in the user name) and
+Neon (`-pooler` in the host). It accepts only the `sslmode` and `channel_binding`
+options, because others can change the target. So a direct URL with any other
+option, such as `application_name`, also gets `not direct`. It does not connect, so
+it cannot see a pooler that listens on port 5432 behind another host name.
+
+Cloudflare never returns a stored secret, so the check covers the deployed bot
+only if you checked the value that is stored. If you are not sure, store the
+checked value again, [the same way as the dashboard secrets](ops-dashboard.md#access-operator-setup).
+The production schema gate does not cover this: it reads its own plan URL.
+
+### While the send lane is busy
+
+All Discord calls of the bot share one [send lane](discord-send-admission.md). It
+refuses a call before it is sent while another call runs. Automod tries a refused
+call again (`crates/discord/src/automod_lane.rs`):
+
+- It waits up to 2.5 s before it counts a message, and up to 2.5 s again before it
+  deletes it.
+- After a wait it reads the server's roles, the author and the message again. A message
+  that is gone, clean or now exempt stays as it is and settles as `already_processed`.
+  One whose author is protected now stays up too. If the change came while the delete
+  waited, the message is already counted. The bot needs `Read Message History` in the
+  channel to read the message.
+- An answer that leaves the outcome open (a timeout, 5xx or 429) is never followed by
+  another try.
+
+The message stays up if the lane is busy for longer, or if Discord answers so slowly
+that the delete could not end within the 12 s that one delivery has. Before the count
+the claim is released, and only another delivery of the message acts on it. After the
+count the claim is `Retained(UncertainDelete)`. A timeout that follows a delete does not
+wait.
+
+The gateway processes events in order, so the events behind a bad message wait as long
+as it does. That includes everything the voice service answers: room commands such as
+`/ping` and `/name`, the room buttons and forms, `/quiet`, `/lobby-note`, the lobby card
+and `/music`. The waits of several bad messages add up, so these answers can come after
+the 3 s that Discord allows. The welcome buttons and menus, `/reopen` and
+`/welcome-preview` are acknowledged at once, but their result waits too. Other slash
+commands and buttons do not wait, unless the gateway's queue is full.
+
+A lane whose holder died stays busy for 60 s. After one wait in which no call got through,
+automod does not wait for the next 10 s, or until a call gets through.
 
 ## Guarded staging rehearsal checklist
 

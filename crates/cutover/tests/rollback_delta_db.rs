@@ -26,7 +26,7 @@ fn guide_checks_export_size_offline_before_import() {
         .lines()
         .find_map(|line| line.trim().strip_prefix("rollback-delta import "))
         .expect("the guide must check the export offline before the import");
-    assert!(before_apply.contains("8 MiB") && before_apply.contains("1 MiB"));
+    assert!(before_apply.contains("64 MiB") && before_apply.contains(" 1 MiB"));
 
     let dir = std::env::temp_dir().join(format!("rollback-guide-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -45,7 +45,7 @@ fn guide_checks_export_size_offline_before_import() {
         format!(r#"{{"table":"events","row":{{"metadata":"{metadata}"}}}}"#)
     };
     let part = (row(512 * 1024) + "\n").repeat(8);
-    let large_file = run(&part.repeat(2));
+    let large_file = run(&part.repeat(16));
     let valid_part = run(&part);
     let large_line = run(&row(1024 * 1024));
     std::fs::remove_dir_all(dir).unwrap();
@@ -484,5 +484,21 @@ fn cli_refuses_missing_and_future_since_without_a_database() {
             String::from_utf8_lossy(&output.stderr).contains("--since"),
             "args {args:?}"
         );
+    }
+}
+
+/// A backup file that cannot be used must not turn into an export by time.
+#[test]
+fn cli_refuses_an_unusable_backup_without_a_database() {
+    let not_a_backup = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    for backup in ["", "/nonexistent/backup.ndjson.gz", not_a_backup] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rollback-delta"))
+            .args(["--since", "2026-01-01T00:00:00Z", "--backup", backup])
+            .output()
+            .expect("rollback-delta binary");
+        assert_eq!(output.status.code(), Some(2), "{backup:?}");
+        assert!(output.stdout.is_empty(), "{backup:?}");
+        let message = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        assert!(message.contains("backup"), "{backup:?}: {message}");
     }
 }

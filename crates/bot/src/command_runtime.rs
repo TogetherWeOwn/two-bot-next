@@ -69,7 +69,7 @@ use twilight_model::{
         application_command::CommandOptionValue, Interaction, InteractionData, InteractionType,
     },
     channel::message::{Message, MessageFlags},
-    gateway::{payload::incoming::GuildCreate, GatewayReaction},
+    gateway::payload::incoming::GuildCreate,
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
 };
 use two_bot::voice_rooms::voice_claims_custom_id;
@@ -416,7 +416,7 @@ pub struct CommandRuntime {
     user_slots: UserSlots,
     /// Role-menu reactions waiting for a member slot, a lane slot or an earlier
     /// action on the same role. Locked before `tasks`, never after.
-    reactions: Mutex<ReactionQueue>,
+    reactions: tokio::sync::Mutex<ReactionQueue>,
     /// Shared self-role surface; production boot stays parked pending acceptance.
     self_roles: Option<Arc<SelfRoleService>>,
     leveling: LevelingRuntime,
@@ -544,7 +544,7 @@ impl CommandRuntime {
             preview_deployment: OnceLock::new(),
             tasks: Mutex::new(DispatchTasks::default()),
             user_slots: UserSlots::default(),
-            reactions: Mutex::default(),
+            reactions: tokio::sync::Mutex::default(),
             self_roles,
             leveling,
             guild_id,
@@ -1585,8 +1585,6 @@ impl CommandRuntime {
                     self.admit_interaction(interaction, receipt, ack)
                 }
             }
-            Event::ReactionAdd(reaction) => self.dispatch_self_role_reaction(&reaction.0, false),
-            Event::ReactionRemove(reaction) => self.dispatch_self_role_reaction(&reaction.0, true),
             Event::BanRemove(ban) if ban.guild_id.get() == self.guild_id => {
                 let Some(member) = self.member.clone() else {
                     return false;
@@ -1654,23 +1652,42 @@ impl CommandRuntime {
     /// A reaction that cannot start yet waits in the [`ReactionQueue`], because
     /// no busy reply exists on this path. One refused at the queue's limits is counted and log-sampled like a
     /// saturated lane.
-    fn dispatch_self_role_reaction(
+    pub(crate) async fn dispatch_self_role_reaction(
         self: &Arc<Self>,
-        reaction: &GatewayReaction,
-        remove: bool,
-    ) -> bool {
+        event: &Event,
+        session: &str,
+        sequence: u64,
+    ) -> Result<bool, sqlx::Error> {
+        let (reaction, remove) = match event {
+            Event::ReactionAdd(reaction) => (&reaction.0, false),
+            Event::ReactionRemove(reaction) => (&reaction.0, true),
+            _ => return Ok(false),
+        };
         if !self.interactions.router.gates().self_roles {
-            return true;
+            return Ok(true);
         }
         let Some(service) = &self.self_roles else {
-            return true;
+            return Ok(true);
         };
-        let Some(input) = service.reaction_input(reaction, remove) else {
-            return true;
+        let Some(input) = service.reaction_input(reaction, remove, session, sequence) else {
+            return Ok(true);
         };
         let user = reaction.user_id.get();
-        let mut queue = self.reactions.lock().expect("reaction queue");
-        let dropped = queue.push(Reaction { user, input });
+        let mut reaction = Reaction { user, input };
+        let mut queue = self.reactions.lock().await;
+        let dropped = match queue.replacement(&reaction) {
+            Err(()) => Some(reaction),
+            Ok(replaced) => {
+                if !service
+                    .enqueue_reaction(&mut reaction.input, replaced)
+                    .await
+                    .map_err(|_| sqlx::Error::Protocol("role reaction admission failed".into()))?
+                {
+                    return Ok(true);
+                }
+                queue.push(reaction)
+            }
+        };
         if dropped.is_some() {
             self.tasks.lock().expect("command task scope").record_drop(
                 &[LANE_REACTIONS],
@@ -1683,7 +1700,7 @@ impl CommandRuntime {
             queue.retrying = true;
             tokio::spawn(Arc::clone(self).retry_reactions());
         }
-        dropped.is_none()
+        Ok(dropped.is_none())
     }
 
     /// Start every waiting reaction that may run now. A stopped runtime starts
@@ -1717,7 +1734,7 @@ impl CommandRuntime {
     async fn retry_reactions(self: Arc<Self>) {
         loop {
             tokio::time::sleep(RETRY_EVERY).await;
-            let mut queue = self.reactions.lock().expect("reaction queue");
+            let mut queue = self.reactions.lock().await;
             self.start_reactions(&mut queue);
             if queue.is_empty() {
                 queue.retrying = false;
