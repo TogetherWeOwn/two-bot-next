@@ -1554,6 +1554,70 @@ async fn onboarding_runtime_partial_game_failure_commits_only_applied_grants() {
     }
 }
 
+#[tokio::test]
+async fn onboarding_runtime_deleted_game_with_failed_grant() {
+    for (choices, failed, applied) in [
+        (
+            vec!["shooters", "survival", "horror"],
+            "horror",
+            Some("survival"),
+        ),
+        (
+            vec!["horror", "shooters", "survival"],
+            "survival",
+            Some("horror"),
+        ),
+        (vec!["shooters", "survival"], "survival", None),
+    ] {
+        let db = TestSchema::new().await;
+        let result = std::panic::AssertUnwindSafe(async {
+            let state = Arc::new(Mutex::new(DiscordState {
+                roles: HashSet::from([role_id_of("retro")]),
+                deleted_role: Some(role_id_of("shooters")),
+                fail_role: Some(role_id_of(failed)),
+                ..Default::default()
+            }));
+            let mock = discord(state.clone()).await;
+            runtime(&db.pool, &mock, &vars("legacy", false))
+                .handle(component(GAME_SELECT_ID, &choices), NOW)
+                .await
+                .unwrap();
+            let reply: Value =
+                serde_json::from_slice(&replies(&mock).last().unwrap().body).unwrap();
+            assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 0);
+            let mut roles = HashSet::from([role_id_of("retro")]);
+            if let Some(key) = applied {
+                roles.insert(role_id_of(key));
+                assert_eq!(
+                    selected_picks(&db).await,
+                    [json!({"picks": [key]}).to_string()]
+                );
+                let expected = format!(
+                    "Applied: {}. Still pending: {}, Retro (removed).",
+                    pick_by_key(key).unwrap().label,
+                    pick_by_key(failed).unwrap().label
+                );
+                let content = reply["content"].as_str().unwrap();
+                assert!(content.contains(&expected), "{content}");
+                assert!(
+                    content.contains("\nShooters is no longer available."),
+                    "{content}"
+                );
+            } else {
+                assert!(selected_picks(&db).await.is_empty());
+                assert_eq!(reply["content"], PICKER_ROLE_FAILURE_REPLY);
+            }
+            assert_eq!(state.lock().unwrap().roles, roles);
+        })
+        .catch_unwind()
+        .await;
+        db.close().await;
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+}
+
 /// An admin deleted the role of a game that the menu still offers.
 #[tokio::test]
 async fn onboarding_runtime_deleted_game_role_leaves_the_other_choices_alone() {

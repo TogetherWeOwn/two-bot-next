@@ -211,9 +211,15 @@ line per pick; otherwise `Done. Here is where to go:` plus one
   executor re-resolves visibility after successful role writes — a
   just-added role can itself reveal the channel to link — so after role
   writes it reloads `MemberAccess`, recomputes visible channels, and calls
-  `plan_game_selection` before replying or recording. On role failure the executor replies `I could not set those
-  roles - my own permissions are wrong. Staff have been notified in the
-  logs.` and records nothing.
+  `plan_game_selection` before replying or recording.
+- If the first role change fails, the picker replies with a permissions
+  error and records no selection or route. If a later change fails,
+  earlier changes stay in effect. The reply lists applied changes and
+  pending changes separately and names unavailable games on their own
+  lines. Ask the member to reopen the menu and resubmit their desired
+  available games. For a pending removal, check whether the member still has the role.
+  Only successful grants are recorded as a selection, subject to privacy
+  settings. No route is recorded for a partial result.
 
 Static select ids: `two:onboarding:games` and `two:onboarding:session`
 (`GAME_SELECT_ID`, `SESSION_SELECT_ID`).

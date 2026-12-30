@@ -1594,7 +1594,7 @@ impl OnboardingRuntime {
                         committed,
                     )
                     .await
-                    .map(ProcessedSelection::unfinished);
+                    .map(|reply| ProcessedSelection::unfinished(reply + &gone_note));
             }
             applied.push((*role, *add));
         }
