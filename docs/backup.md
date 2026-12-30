@@ -533,9 +533,16 @@ A restore ends every [proof of a stay](onboarding-operator-guide.md#a-message-ne
 `members.stay_proven` and `gateway_sessions.verified_checkpoint` are not archived, and
 the welcomes and goodbyes in the target's queue lose their proof. The archive can
 bring back the record of a member who was erased or opted out after it was written.
-It also holds the gateway session. If the archive is at most 15 minutes old, the next
-start resumes that session and processes who left since, but records nobody new from
-it. Before the gateway starts, repeat the later erasures and opt-outs, as
+It also holds the gateway session. At startup, the bot can resume only if the saved
+session’s last refresh (`gateway_sessions.updated_at`) is at most 15 minutes old and
+Discord accepts the resume. Heartbeats can refresh that timestamp without advancing
+the saved sequence. Even a new archive can contain a stale session. The bot records
+nobody new from the replay.
+On resume, the bot processes departures Discord replays after the saved sequence
+up to the first `RESUMED`. If the bot restarted between the backup and the restore,
+that first `RESUMED` marks the earlier restart. The bot misses departures after
+that point. Without a resume, it misses all departures since the backup.
+Before the gateway starts, repeat the later erasures and opt-outs, as
 [the operator guide](onboarding-operator-guide.md#restored-databases) says. You need the
 database that was in use until the restore. The guide also has the extra step for a
 native PostgreSQL restore.
