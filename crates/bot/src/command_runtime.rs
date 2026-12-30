@@ -2635,10 +2635,13 @@ impl CommandRuntime {
                     .await;
                 ActivityOutcome::Held
             }
-            Err(FailedPost {
-                error: err,
-                not_posted,
-            }) => {
+            Err(failed) => {
+                let no_turn =
+                    failed.had_no_turn() || matches!(failed.error, DiscordError::RateLimited);
+                let FailedPost {
+                    error: err,
+                    not_posted,
+                } = failed;
                 // Only a proven no-send reopens the window (explicit
                 // rejection, rate limit, local guard, or a pre-wire
                 // admission refusal — none of them reached Discord as a
