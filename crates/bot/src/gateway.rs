@@ -354,6 +354,20 @@ async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, 
     }
 }
 
+/// The session of a choice has changed, or a shutdown has no more time for it.
+async fn choice_cut_short(
+    generation: &AtomicU64,
+    generation_wake: &tokio::sync::Notify,
+    expected: u64,
+    drain_began: &DrainBegan,
+    drain_wake: &tokio::sync::Notify,
+) {
+    tokio::select! {
+        () = generation_changed(generation, generation_wake, expected) => {}
+        () = drain_over(drain_began, drain_wake) => {}
+    }
+}
+
 async fn drain_over(drain_began: &DrainBegan, wake: &tokio::sync::Notify) {
     loop {
         let notified = wake.notified();
@@ -2610,6 +2624,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if is_foreign_outage_or_presence(event) {
                                 return true;
                             }
+                            // A moderation command still gets its private refusal.
+                            if let Some(runtime) = &runtime {
+                                runtime.refuse_in_another_guild(event, received_at);
+                            }
                             // Discord delivers every guild on the shard, and the
                             // checkpoint refuses another guild's effects. Keep this
                             // sequence in the ordered checkpoint stream without
@@ -2939,13 +2957,17 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     restart_replay,
                 } => {
                     if unverified {
-                        handle.block_on(checkpoint_io(
-                            &worker_state,
-                            &generation,
-                            &checkpoints,
-                            deadline,
-                            store.unverify(),
-                        ))?;
+                        handle
+                            .block_on(checkpoint_io(
+                                &worker_state,
+                                &generation,
+                                &checkpoints,
+                                deadline,
+                                store.unverify(),
+                            ))
+                            .inspect_err(|_| {
+                                two_bot_core::metrics::global().checkpoint_failure("commit");
+                            })?;
                     }
                     let returned = foreign_return
                         .as_deref()
@@ -3321,6 +3343,21 @@ async fn onboarding_queue(
                     let drain_wake = Arc::clone(&signals.drain_wake);
                     feature_jobs.spawn(async move {
                         let (_running, earlier) = turn.unzip();
+                        // Not part of the 90 s below: the earlier choice can take most of
+                        // them, and running out of them stops the gateway.
+                        if let (Some(live), Some(earlier)) = (&live, earlier.flatten()) {
+                            tokio::select! {
+                                biased;
+                                () = choice_cut_short(
+                                    &generation,
+                                    &generation_wake,
+                                    live.generation,
+                                    &drain_began,
+                                    &drain_wake,
+                                ) => return Ok((saved.id, true)),
+                                _ = earlier => {}
+                            }
+                        }
                         let mut committed = None;
                         let reply_dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         let result =
@@ -3328,14 +3365,14 @@ async fn onboarding_queue(
                                 if let Some(live) = live {
                                     let _place = live.place;
                                     let cancelled = async {
-                                        tokio::select! {
-                                            () = generation_changed(
-                                                &generation,
-                                                &generation_wake,
-                                                live.generation,
-                                            ) => {}
-                                            () = drain_over(&drain_began, &drain_wake) => {}
-                                        }
+                                        choice_cut_short(
+                                            &generation,
+                                            &generation_wake,
+                                            live.generation,
+                                            &drain_began,
+                                            &drain_wake,
+                                        )
+                                        .await;
                                         if reply_dispatched.load(Ordering::Acquire) {
                                             std::future::pending::<()>().await;
                                         }
@@ -3344,9 +3381,6 @@ async fn onboarding_queue(
                                         biased;
                                         () = cancelled => None,
                                         result = async {
-                                            if let Some(earlier) = earlier.flatten() {
-                                                let _ = earlier.await;
-                                            }
                                             if live.ticket.await.unwrap_or(false) {
                                                 runtime
                                                     .handle_acknowledged_tracked(

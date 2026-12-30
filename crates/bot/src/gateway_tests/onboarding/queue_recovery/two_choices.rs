@@ -543,3 +543,114 @@ async fn onboarding_queue_session_change_keeps_in_flight_first_and_cancels_waiti
     .await;
     picker.bench.finish(result).await;
 }
+
+impl Picker {
+    /// Two choices of one member, acknowledged before the lane closes for `closed_ms`. The
+    /// writer stalls until then, so both still have everything else to do.
+    async fn two_choices_before_a_closed_lane(
+        &self,
+        ws: &GatewayFixture,
+        lane: &PgSendAdmission,
+        closed_ms: u64,
+    ) {
+        let mut stall = self.bench.db.pool().begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("gateway:{}:0", server()))
+            .execute(&mut *stall)
+            .await
+            .unwrap();
+        for (seq, id, game) in [(3, "7901", "shooters"), (4, "7902", "survival")] {
+            ws.send(choice(seq, id, MEMBER, &[game])).await;
+            while !self.table().acknowledged.iter().any(|done| done == id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The acknowledgement gives the lane back.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        lane.extend(SendCooldown::FiniteMs(closed_ms))
+            .await
+            .unwrap();
+        stall.rollback().await.unwrap();
+    }
+}
+
+/// The first choice gives up after 72 s. That must not come out of the 90 s of the second,
+/// which would stop the gateway.
+#[tokio::test]
+async fn onboarding_queue_second_choice_keeps_its_time_after_a_long_wait_for_the_first() {
+    let picker = Picker::new(1, false).await;
+    let bench = &picker.bench;
+    let result = bounded_by(Duration::from_secs(130), async {
+        let lane = Arc::new(PgSendAdmission::new(bench.db.pool().clone(), TOKEN).unwrap());
+        let (ws, mut runner) = bench.start_with(picker.runtime(lane.clone())).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+        picker
+            .two_choices_before_a_closed_lane(&ws, &lane, 100_000)
+            .await;
+
+        let first = picker.settled(&mut runner, 3).await;
+        assert_eq!(first, ("interrupted".into(), 1));
+        let second = picker.settled(&mut runner, 4).await;
+        assert_eq!(second, ("completed".into(), 1));
+        {
+            let table = picker.table();
+            assert_eq!(table.answers.len(), 1, "{:?}", table.answers);
+            assert!(
+                table.answers["7902"].starts_with("I couldn't finish your selection."),
+                "{:?}",
+                table.answers
+            );
+            assert!(table.roles[&MEMBER].is_empty(), "{:?}", table.roles);
+        }
+        assert!(bench.recorded(EVENT_GAME_ROLES_SELECTED).await.is_empty());
+
+        ws.send(choice(5, "7903", MEMBER, &["horror"])).await;
+        let next = picker.settled(&mut runner, 5).await;
+        assert_eq!(next, ("completed".into(), 1));
+        assert_eq!(picker.table().roles[&MEMBER], games(&["horror"]));
+        runner.stop().await;
+    })
+    .await;
+    picker.bench.finish(result).await;
+}
+
+#[tokio::test]
+async fn onboarding_queue_shutdown_ends_a_choice_that_waits_for_an_earlier_one() {
+    let picker = Picker::new(1, false).await;
+    let bench = &picker.bench;
+    let result = bounded_by(2 * DEADLINE, async {
+        let lane = Arc::new(PgSendAdmission::new(bench.db.pool().clone(), TOKEN).unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let shutdown = async {
+            let _ = stopped.await;
+        };
+        let runtime = picker.runtime(lane.clone());
+        let (ws, runner) = bench.start_until(runtime, shutdown).await;
+        ws.send(resumed(2)).await;
+        wait_sequence(&bench.store(), 2).await;
+        picker
+            .two_choices_before_a_closed_lane(&ws, &lane, 100_000)
+            .await;
+        for seq in [3, 4] {
+            picker.running(seq).await;
+        }
+
+        let began = tokio::time::Instant::now();
+        stop.send(()).unwrap();
+        drained(runner).await;
+        assert!(
+            began.elapsed() < Duration::from_secs(26),
+            "drained in {:?}",
+            began.elapsed()
+        );
+        for seq in [3, 4] {
+            let settled = bench.settled_now(seq).await;
+            assert_eq!(settled, ("interrupted".into(), 1));
+        }
+        assert!(picker.table().answers.is_empty());
+        assert!(bench.recorded(EVENT_GAME_ROLES_SELECTED).await.is_empty());
+    })
+    .await;
+    picker.bench.finish(result).await;
+}

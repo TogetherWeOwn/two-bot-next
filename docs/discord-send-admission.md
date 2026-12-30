@@ -115,7 +115,8 @@ until the durable hold allows it.
 
   When a member chooses games or a session, each read and each role change tries again for
   up to ten seconds. The choices of one member run one after another, in the order in which
-  the bot received them.
+  the bot received them. The 90 seconds that a choice may take begin when the earlier one
+  has ended. A session change or a shutdown also ends a choice that still waits.
 
   The attempt row of a text command says how far it got:
 
