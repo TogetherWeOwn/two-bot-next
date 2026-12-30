@@ -772,51 +772,69 @@ fn both_sides(kind: &Kind, held: &str) -> String {
     )
 }
 
-/// SQL for the IDs of everybody with rows in `plan`.
+/// These child rows inherit their server through a parent. An import can contain
+/// the child without the parent, so never trust a guild_id added to its JSON.
+fn indirect(table: &str) -> bool {
+    matches!(
+        table,
+        "music_playlist_items"
+            | "lfg_signups"
+            | "lfg_roles"
+            | "feed_deliveries"
+            | "self_role_exchanges"
+            | "event_voice_presence"
+    )
+}
+
+/// Keep the server with each ID, including IDs embedded in text. A member can
+/// appear on several servers, but most have rows on only a few of them.
 fn known_members(plan: &[TablePlan]) -> String {
     let mut ids = Vec::new();
     for entry in plan {
-        for column in entry.columns.iter().filter(|name| is_identity_column(name)) {
-            ids.push(format!("SELECT {column}::text FROM {}", entry.table));
+        let guild = if indirect(&entry.table) {
+            "NULL::text"
+        } else {
+            "guild_id::text"
+        };
+        let mut others = Vec::new();
+        for column in &entry.columns {
+            if is_identity_column(column) {
+                ids.push(format!(
+                    "SELECT {guild}, {column}::text FROM {}",
+                    entry.table
+                ));
+            } else if column != "guild_id" {
+                others.push(column.as_str());
+            }
         }
-        // A removal also covers rows that have the ID in another column, or in a text. There
-        // are many other numbers in these, so only the IDs of removed members go on. Both
-        // callers have the removals as `live`. `OFFSET 0` makes PostgreSQL hash each ID once
-        // per server, and not once per removal.
-        let others = entry.columns.iter().map(String::as_str);
-        let others: Vec<&str> = others
-            .filter(|name| !is_identity_column(name) && *name != "guild_id")
-            .collect();
         if !others.is_empty() {
             ids.push(format!(
-                "SELECT id FROM (
-                     SELECT guild_id, id,
-                         sha256(convert_to(guild_id || ':' || id, 'UTF8')) AS member_key
-                     FROM (SELECT DISTINCT
-                               (regexp_matches(concat_ws(' ', {}), '[0-9]{{17,}}', 'g'))[1] AS id
-                           FROM {}) AS texts
-                     CROSS JOIN (SELECT DISTINCT guild_id FROM live) AS guilds
-                     OFFSET 0
-                 ) AS hashed JOIN live USING (guild_id, member_key)",
+                "SELECT {guild}, (regexp_matches(concat_ws(' ', {}), '[0-9]{{17,}}', 'g'))[1]
+                 FROM {}",
                 others.join(", "),
                 entry.table
             ));
         }
     }
-    ids.join(" UNION ")
+    ids.join(" UNION ALL ")
 }
 
-/// Everybody in `ids` who has a row in `removals`, as `member` next to that row. It
-/// can have a hash only, so look for whom it is. Each ID is hashed once per server, in
-/// a step of its own: a condition of the join would hash it again for each removal.
+/// Hash distinct (server, member) pairs before joining removals. Only candidates
+/// without a server need to be tried against every server with removals.
 fn members_of(removals: &str, ids: &str) -> String {
     format!(
-        "(WITH hashed AS MATERIALIZED (
-             SELECT guild_id, member,
-                 sha256(convert_to(guild_id || ':' || member, 'UTF8')) AS member_key
-             FROM ({ids}) AS ids (member)
-             CROSS JOIN (SELECT DISTINCT guild_id FROM {removals}) AS guilds
-         ) SELECT * FROM hashed) AS known
+        "(WITH ids(guild_id, member) AS MATERIALIZED ({ids}),
+               guilds AS (SELECT DISTINCT guild_id FROM {removals}),
+               pairs AS (
+                   SELECT guild_id, member FROM ids JOIN guilds USING (guild_id)
+                   UNION
+                   SELECT guilds.guild_id, member FROM ids CROSS JOIN guilds
+                   WHERE ids.guild_id IS NULL),
+               hashed AS MATERIALIZED (
+                   SELECT guild_id, member,
+                       sha256(convert_to(guild_id || ':' || member, 'UTF8')) AS member_key
+                   FROM pairs WHERE member IS NOT NULL)
+          SELECT * FROM hashed) AS known
          JOIN {removals} ON {removals}.guild_id = known.guild_id
              AND {removals}.member_key = known.member_key"
     )
@@ -965,7 +983,7 @@ async fn with_newer_rows<'a>(
 }
 
 /// Whether the target has a row in this server that the removal deletes or clears.
-/// [`members_of`] also finds who has one in another server only.
+/// Candidates from child tables may belong to another server.
 async fn has_rows(
     conn: &mut PgConnection,
     removed: &Removed,
@@ -1047,7 +1065,19 @@ async fn new_to_file(
     kind: &Kind,
     rows: &[ImportRow],
 ) -> Result<Vec<(Member, String)>, sqlx::Error> {
-    let members: Vec<String> = snowflakes(rows.iter()).into_iter().collect();
+    let mut guilds = Vec::new();
+    let mut members = Vec::new();
+    for row in rows {
+        let guild = match row.row.get("guild_id") {
+            Some(serde_json::Value::String(id)) if !indirect(&row.table) => Some(id.clone()),
+            Some(serde_json::Value::Number(id)) if !indirect(&row.table) => Some(id.to_string()),
+            _ => None,
+        };
+        for member in snowflakes(std::iter::once(row)) {
+            guilds.push(guild.clone());
+            members.push(member);
+        }
+    }
     let found: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH {}
          SELECT held.guild_id, member, held.at::text
@@ -1055,9 +1085,10 @@ async fn new_to_file(
          LEFT JOIN live ON live.guild_id = held.guild_id AND live.member_key = held.member_key
          WHERE live.at IS NULL OR live.at < held.at",
         both_sides(kind, kind.of_target),
-        members_of("held", "SELECT unnest($2::text[])")
+        members_of("held", "SELECT * FROM unnest($2::text[], $3::text[])")
     )))
     .bind(of_table(rows, kind.table))
+    .bind(guilds)
     .bind(members)
     .fetch_all(conn)
     .await?;

@@ -2618,21 +2618,33 @@ async fn hashes(db: &TestDatabase) -> i64 {
 /// timeout, and the rollback would stop. Counting does not depend on the machine.
 #[tokio::test]
 async fn many_removals_do_not_hash_every_member_again() {
+    check_hashes(1).await;
+}
+
+#[tokio::test]
+async fn removals_on_many_servers_hash_only_local_candidates() {
+    check_hashes(MANY).await;
+}
+
+async fn check_hashes(servers: i64) {
     let mut run = Rollback::new().await;
     let joined =
         "INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, idempotency_key)
-         SELECT $3, (300000000000000000 + n)::text, $1, clock_timestamp(), 'test', $3 || n
+         SELECT $3, (300000000000000000 + n)::text,
+                ($1::text::bigint + CASE WHEN n <= 3 THEN 0 ELSE n % $4 END)::text, clock_timestamp(), 'test', $3 || n
          FROM generate_series(1, $2::bigint) AS n";
     let fill = |sql: &'static str| sqlx::query(sql).bind(GUILD).bind(MANY);
     let live = run.live.pool().clone();
     fill(joined)
         .bind("member_join")
+        .bind(servers)
         .execute(&live)
         .await
         .unwrap();
     run.back_up().await;
     fill(joined)
         .bind("member_leave")
+        .bind(servers)
         .execute(&live)
         .await
         .unwrap();
@@ -2640,17 +2652,18 @@ async fn many_removals_do_not_hash_every_member_again() {
     // who did that have no rows, and an erased one has only the hash.
     for removals in [
         "INSERT INTO steam_member_erasure_fences (guild_id, member_key, erased_at)
-         SELECT $1, sha256(convert_to($1 || ':' || 400000000000000000 + n, 'UTF8')), clock_timestamp()
-         FROM generate_series(1, $2::bigint) AS n",
+         SELECT guild, sha256(convert_to(guild || ':' || 400000000000000000 + n, 'UTF8')), clock_timestamp()
+         FROM (SELECT n, ($1::text::bigint + n % $3)::text AS guild
+               FROM generate_series(1, $2::bigint) AS n) AS spread",
         "INSERT INTO member_erasure_audit (actor)
-         SELECT 'test' FROM generate_series(1, $2::bigint) WHERE $1 <> ''",
+         SELECT 'test' FROM generate_series(1, $2::bigint) WHERE $1 <> '' AND $3::bigint > 0",
         "INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor)
-         SELECT $1, (500000000000000000 + n)::text, 'test' FROM generate_series(1, $2::bigint) AS n",
+         SELECT ($1::text::bigint + n % $3)::text, (500000000000000000 + n)::text, 'test' FROM generate_series(1, $2::bigint) AS n",
         "INSERT INTO privacy_opt_outs
          SELECT guild_id, member_id, opted_out_at FROM privacy_opt_out_audit
-         WHERE guild_id = $1 AND $2 > 0",
+         WHERE $1 <> '' AND $2 > 0 AND $3::bigint > 0",
     ] {
-        fill(removals).execute(&live).await.unwrap();
+        fill(removals).bind(servers).execute(&live).await.unwrap();
     }
     let [erased, out, stays] = [1, 2, 3].map(|n| (300_000_000_000_000_000_i64 + n).to_string());
     erase(&run.live, &erased).await;
