@@ -894,7 +894,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       // Refuse before a player, a saved queue or a live request is spent. MusicBot asks again once the player is up.
       const playing = this.#rows("SELECT identity FROM slots WHERE channel = ?", channel).length > 0;
       const start = { user: member, until: expires };
-      if (live || !playing) {
+      const preflight = live || !playing || !!this.#waiting(channel);
+      if (preflight) {
         const refused = await this.#startRefusal(this.#firstPlayer(channel), channel, { guild, ...start });
         // A full pool has no serving player. Its fallback reader may lack access to this room.
         if (refused === 503 && this.#poolFull(pool, channel)) return Response.json({ kind: "pool_busy" }, { headers });
@@ -916,6 +917,11 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         duration = (await listenMetadata(this.env, recording))?.durationMs;
       }
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
+      // A save can become due while metadata is in flight on an existing player.
+      if (!preflight && this.#waiting(channel)) {
+        const refused = await this.#startRefusal(this.#firstPlayer(channel), channel, { guild, ...start });
+        if (refused) return startRefusal(refused);
+      }
       await this.#restoreFirst(channel, expires - ENQUEUE_RESERVE_MS);
       if (expires <= Date.now()) return reply(408);
       const length = duration;

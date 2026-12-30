@@ -122,7 +122,12 @@ function playFixture(t: TestContext) {
   const metadata = t.mock.fn<(url: URL, init: RequestInit) => Promise<Response>>(async () =>
     Response.json({ mbid: recording_mbid, title: "Title", artist: "Artist", duration_ms: 1000 }));
   const voice: Record<string, string> = {};
-  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => discordAnswer(url, { guild: GUILD, voice }) ?? metadata(url, init));
+  t.mock.method(globalThis, "fetch", async (url: URL, init: RequestInit) => {
+    const answer = discordAnswer(url, { guild: GUILD, voice });
+    if (answer) return answer;
+    assert.equal(new URL(url).origin, "https://api.nntune.com");
+    return metadata(url, init);
+  });
   const play = (channel_id: string, play_next = false, key = KEY, live = false, live_limit?: number) => {
     voice[member_id] = channel_id;
     const body = JSON.stringify({ guild_id: GUILD, channel_id, member_id, recording_mbid, play_next, expires_at_ms: now + 50_000,

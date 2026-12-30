@@ -86,7 +86,12 @@ async function endedCard(t: TestContext, pool = 1, count = 5) {
   };
   const epoch = () => sim.players.get(1)!.epoch;
   /** The new player posts its own now-playing card, as it does once it has a song. */
-  const newCard = () => sim.music.cardBegin(1, epoch(), "zyxwvutsrq9876543210");
+  const newCard = async () => {
+    const current = epoch(), replacement = "zyxwvutsrq9876543210";
+    if (!await sim.music.cardBegin(1, current, replacement)) return false;
+    await sim.music.cardSettled(1, current, replacement, "800000000000000002");
+    return true;
+  };
   return { sim, discord, given, press, restore, interrupt, fault, revoke, newCard, epoch, shown: () => posted };
 }
 
@@ -108,11 +113,10 @@ async function restartDuringJoin(run: Awaited<ReturnType<typeof endedCard>>, act
 for (const action of ["join", "autoplay"] as const) {
   test(`an interrupted ${action} does not protect an untouched restore from a replacement card`, async (t) => {
     const run = await endedCard(t, 1, 3);
-    const { sim, newCard, epoch, restore, given } = run;
+    const { sim, newCard, restore, given } = run;
     assert.equal(await restartDuringJoin(run, action), 204);
     assert.equal(await sim.play(OTHER, ROOM, SONGS[4]!), 204);
     assert.equal(await newCard(), true);
-    await sim.music.cardSettled(1, epoch(), "zyxwvutsrq9876543210", "800000000000000002");
     assert.deepEqual([await restore(), given()], [ENDED, [SONGS[4]]]);
   });
 }
@@ -161,10 +165,9 @@ for (const when of ["during", "after"] as const) {
 
 for (const action of ["join", "autoplay"] as const) {
   test(`a failed ${action} beside a delivered card keeps the two songs still waiting for Restore`, async (t) => {
-    const { sim, given, press, restore, interrupt, newCard, epoch } = await endedCard(t);
+    const { sim, given, press, restore, interrupt, newCard } = await endedCard(t);
     assert.deepEqual(await interrupt("full", { at: 3 }), restored("3 songs", " Press Restore Queue again for the other 2."));
     assert.equal(await newCard(), true);
-    await sim.music.cardSettled(1, epoch(), "zyxwvutsrq9876543210", "800000000000000002");
 
     const fixture = globalThis.fetch;
     let reads = 0;
@@ -189,6 +192,33 @@ test("a part-restored card keeps the rest when a later player posts its card", a
   assert.equal(await newCard(), true);
   assert.deepEqual([await restore(), given()], [restored("3 songs"), SONGS.slice(1)]);
 });
+
+for (const timing of ["before play", "during metadata"] as const) {
+  test(`a refused play on an existing slot leaves a queue due ${timing} untouched`, async (t) => {
+    const { sim, discord, interrupt, epoch } = await endedCard(t);
+    await interrupt();
+    await sim.music.saveResume(1, epoch(), JSON.stringify({ opened_ms: 1, queue: { current: { recording_mbid: SONGS[0] }, upcoming: [] } }));
+    await sim.music.interruptResume(1, epoch());
+    await sim.bots.get(1)!.exit(0);
+    await sim.music.lease(GUILD, ROOM);
+    const saved = () => sim.db.prepare("SELECT * FROM resume WHERE due IS NOT NULL").all();
+    const before = saved();
+    assert.equal(before.length, 1);
+    if (timing === "during metadata") {
+      sim.db.prepare("UPDATE resume SET due = NULL").run();
+      sim.hooks.reading = async () => { sim.db.prepare("UPDATE resume SET due = ?").run(before[0]!.due); };
+    }
+    let attempts = 0;
+    Object.assign((sim.music as unknown as { env: object }).env, { TWO_BOT: { fetch: async () => {
+      attempts++;
+      return Response.json({ presence: "occupied" });
+    } } });
+    discord.overwrites[ROOM] = [deny(OTHER, 1)];
+    assert.equal(await sim.play(OTHER, ROOM, SONGS[3]!), 403);
+    assert.equal(attempts, 0);
+    assert.deepEqual(saved(), before);
+  });
+}
 
 test("a part-restored card keeps the rest while its replaced player's queue comes back", async (t) => {
   const { sim, given, restore, interrupt, epoch } = await endedCard(t);
@@ -314,10 +344,9 @@ test("a part-restored card nobody retries is deleted when its ten minutes are up
 });
 
 test("a restart after an interrupted Join retires the old card when the new one is already posted", async (t) => {
-  const run = await endedCard(t, 1, 3), { sim, newCard, epoch, restore, given, shown } = run;
+  const run = await endedCard(t, 1, 3), { sim, newCard, restore, given, shown } = run;
   assert.equal(await restartDuringJoin(run, "join", async () => {
     assert.ok(await newCard());
-    await sim.music.cardSettled(1, epoch(), "zyxwvutsrq9876543210", "800000000000000002");
   }), 204);
   assert.equal(await sim.play(OTHER, ROOM, SONGS[4]!), 204);
   assert.deepEqual([await restore(), given()], [ENDED, [SONGS[4]]]);
@@ -384,6 +413,28 @@ test("Start Autoplay turns radio on for no room while its player starts, and kee
   });
 });
 
+test("a replacement player can ask for favorites while an older Join is waiting", { timeout: 5000 }, async (t) => {
+  const { sim, press } = await endedCard(t);
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  sim.music.startAutoplay = async () => { started.resolve(); await finish.promise; };
+  const joining = press("autoplay");
+  await started.promise;
+  const { bot, exit } = sim.bots.get(1)!;
+  const old = sim.players.get(1)!.epoch;
+  try {
+    await exit(0);
+    assert.equal(await sim.play(OTHER, ROOM, SONGS[2]!), 204);
+    const { epoch, key } = sim.players.get(1)!;
+    assert.ok(epoch > old);
+    const revision = t.mock.method(sim.music, "autoplayRevision");
+    await bot.confirmAutoplay(epoch, key, new Request("http://music/autoplay/candidates", { method: "POST" }));
+    assert.equal(revision.mock.callCount(), 1);
+  } finally {
+    finish.resolve();
+    await joining;
+  }
+});
+
 test("a player that asks for favorites during a Start Autoplay is answered once radio is on", async (t) => {
   const { sim, press } = await endedCard(t);
   const { bot } = sim.bots.get(1)!, seen: (number | null)[] = [];
@@ -417,7 +468,7 @@ for (const [answer, kept] of [["refused", false], ["lost", true], ["full", true]
       return answer === "full" ? new Response(null, { status: 409, headers: { "x-music-enqueue-result": "queue_full" } }) : new Response(null, { status: 408 });
     } });
     assert.equal(await sim.play(MEMBER, ROOM, SONGS[1]!), { refused: 408, lost: 503, full: "queue_full" }[answer]);
-    await new Promise((resolve) => setImmediate(resolve));
+    await sim.settle();
     assert.deepEqual(sim.leases(), kept ? [ROOM] : []);
   });
 }

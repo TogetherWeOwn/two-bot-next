@@ -2,6 +2,7 @@ import { readBoundedText } from "../stream-read.ts";
 
 const ADMINISTRATOR = 1n << 3n;
 const VIEW_CHANNEL = 1n << 10n;
+const READ_MESSAGE_HISTORY = 1n << 16n;
 const CONNECT = 1n << 20n;
 const USE_APPLICATION_COMMANDS = 1n << 31n;
 /** Permission to use music in a room: open it, join it, and use app commands there. */
@@ -34,6 +35,11 @@ export function channelPermissions(guild: string, user: string, server: Record<s
   apply(overwrites.filter((overwrite) => overwrite.type === 0 && overwrite.id === guild));
   apply(overwrites.filter((overwrite) => overwrite.type === 0 && overwrite.id !== guild && held.has(overwrite.id)));
   apply(overwrites.filter((overwrite) => overwrite.type === 1 && overwrite.id === user));
+  const until = member.communication_disabled_until;
+  if (until != null) {
+    if (typeof until !== "string" || !Number.isFinite(Date.parse(until))) throw Error("invalid member timeout");
+    if (Date.parse(until) > Date.now()) return permissions & (VIEW_CHANNEL | READ_MESSAGE_HISTORY);
+  }
   return permissions;
 }
 

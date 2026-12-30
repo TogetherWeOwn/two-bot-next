@@ -104,7 +104,7 @@ export class MusicBot extends Container<MusicEnv> {
   /** The player that a refused start is freeing, or freed last. */
   private freeing: { epoch: number; done: Promise<void> } | undefined;
   /** Settles once a Start Autoplay that is waiting on this player has turned radio on or was refused. */
-  private autoplayStart: Promise<unknown> | undefined;
+  private autoplayStart: { epoch: number; done: Promise<unknown> } | undefined;
   /** Epoch and reason of the refusal just before this write, so a run of the same one is logged once. Any accepted write clears it. */
   private refusedSave: string | undefined;
 
@@ -275,7 +275,7 @@ export class MusicBot extends Container<MusicEnv> {
       }
       return response.status;
     });
-    if (autoplay !== undefined) this.autoplayStart = joining.catch(() => {});
+    if (autoplay !== undefined) this.autoplayStart = { epoch: room.epoch, done: joining.catch(() => {}) };
     return joining;
   }
 
@@ -591,7 +591,7 @@ export class MusicBot extends Container<MusicEnv> {
       if (path === "/autoplay/similar" && similarEnabled) return await MusicBot.#commitSimilar(this, session, request);
       if (path === "/autoplay/candidates") {
         // The player asks once, as soon as it is up or took the Join, so the answer waits for the switch.
-        await this.autoplayStart;
+        if (this.autoplayStart?.epoch === epoch) await this.autoplayStart.done;
         const enabled = await revision();
         if (enabled !== null) {
           return input ? await autoplayCandidates(input, enabled, async () => this.stopped < epoch && await revision() === enabled) : refused();

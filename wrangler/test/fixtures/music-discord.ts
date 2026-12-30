@@ -7,6 +7,7 @@ export type Discord = {
   /** The room each member is in. A member absent here is in no room. */
   voice: Record<string, string | null>;
   /** Each member's roles. Members absent here hold only @everyone. */
+  timeout?: Record<string, string>;
   roles?: Record<string, string[]>;
   overwrites?: Record<string, Overwrite[]>;
   /** Rooms that belong to another server. */
@@ -18,7 +19,7 @@ export const deny = (id: string, type: 0 | 1, bits = USE_MUSIC): Overwrite => ({
 export const allow = (id: string, type: 0 | 1, bits = USE_MUSIC): Overwrite => ({ id, type, allow: String(bits), deny: "0" });
 
 /** The synthetic Discord's answer to a read, or undefined for a request that is not one of the start checks. */
-export function discordAnswer(input: string | URL, { guild, voice, roles = {}, overwrites = {}, elsewhere = {}, down }: Discord): Response | undefined {
+export function discordAnswer(input: string | URL, { guild, voice, timeout = {}, roles = {}, overwrites = {}, elsewhere = {}, down }: Discord): Response | undefined {
   const { origin, pathname } = new URL(input);
   if (origin !== "https://discord.com") return;
   const path = pathname.replace("/api/v10", "");
@@ -28,6 +29,6 @@ export function discordAnswer(input: string | URL, { guild, voice, roles = {}, o
   }
   if (down) return new Response(null, { status: 503 });
   if (path === `/guilds/${guild}`) return Response.json({ owner_id: "1", roles: [{ id: guild, permissions: String(USE_MUSIC) }] });
-  if (path === `/guilds/${guild}/members/${user}`) return Response.json({ roles: roles[user] ?? [] });
+  if (path === `/guilds/${guild}/members/${user}`) return Response.json({ roles: roles[user] ?? [], communication_disabled_until: timeout[user] ?? null });
   if (path === `/channels/${user}`) return Response.json({ guild_id: elsewhere[user] ?? guild, permission_overwrites: overwrites[user] ?? [] });
 }

@@ -56,6 +56,7 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
     }
     return new Response(null, { status: 204 });
   };
+  const pending: Promise<unknown>[] = [];
   const build = (identity: number) => {
     const values = new Map<string, unknown>();
     const container = {
@@ -70,7 +71,7 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
     const bot = Object.assign(Object.create(MusicBot.prototype), {
       stopped: 0,
       env: { ...tokens, GUILD_MUSIC: { getByName: () => music } },
-      ctx: { container, waitUntil: () => {}, storage: {
+      ctx: { container, waitUntil: (work: Promise<unknown>) => pending.push(work), storage: {
         get: async (key: string) => values.get(key),
         put: async (key: string | Record<string, unknown>, value?: unknown) => {
           for (const [k, v] of Object.entries(typeof key === "string" ? { [key]: value } : key)) values.set(k, v);
@@ -133,6 +134,7 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
   let presses = 0;
   return {
     time, hooks, reads, launches, bots, db, players,
+    settle: async () => { while (pending.length) await Promise.all(pending.splice(0)); },
     get music() { return music; },
     /** The Worker restarts: only what is stored stays. */
     restart: () => { music = start(); },
