@@ -801,6 +801,7 @@ async fn receive(
 
 #[cfg(test)]
 mod tests {
+    mod bug_53c967e6;
     use super::*;
     use axum::{body::Body, http::Request};
     use hmac::{Hmac, KeyInit, Mac};

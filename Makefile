@@ -46,4 +46,4 @@ staged-migrations:
 	GIT_DIR="$$(git rev-parse --absolute-git-dir)" GIT_INDEX_FILE="$(CURDIR)/target/staged.index" \
 		GIT_WORK_TREE="$(CURDIR)/target/staged" git read-tree --reset -u "$$tree"
 	@PYTHONDONTWRITEBYTECODE=1 python3 target/staged/scripts/check-migrations.py || \
-		{ echo "Fix the SQL or migrations.lock (see docs/migrations.md), then git add both." >&2; exit 1; }
+		{ echo "Fix the reported migration or time conversion errors, then stage the changes." >&2; exit 1; }

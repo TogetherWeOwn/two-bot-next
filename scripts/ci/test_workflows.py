@@ -211,8 +211,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_production_deploys_one_at_a_time_from_main_only(self):
         workflow = self.workflows["deploy-production.yml"]
-        self.assertEqual(workflow["on"]["push"], {"branches": ["main"]})
-        self.assertEqual(set(workflow["on"]), {"push", "workflow_dispatch"})
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         self.assertEqual(workflow["concurrency"],
                          {"group": "two-bot-production", "cancel-in-progress": "false"})
         for name in ("changes", "deploy"):
@@ -231,15 +230,25 @@ class WorkflowTests(unittest.TestCase):
 
     def test_production_migration_failure_blocks_the_deploy(self):
         jobs = self.workflows["deploy-production.yml"]["jobs"]
-        self.assertEqual(jobs["migrate_apply"]["needs"], "migrate_plan")
+        self.assertEqual(jobs["migrate_apply"]["needs"], ["changes", "migrate_plan", "live_check"])
         self.assertIn("pending == 'true'", jobs["migrate_apply"]["if"])
         deploy = jobs["deploy"]
-        self.assertEqual(deploy["needs"], ["changes", "migrate_plan", "migrate_apply"])
-        for job in ("migrate_plan", "migrate_apply"):
+        self.assertEqual(deploy["needs"], ["changes", "live_check", "migrate_apply"])
+        for job in ("live_check", "migrate_apply"):
             self.assertIn(f"needs.{job}.result == 'success'", deploy["if"])
-            self.assertIn(f"needs.{job}.result == 'skipped'", deploy["if"])
             self.assertNotIn(f"needs.{job}.result != ", deploy["if"])
+        self.assertIn("needs.migrate_apply.result == 'skipped'", deploy["if"])
+        self.assertNotIn("needs.live_check.result == 'skipped'", deploy["if"])
         self.assertEqual(jobs["rollback"]["needs"], "deploy")
+
+    def test_only_production_deploys_and_rollbacks_leave_a_deployment_record(self):
+        # The stable release finds the live commit in the ten newest records, so a job that only reads must not add one.
+        records = {(workflow, name) for workflow, text in self.workflows.items() for name, job in text["jobs"].items()
+                   if isinstance(environment := job.get("environment"), (str, dict))
+                   and (environment if isinstance(environment, str) else environment["name"]) == "production"
+                   and (isinstance(environment, str) or environment.get("deployment") != "false")}
+        self.assertEqual(records, {("deploy-production.yml", "deploy"), ("deploy-production.yml", "rollback"),
+                                   ("deploy-music-production.yml", "production")})
 
     def test_duplicate_keys_cannot_hide_an_enabled_job(self):
         with self.assertRaises(ValueError):

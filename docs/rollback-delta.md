@@ -84,6 +84,8 @@ from this map, and the acceptance battery pins the JSON encoding):
 | `backfill_history_messages` | `manual-reconcile-required` | Catch-up inserts are invisible after the fact; no alternate measured evidence is named for the window |
 | `community_scorecard_attempts` | `accept-with-reason` | A completed week is visible via `community_scorecard_runs.generated_at` |
 | `gateway_onboarding_jobs` | `accept-with-reason` | Transient restart-recovery queue; rows hold no durable member state |
+| `gateway_starts` | `accept-with-reason` | Local gateway-start marker cleared on restore and import; holds no durable member state |
+| `giveaway_draws` | `manual-reconcile-required` | Erasure edits winners and rerolls without changing `drawn_at`. [Reconcile all rounds](#reconcile-giveaway-draws-before-starting-the-gateway). |
 | `guild_settings_revision` | `accept-with-reason` | Changes are visible via `guild_settings.updated_at` |
 | `level_role_rewards` | `manual-reconcile-required` | Wholesale-replaced configuration with no alternate evidence named |
 | `lfg_roles` | `accept-with-reason` | Child rows are created and updated with the parent `lfg_posts` row |
@@ -105,6 +107,30 @@ A new `unmeasurable` spec without a pinned disposition breaks the coverage
 test (`acceptance_every_unmeasurable_spec_has_a_pinned_disposition`): pin
 `accept-with-reason` only under the rule above, otherwise
 `manual-reconcile-required`.
+
+## Reconcile giveaway draws before starting the gateway
+
+Keep both databases offline to users and stop all writers. Keep the previous
+database available. A draw can change long after its original announcement.
+The export omits **all** draws, including new rounds. Import rejects older
+files that contain draws. Regenerate the export with the current tool.
+
+1. Follow [Restored databases](onboarding-operator-guide.md#restored-databases).
+   Run `repeat-privacy` and repeat authorized operator erasures **before**
+   importing the delta. Import can bring back the receipts that replay uses
+   to detect missing work.
+2. After import, compare every round by guild, giveaway and draw number with
+   the frozen source. Include rounds before `--since`. Check the parent,
+   entries, pending announcements and rerolls. Account for removed giveaways
+   and missing rounds. Never redraw or reset announcement progress to fill a gap.
+3. Reconcile only verified, privacy-cleared state. Preserve `drawn_at`, winner
+   order, zero-filled slots and `single:0`. A draw can name a member whose
+   entry is gone if it committed after erasure. Check both winner IDs and
+   replaced winners against authorized requests, even when replay reports zero.
+   Repeat `erase-member` on the target for any remaining erased member.
+4. Verify the result before reopening access. Record only counts and the
+   decision. Keep the database offline if evidence is missing, a round cannot
+   be reconciled or an erased ID remains.
 
 ## Reviewed disposition: unmeasurable voice tables (voice window)
 

@@ -52,6 +52,7 @@ use sqlx::{Pool, Postgres};
 
 use crate::stream_funnel::{live_announcement, live_dedup_key, StreamOnline};
 use crate::stream_live::{disposition, Disposition, GoLiveOutcome, Stage};
+use crate::temporal::Moment;
 use crate::Secret;
 
 /// Bounded lease for a never-started claim, in seconds. The window between
@@ -131,6 +132,29 @@ pub async fn claim_live(
     pool: &Pool<Postgres>,
     claim: &LiveClaim,
 ) -> Result<ClaimOutcome, sqlx::Error> {
+    // A previous receiver hashed the original spelling. A timestamptz cast
+    // would collapse streams a nanosecond apart. Prefer a started fence if
+    // several old spellings exist, and rotate a stale key only on takeover.
+    if let Some(start) = Moment::parse(&claim.started_at) {
+        let old: Vec<(String, String)> = sqlx::query_as(
+            "SELECT dedup_key, started_at FROM stream_live_claims
+             WHERE broadcaster_id = $1 AND (dedup_key = $3 OR started_at <> $2)
+             ORDER BY (send_started_at IS NOT NULL OR delivered_at IS NOT NULL) DESC,
+                      (dedup_key = $3) DESC, claimed_at DESC",
+        )
+        .bind(&claim.broadcaster_id)
+        .bind(&claim.started_at)
+        .bind(&claim.dedup_key)
+        .fetch_all(pool)
+        .await?;
+        if let Some((key, _)) = old.iter().find(|(_, at)| Moment::parse(at) == Some(start)) {
+            if let Some(outcome) =
+                classify_conflict(pool, claim, key, STALE_CLAIM_LEASE_SECS).await?
+            {
+                return Ok(outcome);
+            }
+        }
+    }
     for _ in 0..4 {
         let inserted: Option<(Option<String>,)> = sqlx::query_as(
             "INSERT INTO stream_live_claims
@@ -153,7 +177,9 @@ pub async fn claim_live(
             // it as owned elsewhere rather than inventing ownership.
             return Ok(ClaimOutcome::InFlight);
         }
-        if let Some(outcome) = classify_conflict(pool, claim, STALE_CLAIM_LEASE_SECS).await? {
+        if let Some(outcome) =
+            classify_conflict(pool, claim, &claim.dedup_key, STALE_CLAIM_LEASE_SECS).await?
+        {
             return Ok(outcome);
         }
     }
@@ -292,7 +318,7 @@ pub async fn reclaim_stale_live(
     claim: &LiveClaim,
     stale_secs: i64,
 ) -> Result<ClaimOutcome, sqlx::Error> {
-    match classify_conflict(pool, claim, stale_secs).await? {
+    match classify_conflict(pool, claim, &claim.dedup_key, stale_secs).await? {
         Some(outcome) => Ok(outcome),
         None => claim_live(pool, claim).await,
     }
@@ -354,22 +380,24 @@ where
 async fn classify_conflict(
     pool: &Pool<Postgres>,
     claim: &LiveClaim,
+    existing_key: &str,
     stale_secs: i64,
 ) -> Result<Option<ClaimOutcome>, sqlx::Error> {
     let updated: Option<(Option<String>,)> = sqlx::query_as(
         "UPDATE stream_live_claims
-         SET broadcaster_id = $2, started_at = $3, channel_id = $4, content = $5,
+         SET dedup_key = $7, broadcaster_id = $2, started_at = $3, channel_id = $4, content = $5,
              claimed_at = clock_timestamp(), claim_token = gen_random_uuid()::text
          WHERE dedup_key = $1 AND delivered_at IS NULL AND send_started_at IS NULL
            AND claimed_at < clock_timestamp() - make_interval(secs => $6)
          RETURNING claim_token",
     )
-    .bind(&claim.dedup_key)
+    .bind(existing_key)
     .bind(&claim.broadcaster_id)
     .bind(&claim.started_at)
     .bind(&claim.channel_id)
     .bind(&claim.content)
     .bind(stale_secs as f64)
+    .bind(&claim.dedup_key)
     .fetch_optional(pool)
     .await?;
     if let Some((Some(token),)) = updated {
@@ -383,7 +411,7 @@ async fn classify_conflict(
         "SELECT delivered_at IS NULL AND send_started_at IS NULL
          FROM stream_live_claims WHERE dedup_key = $1",
     )
-    .bind(&claim.dedup_key)
+    .bind(existing_key)
     .fetch_optional(pool)
     .await?;
     Ok(match row {
@@ -555,7 +583,7 @@ where
     let claim = LiveClaim {
         dedup_key: live_dedup_key(stream),
         broadcaster_id: stream.broadcaster_user_id.clone(),
-        started_at: stream.started_at.clone(),
+        started_at: stream.started_at.canonical_utc(),
         channel_id: config.channel_id.clone(),
         content,
     };
@@ -799,7 +827,7 @@ mod tests {
         StreamOnline {
             broadcaster_user_id: "123456".to_owned(),
             broadcaster_login: "ourgamenight".to_owned(),
-            started_at: "2026-10-12T20:00:00Z".to_owned(),
+            started_at: Moment::parse("2026-10-12T20:00:00Z").unwrap(),
         }
     }
 

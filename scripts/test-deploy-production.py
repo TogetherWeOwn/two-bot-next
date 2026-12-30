@@ -37,10 +37,9 @@ class DeployProduction(unittest.TestCase):
         self.workflow = load("deploy-production.yml")
         self.deploy = self.workflow["jobs"]["deploy"]
 
-    def test_runs_on_push_to_main_and_manual_redeploy_only(self):
+    def test_starts_by_hand_only(self):
         triggers = self.workflow["on"]
-        self.assertEqual(set(triggers), {"push", "workflow_dispatch"})
-        self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertEqual(set(triggers), {"workflow_dispatch"})
         self.assertFalse((triggers["workflow_dispatch"] or {}).get("inputs"), "no SHA or rollback inputs")
 
     def test_serializes_without_cancelling_a_running_deploy(self):
@@ -56,7 +55,7 @@ class DeployProduction(unittest.TestCase):
     def test_posts_the_deploy_status_last(self):
         step = self.deploy["steps"][-1]
         self.assertIn("deploy / production", step["with"]["script"])
-        self.assertEqual(step["if"], "always()")
+        self.assertEqual(step["if"], "always() && steps.deploy.outcome != '' && steps.deploy.outcome != 'skipped'")
         self.assertEqual(self.deploy["permissions"]["statuses"], "write")
 
     def test_no_manual_gate_or_input_survives(self):
@@ -79,15 +78,15 @@ class DeployProduction(unittest.TestCase):
     def test_migrations_apply_before_the_deploy_job(self):
         jobs = self.workflow["jobs"]
         self.assertIn("migrate_apply", jobs["deploy"]["needs"])
-        self.assertEqual(jobs["migrate_apply"]["needs"], "migrate_plan")
+        self.assertEqual(jobs["migrate_apply"]["needs"], ["changes", "migrate_plan", "live_check"])
         self.assertEqual(jobs["migrate_plan"]["environment"], {"name": "production-migrate-plan"})
         self.assertEqual(jobs["migrate_apply"]["environment"], {"name": "production-migrate-apply"})
 
-    def test_a_rerun_of_an_older_push_refuses_before_anything_runs(self):
-        first = self.deploy["steps"][0]
-        self.assertEqual(first.get("if"), "github.run_attempt != '1'")
-        self.assertIn('if [ "$head" != "$SHA" ]', first["run"])
-        self.assertIn("exit 1", first["run"])
+    def test_a_rerun_checks_its_commit_before_anything_runs(self):
+        checkout, check = self.deploy["steps"][:2]
+        self.assertIn("actions/checkout@", checkout["uses"])
+        self.assertEqual(check.get("if"), "needs.changes.outputs.attempt != github.run_attempt")
+        self.assertEqual(check["run"], "bash .github/scripts/release-gate.sh")
 
     def test_deploys_never_restore_caches_from_pull_request_checks(self):
         for name, job in self.workflow["jobs"].items():

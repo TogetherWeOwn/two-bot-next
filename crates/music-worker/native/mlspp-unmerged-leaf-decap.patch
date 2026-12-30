@@ -1,0 +1,21 @@
+The decap_coords part of https://github.com/cisco/mlspp/pull/473, which was open on 2026-12-25.
+Drop this patch once the pinned MLS++ revision contains that fix.
+
+--- a/src/treekem.cpp
++++ b/src/treekem.cpp
+@@ -820,8 +820,13 @@
+     }
+   }
+ 
+-  const auto resolution_node_it = stdx::find_if(
+-    resolution, [&](const auto i) { return to_node.is_below(i); });
++  // An unmerged leaf holds no private key for the resolution node above it,
++  // so it decrypts with its own leaf, which the resolution also lists.
++  auto resolution_node_it = stdx::find(resolution, to_node);
++  if (resolution_node_it == resolution.end()) {
++    resolution_node_it = stdx::find_if(
++      resolution, [&](const auto i) { return to_node.is_below(i); });
++  }
+   const auto resolution_node_index =
+     static_cast<size_t>(resolution_node_it - resolution.begin());
+   const auto resolution_node = *resolution_node_it;

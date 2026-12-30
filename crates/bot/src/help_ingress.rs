@@ -11,7 +11,7 @@ use twilight_gateway::Event;
 use twilight_model::application::interaction::{Interaction, InteractionData, InteractionType};
 use twilight_model::http::interaction::InteractionResponse;
 use two_bot_core::help::cursor::{Cursor, LIFETIME_SECONDS};
-use two_bot_core::interaction_scope::{record_failure, FlowMeta};
+use two_bot_core::interaction_scope::{record_already_answered, record_failure, FlowMeta};
 use two_bot_discord::executor::{InteractionAck, RECEIPT_ADMISSION_BUDGET_MS};
 use two_bot_discord::help_navigation::{
     source_cursor, DiscoveryCallbackKind, DiscoveryPlan, HelpRecovery,
@@ -56,7 +56,12 @@ pub(super) fn finish_dropped(ack: Option<InteractionAck>, flow: Option<FlowMeta>
 }
 
 /// Mark the current Help flow failed: Discord did not confirm its callback.
+/// A refused repeat is no failure, because the member has a reply.
 pub(super) fn record_undelivered(interaction_id: u64, error: &DiscordError) {
+    if error.is_already_answered() {
+        record_already_answered();
+        return;
+    }
     record_failure("help_delivery");
     warn!(
         interaction_id,
